@@ -1,4 +1,4 @@
-//! Provider clients retain a lookup, not a turn's authority.
+//! Each installed turn owns its provider callback authority.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
 
-use super::interactions::{PERSIST_LIMIT, Pending, PlanState};
+use super::interactions::{Pending, PlanState};
 use super::ports::{HostPorts, StoredChat};
-use super::{ProviderHost, Registry, UNAVAILABLE};
+use super::{ProviderHost, Registry};
 use crate::lifecycle::LifecycleError;
 use crate::turn_hooks::{ToolRefusal, TurnHooks};
 use crate::ws_turn::{TurnIdentity, TurnSession};
@@ -41,23 +41,32 @@ pub(super) struct State {
 }
 
 struct ActiveTurn {
-    request_id: Arc<str>,
+    token: Arc<()>,
+    request_id: String,
     hooks: TurnHooks,
     feedback: Option<Arc<str>>,
 }
 
 impl State {
-    pub fn is_live(&self, request_id: &str) -> bool {
+    pub fn is_live(&self, token: &Arc<()>) -> bool {
         !self.ending
             && !self.must_stop
             && self
                 .active
                 .as_ref()
-                .is_some_and(|turn| turn.request_id.as_ref() == request_id)
+                .is_some_and(|turn| Arc::ptr_eq(&turn.token, token))
     }
 
-    pub fn active_request(&self) -> Option<Arc<str>> {
-        self.active.as_ref().map(|turn| turn.request_id.clone())
+    pub fn matches_callback(&self, token: &Arc<()>, request_id: &str) -> bool {
+        self.is_live(token)
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|turn| turn.request_id == request_id)
+    }
+
+    pub fn active_token(&self) -> Option<Arc<()>> {
+        self.active.as_ref().map(|turn| turn.token.clone())
     }
 }
 
@@ -95,17 +104,20 @@ impl Session {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn callbacks(self: &Arc<Self>) -> Callbacks {
-        Callbacks {
+    pub fn callbacks(self: &Arc<Self>) -> Option<Callbacks> {
+        let state = self.state();
+        let token = state.active_token()?;
+        state.is_live(&token).then(|| Callbacks {
             session: Arc::downgrade(self),
-        }
+            token,
+        })
     }
 
     pub fn install<'a>(
-        &'a self,
+        self: &'a Arc<Self>,
         request_id: &str,
         hooks: TurnHooks,
-    ) -> Result<(TurnGuard<'a>, Option<String>), ToolRefusal> {
+    ) -> Result<(TurnGuard<'a>, Option<String>, Callbacks), ToolRefusal> {
         let mut state = self.state();
         if state.active.is_some() || state.ending || state.must_stop {
             return Err(ToolRefusal::Stopped);
@@ -118,43 +130,42 @@ impl Session {
             .mode;
         let context = state.plan.context(mode);
         let feedback = context.as_ref().and_then(|_| state.plan.feedback.clone());
-        // Each installation gets a distinct token, even for a reused client request id.
-        let request_id = Arc::<str>::from(request_id);
+        let token = Arc::new(());
         state.active = Some(ActiveTurn {
-            request_id: request_id.clone(),
+            token: token.clone(),
+            request_id: request_id.into(),
             hooks,
             feedback,
         });
         Ok((
             TurnGuard {
                 session: self,
-                request_id,
+                token: token.clone(),
                 finished: false,
             },
             context,
+            Callbacks {
+                session: Arc::downgrade(self),
+                token,
+            },
         ))
     }
 
-    pub fn record_approval(&self, turn: &Arc<str>, key: &str) -> bool {
+    pub fn record_approval(&self, turn: &Arc<()>, key: &str) -> bool {
         let mut state = self.state();
-        let allowed = state
-            .active
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(&active.request_id, turn));
+        let allowed = state.is_live(turn);
         if allowed && !state.approved.iter().any(|tool| tool == key) {
             state.approved.push(key.into());
         }
         allowed
     }
 
-    pub async fn wait_for_writes(&self) -> Result<(), String> {
-        tokio::time::timeout(PERSIST_LIMIT, async {
-            while self.state().writes != 0 {
-                self.writes_finished.notified().await;
-            }
-        })
-        .await
-        .map_err(|_| UNAVAILABLE.into())
+    pub async fn wait_for_writes(&self) {
+        // Revocation prevents new writes. Each write has its own deadline and
+        // releases its guard even when the task is dropped.
+        while self.state().writes != 0 {
+            self.writes_finished.notified().await;
+        }
     }
 
     fn interrupt(&self, state: &mut State) {
@@ -193,12 +204,13 @@ impl Session {
         });
     }
 
-    pub fn revoke(&self, ending: bool, request: Option<&Arc<str>>) -> bool {
+    pub fn revoke(&self, ending: bool, token: Option<&Arc<()>>) -> bool {
         let mut state = self.state();
         if !ending
-            && state.active.as_ref().is_some_and(|turn| {
-                request.is_none_or(|token| !Arc::ptr_eq(&turn.request_id, token))
-            })
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|turn| token.is_none_or(|token| !Arc::ptr_eq(&turn.token, token)))
         {
             return false;
         }
@@ -210,7 +222,7 @@ impl Session {
         true
     }
 
-    pub async fn interrupt_turn(&self, turn: &str) {
+    pub async fn interrupt_turn(&self, turn: &Arc<()>) {
         {
             let mut state = self.state();
             if !state.is_live(turn) {
@@ -258,7 +270,7 @@ impl Drop for ApprovalWrite {
 
 pub(super) struct TurnGuard<'a> {
     session: &'a Session,
-    request_id: Arc<str>,
+    token: Arc<()>,
     pub finished: bool,
 }
 
@@ -268,7 +280,7 @@ impl Drop for TurnGuard<'_> {
         if state
             .active
             .as_ref()
-            .is_some_and(|turn| Arc::ptr_eq(&turn.request_id, &self.request_id))
+            .is_some_and(|turn| Arc::ptr_eq(&turn.token, &self.token))
         {
             state.active = None;
             state.pending.clear();
@@ -282,26 +294,21 @@ impl Drop for TurnGuard<'_> {
 #[derive(Clone)]
 pub struct Callbacks {
     pub(super) session: Weak<Session>,
+    pub(super) token: Arc<()>,
 }
 
 impl Callbacks {
     pub async fn prompt_delivered(&self, request_id: &str) -> Result<(), LifecycleError> {
         let session = self.session.upgrade().ok_or(LifecycleError::Unavailable)?;
-        let (request, hooks) = {
-            let state = session.state();
-            let active = state
-                .active
-                .as_ref()
-                .filter(|turn| turn.request_id.as_ref() == request_id)
-                .ok_or(LifecycleError::Unavailable)?;
-            (active.request_id.clone(), active.hooks.clone())
-        };
+        let hooks = self
+            .hooks(request_id)
+            .map_err(|_| LifecycleError::Unavailable)?;
         hooks.prompt_delivered().await?;
         let mut state = session.state();
         let active = state
             .active
             .as_mut()
-            .filter(|turn| Arc::ptr_eq(&turn.request_id, &request))
+            .filter(|turn| Arc::ptr_eq(&turn.token, &self.token))
             .ok_or(LifecycleError::Unavailable)?;
         if let Some(token) = active.feedback.take()
             && state
@@ -318,10 +325,12 @@ impl Callbacks {
     pub fn hooks(&self, request_id: &str) -> Result<TurnHooks, ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         let state = session.state();
+        if !state.matches_callback(&self.token, request_id) {
+            return Err(ToolRefusal::Stopped);
+        }
         state
             .active
             .as_ref()
-            .filter(|turn| turn.request_id.as_ref() == request_id)
             .map(|turn| turn.hooks.clone())
             .ok_or(ToolRefusal::Stopped)
     }

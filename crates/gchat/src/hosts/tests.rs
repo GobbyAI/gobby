@@ -404,14 +404,12 @@ impl Rig {
 
     async fn start(&self) -> Callbacks {
         self.send("chat_message", TURN).await;
-        let callbacks = self
-            .hosts
-            .callbacks(&target())
-            .expect("provider must serve the resolved chat");
         tokio::time::timeout(WAIT, self.fake.started.notified())
             .await
             .expect("stream started");
-        callbacks
+        self.hosts
+            .callbacks(&target())
+            .expect("provider must serve the active chat")
     }
 
     fn frames(&self) -> Vec<Value> {

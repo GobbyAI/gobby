@@ -425,7 +425,7 @@ async fn end_while_persisting(rig: &Rig, kind: &str) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
-async fn end_joins_approval_writes_or_fails_without_storing_effects() {
+async fn end_joins_approval_writes_and_finishes_after_expiry() {
     for kind in ["clear", "delete", "reset", "project"] {
         for timeout in [false, true] {
             let rig = Rig::new();
@@ -488,6 +488,12 @@ async fn end_joins_approval_writes_or_fails_without_storing_effects() {
             };
             let (result, ()) = tokio::join!(approval, end);
             assert!(result.is_err());
+            if timeout {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Always-approve choice could not be confirmed"
+                );
+            }
             let other = TurnIdentity {
                 project_id: "other".into(),
                 ..target()
@@ -653,12 +659,15 @@ async fn finish_prompt(rig: &Rig, callbacks: &Callbacks, turn: &str) {
     .expect("provider finished the prompt");
 }
 
-async fn next_prompt(rig: &Rig, turn: &str) -> String {
+async fn next_prompt(rig: &Rig, turn: &str) -> (Callbacks, String) {
     rig.send("chat_message", turn).await;
     tokio::time::timeout(WAIT, rig.fake.started.notified())
         .await
         .unwrap();
-    rig.fake.prompts.lock().unwrap().pop().unwrap()
+    (
+        rig.hosts.callbacks(&target()).unwrap(),
+        rig.fake.prompts.lock().unwrap().pop().unwrap(),
+    )
 }
 
 #[tokio::test]
@@ -685,7 +694,7 @@ async fn feedback_is_settled_only_for_the_delivered_prompt() {
         request_revision(&rig, &callbacks, TURN, "revision A").await;
         finish_prompt(&rig, &callbacks, TURN).await;
 
-        let sending = next_prompt(&rig, "sending").await;
+        let (callbacks, sending) = next_prompt(&rig, "sending").await;
         assert_eq!(sending.matches("revision A").count(), 1);
         if let Some(feedback) = replacement {
             request_revision(&rig, &callbacks, "sending", feedback).await;
@@ -699,13 +708,13 @@ async fn feedback_is_settled_only_for_the_delivered_prompt() {
             finish_prompt(&rig, &callbacks, "sending").await;
             rig.fake.stream_failed.store(false, Ordering::SeqCst);
         }
-        let next = next_prompt(&rig, "next").await;
+        let (callbacks, next) = next_prompt(&rig, "next").await;
         let owed = replacement.or_else(|| (send != "success").then_some("revision A"));
         for text in ["revision A", "revision B"] {
             assert_eq!(next.matches(text).count(), usize::from(owed == Some(text)));
         }
         finish_prompt(&rig, &callbacks, "next").await;
-        let after = next_prompt(&rig, "after").await;
+        let (callbacks, after) = next_prompt(&rig, "after").await;
         assert!(!after.contains("USER FEEDBACK on previous plan:"));
         finish_prompt(&rig, &callbacks, "after").await;
     }
@@ -719,20 +728,15 @@ async fn stale_delivery_cannot_settle_a_later_turns_feedback() {
     request_revision(&rig, &callbacks, TURN, "revision A").await;
     finish_prompt(&rig, &callbacks, TURN).await;
     assert!(callbacks.prompt_delivered(TURN).await.is_err());
-    let sending = next_prompt(&rig, "sending").await;
+    let (sending_callbacks, sending) = next_prompt(&rig, "sending").await;
     assert_eq!(sending.matches("revision A").count(), 1);
     assert!(callbacks.prompt_delivered(TURN).await.is_err());
     rig.fake.stream_failed.store(true, Ordering::SeqCst);
-    finish_prompt(&rig, &callbacks, "sending").await;
+    finish_prompt(&rig, &sending_callbacks, "sending").await;
     rig.fake.stream_failed.store(false, Ordering::SeqCst);
-    assert_eq!(
-        next_prompt(&rig, "next")
-            .await
-            .matches("revision A")
-            .count(),
-        1
-    );
-    finish_prompt(&rig, &callbacks, "next").await;
+    let (next_callbacks, next) = next_prompt(&rig, "next").await;
+    assert_eq!(next.matches("revision A").count(), 1);
+    finish_prompt(&rig, &next_callbacks, "next").await;
 }
 
 async fn begin_with_wire_id(rig: &Rig, wire_id: Option<&str>) -> Callbacks {
@@ -875,6 +879,10 @@ async fn stalled_approve_always_releases_both_waiters_and_teardown() {
     .expect("both decision and provider wait must finish within the persistence limit");
     assert_eq!(outcome, DecisionOutcome::Quiet);
     assert!(result.is_err(), "a stalled write must decline approval");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Always-approve choice could not be confirmed"
+    );
     assert_eq!(rig.hosts.session(&target()).unwrap().state().writes, 0);
     assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
     let retry = callbacks.approval(TURN, "retry", "Write");

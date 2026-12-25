@@ -80,9 +80,8 @@ async fn callbacks_follow_only_the_current_turn() {
             .prepare(&request("claude"))
             .await
             .expect("session before turn");
-        let callbacks = rig.hosts.callbacks(&target()).unwrap();
-        assert!(callbacks.hooks(TURN).is_err());
-        rig.start().await;
+        assert!(rig.hosts.callbacks(&target()).is_none());
+        let callbacks = rig.start().await;
         assert!(callbacks.hooks(TURN).is_ok());
         assert!(callbacks.hooks("other").is_err());
         rig.fake.stream_failed.store(fail, Ordering::SeqCst);
@@ -100,7 +99,8 @@ async fn callbacks_follow_only_the_current_turn() {
             .await
             .unwrap();
         assert!(callbacks.hooks(TURN).is_err());
-        assert!(callbacks.hooks("second").is_ok());
+        let second = rig.hosts.callbacks(&target()).unwrap();
+        assert!(second.hooks("second").is_ok());
     }
 }
 
@@ -511,7 +511,7 @@ async fn dropped_switch_finishes_under_the_configuration_lock() {
 async fn late_end_of_an_abandoned_turn_leaves_the_successor_running() {
     for reason in [TurnEnd::Stop, TurnEnd::Superseded] {
         let rig = Rig::new();
-        let callbacks = rig.start().await;
+        rig.start().await;
         let identity = target();
         let late = rig.hosts.end(&identity, reason);
         rig.runtime.disconnect_turns(rig.connection.id).await;
@@ -519,6 +519,7 @@ async fn late_end_of_an_abandoned_turn_leaves_the_successor_running() {
         tokio::time::timeout(WAIT, rig.fake.started.notified())
             .await
             .unwrap();
+        let callbacks = rig.hosts.callbacks(&target()).unwrap();
         assert!(callbacks.hooks("second").is_ok());
         tokio::time::timeout(WAIT, late).await.unwrap().unwrap();
         assert!(callbacks.hooks("second").is_ok());

@@ -7,6 +7,7 @@ use gobby_core::admission::Caller;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+use tokio::time::{Instant, timeout_at};
 
 use super::ChatHosts;
 use super::state::{ApprovalWrite, Callbacks, Session};
@@ -152,13 +153,14 @@ enum Kind {
 
 enum Reply {
     Allowed,
+    ApprovalUnconfirmed,
     Answer(Value),
     Plan(PlanOutcome),
 }
 
 pub(super) struct Pending {
     kind: Kind,
-    turn: Arc<str>,
+    turn: Arc<()>,
     reply: oneshot::Sender<Reply>,
     token: Arc<()>,
 }
@@ -185,7 +187,8 @@ impl Drop for Registration<'_> {
 impl Session {
     async fn wait(
         &self,
-        turn: &str,
+        turn: &Arc<()>,
+        request_id: &str,
         id: &str,
         kind: Kind,
         limit: Duration,
@@ -200,16 +203,18 @@ impl Session {
                     (Kind::Plan(_), Kind::Plan(_)) | (Kind::Question(_), Kind::Question(_))
                 )
             });
-            if !state.is_live(turn) || id.is_empty() || state.pending.contains_key(id) || duplicate
+            if !state.matches_callback(turn, request_id)
+                || id.is_empty()
+                || state.pending.contains_key(id)
+                || duplicate
             {
                 return Err(ToolRefusal::Stopped);
             }
-            let request = state.active_request().ok_or(ToolRefusal::Stopped)?;
             state.pending.insert(
                 id.into(),
                 Pending {
                     kind,
-                    turn: request,
+                    turn: turn.clone(),
                     reply,
                     token: token.clone(),
                 },
@@ -245,10 +250,17 @@ impl Callbacks {
     pub async fn approval(&self, turn: &str, id: &str, key: &str) -> Result<(), ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         match session
-            .wait(turn, id, Kind::Tool(key.into()), APPROVAL_LIMIT)
+            .wait(
+                &self.token,
+                turn,
+                id,
+                Kind::Tool(key.into()),
+                APPROVAL_LIMIT,
+            )
             .await?
         {
             Some(Reply::Allowed) => Ok(()),
+            Some(Reply::ApprovalUnconfirmed) => Err(ToolRefusal::ApprovalUnconfirmed),
             _ => Err(ToolRefusal::Stopped),
         }
     }
@@ -260,11 +272,14 @@ impl Callbacks {
         plan: ReconnectPlan,
     ) -> Result<PlanOutcome, ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
-        match session.wait(turn, id, Kind::Plan(plan), PLAN_LIMIT).await? {
+        match session
+            .wait(&self.token, turn, id, Kind::Plan(plan), PLAN_LIMIT)
+            .await?
+        {
             Some(Reply::Plan(outcome)) => Ok(outcome),
             None => {
                 let _ = session.ports.plan_timed_out(&session.target).await;
-                session.interrupt_turn(turn).await;
+                session.interrupt_turn(&self.token).await;
                 Ok(PlanOutcome::TimedOut)
             }
             _ => Err(ToolRefusal::Stopped),
@@ -287,7 +302,13 @@ impl Callbacks {
             .ok_or(ToolRefusal::Item)?;
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         let answers = match session
-            .wait(turn, id, Kind::Question(questions.clone()), QUESTION_LIMIT)
+            .wait(
+                &self.token,
+                turn,
+                id,
+                Kind::Question(questions.clone()),
+                QUESTION_LIMIT,
+            )
             .await?
         {
             Some(Reply::Answer(answers)) => answers,
@@ -353,17 +374,34 @@ impl DecisionHost for ChatHosts {
                         };
                         state.writes += 1;
                         let write = ApprovalWrite(session.clone());
+                        let deadline = Instant::now() + PERSIST_LIMIT;
                         // A shutting-down runtime may drop the write task inside spawn.
                         drop(state);
                         Some(tokio::spawn(async move {
-                            let stored = write
-                                .0
-                                .ports
-                                .persist_approval(&write.0.target, &key)
+                            let result = if Instant::now() < deadline {
+                                timeout_at(
+                                    deadline,
+                                    write.0.ports.persist_approval(&write.0.target, &key),
+                                )
                                 .await
-                                .is_ok();
-                            if stored && write.0.record_approval(&turn, &key) {
-                                let _ = reply.send(Reply::Allowed);
+                                .ok()
+                            } else {
+                                None
+                            };
+                            match result {
+                                Some(Ok(())) => {
+                                    if write.0.record_approval(&turn, &key) {
+                                        let _ = reply.send(Reply::Allowed);
+                                    }
+                                }
+                                Some(Err(_)) => {
+                                    tracing::warn!("Chat approval persistence failed");
+                                    let _ = reply.send(Reply::ApprovalUnconfirmed);
+                                }
+                                None => {
+                                    tracing::warn!("Chat approval persistence timed out");
+                                    let _ = reply.send(Reply::ApprovalUnconfirmed);
+                                }
                             }
                             drop(write);
                         }))

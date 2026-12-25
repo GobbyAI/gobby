@@ -23,6 +23,8 @@ pub trait HostPorts: Send + Sync {
         session_hint: Option<&'a str>,
     ) -> BoxFut<'a, Result<Option<StoredChat>, String>>;
     fn activate<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>>;
+    /// Store only the approved key in one transaction. Dropping before commit
+    /// leaves no write; dropping during commit leaves its outcome uncertain.
     fn persist_approval<'a>(
         &'a self,
         target: &'a TurnIdentity,

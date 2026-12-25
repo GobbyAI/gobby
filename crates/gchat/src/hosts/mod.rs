@@ -99,7 +99,7 @@ impl Registry {
         session.revoke(true, None);
         session.state().must_stop = true;
         session.join_interrupt().await;
-        session.wait_for_writes().await?;
+        session.wait_for_writes().await;
         tokio::time::timeout(STOP_LIMIT, session.provider.stop(&session.target))
             .await
             .map_err(|_| UNAVAILABLE)?
@@ -112,7 +112,7 @@ impl Registry {
         &self,
         target: &TurnIdentity,
         reason: TurnEnd,
-        request: Option<Arc<str>>,
+        turn: Option<Arc<()>>,
     ) -> Result<(), String> {
         let _gate = self.lock(target).await;
         let session = self.sessions().get(target).cloned();
@@ -120,7 +120,7 @@ impl Registry {
             return Ok(());
         };
         let ending = !matches!(reason, TurnEnd::Stop | TurnEnd::Superseded);
-        if !session.revoke(ending, request.as_ref()) {
+        if !session.revoke(ending, turn.as_ref()) {
             return Ok(());
         }
         session.join_interrupt().await;
@@ -225,7 +225,7 @@ impl ChatHosts {
     }
 
     pub fn callbacks(&self, target: &TurnIdentity) -> Option<Callbacks> {
-        self.session(target).map(|session| session.callbacks())
+        self.session(target).and_then(|session| session.callbacks())
     }
 }
 
@@ -333,7 +333,7 @@ impl TurnHost for ChatHosts {
                     .map_err(|_| UNAVAILABLE)?;
                 session.state().ended_row = false;
             }
-            let (mut guard, context) = session
+            let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())
                 .map_err(|_| UNAVAILABLE)?;
             drop(gate);
@@ -351,7 +351,7 @@ impl TurnHost for ChatHosts {
             };
             let result = session
                 .provider
-                .stream(request, output, session.callbacks())
+                .stream(request, output, callbacks)
                 .await
                 .map_err(|_| UNAVAILABLE.into());
             guard.finished = true;
@@ -392,12 +392,12 @@ impl TurnHost for ChatHosts {
     ) -> BoxFut<'a, Result<(), String>> {
         let registry = self.registry.clone();
         // Capture the turn before the caller can drop this future or start another.
-        let request = self
+        let turn = self
             .session(target)
-            .and_then(|session| session.state().active_request());
+            .and_then(|session| session.state().active_token());
         let target = target.clone();
         Box::pin(async move {
-            tokio::spawn(async move { registry.end(&target, reason, request).await })
+            tokio::spawn(async move { registry.end(&target, reason, turn).await })
                 .await
                 .map_err(|_| UNAVAILABLE.to_owned())?
         })
