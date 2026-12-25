@@ -10302,6 +10302,7 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   - **Same-turn compact replay.** A compact SessionEnd that is queued and replayed in the same turn can set a working seat to `awaiting_handoff`, like the PreCompact above. Python does the same.
   - **Shared-host Codex thread.** An end for a thread on a shared Codex host with no recorded process follows today's Python fences, so it can expire the session early. P3's binding of the thread to its pane (#27203) closes this gap, together with P4's SessionEnd (#27204).
 - **Bind native hook registration to the calling run's own session row (#27277).** `4660586297533b9844941fd534bfc16363ec0546` fast-forwarded on `0.9.0`.
+- **Native hook summary providers (#27320).** SessionEnd and PreCompact use the configured generation chain through an isolated summary host that resolves Claude and Codex on absolute directories from the daemon's startup PATH. Both CLIs disable Gobby hooks and strip the agent token. Codex's read-only sandbox permits file reads. All Rust generation services for the same daemon share the configured cold CLI admission limit. A missing, refused, or failed provider can give way to the next configured candidate. The native transcript pass can fill a missing summary on an eligible expired row. PreCompact has no corresponding retry pass.
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1
