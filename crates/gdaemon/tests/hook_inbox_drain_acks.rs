@@ -22,16 +22,18 @@ use gobby_core::{
     family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel},
     recovery_step::{RecoveryRegistry, RecoverySlot},
 };
-#[cfg(unix)]
-use gobby_daemon::hook_inbox_drain::BARRIER_BUDGET;
 use gobby_daemon::{
-    hook_inbox_drain::{AckWait, BARRIER_POLL},
+    hook_inbox_drain::AckWait,
     hook_receipt_ack::HubReceiptAck,
     lifecycle::ownership::{OWNER_TABLE, OwnerKey},
 };
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::time::Instant;
+
+#[cfg(unix)]
+const BARRIER_BUDGET: Duration = Duration::from_secs(5);
+const BARRIER_POLL: Duration = Duration::from_millis(50);
 
 /// A drain over `inbox` with a recorded dispatcher, so every row can pin that no hook ran.
 fn drain(hub: &Hub, inbox: &Inbox, acks: Arc<Acks>) -> (HubInboxDrain, Arc<Dispatches>) {

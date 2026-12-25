@@ -32,6 +32,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use gobby_core::{
+    config::hook_inbox::BarrierTiming,
     durable_file::FileLock,
     family::{FamilyContext, lifecycle::HookError},
     hook_ledger::{EpochScope, Ledger, envelope_timestamp_ms_from_inbox_path},
@@ -43,6 +44,8 @@ use gobby_core::{
 use gobby_ingress::replay_decision::{ReplayRequest, decide_admitted_replay};
 use gobby_sessions::hook_rows::HookMutationScope;
 use serde_json::{Map, Value};
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     collections::{BTreeSet, HashSet},
     fs::{self, File},
@@ -52,14 +55,15 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use uuid::Uuid;
 
 /// Python `drain_restart_hook_inbox(timeout_seconds=5.0)`: the startup barrier's budget.
+#[cfg(test)]
 pub const BARRIER_BUDGET: Duration = Duration::from_secs(5);
 /// The barrier's absolute bound from its start, which no renewal passes. Python has none; a
 /// hard timeout only fences the residue, and the periodic pass reruns the barrier.
+#[cfg(test)]
 pub const BARRIER_HARD_LIMIT: Duration = Duration::from_secs(60);
 /// Marks a per-file error that Python lets propagate, from the ledger or an inbox file
 /// step: it ends the pass, so the barrier fails (record.md T-4). Any other per-file error
@@ -100,9 +104,6 @@ fn fault_text(path: &Path, error: &anyhow::Error) -> String {
         );
     format!("{name}: {kind}")
 }
-
-/// Python's barrier poll between passes.
-pub const BARRIER_POLL: Duration = Duration::from_millis(50);
 
 const SESSION_HEADER: &str = "X-Gobby-Session-Id";
 /// The provider's own session keys in a hook body, in Python `PROVIDER_SESSION_KEYS` order.
@@ -190,6 +191,7 @@ pub struct HubInboxDrain {
 }
 
 struct Core {
+    timing: BarrierTiming,
     pool: Arc<Pool>,
     /// The Gobby home whose `machine_id` names the hub, read at each pass.
     gobby_home: PathBuf,
@@ -254,8 +256,22 @@ impl HubInboxDrain {
         dispatch: Arc<dyn ReplayDispatch>,
         receipts: Arc<dyn ReceiptAck>,
     ) -> Self {
+        let timing =
+            BarrierTiming::resolve(|_| None).expect("valid hook barrier registry defaults");
+        Self::with_timing(pool, gobby_home, inbox, dispatch, receipts, timing)
+    }
+
+    pub(crate) fn with_timing(
+        pool: Arc<Pool>,
+        gobby_home: PathBuf,
+        inbox: PathBuf,
+        dispatch: Arc<dyn ReplayDispatch>,
+        receipts: Arc<dyn ReceiptAck>,
+        timing: BarrierTiming,
+    ) -> Self {
         Self {
             core: Arc::new(Core {
+                timing,
                 pool,
                 gobby_home,
                 ledger: Ledger::new(inbox.clone()),
@@ -269,6 +285,10 @@ impl HubInboxDrain {
                 armed: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub(crate) async fn stop_for_shutdown(&self) -> Result<(), HookError> {
+        self.stop(self.core.timing.hard_limit).await
     }
 }
 
@@ -779,9 +799,9 @@ impl NativeRecoveryStep for HubInboxDrain {
             self.core.armed.store(true, Ordering::Release);
             self.barrier(
                 input.restart_horizon_ms,
-                BARRIER_BUDGET,
-                BARRIER_HARD_LIMIT,
-                BARRIER_POLL,
+                self.core.timing.budget,
+                self.core.timing.hard_limit,
+                self.core.timing.poll,
             )
             .await
             .map(StepOutput::Drain)

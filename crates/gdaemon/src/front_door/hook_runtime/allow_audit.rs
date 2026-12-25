@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
+use gobby_core::config::hook_inbox::{AUDIT_INNER_KEY, DEFAULT_AUDIT_INNER, audit_inner_timeout};
 use gobby_core::route_family::BoxFut;
 use gobby_core::telemetry::Telemetry;
 use gobby_workflows::engine::allow_audit;
@@ -23,10 +24,8 @@ use tokio::sync::watch;
 /// The target the daemon routes to `rule-allow-audit.jsonl` (logging/classify.rs:24).
 const AUDIT_TARGET: &str = "gobby.rule_allow_audit";
 const QUEUE_CAPACITY_KEY: &str = "logging.allow_audit_queue_capacity";
-const SHUTDOWN_TIMEOUT_KEY: &str = "logging.allow_audit_shutdown_timeout_seconds";
 /// Python's defaults (config/logging.py:76-83).
 const DEFAULT_QUEUE_CAPACITY: usize = 8192;
-const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// The channel allocates its slots up front, so a configured capacity is capped here; Python's
 /// queue has no cap (recorded difference).
 const MAX_QUEUE_CAPACITY: usize = 1 << 20;
@@ -45,7 +44,7 @@ impl Default for AllowAuditSettings {
     fn default() -> Self {
         Self {
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
-            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            shutdown_timeout: DEFAULT_AUDIT_INNER,
         }
     }
 }
@@ -64,12 +63,7 @@ impl AllowAuditSettings {
                     capacity.min(MAX_QUEUE_CAPACITY)
                 })
             });
-        let shutdown_timeout = values
-            .get(SHUTDOWN_TIMEOUT_KEY)
-            .and_then(Value::as_f64)
-            .filter(|seconds| *seconds > 0.0)
-            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-            .unwrap_or(defaults.shutdown_timeout);
+        let shutdown_timeout = audit_inner_timeout(values.get(AUDIT_INNER_KEY));
         Self {
             queue_capacity,
             shutdown_timeout,

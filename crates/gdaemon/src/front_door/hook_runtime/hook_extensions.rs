@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::config::hook_inbox::{AUDIT_MARGIN_KEY, BarrierTiming, audit_drain_bound};
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -25,7 +26,7 @@ use super::super::hook_execution::{
     HookExecution, RulePass, claude_projects_root, grok_sessions_root, receipt_store,
     session_codex_observations,
 };
-use super::allow_audit::AllowAuditCounts;
+use super::allow_audit::{AllowAuditCounts, AllowAuditSettings};
 use super::command_effects::command_host;
 use super::gateway_slot::GatewaySlot;
 use super::observer_host::ObserverHost;
@@ -70,6 +71,8 @@ pub struct HookDoor {
     /// The bound execution. Dropping the `HookDoor` drops it, and the port answers 503 again.
     bound: OnceLock<Arc<HookExecution>>,
     lifecycle: HookFlipLifecycle,
+    native_refused: bool,
+    pub(crate) audit_bound: Option<Duration>,
     failure_writer: Option<Arc<super::pre_dispatch_failure::FailureWriter>>,
 }
 
@@ -91,6 +94,9 @@ impl HookDoor {
 
     /// Fills the adapter execution port from the final family context. The first fill stays.
     pub fn bind(&self, context: &FamilyContext) {
+        if self.native_refused {
+            return;
+        }
         let bound = self
             .bound
             .get_or_init(|| Arc::new(HookExecution::new(context.clone())));
@@ -104,9 +110,7 @@ impl HookDoor {
     pub async fn shutdown(&self, bound: Duration) -> AllowAuditCounts {
         let counts = self.shutdown_audit(bound).await;
         if let Some(drain) = self.lifecycle.drain()
-            && let Err(error) = drain
-                .stop(crate::hook_inbox_drain::BARRIER_HARD_LIMIT)
-                .await
+            && let Err(error) = drain.stop_for_shutdown().await
         {
             tracing::error!(target: "gobby.hooks", ?error, "hook inbox drain did not stop");
         }
@@ -203,6 +207,22 @@ pub(crate) async fn hook_extensions_for_backend(
         tools,
         coordinator,
     } = inputs;
+    let (audit, audit_bound, timing) = {
+        let epoch = observer.config.borrow();
+        let values = &epoch.active_values;
+        let audit = AllowAuditSettings::from_values(values);
+        let audit_bound = audit_drain_bound(audit.shutdown_timeout, values.get(AUDIT_MARGIN_KEY))
+            .inspect_err(|error| tracing::error!(target: "gobby.hooks", %error, "hook audit drain timing is invalid"))
+            .ok();
+        let timing = (backend == RouteBackend::Native).then(|| {
+            BarrierTiming::resolve(|key| values.get(key).cloned())
+                .inspect_err(|error| tracing::error!(target: "gobby.hooks", %error, "native hook door stays unbound"))
+                .ok()
+        }).flatten();
+        (audit, audit_bound, timing)
+    };
+    let native_refused =
+        backend == RouteBackend::Native && (timing.is_none() || audit_bound.is_none());
     let user_home = user_home.as_deref();
     extensions.insert(receipt_store(Arc::clone(&pool)));
     extensions.insert(grok_sessions_root(user_home));
@@ -253,44 +273,53 @@ pub(crate) async fn hook_extensions_for_backend(
             activation,
         },
         commands,
+        audit,
     );
     // One admission table for the live hooks, the replayed ones and the gateway's rule pass.
     let admission = Arc::clone(&passes.admission);
-    extensions.insert(Door::new(Arc::clone(&admission)));
-    // Serve published the slot when hooks resolve Native; the gateway answers through it.
-    let failure_writer = extensions.get::<GatewaySlot>().and_then(|gateway| {
-        passes.bind_gateway(&gateway);
-        gateway.failure_writer.get().cloned()
-    });
-    extensions.insert(RulePass {
-        driver: Arc::clone(&passes.hook.driver),
-        tools: Arc::clone(&passes.hook.tools),
-        activation: Arc::clone(&passes.hook.activation),
-    });
+    let mut failure_writer = None;
+    if !native_refused {
+        extensions.insert(Door::new(Arc::clone(&admission)));
+        // Serve published the slot when hooks resolve Native; the gateway answers through it.
+        failure_writer = extensions.get::<GatewaySlot>().and_then(|gateway| {
+            passes.bind_gateway(&gateway);
+            gateway.failure_writer.get().cloned()
+        });
+        extensions.insert(RulePass {
+            driver: Arc::clone(&passes.hook.driver),
+            tools: Arc::clone(&passes.hook.tools),
+            activation: Arc::clone(&passes.hook.activation),
+        });
+    }
     let slot = Arc::new(OnceLock::new());
     extensions.insert(AdapterExecutionPort(Arc::new(AdapterExecutionSlot(
         Arc::clone(&slot),
     ))));
-    let lifecycle = HookFlipLifecycle::new(backend, passes, || {
-        let inbox = home.join("hooks/inbox");
-        let replay = Arc::new(InboxReplay::new(
-            Arc::clone(&pool),
-            admission,
-            inbox.clone(),
-            Arc::clone(&slot),
-        ));
-        let dispatch = Arc::new(AdmittedDispatch::new(
-            Arc::clone(&pool),
-            home.clone(),
-            replay,
-        ));
-        let receipts = Arc::new(HubReceiptAck::new(Arc::clone(&pool)));
-        HubInboxDrain::new(pool, home, inbox, dispatch, receipts)
-    });
+    let drain = timing
+        .filter(|_| !native_refused && !cfg!(windows))
+        .map(|timing| {
+            let inbox = home.join("hooks/inbox");
+            let replay = Arc::new(InboxReplay::new(
+                Arc::clone(&pool),
+                admission,
+                inbox.clone(),
+                Arc::clone(&slot),
+                timing.budget,
+            ));
+            let dispatch = Arc::new(AdmittedDispatch::new(
+                Arc::clone(&pool),
+                home.clone(),
+                replay,
+            ));
+            let receipts = Arc::new(HubReceiptAck::new(Arc::clone(&pool)));
+            HubInboxDrain::with_timing(pool, home, inbox, dispatch, receipts, timing)
+        });
     HookDoor {
         slot,
         bound: OnceLock::new(),
-        lifecycle,
+        lifecycle: HookFlipLifecycle::with_drain(passes, drain),
+        native_refused,
+        audit_bound,
         failure_writer,
     }
 }

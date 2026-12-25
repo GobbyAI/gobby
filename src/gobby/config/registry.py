@@ -616,6 +616,10 @@ _RESTART_PATHS = frozenset(
         "mcp_allowed_hosts",
         "test_mode",
         "memory.backend",
+        "hooks.hook_inbox_barrier_budget_seconds",
+        "hooks.hook_inbox_barrier_hard_limit_seconds",
+        "hooks.hook_inbox_barrier_poll_ms",
+        "logging.allow_audit_drain_margin_seconds",
     }
 )
 _RESTART_PREFIXES = (

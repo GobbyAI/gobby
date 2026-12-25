@@ -26,6 +26,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[cfg(unix)]
+use crate::hook_handlers::test_support::with_hook_database_on;
 use crate::{
     front_door::hook_execution::replay::InboxReplay,
     hook_flip_lifecycle::AdmittedDispatch,
@@ -33,8 +35,6 @@ use crate::{
     hook_inbox_drain::{CheckedSession, DispatchOutcome, ReplayBinding, ReplayDispatch},
     hook_receipt_ack::HubReceiptAck,
 };
-#[cfg(unix)]
-use crate::{hook_handlers::test_support::with_hook_database_on, hook_inbox_drain::BARRIER_BUDGET};
 
 const HUB: Uuid = Uuid::from_u128(1);
 // The baseline seeds projects 0, 1, 2 and 0x060887 into every migrated database.
@@ -602,6 +602,7 @@ impl Fixture {
             Arc::new(SessionAdmission::default()),
             self.inbox.clone(),
             Arc::default(),
+            BARRIER_BUDGET,
         )
     }
 }

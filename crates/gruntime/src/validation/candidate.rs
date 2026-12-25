@@ -6,6 +6,9 @@ use std::sync::LazyLock;
 
 use gobby_core::agent_build::{AGENT_BUILD_ROOT_KEY, validate_build_root};
 use gobby_core::config::embedding_keys;
+use gobby_core::config::hook_inbox::{
+    AUDIT_INNER_KEY, AUDIT_MARGIN_KEY, BarrierTiming, audit_drain_bound, audit_inner_timeout,
+};
 use regex::Regex;
 
 use super::interpret::{self, Refusal};
@@ -405,7 +408,27 @@ fn validate_candidate_in(
         AssemblyError::Ambiguous(message) => ambiguous(patch, &message),
     })?;
     match validate_tree(registry, &tree) {
-        Ok(_) => Ok(accepted),
+        Ok(_) => {
+            let lookup = |key: &str| {
+                overrides
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| match value {
+                        Json::Int(digits) => {
+                            serde_json::from_str(digits).unwrap_or(serde_json::Value::Null)
+                        }
+                        Json::Float(value) => serde_json::Value::from(*value),
+                        _ => serde_json::Value::Null,
+                    })
+            };
+            BarrierTiming::resolve(lookup).map_err(|message| ambiguous(patch, &message))?;
+            audit_drain_bound(
+                audit_inner_timeout(lookup(AUDIT_INNER_KEY).as_ref()),
+                lookup(AUDIT_MARGIN_KEY).as_ref(),
+            )
+            .map_err(|message| ambiguous(patch, &message))?;
+            Ok(accepted)
+        }
         Err(Refusal::Invalid(errors)) => Err(refused_tree(registry, patch, &errors)?),
         Err(Refusal::Unported(functions)) => Err(CandidateError::Internal(
             TreeError::Unported(join(functions)).to_string(),

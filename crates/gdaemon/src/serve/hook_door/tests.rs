@@ -1,7 +1,7 @@
 use std::fs::{self, FileTimes};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::family::lifecycle::SpawnKind;
@@ -28,7 +28,7 @@ use crate::front_door::hook_runtime::hook_extensions::{
 use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter, admit};
 use crate::hook_handlers::test_support::with_hook_database;
 use crate::hook_inbox_drain::periodic::trace_pass;
-use crate::hook_inbox_drain::{DispatchOutcome, ReplayBinding};
+use crate::hook_inbox_drain::{BARRIER_BUDGET, BARRIER_HARD_LIMIT, DispatchOutcome, ReplayBinding};
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
 
@@ -377,6 +377,7 @@ impl PeriodicInboxFixture {
             Arc::new(SessionAdmission::default()),
             self.inbox.clone(),
             Arc::default(),
+            BARRIER_BUDGET,
         )
     }
 
@@ -1134,7 +1135,7 @@ async fn proxy_hook_door_builds_no_drain() {
     .await;
 
     assert!(door.inbox_drain().is_none(), "Proxy has no inbox drain");
-    door.shutdown(AUDIT_DRAIN_BOUND).await;
+    door.shutdown(Duration::from_secs(5)).await;
 }
 
 /// A stopped runtime drops the spawned shutdown unrun, with the door still inside it. Without

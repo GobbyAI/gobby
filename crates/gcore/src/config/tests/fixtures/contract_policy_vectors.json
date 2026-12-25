@@ -2185,6 +2185,30 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.hook_inbox_barrier_budget_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.hook_inbox_barrier_hard_limit_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.hook_inbox_barrier_poll_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,
@@ -2349,6 +2373,14 @@
       "export": "plain",
       "identityField": null,
       "key": "knowledge_graph_queue.max_deterministic_attempts",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "logging.allow_audit_drain_margin_seconds",
       "public": "plain",
       "removed": false
     },

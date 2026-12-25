@@ -7,6 +7,7 @@
 pub mod context_delivery;
 mod daemon_source;
 mod effective_value;
+pub mod hook_inbox;
 mod machine_config;
 pub mod plan_file_limit;
 pub mod regex_cap;

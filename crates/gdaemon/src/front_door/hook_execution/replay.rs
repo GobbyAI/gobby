@@ -35,7 +35,7 @@ use super::run_session::refuse_session;
 use super::session_claim::settles;
 use super::{HookExecution, PassBinding, Passed, SweepMode, failed_pass, unavailable};
 use crate::hook_inbox_drain::{
-    BARRIER_BUDGET, DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
+    DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
 };
 
 pub(crate) type ExecutionSlot = Arc<OnceLock<Weak<HookExecution>>>;
@@ -88,8 +88,7 @@ pub(crate) struct InboxReplay {
     ledger: Ledger,
     pool: Arc<Pool>,
     execution: ExecutionSlot,
-    #[cfg(test)]
-    test_budget: std::time::Duration,
+    budget: std::time::Duration,
 }
 
 impl InboxReplay {
@@ -98,20 +97,20 @@ impl InboxReplay {
         admission: Arc<SessionAdmission>,
         inbox: PathBuf,
         execution: ExecutionSlot,
+        budget: std::time::Duration,
     ) -> Self {
         Self {
             door: Door::new(admission),
             ledger: Ledger::new(inbox),
             pool,
             execution,
-            #[cfg(test)]
-            test_budget: BARRIER_BUDGET,
+            budget,
         }
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn with_test_budget(mut self, budget: std::time::Duration) -> Self {
-        self.test_budget = budget;
+        self.budget = budget;
         self
     }
 
@@ -139,10 +138,7 @@ impl InboxReplay {
                     envelope,
                     hub: binding.hub_machine,
                     session: binding.session.map(|session| session.id),
-                    #[cfg(not(test))]
-                    timeout: BARRIER_BUDGET,
-                    #[cfg(test)]
-                    timeout: self.test_budget,
+                    timeout: self.budget,
                 },
                 move |delivery| {
                     Box::pin(async move {

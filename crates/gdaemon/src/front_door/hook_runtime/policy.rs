@@ -229,7 +229,8 @@ impl RulePasses {
 /// them and the rule config from the observer host's config epoch. Build them once: the
 /// driver orders each session's passes.
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
-    rule_pass_with_commands(pool, hub, seams, None)
+    let audit = AllowAuditSettings::from_values(&seams.observer_host.config.borrow().active_values);
+    rule_pass_with_commands(pool, hub, seams, None, audit)
 }
 
 pub(super) fn rule_pass_with_commands(
@@ -237,6 +238,7 @@ pub(super) fn rule_pass_with_commands(
     hub: Uuid,
     seams: PolicySeams,
     commands: Option<Arc<dyn RunCommandHost>>,
+    audit: AllowAuditSettings,
 ) -> RulePasses {
     let PolicySeams {
         hub_paths,
@@ -264,9 +266,7 @@ pub(super) fn rule_pass_with_commands(
     let config = observer_host.config.clone();
     let archive_dir = observer_host.archive_dir.clone();
     let user_home = observer_host.user_home.clone();
-    let allow_audit = AllowAudit::configured(AllowAuditSettings::from_values(
-        &config.borrow().active_values,
-    ));
+    let allow_audit = AllowAudit::configured(audit);
     let observer_reads = ComposedObserverReads::new(Arc::clone(&pool), hub, observer_host);
     let lifecycle = NativeLifecycle::new(
         Arc::new(NativeObservers::new(Arc::new(observer_reads))),

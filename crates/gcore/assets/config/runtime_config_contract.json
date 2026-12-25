@@ -3565,6 +3565,42 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 5.0,
+      "description": "Seconds the native hook inbox barrier waits without progress.",
+      "key": "hooks.hook_inbox_barrier_budget_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 60.0,
+      "description": "Maximum seconds the native hook inbox barrier waits even with progress.",
+      "key": "hooks.hook_inbox_barrier_hard_limit_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 50,
+      "description": "Milliseconds between native hook inbox barrier polls.",
+      "key": "hooks.hook_inbox_barrier_poll_ms",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": 30,
@@ -3832,6 +3868,18 @@
       "key": "knowledge_graph_queue.max_deterministic_attempts",
       "machineExport": false,
       "namespace": "knowledge_graph_queue",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 3,
+      "description": "Extra seconds native shutdown waits beyond the rule allow audit deadline.",
+      "key": "logging.allow_audit_drain_margin_seconds",
+      "machineExport": false,
+      "namespace": "logging",
       "secrecy": "none",
       "type": "integer",
       "visibility": "public"

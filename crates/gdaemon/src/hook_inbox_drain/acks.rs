@@ -10,10 +10,7 @@
 //! process because a backend or cut change takes a restart today. A cut that can deactivate at
 //! runtime must disarm the drain when it does.
 
-use super::{
-    BARRIER_BUDGET, BARRIER_POLL, Core, Hub, HubInboxDrain, PassFault, Shape, fault_text, ordinary,
-    shape,
-};
+use super::{Core, Hub, HubInboxDrain, PassFault, Shape, fault_text, ordinary, shape};
 use crate::hook_spool::{prepare_drain, read_bytes};
 use anyhow::Context;
 use gobby_core::{durable_file::FileLock, family::lifecycle::HookError};
@@ -32,7 +29,7 @@ const BUDGET_EXPIRED: &str =
 /// How long a settlement waits for the drain lock a pass holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AckWait {
-    /// A live delivery: retries the lock every `BARRIER_POLL` until `BARRIER_BUDGET`, then
+    /// A live delivery: retries the lock at the configured poll interval until the budget, then
     /// settles nothing and leaves the receipts for the next pass.
     Live,
     /// A replay, which runs inside a pass: one try, so it never waits on its own pass.
@@ -78,10 +75,10 @@ impl HubInboxDrain {
 }
 
 impl Core {
-    /// The drain lock: one try for a replay; for a live delivery, a try every `BARRIER_POLL`
-    /// until `BARRIER_BUDGET` has passed. None when a pass still holds it.
+    /// The drain lock: one try for a replay; for a live delivery, poll until the budget
+    /// has passed. None when a pass still holds it.
     async fn ack_lock(&self, wait: AckWait) -> Result<Option<FileLock>, HookError> {
-        let deadline = Instant::now() + BARRIER_BUDGET;
+        let deadline = Instant::now() + self.timing.budget;
         loop {
             let inbox = self.inbox.clone();
             let lock = tokio::task::spawn_blocking(move || prepare_drain(&inbox))
@@ -95,7 +92,7 @@ impl Core {
             if now >= deadline {
                 return Ok(None);
             }
-            tokio::time::sleep(BARRIER_POLL.min(deadline - now)).await;
+            tokio::time::sleep(self.timing.poll.min(deadline - now)).await;
         }
     }
 
