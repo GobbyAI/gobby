@@ -42,6 +42,7 @@ pub(in crate::attestations) struct FixturePolicy {
     pub(in crate::attestations) erring: bool,
     /// The task scope every evidence grant declares; null declares none.
     pub(in crate::attestations) scope: Value,
+    pub(in crate::attestations) claim_recipient: Option<&'static str>,
     pub(in crate::attestations) requests: Mutex<Vec<(Value, Vec<Value>)>>,
     pub(in crate::attestations) judged: Mutex<Vec<Value>>,
 }
@@ -53,6 +54,16 @@ impl FixturePolicy {
 }
 
 impl AdmissionPolicy for FixturePolicy {
+    fn claim_handoff(
+        &self,
+        _definition: &Value,
+        _rules: &[Value],
+        _task: &Value,
+        _evidence: &Evidence<'_>,
+    ) -> Result<Option<String>, PolicyError> {
+        Ok(self.claim_recipient.map(str::to_owned))
+    }
+
     fn definition_capabilities(&self, definition: &Value) -> Option<Vec<String>> {
         self.judged
             .lock()

@@ -420,6 +420,25 @@ fn append_refuses_a_missing_task() -> Result<()> {
 }
 
 #[test]
+fn a_failed_claim_handoff_leaves_no_new_evidence_or_task_update() -> Result<()> {
+    with_authors(async |client, pool| {
+        let task: Uuid = ROOT.parse()?;
+        let before = task_updated_at(&client, task).await?;
+        let policy = FixturePolicy {
+            claim_recipient: Some("fixture-recipient-without-an-active-run"),
+            ..FixturePolicy::default()
+        };
+        let evidence = submission(json!({"checked": true}), Some("fixture-stage"))?;
+        let outcome = super::record_attestation(&pool, &policy, AUTHOR_SESSION, ROOT, evidence).await;
+
+        assert!(matches!(outcome, Err(super::AttestationRefusal::Refused(_))));
+        assert!(crate::detail::attestations(&client, ROOT).await?.is_empty());
+        assert_eq!(task_updated_at(&client, task).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
 fn append_serializes_on_the_task_row_lock() -> Result<()> {
     with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
