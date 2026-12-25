@@ -37,6 +37,8 @@ const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
+#[path = "mcp_gw2_native_task_reads.rs"]
+mod native_task_reads;
 
 /// A harness on the native mount with [`GET_TASK`] and [`GET_FILES`] compiled Native.
 fn native_harness() -> GatewayHarness {
@@ -243,6 +245,121 @@ fn assert_read((status, answer): &(u16, Value)) {
         text.contains(TASK) && !text.contains(OTHER_TASK),
         "the call read the agents' project's task: {shown}"
     );
+}
+
+#[test]
+fn a_full_task_read_offloads_the_complete_native_reply() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let mut body = call_body(TASKS, GET_TASK, TASK_REF);
+    body["arguments"]["brief"] = json!(false);
+
+    let start = before(&harness);
+    let (status, answer) = post(&harness, CALL_PATH, &agent.headers(), &body);
+    assert_eq!((status, &answer["success"]), (200, &json!(true)));
+    assert_eq!(answer["result"]["offloaded"], true);
+    let result_id = answer["result"]["result_id"]
+        .as_str()
+        .expect("the gateway returned the stored result identifier");
+    let rows = harness.query(
+        "SELECT content, total_chars, stored_chars FROM tool_results
+         WHERE id::text = $1 AND project_id::text = $2 AND session_id::text = $3
+           AND server_name = $4 AND tool_name = $5",
+        &[
+            &result_id,
+            &SEED_PROJECT_ID,
+            &agent.session_id,
+            &TASKS,
+            &GET_TASK,
+        ],
+    );
+    assert_eq!(rows.len(), 1);
+    let content: String = rows[0].get(0);
+    let total: i64 = rows[0].get(1);
+    let stored: i32 = rows[0].get(2);
+    assert_eq!(total, i64::from(stored));
+    let task: Value =
+        serde_json::from_str(&content).expect("stored result is a complete JSON task");
+    assert_eq!(task["id"], TASK);
+    assert_eq!(task["description"], "stored-row ".repeat(2_000));
+    assert_eq!(
+        task["dependencies"],
+        json!({"blocked_by": [], "blocking": []})
+    );
+    assert_eq!(task["attestations"], json!([]));
+    assert_eq!(task["receipts"], json!([]));
+    assert_did(
+        &harness,
+        &start,
+        &admitted(),
+        &[run(GET_TASK, &agent.session_id)],
+        "the full task read",
+    );
+
+    // Python admits a task write from a session whose definition is active.
+    const WRITER: &str = "fixture-task-writer";
+    harness.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, $3::text::jsonb, true)",
+        &[
+            &SEED_PROJECT_ID,
+            &WRITER,
+            &json!({"capabilities": [], "surfaces": [], "workflows": {"rule_selectors": {}}})
+                .to_string(),
+        ],
+    );
+    harness.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)
+         ON CONFLICT (session_id) DO UPDATE
+         SET variables = session_variables.variables || EXCLUDED.variables",
+        &[
+            &agent.session_id,
+            &json!({"_agent_type": WRITER}).to_string(),
+        ],
+    );
+    let python_writes = || {
+        let log = harness.backend_log();
+        log.iter()
+            .filter(|record| {
+                record["event"] == "internal_call" && record["tool_name"] == "update_task"
+            })
+            .count()
+    };
+    assert_eq!(python_writes(), 0);
+    let python_before = python_runs(&harness);
+    let (status, updated) = post(
+        &harness,
+        CALL_PATH,
+        &agent.headers(),
+        &json!({
+            "server_name": TASKS,
+            "tool_name": "update_task",
+            "arguments": {"task_id": TASK, "title": "Updated by the Python Tasks tool"},
+        }),
+    );
+    assert_eq!(
+        (status, &updated["success"]),
+        (200, &json!(true)),
+        "{updated}"
+    );
+    assert_eq!(python_writes(), 1, "Python ran the write");
+    let (status, answer) = post(&harness, CALL_PATH, &agent.headers(), &body);
+    assert_eq!((status, &answer["success"]), (200, &json!(true)));
+    let fresh_id = answer["result"]["result_id"]
+        .as_str()
+        .expect("the next read returned a stored result identifier");
+    assert_ne!(fresh_id, result_id);
+    let rows = harness.query(
+        "SELECT content FROM tool_results WHERE id::text = $1",
+        &[&fresh_id],
+    );
+    let content: String = rows[0].get(0);
+    let fresh: Value = serde_json::from_str(&content).expect("the fresh task is complete JSON");
+    assert_eq!(fresh["title"], "Updated by the Python Tasks tool");
+    assert_eq!(python_runs(&harness), python_before, "Python ran a read");
+    harness.teardown();
 }
 
 /// Asserts that a [`GET_FILES`] call answered [`TASK`]'s one file.

@@ -34,6 +34,7 @@ use gobby_core::{
     postgres_pool::{Pool, PoolSettings},
     route_family::BoxFut,
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::graph::{
     GraphQueue, MaintenanceCoordination, maintenance_queue_fixture, maintenance_tool_fixture,
@@ -63,6 +64,9 @@ const REBUILD: &str = "/api/memories/graph/rebuild";
 const STATUS: &str = "/api/memories/graph/rebuild/status";
 const CLEAR: &str = "/api/memories/graph/clear";
 const RECONCILE: &str = "/api/memories/reconcile";
+const DEPLOYMENT: &str = "
+    INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+    VALUES ('graph-write-fixture', 1, 'fixture');";
 const BUDGET: Duration = Duration::from_secs(10);
 const SYNTHETIC: &str = include_str!("fixtures/mem2/graph_writes.json");
 const EMPTY_REBUILD: &str =
@@ -299,7 +303,7 @@ impl Fixture {
             let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
                 .expect("connect to the isolated test hub");
             let identity = schema_identity();
-            start_migrated_run_database(
+            let database = start_migrated_run_database(
                 &guard,
                 identity.runner_protocol_version,
                 &identity.root_hash,
@@ -309,7 +313,12 @@ impl Fixture {
                     Ok(())
                 },
             )
-            .expect("clone migrated database for graph writes")
+            .expect("clone migrated database for graph writes");
+            connect_readwrite_without_grant(database.url())
+                .expect("connect to the isolated database")
+                .batch_execute(DEPLOYMENT)
+                .expect("seed the current deployment");
+            database
         })
         .await
         .expect("join database fixture");
@@ -322,7 +331,8 @@ impl Fixture {
                     acquire_timeout: Duration::from_secs(2),
                 },
             )
-            .expect("build isolated memory pool"),
+            .expect("build isolated memory pool")
+            .with_fence(WriteFence::new("graph-write-fixture", 1)),
         );
         let host = std::env::var("GOBBY_TEST_FALKOR_HOST").expect("set the isolated graph host");
         let port = std::env::var("GOBBY_TEST_FALKOR_PORT")

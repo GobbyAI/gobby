@@ -16,6 +16,7 @@ use gobby_ai::config::{AiConfigSnapshot, SecretSource};
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
+use gobby_ai::providers::endpoint_rows::EndpointRows;
 use gobby_ai::{AiFamily, AiState};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::{
@@ -27,7 +28,7 @@ use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 const FIRST: &str = "synthetic-first";
 const SECOND: &str = "synthetic-second";
@@ -224,6 +225,7 @@ fn snapshot(revision: i64, values: &Map<String, Value>) -> Arc<AiConfigSnapshot>
 
 struct Fixture {
     family: &'static dyn RouteFamily<()>,
+    rows: EndpointRows,
     ctx: FamilyContext,
     snapshots: watch::Sender<Option<Arc<AiConfigSnapshot>>>,
 }
@@ -233,8 +235,10 @@ impl Fixture {
     fn new(host: Arc<Host>, values: &Map<String, Value>) -> Self {
         let (snapshots, config) = watch::channel(Some(snapshot(1, values)));
         let state = AiState::new(config, Arc::new(NoSecrets), host);
+        let family = AiFamily::new(state);
         Self {
-            family: Box::leak(Box::new(AiFamily::new(state))),
+            rows: family.endpoint_rows(),
+            family: Box::leak(Box::new(family)),
             ctx: FamilyContext::unconfigured(),
             snapshots,
         }
@@ -261,6 +265,35 @@ impl Fixture {
         )
         .await;
         assert!(failures.is_empty(), "native teardown succeeds");
+    }
+
+    /// The cached rows as [name, healthy, served model, error].
+    fn cached(&self) -> Vec<Value> {
+        self.rows
+            .snapshot()
+            .iter()
+            .map(|row| {
+                let row = serde_json::to_value(row).expect("a row serializes");
+                json!([
+                    row["name"],
+                    row["healthy"],
+                    row["served_model"],
+                    row["error"]
+                ])
+            })
+            .collect()
+    }
+
+    /// Wait within `WAIT` for the cached rows to equal `expected`, and return the last read.
+    async fn cached_become(&self, expected: &[Value]) -> Vec<Value> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let rows = self.cached();
+            if rows == expected || Instant::now() >= deadline {
+                return rows;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Publish `values` as the daemon does: the AI snapshot first, then the epoch move.
@@ -362,6 +395,62 @@ async fn the_composed_owner_follows_epochs_and_endpoint_binding_identity() {
             Seen::catalog(FIRST, Binding::B),
             Seen::catalog(SECOND, Binding::B),
         ]
+    );
+    fixture.deactivate().await;
+}
+
+fn healthy(name: &str) -> Value {
+    json!([name, true, MODEL, null])
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_rows_follow_the_native_owner() {
+    let (host, _requests) = Host::new(false);
+    let fixture = Fixture::new(host, &values(KEY_A, EMBED_A, &[(FIRST, FIRST_BASE)]));
+    for backend in [RouteBackend::Proxy, RouteBackend::Compare] {
+        fixture.activate(backend).await;
+        assert!(fixture.cached().is_empty(), "a dormant family has no rows");
+    }
+
+    fixture.activate(RouteBackend::Native).await;
+    let expected = [healthy(FIRST)];
+    assert_eq!(
+        fixture.cached_become(&expected).await,
+        expected,
+        "Native activation publishes the owner's rows"
+    );
+
+    let both = [(FIRST, FIRST_BASE), (SECOND, SECOND_BASE)];
+    fixture.publish(2, &values(KEY_A, EMBED_A, &both)).await;
+    let expected = [healthy(FIRST), healthy(SECOND)];
+    assert_eq!(
+        fixture.cached_become(&expected).await,
+        expected,
+        "a configuration epoch refreshes the rows before the interval"
+    );
+
+    fixture.deactivate().await;
+    assert!(fixture.cached().is_empty(), "a stopped owner has no rows");
+
+    fixture.activate(RouteBackend::Native).await;
+    assert_eq!(
+        fixture.cached_become(&expected).await,
+        expected,
+        "the handle follows the next owner"
+    );
+    fixture.deactivate().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_rows_report_a_pending_first_probe() {
+    let (host, mut requests) = Host::new(true);
+    let fixture = Fixture::new(host, &values(KEY_A, EMBED_A, &[(FIRST, FIRST_BASE)]));
+    fixture.activate(RouteBackend::Native).await;
+    next(&mut requests, "Native activation starts a probe").await;
+    assert_eq!(
+        fixture.cached(),
+        [json!([FIRST, false, null, "probe pending"])],
+        "the held probe's endpoint is listed as pending"
     );
     fixture.deactivate().await;
 }

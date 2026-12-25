@@ -259,21 +259,27 @@ pub async fn transition_run_sessions_in(
         .map_err(DomainError::internal)
 }
 
-/// Expire one live session of a finished run inside the caller's transaction, as
-/// [`transition_run_sessions_in`] does, keeping the database's own error.
+/// The session state observed when a finished run's live sessions were selected.
+pub struct RunSessionSnapshot {
+    pub id: Uuid,
+    pub status: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Expire one live session of a finished run only if it still matches the selection.
 pub async fn expire_run_session_in(
     tx: &Transaction<'_>,
     run_id: Uuid,
-    session_id: Uuid,
+    session: &RunSessionSnapshot,
     sink: StatusSink,
 ) -> Result<u64, TransactionError> {
-    run_sessions_in(tx, run_id, Some(session_id), "expired", sink).await
+    run_sessions_in(tx, run_id, Some(session), "expired", sink).await
 }
 
 async fn run_sessions_in(
     tx: &Transaction<'_>,
     run_id: Uuid,
-    only: Option<Uuid>,
+    only: Option<&RunSessionSnapshot>,
     status: &'static str,
     sink: StatusSink,
 ) -> Result<u64, TransactionError> {
@@ -282,7 +288,7 @@ async fn run_sessions_in(
         "WITH locked AS (
              {SELECT_SESSIONS}
              WHERE s.agent_run_id = $1 AND s.status = ANY($2)
-               AND ($5::uuid IS NULL OR s.id = $5)
+               AND ($5::uuid IS NULL OR (s.id = $5 AND s.status = $6 AND s.updated_at = $7))
                AND ($3::text <> 'idle' OR s.status NOT IN ('paused', 'interrupted'))
              ORDER BY s.id FOR UPDATE OF s
          ), updated AS (
@@ -295,7 +301,15 @@ async fn run_sessions_in(
     let previous: Vec<SessionRow> = tx
         .query_as(
             &statement,
-            &[&run_id, &LIVE_STATUSES.as_slice(), &status, &now, &only],
+            &[
+                &run_id,
+                &LIVE_STATUSES.as_slice(),
+                &status,
+                &now,
+                &only.map(|session| session.id),
+                &only.map(|session| session.status.as_str()),
+                &only.map(|session| session.updated_at),
+            ],
         )
         .await?;
     let count = previous.len() as u64;

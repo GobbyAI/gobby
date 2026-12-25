@@ -1,15 +1,19 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use gobby_core::falkor::GraphClient;
+use gobby_core::{
+    falkor::GraphClient,
+    postgres_pool::{FenceCapture, Pool},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{GraphClearMode, Maintenance};
+use super::{GraphClearMode, Maintenance, orphans};
 use crate::{
     config::GraphRead,
     graph::GraphQueryError,
     search::{open_graph, run_cypher},
     store::{Result, StoreError},
+    write::projection::mark_recreated,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -22,70 +26,41 @@ impl Maintenance {
         ids: &BTreeSet<String>,
         dry_run: bool,
         report: &mut Value,
-    ) {
+    ) -> Result<()> {
         let Some(config) = self.store.settings().graph_store() else {
-            return;
+            return Ok(());
         };
         let guard = if dry_run {
             None
         } else {
             Some(Arc::clone(&self.graph_exclusion).lock_owned().await)
         };
+        let pool = self.store.shared_pool();
         let ids = ids.clone();
-        match query(config, move |client| {
-            // A cancelled waiter does not stop the blocking graph sweep.
+        // A cancelled waiter does not stop the sweep, which holds the exclusion until it ends.
+        let swept = tokio::spawn(FenceCapture::carry(async move {
             let _guard = guard;
-            let rows = run_cypher(
-                client,
-                "MATCH (m:Memory) RETURN DISTINCT m.memory_id AS id",
-                &json!({}),
-                None,
-            )?;
-            let total = rows.len();
-            let orphaned: Vec<_> = rows
-                .iter()
-                .filter_map(|row| row["id"].as_str())
-                .filter(|id| !ids.contains(*id))
-                .collect();
-            let mut deleted = 0;
-            let mut entities = 0;
-            if !dry_run && !orphaned.is_empty() {
-                for batch in orphaned.chunks(PAGE) {
-                    deleted += count(
-                        client,
-                        "MATCH (m:Memory) WHERE m.memory_id IN $ids
-                         WITH collect(m) AS nodes, count(m) AS total
-                         UNWIND nodes AS m DETACH DELETE m RETURN total",
-                        &json!({"ids": batch}),
-                    )?;
-                }
-                entities = count(
-                    client,
-                    "MATCH (e:_Entity) WHERE NOT (e)-[:MENTIONED_IN]->(:Memory)
-                     AND NOT (e)-[:RELATES_TO_CODE]->(:CodeSymbol)
-                     WITH collect(e) AS nodes, count(e) AS total
-                     UNWIND nodes AS e DETACH DELETE e RETURN total",
-                    &json!({}),
-                )?;
-            }
-            Ok((total, orphaned.len(), deleted, entities))
-        })
+            sweep(&pool, &config, &ids, dry_run).await
+        }))
         .await
-        {
-            Ok((total, orphaned, deleted, entities)) => {
-                report["total"] = json!(total);
-                report["orphan_memories_found"] = json!(orphaned);
-                report["orphan_memories_deleted"] = json!(deleted);
-                report["orphan_entities_deleted"] = json!(entities);
+        .unwrap_or(Err(GRAPH_ERROR));
+        match swept {
+            Ok(swept) => {
+                report["total"] = json!(swept.total);
+                report["orphan_memories_found"] = json!(swept.orphaned);
+                report["orphan_memories_deleted"] = json!(swept.deleted);
+                report["orphan_entities_deleted"] = json!(swept.entities);
                 if !dry_run {
-                    report["errors"] = json!(orphaned.saturating_sub(deleted));
+                    report["errors"] = json!(swept.orphaned.saturating_sub(swept.deleted));
                 }
             }
-            Err(error) => {
-                log::warn!("Memory graph reconciliation failed: {error}");
+            Err(error @ StoreError::Transaction(_)) => return Err(error),
+            Err(_) => {
+                log::warn!("Memory graph reconciliation failed");
                 report["error"] = json!("Graph reconciliation failed");
             }
         }
+        Ok(())
     }
 
     pub(super) async fn clear_graph(
@@ -118,8 +93,8 @@ impl Maintenance {
             Ok(json!({"memories_deleted": memories, "entities_deleted": entities}))
         }).await;
         let result = match (result, mode) {
-            (Err(error), GraphClearMode::BestEffort) => {
-                log::warn!("Memory graph clear failed: {error}");
+            (Err(_), GraphClearMode::BestEffort) => {
+                log::warn!("Memory graph clear failed");
                 json!({"memories_deleted": 0, "entities_deleted": 0})
             }
             (result, _) => result?,
@@ -133,6 +108,81 @@ impl Maintenance {
         report["graph_cleared"] = result;
         Ok(pending)
     }
+}
+
+struct Sweep {
+    total: usize,
+    orphaned: usize,
+    deleted: usize,
+    entities: usize,
+}
+
+async fn sweep(
+    pool: &Pool,
+    config: &GraphRead,
+    ids: &BTreeSet<String>,
+    dry_run: bool,
+) -> Result<Sweep> {
+    let rows = query(config.clone(), |client| {
+        run_cypher(
+            client,
+            "MATCH (m:Memory) RETURN DISTINCT m.memory_id AS id",
+            &json!({}),
+            None,
+        )
+    })
+    .await?;
+    let candidates: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| !ids.contains(*id))
+        .map(str::to_owned)
+        .collect();
+    let mut swept = Sweep {
+        total: rows.len(),
+        orphaned: candidates.len(),
+        deleted: 0,
+        entities: 0,
+    };
+    if dry_run {
+        return Ok(swept);
+    }
+    for batch in candidates.chunks(PAGE) {
+        let orphaned = orphans::confirm(pool, batch).await?;
+        swept.orphaned -= batch.len() - orphaned.len();
+        if orphaned.is_empty() {
+            continue;
+        }
+        let params = json!({"ids": orphaned});
+        let deleted = query(config.clone(), move |client| {
+            count(
+                client,
+                "MATCH (m:Memory) WHERE m.memory_id IN $ids
+                 WITH collect(m) AS nodes, count(m) AS total
+                 UNWIND nodes AS m DETACH DELETE m RETURN total",
+                &params,
+            )
+        })
+        .await;
+        // A failed delete may still have removed nodes, so mark before reporting it.
+        mark_recreated(pool, &orphans::uuids(&orphaned)).await?;
+        swept.deleted += deleted?;
+    }
+    if swept.orphaned > 0 {
+        orphans::ensure_authority(pool).await?;
+        swept.entities = query(config.clone(), |client| {
+            count(
+                client,
+                "MATCH (e:_Entity) WHERE NOT (e)-[:MENTIONED_IN]->(:Memory)
+                 AND NOT (e)-[:RELATES_TO_CODE]->(:CodeSymbol)
+                 WITH collect(e) AS nodes, count(e) AS total
+                 UNWIND nodes AS e DETACH DELETE e RETURN total",
+                &json!({}),
+            )
+        })
+        .await?;
+    }
+    Ok(swept)
 }
 
 fn count(
