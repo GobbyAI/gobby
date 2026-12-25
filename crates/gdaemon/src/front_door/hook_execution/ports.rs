@@ -16,7 +16,9 @@ use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, Node
 use uuid::Uuid;
 
 use super::super::hook_runtime::policy::{RegisteredTools, SessionActivation};
-use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
+use crate::nodes::hooks::codex_observations::{
+    CodexObservationLimits, SessionCodexObservations, ShellProofCache,
+};
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
 /// variables, and derives whether it may rewrite tool input from the event's source.
@@ -44,6 +46,8 @@ pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort 
         .map(|home| home.join(".codex/sessions"))
         .into_iter()
         .collect();
+    // One cache of verified rollout prefixes for every delivery of this process.
+    let proofs = Arc::new(ShellProofCache::default());
     CodexObservationsPort(Arc::new(move |scope, hub, row, limits| {
         let roots = TranscriptRoots {
             transcript_roots: &trusted,
@@ -51,7 +55,9 @@ pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort 
             archive_dir: Path::new(""),
         };
         Box::new(
-            SessionCodexObservations::from_session(scope, hub, row, &roots).with_limits(limits),
+            SessionCodexObservations::from_session(scope, hub, row, &roots)
+                .with_limits(limits)
+                .with_shell_proofs(Arc::clone(&proofs)),
         )
     }))
 }

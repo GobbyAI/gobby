@@ -1492,6 +1492,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "codex_hook_observations.rollout_reader_max_entries",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "codex_hook_observations.tail_bytes",
       "public": "plain",
       "removed": false
