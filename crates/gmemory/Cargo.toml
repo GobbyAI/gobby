@@ -108,3 +108,7 @@ path = "tests/dream_runs.rs"
 [[test]]
 name = "dream_recovery"
 path = "tests/dream_recovery.rs"
+
+[[test]]
+name = "reconcile_fence"
+path = "tests/reconcile_fence.rs"

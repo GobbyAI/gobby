@@ -172,6 +172,49 @@ async fn native_service_and_lifespan_leave_original_order_intact() -> anyhow::Re
     Ok(())
 }
 
+/// The production table's worker start requests with the AI family on `backend`.
+async fn ai_startup_trace(backend: RouteBackend) -> anyhow::Result<Value> {
+    let home = tempfile::tempdir()?;
+    let ctx = FamilyContext::unconfigured();
+    let entries = [ActivationEntry::<()> {
+        family: &gobby_ai::AI,
+        backend,
+    }];
+    let supervisor = rust_mode_supervisor(&home)
+        .with_native_families(&ctx, &entries)
+        .with_owner_table(OWNER_TABLE, &entries, &ctx)?;
+    startup_trace(&supervisor).await
+}
+
+#[tokio::test]
+async fn native_ai_retires_only_the_worker_endpoint_health_start() -> anyhow::Result<()> {
+    let mut expected: Vec<Value> = serde_json::from_str(TRACE)?;
+    let recorded = expected.len();
+    expected.retain(|request| request["body"]["op"] != "services.start.generation_endpoint_health");
+    assert_eq!(
+        expected.len() + 1,
+        recorded,
+        "the record starts endpoint health once"
+    );
+    for (index, request) in expected.iter_mut().enumerate() {
+        request["operation_id"] = json!(format!("{GENERATION}:{}", index + 1));
+    }
+    assert_eq!(
+        ai_startup_trace(RouteBackend::Native).await?,
+        json!(expected)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxy_and_compare_ai_keep_the_worker_endpoint_health_start() -> anyhow::Result<()> {
+    let expected: Value = serde_json::from_str(TRACE)?;
+    for backend in [RouteBackend::Proxy, RouteBackend::Compare] {
+        assert_eq!(ai_startup_trace(backend).await?, expected, "{backend:?}");
+    }
+    Ok(())
+}
+
 fn table_refused(table: &[OwnerRow]) -> bool {
     let home = tempfile::tempdir().expect("a temporary home");
     rust_mode_supervisor(&home)

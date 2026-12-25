@@ -97,6 +97,12 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "hooks",
         cut: hook_inbox_cut,
     },
+    // The Native AI family's activation runs its own endpoint health owner.
+    OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::GenerationEndpointHealth)],
+        family: "ai",
+        cut: |_| true,
+    },
 ];
 
 /// CP-WAVE3-CUT has not flipped at this head.
