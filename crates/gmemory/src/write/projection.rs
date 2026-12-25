@@ -12,7 +12,7 @@ use gobby_core::{
     config::QdrantConfig,
     embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind, ServingGeneration},
     family::ConfigEpoch,
-    postgres_pool::{DedicatedSession, Pool, TransactionError},
+    postgres_pool::{DedicatedSession, FenceCapture, Pool, Transaction, TransactionError},
     project_fence::ProjectWriteFence,
     qdrant::{self, UpsertRequest},
 };
@@ -32,82 +32,6 @@ use crate::{
 
 const PRIMARY_COLLECTION: &str = "memories";
 
-#[cfg(test)]
-mod fence_tests {
-    use super::*;
-    use crate::fence_tests::{Fixture, PROJECT, SOURCE, TARGET};
-
-    #[tokio::test]
-    async fn purge_deleted() {
-        let fixture = Fixture::new().await;
-        let scope = Scope {
-            project_id: PROJECT.to_string(),
-            is_global: false,
-        };
-        fixture
-            .check(
-                "SELECT vector_needs_reindex::text FROM memories WHERE content = 'Source'",
-                async || {
-                    super::purge_deleted(&fixture.store, SOURCE, &scope).await;
-                },
-            )
-            .await;
-    }
-
-    #[tokio::test]
-    async fn record_outcome() {
-        let fixture = Fixture::new().await;
-        let row = fixture
-            .store
-            .get(&SOURCE.to_string(), None)
-            .await
-            .unwrap()
-            .unwrap();
-        fixture
-            .check(
-                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
-                async || {
-                    let mut record = row.clone();
-                    reconcile(&fixture.store, &mut record, None, false).await;
-                },
-            )
-            .await;
-    }
-
-    #[tokio::test]
-    async fn replace() {
-        let fixture = Fixture::new().await;
-        let row = fixture
-            .store
-            .get(&SOURCE.to_string(), None)
-            .await
-            .unwrap()
-            .unwrap();
-        let snapshot = Snapshot::of(&row).unwrap();
-        let mut projector = Projector::new(&fixture.store);
-        projector.crossref = Some(CrossrefSettings {
-            threshold: 0.3,
-            max_links: 5,
-        });
-        fixture
-            .check(
-                "SELECT similarity::text FROM memory_crossrefs",
-                async || {
-                    let session = projector.lock_memory(SOURCE, SQL_BUDGET).await.unwrap();
-                    begin(&session, SQL_BUDGET).await.unwrap();
-                    let links = Some(vec![(TARGET, 0.9)]);
-                    if projector
-                        .record_outcome(&session, &snapshot, false, true, links)
-                        .await
-                        .is_ok()
-                    {
-                        commit(&session).await.unwrap();
-                    }
-                },
-            )
-            .await;
-    }
-}
 /// Bounds each wait for the memory's lock and each SQL step.
 const SQL_BUDGET: Duration = Duration::from_secs(5);
 /// Bounds the embedding, vector and graph calls of one reconciliation.
@@ -168,9 +92,12 @@ pub(crate) async fn reconcile(
     };
     let projector = Projector::new(store);
     let previous = previous.cloned();
-    let converged = within(snapshot.id, IO_BUDGET + SQL_BUDGET * 3, async move {
-        projector.reconcile(&snapshot, previous, payload_only).await
-    })
+    let converged = within(
+        store.pool(),
+        snapshot.id,
+        IO_BUDGET + SQL_BUDGET * 3,
+        async move { projector.reconcile(&snapshot, previous, payload_only).await },
+    )
     .await;
     if converged == Some(true) {
         record["vector_needs_reindex"] = json!(false);
@@ -220,13 +147,14 @@ pub(crate) async fn repair_vector(
     };
     let projector = Projector::new(store);
     let load = async {
-        let session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
-        begin(&session, SQL_BUDGET).await?;
-        let current = is_current(&session, &snapshot).await?;
-        commit(&session).await?;
+        let mut session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
+        let current = projector
+            .pool
+            .fenced_transaction_on(&mut session, async |tx| is_current(tx, &snapshot).await)
+            .await?;
         Ok((session, current))
     };
-    let (session, current) = load.await.map_err(VectorRepairError::Load)?;
+    let (mut session, current) = load.await.map_err(VectorRepairError::Load)?;
     if !current {
         return Ok(false);
     }
@@ -239,25 +167,22 @@ pub(crate) async fn repair_vector(
         }
         (VectorWrite::Written, _) => {}
     }
-    record_repair(&projector, &session, &snapshot)
+    record_repair(&projector, &mut session, &snapshot)
         .await
         .map_err(VectorRepairError::Store)
 }
 
 async fn record_repair(
     projector: &Projector,
-    session: &DedicatedSession,
+    session: &mut DedicatedSession,
     snapshot: &Snapshot,
 ) -> Result<bool> {
-    begin(session, SQL_BUDGET).await?;
     // A retiring generation must not clear a repair intent owned by its successor.
     let indexed = matches!(&projector.serving, Serving::Current(generation)
         if generation.lease.assert_serving().is_ok());
-    let converged = projector
+    projector
         .record_outcome(session, snapshot, true, indexed, None)
-        .await?;
-    commit(session).await?;
-    Ok(converged)
+        .await
 }
 
 /// Recompute the source's links against the serving generation and commit only a current snapshot.
@@ -275,43 +200,46 @@ pub(crate) async fn rebuild_links(store: &MemoryStore, record: &Value) -> Result
     else {
         return Ok(0);
     };
-    let session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
-    begin(&session, SQL_BUDGET).await?;
-    let count = if is_current(&session, &snapshot).await? {
-        crossref::replace(&session, &snapshot, &candidates, settings).await?;
-        let rows = session
-            .query(
-                "SELECT count(*) FROM memory_crossrefs WHERE source_id = $1",
-                &[&snapshot.id],
-            )
-            .await?;
-        let row = rows.first().ok_or(StoreError::Projection(
-            "Memory cross-reference count missing",
-        ))?;
-        row.try_get::<_, i64>(0)?
-    } else {
-        0
-    };
-    commit(&session).await?;
-    Ok(count)
+    let mut session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
+    projector
+        .pool
+        .fenced_transaction_on(&mut session, async |tx| {
+            if !is_current(tx, &snapshot).await? {
+                return Ok(0);
+            }
+            crossref::replace(tx, &snapshot, &candidates, settings).await?;
+            let row = tx
+                .query_one(
+                    "SELECT count(*) FROM memory_crossrefs WHERE source_id = $1",
+                    &[&snapshot.id],
+                )
+                .await?;
+            Ok(row.try_get::<_, i64>(0)?)
+        })
+        .await
 }
 
 /// Remove a superseded memory's projections while it stays hidden.
 pub(crate) async fn purge_hidden(store: &MemoryStore, id: Uuid) {
     let projector = Projector::new(store);
-    within(id, SUPERSESSION_BUDGET, async move {
+    within(store.pool(), id, SUPERSESSION_BUDGET, async move {
         let deadline = Instant::now() + SUPERSESSION_BUDGET;
-        let session = projector.lock_memory(id, SUPERSESSION_BUDGET).await?;
-        begin(&session, SUPERSESSION_BUDGET / 2).await?;
-        let hidden = session
-            .query(
-                "SELECT project_id::text AS project_id, is_global FROM memories
+        let mut session = projector.lock_memory(id, SUPERSESSION_BUDGET).await?;
+        let hidden = projector
+            .pool
+            .fenced_transaction_on(&mut session, async |tx| {
+                tx.execute("SET LOCAL statement_timeout = '2500ms'", &[])
+                    .await?;
+                tx.execute("SET LOCAL lock_timeout = '2500ms'", &[]).await?;
+                tx.query_opt(
+                    "SELECT project_id::text AS project_id, is_global FROM memories
                  WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE",
-                &[&id],
-            )
+                    &[&id],
+                )
+                .await
+            })
             .await?;
-        commit(&session).await?;
-        if let Some(row) = hidden.first() {
+        if let Some(row) = hidden {
             let scope = Scope {
                 project_id: row.try_get("project_id")?,
                 is_global: row.try_get("is_global")?,
@@ -328,16 +256,18 @@ pub(crate) async fn purge_hidden(store: &MemoryStore, id: Uuid) {
 pub(crate) async fn purge_deleted(store: &MemoryStore, id: Uuid, scope: &Scope) {
     let projector = Projector::new(store);
     let scope = scope.clone();
-    within(id, IO_BUDGET + SQL_BUDGET, async move {
+    within(store.pool(), id, IO_BUDGET + SQL_BUDGET, async move {
+        projector
+            .pool
+            .fenced_transaction_until(tokio::time::Instant::now() + SQL_BUDGET, None, async |_| {
+                Ok::<_, TransactionError>(())
+            })
+            .await?;
         projector
             .remove(id, scope, Instant::now() + IO_BUDGET)
             .await;
-        let session = projector.pool.dedicated_session().await?;
-        begin(&session, SQL_BUDGET).await?;
-        session
-            .query(MARK_RECREATED_PENDING, &[&[id].as_slice()])
-            .await?;
-        commit(&session).await
+        mark_recreated(&projector.pool, &[id]).await?;
+        Ok(())
     })
     .await;
 }
@@ -380,11 +310,13 @@ pub(crate) async fn purge_deleted_batch(
 /// Wait for `work` up to `budget`. Work that runs over finishes in the background, still holding
 /// its lock, so a slow call can never write after the memory's lock was released.
 async fn within<T: Send + 'static>(
+    pool: &Pool,
     id: Uuid,
     budget: Duration,
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Option<T> {
-    match tokio::time::timeout(budget, tokio::spawn(work)).await {
+    let capture = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
+    match tokio::time::timeout(budget, tokio::spawn(capture.scope(work))).await {
         Ok(Ok(Ok(done))) => Some(done),
         Ok(Ok(Err(error))) => {
             log::warn!("Memory projection failed for {id}: {error}");
@@ -442,11 +374,12 @@ impl Projector {
         previous: Option<Scope>,
         payload_only: bool,
     ) -> Result<bool> {
-        let session = self.lock_memory(snapshot.id, SQL_BUDGET).await?;
-        begin(&session, SQL_BUDGET).await?;
-        let current = is_current(&session, snapshot).await?;
+        let mut session = self.lock_memory(snapshot.id, SQL_BUDGET).await?;
         // Commit before any I/O, so that this holds no row lock while it waits.
-        commit(&session).await?;
+        let current = self
+            .pool
+            .fenced_transaction_on(&mut session, async |tx| is_current(tx, snapshot).await)
+            .await?;
         if !current {
             return Ok(false);
         }
@@ -466,12 +399,8 @@ impl Projector {
             return Err(StoreError::Projection("secondary I/O deadline expired"));
         }
 
-        begin(&session, SQL_BUDGET).await?;
-        let converged = self
-            .record_outcome(&session, snapshot, payload_only, indexed, links)
-            .await?;
-        commit(&session).await?;
-        Ok(converged)
+        self.record_outcome(&mut session, snapshot, payload_only, indexed, links)
+            .await
     }
 
     /// Write the vector, or only its payload, to every collection. Returns how the write
@@ -576,51 +505,53 @@ impl Projector {
 
     async fn record_outcome(
         &self,
-        session: &DedicatedSession,
+        session: &mut DedicatedSession,
         snapshot: &Snapshot,
         payload_only: bool,
         indexed: bool,
         links: Option<Vec<(Uuid, f64)>>,
     ) -> Result<bool> {
-        if !is_current(session, snapshot).await? {
-            return Ok(false);
-        }
-        let mut linked = true;
-        if !payload_only {
-            session
-                .query(
-                    "UPDATE memories
-                     SET graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending'
-                     WHERE id = $1",
-                    &[&snapshot.id],
-                )
-                .await?;
-            match (&self.crossref, links) {
-                (Some(crossref), Some(links)) => {
-                    crossref::replace(session, snapshot, &links, *crossref).await?;
+        self.pool
+            .fenced_transaction_on(session, async |tx| {
+                if !is_current(tx, snapshot).await? {
+                    return Ok(false);
                 }
-                (crossref, _) => {
-                    linked = crossref.is_none();
-                    session
-                        .query(
-                            "DELETE FROM memory_crossrefs WHERE source_id = $1 OR target_id = $1",
+                let mut linked = true;
+                if !payload_only {
+                    tx
+                        .execute(
+                            "UPDATE memories
+                             SET graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending'
+                             WHERE id = $1",
                             &[&snapshot.id],
                         )
                         .await?;
+                    match (&self.crossref, links) {
+                        (Some(crossref), Some(links)) => {
+                            crossref::replace(tx, snapshot, &links, *crossref).await?;
+                        }
+                        (crossref, _) => {
+                            linked = crossref.is_none();
+                            tx.execute(
+                                "DELETE FROM memory_crossrefs WHERE source_id = $1 OR target_id = $1",
+                                &[&snapshot.id],
+                            ).await?;
+                        }
+                    }
                 }
-            }
-        }
-        if !indexed || !linked {
-            return Ok(false);
-        }
-        // The row is still the snapshot: `is_current` locked it in this transaction.
-        session
-            .query(
-                "UPDATE memories SET vector_needs_reindex = FALSE WHERE id = $1",
-                &[&snapshot.id],
-            )
-            .await?;
-        Ok(true)
+                if !indexed || !linked {
+                    return Ok(false);
+                }
+                // The row is still the snapshot: `is_current` locked it in this transaction.
+                tx
+                    .execute(
+                        "UPDATE memories SET vector_needs_reindex = FALSE WHERE id = $1",
+                        &[&snapshot.id],
+                    )
+                    .await?;
+                Ok(true)
+            })
+            .await
     }
 
     /// Remove a memory's vector and graph node. Neither waits for a project purge.
@@ -717,11 +648,17 @@ impl Projector {
     /// Hold the memory's advisory lock until the session drops, with no open transaction.
     async fn lock_memory(&self, id: Uuid, budget: Duration) -> Result<DedicatedSession> {
         let session = self.pool.dedicated_session().await?;
-        begin(&session, budget).await?;
+        // Dedicated sessions are discarded on drop. Bound the fence prelude as well as
+        // the body, including waits for candidate locks in a later transaction.
+        let millis = budget.as_millis();
+        session
+            .simple_query(&format!(
+                "SET statement_timeout = {millis}; SET lock_timeout = {millis}"
+            ))
+            .await?;
         session
             .query("SELECT pg_advisory_lock($1)", &[&lock_key(id)])
             .await?;
-        commit(&session).await?;
         Ok(session)
     }
 }
@@ -746,25 +683,8 @@ async fn embed_document(
         .flatten()
 }
 
-/// Start a transaction whose statements and lock waits stop at `budget`. An error leaves it open,
-/// and dropping the session then rolls it back.
-async fn begin(session: &DedicatedSession, budget: Duration) -> Result<()> {
-    let budget = budget.as_millis();
-    session
-        .simple_query(&format!(
-            "BEGIN; SET LOCAL statement_timeout = {budget}; SET LOCAL lock_timeout = {budget}"
-        ))
-        .await?;
-    Ok(())
-}
-
-async fn commit(session: &DedicatedSession) -> Result<()> {
-    session.simple_query("COMMIT").await?;
-    Ok(())
-}
-
 /// Whether the active row still holds the snapshot. Locks it against writers if so.
-async fn is_current(session: &DedicatedSession, snapshot: &Snapshot) -> Result<bool> {
+async fn is_current(session: &Transaction<'_>, snapshot: &Snapshot) -> Result<bool> {
     let rows = session
         .query(
             "SELECT 1 FROM memories
@@ -783,4 +703,79 @@ async fn is_current(session: &DedicatedSession, snapshot: &Snapshot) -> Result<b
         )
         .await?;
     Ok(!rows.is_empty())
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT, SOURCE, TARGET};
+
+    #[tokio::test]
+    async fn purge_deleted() {
+        let fixture = Fixture::new().await;
+        let scope = Scope {
+            project_id: PROJECT.to_string(),
+            is_global: false,
+        };
+        let pending = fixture
+            .check(
+                "SELECT vector_needs_reindex::text FROM memories WHERE content = 'Source'",
+                async || {
+                    super::purge_deleted(&fixture.store, SOURCE, &scope).await;
+                },
+            )
+            .await;
+        assert_eq!(pending, "true");
+    }
+
+    #[tokio::test]
+    async fn record_outcome() {
+        let fixture = Fixture::new().await;
+        let row = fixture
+            .store
+            .get(&SOURCE.to_string(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let processed = fixture
+            .check(
+                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let mut record = row.clone();
+                    reconcile(&fixture.store, &mut record, None, false).await;
+                },
+            )
+            .await;
+        assert_eq!(processed, "false");
+    }
+
+    #[tokio::test]
+    async fn replace() {
+        let fixture = Fixture::new().await;
+        let row = fixture
+            .store
+            .get(&SOURCE.to_string(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = Snapshot::of(&row).unwrap();
+        let mut projector = Projector::new(&fixture.store);
+        projector.crossref = Some(CrossrefSettings {
+            threshold: 0.3,
+            max_links: 5,
+        });
+        let similarity = fixture
+            .check(
+                "SELECT similarity::text FROM memory_crossrefs",
+                async || {
+                    let mut session = projector.lock_memory(SOURCE, SQL_BUDGET).await.unwrap();
+                    let links = Some(vec![(TARGET, 0.9)]);
+                    let _ = projector
+                        .record_outcome(&mut session, &snapshot, false, true, links)
+                        .await;
+                },
+            )
+            .await;
+        assert_eq!(similarity, "0.9");
+    }
 }

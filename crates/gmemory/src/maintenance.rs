@@ -36,58 +36,6 @@ use crate::{
 /// Points deleted under one confirmation. A lease lost after it costs at most this many.
 const DELETE_BATCH: usize = 500;
 
-#[cfg(test)]
-mod fence_tests {
-    use super::*;
-    use crate::fence_tests::{Fixture, PROJECT, context};
-    use gobby_core::family::ConfigEpoch;
-
-    #[tokio::test]
-    async fn invalidate() {
-        let fixture = Fixture::new().await;
-        let service = Maintenance::new(&fixture.context).unwrap();
-        fixture
-            .check("SELECT count(*)::text FROM memory_crossrefs", async || {
-                let _ = service.invalidate(Some(PROJECT)).await;
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn clear_graph() {
-        let fixture = Fixture::new().await;
-        // Exercise the best-effort path against a private endpoint that closes every connection.
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let settings = json!({
-            "databases.falkordb.host": "127.0.0.1",
-            "databases.falkordb.port": listener.local_addr().unwrap().port(),
-            "databases.falkordb.password": "fixture"
-        });
-        let server = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
-        let service = Maintenance::new(&context(
-            &fixture.pool,
-            ConfigEpoch {
-                revision: 1,
-                active_values: Arc::new(settings.as_object().unwrap().clone()),
-            },
-        ))
-        .unwrap();
-        fixture
-            .check(
-                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
-                async || {
-                    let _ = service
-                        .clear_graph(Some(PROJECT), &mut json!({}), GraphClearMode::BestEffort)
-                        .await;
-                },
-            )
-            .await;
-        server.abort();
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 enum InvalidateError {
     #[error(transparent)]
@@ -385,6 +333,9 @@ impl Maintenance {
         self: &Arc<Self>,
         project: Option<Uuid>,
     ) -> std::result::Result<Value, InvalidateError> {
+        orphans::ensure_authority(self.store.pool())
+            .await
+            .map_err(StoreError::from)?;
         let graph_run = if self.store.settings().graph_store().is_some()
             && self.has_graph_memories(project).await?
         {
@@ -411,23 +362,26 @@ impl Maintenance {
             Ok(None) => {}
             Err(_) => vector_error_into_clear(&mut report),
         }
-        let deleted = async {
-            let connection = self.store.pool().get().await?;
-            Ok::<_, StoreError>(
-                connection
-                    .execute(
-                        "DELETE FROM memory_crossrefs c WHERE $1::uuid IS NULL OR EXISTS (
+        let deleted = self
+            .store
+            .pool()
+            .fenced_transaction(None, async |tx| {
+                tx.execute(
+                    "DELETE FROM memory_crossrefs c WHERE $1::uuid IS NULL OR EXISTS (
                      SELECT 1 FROM memories m WHERE m.project_id = $1
                      AND (m.id = c.source_id OR m.id = c.target_id)
                  )",
-                        &[&project],
-                    )
-                    .await?,
-            )
-        }
-        .await;
+                    &[&project],
+                )
+                .await
+            })
+            .await;
         match deleted {
             Ok(count) => report["crossrefs_cleared"] = json!(count),
+            Err(
+                error @ (gobby_core::postgres_pool::TransactionError::Stale(_)
+                | gobby_core::postgres_pool::TransactionError::Unfenced),
+            ) => return Err(StoreError::from(error).into()),
             Err(_) => {
                 log::warn!("Memory cross-reference clear failed");
                 report["crossrefs_cleared"] = json!(0);
@@ -436,7 +390,7 @@ impl Maintenance {
         }
         let reservation = reservation.map(jobs::Reservation::start);
         let service = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let embeddings = service.reindex(project).await;
             let project_id = project.map(|id| id.to_string());
             let links = service.rebuild_crossrefs(project_id.as_deref(), None).await;
@@ -467,7 +421,7 @@ impl Maintenance {
             if let Some(reservation) = reservation {
                 reservation.finish(result);
             }
-        });
+        }));
         Ok(report)
     }
 }
@@ -642,5 +596,59 @@ impl Maintenance {
             ) => json!({"success": false, "error": error.to_string()}),
             Err(_) => json!({"success": false, "error": "Entity reclustering failed"}),
         }
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT, context};
+    use gobby_core::family::ConfigEpoch;
+
+    #[tokio::test]
+    async fn invalidate() {
+        let fixture = Fixture::new().await;
+        let service = Maintenance::new(&fixture.context).unwrap();
+        let count = fixture
+            .check("SELECT count(*)::text FROM memory_crossrefs", async || {
+                let _ = service.invalidate(Some(PROJECT)).await;
+            })
+            .await;
+        assert_eq!(count, "0");
+    }
+
+    #[tokio::test]
+    async fn clear_graph() {
+        let fixture = Fixture::new().await;
+        // Exercise the best-effort path against a private endpoint that closes every connection.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let settings = json!({
+            "databases.falkordb.host": "127.0.0.1",
+            "databases.falkordb.port": listener.local_addr().unwrap().port(),
+            "databases.falkordb.password": "fixture"
+        });
+        let server = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let service = Maintenance::new(&context(
+            &fixture.pool,
+            ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(settings.as_object().unwrap().clone()),
+            },
+        ))
+        .unwrap();
+        let processed = fixture
+            .check(
+                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let _ = service
+                        .clear_graph(Some(PROJECT), &mut json!({}), GraphClearMode::BestEffort)
+                        .await;
+                },
+            )
+            .await;
+        server.abort();
+        assert_eq!(processed, "false");
     }
 }

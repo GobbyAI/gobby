@@ -766,6 +766,67 @@ async fn fenced_transaction_commits_when_armed_and_reports_revoked_authority() -
     Ok(())
 }
 
+#[tokio::test]
+async fn external_authority_checks_the_held_transaction_without_a_checkout_or_lock() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?;
+    let mut client = pool.get().await?;
+    let other = pool.get().await?;
+    let tx = client.transaction().await?;
+    assert!(matches!(
+        pool.check_external_authority(&tx).await,
+        Err(TransactionError::Unfenced)
+    ));
+    pool.rebind_fence(scratch.fence(1));
+    let first = pool.capture_fence();
+    first
+        .clone()
+        .scope(pool.check_external_authority(&tx))
+        .await?;
+    assert!(scratch.fence_holders().await?.is_empty());
+    scratch
+        .admin
+        .execute(
+            &format!(
+                "UPDATE {}.deployment_runtime SET fencing_epoch = 2",
+                scratch.schema
+            ),
+            &[],
+        )
+        .await?;
+    pool.rebind_fence(scratch.fence(2));
+    assert!(matches!(
+        first
+            .clone()
+            .scope(pool.check_external_authority(&tx))
+            .await,
+        Err(TransactionError::Stale(_))
+    ));
+    assert!(first.refused());
+    let second = pool.capture_fence();
+    second
+        .clone()
+        .scope(pool.check_external_authority(&tx))
+        .await?;
+    pool.revoke_fence();
+    assert!(matches!(
+        second
+            .clone()
+            .scope(pool.check_external_authority(&tx))
+            .await,
+        Err(TransactionError::Stale(_))
+    ));
+    assert!(second.refused());
+    assert!(scratch.fence_holders().await?.is_empty());
+    tx.rollback().await?;
+    drop(other);
+    drop(client);
+    scratch.close().await
+}
+
 /// A session of `pool` holding the session-level lock on the scratch token.
 async fn held_session(scratch: &Scratch, pool: &Pool) -> Result<DedicatedSession> {
     pool.try_locked_dedicated_session(&scratch.token)

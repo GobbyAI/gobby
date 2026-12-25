@@ -108,7 +108,7 @@ impl Fixture {
             .expect("change the clone");
     }
 
-    async fn state(&self, sql: &str) -> String {
+    pub async fn state(&self, sql: &str) -> String {
         self.pool
             .get()
             .await
@@ -119,19 +119,29 @@ impl Fixture {
             .get(0)
     }
 
-    /// A successor has already rebound the shared pool. The old task must keep epoch one
-    /// across any spawn. Repeat the same operation as the successor to prove it can write.
-    pub async fn check(&self, sql: &str, write: impl AsyncFn()) {
-        let before = self.state(sql).await;
-        let stale = self.pool.capture_fence();
+    pub async fn supersede(&self) {
         self.execute("UPDATE deployment_runtime SET fencing_epoch = 2")
             .await;
         self.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    }
+
+    /// A successor has already rebound the shared pool. The old task must keep epoch one
+    /// across any spawn. Repeat the same operation as the successor to prove it can write.
+    pub async fn check(&self, sql: &str, write: impl AsyncFn()) -> String {
+        let before = self.state(sql).await;
+        let stale = self.pool.capture_fence();
+        self.supersede().await;
         stale.clone().scope(write()).await;
         assert_eq!(self.state(sql).await, before, "stale write committed");
         assert!(stale.refused(), "write never reached the fence");
+        self.pool.revoke_fence();
+        let revoked = self.pool.capture_fence();
+        revoked.clone().scope(write()).await;
+        assert_eq!(self.state(sql).await, before, "revoked write committed");
+        assert!(revoked.refused(), "revoked write never reached the fence");
+        self.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
         write().await;
-        assert_ne!(self.state(sql).await, before, "current owner did not write");
+        self.state(sql).await
     }
 }
 
@@ -156,7 +166,7 @@ pub fn context(pool: &Arc<Pool>, epoch: ConfigEpoch) -> FamilyContext {
 async fn surface() {
     let fixture = Fixture::new().await;
     let rows = [json!({"id": SOURCE})];
-    fixture
+    let count = fixture
         .check(
             "SELECT coalesce(surfaced_count, 0)::text FROM memories WHERE content = 'Source'",
             async || {
@@ -164,4 +174,5 @@ async fn surface() {
             },
         )
         .await;
+    assert_eq!(count, "1");
 }
