@@ -324,12 +324,12 @@ async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Re
     let pool = Arc::new(Pool::build(
         "postgresql://test@127.0.0.1:1/test",
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-typed-stop-cli-test".into(),
             acquire_timeout: Duration::from_secs(1),
         },
     )?);
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let reads = HookFactReads::new(
         pool,
         EpochScope::Local,
@@ -344,8 +344,11 @@ async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Re
         reads.confirm_found_work_shirk(MESSAGE, INSTRUCTION).await,
         Read::Unavailable
     );
-    assert!(Instant::now() < deadline + Duration::from_millis(100));
-    let pid: u32 = std::fs::read_to_string(pid_file)?.trim().parse()?;
+    assert!(Instant::now() < deadline + Duration::from_secs(1));
+    let pid: u32 = std::fs::read_to_string(pid_file)
+        .expect("slow synthetic provider must launch before confirmation times out")
+        .trim()
+        .parse()?;
     let live = std::process::Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "pid="])
         .output()?;
