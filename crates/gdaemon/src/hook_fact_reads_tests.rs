@@ -74,7 +74,7 @@ fn checkout_command(path: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-async fn checkout_database() -> Result<(RunDatabase, Arc<Pool>)> {
+pub(super) async fn checkout_database() -> Result<(RunDatabase, Arc<Pool>)> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = tokio::task::spawn_blocking(move || {

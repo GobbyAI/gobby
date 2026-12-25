@@ -56,6 +56,10 @@ const LIVE_OWNERS: &str = "
       AND s.id IS DISTINCT FROM $3::uuid
     ORDER BY s.seq_num";
 
+#[cfg(test)]
+#[path = "ownership_sql_tests.rs"]
+mod tests;
+
 impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
     pub(super) async fn read_live_path_owners(
         &self,
