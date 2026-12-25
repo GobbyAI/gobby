@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { createSocketBackoff } from "./socketBackoff";
 import type {
   AcpAvailableCommand,
   ChatMessage,
@@ -67,7 +68,7 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
   }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<number | null>(null);
+  const [backoff] = useState(() => createSocketBackoff(2_000));
   const lastServerModeTimestampRef = useRef<number>(0);
   const transportErrorSeqRef = useRef(0);
   const transportErrorTimerRef = useRef<number | null>(null);
@@ -438,7 +439,7 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
     planContentRef,
     planToolCallIdRef,
     preAttachContextUsageRef,
-    reconnectTimeoutRef,
+    backoff,
     reportTransportError,
     resolveAgentName,
     restoreContinuationState,
@@ -668,7 +669,7 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
     dbSessionIdRef,
     initialViewingSessionIdRef,
     lastSeqRef,
-    reconnectTimeoutRef,
+    backoff,
     setIsConnected,
     setIsReconnecting,
     setIsLoadingMessages,

@@ -6,8 +6,6 @@ import type {
   UseChatTransportParams,
 } from "./transportTypes";
 
-const RECONNECT_DELAY_MS = 2000;
-
 function reconnectAfterCriticalRoutingError(
   ctx: UseChatTransportParams,
   connectRef: TransportConnectRef,
@@ -19,18 +17,12 @@ function reconnectAfterCriticalRoutingError(
   ctx.wsRef.current = null;
   ctx.setIsConnected(false);
   ctx.setIsReconnecting(true);
-  if (ctx.reconnectTimeoutRef.current) {
-    window.clearTimeout(ctx.reconnectTimeoutRef.current);
-  }
   try {
     ws.close();
   } catch (error) {
     console.error("Failed to close WebSocket after routing error:", error);
   }
-  ctx.reconnectTimeoutRef.current = window.setTimeout(() => {
-    ctx.reconnectTimeoutRef.current = null;
-    connectRef.current?.();
-  }, RECONNECT_DELAY_MS);
+  ctx.backoff.schedule(() => connectRef.current?.());
 }
 
 export function connectChatTransport(
@@ -53,6 +45,9 @@ export function connectChatTransport(
 
   ws.onopen = () => {
     if (ctx.wsRef.current !== ws) return;
+    ctx.backoff.opened(
+      () => ctx.wsRef.current === ws && ws.readyState === WebSocket.OPEN,
+    );
     if (import.meta.env.DEV) {
       console.debug("WebSocket connected");
     }
@@ -160,9 +155,7 @@ export function connectChatTransport(
       }
     }, 30_000);
 
-    ctx.reconnectTimeoutRef.current = window.setTimeout(() => {
-      connectRef.current?.();
-    }, RECONNECT_DELAY_MS);
+    ctx.backoff.schedule(() => connectRef.current?.());
   };
 
   ws.onerror = (error) => {

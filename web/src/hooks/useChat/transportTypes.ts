@@ -1,4 +1,5 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
+import type { SocketBackoff } from "../socketBackoff";
 import type {
   AcpAvailableCommand,
   ApprovalOption,
@@ -121,7 +122,7 @@ export interface StateSetters {
 }
 
 export interface ConnectionRefs {
-  reconnectTimeoutRef: MutableRefObject<number | null>;
+  backoff: SocketBackoff;
   wsRef: MutableRefObject<WebSocket | null>;
 }
 
