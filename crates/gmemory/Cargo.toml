@@ -42,7 +42,7 @@ uuid = { version = "1", features = ["v5"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [[test]]
@@ -100,3 +100,7 @@ path = "tests/dream_routes.rs"
 [[test]]
 name = "dream_binding"
 path = "tests/dream_binding.rs"
+
+[[test]]
+name = "dream_runs"
+path = "tests/dream_runs.rs"

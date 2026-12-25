@@ -51,6 +51,16 @@ pub fn structured_exec_results(value: &Value) -> Vec<Map<String, Value>> {
 pub fn exec_session_id(result: &Map<String, Value>) -> Option<String> {
     exec_results::result_session_id(result)
 }
+/// Python `execution_chain.py:210`.
+pub fn extract_direct_exec_command(arguments: &Value) -> Option<String> {
+    let arguments = shell_call_evidence::object_arguments(arguments)?;
+    shell_call_evidence::command(&arguments).map(str::to_owned)
+}
+/// Python `execution_chain.py:224`.
+pub fn extract_direct_exec_workdir(arguments: &Value) -> Option<String> {
+    let arguments = shell_call_evidence::object_arguments(arguments)?;
+    shell_call_evidence::literal_workdir(arguments.get("workdir")?)
+}
 pub fn extract_direct_exec_terminal_result(value: &Value) -> Option<Map<String, Value>> {
     exec_results::direct_terminal(value)
 }

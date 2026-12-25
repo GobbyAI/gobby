@@ -3181,6 +3181,7 @@ dependencies = [
  "form_urlencoded",
  "gobby-core",
  "gobby-projects",
+ "gobby-runtime",
  "gobby-sessions",
  "gobby-test-support",
  "percent-encoding",
@@ -3196,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.173"
+version = "0.1.174"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3228,7 +3229,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.150"
+version = "1.9.151"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3432,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.202"
+version = "0.4.203"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3513,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.113"
+version = "0.9.114"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3560,7 +3561,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "anyhow",
  "clap",
@@ -3774,7 +3775,6 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
- "shlex",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

@@ -326,6 +326,7 @@ fn mapped(config: &DreamServiceConfig) -> Value {
         "memory.dream.work_unit_timeout_seconds": sweep.work_unit_timeout.as_secs_f64(),
         "memory.dream.max_runtime_seconds": limit,
         "memory.dream.reconcile_after_apply": sweep.reconcile_after_apply,
+        "memory.dream.reconcile_after_revert": config.reconcile_after_revert,
     })
 }
 
@@ -352,9 +353,36 @@ fn every_dream_setting_reaches_the_service_config() {
         "memory.dream.work_unit_timeout_seconds": 3.5,
         "memory.dream.max_runtime_seconds": 66,
         "memory.dream.reconcile_after_apply": false,
+        "memory.dream.reconcile_after_revert": false,
     });
     let config = DreamServiceConfig::from_epoch(&epoch(1, settings.clone()));
     assert_eq!(mapped(&config), settings);
+}
+
+#[test]
+fn zero_and_negative_counts_and_timeouts_use_the_defaults() {
+    let defaults = mapped(&DreamServiceConfig::from_epoch(&epoch(1, json!({}))));
+    for value in [0, -3] {
+        let mut settings = json!({});
+        for name in [
+            "redream_after_hours",
+            "planner_batch_size",
+            "planner_batch_max_chars",
+            "dry_run_max_candidates",
+            "max_tokens",
+            "related_evidence_top_k",
+            "related_evidence_fetch_limit",
+            "evidence_channel_timeout_seconds",
+            "evidence_phase_timeout_seconds",
+            "evidence_retry_attempts",
+            "work_unit_timeout_seconds",
+            "max_runtime_seconds",
+        ] {
+            settings[format!("memory.dream.{name}")] = json!(value);
+        }
+        let config = DreamServiceConfig::from_epoch(&epoch(1, settings));
+        assert_eq!(mapped(&config), defaults, "every value set to {value}");
+    }
 }
 
 #[test]
