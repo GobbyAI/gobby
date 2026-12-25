@@ -174,6 +174,61 @@ fn a_lease_lost_after_the_ref_moved_leaves_the_receipt_to_a_later_call() -> Resu
     })
 }
 
+/// Restarts the daemon inside its process: the next lifetime binds the pool to its own lease.
+async fn restart(world: &World) -> Result<()> {
+    lose(world, Loss::Superseded).await?;
+    lose(world, Loss::Revoked).await?;
+    renew(world).await
+}
+
+#[test]
+fn a_landing_left_by_a_restart_moves_nothing_under_the_next_lease() -> Result<()> {
+    with_world(async |mut world| {
+        world.fresh().await?;
+        let sha = world.candidate("lane", &[("docs/lane.md", "x\n")], &world.base)?;
+        let tip = world.tip()?;
+        let task = world.task(&[&sha]).await?;
+        let tree = worktree(&world, &task, "lane").await?;
+
+        let admitted = world.pool.capture_fence();
+        let answer = admitted
+            .scope(world.land_during(&task, &sha, ("merge-tree", 1), restart))
+            .await;
+        let error = answer.as_ref().err().map(|error| error.to_string());
+        assert!(
+            error.as_ref().is_some_and(|error| error.starts_with(TOOL)),
+            "{answer:?}"
+        );
+        assert_eq!(world.tip()?, tip);
+        assert_eq!(world.shim.take("targets")?, [""; 0], "merge started");
+        unwritten(&world, &task, &tree, "restart").await?;
+        assert!(world.lock().await? && world.unlock().await?, "lock");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_landing_left_by_a_restart_records_nothing_under_the_next_lease() -> Result<()> {
+    with_world(async |mut world| {
+        world.fresh().await?;
+        let sha = world.candidate("lane", &[("docs/lane.md", "x\n")], &world.base)?;
+        let task = world.task(&[&sha]).await?;
+        let tree = worktree(&world, &task, "lane").await?;
+
+        let admitted = world.pool.capture_fence();
+        let answer = admitted
+            .scope(world.land_around(&task, &sha, ("merge", 1, When::After), restart))
+            .await?;
+        assert_eq!(answer["landed"], true, "{answer}");
+        assert_eq!(answer["receipt_pending"], true, "{answer}");
+        assert_eq!(answer["worktree_merged"], false, "{answer}");
+        assert_eq!(world.tip()?, sha);
+        unwritten(&world, &task, &tree, "restart").await?;
+        assert!(world.lock().await? && world.unlock().await?, "lock");
+        Ok(())
+    })
+}
+
 /// Generated isolation files show as changes in the main checkout, because a linked tree shares
 /// its exclude file (`isolation_git_hygiene.py::blocking_status_lines`).
 #[test]
