@@ -404,12 +404,24 @@ impl GatewayHarness {
         parse_response(&raw)
     }
 
-    /// One `method` request to `/mcp` through the front door with exactly `headers`, the
-    /// credential among them. `None` when the answer is not whole within `wait`; an open
-    /// stream answers with its status and headers as soon as they are there.
+    /// One `method` request to `/mcp`, as [`GatewayHarness::exchange`] sends it.
     pub fn mcp_exchange(
         &self,
         method: &str,
+        headers: &[(&'static str, String)],
+        body: Option<&Value>,
+        wait: Duration,
+    ) -> Option<(u16, Vec<(String, String)>, String)> {
+        self.exchange(method, "/mcp", headers, body, wait)
+    }
+
+    /// One `method` request to `target` through the front door with an MCP client's headers
+    /// and `headers`, the credential among them. `None` when the answer is not whole within
+    /// `wait`; an open stream answers with its status and headers as soon as they are there.
+    pub fn exchange(
+        &self,
+        method: &str,
+        target: &str,
         headers: &[(&'static str, String)],
         body: Option<&Value>,
         wait: Duration,
@@ -426,7 +438,7 @@ impl GatewayHarness {
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
         let request = format!(
-            "{method} /mcp HTTP/1.1\r\nhost: {authority}\r\ncontent-type: application/json\r\n\
+            "{method} {target} HTTP/1.1\r\nhost: {authority}\r\ncontent-type: application/json\r\n\
              accept: application/json, text/event-stream\r\nmcp-protocol-version: {PROTOCOL}\r\n\
              {lines}content-length: {}\r\nconnection: close\r\n\r\n{payload}",
             payload.len()
@@ -451,7 +463,7 @@ impl GatewayHarness {
                 {
                     return None;
                 }
-                Err(error) => panic!("read the {method} /mcp response: {error}"),
+                Err(error) => panic!("read the {method} response: {error}"),
             }
             if method == "GET" && raw.windows(4).any(|window| window == b"\r\n\r\n") {
                 let answer = parse_response(&raw);

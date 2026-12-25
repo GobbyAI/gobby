@@ -2004,20 +2004,44 @@ async fn requests_in_a_session_by_caller_through_the_native_mount() {
     let first = || Arc::new(FixedKey("key-1")) as Arc<dyn KeyResolver>;
     let another = || Arc::new(FixedKey("key-2")) as Arc<dyn KeyResolver>;
     let second = || Arc::new(SecondUser) as Arc<dyn KeyResolver>;
+    let by_key = || Some(api_key_owner("key-1"));
+    let by_cookie = || Some(browser_owner("cookie-1"));
     let mut observed = Vec::new();
-    for (label, method, resolver, credential, entry) in [
-        ("second user", Method::POST, second(), bearer, true),
-        ("second user", Method::GET, second(), bearer, true),
-        ("second user", Method::DELETE, second(), bearer, true),
-        ("break-glass", Method::POST, first(), break_glass, true),
-        ("same user", Method::POST, first(), bearer, true),
-        ("another key", Method::POST, another(), bearer, true),
-        ("no entry", Method::POST, second(), bearer, false),
+    for (label, method, resolver, credential, owner) in [
+        ("second user", Method::POST, second(), bearer, by_key()),
+        ("second user", Method::GET, second(), bearer, by_key()),
+        ("second user", Method::DELETE, second(), bearer, by_key()),
+        (
+            "second user, cookie's",
+            Method::POST,
+            second(),
+            bearer,
+            by_cookie(),
+        ),
+        ("break-glass", Method::POST, first(), break_glass, by_key()),
+        ("break-glass", Method::GET, first(), break_glass, by_key()),
+        (
+            "break-glass",
+            Method::DELETE,
+            first(),
+            break_glass,
+            by_key(),
+        ),
+        ("same user", Method::POST, first(), bearer, by_key()),
+        (
+            "same user, cookie's",
+            Method::POST,
+            first(),
+            bearer,
+            by_cookie(),
+        ),
+        ("another key", Method::POST, another(), bearer, by_key()),
+        ("no entry", Method::POST, second(), bearer, None),
     ] {
         let doors = Doors::new().await;
         let sessions = doors.sessions();
-        if entry {
-            open(&sessions, SESSION, api_key_owner("key-1")).expect("an open entry");
+        if let Some(owner) = owner {
+            open(&sessions, SESSION, owner).expect("an open entry");
         }
         let body = (method == Method::POST).then_some(&ping);
         let pairs = [
@@ -2036,10 +2060,251 @@ async fn requests_in_a_session_by_caller_through_the_native_mount() {
             ("second user", Method::POST, 404, 0, Some(true)),
             ("second user", Method::GET, 404, 0, Some(true)),
             ("second user", Method::DELETE, 404, 0, Some(true)),
+            ("second user, cookie's", Method::POST, 404, 0, Some(true)),
             ("break-glass", Method::POST, 404, 0, Some(true)),
+            ("break-glass", Method::GET, 404, 0, Some(true)),
+            ("break-glass", Method::DELETE, 404, 0, Some(true)),
             ("same user", Method::POST, 200, 1, Some(true)),
+            ("same user, cookie's", Method::POST, 200, 1, Some(true)),
             ("another key", Method::POST, 200, 1, Some(true)),
             ("no entry", Method::POST, 200, 1, None),
+        ]
+    );
+}
+
+/// A second user's request while the owner's DELETE is held at the backend: its answer and
+/// how many requests have reached the backend, then the DELETE's answer and the entry.
+#[tokio::test]
+async fn a_second_users_request_while_the_owners_delete_is_held() {
+    let doors = Doors::new().await;
+    let sessions = doors.sessions();
+    open(&sessions, SESSION, api_key_owner("key-1")).expect("an open entry");
+    let owner = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
+    let second = doors.door(GatewayMount::Native, Arc::new(SecondUser));
+    let key = bearer_key();
+    let pairs = [
+        ("authorization", key.as_str()),
+        ("mcp-session-id", SESSION),
+        ("mcp-protocol-version", PROTOCOL),
+    ];
+    let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+    doors.gate.armed.store(true, Ordering::SeqCst);
+    let deleted = send(&owner, request(Method::DELETE, &pairs, None));
+    let meanwhile = async {
+        let arrived = tokio::time::timeout(Duration::from_secs(10), doors.gate.arrived.notified())
+            .await
+            .is_ok();
+        let held = sessions.entry(SESSION).map(|entry| state_name(entry.state));
+        let (status, _) = send(&second, request(Method::POST, &pairs, Some(&ping))).await;
+        let received = doors.take_received();
+        doors.gate.release.notify_one();
+        (arrived, held, status, received)
+    };
+    let ((deleted, _), meanwhile) = tokio::join!(deleted, meanwhile);
+    assert_eq!(
+        (meanwhile, deleted, sessions.entry(SESSION).is_some()),
+        ((true, Some("closing"), 404, 1), 200, false)
+    );
+}
+
+/// Whether a request sent 1000 s after an entry's last one keeps it past the idle expiry:
+/// the owner's does and a second user's does not. The clock stands still only while it is
+/// advanced, so no wait on the stub backend moves it.
+#[tokio::test]
+async fn a_request_that_moves_an_entrys_idle_expiry_by_caller() {
+    let key = bearer_key();
+    let pairs = [
+        ("authorization", key.as_str()),
+        ("mcp-session-id", SESSION),
+        ("mcp-protocol-version", PROTOCOL),
+    ];
+    let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+    let mut observed = Vec::new();
+    for (label, resolver) in [
+        ("owner", Arc::new(FixedKey("key-1")) as Arc<dyn KeyResolver>),
+        ("second user", Arc::new(SecondUser)),
+    ] {
+        let doors = Doors::new().await;
+        let sessions = doors.sessions();
+        open(&sessions, SESSION, api_key_owner("key-1")).expect("an open entry");
+        let door = doors.door(GatewayMount::Native, resolver);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1000)).await;
+        tokio::time::resume();
+        let (status, _) = send(&door, request(Method::POST, &pairs, Some(&ping))).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(801)).await;
+        sessions.sweep();
+        tokio::time::resume();
+        observed.push((label, status, sessions.entry(SESSION).is_some()));
+    }
+    assert_eq!(
+        observed,
+        vec![("owner", 200, true), ("second user", 404, false)]
+    );
+}
+
+/// The headers of an upgrade to a protocol that is not WebSocket.
+const UPGRADE: [(&str, &str); 2] = [("connection", "upgrade"), ("upgrade", "fixture")];
+
+/// What each admitted caller's request with upgrade headers answers, how many requests
+/// reach the backend for it, and that the entry stays open.
+#[tokio::test]
+async fn requests_with_upgrade_headers_by_caller_through_the_native_mount() {
+    let key = bearer_key();
+    let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+    let first = || Arc::new(FixedKey("key-1")) as Arc<dyn KeyResolver>;
+    let second = || Arc::new(SecondUser) as Arc<dyn KeyResolver>;
+    let mut observed = Vec::new();
+    for (label, method, resolver, entry) in [
+        ("second user", Method::GET, second(), true),
+        ("second user", Method::POST, second(), true),
+        ("owner", Method::GET, first(), true),
+        ("owner", Method::POST, first(), true),
+        ("no entry", Method::GET, second(), false),
+        ("no entry", Method::POST, second(), false),
+    ] {
+        let doors = Doors::new().await;
+        let sessions = doors.sessions();
+        if entry {
+            open(&sessions, SESSION, api_key_owner("key-1")).expect("an open entry");
+        }
+        let mut pairs = vec![
+            ("authorization", key.as_str()),
+            ("mcp-session-id", SESSION),
+            ("mcp-protocol-version", PROTOCOL),
+        ];
+        pairs.extend(UPGRADE);
+        let body = (method == Method::POST).then_some(&ping);
+        let door = doors.door(GatewayMount::Native, resolver);
+        let (status, _) = send(&door, request(method.clone(), &pairs, body)).await;
+        let open = state_of(&sessions, SESSION).map(|(state, _)| state == EntryState::Open);
+        observed.push((label, method, status, doors.take_received(), open));
+    }
+    assert_eq!(
+        observed,
+        vec![
+            ("second user", Method::GET, 404, 0, Some(true)),
+            ("second user", Method::POST, 404, 0, Some(true)),
+            ("owner", Method::GET, 200, 1, Some(true)),
+            ("owner", Method::POST, 200, 1, Some(true)),
+            ("no entry", Method::GET, 200, 1, None),
+            ("no entry", Method::POST, 200, 1, None),
+        ]
+    );
+}
+
+/// A credential the door refuses on a request with upgrade headers gets the door's own
+/// refusal, the same whether or not the session has an entry, and nothing reaches the
+/// backend. A revoked key's refusal, and the one for no credential, is also the one given
+/// without upgrade headers; break-glass is refused only with them.
+#[tokio::test]
+async fn refused_credentials_with_upgrade_headers_through_the_native_mount() {
+    let key = bearer_key();
+    let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+    let revoked = ("authorization", key.as_str());
+    let break_glass = ("x-gobby-break-glass", BREAK_GLASS);
+    let mut observed = Vec::new();
+    for (label, credential, cases) in [
+        (
+            "revoked key",
+            Some(revoked),
+            &[(true, true), (false, true), (true, false)][..],
+        ),
+        (
+            "no credential",
+            None,
+            &[(true, true), (false, true), (true, false)],
+        ),
+        (
+            "break-glass",
+            Some(break_glass),
+            &[(true, true), (false, true)],
+        ),
+    ] {
+        for method in [Method::GET, Method::POST] {
+            let body = (method == Method::POST).then_some(&ping);
+            let mut answers = Vec::new();
+            let mut received = 0;
+            let mut kept = true;
+            for &(entry, upgrade) in cases {
+                let doors = Doors::new().await;
+                let sessions = doors.sessions();
+                if entry {
+                    open(&sessions, SESSION, api_key_owner("key-1")).expect("an open entry");
+                }
+                let mut pairs = vec![
+                    ("mcp-session-id", SESSION),
+                    ("mcp-protocol-version", PROTOCOL),
+                ];
+                pairs.extend(credential);
+                if upgrade {
+                    pairs.extend(UPGRADE);
+                }
+                let door = doors.door(GatewayMount::Native, Arc::new(Revoked));
+                answers.push(send(&door, request(method.clone(), &pairs, body)).await);
+                received += doors.take_received();
+                kept &= sessions.entry(SESSION).is_some() == entry;
+            }
+            let statuses: Vec<_> = answers.iter().map(|(status, _)| *status).collect();
+            let equal = answers.windows(2).all(|pair| pair[0] == pair[1]);
+            observed.push((label, method, statuses, equal, received, kept));
+        }
+    }
+    assert_eq!(
+        observed,
+        vec![
+            ("revoked key", Method::GET, vec![401; 3], true, 0, true),
+            ("revoked key", Method::POST, vec![401; 3], true, 0, true),
+            ("no credential", Method::GET, vec![401; 3], true, 0, true),
+            ("no credential", Method::POST, vec![401; 3], true, 0, true),
+            ("break-glass", Method::GET, vec![401; 2], true, 0, true),
+            ("break-glass", Method::POST, vec![401; 2], true, 0, true),
+        ]
+    );
+}
+
+/// What a class B cookie's request in an open session answers by method: its status,
+/// whether it carries the confined caller's route refusal, and how many requests reach
+/// the backend.
+#[tokio::test]
+async fn class_b_requests_in_a_session_by_method_through_the_native_mount() {
+    let cookie = class_b_cookie();
+    let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+    let mut observed = Vec::new();
+    for (label, method, upgrade) in [
+        ("GET", Method::GET, false),
+        ("HEAD", Method::HEAD, false),
+        ("OPTIONS", Method::OPTIONS, false),
+        ("GET, upgrade", Method::GET, true),
+        ("POST", Method::POST, false),
+        ("DELETE", Method::DELETE, false),
+    ] {
+        let doors = Doors::new().await;
+        open(&doors.sessions(), SESSION, api_key_owner("key-1")).expect("an open entry");
+        let mut pairs = vec![
+            ("cookie", cookie.as_str()),
+            ("mcp-session-id", SESSION),
+            ("mcp-protocol-version", PROTOCOL),
+        ];
+        if upgrade {
+            pairs.extend(UPGRADE);
+        }
+        let body = (method == Method::POST).then_some(&ping);
+        let door = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
+        let (status, text) = send(&door, request(method, &pairs, body)).await;
+        let refused = text.contains("browser_route_forbidden");
+        observed.push((label, status, refused, doors.take_received()));
+    }
+    assert_eq!(
+        observed,
+        vec![
+            ("GET", 403, true, 0),
+            ("HEAD", 403, true, 0),
+            ("OPTIONS", 403, true, 0),
+            ("GET, upgrade", 403, true, 0),
+            ("POST", 200, false, 1),
+            ("DELETE", 200, false, 1),
         ]
     );
 }

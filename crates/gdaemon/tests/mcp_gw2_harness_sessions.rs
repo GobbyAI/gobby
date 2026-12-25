@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use gobby_core::api_key_format;
+use gobby_daemon::front_door::admission::cookie::BROWSER_COOKIE_PREFIX;
 
 use super::*;
 use crate::common::gw2_harness::{RECORDING_SERVER, RECORDING_TOOL, seed_recording_server};
@@ -151,6 +152,68 @@ fn each_caller_and_method_in_an_open_session() {
         ]
     );
     assert!(differing.is_empty(), "{}", differing.join("\n"));
+}
+
+/// The class B cookie an agent's sign-in link leaves. No assertion here prints the link or
+/// the cookie.
+fn class_b_cookie(harness: &GatewayHarness, agent: &Credential) -> Credential {
+    let minted = harness
+        .exchange(
+            "POST",
+            "/api/auth/sign-in-link",
+            agent,
+            Some(&json!({})),
+            WAIT,
+        )
+        .expect("the sign-in link request answers");
+    assert_eq!(minted.0, 200, "the sign-in link request");
+    let minted: Value = serde_json::from_str(&minted.2).expect("a JSON sign-in link");
+    let link = minted["url"].as_str().expect("a sign-in link");
+    let target = &link[link.find("/api/auth/sign-in?").expect("the sign-in route")..];
+    let signed_in = harness
+        .exchange("GET", target, &[], None, WAIT)
+        .expect("the sign-in answers");
+    assert_eq!(signed_in.0, 303, "the sign-in");
+    let cookie = signed_in
+        .1
+        .iter()
+        .find(|(name, _)| name == "set-cookie")
+        .and_then(|(_, value)| value.split(';').next())
+        .expect("the sign-in sets a cookie")
+        .to_owned();
+    assert!(
+        cookie.starts_with(&format!("gobby_session={BROWSER_COOKIE_PREFIX}")),
+        "an agent's sign-in sets a class B cookie"
+    );
+    vec![("cookie", cookie)]
+}
+
+/// A confined browser's GET and a POST with no credential in the operator's session, each
+/// followed by the operator's next request.
+#[test]
+fn a_confined_browser_and_no_credential_in_an_open_session() {
+    let harness = harness();
+    let operator = bearer(&harness.operator_key());
+    let agent = harness.agent_session(SEED_PROJECT_ID).headers();
+    let session = harness.mcp_session();
+    let cookie = class_b_cookie(&harness, &agent);
+    let observed = [
+        ("confined browser", &cookie, "GET"),
+        ("no credential", &Credential::new(), "POST"),
+    ]
+    .map(|(caller, credential, method)| {
+        let answered = status(&send(&harness, credential, &session, method, &ping()));
+        let after = status(&send(&harness, &operator, &session, "POST", &ping()));
+        (caller, answered, after)
+    });
+    harness.teardown();
+    assert_eq!(
+        observed,
+        [
+            ("confined browser", Some(403), Some(200)),
+            ("no credential", Some(401), Some(200)),
+        ]
+    );
 }
 
 /// Two requests in one session with one request id, the first still running: the first
