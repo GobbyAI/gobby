@@ -98,6 +98,7 @@ struct Fake {
     hold_interrupt: AtomicBool,
     hold_persist: AtomicBool,
     hold_start: AtomicBool,
+    wrong_provider: AtomicBool,
     starting: Notify,
     resume_start: Notify,
     plan_mode: AtomicBool,
@@ -233,7 +234,11 @@ impl ProviderHost for Provider {
             }
             Ok(TurnSession {
                 config: LiveConfig {
-                    provider: Some(self.0.into()),
+                    provider: Some(if self.1.wrong_provider.load(Ordering::SeqCst) {
+                        "codex".into()
+                    } else {
+                        self.0.into()
+                    }),
                     mode: self.1.mode(),
                     ..LiveConfig::default()
                 },
@@ -479,6 +484,94 @@ async fn concurrent_prepares_cannot_start_competing_providers_for_one_identity()
         .map(String::as_str)
         .collect();
     assert_eq!(starts, ["start claude"]);
+}
+
+#[tokio::test]
+async fn concurrent_prepares_for_one_provider_share_the_started_session() {
+    let rig = Rig::new();
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    let first = request("claude");
+    let second = request("claude");
+    let mut starting = rig.hosts.prepare(&first);
+    tokio::select! {
+        _ = &mut starting => panic!("first provider returned before release"),
+        result = tokio::time::timeout(WAIT, rig.fake.starting.notified()) => result.unwrap(),
+    }
+    let mut attaching = rig.hosts.prepare(&second);
+    for _ in 0..20 {
+        tokio::select! {
+            biased;
+            _ = &mut attaching => panic!("second prepare returned before the first start"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    assert_eq!(
+        rig.fake
+            .calls()
+            .iter()
+            .filter(|call| *call == "start claude")
+            .count(),
+        1
+    );
+    rig.fake.hold_start.store(false, Ordering::SeqCst);
+    rig.fake.resume_start.notify_one();
+    let first = tokio::time::timeout(WAIT, starting).await.unwrap().unwrap();
+    let second = tokio::time::timeout(WAIT, attaching)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.session_ref, second.session_ref);
+    assert_eq!(second.config.provider.as_deref(), Some("claude"));
+    assert_eq!(
+        rig.fake
+            .calls()
+            .iter()
+            .filter(|call| *call == "start claude")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn dropped_prepare_stops_the_partial_start_and_frees_the_identity() {
+    let rig = Rig::new();
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    let first = request("claude");
+    let mut starting = rig.hosts.prepare(&first);
+    tokio::select! {
+        _ = &mut starting => panic!("first provider returned before release"),
+        result = tokio::time::timeout(WAIT, rig.fake.starting.notified()) => result.unwrap(),
+    }
+    drop(starting);
+    rig.fake.hold_start.store(false, Ordering::SeqCst);
+    tokio::time::timeout(WAIT, rig.fake.stopped.notified())
+        .await
+        .expect("dropped start must stop its provider");
+    assert!(rig.hosts.callbacks(&target()).is_none());
+    let next = request("codex");
+    let session = tokio::time::timeout(WAIT, rig.hosts.prepare(&next))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.config.provider.as_deref(), Some("codex"));
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["stop".into(), "read".into(), "start codex".into()])
+    );
+}
+
+#[tokio::test]
+async fn wrong_provider_report_is_stopped_before_prepare_returns_an_error() {
+    let rig = Rig::new();
+    rig.fake.wrong_provider.store(true, Ordering::SeqCst);
+    assert!(rig.hosts.prepare(&request("claude")).await.is_err());
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["start claude".into(), "stop".into()])
+    );
+    assert!(rig.hosts.callbacks(&target()).is_none());
 }
 
 #[tokio::test]

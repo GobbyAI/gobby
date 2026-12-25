@@ -685,6 +685,30 @@ async fn feedback_is_settled_only_for_the_delivered_prompt() {
     }
 }
 
+#[tokio::test]
+async fn stale_delivery_cannot_settle_a_later_turns_feedback() {
+    let rig = Rig::new();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    request_revision(&rig, &callbacks, TURN, "revision A").await;
+    finish_prompt(&rig, &callbacks, TURN).await;
+    assert!(callbacks.prompt_delivered(TURN).await.is_err());
+    let sending = next_prompt(&rig, "sending").await;
+    assert_eq!(sending.matches("revision A").count(), 1);
+    assert!(callbacks.prompt_delivered(TURN).await.is_err());
+    rig.fake.stream_failed.store(true, Ordering::SeqCst);
+    finish_prompt(&rig, &callbacks, "sending").await;
+    rig.fake.stream_failed.store(false, Ordering::SeqCst);
+    assert_eq!(
+        next_prompt(&rig, "next")
+            .await
+            .matches("revision A")
+            .count(),
+        1
+    );
+    finish_prompt(&rig, &callbacks, "next").await;
+}
+
 #[test]
 fn deadlines_match_the_contract() {
     assert_eq!(APPROVAL_LIMIT, Duration::from_secs(300));
