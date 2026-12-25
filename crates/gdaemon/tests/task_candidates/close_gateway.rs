@@ -205,6 +205,7 @@ impl Gateway {
         let mut extensions = Extensions::new();
         extensions.insert(
             NativeTools::new(registry, table, Arc::new(FixtureSession))
+                .with_machine(Some(MACHINE.to_owned()))
                 .with_proxy(Arc::new(ProxyBackend::new(policy, compat))),
         );
         let mut handles = ContextHandles::new(None, ConfigEpoch::unpublished());
@@ -263,6 +264,7 @@ async fn checkout(hub: &Hub) -> Result<tempfile::TempDir> {
     let checkout = tempfile::tempdir()?;
     let root = checkout.path().canonicalize()?;
     git(&root, &["init", "--initial-branch=main"])?;
+    git(&root, &["config", "core.abbrev", "12"])?;
     std::fs::create_dir(root.join(".gobby"))?;
     std::fs::write(
         root.join(".gobby/project.json"),
@@ -286,12 +288,53 @@ async fn checkout(hub: &Hub) -> Result<tempfile::TempDir> {
     Ok(checkout)
 }
 
+/// Bind [`CALLER`] to the fixture definition with `terms` added.
+async fn bind_caller(hub: &Hub, terms: Value) -> Result<()> {
+    let db = hub.pool.get().await?;
+    db.execute(
+        "UPDATE session_variables SET variables = variables || $1
+         WHERE session_id = $2::text::uuid",
+        &[&json!({"_agent_type": "candidate-claims-fixture"}), &CALLER],
+    )
+    .await?;
+    db.execute(
+        "UPDATE agent_definitions SET definition_json = definition_json || $1
+         WHERE project_id = $2::text::uuid",
+        &[&terms, &PROJECT],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Commit `file` for task `#2` on the current branch and return the commit.
+fn commit(root: &Path, file: &str) -> Result<String> {
+    std::fs::write(root.join(file), "fixture change\n")?;
+    git(root, &["add", file])?;
+    let subject = format!("[task-candidates-#2] Add {file}");
+    git(root, &["commit", "-m", &subject])?;
+    let sha = std::fs::read_to_string(root.join(".git/refs/heads/fixture-change"))?;
+    Ok(sha.trim().to_owned())
+}
+
+/// Put the checkout on the branch `tool` needs. The branch of the main checkout is the
+/// integration branch, whose commits cannot be unlinked; the auto-link scan reads that branch.
+fn stand_for(root: &Path, tool: &str) -> Result<()> {
+    let branch = if tool == "auto_link_commits" {
+        "fixture-change"
+    } else {
+        "main"
+    };
+    git(root, &["checkout", branch])
+}
+
 #[tokio::test]
 async fn verified_close_gateway_refuses_unsafe_inputs_then_closes_once() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let hub = Hub::open().await?;
     let checkout = checkout(&hub).await?;
+    // Only a definition that respects task protections has the protection policy read.
+    bind_caller(&hub, json!({"respect_task_protections": true})).await?;
     let gateway = Gateway::open(&hub).await?;
     let request = json!({"task_id": "#2"});
     let (status, reply) = gateway.send("close_task", request.clone(), false).await?;
@@ -371,25 +414,8 @@ async fn verified_close_gateway_dispatches_evidence_and_commit_links() -> Result
     let checkout = checkout(&hub).await?;
     let root = checkout.path().canonicalize()?;
     git(&root, &["checkout", "-b", "fixture-change"])?;
-    std::fs::write(root.join("change.txt"), "fixture change\n")?;
-    git(&root, &["add", "change.txt"])?;
-    git(&root, &["commit", "-m", "[gobby-#2] Fixture change"])?;
-    let sha = std::fs::read_to_string(root.join(".git/refs/heads/fixture-change"))?;
-    let sha = sha.trim();
-    let db = hub.pool.get().await?;
-    db.execute(
-        "UPDATE session_variables SET variables = variables || $1
-         WHERE session_id = $2::text::uuid",
-        &[&json!({"_agent_type": "candidate-claims-fixture"}), &CALLER],
-    )
-    .await?;
-    db.execute(
-        "UPDATE agent_definitions SET definition_json = definition_json || $1
-         WHERE project_id = $2::text::uuid",
-        &[&json!({"task_attestation_writes": ["*"]}), &PROJECT],
-    )
-    .await?;
-    drop(db);
+    let sha = commit(&root, "change.txt")?;
+    bind_caller(&hub, json!({"task_attestation_writes": ["*"]})).await?;
 
     let gateway = Gateway::open(&hub).await?;
     let submission = json!({
@@ -420,8 +446,12 @@ async fn verified_close_gateway_dispatches_evidence_and_commit_links() -> Result
         .tool("get_task_diff", json!({"task_id": "#2"}))
         .await?;
     assert!(diff.to_string().contains("change.txt"), "{diff}");
-    let unlinked = gateway.tool("unlink_commit", link).await?;
+    let mut unlink = link;
+    unlink["reason"] = json!("Fixture unlink");
+    stand_for(&root, "unlink_commit")?;
+    let unlinked = gateway.tool("unlink_commit", unlink).await?;
     assert_eq!(unlinked["commits"], json!([]), "{unlinked}");
+    stand_for(&root, "auto_link_commits")?;
     let scanned = gateway
         .tool("auto_link_commits", json!({"task_id": "#2"}))
         .await?;
@@ -440,7 +470,8 @@ async fn verified_close_gateway_dispatches_evidence_and_commit_links() -> Result
         .tool(
             "repair_closed_candidate",
             json!({
-                "task_id": "#2", "review_id": Uuid::nil(), "reason": "Fixture repair",
+                "task_id": "#2", "review_id": Uuid::nil(), "expected_closed_commit_sha": sha,
+                "reason": "Repair without an archived review",
             }),
         )
         .await?;
@@ -448,5 +479,96 @@ async fn verified_close_gateway_dispatches_evidence_and_commit_links() -> Result
         repair["error"], "closed_candidate_repair_refused",
         "{repair}"
     );
+    Ok(())
+}
+
+/// Everything the close, attestation and commit-link writes change for [`ESCALATED`].
+async fn written(hub: &Hub) -> Result<Value> {
+    Ok(hub
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT jsonb_build_object(
+                'task', to_jsonb(t),
+                'sessions', (SELECT count(*) FROM session_tasks WHERE task_id = t.id),
+                'events', (SELECT count(*) FROM task_lifecycle_events WHERE task_id = t.id),
+                'variables', (SELECT variables FROM session_variables
+                              WHERE session_id = $2::text::uuid))
+             FROM tasks t WHERE id = $1::text::uuid",
+            &[&ESCALATED, &CALLER],
+        )
+        .await?
+        .get(0))
+}
+
+#[tokio::test]
+async fn verified_close_gateway_writes_nothing_under_a_lost_lease() -> Result<()> {
+    let hub = Hub::open().await?;
+    let checkout = checkout(&hub).await?;
+    let root = checkout.path().canonicalize()?;
+    git(&root, &["checkout", "-b", "fixture-change"])?;
+    let linked = commit(&root, "linked.txt")?;
+    let unlinked = commit(&root, "unlinked.txt")?;
+    commit(&root, "scanned.txt")?;
+    bind_caller(&hub, json!({"task_attestation_writes": ["*"]})).await?;
+    let gateway = Gateway::open(&hub).await?;
+    gateway
+        .tool(
+            "link_commit",
+            json!({"task_id": "#2", "commit_sha": linked}),
+        )
+        .await?;
+
+    let writes = [
+        (
+            "record_attestation",
+            json!({"task_id": "#2", "kind": "fixture-evidence", "result": "verified",
+                   "summary": "Fixture evidence", "idempotency_key": "lost-lease-key"}),
+        ),
+        (
+            "unlink_commit",
+            json!({"task_id": "#2", "commit_sha": linked, "reason": "Fixture unlink"}),
+        ),
+        (
+            "link_commit",
+            json!({"task_id": "#2", "commit_sha": unlinked}),
+        ),
+        ("auto_link_commits", json!({"task_id": "#2"})),
+        ("close_task", json!({"task_id": "#2"})),
+    ];
+    let before = written(&hub).await?;
+    let set_epoch = "UPDATE deployment_runtime SET fencing_epoch = $1 WHERE deployment_token = $2";
+    for lease in ["superseded", "revoked"] {
+        if lease == "superseded" {
+            let db = hub.pool.get().await?;
+            db.execute(set_epoch, &[&2_i64, &FENCE]).await?;
+        } else {
+            hub.pool.rebind_fence(WriteFence::new(FENCE, 2));
+            hub.pool.revoke_fence();
+        }
+        for (tool, arguments) in &writes {
+            stand_for(&root, tool)?;
+            let (status, reply) = gateway.send(tool, arguments.clone(), true).await?;
+            assert!(
+                status != 200 || reply["success"] == false || reply["result"]["error"].is_string(),
+                "{lease} {tool}: {status} {reply}"
+            );
+            assert_eq!(written(&hub).await?, before, "{lease} {tool}");
+        }
+        assert!(gateway.publisher.filters().is_empty(), "{lease}");
+    }
+
+    // The same calls write under a live lease, so only the lease refused them.
+    hub.pool.rebind_fence(WriteFence::new(FENCE, 2));
+    let mut last = before;
+    for (tool, arguments) in writes {
+        stand_for(&root, tool)?;
+        let reply = gateway.tool(tool, arguments).await?;
+        let now = written(&hub).await?;
+        assert_ne!(now, last, "{tool}: {reply}");
+        last = now;
+    }
+    assert!(!last["task"]["closed_at"].is_null(), "{last}");
     Ok(())
 }
