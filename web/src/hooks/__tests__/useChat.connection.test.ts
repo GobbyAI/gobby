@@ -173,6 +173,49 @@ describe("useChat connection lifecycle", () => {
     expect(result.current.isStreaming).toBe(false);
   });
 
+  it("gives a new request its own outage deadline after recovery", async () => {
+    vi.useFakeTimers();
+    try {
+      await loadModule();
+      const { result } = renderHook(() => useChat());
+      const first = mockWs.instances[0];
+      act(() => first.simulateOpen());
+      act(() => first.simulateClose());
+      act(() => vi.advanceTimersByTime(2_000));
+      const recovered = mockWs.instances[1];
+      act(() => recovered.simulateOpen());
+      act(() => result.current.sendMessage("New request"));
+      act(() => vi.advanceTimersByTime(27_000));
+      act(() => recovered.simulateClose());
+      act(() => vi.advanceTimersByTime(1_000));
+
+      expect(result.current.isStreaming).toBe(true);
+      expect(result.current.isThinking).toBe(true);
+      act(() => vi.advanceTimersByTime(28_999));
+      expect(result.current.isStreaming).toBe(true);
+      act(() => vi.advanceTimersByTime(1));
+      expect(result.current.isStreaming).toBe(false);
+      expect(result.current.isThinking).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels the pending reconnect and stream expiry on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      await loadModule();
+      const { unmount } = renderHook(() => useChat());
+      const ws = mockWs.instances[0];
+      act(() => ws.simulateOpen());
+      act(() => ws.simulateClose());
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("clears streaming state after 30 seconds of failed reconnects", async () => {
     vi.useFakeTimers();
     try {
@@ -183,17 +226,16 @@ describe("useChat connection lifecycle", () => {
       act(() => result.current.sendMessage("Hello"));
       act(() => mockWs.instances[0].simulateClose());
 
-      for (let attempt = 0; attempt < 14; attempt += 1) {
-        act(() => vi.advanceTimersByTime(2_000));
-        act(() =>
-          mockWs.instances[mockWs.instances.length - 1]?.simulateClose(),
-        );
+      for (const delay of [2_000, 4_000, 8_000]) {
+        act(() => vi.advanceTimersByTime(delay));
+        act(() => mockWs.instances.at(-1)?.simulateClose());
       }
 
+      act(() => vi.advanceTimersByTime(15_999));
       expect(result.current.isStreaming).toBe(true);
       expect(result.current.isThinking).toBe(true);
 
-      act(() => vi.advanceTimersByTime(2_000));
+      act(() => vi.advanceTimersByTime(1));
 
       expect(result.current.isStreaming).toBe(false);
       expect(result.current.isThinking).toBe(false);
