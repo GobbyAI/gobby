@@ -135,12 +135,14 @@ async fn one_connection_serves_every_scheduler_step() -> Result<()> {
     let pool = Pool::build(
         db.url(),
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-gdaemon-cron-single".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?
     .with_fence(fence.clone());
+    // A pool holds at least two connections, so the test keeps the other one.
+    let _held = pool.get().await?;
     let settings = || CronSettings {
         scheduler: SchedulerConfig::default(),
         running_timeout: Duration::from_secs(1_440),
