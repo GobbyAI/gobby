@@ -289,15 +289,11 @@ impl AcpClient {
     }
 
     /// Opens one ACP session for discovery and releases the provider before returning.
-    pub fn discover_session(
-        options: AcpLaunchOptions,
-    ) -> impl Future<Output = Result<Value, ClientError>> + Send {
-        async move {
-            let mut client = Self::start(options, AcpCallbacks::default()).await?;
-            let result = client.create_session(None).await;
-            client.stop().await;
-            result
-        }
+    pub async fn discover_session(options: AcpLaunchOptions) -> Result<Value, ClientError> {
+        let mut client = Self::start(options, AcpCallbacks::default()).await?;
+        let result = client.create_session(None).await;
+        client.stop().await;
+        result
     }
 
     pub async fn create_session(&mut self, cwd: Option<PathBuf>) -> Result<Value, ClientError> {
