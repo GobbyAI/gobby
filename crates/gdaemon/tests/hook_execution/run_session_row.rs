@@ -1092,7 +1092,9 @@ fn a_runs_own_clear_cancels_it_and_its_new_conversation_is_refused() -> Result<(
         seat(&hub, cli, "active")?;
         let mut input = hook(&hub, named, OWN_CONVERSATION);
         input["reason"] = json!("clear");
-        accepted(&hub, &from_process(named, input, cli))?;
+        let mut end = from_process(named, input, cli);
+        end.input["terminal_context"]["gobby_agent_run_id"] = json!(RUN);
+        accepted(&hub, &end)?;
         if cancel(&hub)? != cancelled() {
             wrong.push(format!("{} end: {:?}", named.2, cancel(&hub)?));
         }
