@@ -584,7 +584,7 @@ fn pool_failure(_error: PoolError) -> ToolError {
     raised("Task storage is temporarily unavailable.")
 }
 
-fn write_failure(error: WriteError) -> ToolError {
+pub(crate) fn write_failure(error: WriteError) -> ToolError {
     match error {
         WriteError::Transaction(TransactionError::Pool(error)) => pool_failure(error),
         other => raised(other),

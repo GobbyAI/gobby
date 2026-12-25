@@ -1096,7 +1096,7 @@ fn a_fast_forward_lands_the_exact_candidate() -> Result<()> {
             )]
         );
         // The tool's own names are set on top of the runner's environment, which still has PATH.
-        assert_eq!(world.shim.take("targets")?, [sha.clone()]);
+        assert_eq!(world.shim.take("targets")?, [sha.as_str()]);
         assert_eq!(
             world.shim.take("environment")?,
             [format!(
