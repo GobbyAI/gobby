@@ -112,10 +112,12 @@ fn remember_response_credential_with_parent<'a>(
 }
 
 fn parent_can_hold_credential(parent: Option<ProcessInfo>) -> bool {
-    // A shared host's PID belongs to every thread. Treat a Codex process
-    // whose arguments are unavailable as a possible shared host.
-    parent.is_none_or(|process| {
-        !is_codex_shared_host(&process) && (process.name != "codex" || process.argv.is_some())
+    // A shared host's PID belongs to every thread. A failed lookup or Codex
+    // without readable arguments cannot prove the parent is a dedicated CLI.
+    parent.is_some_and(|process| {
+        let unprovable_codex =
+            process.name == "codex" && process.argv.as_ref().is_none_or(Vec::is_empty);
+        !unprovable_codex && !is_codex_shared_host(&process)
     })
 }
 

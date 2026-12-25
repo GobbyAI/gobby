@@ -306,26 +306,32 @@ fn a_shared_hosts_response_credential_is_not_kept() {
 
 #[test]
 fn an_unreadable_codex_parent_keeps_no_credential() {
-    assert_parent_keeps_no_credential(unreadable_codex_parent);
+    let (records, caller) = observe_parent_cache(unreadable_codex_parent);
+    assert_eq!(records, 0);
+    assert!(matches!(caller, Caller::Unbound));
 }
 
 #[test]
 fn an_unreadable_parent_process_keeps_no_credential() {
-    assert_parent_keeps_no_credential(|| None);
+    let (records, caller) = observe_parent_cache(|| None);
+    assert_eq!(records, 0);
+    assert!(matches!(caller, Caller::Unbound));
 }
 
 #[test]
 fn a_codex_parent_with_empty_arguments_keeps_no_credential() {
-    assert_parent_keeps_no_credential(|| {
+    let (records, caller) = observe_parent_cache(|| {
         Some(ProcessInfo {
             parent: None,
             name: "codex".into(),
             argv: Some(Vec::new()),
         })
     });
+    assert_eq!(records, 0);
+    assert!(matches!(caller, Caller::Unbound));
 }
 
-fn assert_parent_keeps_no_credential(parent: impl Fn() -> Option<ProcessInfo>) {
+fn observe_parent_cache(parent: impl Fn() -> Option<ProcessInfo>) -> (usize, Caller) {
     let home = machine_key_home();
     isolated(home.path(), || {
         let request = envelope("sid-1", &[]);
@@ -336,18 +342,10 @@ fn assert_parent_keeps_no_credential(parent: impl Fn() -> Option<ProcessInfo>) {
                 .is_ok_and(|rest| rest == json!({"continue": true})),
             "response must contain only the hook decision"
         );
-        assert_eq!(
-            record_count(home.path()),
-            0,
-            "an unproven parent must leave no record"
-        );
-
+        let records = record_count(home.path());
         store_for_this_cli(home.path(), &credential("sid-1"));
-        assert!(matches!(
-            caller_for_with_parent(&request, parent),
-            Caller::Unbound
-        ));
-    });
+        (records, caller_for_with_parent(&request, parent))
+    })
 }
 
 #[test]
