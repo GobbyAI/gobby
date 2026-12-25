@@ -23,6 +23,8 @@ use uuid::Uuid;
 
 use super::common::{Hub, terminal};
 
+mod cancellation;
+
 #[derive(Debug)]
 enum Event {
     Probe,
