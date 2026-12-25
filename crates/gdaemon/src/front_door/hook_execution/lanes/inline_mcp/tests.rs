@@ -474,6 +474,124 @@ fn inline_call_config_rejects_out_of_range_values() {
     }
 }
 
+#[tokio::test]
+async fn inline_mcp_reads_live_config_patches_and_refuses_an_invalid_stored_value()
+-> anyhow::Result<()> {
+    use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
+    use gobby_runtime::{ConfigPatchAuthority, ConfigPatcher};
+
+    let (_database, pool) = seeded_hub(&json!({})).await?;
+    let home = tempfile::tempdir()?;
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let context = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&pool)),
+        config,
+        home: home.path().to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Default::default(),
+    });
+    let token = gobby_core::grant::deployment_token(home.path());
+    let client = pool.get().await?;
+    let revision: i64 = client
+        .query_one("SELECT revision FROM config_state", &[])
+        .await?
+        .get(0);
+    client
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, 1, $2)",
+            &[&token, &Uuid::new_v4().to_string()],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO config_active_state (deployment_token, revision, state)
+         VALUES ($1, $2, $3)",
+            &[
+                &token,
+                &revision,
+                &json!({"desired_values": {}, "active_values": {},
+            "desired_overrides": {}, "pending_restart_keys": [], "failed_live_keys": {},
+            "desired_bindings": {}, "active_bindings": {}}),
+            ],
+        )
+        .await?;
+    drop(client);
+
+    let patcher = ConfigPatcher::new(Arc::clone(&pool), &context);
+    let patch = json!({
+        "expected_revision": revision,
+        "values": {"hooks.inline_mcp_wait_seconds": 4.5,
+                   "hooks.inline_mcp_shared_timeout_seconds": 15,
+                   "hooks.inline_mcp_credential_ttl_seconds": 12}
+    });
+    let apply = async {
+        let answer = patcher.patch(ConfigPatchAuthority::Operator, &patch).await;
+        anyhow::ensure!(answer.get("error").is_none(), "inline config patch failed");
+        Ok::<(), anyhow::Error>(())
+    };
+    // Mirror publication after all three values become visible to a separate connection.
+    let publish = async {
+        let client = pool.get().await?;
+        let committed_revision = revision + 1;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let updated = client.execute(
+                    "UPDATE config_active_state a SET revision = $2,
+                         state = jsonb_set(a.state, '{active_values}', changes.active_values)
+                     FROM (SELECT jsonb_object_agg(key, value::jsonb) AS active_values FROM config_store
+                           WHERE revision = $2 HAVING count(*) = 3) changes
+                     WHERE a.deployment_token = $1",
+                    &[&token, &committed_revision],
+                ).await?;
+                if updated == 1 {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+        }).await?
+    };
+    tokio::try_join!(apply, publish)?;
+    let epoch = context.config_epoch();
+    assert_eq!(epoch.revision, revision + 1);
+    let port = unread_port(&delivery()).with_config(&epoch.active_values);
+    let limits = port.calls.limits.expect("published hook limits");
+    assert_eq!(limits.wait, Duration::from_millis(4500));
+    assert_eq!(limits.shared, Duration::from_secs(15));
+    assert_eq!(limits.credential_ttl, 12);
+
+    let client = pool.get().await?;
+    assert_eq!(client.execute(
+        "UPDATE config_store SET value = '61' WHERE key = 'hooks.inline_mcp_credential_ttl_seconds'",
+        &[],
+    ).await?, 1);
+    drop(client);
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        patcher.patch(
+            ConfigPatchAuthority::Operator,
+            &json!({
+                "expected_revision": epoch.revision,
+                "values": {"hooks.inline_mcp_wait_seconds": 5}
+            }),
+        ),
+    )
+    .await?;
+    assert_eq!(answer["error"]["code"], "validation_error");
+    assert!(
+        answer["error"]["path"]
+            .to_string()
+            .contains("inline_mcp_credential_ttl_seconds")
+    );
+    assert_eq!(context.config_epoch(), epoch);
+    Ok(())
+}
+
 /// RED 5160 row 2 at the port (FAIL at RED: no error). A malformed result is an error that names
 /// the tool, and neither the error nor the log quotes the payload.
 #[tokio::test]
