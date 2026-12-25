@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::db::{MACHINE, OTHER, PROJECT, SESSION, put_variables, stored_variables, with_db};
 use super::definition_binding::{BindingCall, FixtureDefinitionWorkspaceBinding};
+use super::{ledgers, stored_ledgers};
 
 const CONFIGURED: &str = "fixture-session-start-configured";
 const RETAINED: &str = "fixture-session-start-retained";
@@ -355,4 +356,35 @@ fn bound_session_start_holds_an_expired_row_and_writes_nothing() -> Result<()> {
         assert!(binding.take_calls().is_empty());
         Ok(())
     })
+}
+
+/// A session start goes ahead with a definition that declares the edit ledgers, writes its
+/// ordinary variable, and leaves the ledgers as they were: stored, or absent.
+#[test]
+fn session_start_leaves_the_edit_ledgers_a_definition_declares() -> Result<()> {
+    for before in [ledgers("kept"), serde_json::Map::new()] {
+        with_db(async |pool| {
+            configure_default(&pool, CONFIGURED).await?;
+            let definition_id = seed_definition(&pool, CONFIGURED).await?;
+            let mut declared = ledgers("forged");
+            declared.insert("fixture_declared".into(), json!("written"));
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE agent_definitions
+                     SET definition_json = jsonb_set(definition_json, '{workflows,variables}', $2)
+                     WHERE id = $1",
+                    &[&definition_id, &Value::Object(declared)],
+                )
+                .await?;
+            put_variables(&pool, &Value::Object(before.clone())).await?;
+
+            let stored = assert_applied(&pool, CONFIGURED, definition_id).await?;
+
+            assert_eq!(stored["fixture_declared"], "written");
+            assert_eq!(stored_ledgers(&stored), before);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

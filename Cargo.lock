@@ -3592,6 +3592,7 @@ dependencies = [
  "gobby-test-support",
  "hdbscan",
  "icu_casemap",
+ "jsonschema",
  "log",
  "regex",
  "reqwest",

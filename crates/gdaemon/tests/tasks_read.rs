@@ -85,6 +85,9 @@ use crate::fixture_database::migrated_database;
 use crate::http_replay::normalize::{document_rules, sort_collections};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
+#[path = "tasks_read/close_replay.rs"]
+mod close_replay;
+
 /// The `front_door.routes` key of the native Tasks family.
 const TASKS: &str = "tasks";
 /// The path prefix the Tasks family owns.

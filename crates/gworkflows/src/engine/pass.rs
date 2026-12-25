@@ -234,9 +234,17 @@ pub(super) struct AllowEvaluation {
     pub(super) latency_ms: f64,
 }
 
+/// A stored rule that produced at least one block gate in this pass.
+pub struct RuleBlockMetric {
+    pub rule_name: String,
+    pub latency_ms: f64,
+    pub lookahead: bool,
+}
+
 #[derive(Default)]
 pub(super) struct PassObservations {
     pub(super) allows: Vec<AllowEvaluation>,
+    pub(super) blocks: Vec<RuleBlockMetric>,
     pub(super) suppressions: Vec<SuppressedTurnEnd>,
 }
 
@@ -381,11 +389,13 @@ impl PassDriver {
             .filter(|rule| rule.body.retry_limit == lane)
         {
             let previous_gates = gates.len();
-            let allows = observations
-                .as_mut()
-                .map(|observations| &mut observations.allows);
             if run
-                .rule_applies(rule, &mut gates, suppression.is_some(), allows)
+                .rule_applies(
+                    rule,
+                    &mut gates,
+                    suppression.is_some(),
+                    observations.as_deref_mut(),
+                )
                 .await?
             {
                 matched.push(rule.id);
@@ -449,7 +459,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         rule: &CompiledRule,
         gates: &mut Vec<BlockGate>,
         suppress_turn_end_blocks: bool,
-        allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
+        observations: Option<&mut PassObservations>,
     ) -> Result<bool, PassError> {
         let data = self.input.data;
         if !selected(
@@ -472,6 +482,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         }
         // The replay and the retry-limit lane run block effects only.
         let replay = self.mode != PassMode::Full;
+        let started = observations.as_ref().map(|_| Instant::now());
         if replay || (!suppress_turn_end_blocks && !gates.is_empty()) {
             for effect in rule.effects.iter().filter(|effect| is_block(effect)) {
                 if effect_matches_event(effect, data)
@@ -480,12 +491,19 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
                     // The replay keeps effect metadata. A later inline gate in a full pass
                     // carries no delivery metadata (evaluation.py:778-783).
                     gates.push(self.gate(rule, effect, replay).await?);
+                    if let Some((observations, started)) = observations.zip(started) {
+                        observations.blocks.push(RuleBlockMetric {
+                            rule_name: rule.name.clone(),
+                            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            lookahead: true,
+                        });
+                    }
                     return Ok(true);
                 }
             }
             return Ok(false);
         }
-        let started = allow_evaluations.as_ref().map(|_| Instant::now());
+        let previous_gates = gates.len();
         let mut applied = false;
         let mut deferred = None;
         for effect in &rule.effects {
@@ -522,12 +540,23 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         if let Some(effect) = deferred {
             gates.push(self.gate(rule, effect, true).await?);
             applied = true;
-        } else if let Some((evaluations, started)) = allow_evaluations.zip(started) {
-            // Telemetry records evaluated rules even when all effect conditions miss.
-            evaluations.push(AllowEvaluation {
-                rule_name: rule.name.clone(),
-                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+        }
+        if let Some((observations, started)) = observations.zip(started) {
+            let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if gates.len() > previous_gates {
+                observations.blocks.push(RuleBlockMetric {
+                    rule_name: rule.name.clone(),
+                    latency_ms,
+                    lookahead: false,
+                });
+            }
+            if deferred.is_none() {
+                // Telemetry records evaluated rules even when all effect conditions miss.
+                observations.allows.push(AllowEvaluation {
+                    rule_name: rule.name.clone(),
+                    latency_ms,
+                });
+            }
         }
         Ok(applied)
     }

@@ -15,11 +15,23 @@ use crate::support::{fixture_pool, fixture_runtime, migrated_database};
 const SESSION: Uuid = Uuid::from_u128(622);
 const NOTICE: &str = "Step transition: collecting -> ready\nReady to proceed";
 const PENDING: &str = "enforce_pending_step_transition_notice";
+/// The edit-attribution ledgers that only the runtime's own recorder writes.
+const EDIT_LEDGERS: [&str; 8] = [
+    "task_edited_checkout_hashes",
+    "task_edited_checkout_times",
+    "task_live_edit_starts",
+    "task_edited_file_times",
+    "task_edited_file_checkouts_history",
+    "task_edited_file_checkouts_history_started_at",
+    "session_edited_files",
+    "task_edited_files",
+];
 
 async fn deliver(
     driver: &impl RuleDriver,
     kind: HookEventType,
     native_hook: &str,
+    tool: Value,
     metadata: Value,
     supports_model_context: bool,
 ) -> DriverOutcome {
@@ -29,15 +41,7 @@ async fn deliver(
     hook.metadata
         .insert("_native_hook_type".into(), json!(native_hook));
     if kind == HookEventType::AfterTool {
-        hook.data = object(json!({
-            "tool_name": "mcp__gobby__call_tool",
-            "tool_input": {
-                "server_name": "fixture-server",
-                "tool_name": "signal",
-                "arguments": {},
-            },
-            "tool_output": {"success": true},
-        }));
+        hook.data = object(tool);
     }
     driver
         .evaluate(DriverInput {
@@ -64,16 +68,46 @@ struct Completion {
     repeat_prompt: DriverOutcome,
 }
 
+/// The proxied call that the collecting step's handlers answer.
+fn signal() -> Value {
+    json!({
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {
+            "server_name": "fixture-server",
+            "tool_name": "signal",
+            "arguments": {},
+        },
+        "tool_output": {"success": true},
+    })
+}
+
+fn success_handler(variable: &str, value: Value) -> Value {
+    json!({"server": "fixture-server", "tool": "signal", "action": "set_variable",
+           "variable": variable, "value": value})
+}
+
 fn run_completion(metadata: Value, supports_model_context: bool) -> Option<Completion> {
+    run_calls(
+        vec![success_handler("fixture_ready", json!(true))],
+        vec![signal()],
+        metadata,
+        supports_model_context,
+    )
+}
+
+/// Delivers `calls` in turn to one step with `handlers`; the response is the last call's.
+fn run_calls(
+    handlers: Vec<Value>,
+    calls: Vec<Value>,
+    metadata: Value,
+    supports_model_context: bool,
+) -> Option<Completion> {
     let db = migrated_database()?;
     seed_step_fixture(db.url(), SESSION);
     let pool = Arc::new(fixture_pool(db.url()));
     let report = fixture_runtime().block_on(async {
         let snapshot = json!({"steps": [
-            {"name": "collecting", "on_mcp_success": [
-                {"server": "fixture-server", "tool": "signal", "action": "set_variable",
-                 "variable": "fixture_ready", "value": true}
-            ], "transitions": [{"to": "ready", "when": "vars.fixture_ready == True"}]},
+            {"name": "collecting", "on_mcp_success": handlers, "transitions": [{"to": "ready", "when": "vars.fixture_ready == True"}]},
             {"name": "ready", "status_message": "Ready to proceed"},
         ]});
         let client = pool.get().await.expect("fixture client");
@@ -96,14 +130,21 @@ fn run_completion(metadata: Value, supports_model_context: bool) -> Option<Compl
         let lifecycle = crate::lifecycle_rewrite::subject(Seams::default())
             .with_active_step_read(Arc::new(HubActiveStepRead::new(pool.clone())));
         let driver = subject(Vec::new(), probe.clone(), Arc::new(lifecycle));
-        let response = deliver(
-            &driver,
-            HookEventType::AfterTool,
-            "PostToolUse",
-            metadata,
-            supports_model_context,
-        )
-        .await;
+        let mut response = None;
+        for tool in calls {
+            response = Some(
+                deliver(
+                    &driver,
+                    HookEventType::AfterTool,
+                    "PostToolUse",
+                    tool,
+                    metadata.clone(),
+                    supports_model_context,
+                )
+                .await,
+            );
+        }
+        let response = response.expect("at least one fixture call");
         let after_completion = probe.variables();
         let client = pool.get().await.expect("fixture client");
         let row = client
@@ -119,6 +160,7 @@ fn run_completion(metadata: Value, supports_model_context: bool) -> Option<Compl
             &driver,
             HookEventType::BeforeAgent,
             "UserPromptSubmit",
+            Value::Null,
             json!({}),
             true,
         )
@@ -128,6 +170,7 @@ fn run_completion(metadata: Value, supports_model_context: bool) -> Option<Compl
             &driver,
             HookEventType::BeforeAgent,
             "UserPromptSubmit",
+            Value::Null,
             json!({}),
             true,
         )
@@ -216,4 +259,47 @@ fn failed_or_duplicate_after_tool_leaves_the_step_and_notice_unchanged() {
         assert!(!report.after_completion.contains_key(PENDING));
         assert_eq!(report.response.response.context, None);
     }
+}
+
+/// Neither a step's success handler nor a finished native set_variable writes an edit ledger;
+/// both still write another variable.
+#[test]
+fn step_completion_cannot_write_the_edit_ledgers() {
+    let mut handlers: Vec<_> = EDIT_LEDGERS
+        .iter()
+        .map(|name| success_handler(name, json!({})))
+        .collect();
+    handlers.push(success_handler("fixture_ready", json!(true)));
+    let Some(handled) = run_calls(handlers, vec![signal()], json!({}), true) else {
+        return;
+    };
+    assert_eq!(handled.step, "ready");
+    assert_eq!(handled.after_completion["fixture_ready"], true);
+
+    let native = |name: &str| {
+        json!({
+            "tool_name": "mcp__gobby__set_variable",
+            "tool_input": {"name": name, "value": {}},
+            "tool_output": {"success": true, "value": {}},
+        })
+    };
+    let mut calls: Vec<_> = EDIT_LEDGERS.iter().map(|name| native(name)).collect();
+    calls.push(native("fixture_native"));
+    let Some(written) = run_calls(Vec::new(), calls, json!({}), true) else {
+        return;
+    };
+    assert_eq!(written.after_completion["fixture_native"], json!({}));
+
+    let mut leaked = Vec::new();
+    for name in EDIT_LEDGERS {
+        if handled.after_completion.contains_key(name) || handled.step_variables.get(name).is_some()
+        {
+            leaked.push(format!("handler wrote {name}"));
+        }
+        if written.after_completion.contains_key(name) || written.step_variables.get(name).is_some()
+        {
+            leaked.push(format!("native set_variable wrote {name}"));
+        }
+    }
+    assert!(leaked.is_empty(), "{}", leaked.join("\n"));
 }

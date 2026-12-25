@@ -1,3 +1,4 @@
+use super::live_decisions::assert_native_denial;
 use super::*;
 
 const MESSAGE: &str = "[Gobby] Daemon down. Please wait.";
@@ -135,11 +136,9 @@ fn spawned_connect_blocks_before_planned_precompact_bypass() -> TestResult {
 }
 
 #[test]
-fn spawned_connect_direct_post_fallback_blocks() -> TestResult {
+fn spawned_connect_pre_tool_denies_even_without_an_inbox() -> TestResult {
     let output = run_spawned_connect("PreToolUse", false, true)?;
-    assert_eq!(output.status.code(), Some(2));
-    assert_eq!(String::from_utf8(output.stderr)?.trim(), MESSAGE);
-    Ok(())
+    assert_native_denial(&output, "codex")
 }
 
 #[test]
@@ -233,7 +232,7 @@ fn spawned_restart_gap_continues_post_tool_batch_and_pauses_pre_tool_use() -> Te
 
         let (pre_tool, _) =
             run_spawned_claude_gap("pre-tool-use", Some(("restart", 1.0)), supervisor_up)?;
-        assert_daemon_down(pre_tool, &context)?;
+        assert_native_denial(&pre_tool, "claude")?;
     }
     Ok(())
 }
@@ -292,10 +291,42 @@ fn spawned_outage_admits_the_seats_own_recheck_and_hold_calls() -> TestResult {
 }
 
 #[test]
-fn spawned_outage_still_pauses_other_tool_calls() -> TestResult {
-    for stdin in [VALID_STDIN, TASK_WORK] {
+fn spawned_outage_denies_other_tool_calls() -> TestResult {
+    let third_party = SET_HANDOFF.replace("mcp__gobby__call_tool", "call_tool");
+    let near_miss = SET_HANDOFF.replace("mcp__gobby__call_tool", "mcp__gobby_extra__call_tool");
+    let wrong_method = SET_HANDOFF.replace("set_handoff", "set_handoff_extra");
+    for stdin in [
+        &third_party,
+        &near_miss,
+        &wrong_method,
+        VALID_STDIN,
+        TASK_WORK,
+    ] {
         let (output, _) = run_spawned_claude_gap_with("pre-tool-use", None, false, stdin)?;
-        assert_daemon_down(output, stdin)?;
+        assert_native_denial(&output, "claude")?;
     }
     Ok(())
+}
+
+#[test]
+fn spawned_grok_outage_admits_exact_proxy_hold_call() -> TestResult {
+    let output = run_grok_proxy_outage(SET_HANDOFF)?;
+    assert_continues(output, "Grok proxy hold call")
+}
+
+#[test]
+fn spawned_grok_outage_denies_exact_proxy_non_hold_call() -> TestResult {
+    let output = run_grok_proxy_outage(TASK_WORK)?;
+    assert_native_denial(&output, "grok")
+}
+
+fn run_grok_proxy_outage(stdin: &str) -> Result<Output, Box<dyn std::error::Error>> {
+    let stdin = stdin.replace("mcp__gobby__call_tool", "mcp_gobby_call_tool");
+    run_temp_ghook(
+        "grok",
+        "pre_tool_use",
+        &closed_local_url()?,
+        &stdin,
+        &[("GOBBY_IS_SPAWNED_AGENT", "1")],
+    )
 }
