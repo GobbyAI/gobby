@@ -207,6 +207,32 @@ pub(crate) async fn link_creator(
     Ok(())
 }
 
+/// Hold `tasks` until `tx` ends, each before any ancestor of it, as a reopen and a close lock
+/// them, and otherwise by id. The depth follows the parent links, because [`path_cache`] stops at
+/// a task without a sequence number. A task moved between the read and the lock may keep its
+/// older place.
+pub(crate) async fn lock_existing(
+    tx: &Transaction<'_>,
+    tasks: &[String],
+) -> Result<(), WriteError> {
+    tx.query(
+        "SELECT 1 FROM tasks t WHERE t.id = ANY($1::text[]::uuid[])
+         ORDER BY (
+             WITH RECURSIVE up(parent, depth) AS (
+                 SELECT t.parent_task_id, 0
+                 UNION ALL
+                 SELECT p.parent_task_id, up.depth + 1
+                 FROM up JOIN tasks p ON p.id = up.parent WHERE up.depth < $2
+             )
+             SELECT MAX(depth) FROM up
+         ) DESC, t.id
+         FOR UPDATE OF t",
+        &[&tasks, &(MAX_DEPTH as i32)],
+    )
+    .await?;
+    Ok(())
+}
+
 /// `_lock_open_parent` (`_creation.py:110-131`). A missing parent is left to the
 /// foreign key at INSERT.
 async fn lock_open_parent(tx: &Transaction<'_>, parent: &str) -> Result<(), WriteError> {

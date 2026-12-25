@@ -21,6 +21,7 @@ use gobby_core::config::exact_key_default;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
+use gobby_core::session_variables::SessionVariableTransfer;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio_postgres::Client;
@@ -329,7 +330,37 @@ async fn admit(tx: &Transaction<'_>, request: &mut Request) -> Result<(), Stop> 
     Ok(())
 }
 
+/// Take the locks that `create` shares with other writers, in the order they use: the advisory
+/// locks, the existing tasks the create will touch, and a claimant's session variables. The
+/// session row comes after them, in `admit` or with the INSERT's foreign keys.
+async fn lock(tx: &Transaction<'_>, request: &Request) -> Result<(), Stop> {
+    let project = request.task.project_id.as_str();
+    tx.acquire_lock(&TaskSeqAllocation(project)).await?;
+    if !(request.blocks.is_empty() && request.depends_on.is_empty()) {
+        tx.acquire_lock(&TaskDependencyMutation).await?;
+    }
+    let mut existing = Vec::new();
+    for reference in request
+        .parent
+        .iter()
+        .chain(&request.blocks)
+        .chain(&request.depends_on)
+    {
+        // `create` resolves each reference again under the locks and reports one that fails.
+        if let Ok(task) = resolve(tx, reference, project).await? {
+            existing.push(task);
+        }
+    }
+    create::lock_existing(tx, &existing).await?;
+    if request.claim.is_some() {
+        tx.acquire_lock(&SessionVariableTransfer::new([request.session]))
+            .await?;
+    }
+    Ok(())
+}
+
 async fn create(tx: &mut Transaction<'_>, request: &mut Request) -> Result<Value, Stop> {
+    lock(tx, request).await?;
     admit(tx, request).await?;
     let request = &*request;
     let project = request.task.project_id.as_str();
@@ -344,12 +375,6 @@ async fn create(tx: &mut Transaction<'_>, request: &mut Request) -> Result<Value
     };
     let checked = create::checked(&request.task)?;
 
-    // Both advisory locks come before the parent row: `add_dependency` holds the graph lock while
-    // it updates the dependent's row, so taking a row first could deadlock with it.
-    tx.acquire_lock(&TaskSeqAllocation(project)).await?;
-    if !(request.blocks.is_empty() && request.depends_on.is_empty()) {
-        tx.acquire_lock(&TaskDependencyMutation).await?;
-    }
     let created = create::create_in(tx, &request.task, &checked, &request.extras).await?;
     if !request.affected_files.is_empty() {
         create::declare_files(tx, &created.id, &request.affected_files).await?;
