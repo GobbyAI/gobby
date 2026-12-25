@@ -21,7 +21,7 @@ use gobby_daemon::websocket::broker::BroadcastBroker;
 use gobby_ingress::adapter_execution::{AdapterExecution, AdapterOutcome};
 use gobby_ingress::sessions::seat_search::Seat;
 use gobby_terminals::control::{ControlError, Inventory, Snapshot};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::super::super::lanes::webhooks::Observer;
@@ -139,13 +139,18 @@ fn the_first_prompt_of_an_unlinked_thread_brings_a_code() -> Result<()> {
     let broker = BroadcastBroker::default();
     let built: Built = Arc::default();
     let receipts = Receipts::new(prepared);
+    // A prompt is not among the hooks broadcast by default.
+    let selected = (
+        "hook_extensions.websocket.broadcast_events".to_owned(),
+        json!(["user-prompt-submit"]),
+    );
     let parts = Parts {
         codex: Some(codex_port(&built)),
         windows: Some(linker(&hub)?),
         broker: broker.clone(),
         config: ConfigEpoch {
             revision: 1,
-            active_values: Arc::default(),
+            active_values: Arc::new(Map::from_iter([selected])),
         },
         ..with_receipts(&Recorder::new(allow), &receipts)
     };
