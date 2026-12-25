@@ -944,3 +944,23 @@ fn maintenance_dispatches_enrichment_after_active_project_reindex() {
     assert_eq!(report.reindexed, [P1]);
     assert_eq!(*events.lock().unwrap(), [(P1.to_owned(), root)]);
 }
+
+#[test]
+fn enrichment_skips_purged_projects_and_runs_after_other_reindex_failures() {
+    let h = Harness::new();
+    let purged = h.active(P1, "a");
+    let timed_out = h.active(P2, "b");
+    h.result(&purged, failed(FailureKind::ProjectNotFound));
+    h.result(&timed_out, failed(FailureKind::Timeout));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let job = h.job().with_enrichment(move |_, project, _| {
+        captured.lock().unwrap().push(project.to_owned());
+    });
+
+    let report = job.pass(&ctx(), &settings()).unwrap();
+
+    assert_eq!(report.purged, [P1]);
+    assert_eq!(report.failed, [P2]);
+    assert_eq!(*events.lock().unwrap(), [P2]);
+}

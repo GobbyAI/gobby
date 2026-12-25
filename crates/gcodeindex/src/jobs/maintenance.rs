@@ -353,7 +353,10 @@ pub struct MaintenanceJob {
     reindexer: Option<Arc<dyn Reindexer>>,
     breaker: SharedBreaker,
     sweep: Option<MaintenanceSweep>,
+    enrich: Option<Box<EnrichProject>>,
 }
+
+type EnrichProject = dyn Fn(&JobCtx, &str, &Path) + Send + Sync;
 
 impl MaintenanceJob {
     pub fn new(
@@ -368,14 +371,16 @@ impl MaintenanceJob {
             reindexer,
             breaker,
             sweep: None,
+            enrich: None,
         }
     }
 
     /// Supplies the enrichment stage that follows reindexing for an active project.
     pub fn with_enrichment(
-        self,
-        _enrich: impl Fn(&JobCtx, &str, &Path) + Send + Sync + 'static,
+        mut self,
+        enrich: impl Fn(&JobCtx, &str, &Path) + Send + Sync + 'static,
     ) -> Self {
+        self.enrich = Some(Box::new(enrich));
         self
     }
 
@@ -412,14 +417,22 @@ impl MaintenanceJob {
             match resolve_indexed_project(&project.id, project.root.as_deref(), exists, deleted) {
                 Eligibility::Overlay(_) => report.overlays.push(project.id),
                 Eligibility::Active(root) => {
-                    active_local_ids.push(project.id.clone());
+                    let purged_before = report.purged.len();
                     self.reindex_active(
-                        project.id,
+                        project.id.clone(),
                         &root,
                         settings,
                         sweep_pass.as_mut(),
                         &mut report,
                     )?;
+                    if let Some(enrich) = &self.enrich
+                        && report.purged.len() == purged_before
+                    {
+                        ctx.checkpoint().map_err(MaintenanceError::Interrupted)?;
+                        enrich(ctx, &project.id, &root);
+                        ctx.checkpoint().map_err(MaintenanceError::Interrupted)?;
+                    }
+                    active_local_ids.push(project.id);
                 }
                 stale => {
                     let reason = stale.kind();
