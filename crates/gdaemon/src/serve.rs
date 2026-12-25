@@ -326,6 +326,8 @@ fn door_state(
 
 #[cfg(any(unix, windows))]
 mod admin_ports;
+#[cfg(test)]
+
 #[cfg(any(unix, windows))]
 mod ai;
 mod doors;
