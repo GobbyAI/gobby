@@ -459,7 +459,9 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
     let machine = node_checkout(row)?.map_or(hub, |(machine, _)| machine);
     let before = session_evidence(&pool, machine).await?;
     let progress = match row["id"].as_str() {
-        Some("failing-session-manager") => Some(("tool_started", "tool start")),
+        Some("failing-session-manager" | "failing-broadcaster") => {
+            Some(("tool_started", "tool start"))
+        }
         Some("failing-agent-run-manager") => Some(("tool_call", "tool call")),
         Some("failing-code-index-trigger") => Some(("file_modified", "file modification")),
         _ => None,
