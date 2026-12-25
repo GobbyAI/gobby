@@ -735,6 +735,47 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
                 _ => unreachable!(),
             }
         }
+        // Python resolves an explicit malformed selector to no checkout. The
+        // registered repository above must never become an implicit fallback.
+        let foreign = native_door(family, source_state(addr, IDENTITY)?);
+        for (path, status, expected) in [
+            (
+                STATUS,
+                StatusCode::OK,
+                serde_json::json!({
+                    "current_branch": null, "branch_count": 0, "worktree_count": 0,
+                    "clone_count": 0, "repo_path": null, "ahead": null, "behind": null
+                }),
+            ),
+            (
+                BRANCHES,
+                StatusCode::OK,
+                serde_json::json!({"branches": [], "current_branch": null}),
+            ),
+            (COMMITS, StatusCode::OK, serde_json::json!({"commits": []})),
+            (
+                DIFF,
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"detail": "No repository path for project"}),
+            ),
+        ] {
+            let request = source_request(Method::GET, &format!("{path}?project_id=malformed"), "")?;
+            let response = door.handle(request, PEER, false).await;
+            assert_eq!(response.status(), status, "{path}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+            assert_eq!(body, expected, "{path}");
+            let request = source_request(Method::GET, &format!("{path}?project_id={PROJECT}"), "")?;
+            let response = foreign.handle(request, PEER, false).await;
+            if path == STATUS {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+                assert_eq!(body["error_code"], "machine_not_owned");
+            } else {
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+            }
+        }
         let encoded = format!("{BRANCHES}/to%70ic/fixture/commits?project_id={PROJECT}&limit=1");
         let response = door
             .handle(source_request(Method::GET, &encoded, "")?, PEER, false)

@@ -93,25 +93,19 @@ async fn dispatch(
     if machine.is_some() && machine_id.is_none() {
         return machine_refusal("machine_not_found");
     }
-    if project.is_some() && project_id.is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            json!({"detail": "Invalid project_id"}),
-        );
-    }
     let port = RequestPort {
         checkouts,
         local,
         caller,
         nodes,
+        unresolved_project: project.is_some() && project_id.is_none(),
     };
     if path == STATUS {
         return dispatcher.get_status(&port, machine_id, project_id).await;
     }
-    let checkout = match port.resolve_admitted(None, project_id).await {
-        StatusTarget::Local { checkout, .. } => checkout,
-        StatusTarget::Refused { status, body } => return (status, body),
-        StatusTarget::Remote { .. } => return unavailable(),
+    let checkout = match port.local_checkout(project_id).await {
+        Ok(checkout) => checkout,
+        Err(error) => return error,
     };
     let root = checkout.as_deref();
     match path {
@@ -150,6 +144,8 @@ struct RequestPort<'a, N> {
     local: Uuid,
     caller: &'a Caller,
     nodes: &'a N,
+    // A malformed, explicit selector must never select the default checkout or all workspaces.
+    unresolved_project: bool,
 }
 
 impl<N> RequestPort<'_, N> {
@@ -174,6 +170,24 @@ impl<N> RequestPort<'_, N> {
             return Err(machine_refusal("machine_not_owned"));
         }
         Ok(())
+    }
+
+    async fn local_checkout(&self, project: Option<Uuid>) -> Result<Option<PathBuf>, Answer> {
+        if self.unresolved_project {
+            return Ok(None);
+        }
+        let project = match project {
+            Some(id) => Some(id),
+            None => self
+                .checkouts
+                .first_local_project()
+                .await
+                .map_err(|_| unavailable())?
+                .map(|id| Uuid::parse_str(&id))
+                .transpose()
+                .map_err(|_| unavailable())?,
+        };
+        self.checkout(self.local, project).await
     }
 
     async fn checkout(
@@ -248,22 +262,28 @@ impl<N: NodeStatus> StatusPort for RequestPort<'_, N> {
         if let Err(error) = self.admit_machine(machine).await {
             return refused(error);
         }
-        let project = if machine == self.local && project_id.is_none() {
-            match self.checkouts.first_local_project().await {
-                Ok(id) => id.and_then(|id| Uuid::parse_str(&id).ok()),
-                Err(()) => return refused(unavailable()),
-            }
-        } else {
-            project_id
-        };
-        match self.checkout(machine, project).await {
+        if machine == self.local {
+            return match self.local_checkout(project_id).await {
+                Ok(checkout) => StatusTarget::Local { scope, checkout },
+                Err(error) => refused(error),
+            };
+        }
+        if self.unresolved_project {
+            return refused((
+                StatusCode::NOT_FOUND,
+                json!({"detail": "checkout_unresolved"}),
+            ));
+        }
+        match self.checkout(machine, project_id).await {
             Err(error) => refused(error),
-            Ok(checkout) if machine == self.local => StatusTarget::Local { scope, checkout },
             Ok(checkout) => StatusTarget::Remote { scope, checkout },
         }
     }
 
     async fn workspace_counts(&self, scope: StatusScope) -> Option<WorkspaceCounts> {
+        if self.unresolved_project {
+            return Some(WorkspaceCounts::default());
+        }
         let client = self.checkouts.pool.get().await.ok()?;
         let row = client
             .query_one(
