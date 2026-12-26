@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use gobby_core::git_child::GitExit;
 use gobby_core::postgres_pool::Pool;

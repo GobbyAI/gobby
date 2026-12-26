@@ -693,7 +693,7 @@ impl Repository {
     }
 }
 
-pub(super) fn git_command(args: &[&str], env: &[(&str, &OsStr)]) -> std::process::Command {
+pub(super) fn git_command(args: &[&str], env: &[(&str, &OsStr)]) -> tokio::process::Command {
     let mut command = clean_git();
     command
         .envs(env.iter().copied())

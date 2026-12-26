@@ -374,7 +374,7 @@ pub(super) async fn start(
     owner: Option<&Owner>,
     resolver: Option<&dyn super::tools::MergeResolver>,
 ) -> Value {
-    let result = async {
+    let result: Result<Value> = async {
         let checkout = Checkout::open(pool, root, id, project, owner).await?;
         let repo = &checkout.repo;
         let intent = checkout.transaction(async |tx| {
