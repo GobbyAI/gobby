@@ -296,10 +296,11 @@ impl PlanFolder {
     pub fn publish_staged_plan(&self, plan: StagedPlan, expected: &[u8]) -> Result<(), FileError> {
         self.verify_source(&plan.path, expected)?;
         let (parent, name) = self.parent(&plan.path, false)?;
-        if !same_file(
-            &fs::fstat(&parent).map_err(io::Error::from)?,
-            &fs::fstat(&plan.staged.parent).map_err(io::Error::from)?,
-        ) {
+        let current_parent = fs::fstat(&parent).map_err(io::Error::from)?;
+        let staged_parent = fs::fstat(&plan.staged.parent).map_err(io::Error::from)?;
+        if current_parent.st_dev != staged_parent.st_dev
+            || current_parent.st_ino != staged_parent.st_ino
+        {
             return Err(FileError::Changed);
         }
         plan.staged.publish(&name, true)?;
