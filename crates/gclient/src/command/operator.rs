@@ -267,16 +267,24 @@ impl OperatorClient {
         Ok(request.send().await)
     }
 
-    /// The body of a success, or of another status when it is within [`MAX_ERROR_BODY`].
-    async fn read_body(mut response: Response) -> Result<Vec<u8>, CommandError> {
-        let bounded = !response.status().is_success();
+    /// The body, or nothing when it is longer than `success_limit` for a success and
+    /// [`MAX_ERROR_BODY`] for another status.
+    async fn read_body(
+        mut response: Response,
+        success_limit: usize,
+    ) -> Result<Vec<u8>, CommandError> {
+        let limit = if response.status().is_success() {
+            success_limit
+        } else {
+            MAX_ERROR_BODY
+        };
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| CommandError::connection("could not read daemon response"))?
         {
-            if bounded && bytes.len() + chunk.len() > MAX_ERROR_BODY {
+            if bytes.len() + chunk.len() > limit {
                 bytes.clear();
                 break;
             }
@@ -290,7 +298,7 @@ impl OperatorClient {
         let bytes = if is_gateway_failure(status) {
             Vec::new()
         } else {
-            Self::read_body(response).await?
+            Self::read_body(response, usize::MAX).await?
         };
         let body = serde_json::from_slice(&bytes).ok();
         let text = String::from_utf8_lossy(&bytes).into_owned();
