@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
-use gobby_agents::effects::{CheckoutQuery, CheckoutRead, CheckoutReadReply, MachineEffects};
+use gobby_agents::effects::{
+    CheckoutQuery, CheckoutRead, CheckoutReadReply, DeliveryStage, EffectFailure, MachineEffects,
+};
 use gobby_daemon::agent_effects::AgentEffects;
 
 use super::*;
 
 const ROOT: &str = "/srv/fixture";
+const NESTED_CWD: &str = "/srv/fixture/src";
 const FILE: &str = "/srv/fixture/src/lib.rs";
 
 fn sender(hub: &ChannelHub) -> AgentEffects {
@@ -139,6 +142,198 @@ async fn checkout_read_effect_does_not_fall_back_to_another_node() -> Result<()>
             .await;
         let failure = result.expect_err("unconnected target accepted");
         assert_eq!(failure.code, "node_offline");
+        no_frame(&mut peer).await;
+        Ok(())
+    })
+    .await
+}
+
+async fn pending_git(
+    hub: &ChannelHub,
+    db: &ChannelDb,
+    peer: &mut ChannelPeer,
+    timeout_ms: u64,
+) -> Result<(JoinHandle<Result<CheckoutReadReply, EffectFailure>>, Value)> {
+    let effects = sender(hub);
+    let machine = db.machine;
+    let mut read = tokio::spawn(async move {
+        effects
+            .checkout_read(
+                machine,
+                CheckoutRead {
+                    cwd: NESTED_CWD.into(),
+                    query: CheckoutQuery::Git {
+                        args: vec!["rev-parse".into(), "--show-toplevel".into()],
+                        stdin: None,
+                        timeout_ms,
+                    },
+                },
+            )
+            .await
+    });
+    let frame = tokio::select! {
+        result = &mut read => anyhow::bail!("Git read completed before sending: {:?}", result?),
+        frame = command_frame(peer) => frame,
+    };
+    assert_eq!(frame["payload"]["cwd"], NESTED_CWD);
+    assert_eq!(frame["payload"]["query"]["timeout_ms"], timeout_ms);
+    Ok((read, frame))
+}
+
+fn success(frame: &Value, result: Value) -> Message {
+    Message::Text(
+        json!({
+            "type": "reply", "v": CONTRACT_VERSION, "request_id": frame["request_id"],
+            "ok": true, "result": result,
+        })
+        .to_string()
+        .into(),
+    )
+}
+
+fn git_result(root: &str) -> Value {
+    json!({
+        "root": root, "project_id": Uuid::new_v4(), "home": "/srv", "temp_dir": "/tmp",
+        "files": null,
+        "git": {"exit_code": 0, "timed_out": false, "stdout": "", "stderr": "", "truncated": false},
+    })
+}
+
+#[tokio::test]
+async fn checkout_read_effect_preserves_the_node_refusal_code() -> Result<()> {
+    channel_database(async |db| {
+        let (hub, mut peer) = live(db).await?;
+        let (read, frame) = pending_git(&hub, db, &mut peer, 2_000).await?;
+        let mut answer = reply(&frame);
+        answer["error"]["code"] = json!("outside");
+        peer.send(Message::Text(answer.to_string().into())).await?;
+        let failure = timeout(TIMEOUT, read)
+            .await??
+            .expect_err("node refusal lost");
+        assert_eq!(failure.code, "outside");
+        assert_eq!(failure.stage, Some(DeliveryStage::None));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn checkout_read_effect_gives_git_reply_time_and_reports_disconnect() -> Result<()> {
+    channel_database(async |db| {
+        let (hub, mut peer) = live(db).await?;
+        let (mut read, frame) = pending_git(&hub, db, &mut peer, 100).await?;
+        assert!(
+            timeout(Duration::from_millis(200), &mut read)
+                .await
+                .is_err()
+        );
+        peer.send(success(&frame, git_result(ROOT))).await?;
+        assert!(timeout(TIMEOUT, read).await??.is_ok());
+
+        let (read, _) = pending_git(&hub, db, &mut peer, 100).await?;
+        let failure = timeout(Duration::from_secs(2), read)
+            .await??
+            .expect_err("unanswered Git read succeeded");
+        assert_eq!(failure.code, "node_timeout");
+
+        let (read, _) = pending_git(&hub, db, &mut peer, 2_000).await?;
+        peer.close(None).await?;
+        let failure = timeout(TIMEOUT, read)
+            .await??
+            .expect_err("node disconnected");
+        assert_eq!(failure.code, "channel_closed");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn checkout_read_effect_refuses_wrong_shape_and_unrelated_root() -> Result<()> {
+    channel_database(async |db| {
+        let (hub, mut peer) = live(db).await?;
+        let mut files = git_result(ROOT);
+        files["files"] = json!([]);
+        files["git"] = Value::Null;
+        for result in [json!({}), files, git_result("/srv/other")] {
+            let (read, frame) = pending_git(&hub, db, &mut peer, 2_000).await?;
+            peer.send(success(&frame, result)).await?;
+            let failure = timeout(TIMEOUT, read)
+                .await??
+                .expect_err("unexpected reply accepted");
+            assert_eq!(failure.code, "invalid_reply");
+        }
+        let effects = sender(&hub);
+        let mut wrong_path = git_result(ROOT);
+        wrong_path["git"] = Value::Null;
+        wrong_path["files"] = json!([{
+            "path": "/srv/fixture/wrong.rs", "resolved": "/srv/fixture/wrong.rs", "kind": "missing",
+            "checkout_root": ROOT, "git_common_dir": "/srv/fixture/.git", "project_root": ROOT,
+            "project_id": wrong_path["project_id"], "data": null, "truncated": false,
+        }]);
+        for result in [git_result(ROOT), wrong_path] {
+            let read = effects.checkout_read(
+                db.machine,
+                CheckoutRead {
+                    cwd: ROOT.into(),
+                    query: CheckoutQuery::Files {
+                        paths: vec![FILE.into()],
+                        read_limit: None,
+                    },
+                },
+            );
+            tokio::pin!(read);
+            let frame = tokio::select! {
+                result = &mut read => anyhow::bail!("files read completed before sending: {result:?}"),
+                frame = command_frame(&mut peer) => frame,
+            };
+            peer.send(success(&frame, result)).await?;
+            let failure = timeout(TIMEOUT, read)
+                .await?
+                .expect_err("files query accepted an unrelated reply");
+            assert_eq!(failure.code, "invalid_reply");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn checkout_read_effect_refuses_invalid_limits_without_sending() -> Result<()> {
+    channel_database(async |db| {
+        let (hub, mut peer) = live(db).await?;
+        let effects = sender(&hub);
+        for query in [
+            CheckoutQuery::Files {
+                paths: vec![FILE.into(); 1_001],
+                read_limit: None,
+            },
+            CheckoutQuery::Files {
+                paths: vec![FILE.into()],
+                read_limit: Some(8_388_609),
+            },
+            CheckoutQuery::Git {
+                args: vec!["rev-parse".into(), "--show-toplevel".into()],
+                stdin: None,
+                timeout_ms: 0,
+            },
+            CheckoutQuery::Git {
+                args: vec!["rev-parse".into(), "--show-toplevel".into()],
+                stdin: None,
+                timeout_ms: 600_001,
+            },
+        ] {
+            let read = effects.checkout_read(
+                db.machine,
+                CheckoutRead {
+                    cwd: ROOT.into(),
+                    query,
+                },
+            );
+            let failure = timeout(TIMEOUT, read)
+                .await?
+                .expect_err("invalid limits accepted");
+            assert_eq!(failure.code, "invalid_payload");
+        }
         no_frame(&mut peer).await;
         Ok(())
     })
