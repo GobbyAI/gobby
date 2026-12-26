@@ -8,8 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use gobby_agents::effects::{
     CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, EffectFailure,
-    LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome,
-    RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
+    InspectedCheckout, LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome,
+    LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome, WorkspaceMerge,
+    WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -455,6 +456,7 @@ async fn unproven_checkout_results(
     let safe = fixture.checkout(kind, "safe")?;
     let dirty = fixture.checkout(kind, "dirty")?;
     let untracked = fixture.checkout(kind, "untracked")?;
+    let ignored = fixture.checkout(kind, "ignored")?;
     let unmerged = fixture.checkout(kind, "unmerged")?;
     let unreadable = fixture
         .home
@@ -465,6 +467,14 @@ async fn unproven_checkout_results(
     fs::write(unreadable.join("unknown-data.txt"), "opaque fixture data")?;
     fs::write(dirty.join("tracked.txt"), "uncommitted change")?;
     fs::write(untracked.join("untracked.txt"), "untracked change")?;
+    let exclude = match kind {
+        Kind::Worktree => fixture.source.join(".git/info/exclude"),
+        Kind::Clone => ignored.join(".git/info/exclude"),
+    };
+    fs::write(exclude, "private-notes.txt\n")?;
+    let notes = ignored.join("private-notes.txt");
+    fs::write(&notes, "private checkout notes")?;
+    git(&ignored, &["check-ignore", "private-notes.txt"])?;
     fs::write(unmerged.join("tracked.txt"), "only in this checkout")?;
     git(&unmerged, &["commit", "-am", "unmerged fixture commit"])?;
     fixture.register_expired(kind, "safe", &safe).await?;
@@ -473,6 +483,7 @@ async fn unproven_checkout_results(
         fixture
             .register_expired(kind, "untracked", &untracked)
             .await?,
+        fixture.register_expired(kind, "ignored", &ignored).await?,
         fixture
             .register_expired(kind, "unmerged", &unmerged)
             .await?,
@@ -521,18 +532,67 @@ async fn unproven_checkout_results(
                     .await?,
             );
             additional.push(other_branch);
+
+            #[cfg(unix)]
+            {
+                let configured = fixture.checkout(kind, "configured-filter")?;
+                let marker = fixture.home.join("expiry-filter-ran");
+                let helper = fixture.home.join("expiry-filter.sh");
+                fs::write(
+                    &helper,
+                    format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+                )?;
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+                git(
+                    &configured,
+                    &["config", "filter.fixture.clean", path(&helper)?],
+                )?;
+                fs::write(
+                    configured.join(".gitattributes"),
+                    "tracked.txt filter=fixture\n",
+                )?;
+                fs::write(configured.join("tracked.txt"), "uncommitted filter witness")?;
+                keep.insert(
+                    fixture
+                        .register_expired(kind, "configured-filter", &configured)
+                        .await?,
+                );
+                additional.push(configured);
+            }
+
+            let grafted = fixture.checkout(kind, "grafted-history")?;
+            fs::write(
+                grafted.join(".git/info/grafts"),
+                fs::read(grafted.join(".git/refs/heads/main"))?,
+            )?;
+            keep.insert(
+                fixture
+                    .register_expired(kind, "grafted-history", &grafted)
+                    .await?,
+            );
+            additional.push(grafted);
         }
     }
 
     fixture.run(step).await?;
 
     assert!(!safe.exists());
-    let removed = [&dirty, &untracked, &unmerged, &unreadable, &fixture.source]
-        .into_iter()
-        .chain(&additional)
-        .filter(|checkout| !checkout.is_dir())
-        .cloned()
-        .collect();
+    assert_eq!(fs::read_to_string(&notes)?, "private checkout notes");
+    assert!(!fixture.home.join("expiry-filter-ran").exists());
+    let removed = [
+        &dirty,
+        &untracked,
+        &ignored,
+        &unmerged,
+        &unreadable,
+        &fixture.source,
+    ]
+    .into_iter()
+    .chain(&additional)
+    .filter(|checkout| !checkout.is_dir())
+    .cloned()
+    .collect();
     assert_eq!(fixture.rows(kind).await?, keep);
     let effects = fixture
         .family
@@ -544,7 +604,7 @@ async fn unproven_checkout_results(
     };
     let mut refusals = Vec::new();
     // Observe the expiry proof independently of the existing Git removal checks.
-    for checkout in [&dirty, &unmerged].into_iter().chain(&additional) {
+    for checkout in [&dirty, &ignored, &unmerged].into_iter().chain(&additional) {
         let outcome = effects
             .local_workspace_remove(LocalWorkspaceRemove {
                 project_id: fixture.project,
@@ -564,6 +624,7 @@ async fn unproven_checkout_results(
             .await;
         refusals.push((checkout.clone(), outcome));
     }
+    assert!(!fixture.home.join("expiry-filter-ran").exists());
     Ok((removed, refusals))
 }
 
@@ -788,7 +849,10 @@ async fn interrupted_local_removal_finishes_only_the_missing_checkout_record() -
 }
 
 #[derive(Default)]
-struct RemoteRemovals(Mutex<Vec<(Uuid, WorkspaceRemove)>>);
+struct RemoteRemovals {
+    calls: Mutex<Vec<(Uuid, WorkspaceRemove)>>,
+    vanish_after_inspection: bool,
+}
 
 impl MachineEffects for RemoteRemovals {
     fn workspace_remove(
@@ -801,7 +865,7 @@ impl MachineEffects for RemoteRemovals {
         } else {
             RemoveOutcome::Removed
         };
-        self.0.lock().unwrap().push((machine, request));
+        self.calls.lock().unwrap().push((machine, request));
         Box::pin(async move { Ok(outcome) })
     }
 
@@ -811,6 +875,27 @@ impl MachineEffects for RemoteRemovals {
         _request: WorkspaceMerge,
     ) -> BoxFut<'_, Result<MergeOutcome, EffectFailure>> {
         panic!("hourly expiry must not merge remote checkouts");
+    }
+
+    fn local_checkout_inspect(
+        &self,
+        request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        Box::pin(async move {
+            if !self.vanish_after_inspection {
+                return Err("unexpected inspection".into());
+            }
+            let inspected = InspectedCheckout {
+                path: request.path,
+                branch_name: Some("vanishing-checkout".into()),
+                base_branch: "main".into(),
+                remote_url: None,
+            };
+            tokio::fs::remove_dir_all(&inspected.path)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(inspected)
+        })
     }
 
     fn checkout_status(
@@ -838,8 +923,7 @@ impl MachineEffects for RemoteRemovals {
 }
 
 #[tokio::test]
-async fn remote_expiry_deletes_only_confirmed_remote_rows_and_keeps_workspace_holds() -> Result<()>
-{
+async fn remote_expiry_stays_disabled_until_receivers_prove_unattended_safety() -> Result<()> {
     let effects = Arc::new(RemoteRemovals::default());
     let fixture = Fixture::with_effects(Some(effects.clone())).await?;
     let remote = fixture.remote_machine().await?;
@@ -908,24 +992,28 @@ async fn remote_expiry_deletes_only_confirmed_remote_rows_and_keeps_workspace_ho
     fixture.run(REMOTE_EXPIRY).await?;
     assert_eq!(
         fixture.rows(Kind::Worktree).await?,
-        BTreeSet::from([local, held, corrupt])
+        BTreeSet::from([local, safe, held, corrupt])
     );
     assert_eq!(fixture.rows(Kind::Clone).await?, BTreeSet::from([dirty]));
     fixture.run(REMOTE_EXPIRY).await?;
 
-    let calls = effects.0.lock().unwrap();
-    assert_eq!(
-        calls
-            .iter()
-            .map(|(_, call)| call.branch_name.as_str())
-            .collect::<Vec<_>>(),
-        ["remote-safe", "remote-dirty", "remote-dirty"]
-    );
-    assert!(
-        calls
-            .iter()
-            .all(|(machine, call)| *machine == remote && !call.force && !call.force_delete_branch)
-    );
+    let calls = effects.calls.lock().unwrap();
+    assert!(calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconciliation_refuses_a_checkout_removed_after_inspection() -> Result<()> {
+    let effects = Arc::new(RemoteRemovals {
+        vanish_after_inspection: true,
+        ..Default::default()
+    });
+    let fixture = Fixture::with_effects(Some(effects)).await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Clone, "vanishing-checkout")?;
+    fixture.run(RECONCILE).await?;
+    assert!(!checkout.exists());
+    assert!(fixture.rows(Kind::Clone).await?.is_empty());
     Ok(())
 }
 
