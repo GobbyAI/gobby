@@ -24,7 +24,8 @@ use gobby_terminals::ws::TerminalHandle;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
-use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles, Lanes};
+use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles};
+use crate::front_door::hook_execution::registered_processor;
 use crate::front_door::hook_runtime::gateway_slot;
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions_with_backend,
@@ -472,27 +473,9 @@ async fn install_processor(
     if !pool.capture_fence().is_armed_for(pool) || served.door.is_none() {
         return Err("native processor requires an armed hook door");
     }
-    if parts.extensions.get::<Lanes>().is_none() {
-        let handles = parts
-            .extensions
-            .get::<LaneHandles>()
-            .ok_or("missing processor ports")?;
-        let lanes = Lanes::build(LaneHandles::clone(&handles), None)
-            .announcing_labels(parts.extensions.get());
-        parts.extensions.insert(lanes);
-    }
-    let lanes = parts
-        .extensions
-        .get::<Lanes>()
-        .ok_or("missing processor lanes")?;
-    if !Arc::ptr_eq(pool, &lanes.handles().pool) {
-        return Err("processor lanes use a different serve pool");
-    }
-    let processor = lanes.processor().ok_or("missing registered processor")?;
+    let processor = registered_processor(&mut parts.extensions, pool)?;
     processor.start().await;
-    served.processor = Some(Arc::clone(processor));
-    parts
-        .extensions
-        .insert(ProcessorOwner::Native(Arc::clone(processor)));
+    served.processor = Some(Arc::clone(&processor));
+    parts.extensions.insert(ProcessorOwner::Native(processor));
     Ok(())
 }
