@@ -56,7 +56,7 @@ impl Caller {
         match self {
             Self::ProofPoll => Some(Answer::Reply(json!({"proof_id": "proof"}))),
             Self::WakePoll => Some(Answer::Reply(
-                json!({"status": "submitted", "job_id": "job"}),
+                json!({"status": "submitted", "job_id": Uuid::from_u128(2)}),
             )),
             _ => None,
         }
