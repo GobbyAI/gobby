@@ -66,6 +66,76 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn grok_notifications_add_structured_content_and_tool_metadata() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let text = json!({
+        "sessionUpdate":"agent_message_chunk","messageId":"message-1",
+        "content":[{"type":"text","text":"reply"},{"type":"terminal","terminalId":"term-1"}],
+    });
+    let call = json!({
+        "sessionUpdate":"tool_call","toolCallId":"read-1","name":"Read","title":"Read title",
+        "rawInput":{"path":"a.txt"},"kind":"read","status":"in_progress",
+        "locations":[{"path":"a.txt","line":3}],
+    });
+    let result = json!({
+        "sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"failed",
+        "kind":"read","locations":[{"path":"a.txt","line":3}],
+        "content":[{"type":"content","content":{"type":"text","text":"details"}}],
+    });
+    let mut options = scripted_options(
+        &fixture,
+        r#"
+import json
+import sys
+for line in sys.stdin:
+    request = json.loads(line)
+    match request["method"]:
+        case "initialize":
+            result = {"protocolVersion": 1}
+        case "session/new":
+            result = {"sessionId": "session-1"}
+        case "session/prompt":
+            for update in sys.argv[1:]:
+                print(json.dumps({"jsonrpc": "2.0", "method": "_x.ai/session_notification",
+                    "params": {"sessionId": "session-1", "update": json.loads(update)}}))
+            result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+"#,
+    );
+    options
+        .base_args
+        .extend([&text, &call, &result].map(|update| update.to_string().into()));
+    let mut client = AcpClient::start(options, AcpCallbacks::default())
+        .await
+        .unwrap();
+    let events = prompt(&mut client).await;
+    client.stop().await;
+    assert_eq!(
+        events.unwrap(),
+        [
+            AcpEvent::Provider {
+                event_type: "content_delta".into(),
+                data: json!({
+                    "content":"reply","role":"assistant","message_id":"message-1",
+                    "content_blocks":[{"type":"terminal","terminal_id":"term-1"}],
+                }),
+            },
+            AcpEvent::ToolCall(json!({
+                "call_id":"read-1","tool_name":"Read title","tool_input":{"path":"a.txt"},
+                "tool_kind":"read","tool_status":"calling","locations":[{"path":"a.txt","line":3}],
+            })),
+            AcpEvent::ToolResult(json!({
+                "call_id":"read-1","success":true,"result":{"output":"details","raw":result},
+                "error":null,"tool_kind":"read","tool_status":"error",
+                "content_blocks":[{"type":"text","content":"details"}],
+                "locations":[{"path":"a.txt","line":3}],
+            })),
+            AcpEvent::Result { stats: json!({}) },
+        ]
+    );
+}
+
+#[tokio::test]
 async fn acp_fs_and_terminal_emit_consumer_tool_payloads() {
     let fixture = Fixture::new("grok_handshake_prompt");
     let path = fixture.cwd.join("write.txt");

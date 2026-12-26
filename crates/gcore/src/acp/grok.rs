@@ -2,7 +2,10 @@
 
 use serde_json::{Map, Value, json};
 
-use super::content::{extract_text, field, normalize_notification, py_str, truthy};
+use super::content::{
+    extract_text, field, normalize_acp_content_blocks, normalize_notification,
+    normalize_tool_call_update, py_str, truthy,
+};
 
 /// Grok's `_normalize_notification`; other methods use the base normalizer.
 pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, Value) {
@@ -30,10 +33,14 @@ pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, 
     let text = extract_text(field(&update, "content"));
     let message_id = field(&update, "messageId").clone();
     match update_type.as_str() {
-        "agent_message_chunk" => (
-            "content_delta".into(),
-            json!({"content": text, "role": "assistant", "message_id": message_id}),
-        ),
+        "agent_message_chunk" => {
+            let mut data = json!({"content": text, "role": "assistant", "message_id": message_id});
+            let blocks = normalize_acp_content_blocks(field(&update, "content"), false);
+            if !blocks.is_empty() {
+                data["content_blocks"] = Value::Array(blocks);
+            }
+            ("content_delta".into(), data)
+        }
         "agent_thought_chunk" => (
             "thinking_delta".into(),
             json!({"content": text, "message_id": message_id}),
@@ -64,11 +71,14 @@ pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, 
             };
             (
                 "tool_call".into(),
-                json!({
-                    "call_id": field(&update, "toolCallId"),
-                    "tool_name": tool_name,
-                    "tool_input": tool_input,
-                }),
+                with_tool_metadata(
+                    json!({
+                        "call_id": field(&update, "toolCallId"),
+                        "tool_name": tool_name,
+                        "tool_input": tool_input,
+                    }),
+                    &update,
+                ),
             )
         }
         "tool_call_update" => match tool_update_result(&update) {
@@ -76,12 +86,15 @@ pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, 
                 let error = field(&result, "error").clone();
                 (
                     "tool_result".into(),
-                    json!({
-                        "call_id": field(&update, "toolCallId"),
-                        "success": !truthy(&error),
-                        "result": result,
-                        "error": error,
-                    }),
+                    with_tool_metadata(
+                        json!({
+                            "call_id": field(&update, "toolCallId"),
+                            "success": !truthy(&error),
+                            "result": result,
+                            "error": error,
+                        }),
+                        &update,
+                    ),
                 )
             }
             None => ("tool_update".into(), Value::Object(update)),
@@ -90,6 +103,20 @@ pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, 
         "" => (method.into(), Value::Object(update)),
         other => (other.into(), Value::Object(update)),
     }
+}
+
+fn with_tool_metadata(mut data: Value, update: &Map<String, Value>) -> Value {
+    let mut metadata = normalize_tool_call_update(update);
+    if let Some(Value::Array(blocks)) = metadata.get_mut("content_blocks") {
+        // Grok's legacy untyped text wrappers are already carried in result.output and raw.
+        blocks.retain(|block| block["type"] != "unknown" || !block["raw"]["type"].is_null());
+    }
+    for key in ["tool_status", "tool_kind", "content_blocks", "locations"] {
+        if let Some(value) = metadata.remove(key).filter(truthy) {
+            data[key] = value;
+        }
+    }
+    data
 }
 
 fn tool_update_result(update: &Map<String, Value>) -> Option<Map<String, Value>> {
