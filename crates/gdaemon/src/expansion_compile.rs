@@ -1,2 +1,303 @@
+mod contract;
+mod inputs;
+mod model;
 mod prompt;
 mod publication;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use gobby_ai::llm::TextGenerationService;
+use gobby_core::family::ConfigEpochPublisher;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_plans::document::decode_plan;
+use gobby_plans::expansion::{
+    ContractManifest, compile_qa_checkpoint, prepare_contract_manifest, validate_compiled_spec,
+};
+use gobby_plans::expansion_runs::{self, ExpansionRun, ExpansionStatus};
+use gobby_plans::guarded_files::PlanFolder;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use self::contract::{
+    ContractJob, Source, compile_contract, open_folder, read_source, resolve_root,
+};
+use self::inputs::{Agents, parent_task, tdd_skills};
+use self::publication::{
+    PreparedPlan, Recovery, WRITE_TIMEOUT, checkpoint, lock_registration, lock_run, read_run,
+};
+
+pub type CompileError = anyhow::Error;
+
+/// A committed recovery and the status observed under the same run lock.
+pub struct RecoveredPrepare {
+    pub run: ExpansionRun,
+    pub previous_status: ExpansionStatus,
+}
+
+/// Validates, compiles, and publishes an admitted expansion run.
+pub struct ExpansionCompiler {
+    pool: Arc<Pool>,
+    generation: Arc<TextGenerationService>,
+    config: Arc<ConfigEpochPublisher>,
+    machine_id: Uuid,
+}
+
+impl ExpansionCompiler {
+    pub fn new(
+        pool: Arc<Pool>,
+        generation: Arc<TextGenerationService>,
+        config: Arc<ConfigEpochPublisher>,
+        machine_id: Uuid,
+    ) -> Self {
+        Self {
+            pool,
+            generation,
+            config,
+            machine_id,
+        }
+    }
+
+    /// Reconcile a previously prepared plan without consulting the model or configuration.
+    pub async fn recover_prepared(
+        &self,
+        run_id: Uuid,
+        fence: FenceCapture,
+    ) -> Result<Option<RecoveredPrepare>, CompileError> {
+        fence.with_current_binding(&self.pool, || ())?;
+        let run = read_run(&self.pool, run_id).await?;
+        if checkpoint(&run)?.is_none() {
+            return Ok(None);
+        }
+        let (root, _) = resolve_root(&self.pool, self.machine_id, &run).await?;
+        let folder = open_folder(root, run.project_id).await?;
+        match publication::recover(&self.pool, fence, folder, run, None).await? {
+            Recovery::Recovered(recovered) => Ok(Some(recovered)),
+            Recovery::Unprepared(_) => Ok(None),
+        }
+    }
+
+    /// Compile a running expansion or resume its pending publication.
+    pub async fn compile(
+        &self,
+        run_id: Uuid,
+        fence: FenceCapture,
+        cancelled: watch::Receiver<bool>,
+    ) -> Result<ExpansionRun, CompileError> {
+        let run = read_run(&self.pool, run_id).await?;
+        if checkpoint(&run)?.is_some() {
+            let (root, _) = resolve_root(&self.pool, self.machine_id, &run).await?;
+            let folder = open_folder(root, run.project_id).await?;
+            return Ok(recovered_run(
+                publication::recover(&self.pool, fence, folder, run, Some(&cancelled)).await?,
+            ));
+        }
+        if run.status.is_terminal() || run.status == ExpansionStatus::Compiled {
+            return Ok(run);
+        }
+        ensure!(
+            run.status == ExpansionStatus::Running,
+            "run is not admitted for compilation"
+        );
+        fence.with_current_binding(&self.pool, || ())?;
+        ensure_running(&cancelled)?;
+        let parent = parent_task(&self.pool, run.project_id, run.parent_task_id).await?;
+        let agents = Agents::load(&self.pool, run.project_id).await?;
+        let mut source = if run.plan_file.is_some() {
+            Some(read_source(&self.pool, self.machine_id, &run, &parent).await?)
+        } else {
+            None
+        };
+        let manifest = if let Some(source) = &source {
+            let fallback = parent.seq.map(|seq| seq.to_string());
+            let plan_id = source
+                .record
+                .as_ref()
+                .map(|record| record.plan_id.as_str())
+                .or(fallback.as_deref());
+            prepare_contract_manifest(&source.path, &source.bytes, plan_id)
+                .map_err(anyhow::Error::msg)?
+        } else {
+            ContractManifest::Legacy
+        };
+        let spec = if let Some(source) = source
+            .as_mut()
+            .filter(|_| manifest != ContractManifest::Legacy)
+        {
+            let skills = tdd_skills(Arc::clone(&self.pool), run.project_id).await?;
+            let roots = source.roots.take();
+            let bytes = match &manifest {
+                ContractManifest::Synthesized(candidate) => candidate,
+                _ => &source.bytes,
+            };
+            compile_contract(ContractJob {
+                pool: Arc::clone(&self.pool),
+                machine: self.machine_id,
+                project: run.project_id,
+                source,
+                roots,
+                candidate: bytes,
+                parent: &parent,
+                skills: &skills,
+                agents: &agents,
+            })
+            .await?
+        } else {
+            ensure_running(&cancelled)?;
+            fence.with_current_binding(&self.pool, || ())?;
+            model::compile_model(
+                &self.pool,
+                &self.generation,
+                &self.config.current(),
+                &run,
+                &parent,
+                &agents,
+                cancelled.clone(),
+            )
+            .await?
+        };
+        let checks = CompileChecks::new(spec)?;
+        let prepare = match manifest {
+            ContractManifest::Synthesized(candidate) => {
+                let source = source
+                    .as_ref()
+                    .context("synthesized plan source is absent")?;
+                let record = source
+                    .record
+                    .as_ref()
+                    .context("synthesized plans require an active registration")?;
+                Some(PreparedPlan {
+                    registry_id: record.id,
+                    plan_path: record.plan_path.clone(),
+                    original_hash: decode_plan(&source.bytes)?.source_hash,
+                    candidate: String::from_utf8(candidate)?,
+                    compiled_spec: checks.spec.clone(),
+                    compile_validation: checks.validation.clone(),
+                    expansion_qa: checks.qa.clone(),
+                })
+            }
+            _ => None,
+        };
+        ensure_running(&cancelled)?;
+        let folder = if let Some(source) = &source {
+            Some(open_folder(source.root.clone(), run.project_id).await?)
+        } else {
+            None
+        };
+        let stored = self
+            .store_compile(
+                &run,
+                fence.clone(),
+                &cancelled,
+                folder.as_ref().zip(source.as_ref()),
+                &checks,
+                prepare.as_ref(),
+            )
+            .await?;
+        match folder {
+            Some(folder) if checkpoint(&stored)?.is_some() => Ok(recovered_run(
+                publication::recover(&self.pool, fence, folder, stored, Some(&cancelled)).await?,
+            )),
+            _ => Ok(stored),
+        }
+    }
+
+    async fn store_compile(
+        &self,
+        run: &ExpansionRun,
+        fence: FenceCapture,
+        cancelled: &watch::Receiver<bool>,
+        source: Option<(&PlanFolder, &Source)>,
+        checks: &CompileChecks,
+        prepare: Option<&PreparedPlan>,
+    ) -> Result<ExpansionRun> {
+        ensure_running(cancelled)?;
+        let run_id = run.id;
+        fence.clone().scope(self.pool.transaction_finalizing_until(
+            Instant::now() + WRITE_TIMEOUT, WRITE_TIMEOUT, None, true, async |tx| {
+                let locked = lock_run(tx, run_id).await?;
+                ensure!(locked.project_id == run.project_id
+                    && locked.parent_task_id == run.parent_task_id
+                    && locked.plan_file == run.plan_file, "expansion run identity changed");
+                if locked.status.is_terminal() || locked.status == ExpansionStatus::Compiled
+                    || checkpoint(&locked)?.is_some()
+                {
+                    return Ok(locked);
+                }
+                ensure!(locked.status == ExpansionStatus::Running, "run is not admitted for compilation");
+                if let Some((folder, source)) = source {
+                    if let Some(plan) = prepare {
+                        lock_registration(tx, folder, &locked, &source.path, plan.registry_id).await?;
+                    }
+                    fence.with_current_binding(&self.pool, || folder.verify_source(&source.path, &source.bytes))??;
+                }
+                ensure_running(cancelled)?;
+                if let Some(prepare) = prepare {
+                    let checkpoint = serde_json::to_value(prepare)?;
+                    tx.execute(
+                        "UPDATE expansion_runs SET checkpoints_json = COALESCE(checkpoints_json, '{}'::jsonb) ||
+                            jsonb_build_object('compile_prepare', $2::jsonb), updated_at = now() WHERE id = $1",
+                        &[&run_id, &checkpoint],
+                    ).await?;
+                } else {
+                    let checkpoints = json!({"compile_validation": checks.validation, "expansion_qa": checks.qa});
+                    tx.execute(
+                        "UPDATE expansion_runs SET status = 'compiled', compiled_spec_json = $2,
+                            checkpoints_json = COALESCE(checkpoints_json, '{}'::jsonb) || $3::jsonb,
+                            updated_at = now() WHERE id = $1",
+                        &[&run_id, &checks.spec, &checkpoints],
+                    ).await?;
+                }
+                let stored = expansion_runs::get(tx, run_id).await?.context("expansion run disappeared during compile")?;
+                ensure_running(cancelled)?;
+                fence.with_current_binding(&self.pool, || ())?;
+                Ok(stored)
+            },
+        )).await
+    }
+}
+
+struct CompileChecks {
+    spec: Value,
+    validation: Value,
+    qa: Value,
+}
+
+impl CompileChecks {
+    fn new(spec: Value) -> Result<Self> {
+        let validation = validate_compiled_spec(&spec);
+        ensure!(
+            validation["valid"] == true,
+            "compiled expansion spec failed validation: {}",
+            validation["errors"]
+        );
+        let qa = compile_qa_checkpoint(&spec);
+        ensure!(
+            qa["valid"] == true,
+            "compiled expansion spec failed QA: {}",
+            qa["errors"]
+        );
+        Ok(Self {
+            spec,
+            validation,
+            qa,
+        })
+    }
+}
+
+fn ensure_running(cancelled: &watch::Receiver<bool>) -> Result<()> {
+    ensure!(
+        !*cancelled.borrow() && cancelled.has_changed().is_ok(),
+        "expansion compile cancelled"
+    );
+    Ok(())
+}
+
+fn recovered_run(recovery: Recovery) -> ExpansionRun {
+    match recovery {
+        Recovery::Recovered(recovery) => recovery.run,
+        Recovery::Unprepared(run) => run,
+    }
+}

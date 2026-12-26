@@ -11,7 +11,7 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "enabled_stages",
 ];
 
-fn render_compile_prompt(
+pub(super) fn render_compile_prompt(
     templates: &Templates,
     prompt: &PromptTemplate,
     context: &Map<String, Value>,
