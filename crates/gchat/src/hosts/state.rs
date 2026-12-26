@@ -88,6 +88,11 @@ impl State {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub fn begin_storage(self: &Arc<Self>) -> StorageOwner {
+        StorageOwner
+    }
+
     pub fn new(
         provider: Arc<dyn ProviderHost>,
         ports: Arc<dyn HostPorts>,
@@ -280,6 +285,20 @@ impl Session {
             state.interrupt = None;
             state.must_stop |= !success;
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct StorageOwner;
+
+#[cfg(test)]
+impl StorageOwner {
+    pub async fn append_in(
+        &self,
+        _tx: &gobby_core::postgres_pool::Transaction<'_>,
+        _content: &str,
+    ) -> Result<Option<uuid::Uuid>, crate::store::StoreError> {
+        Ok(None)
     }
 }
 

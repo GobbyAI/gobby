@@ -28,6 +28,7 @@ mod interactions;
 mod lifecycle;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
+mod storage;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
