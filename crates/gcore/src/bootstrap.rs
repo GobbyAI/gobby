@@ -816,11 +816,7 @@ mod tests {
     fn bootstrap_yaml_syntax_error_keeps_location() {
         let error = parse_hub_database_bootstrap("mode: [\n").unwrap_err();
         let rendered = error.to_string();
-        assert!(rendered.starts_with("invalid bootstrap YAML"), "{rendered}");
-        assert!(
-            rendered.contains("line") && rendered.contains("column"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("line 2 column 1"), "{rendered}");
     }
 
     #[cfg(unix)]

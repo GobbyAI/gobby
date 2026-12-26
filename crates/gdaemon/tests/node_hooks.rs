@@ -873,19 +873,19 @@ fn hook_log() -> anyhow::Result<(
 
 #[tokio::test]
 async fn ingress_forwarding_warning_omits_the_envelope_header() -> anyhow::Result<()> {
-    use tracing::instrument::WithSubscriber as _;
-
     let marker = "synthetic-envelope-header-marker";
     let hub = FakeHub::start().await?;
     let node = NodeHome::new(&hub)?;
     hub.shutdown().await;
     let (log, subscriber) = hook_log()?;
+    // The ingress forwards the request in a task on this test's current-thread runtime.
+    let recording = tracing::subscriber::set_default(subscriber);
     let answer = call_hook(
         node.node.clone(),
         hook_request(Some(marker), "hook-response.v1", "pre_tool_use"),
     )
-    .with_subscriber(subscriber)
     .await;
+    drop(recording);
     assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(node.node.hook_ledger.marker(marker).await?.is_none());
     let rendered = fs::read_to_string(log.path())?;
