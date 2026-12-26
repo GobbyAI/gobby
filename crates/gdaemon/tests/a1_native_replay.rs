@@ -16,6 +16,8 @@
 
 #[path = "a1_native_replay/seed.rs"]
 mod seed;
+#[path = "a1_native_replay/spawn_http.rs"]
+mod spawn_http;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -1221,7 +1223,7 @@ pub(super) struct RunContext<'a> {
     pub(super) operator: &'a str,
     break_glass: &'a str,
     /// The registry that mints and decides the door's class B cookies.
-    class_b: &'a BrowserTestingRegistry,
+    class_b: &'a Arc<BrowserTestingRegistry>,
     /// The run's own test claimant, when its door has one.
     claimant: Option<&'static GrantClaimant>,
 }
