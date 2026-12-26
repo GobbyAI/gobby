@@ -18,7 +18,7 @@ use super::content::{py_str, truthy};
 use super::diagnostics::{credential_values, diagnostic_excerpt, redact, redact_stderr};
 use super::launch::{AGENT_TOKEN, env_get, remove_key, resolve_executable, set_key};
 use super::transport::{StderrDrain, Writer};
-use super::{CallbackFuture, ChildEnvironment, ClientError, SessionId};
+use super::{CallbackFuture, ChildEnvironment, ClientError, SandboxLaunch, SessionId};
 use attach::Outbound;
 use notifications::NotificationContext;
 use rpc::{Shared, lock};
@@ -27,6 +27,8 @@ mod attach;
 #[cfg(test)]
 mod deadlines;
 mod notifications;
+#[cfg(all(test, unix))]
+mod prepared_launch_tests;
 mod rpc;
 mod run;
 
@@ -47,6 +49,7 @@ pub struct CodexLaunchOptions {
     pub parent_env: ChildEnvironment,
     pub env_overrides: ChildEnvironment,
     pub experimental_api: bool,
+    pub prepared_launch: Option<SandboxLaunch>,
     /// A running Codex daemon's `--listen unix://` socket. Set, the client attaches to it
     /// over WebSocket and spawns no child.
     pub daemon_socket: Option<PathBuf>,
