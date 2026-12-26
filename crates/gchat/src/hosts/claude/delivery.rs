@@ -3,6 +3,8 @@
 //! Events are buffered, so one read after an answer can be older than the answer.
 //! Each answer therefore waits for an event that follows it in Claude's own order,
 //! and then for the next request of the main agent. Until then its context stays owed.
+use std::collections::HashSet;
+
 use gobby_core::acp::claude::ClaudeEvent;
 
 /// What must be read before a request can prove that an answer arrived.
@@ -18,6 +20,12 @@ pub(super) enum Anchor {
 /// One turn's unsettled answers. `R` is the context still queued after an answer.
 pub(super) struct Delivery<R> {
     latest: Option<R>,
+    prompt: bool,
+    /// Tools and compactions whose own event has not been read yet.
+    unread_tools: HashSet<String>,
+    unread_compactions: usize,
+    /// Every tool use read in this turn. One can be read before its answer is written.
+    tools: HashSet<String>,
 }
 
 /// All answers so far reached Claude.
@@ -28,11 +36,28 @@ pub(super) struct Settled<R> {
 
 impl<R> Delivery<R> {
     pub fn new() -> Self {
-        Self { latest: None }
+        Self {
+            latest: None,
+            prompt: false,
+            unread_tools: HashSet::new(),
+            unread_compactions: 0,
+            tools: HashSet::new(),
+        }
     }
 
     /// Record a written answer and what is left after it.
-    pub fn answered(&mut self, _anchor: Anchor, _rest: R) {}
+    pub fn answered(&mut self, anchor: Anchor, rest: R) {
+        self.latest = Some(rest);
+        match anchor {
+            Anchor::Prompt => self.prompt = true,
+            Anchor::Tool(id) => {
+                if !self.tools.contains(&id) {
+                    self.unread_tools.insert(id);
+                }
+            }
+            Anchor::Compaction => self.unread_compactions += 1,
+        }
+    }
 
     /// The queue the next answer continues from, unless the stored one still counts.
     pub fn latest(&self) -> Option<&R> {
@@ -40,8 +65,39 @@ impl<R> Delivery<R> {
     }
 
     /// Read one event in order. Settles every answer at once or none.
-    pub fn observe(&mut self, _event: &ClaudeEvent) -> Option<Settled<R>> {
-        None
+    pub fn observe(&mut self, event: &ClaudeEvent) -> Option<Settled<R>> {
+        match event {
+            ClaudeEvent::Assistant(message) => {
+                let content = message["message"]["content"].as_array();
+                for id in content
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "tool_use")
+                    .filter_map(|block| block["id"].as_str())
+                {
+                    self.unread_tools.remove(id);
+                    self.tools.insert(id.to_owned());
+                }
+                None
+            }
+            ClaudeEvent::System(message) if message["subtype"] == "compact_boundary" => {
+                self.unread_compactions = self.unread_compactions.saturating_sub(1);
+                None
+            }
+            ClaudeEvent::Partial(message)
+                if message["event"]["type"] == "message_start"
+                    && message["parent_tool_use_id"].is_null()
+                    && self.unread_tools.is_empty()
+                    && self.unread_compactions == 0 =>
+            {
+                let rest = self.latest.take()?;
+                Some(Settled {
+                    rest,
+                    prompt: std::mem::take(&mut self.prompt),
+                })
+            }
+            _ => None,
+        }
     }
 }
 

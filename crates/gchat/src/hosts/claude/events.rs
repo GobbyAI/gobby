@@ -2,12 +2,22 @@
 use gobby_core::acp::claude::ClaudeEvent;
 use serde_json::Value;
 
-use crate::turn_output::{TurnEvent, TurnStreamError};
-use crate::ws_turn::TurnUsage;
+use crate::turn_output::{ToolCallEvent, ToolResultEvent, TurnEvent, TurnStreamError};
+use crate::ws_turn::{TurnChunk, TurnUsage};
 
 /// What one turn has seen so far.
 #[derive(Default)]
-pub(super) struct Translator {}
+pub(super) struct Translator {
+    spoke: bool,
+    /// Since the last text: a tool use, and a tool result.
+    tool_used: bool,
+    tool_answered: bool,
+    /// The latest assistant message reported an error.
+    failed: bool,
+    tool_calls_count: u64,
+    /// Input usage of the latest request, which is the current context load.
+    request_usage: Option<Value>,
+}
 
 /// The turn's outcome, without the parts only the host knows.
 pub(super) struct Finished {
@@ -20,19 +30,164 @@ pub(super) struct Finished {
 }
 
 impl Translator {
-    pub fn translate(&mut self, _event: &ClaudeEvent) -> Vec<TurnEvent> {
-        Vec::new()
+    pub fn translate(&mut self, event: &ClaudeEvent) -> Vec<TurnEvent> {
+        match event {
+            ClaudeEvent::Partial(message) => {
+                let event = &message["event"];
+                let usage = &event["message"]["usage"];
+                if event["type"] == "message_start" && usage.is_object() {
+                    self.request_usage = Some(usage.clone());
+                }
+                Vec::new()
+            }
+            ClaudeEvent::Assistant(message) => {
+                self.failed = !message["error"].is_null();
+                if self.failed {
+                    return Vec::new();
+                }
+                blocks(message)
+                    .filter_map(|block| self.assistant_block(block))
+                    .collect()
+            }
+            ClaudeEvent::User(message) => blocks(message)
+                .filter(|block| block["type"] == "tool_result")
+                .map(|block| self.tool_result(block))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn assistant_block(&mut self, block: &Value) -> Option<TurnEvent> {
+        match block["type"].as_str()? {
+            "thinking" => Some(TurnEvent::Thinking(string(&block["thinking"]))),
+            "text" => {
+                self.spoke = true;
+                let mut text = string(&block["text"]);
+                // The shared output separates text from a tool result. A denied tool
+                // can have none, so only that gap is filled here.
+                if self.tool_used && !self.tool_answered {
+                    text = text.trim_start_matches('\n').to_owned();
+                    if !text.is_empty() {
+                        text.insert_str(0, "\n\n");
+                    }
+                }
+                self.tool_used = false;
+                self.tool_answered = false;
+                Some(TurnEvent::Text(TurnChunk {
+                    content: text,
+                    content_blocks: Vec::new(),
+                }))
+            }
+            "tool_use" => {
+                self.tool_calls_count += 1;
+                self.tool_used = true;
+                let tool_name = string(&block["name"]);
+                Some(TurnEvent::ToolCall(ToolCallEvent {
+                    tool_call_id: string(&block["id"]),
+                    server_name: server_name(&tool_name).to_owned(),
+                    tool_name,
+                    arguments: block["input"].as_object().cloned().unwrap_or_default(),
+                    status: None,
+                    tool_kind: None,
+                    locations: None,
+                    content_blocks: None,
+                    raw_output: None,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    fn tool_result(&mut self, block: &Value) -> TurnEvent {
+        self.tool_answered = true;
+        let text = result_text(&block["content"]);
+        let success = block["is_error"] != true;
+        let (result, error) = if success {
+            (Some(Value::String(text)), None)
+        } else {
+            (None, Some(text))
+        };
+        TurnEvent::ToolResult(ToolResultEvent {
+            tool_call_id: string(&block["tool_use_id"]),
+            success,
+            result,
+            error,
+            locations: None,
+            content_blocks: None,
+            raw_output: None,
+        })
     }
 
     /// A failed Result is a typed error; the provider's text goes nowhere.
-    pub fn finish(self, _result: &Value) -> Result<Finished, TurnStreamError> {
+    pub fn finish(self, result: &Value) -> Result<Finished, TurnStreamError> {
+        if self.failed || result["is_error"] == true {
+            let status = result["api_error_status"]
+                .as_u64()
+                .and_then(|status| status.try_into().ok());
+            return Err(TurnStreamError::classify(status, false, false));
+        }
+        let reported = &result["usage"];
+        let usage = reported.is_object().then(|| {
+            let input = self.request_usage.as_ref().unwrap_or(reported);
+            let count = |usage: &Value, field| usage[field].as_u64().unwrap_or(0);
+            let uncached = count(input, "input_tokens");
+            let cache_read = count(input, "cache_read_input_tokens");
+            let cache_creation = count(input, "cache_creation_input_tokens");
+            TurnUsage {
+                cache_creation_input_tokens: Some(cache_creation),
+                cache_read_input_tokens: Some(cache_read),
+                input_tokens: Some(uncached),
+                output_tokens: Some(count(reported, "output_tokens")),
+                total_input_tokens: Some(
+                    uncached
+                        .saturating_add(cache_read)
+                        .saturating_add(cache_creation),
+                ),
+            }
+        });
         Ok(Finished {
-            text: None,
-            session_id: None,
-            tool_calls_count: 0,
-            usage: None,
-            duration_ms: None,
+            text: result["result"]
+                .as_str()
+                .filter(|text| !self.spoke && !text.is_empty())
+                .map(Into::into),
+            session_id: result["session_id"].as_str().map(Into::into),
+            tool_calls_count: self.tool_calls_count,
+            usage,
+            duration_ms: result["duration_ms"].as_u64(),
         })
+    }
+}
+
+fn blocks(message: &Value) -> impl Iterator<Item = &Value> {
+    message["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+}
+
+fn string(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
+fn server_name(tool: &str) -> &str {
+    tool.strip_prefix("mcp__")
+        .map_or("builtin", |rest| rest.split("__").next().unwrap_or(rest))
+}
+
+/// An item without text is named by its type, so it does not vanish.
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item["text"].as_str() {
+                Some(text) => text.to_owned(),
+                None => format!("[{}]", item["type"].as_str().unwrap_or("unknown")),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
     }
 }
 
@@ -259,6 +414,54 @@ mod tests {
             }))
         );
         assert_eq!(usage(&starts, json!({})), None);
+    }
+
+    fn from_subagent(event: ClaudeEvent) -> ClaudeEvent {
+        let mark = |mut message: Value| {
+            message["parent_tool_use_id"] = json!("t1");
+            message
+        };
+        match event {
+            ClaudeEvent::Partial(message) => ClaudeEvent::Partial(mark(message)),
+            ClaudeEvent::Assistant(message) => ClaudeEvent::Assistant(mark(message)),
+            ClaudeEvent::User(message) => ClaudeEvent::User(mark(message)),
+            _ => panic!("a subagent sends no other event"),
+        }
+    }
+
+    #[test]
+    fn a_subagents_request_leaves_the_usage_alone() {
+        let starts = [
+            message_start(json!({"input_tokens": 2})),
+            from_subagent(message_start(json!({"input_tokens": 900}))),
+        ];
+        let usage = usage(&starts, json!({"usage": {"output_tokens": 8}})).unwrap();
+        assert_eq!(usage["total_input_tokens"], 2);
+    }
+
+    #[test]
+    fn a_subagents_messages_stay_out_of_the_main_turn() {
+        let mut translator = Translator::default();
+        let events = [
+            tool("t1"),
+            from_subagent(text("inner")),
+            from_subagent(tool("t2")),
+            from_subagent(tool_result(json!({
+                "type": "tool_result", "tool_use_id": "t2", "content": "inner",
+            }))),
+            from_subagent(assistant_error()),
+        ];
+        let calls: Vec<_> = seen(&mut translator, &events)
+            .into_iter()
+            .map(|event| event["call"].clone())
+            .collect();
+        assert_eq!(calls, [json!("t1")]);
+        // The main turn still has no text, one tool and no error.
+        let finished = translator
+            .finish(&json!({"is_error": false, "result": "final"}))
+            .unwrap();
+        assert_eq!(finished.text.as_deref(), Some("final"));
+        assert_eq!(finished.tool_calls_count, 1);
     }
 
     #[test]
