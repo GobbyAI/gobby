@@ -352,7 +352,8 @@ _RUSTC_INFO = ".rustc_info.json"
 _WORKSPACE_SESSION = re.compile(r"session-([1-9][0-9]*)")
 _TARGET_TRIPLE = re.compile(r"[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+){2,4}")
 _PROFILE_LOCKS = frozenset({".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"})
-_FOREIGN_WORKSPACE_ENTRIES = frozenset({".git", ".gobby-checkout", "gobby-test-srt-home"})
+_TEST_SRT_HOME = "gobby-test-srt-home"
+_FOREIGN_WORKSPACE_ENTRIES = frozenset({".git", ".gobby-checkout"})
 
 
 def has_workspace_receipt(project: Path, project_id: str) -> bool:
@@ -511,19 +512,26 @@ def _workspace_inventory(fd: int) -> _WorkspaceInventory:
             inventory.problem = "missing Cargo rustc metadata"
     counted_links: set[tuple[int, int]] = set()
     profiles: set[tuple[str, ...]] = set()
+    triples_with_tmp: set[str] = set()
 
     def refuse_output(path: tuple[str, ...]) -> None:
         if not inventory.problem:
             inventory.problem = f"unrecognized Cargo output: {'/'.join(path)}"
 
-    def scan(parent: int, prefix: tuple[str, ...], profile: tuple[str, ...] = ()) -> None:
+    def scan(
+        parent: int, prefix: tuple[str, ...], profile: tuple[str, ...] = (), auxiliary: bool = False
+    ) -> None:
         names = set(os.listdir(parent))
         triple_root = len(prefix) == 1 and bool(_TARGET_TRIPLE.fullmatch(prefix[0]))
-        if not profile and prefix:
-            could_be_profile = len(prefix) == 1 or (
-                len(prefix) == 2 and bool(_TARGET_TRIPLE.fullmatch(prefix[0]))
-            )
-            if could_be_profile and (prefix[-1] in _PROFILES or names & _PROFILE_LOCKS):
+        if not profile and not auxiliary and prefix:
+            under_triple = len(prefix) == 2 and bool(_TARGET_TRIPLE.fullmatch(prefix[0]))
+            could_be_profile = len(prefix) == 1 or under_triple
+            if prefix == (_TEST_SRT_HOME,):
+                auxiliary = True
+            elif under_triple and prefix[1] == "tmp":
+                auxiliary = True
+                triples_with_tmp.add(prefix[0])
+            elif could_be_profile and (prefix[-1] in _PROFILES or names & _PROFILE_LOCKS):
                 profile = prefix
                 profiles.add(profile)
             elif not (triple_root or prefix == ("tmp",)):
@@ -538,14 +546,17 @@ def _workspace_inventory(fd: int) -> _WorkspaceInventory:
             regular = stat.S_ISREG(info.st_mode)
             link = stat.S_ISLNK(info.st_mode)
             is_lock = bool(profile) and prefix == profile and name in _PROFILE_LOCKS
-            if not local or name.casefold() in _FOREIGN_WORKSPACE_ENTRIES:
+            foreign = name.casefold() in _FOREIGN_WORKSPACE_ENTRIES or (
+                name.casefold() == _TEST_SRT_HOME and not (directory and path == (_TEST_SRT_HOME,))
+            )
+            if not local or foreign:
                 refuse_output(path)
             elif is_lock:
                 if regular and info.st_size == 0:
                     inventory.locks.append(path)
                 else:
                     refuse_output(path)
-            elif profile and (directory or regular or link):
+            elif (profile or auxiliary) and (directory or regular or link):
                 if prefix == profile and not directory:
                     inventory.profile_files.append("/".join(path))
             elif not (
@@ -560,7 +571,7 @@ def _workspace_inventory(fd: int) -> _WorkspaceInventory:
                 try:
                     if _entry_identity(os.fstat(child)) != _entry_identity(info):
                         raise ValueError("Cargo output changed during discovery")
-                    scan(child, path, profile)
+                    scan(child, path, profile, auxiliary)
                 finally:
                     os.close(child)
             else:
@@ -572,7 +583,9 @@ def _workspace_inventory(fd: int) -> _WorkspaceInventory:
 
     scan(fd, ())
     if not inventory.problem and (
-        not profiles or not profiles <= {entry[:-1] for entry in inventory.locks}
+        not profiles
+        or not profiles <= {entry[:-1] for entry in inventory.locks}
+        or not triples_with_tmp <= {path[0] for path in profiles if len(path) == 2}
     ):
         inventory.problem = "Cargo profile lock could not be verified"
     return inventory

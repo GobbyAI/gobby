@@ -42,8 +42,8 @@ def build_sweep(ctx: click.Context, apply: bool, as_json: bool) -> None:
     """Sweep orphaned cache trees and idle Cargo output in this project's workspaces.
 
     Workspace cleanup covers numbered session directories, including history.
-    Eligible Cargo targets are removed with all profile output, including
-    ordinary files and links. Links are unlinked without following them.
+    Eligible Cargo targets are removed with all profile output, the test SRT
+    home, and target-triple temporary output. Links are unlinked without following them.
     The report lists files directly under each eligible profile.
     The rotating current/ directory of a persistent agent is excluded.
     """

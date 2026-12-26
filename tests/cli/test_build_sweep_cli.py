@@ -262,6 +262,46 @@ def test_cargo_profiles_own_their_generated_output_directories(
     assert not target.exists(), result.output
 
 
+@pytest.mark.parametrize(
+    ("relative", "triple_profile", "removable"),
+    [
+        ("gobby-test-srt-home/tools/srt/payload", False, True),
+        ("aarch64-pc-windows-msvc/tmp/payload", True, True),
+        ("aarch64-pc-windows-msvc/tmp/payload", False, False),
+        ("gobby-test-srt-home/tools/srt/.git", False, False),
+        ("gobby-test-srt-home-copy/payload", False, False),
+        ("debug/gobby-test-srt-home/payload", False, False),
+    ],
+)
+def test_cargo_target_accepts_only_verified_auxiliary_output(
+    runtime: _FakeRuntime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: str,
+    triple_profile: bool,
+    removable: bool,
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    payload = target / relative
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"test output")
+    if triple_profile:
+        profile = target / "aarch64-pc-windows-msvc" / "debug"
+        profile.mkdir()
+        (profile / ".cargo-lock").touch()
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    if removable:
+        assert not target.exists(), result.output
+    else:
+        assert payload.read_bytes() == b"test output", result.output
+
+
 @pytest.mark.skipif(
     shutil.which("cargo") is None or shutil.which("lsof") is None,
     reason="requires a local Cargo build and open-file probe",
