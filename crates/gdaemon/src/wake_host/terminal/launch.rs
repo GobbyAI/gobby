@@ -14,7 +14,7 @@ use gobby_terminals::write::verified_submit::{
 };
 use gobby_terminals::write_api::{Fence, MAX_PASTE_BYTES};
 use gobby_workflows::event::{HookEvent, SessionSource};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, OwnedMutexGuard, TryLockError, watch};
 use tokio::time::{Instant, timeout_at};
 
 use super::{
@@ -35,6 +35,7 @@ struct ExpectedLaunch {
     resume: bool,
     fence: Fence,
     pool_fence: FenceCapture,
+    start_materialization: Arc<Mutex<()>>,
     observations: watch::Sender<Observations>,
 }
 
@@ -129,6 +130,7 @@ impl NativeAttentionHost {
             resume,
             fence,
             pool_fence,
+            start_materialization: Arc::new(Mutex::new(())),
             observations: watch::Sender::new(Observations::default()),
         });
         entry.insert(Arc::clone(&launch));
@@ -138,6 +140,30 @@ impl NativeAttentionHost {
             coordinator,
             path: None,
         })
+    }
+
+    /// Serialize the owner check and materialization for an exact pending launch.
+    pub(crate) fn try_lock_launch_start(
+        &self,
+        session: Uuid,
+        project: Uuid,
+        source: SessionSource,
+        run: Uuid,
+    ) -> Result<Option<OwnedMutexGuard<()>>, TryLockError> {
+        let pending = self
+            .launch_receipts
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending
+            .get(&session)
+            .filter(|launch| {
+                launch.identity.project_id == project
+                    && launch.identity.run_id == run
+                    && launch.source == source
+            })
+            .map(|launch| Arc::clone(&launch.start_materialization).try_lock_owned())
+            .transpose()
     }
 
     fn launch_for_event(

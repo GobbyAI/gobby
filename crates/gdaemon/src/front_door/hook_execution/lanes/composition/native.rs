@@ -12,6 +12,7 @@ use chrono::Utc;
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_core::admission::PeerClaimant;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
+use gobby_core::process_identity::process_birth_identity;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
@@ -28,7 +29,7 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::super::super::replay_evidence::AdmittedHookDelivery;
+use super::super::super::replay_evidence::{AdmittedHookDelivery, AdmittedLaunchRun};
 use super::super::super::{LaunchSubmission, answer::bound_session, binding_reads::proven_row};
 use super::super::session_start::{ClearRollout, StartDelivery};
 use super::super::tool_attribution::ToolDelivery;
@@ -66,6 +67,39 @@ fn unbound(part: &str) -> HandlerError {
     HandlerError::SeamUnavailable {
         message: format!("{part} is unbound"),
     }
+}
+
+fn launch_start_owner_conflict() -> HandlerError {
+    HandlerError::Ingress {
+        reason: "managed launch start could not acquire terminal ownership".to_owned(),
+    }
+}
+
+fn terminal_owner_pin(row: &SessionRow) -> Option<(u32, &Value)> {
+    let context = row.terminal_context.as_ref()?.as_object()?;
+    let pid = match context.get("parent_pid")? {
+        Value::Number(pid) => u32::try_from(pid.as_u64()?).ok()?,
+        Value::String(pid) => pid.trim().parse().ok()?,
+        _ => return None,
+    };
+    Some((pid, context.get("parent_create_time")?))
+}
+
+fn different_live_terminal_owner(row: &SessionRow, peer: StartupPin) -> bool {
+    let Some((pid, recorded_birth)) = terminal_owner_pin(row) else {
+        return false;
+    };
+    !same_process(peer, pid, Some(recorded_birth))
+        && process_birth_identity(pid).is_some_and(|birth| {
+            same_process(
+                StartupPin {
+                    cli_pid: pid,
+                    cli_create_time: birth.created_at,
+                },
+                pid,
+                Some(recorded_birth),
+            )
+        })
 }
 
 /// A bound row as its own turn writes name it: a write for another row, machine or project
@@ -183,6 +217,36 @@ impl DoorHandlers<'_> {
         self.bound.or_else(|| self.picked.get())
     }
 
+    fn managed_launch_peer(
+        &self,
+        row: &SessionRow,
+        event: &HookEvent,
+    ) -> Option<(&AdmittedLaunchRun, StartupPin)> {
+        let caller = self.delivery.caller();
+        let run = caller.launch_run.as_ref()?;
+        let PeerClaimant::Cli { cli_pid, start, .. } = caller.peer.as_ref()?.claimant()? else {
+            return None;
+        };
+        (self.local
+            && !self.delivery.is_detached_replay()
+            && row.machine_id == self.lanes.handles.hub
+            && row.project_id == self.project
+            && row.source == event.source.as_str()
+            && row.external_id == event.session_id
+            && row.agent_run_id == Some(run.run)
+            && row.id == run.session
+            && row.machine_id == run.machine
+            && row.project_id == run.project
+            && row.source == run.source)
+            .then_some((
+                run,
+                StartupPin {
+                    cli_pid: *cli_pid,
+                    cli_create_time: start.legacy_seconds(),
+                },
+            ))
+    }
+
     fn admitted_launch_run(&self, row: &SessionRow, event: &HookEvent) -> Option<Uuid> {
         let caller = self.delivery.caller();
         if !self.local
@@ -194,31 +258,13 @@ impl DoorHandlers<'_> {
         {
             return None;
         }
-        let peer = caller.peer.as_ref()?;
+        caller.peer.as_ref()?;
         if caller.claim.is_some() && caller.launch_run.is_none() {
             return row.agent_run_id;
         }
-        let run = caller.launch_run.as_ref()?;
-        let PeerClaimant::Cli { cli_pid, start, .. } = peer.claimant()? else {
-            return None;
-        };
-        let context = row.terminal_context.as_ref()?.as_object()?;
-        let owner_pid = match context.get("parent_pid")? {
-            Value::Number(pid) => u32::try_from(pid.as_u64()?).ok()?,
-            Value::String(pid) => pid.trim().parse().ok()?,
-            _ => return None,
-        };
-        let peer = StartupPin {
-            cli_pid: *cli_pid,
-            cli_create_time: start.legacy_seconds(),
-        };
-        (same_process(peer, owner_pid, context.get("parent_create_time"))
-            && row.agent_run_id == Some(run.run)
-            && row.id == run.session
-            && row.machine_id == run.machine
-            && row.project_id == run.project
-            && row.source == run.source)
-            .then_some(run.run)
+        let (run, peer) = self.managed_launch_peer(row, event)?;
+        let (pid, recorded_birth) = terminal_owner_pin(row)?;
+        same_process(peer, pid, Some(recorded_birth)).then_some(run.run)
     }
 
     fn stop(&self) -> Result<NativeStop, HandlerError> {
@@ -333,6 +379,26 @@ impl DoorHandlers<'_> {
         let cwd = event.cwd.as_deref().map(PathBuf::from);
 
         let caller = self.delivery.caller();
+        let _start_materialization = if let Some(host) = &lanes.launch_attention
+            && let Some(bound) = self.bound
+            && let Some((run, peer)) = self.managed_launch_peer(bound, event)
+            && let Some(guard) = host
+                .try_lock_launch_start(bound.id, bound.project_id, event.source, run.run)
+                .map_err(|_| launch_start_owner_conflict())?
+        {
+            // Refresh under the launch lock before the handler can backfill this pin.
+            let row = proven_row(self.rows, Some(&bound.id.to_string()), handles.hub)
+                .await
+                .ok_or_else(launch_start_owner_conflict)?;
+            if self.managed_launch_peer(&row, event).is_none()
+                || different_live_terminal_owner(&row, peer)
+            {
+                return Err(launch_start_owner_conflict());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let local_caller = match (self.local, caller.peer.as_ref()) {
             (true, Some(peer)) => Some(LocalStartCaller {
                 peer,

@@ -32,7 +32,7 @@ use gobby_terminals::workspace_placement::{PlacementAttempt, is_settled, reserva
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
@@ -654,18 +654,15 @@ impl SpawnHost {
                         let deadline = Instant::now() + PROMPT_WINDOW;
                         match prompt.deliver(deadline).await {
                             LaunchPromptDelivery::Confirmed(proof) => {
-                                if !timeout_at(
-                                    deadline,
-                                    self.commit_prompt(
+                                if !self
+                                    .commit_prompt(
                                         &prompt,
                                         &attempt,
                                         args.claim,
                                         &proof.terminal,
                                         Some(&proof),
-                                    ),
-                                )
-                                .await
-                                .unwrap_or(false)
+                                    )
+                                    .await
                                 {
                                     drop(prompt);
                                     self.end_unsubmitted_launch(

@@ -250,6 +250,7 @@ enum StartCaller {
     Cli,
     Managed,
     FreshManaged,
+    DifferentLiveOwner,
     HeaderOnly,
     HeaderTreatedAsProof,
     OtherRun,
@@ -267,6 +268,17 @@ async fn fresh_managed_launch_start_uses_the_materialized_peer_identity() -> Res
     let (started, confirmed) = door_start(true, StartCaller::FreshManaged).await?;
     assert!(started, "a fresh managed row starts without a stored PID");
     assert_eq!(confirmed, Some(true), "only the verified peer may submit");
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_launch_start_preserves_a_different_live_owner() -> Result<()> {
+    let (started, confirmed) = door_start(true, StartCaller::DifferentLiveOwner).await?;
+    assert!(
+        !started,
+        "the existing owner must retain the pending prompt"
+    );
+    assert_eq!(confirmed, None);
     Ok(())
 }
 
@@ -317,13 +329,19 @@ async fn door_start(
         let terminal = identity.terminal_id.context("registered terminal")?;
         let home = tempfile::tempdir()?;
         let context = json!({"parent_pid": pid, "parent_create_time": birth.created_at});
-        let (stored_context, reported_context) = if caller == StartCaller::FreshManaged {
-            (
+        let (stored_context, reported_context) = match caller {
+            StartCaller::FreshManaged => (
                 json!({}),
                 json!({"parent_pid": pid + 1, "parent_create_time": 1}),
-            )
-        } else {
-            (context.clone(), context)
+            ),
+            StartCaller::DifferentLiveOwner => {
+                let owner = process_birth_identity(std::process::id()).context("live owner")?;
+                (
+                    json!({"parent_pid": std::process::id(), "parent_create_time": owner.created_at}),
+                    context,
+                )
+            }
+            _ => (context.clone(), context),
         };
         let external = "launch-door-start";
         let other_external = "launch-door-other";
@@ -360,7 +378,7 @@ async fn door_start(
                 )
                 .await;
         }
-        if !admitted {
+        if !admitted && caller != StartCaller::DifferentLiveOwner {
             let marker = json!({"launch:prior": {"launch_prompt_target": terminal}});
             rig.pane
                 .execute(
@@ -492,6 +510,30 @@ async fn door_start(
         }
         if admitted {
             assert_eq!(rig.status(identity.child_session_id).await?, "active");
+        }
+        if caller == StartCaller::DifferentLiveOwner {
+            let pin = async || -> Result<Value> {
+                Ok(rig.pane.pool.get().await?.query_one(
+                    "SELECT jsonb_build_object('parent_pid', terminal_context->'parent_pid',
+                                                'parent_create_time', terminal_context->'parent_create_time')
+                     FROM sessions WHERE id = $1",
+                    &[&identity.child_session_id],
+                ).await?.get(0))
+            };
+            assert_eq!(pin().await?, stored_context);
+            assert!(!registration.saw_start());
+            let _ = door
+                .execute(delivery(
+                    start_hook,
+                    input.clone(),
+                    "n-1767225600001-launch-door-retry",
+                ))
+                .await;
+            assert_eq!(
+                pin().await?,
+                stored_context,
+                "retry preserved the original pin"
+            );
         }
         let started = registration.saw_start();
         assert_eq!(unresolved().await?, initial_latch, "{caller:?}");
@@ -1447,6 +1489,17 @@ async fn launch_prompt_restart_stops_the_old_attempt_and_never_stops_a_successor
 
 #[tokio::test]
 async fn launch_prompt_recovery_preserves_a_pane_with_an_unsettled_draft() -> Result<()> {
+    assert_eq!(recover_launch_with_unsettled_draft(false).await?, (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_prompt_current_generation_recovers_an_unsettled_draft() -> Result<()> {
+    assert_eq!(recover_launch_with_unsettled_draft(true).await?, (1, 1));
+    Ok(())
+}
+
+async fn recover_launch_with_unsettled_draft(same_generation: bool) -> Result<(i64, i64)> {
     let (rig, _lease) = launch_rig().await?;
     let identity = target(&rig, 825).await?;
     let terminal = identity.terminal_id.context("bound terminal")?;
@@ -1478,24 +1531,33 @@ async fn launch_prompt_recovery_preserves_a_pane_with_an_unsettled_draft() -> Re
     assert!(rig.pane.writes().is_empty());
     let stop = Arc::new(PromptStop::default());
     let attention = &rig.published.as_ref().context("published host")?.host;
-    let current = SpawnHost::new(Arc::clone(pool), LOCAL, stop.clone(), Duration::ZERO)?
+    let recovering = SpawnHost::new(Arc::clone(pool), LOCAL, stop.clone(), Duration::ZERO)?
         .with_launch_attention(Some(Arc::clone(attention)));
-    rig.pane.execute(
-        "UPDATE agent_runs SET updated_at = now() - interval '2 minutes',
-             resume_metadata_json = resume_metadata_json || jsonb_build_object('spawn_host_generation', $2::text)
-         WHERE id = $1",
-        &[&identity.run_id, &current.test_generation().to_string()],
-    ).await;
-    current.test_recover_launches().await;
-    let row = pool.get().await?.query_one(
-        "SELECT status, resume_metadata_json ->> 'native_spawn_phase' FROM agent_runs WHERE id = $1",
-        &[&identity.run_id],
-    ).await?;
-    assert_eq!(row.get::<_, &str>(0), "running");
-    assert_eq!(row.get::<_, &str>(1), "prompt");
-    // The same daemon may resume recovery once the original owner exits settlement.
-    drop(prompt);
-    current.test_recover_launches().await;
+    if same_generation {
+        rig.pane.execute(
+            "UPDATE agent_runs SET updated_at = now() - interval '2 minutes',
+                 resume_metadata_json = resume_metadata_json || jsonb_build_object('spawn_host_generation', $2::text)
+             WHERE id = $1",
+            &[&identity.run_id, &recovering.test_generation().to_string()],
+        ).await;
+        recovering.test_recover_launches().await;
+        let row = pool.get().await?.query_one(
+            "SELECT status, resume_metadata_json ->> 'native_spawn_phase' FROM agent_runs WHERE id = $1",
+            &[&identity.run_id],
+        ).await?;
+        assert_eq!(row.get::<_, &str>(0), "running");
+        assert_eq!(row.get::<_, &str>(1), "prompt");
+        drop(prompt);
+        recovering.test_recover_launches().await;
+    } else {
+        drop(prompt);
+        let concurrent = SpawnHost::new(Arc::clone(pool), LOCAL, stop.clone(), Duration::ZERO)?
+            .with_launch_attention(Some(Arc::clone(attention)));
+        tokio::join!(
+            recovering.test_recover_launches(),
+            concurrent.test_recover_launches()
+        );
+    }
 
     assert!(
         stop.0.lock().unwrap().is_empty(),
@@ -1528,8 +1590,7 @@ async fn launch_prompt_recovery_preserves_a_pane_with_an_unsettled_draft() -> Re
     assert_eq!(row.get::<_, String>(0), "error");
     assert_eq!(row.get::<_, String>(1), "live");
     assert!(row.get::<_, Option<String>>(2).is_none());
-    assert_eq!((row.get::<_, i64>(3), row.get::<_, i64>(4)), (1, 1));
-    Ok(())
+    Ok((row.get(3), row.get(4)))
 }
 
 #[tokio::test]
