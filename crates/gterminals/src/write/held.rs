@@ -118,6 +118,8 @@ impl Coordinator {
             }
             return Err(Refusal::RetiredToken);
         }
+        // The latch stays: a lost lease cannot clear it.
+        self.check_authority(Stage::None).map_err(Refusal::Write)?;
         let delivery = match prompt {
             Some(prompt) => runtime.write_answer(&terminal, &request.step, prompt).await,
             None => runtime.write(&terminal, &request.step).await,
