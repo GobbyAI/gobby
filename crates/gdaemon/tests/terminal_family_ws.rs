@@ -245,6 +245,8 @@ async fn terminal_attach_refuses_when_the_native_ports_are_unconfigured() {
 }
 
 mod effects {
+    mod recorded;
+
     use super::{TERMINAL_FAMILY, terminal_bridge, terminal_bridge_with};
     use crate::mcp_runtime::ContextHandles;
     use crate::native_ws_transport::within;
