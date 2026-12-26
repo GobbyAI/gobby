@@ -4,11 +4,11 @@
 //! a live wake with no channel leaves the message for the next hook.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_test_support::full_daemon::FullDaemon;
-use gobby_test_support::http_sender::agent;
+use gobby_test_support::http_sender::{agent, request_timeout};
 use serde_json::{Value, json};
 
 use super::{
@@ -28,6 +28,7 @@ const PANE_SESSION: &str = "5c0e7a1d-2b4f-4c8e-9a6d-3f1b0e2d4c18";
 const DRAIN_PASSES: &str = "service-drain-passes.jsonl";
 const CONTENT: &str = "service lifecycle probe";
 const DROP_LISTENER: &str = "service-drop-listener";
+const HOOKS_ENDPOINT: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "X-Gobby-Envelope-Id";
 const RECEIPT_FIELD: &str = "_gobby_delivery_receipt";
 const CLASSIFICATION: &str = "hook_barrier_classification";
@@ -152,9 +153,11 @@ fn post_hook_for_session(
     envelope: &Value,
     credential: Option<&super::auth::Credentials>,
 ) -> Option<(u16, Value)> {
-    let url = format!("{}/api/hooks/execute", daemon.front_door());
+    let url = format!("{}{HOOKS_ENDPOINT}", daemon.front_door());
+    let hook_type = envelope["hook_type"].as_str();
     let mut request = agent()
         .post(&url)
+        .timeout(request_timeout("POST", HOOKS_ENDPOINT, hook_type))
         .set(ENVELOPE_HEADER, id)
         .set("Content-Type", "application/json");
     if let Some(credential) = credential {
@@ -167,10 +170,22 @@ fn post_hook_for_session(
             &format!("Bearer {}", daemon.operator_key()),
         );
     }
+    let sent = Instant::now();
     let result = request.send_string(&envelope.to_string());
     let response = match result {
         Ok(response) => response,
-        Err(error) => error.into_response()?,
+        Err(error) => {
+            let elapsed = sent.elapsed();
+            let kind = error.kind();
+            let io = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .map(std::io::Error::kind);
+            let Some(response) = error.into_response() else {
+                eprintln!("hook post without an answer: {kind:?}, io {io:?}, after {elapsed:?}");
+                return None;
+            };
+            response
+        }
     };
     let status = response.status();
     let body = response
