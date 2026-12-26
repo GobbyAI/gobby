@@ -57,7 +57,7 @@ impl MergeFamily {
         }
         let machine = self.machine.ok_or(Error::Denied)?;
         if context
-            .machine_id
+            .caller_machine
             .as_deref()
             .and_then(|s| Uuid::parse_str(s).ok())
             != Some(machine)
@@ -303,7 +303,7 @@ impl ToolFamily for MergeFamily {
         let strings = json!({"type":"array","items":{"type":"string"}});
         let resolution = json!({"resolution_id":string});
         let tools = vec![
-            self.tool("merge_start","Start a merge operation with AI-powered conflict resolution.",false,
+            self.tool("merge_start","Start a merge operation and record any conflicts for merge_resolve.",false,
                 json!({"worktree_id":string,"source_branch":string,"target_branch":optional,"strategy":{"type":"string","default":"auto"}}), &["worktree_id","source_branch"]),
             self.tool("merge_status","Get the status of a merge resolution. Conflict file contents are omitted by default; pass include_content=true only when full content is needed.",false,
                 json!({"resolution_id":string,"include_content":{"type":"boolean","default":false}}), &["resolution_id"]),
@@ -321,7 +321,7 @@ impl ToolFamily for MergeFamily {
                 json!({"worktree_id":string,"commits":strings}),&["worktree_id","commits"]),
             self.tool("merge_subset","Pull a subset of paths from another branch into the worktree using `git checkout source -- <paths>`, stage them, and commit. Use when a full merge would pull in unwanted changes.",false,
                 json!({"worktree_id":string,"source_branch":string,"paths":strings,"commit_message":optional}),&["worktree_id","source_branch","paths"]),
-            self.tool("verify_in_worktree","Run an allowlisted verification command (test, build, typecheck, etc.) inside the worktree directory and return exit code, stdout, stderr. Used as a post-merge verification gate.",false,
+            self.tool("verify_in_worktree","Run `git status` or `git diff` inside the worktree directory and return exit code, stdout, stderr. Other commands are refused. Used as a post-merge verification gate.",false,
                 json!({"worktree_id":string,"command":string,"timeout":{"type":"integer","default":300},"final":{"type":"boolean","default":false}}),&["worktree_id","command"]),
             self.tool("inspect_merge_state","Detect whether a worktree is mid-merge, mid-cherry-pick, or mid-rebase, and list any unresolved files. Use to recover orphaned state before scheduling new merge work.",true,
                 json!({"worktree_id":string}),&["worktree_id"]),
@@ -331,5 +331,49 @@ impl ToolFamily for MergeFamily {
             "AI-powered merge conflict resolution - start merges, resolve conflicts, and apply resolutions",
             tools,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gobby_core::postgres_pool::PoolSettings;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn only_the_token_machine_makes_an_owner() {
+        // No row reads the store, so the pool never connects.
+        let pool = Pool::build(
+            "postgresql://fixture@127.0.0.1:1/fixture",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-merge-owner".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("an unconnected pool");
+        let machine = Uuid::new_v4();
+        let family = MergeFamily::new(Arc::new(pool), Some(machine), None);
+        let [session, project, user] = [(); 3].map(|()| Uuid::new_v4().to_string());
+        let context = |token: Option<Uuid>| ToolContext {
+            session_id: Some(session.clone()),
+            project_id: Some(project.clone()),
+            caller: Some(ToolCaller::Session {
+                session_id: session.clone(),
+                project_id: project.clone(),
+                user_id: Some(user.clone()),
+            }),
+            caller_machine: token.map(|id| id.to_string()),
+            // The daemon's own machine, which must never stand in for the token's.
+            machine_id: Some(machine.to_string()),
+            ..ToolContext::default()
+        };
+        assert!(family.owner(&context(Some(machine))).is_ok());
+        for token in [None, Some(Uuid::new_v4())] {
+            let refused = family.owner(&context(token));
+            assert!(matches!(refused, Err(Error::Denied)), "{token:?}");
+        }
     }
 }
