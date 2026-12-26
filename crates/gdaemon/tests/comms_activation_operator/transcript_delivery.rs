@@ -89,6 +89,11 @@ async fn later_block_waits_after_a_refused_send() -> Result<()> {
             .await
             .is_err()
     );
+    assert_eq!(
+        telegram.calls("sendMessage").len(),
+        1,
+        "the provider refused the first block"
+    );
     mirror
         .hold_transcript_message(&session_id, "turn-b", "part two", &final_order)
         .await?;

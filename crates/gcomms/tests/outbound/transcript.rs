@@ -87,6 +87,10 @@ async fn an_expired_lease_has_one_winner_and_a_released_attempt_gets_a_new_claim
     };
     let (winner, old_claim) = winner;
     assert_eq!(winner.metadata_json["transcript_delivery_attempt"], 2);
+    assert_eq!(
+        winner.metadata_json["transcript_claim_id"],
+        json!(old_claim)
+    );
     assert_eq!(peer.id, winner.id);
     assert!(release(&db.pool, winner.id, old_claim).await?);
 
@@ -95,6 +99,10 @@ async fn an_expired_lease_has_one_winner_and_a_released_attempt_gets_a_new_claim
         anyhow::bail!("a pre-invocation release must permit another claim: {resumed:?}");
     };
     assert_eq!(resumed.metadata_json["transcript_delivery_attempt"], 2);
+    assert_eq!(
+        resumed.metadata_json["transcript_claim_id"],
+        json!(new_claim)
+    );
     assert_ne!(new_claim, old_claim);
     assert!(!release(&db.pool, winner.id, old_claim).await?);
     Ok(())
@@ -116,12 +124,12 @@ async fn missing_predecessors_do_not_fill_the_retry_batch() -> Result<()> {
         waiting.metadata_json["transcript_block_index"] = json!(1);
         waiting.metadata_json["transcript_delivery_attempt"] = json!(0);
         waiting.metadata_json["transcript_retry_at"] = json!(0.0);
-        insert_outbound(&db.pool, &waiting, None).await?;
+        plant_at(&db, &waiting).await?;
     }
     reply.status = "failed".to_owned();
     reply.metadata_json["transcript_delivery_attempt"] = json!(0);
     reply.metadata_json["transcript_retry_at"] = json!(0.0);
-    insert_outbound(&db.pool, &reply, None).await?;
+    plant_at(&db, &reply).await?;
 
     let ready = retryable(&db.pool, SESSION).await?;
     assert_eq!(
@@ -147,7 +155,20 @@ async fn an_unavailable_channel_does_not_leave_a_waiting_reply_forever() -> Resu
     reply.status = "failed".to_owned();
     reply.metadata_json["transcript_delivery_attempt"] = json!(1);
     reply.metadata_json["transcript_retry_at"] = json!(4_102_444_800.0);
-    insert_outbound(&db.pool, &reply, None).await?;
+    plant_at(&db, &reply).await?;
+    let mut young = reply.clone();
+    young.id = Uuid::from_u128(40);
+    young.created_at += chrono::Duration::hours(2);
+    young.metadata_json["transcript_message_id"] = json!("young-turn");
+    young.metadata_json["transcript_turn_id"] = json!("young-turn");
+    plant_at(&db, &young).await?;
+    let mut active = reply.clone();
+    active.id = Uuid::from_u128(41);
+    active.status = "pending".to_owned();
+    active.metadata_json["transcript_message_id"] = json!("leased-turn");
+    active.metadata_json["transcript_turn_id"] = json!("leased-turn");
+    active.metadata_json["transcript_lease_until"] = json!(4_102_444_800.0);
+    plant_at(&db, &active).await?;
 
     let expired = expire_waiting(&db.pool, SESSION).await?;
     assert_eq!(expired, 1);
@@ -160,7 +181,26 @@ async fn an_unavailable_channel_does_not_leave_a_waiting_reply_forever() -> Resu
         stored.error.as_deref(),
         Some("Transcript delivery expired while waiting")
     );
+    for control in [&young, &active] {
+        let stored = store::get_message(&db.pool, control.id)
+            .await?
+            .context("the control remains in the ledger")?;
+        assert_eq!(stored.status, control.status);
+        assert_eq!(stored.metadata_json, control.metadata_json);
+        assert_eq!(stored.error, control.error);
+    }
     assert!(retryable(&db.pool, SESSION).await?.is_empty());
+    Ok(())
+}
+
+async fn plant_at(db: &Fixture, message: &CommsMessage) -> Result<()> {
+    insert_outbound(&db.pool, message, None).await?;
+    db.client
+        .execute(
+            "UPDATE comms_messages SET created_at = $2 WHERE id = $1",
+            &[&message.id, &message.created_at],
+        )
+        .await?;
     Ok(())
 }
 
