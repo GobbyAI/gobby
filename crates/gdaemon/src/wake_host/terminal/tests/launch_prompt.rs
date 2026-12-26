@@ -129,16 +129,24 @@ fn start_event(launch: &LaunchIdentity, mode: &str, source: SessionSource) -> Ho
     start
 }
 
-struct LaunchStartPass;
+struct LaunchStartPass {
+    oversized_submit_reply: bool,
+}
 
 impl RuleDriver for LaunchStartPass {
     fn evaluate<'a>(
         &'a self,
-        _: DriverInput<'a>,
+        input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(async {
+        Box::pin(async move {
+            let context = (self.oversized_submit_reply
+                && input.event.event_type == HookEventType::BeforeAgent)
+                .then(|| "synthetic context line\n".repeat(20_000));
             Ok(DriverOutcome {
-                response: Default::default(),
+                response: gobby_workflows::event::HookResponse {
+                    context,
+                    ..Default::default()
+                },
                 eager_changes: Default::default(),
                 staged_effects: Default::default(),
                 outcome: RuleOutcome::ZeroMatch,
@@ -160,7 +168,8 @@ impl AdmissionRelease for LaunchStartPass {
 #[tokio::test]
 async fn admitted_start_reaches_the_launch_registration_through_the_door() -> Result<()> {
     for with_launch_attention in [true, false] {
-        door_start(with_launch_attention, StartCaller::Cli).await?;
+        let (started, _) = door_start(with_launch_attention, StartCaller::Cli).await?;
+        assert_eq!(started, with_launch_attention);
     }
     Ok(())
 }
@@ -176,8 +185,63 @@ async fn a_run_owned_start_requires_the_verified_run_at_the_launch_registration(
         StartCaller::NoPeer,
         StartCaller::Managed,
     ] {
-        door_start(true, caller).await?;
+        let (started, confirmed) = door_start(true, caller).await?;
+        match caller {
+            StartCaller::HeaderTreatedAsProof => {
+                // Fabricated typed proof must violate the header-only expectation.
+                assert!(started, "the header-only check must catch fabricated proof");
+            }
+            StartCaller::Managed => {
+                assert!(started);
+                assert_eq!(confirmed, Some(true));
+            }
+            _ => assert!(!started, "{caller:?}"),
+        }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_start_from_a_cli_claim_rejects_a_missing_bound_run() -> Result<()> {
+    let (started, _) = door_start(true, StartCaller::ClaimWithoutRun).await?;
+    assert!(
+        !started,
+        "a claim without its bound run must not signal start"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_start_from_a_cli_claim_rejects_a_different_bound_run() -> Result<()> {
+    let (started, _) = door_start(true, StartCaller::ClaimWithOtherRun).await?;
+    assert!(
+        !started,
+        "a claim bound to another run must not signal start"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_submit_does_not_confirm_a_prompt_blocked_by_the_handler() -> Result<()> {
+    let (started, confirmed) = door_start(true, StartCaller::BlockedSubmit).await?;
+    assert!(started);
+    assert_eq!(
+        confirmed,
+        Some(false),
+        "a handler Block must not confirm the prompt"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_submit_does_not_confirm_when_the_final_reply_fails() -> Result<()> {
+    let (started, confirmed) = door_start(true, StartCaller::ReplyFailure).await?;
+    assert!(started);
+    assert_eq!(
+        confirmed,
+        Some(false),
+        "a failed final reply must not confirm the prompt"
+    );
     Ok(())
 }
 
@@ -191,12 +255,35 @@ enum StartCaller {
     OtherSession,
     Replay,
     NoPeer,
+    ClaimWithoutRun,
+    ClaimWithOtherRun,
+    BlockedSubmit,
+    ReplyFailure,
 }
 
-async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<()> {
-    let managed = caller != StartCaller::Cli;
+async fn door_start(
+    with_launch_attention: bool,
+    caller: StartCaller,
+) -> Result<(bool, Option<bool>)> {
+    let wrong_bound_run = matches!(
+        caller,
+        StartCaller::ClaimWithoutRun | StartCaller::ClaimWithOtherRun
+    );
+    let managed = caller != StartCaller::Cli && !wrong_bound_run;
     let verified = managed && caller != StartCaller::HeaderOnly;
-    let admitted = matches!(caller, StartCaller::Cli | StartCaller::Managed);
+    let admitted = matches!(
+        caller,
+        StartCaller::Cli
+            | StartCaller::Managed
+            | StartCaller::BlockedSubmit
+            | StartCaller::ReplyFailure
+    );
+    let blocked_submit = caller == StartCaller::BlockedSubmit;
+    let source = if blocked_submit {
+        SessionSource::Grok
+    } else {
+        SessionSource::Claude
+    };
     let mut cli = tokio::process::Command::new("/bin/cat")
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -213,7 +300,7 @@ async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<
             start,
         }),
     );
-    {
+    let witness = {
         let (rig, _lease) = launch_rig().await?;
         let identity = target(&rig, 840).await?;
         let other = target(&rig, 860).await?;
@@ -232,6 +319,29 @@ async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<
                 &[&other.child_session_id, &other_external],
             )
             .await;
+        if blocked_submit {
+            rig.pane
+                .execute(
+                    "UPDATE sessions SET source = 'grok' WHERE id = $1",
+                    &[&identity.child_session_id],
+                )
+                .await;
+            rig.pane
+                .execute(
+                    "UPDATE agent_runs SET provider = 'grok' WHERE id = $1",
+                    &[&identity.run_id],
+                )
+                .await;
+        }
+        if wrong_bound_run {
+            let run = (caller == StartCaller::ClaimWithOtherRun).then_some(other.run_id);
+            rig.pane
+                .execute(
+                    "UPDATE sessions SET agent_run_id = $2 WHERE id = $1",
+                    &[&identity.child_session_id, &run],
+                )
+                .await;
+        }
         if !admitted {
             let marker = json!({"launch:prior": {"launch_prompt_target": terminal}});
             rig.pane
@@ -257,12 +367,7 @@ async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<
         let initial_latch = unresolved().await?;
         let mut registration = rig
             .host()
-            .register_launch_prompt(
-                &identity,
-                SessionSource::Claude,
-                false,
-                rig.pane.pool.capture_fence(),
-            )
+            .register_launch_prompt(&identity, source, false, rig.pane.pool.capture_fence())
             .context("production launch registration")?;
         let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
@@ -272,7 +377,9 @@ async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<
         handles.config = config.clone();
         let mut extensions = Extensions::new();
         extensions.insert(RulePass {
-            driver: Arc::new(LaunchStartPass),
+            driver: Arc::new(LaunchStartPass {
+                oversized_submit_reply: caller == StartCaller::ReplyFailure,
+            }),
             tools: handles.tools.clone(),
             activation: Arc::new(UnboundActivation),
         });
@@ -303,7 +410,7 @@ async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<
         let delivery = |hook_type: &str, input_data: Value, envelope_id: &str| AdmittedDelivery {
             envelope: Envelope {
                 hook_type: hook_type.into(),
-                source: "claude".into(),
+                source: source.as_str().into(),
                 input_data,
                 critical: false,
                 enqueued_at: None,
@@ -337,7 +444,9 @@ async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<
             scope: EpochScope::Local,
             hub: Some(LOCAL),
             deadline: Instant::now() + Duration::from_secs(15),
-            admission: Box::new(LaunchStartPass),
+            admission: Box::new(LaunchStartPass {
+                oversized_submit_reply: false,
+            }),
         };
         let mut input = json!({
             "session_id": reported_external,
@@ -355,22 +464,25 @@ async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<
                 "n-1767225600000-launch-door",
             ))
             .await;
-        if admitted {
+        if admitted || wrong_bound_run {
             outcome?;
+        }
+        if admitted {
             assert_eq!(rig.status(identity.child_session_id).await?, "active");
         }
         let started = registration.saw_start();
-        if caller == StartCaller::HeaderTreatedAsProof {
-            // This counterfactual supplies the typed claim that a header-trusting
-            // adapter would fabricate. It must violate the header-only expectation.
-            assert!(started, "the header-only check must catch fabricated proof");
-        } else {
-            assert_eq!(started, with_launch_attention && admitted, "{caller:?}");
-        }
         assert_eq!(unresolved().await?, initial_latch, "{caller:?}");
         assert!(rig.pane.writes().is_empty());
-        if caller == StartCaller::Managed {
-            let file = private_prompt(MULTILINE)?;
+        let confirmed = if matches!(
+            caller,
+            StartCaller::Managed | StartCaller::BlockedSubmit | StartCaller::ReplyFailure
+        ) {
+            let text = if blocked_submit {
+                "/gobby help"
+            } else {
+                MULTILINE
+            };
+            let file = private_prompt(text)?;
             registration.attach_prompt(file.path().to_owned());
             let prompt =
                 registration.deliver(tokio::time::Instant::now() + Duration::from_secs(10));
@@ -379,23 +491,30 @@ async fn door_start(with_launch_attention: bool, caller: StartCaller) -> Result<
                 result = &mut prompt => result,
                 () = rig.pane.launch_entered.notified() => {
                     input["hook_event_name"] = json!("UserPromptSubmit");
-                    input["prompt"] = json!(MULTILINE);
-                    door.execute(delivery(
+                    input["prompt"] = json!(text);
+                    let result = door.execute(delivery(
                         "user-prompt-submit", input, "n-1767225600001-launch-door",
-                    )).await?;
+                    )).await;
+                    if caller == StartCaller::ReplyFailure {
+                        assert!(result.is_err(), "the final CLI reply must fail after the handler");
+                    } else if blocked_submit {
+                        assert_eq!(result?.response.get("decision"), Some(&json!("block")));
+                    } else {
+                        result?;
+                    }
                     prompt.await
                 }
             };
             assert_eq!(rig.pane.kinds(), vec![Kind::Paste, Kind::Key]);
-            assert!(
-                matches!(result, launch::Delivery::Confirmed(_)),
-                "the admitted UserPromptSubmit did not confirm the pasted digest"
-            );
-        }
-    }
+            Some(matches!(result, launch::Delivery::Confirmed(_)))
+        } else {
+            None
+        };
+        (started, confirmed)
+    };
     drop(cli.stdin.take());
     assert!(cli.wait().await?.success());
-    Ok(())
+    Ok(witness)
 }
 
 async fn submit(
@@ -617,6 +736,85 @@ async fn unanswered_start_expires_at_the_launch_prompt_deadline() -> Result<()> 
     assert!(matches!(result?, launch::Delivery::NotReady));
     drop(registration);
     assert!(!file.path().try_exists()?);
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_prompt_waits_for_viewer_focus_to_clear() -> Result<()> {
+    let (rig, _lease) = launch_rig().await?;
+    let identity = target(&rig, 851).await?;
+    let terminal = identity.terminal_id.context("bound pane")?;
+    let file = private_prompt(MULTILINE)?;
+    rig.pane.focus(terminal, true).await;
+    assert!(rig.pane.leases.focus_held(terminal).await);
+
+    let submission = submit(&rig, &identity, Some(&identity), file.path());
+    tokio::pin!(submission);
+    assert!(
+        tokio::time::timeout(DRAFT_CHECK_LIMIT, &mut submission)
+            .await
+            .is_err(),
+        "viewer focus must delay the launch prompt instead of ending the run"
+    );
+    assert!(file.path().try_exists()?);
+    assert!(rig.pane.writes().is_empty());
+
+    rig.pane.focus(terminal, false).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), &mut submission).await??,
+        LaunchPromptOutcome::Submitted
+    );
+    assert_eq!(
+        rig.pane.writes(),
+        [
+            (Kind::Paste, MULTILINE.to_owned()),
+            (Kind::Key, "enter".to_owned())
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_prompt_expires_unsent_when_viewer_focus_stays_held() -> Result<()> {
+    let (rig, _lease) = launch_rig().await?;
+    let identity = target(&rig, 852).await?;
+    let terminal = identity.terminal_id.context("bound pane")?;
+    let file = private_prompt(MULTILINE)?;
+    let host = rig.host();
+    let mut registration = host
+        .register_launch_prompt(
+            &identity,
+            SessionSource::Claude,
+            false,
+            rig.pane.pool.capture_fence(),
+        )
+        .context("production launch registration")?;
+    rig.pane.focus(terminal, true).await;
+    host.observe_launch_start(
+        identity.child_session_id,
+        identity.project_id,
+        &start_event(&identity, "startup", SessionSource::Claude),
+        None,
+    );
+    registration.attach_prompt(file.path().to_owned());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let outcome = {
+        let delivery = registration.deliver(deadline);
+        tokio::pin!(delivery);
+        assert!(
+            tokio::time::timeout(DRAFT_CHECK_LIMIT, &mut delivery)
+                .await
+                .is_err(),
+            "focused launch must remain pending before its deadline"
+        );
+        assert!(rig.pane.writes().is_empty());
+        tokio::time::timeout_at(deadline + DRAFT_CHECK_LIMIT, &mut delivery).await?
+    };
+    assert!(!matches!(outcome, launch::Delivery::Confirmed(_)));
+    drop(registration);
+    assert!(!file.path().try_exists()?);
+    assert!(rig.pane.leases.focus_held(terminal).await);
     assert!(rig.pane.writes().is_empty());
     Ok(())
 }
@@ -1367,6 +1565,67 @@ async fn launch_prompt_retries_draft_settlement_until_commit_or_lease_loss() -> 
             Some("operator draft")
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_draft_settlement_returns_when_its_pane_is_replaced() -> Result<()> {
+    let (rig, _lease) = launch_rig().await?;
+    let pool = &rig.pane.pool;
+    let host = &rig.published.as_ref().context("published host")?.host;
+    let identity = target(&rig, 876).await?;
+    let terminal = identity.terminal_id.context("bound pane")?;
+    let stop = Arc::new(PromptStop::default());
+    let spawn = SpawnHost::new(Arc::clone(pool), LOCAL, stop.clone(), Duration::ZERO)?
+        .with_launch_attention(Some(Arc::clone(host)));
+    rig.pane.fire(Interrupt::Draft(terminal)).await;
+    let prompt = host
+        .register_launch_prompt(
+            &identity,
+            SessionSource::Claude,
+            false,
+            pool.capture_fence(),
+        )
+        .context("launch registration")?;
+    host.observe_launch_start(
+        identity.child_session_id,
+        identity.project_id,
+        &start_event(&identity, "startup", SessionSource::Claude),
+        None,
+    );
+    let deadline = tokio::time::Instant::now() + DRAFT_CHECK_LIMIT;
+    let launch::Delivery::OperatorDraft(bound) = prompt.deliver(deadline).await else {
+        anyhow::bail!("expected the old pane's operator draft");
+    };
+    rig.pane
+        .execute(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = $1",
+            &[&terminal],
+        )
+        .await;
+    tokio::time::timeout(
+        DRAFT_CHECK_LIMIT,
+        spawn.test_settle_launch_draft(&prompt, identity.clone(), &bound),
+    )
+    .await
+    .context("a definite replacement must terminate draft settlement")?;
+
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT r.error, r.resume_metadata_json ->> 'native_spawn_phase', t.attempt_generation,
+            (SELECT count(*) FROM inter_session_messages WHERE from_session = $2)
+         FROM agent_runs r JOIN terminals t ON t.id = r.terminal_id WHERE r.id = $1",
+            &[&identity.run_id, &identity.child_session_id],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Option<String>>(0), None);
+    assert_eq!(row.get::<_, Option<&str>>(1), Some("prompt"));
+    assert_eq!(row.get::<_, i32>(2), bound.attempt_generation + 1);
+    assert_eq!(row.get::<_, i64>(3), 0);
+    assert!(stop.0.lock().unwrap().is_empty());
+    assert!(rig.pane.writes().is_empty());
     Ok(())
 }
 

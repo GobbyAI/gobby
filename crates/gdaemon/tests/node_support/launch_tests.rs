@@ -248,6 +248,94 @@ command_case!(provider_commands_match_python_agy_resume, "agy-resume");
 
 #[cfg(unix)]
 #[test]
+fn unmarked_python_remote_launch_matches_the_legacy_argv_for_each_mode() -> Result<()> {
+    let cases = [
+        ("claude", "interactive", "claude-fresh", "claude-resume"),
+        ("claude", "one_shot", "claude-fresh", "claude-resume"),
+        ("codex", "interactive", "codex-fresh", "codex-resume"),
+        ("codex", "one_shot", "codex-fresh", "codex-resume"),
+        ("droid", "interactive", "droid-exec", "droid-exec-resume"),
+        ("droid", "one_shot", "droid-exec", "droid-exec-resume"),
+        ("grok", "interactive", "grok-terminal", "grok-resume"),
+        ("grok", "one_shot", "grok-agent", "grok-resume"),
+        ("agy", "interactive", "agy-fresh", "agy-resume"),
+        ("agy", "one_shot", "agy-fresh", "agy-resume"),
+    ];
+    let mut mismatches = Vec::new();
+    for (provider, mode, fresh, resume) in cases {
+        for name in [fresh, resume] {
+            let mut case = CommandCase::new(name)?;
+            case.payload.execution_mode = Some(mode.to_owned());
+            let mut expected: Vec<String> =
+                serde_json::from_value(case.expected["command"].clone())?;
+            // The frozen resume fixture is one-shot. The legacy interactive form omits --single.
+            if name == "grok-resume" && mode == "interactive" {
+                expected.retain(|arg| arg != "--single");
+            }
+            if provider == "agy" && mode == "interactive" {
+                let flag = expected
+                    .iter_mut()
+                    .find(|arg| arg.as_str() == "--print")
+                    .context("frozen AGY prompt flag")?;
+                *flag = "--prompt-interactive".to_owned();
+            }
+            let actual = build_command(
+                &case.payload,
+                &case.cwd,
+                &case.home,
+                &case.sandbox,
+                &case.environment()?.env,
+            )?;
+            if actual != expected {
+                mismatches.push((provider, mode, name, expected, actual));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "legacy argv differs: {mismatches:#?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn marked_remote_launch_uses_prompt_free_provider_arguments() -> Result<()> {
+    for (name, mode) in [
+        ("claude-fresh", "interactive"),
+        ("claude-fresh", "one_shot"),
+        ("codex-fresh", "interactive"),
+        ("codex-fresh", "one_shot"),
+        ("droid-interactive", "interactive"),
+        ("droid-exec", "one_shot"),
+        ("grok-terminal", "interactive"),
+        ("grok-agent", "one_shot"),
+        ("agy-fresh", "interactive"),
+        ("agy-fresh", "one_shot"),
+    ] {
+        let case = CommandCase::new(name)?;
+        let mut wire = serde_json::to_value(&case.payload)?;
+        wire["prompt_transport"] = json!("private_v1");
+        wire["execution_mode"] = json!(mode);
+        let payload: SpawnPayload = serde_json::from_value(wire)
+            .with_context(|| format!("decode the native private transport for {name} ({mode})"))?;
+        let argv = build_command(
+            &payload,
+            &case.cwd,
+            &case.home,
+            &case.sandbox,
+            &case.environment()?.env,
+        )?;
+        assert!(
+            argv.iter().all(|arg| !arg.contains(&payload.prompt)),
+            "marked {name} ({mode}) exposed its prompt in argv"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn provider_env_layers() -> Result<()> {
     for entry in corpus()?["cases"].as_array().context("corpus cases")? {
         let name = entry["name"].as_str().context("case name")?;
@@ -675,6 +763,35 @@ async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Resul
     assert!(!persisted.runs.contains_key("run-missing-root"));
     let requests = case.host.requests();
     assert!(requests.iter().all(|request| request["method"] != "spawn"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_refuses_an_unknown_prompt_transport_before_accepting() -> Result<()> {
+    let case = LaunchFixture::build(false).await?;
+    let mut payload = serde_json::to_value(&case.payload)?;
+    let run = "unknown-prompt-transport";
+    payload["run_id"] = json!(run);
+    payload["prompt_transport"] = json!("future_transport");
+    let frame = json!({
+        "type": "command",
+        "v": CONTRACT_VERSION,
+        "request_id": "unknown-prompt-transport",
+        "command": "agent.spawn",
+        "payload": payload,
+    });
+    let reply = commands::dispatch(case.agents.clone(), Arc::new(case.context), frame).await;
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], "invalid_payload");
+    assert_eq!(reply["error"]["stage"], "none");
+    assert!(!case.agents.state.lock().await.runs.contains_key(run));
+    assert!(
+        case.host
+            .requests()
+            .iter()
+            .all(|request| request["method"] != "spawn")
+    );
     Ok(())
 }
 

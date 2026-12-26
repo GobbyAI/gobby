@@ -76,6 +76,8 @@ struct FakeIo {
     received_credential_roots: Mutex<Vec<String>>,
     sandbox_settings: Option<Arc<Map<String, Value>>>,
     received_sandbox: Mutex<Option<Sandbox>>,
+    received_prompt_transport: Mutex<Option<Value>>,
+    node_prompt_contract_missing: bool,
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
 }
@@ -150,6 +152,10 @@ impl SpawnIo for FakeIo {
                     }))
                 }
                 LaunchRoute::Node(payload) => {
+                    let wire =
+                        serde_json::to_value(&payload).expect("fixture spawn payload serializes");
+                    *self.received_prompt_transport.lock().unwrap() =
+                        wire.get("prompt_transport").cloned();
                     *self.received_credential_roots.lock().unwrap() =
                         payload.credential_authority_roots.clone();
                     *self.received_sandbox.lock().unwrap() = Some(payload.sandbox.clone());
@@ -425,6 +431,49 @@ fn spawn_agent_refuses_a_remote_interactive_prompt_without_a_composer_ledger() -
         assert_eq!(launch_rows(pool).await?, before);
         Ok(())
     })
+}
+
+#[test]
+fn native_spawn_marks_the_prompt_transport_on_its_node_payload() -> Result<()> {
+    fixture(FakeIo::default(), async |_, registry, io| {
+        let mut args = spawn_arguments();
+        args["machine"] = json!(NODE);
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(
+            answer["success"], true,
+            "connected fixture node accepts launch"
+        );
+        assert_eq!(io.node.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *io.received_prompt_transport.lock().unwrap(),
+            Some(json!("private_v1")),
+            "the native producer must opt into private prompt delivery"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn native_spawn_refuses_unproved_node_prompt_transport_before_reservation() -> Result<()> {
+    fixture(
+        FakeIo {
+            node_prompt_contract_missing: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            assert!(io.node_prompt_contract_missing);
+            let before = launch_rows(pool).await?;
+            let mut args = spawn_arguments();
+            args["machine"] = json!(NODE);
+            let answer = call(registry, PARENT, args).await?;
+            assert_eq!(answer["error_code"], "remote_prompt_transport_unavailable");
+            assert_eq!(answer["success"], false);
+            assert_eq!(io.node.load(Ordering::SeqCst), 0);
+            assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+            assert_eq!(launch_rows(pool).await?, before);
+            Ok(())
+        },
+    )
 }
 
 #[test]
