@@ -104,7 +104,11 @@ fn validate_task(task: &Value, phase_ids: &HashSet<&str>, errors: &mut Vec<Strin
         .and_then(Value::as_str)
         .map(collect_description_target_inventory)
         .unwrap_or_default();
-    let scope: HashSet<_> = members(errors, task, "affected_files")
+    let affected_files = members(errors, task, "affected_files");
+    if affected_files.iter().any(|path| !path.is_string()) {
+        errors.push(format!("Task {id} affected_files entries must be strings"));
+    }
+    let scope: HashSet<_> = affected_files
         .iter()
         .filter_map(Value::as_str)
         .filter_map(normalize_target_path)

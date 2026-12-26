@@ -39,10 +39,10 @@ fn applied_validation_uses_the_open_transaction_and_confines_tasks_to_the_projec
                     acquire_timeout: Duration::from_secs(5),
                 },
             )?;
-            let primary = Uuid::from_u128(1);
-            let other = Uuid::from_u128(2);
-            let own_task = Uuid::from_u128(3);
-            let other_task = Uuid::from_u128(4);
+            let primary = Uuid::from_u128(0x2739_2001);
+            let other = Uuid::from_u128(0x2739_2002);
+            let own_task = Uuid::from_u128(0x2739_2003);
+            let other_task = Uuid::from_u128(0x2739_2004);
 
             pool.transaction(None, async |tx| -> Result<()> {
                 tx.execute(
@@ -51,8 +51,9 @@ fn applied_validation_uses_the_open_transaction_and_confines_tasks_to_the_projec
                 )
                 .await?;
                 tx.execute(
-                    "INSERT INTO tasks (id, project_id, title) VALUES
-                        ($1, $2, 'In progress'), ($3, $4, 'Other project')",
+                    "INSERT INTO tasks (id, project_id, title, validation_criteria) VALUES
+                        ($1, $2, 'In progress', 'Verify task in this transaction'),
+                        ($3, $4, 'Other project', 'Verify project scope')",
                     &[&own_task, &primary, &other_task, &other],
                 )
                 .await?;
