@@ -763,6 +763,7 @@ Targets:
 - `crates/gclient/src/command/rollback/restore.rs`
 - `crates/gclient/src/command/rollback/hold_clear.rs`
 - `crates/gclient/src/command/rollback/hold_clear_tests.rs`
+- `crates/gclient/src/command/rollback/tests.rs::unported_commands_refuse_until_their_pair_lands`
 
 **Research context:**
 
@@ -770,6 +771,7 @@ Targets:
 - Python: `src/gobby/cli/rollback.py::_hold_clear`. It clears the hold, then the freeze of the checkout named by `--path`, but only a freeze that is bound to a task. A seat is refused with the text of `spawned_hold_clear_refusal`.
 - `crates/gtasks/src/landing_freeze.rs` (127 lines) owns the freeze file. gclient may depend on gobby-core only, so the file code moves there and gtasks re-exports it. The file format does not change.
 - `restore.rs` is created here as a slot that still answers "not ported"; 5.2 fills it.
+- `unported_commands_refuse_until_their_pair_lands` loses only its `hold clear` assertion, whose coverage moves to `hold_clear_tests.rs`. It keeps its `restore` assertion.
 - Goldens: `cli_v1a_rollback_hold_clear`, `cli_v1a_rollback_hold_clear_missing_path`. Security read required.
 
 **Acceptance:**
