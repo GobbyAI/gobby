@@ -28,8 +28,8 @@ pub(crate) enum IndexRunStatus {
 }
 
 pub(crate) enum RunIndexLockedOutput {
-    IndexOnly(IndexOutcome),
-    Projections(IndexSyncProjectionsOutput),
+    IndexOnly(Box<IndexOutcome>),
+    Projections(Box<IndexSyncProjectionsOutput>),
 }
 
 /// Lock policy for an index run: `skip_if_locked` yields at once, `lock_wait_seconds`
@@ -494,7 +494,7 @@ pub(crate) fn run_index_locked_with_hold(
                 ctx,
                 repair_scope.as_deref(),
             ));
-        return Ok(RunIndexLockedOutput::IndexOnly(outcome));
+        return Ok(RunIndexLockedOutput::IndexOnly(Box::new(outcome)));
     }
 
     if let Some(hold) = &mut hold {
@@ -522,10 +522,8 @@ pub(crate) fn run_index_locked_with_hold(
     outcome
         .degraded
         .extend(hotspot_snapshot::refresh_after_index(ctx));
-    Ok(RunIndexLockedOutput::Projections(sync_projections_payload(
-        &outcome,
-        projections,
-    )))
+    let payload = sync_projections_payload(&outcome, projections);
+    Ok(RunIndexLockedOutput::Projections(Box::new(payload)))
 }
 
 struct StderrProgress {
