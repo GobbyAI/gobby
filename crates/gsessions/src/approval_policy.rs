@@ -2,7 +2,7 @@
 //! exemptions and allowlist matching, ported from `src/gobby/servers/tool_approvals.py`.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -322,6 +322,51 @@ pub fn is_tool_auto_allowed(
         || matches_allowlist(&key, global_rules)
 }
 
+/// Whose plan file a write may name, for the providers that keep plan files per conversation.
+#[derive(Clone, Copy)]
+pub enum PlanConversation<'a> {
+    /// The caller does not know which conversation writes, so every one is admitted.
+    Unchecked,
+    /// The provider's own id of the writing conversation. None is admitted before it is known.
+    Own(Option<&'a str>),
+}
+
+/// Whether `target` is where `provider` keeps its own plan files. `root` is the provider's
+/// directory in the user's home. Both paths must be absolute and resolved, so a link anywhere
+/// on the way is judged by where it leads. A provider without a known place has none.
+pub fn is_provider_plan_file(
+    provider: &str,
+    root: &Path,
+    target: &Path,
+    conversation: PlanConversation<'_>,
+) -> bool {
+    let Ok(relative) = target.strip_prefix(root) else {
+        return false;
+    };
+    let Some(parts) = relative
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let markdown = |name: &str| Path::new(name).extension().is_some_and(|it| it == "md");
+    let admitted = |id: &str| match conversation {
+        PlanConversation::Unchecked => true,
+        PlanConversation::Own(own) => own == Some(id),
+    };
+    match (provider, parts.as_slice()) {
+        ("claude", ["plans", file]) | ("droid", ["specs", file]) => markdown(file),
+        // The folder above the session names its working directory.
+        ("grok", ["sessions", _, session, "plan.md"]) => admitted(session),
+        ("agy", ["antigravity-cli", "brain", id, file]) => admitted(id) && markdown(file),
+        _ => false,
+    }
+}
+
 /// Where the active provider may keep scratch files in plan mode.
 pub struct PlanScratch<'a> {
     pub provider: &'a str,
@@ -345,7 +390,7 @@ impl PlanScratch<'_> {
     /// `is_plan_scratch_path` (providers/path_policy.py:89) for a path that is already absolute
     /// and resolved. A provider directory takes precedence over the temporary directories. Python
     /// admits all of it, with the settings that name commands for other sessions. Here only the
-    /// Markdown files directly in its `plans` count, and none when `plans` is a link.
+    /// provider's own plan files count.
     fn admits(&self, target: &Path) -> bool {
         let Some(home) = resolve_path(self.home) else {
             return false;
@@ -364,9 +409,8 @@ impl PlanScratch<'_> {
             return false;
         }
         if let Some((_, root)) = roots.iter().find(|(_, root)| target.starts_with(root)) {
-            return root == own
-                && target.parent() == Some(own.join("plans").as_path())
-                && target.extension().is_some_and(|suffix| suffix == "md");
+            let conversation = PlanConversation::Own(self.conversation);
+            return root == own && is_provider_plan_file(self.provider, own, target, conversation);
         }
         self.temp_roots
             .iter()

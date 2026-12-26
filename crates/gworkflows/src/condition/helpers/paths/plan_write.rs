@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use gobby_core::admission::py_strip;
+use gobby_sessions::approval_policy::{PlanConversation, is_provider_plan_file};
 
 use super::task_requirement::{is_resolved_plan_artifact, resolve_plan_path};
 use super::{PathHost, write_file_paths};
@@ -179,7 +180,7 @@ fn check_targets<B: NodeCheckoutBackend>(
         if scratch.is_none() {
             scratch = Some(resolve_hub_scratch(reads, host)?);
         }
-        if !scratch.as_ref()?.contains(&candidate, directory) {
+        if !scratch.as_ref()?.contains(&candidate, provider, directory) {
             return Some(false);
         }
     }
@@ -231,7 +232,10 @@ struct ScratchRoots<'a> {
 }
 
 impl ScratchRoots<'_> {
-    fn contains(&self, candidate: &Path, directory: &str) -> bool {
+    /// Python admits the provider's whole directory, with the settings that name commands for
+    /// other sessions. Here only the provider's own plan files count. The host carries no
+    /// provider session id, so the conversation goes unchecked.
+    fn contains(&self, candidate: &Path, provider: &str, directory: &str) -> bool {
         let Some((_, active)) = self.providers.iter().find(|(name, _)| *name == directory) else {
             return false;
         };
@@ -243,7 +247,9 @@ impl ScratchRoots<'_> {
             .iter()
             .find(|(_, root)| candidate.starts_with(root))
         {
-            return root == active;
+            let conversation = PlanConversation::Unchecked;
+            return root == active
+                && is_provider_plan_file(provider, active, candidate, conversation);
         }
         self.temp.iter().any(|root| candidate.starts_with(root))
     }
