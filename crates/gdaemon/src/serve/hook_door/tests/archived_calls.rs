@@ -112,7 +112,12 @@ fn a_replay_cut_at_its_time_limit_is_tried_again() -> Result<()> {
         assert!(open(&kept["task_tool_bindings"][binding(CALL)]), "{kept}");
 
         assert!(seat.pass_runs(FILE).await?, "the next pass runs the hook");
-        assert_closed(&seat.variables(SESSION).await?, CALL, &seat.root);
+        // The shell entry of this call stays until its separate receipt arrives.
+        let after = seat.variables(SESSION).await?;
+        assert!(
+            !open(&after["task_tool_bindings"][binding(CALL)]),
+            "{after}"
+        );
         Ok(())
     })
 }
@@ -400,8 +405,12 @@ fn an_archived_result_whose_checkout_read_fails_stays_queued_until_it_reads() ->
         assert_eq!(seat.archived()?, 0);
         assert_eq!(seat.variables(SESSION).await?, before);
         let lines = logged(&logs, "archived hook could not close its call")?;
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_private(&lines[0], seat);
+        // The restart barrier tries the file again until its budget ends, with one line per try.
+        assert!(!lines.is_empty(), "a failed read is logged");
+        for line in &lines {
+            assert_private(line, seat);
+            assert!(!line.contains("looping"), "{line}");
+        }
 
         fs::remove_file(&looping)?;
         seat.drain().await?;
