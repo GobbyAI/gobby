@@ -328,6 +328,16 @@ impl Templates {
         self.render_with_helpers(mode, source, context, &[])
     }
 
+    /// Render a prompt whose caller names fields carrying untrusted text.
+    pub fn render_untrusted_prompt(
+        &self,
+        source: &str,
+        context: &Map<String, Value>,
+        _untrusted_fields: &[&str],
+    ) -> Result<String, RenderError> {
+        self.render(TemplateMode::Prompt, source, context)
+    }
+
     /// Render in the rule environment for validation, reporting failures instead
     /// of returning the original template source.
     pub fn render_for_validation(
