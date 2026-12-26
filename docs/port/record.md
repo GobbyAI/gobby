@@ -9908,14 +9908,14 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 ### HOOK-3
 
 <!-- gport:kept found:HOOK-3 -->
-- **Native hook corpus replay (#26379).** The tests pin 66 active cases and 123 ordered setups. They report 35 ordinary matches, eight ordinary differences, four witnessed fault response matches, and 18 unmeasured faults. The direct case reaches its two setups only. The two D44 retirements are outside the active totals. The ordinary differences preserve the allow or deny outcome. The replay grants no D18 allowance or full effect parity.
+- **Native hook corpus replay (#26379).** The tests pin 66 active cases and 123 ordered setups. They report 35 ordinary matches, eight ordinary differences, five witnessed fault response matches, and 17 unmeasured faults. The direct case reaches its two setups only. The two D44 retirements are outside the active totals. The ordinary differences preserve the allow or deny outcome. The replay grants no D18 allowance or full effect parity. Native SessionEnd (#27246, `85819ce83b`) reaches the terminal-manager read. The fault fixture records a sequence hit before injecting the read error and comparing the response.
 
 | Ordinary case | Open difference | Owner |
 | --- | --- | --- |
 | `claude-node-session-missing-row` | Both sides refuse with HTTP 403. The native code is `claimant_unverified`, and the recorded code is `machine_ownership_mismatch`. | #27348 |
 | `claude-blocking-webhook-denies-tool` | Normalized tool name and session identity metadata. | #27348 |
 | `claude-rule-block-short-circuits-handler` | Normalized tool name and session identity metadata. | #27348 |
-| `claude-session-start-system-message` | Additional context and pre-created terminal metadata. | #27348 |
+| `claude-session-start-system-message` | Fixture parent PID in additional context, and four native-only metadata keys: `terminal_gobby_session_id`, `terminal_parent_create_time`, `terminal_parent_name`, and `terminal_parent_pid`. The native SessionEnd setup expires the row before SessionStart, so `is_pre_created` now agrees. | #27348 |
 | `claude-session-start` | External, machine and project identity metadata. | #27348 |
 | `claude-session-start-resumed` | Pre-created terminal metadata. | #27348 |
 | `claude-session-start-cleared` | Additional context and terminal parent metadata. | #27348 |
@@ -9930,7 +9930,6 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 | `failing-session-end-auto-link-worker` | The measured SessionEnd route does not reach auto-link scheduling. | #27348 |
 | `failing-resolve-project-id` | No isolated resolver failure was witnessed at the admitted startup boundary. | #27348 |
 | `failing-attention-metadata-store` | Native compaction generates attention metadata from the session binding and absorbs publish errors. The recorded fault was not injected. | #27348 |
-| `failing-terminal-manager` | The measured SessionEnd route did not reach its terminal read. | #27348 |
 | `failing-terminal-runtime-registry` | The typed terminal repair has no fallible attribute read. The probe witnessed zero fresh context resets before broadcast. | #27348 |
 
 The following nine cases remain pinned as unmeasured. The hook lead accepted their dispositions in messages `0a1ccb09` and `f3b074db`. Source line references are from `9359b5d354faaa12f6185445d28ca8a0d005dfc7`.

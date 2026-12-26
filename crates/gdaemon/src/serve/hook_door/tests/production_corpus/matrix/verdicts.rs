@@ -91,7 +91,6 @@ const ORDINARY_DIFFERENCES: &[(&str, &[&str])] = &[
         "claude-session-start-system-message",
         &[
             "native_output.hookSpecificOutput.additionalContext",
-            "response.metadata.is_pre_created",
             "response.metadata.terminal_gobby_session_id",
             "response.metadata.terminal_parent_create_time",
             "response.metadata.terminal_parent_name",
@@ -123,6 +122,7 @@ const WITNESSED_FAULT_MATCHES: &[&str] = &[
     "failing-worktree-manager",
     "failing-progress-tracker",
     "failing-skill-manager",
+    "failing-terminal-manager",
     "failing-webhook-dispatcher",
 ];
 
@@ -142,7 +142,6 @@ const UNMEASURED_FAULTS: &[&str] = &[
     "failing-resolve-project-id",
     "failing-code-index-trigger",
     "failing-attention-metadata-store",
-    "failing-terminal-manager",
     "failing-terminal-runtime-registry",
     "failing-broadcaster",
 ];
