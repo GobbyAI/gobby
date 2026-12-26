@@ -26,6 +26,8 @@ use crate::fixture_database::migrated_database;
 
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
+#[path = "mcp_spawn_task_state.rs"]
+mod task_state;
 
 use lifecycle::{Pause, TestSpawnBinding};
 
