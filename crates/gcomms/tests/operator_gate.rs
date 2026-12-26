@@ -57,6 +57,7 @@ impl Directory {
             agent: Some(InstalledAgent {
                 enabled: true,
                 operator_messaging: true,
+                communications_admin: false,
             }),
             channels: vec![channel.clone()],
             active: vec![channel],
@@ -244,6 +245,7 @@ async fn the_grant_comes_only_from_the_installed_definition() {
         agent: Some(InstalledAgent {
             enabled: false,
             operator_messaging: true,
+            communications_admin: false,
         }),
         ..Directory::granted()
     };
@@ -252,6 +254,7 @@ async fn the_grant_comes_only_from_the_installed_definition() {
         agent: Some(InstalledAgent {
             enabled: true,
             operator_messaging: false,
+            communications_admin: false,
         }),
         ..Directory::granted()
     };

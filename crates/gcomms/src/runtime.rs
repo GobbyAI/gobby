@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
-use gobby_core::redaction::redact_and_bound;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
@@ -27,8 +26,12 @@ use crate::polling::{InboundSink, PollingManager};
 use crate::rate_limiter::TokenBucketRateLimiter;
 use crate::store::{self, StoreError};
 
+mod failure;
 mod retire;
 
+pub(crate) use failure::python_repr;
+pub use failure::{FailureKind, InitFailure};
+use failure::{activation_detail, activation_kind, activation_transient, store_outage};
 pub use retire::{Admission, Gate, gateway_scope};
 use retire::{Outcome, Retirement, retire, retire_all, settled};
 
@@ -37,9 +40,6 @@ pub const INIT_ERROR_MAX_CHARS: usize = 512;
 
 /// The dropped `gobby_chat` type: its rows stay inert and the runtime never activates them.
 const GOBBY_CHAT: &str = "gobby_chat";
-
-/// SQLSTATEs outside classes 08, 40 and 53 that Python's `is_pool_unavailable` retries.
-const OUTAGE_SQLSTATES: [&str; 4] = ["57P01", "57P02", "57P03", "57P05"];
 
 /// Builds the adapter for a channel type (Python's adapter registry).
 pub trait AdapterFactory: Send + Sync {
@@ -164,7 +164,7 @@ struct State {
     stopping: bool,
     active: HashMap<String, Active>,
     /// Why the channel with this ID last failed to activate under the name.
-    init_errors: HashMap<String, (Uuid, String)>,
+    init_errors: HashMap<String, InitFailure>,
     generations: HashMap<Uuid, u64>,
     selected: HashMap<String, Uuid>,
     connecting: HashMap<String, (Uuid, u64)>,
@@ -193,12 +193,8 @@ impl State {
             && self.retries.get(name).is_some_and(|retry| retry.id == id)
     }
 
-    fn record_init_failure(&mut self, name: &str, channel_id: Uuid, detail: &str) {
-        let detail = if detail.is_empty() { "Error" } else { detail };
-        let bounded = redact_and_bound(detail, INIT_ERROR_MAX_CHARS)
-            .unwrap_or_else(|_| detail.chars().take(INIT_ERROR_MAX_CHARS).collect());
-        self.init_errors
-            .insert(name.to_owned(), (channel_id, bounded));
+    fn record_init_failure(&mut self, name: &str, failure: InitFailure) {
+        self.init_errors.insert(name.to_owned(), failure);
     }
 }
 
@@ -625,7 +621,9 @@ impl ChannelRuntime {
         {
             return false;
         }
-        state.record_init_failure(&channel.name, channel.id, &activation_detail(&error));
+        let (detail, kind) = (activation_detail(&error), activation_kind(&error));
+        let failure = InitFailure::new(channel.id, &detail, kind);
+        state.record_init_failure(&channel.name, failure);
         if !(activation_transient(&error) && channel.enabled) {
             return false;
         }
@@ -683,19 +681,27 @@ impl ChannelRuntime {
                         .await
                     {
                         Ok(()) | Err(ActivationError::Superseded) => break,
-                        Err(error) => (activation_detail(&error), activation_transient(&error)),
+                        Err(error) => (
+                            activation_detail(&error),
+                            activation_kind(&error),
+                            activation_transient(&error),
+                        ),
                     }
                 }
                 Ok(_) => break,
-                Err(error) => (error.to_string(), store_outage(&error)),
+                Err(error) => (
+                    error.to_string(),
+                    FailureKind::Unreachable,
+                    store_outage(&error),
+                ),
             };
-            let (detail, transient) = outcome;
+            let (detail, kind, transient) = outcome;
             let mut state = self.state();
             // A deactivation or stop that cleared the state while this attempt ran wins.
             if !state.retry_live(&name, channel.id, generation, id) {
                 break;
             }
-            state.record_init_failure(&name, channel.id, &detail);
+            state.record_init_failure(&name, InitFailure::new(channel.id, &detail, kind));
             if !transient {
                 break;
             }
@@ -764,7 +770,7 @@ impl ChannelRuntime {
             state.connecting.retain(|entry, (id, _)| !owned(entry, *id));
             state
                 .init_errors
-                .retain(|entry, (id, _)| !owned(entry, *id));
+                .retain(|entry, failure| !owned(entry, failure.channel_id));
             let active: Vec<(String, Active)> = state
                 .active
                 .extract_if(|entry, active| owned(entry, active.channel.id))
@@ -884,10 +890,8 @@ fn retry_fields(state: &State, name: &str) -> Map<String, Value> {
 }
 
 fn init_error(state: &State, name: &str) -> Value {
-    state
-        .init_errors
-        .get(name)
-        .map_or(Value::Null, |(_, error)| Value::String(error.clone()))
+    let failure = state.init_errors.get(name);
+    failure.map_or(Value::Null, |failure| failure.detail.clone().into())
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -899,81 +903,6 @@ fn object(value: Value) -> Map<String, Value> {
 
 fn after(delay: Duration) -> DateTime<Utc> {
     Utc::now() + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
-}
-
-/// The failure's own text, as Python's `str(error)` gives it.
-fn activation_detail(error: &ActivationError) -> String {
-    match error {
-        ActivationError::Adapter(
-            AdapterError::Config(detail)
-            | AdapterError::Platform(detail)
-            | AdapterError::Transient(detail),
-        ) => detail.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn activation_transient(error: &ActivationError) -> bool {
-    matches!(error, ActivationError::Adapter(AdapterError::Transient(_)))
-}
-
-/// A hub outage, which the retry outlasts (Python's `is_pool_unavailable`).
-fn store_outage(error: &StoreError) -> bool {
-    match error {
-        StoreError::Pool(pool) | StoreError::Transaction(TransactionError::Pool(pool)) => {
-            matches!(
-                pool,
-                PoolError::AcquireTimeout
-                    | PoolError::Unavailable { .. }
-                    | PoolError::RuntimeRoleUnavailable { .. }
-            )
-        }
-        StoreError::Read(error) | StoreError::Transaction(TransactionError::Server(error)) => {
-            match error.code() {
-                Some(state) => {
-                    let code = state.code();
-                    ["08", "40", "53"]
-                        .iter()
-                        .any(|class| code.starts_with(class))
-                        || OUTAGE_SQLSTATES.contains(&code)
-                }
-                None => error.is_closed(),
-            }
-        }
-        StoreError::Transaction(_)
-        | StoreError::Direction
-        | StoreError::QuestionClaim(_)
-        | StoreError::Insert
-        | StoreError::Generation(_)
-        | StoreError::MailboxConflict => false,
-    }
-}
-
-/// A string as Python's `repr` quotes it: single quotes unless the text holds a single
-/// quote and no double quote.
-pub(crate) fn python_repr(text: &str) -> String {
-    let quote = if text.contains('\'') && !text.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut repr = String::with_capacity(text.len() + 2);
-    repr.push(quote);
-    for character in text.chars() {
-        match character {
-            '\\' => repr.push_str("\\\\"),
-            '\n' => repr.push_str("\\n"),
-            '\r' => repr.push_str("\\r"),
-            '\t' => repr.push_str("\\t"),
-            c if c == quote => {
-                repr.push('\\');
-                repr.push(c);
-            }
-            c => repr.push(c),
-        }
-    }
-    repr.push(quote);
-    repr
 }
 
 #[cfg(test)]

@@ -382,15 +382,8 @@ impl NativeSendParts {
         self.limiter.wait_if_needed(channel.id).await.is_ok()
     }
 
-    /// Refuses once the pool gave up the lease this send started under. The send's own capture
-    /// outlives a revoke, and its transactions pass until the hub's epoch rises.
     fn still_leased(&self) -> Result<(), StoreError> {
-        let started_leased = FenceCapture::current_for(&self.pool)
-            .is_some_and(|lease| lease.is_armed_for(&self.pool));
-        if started_leased && !self.pool.capture_fence().is_armed_for(&self.pool) {
-            return Err(TransactionError::Stale(StaleAuthority::revoked()).into());
-        }
-        Ok(())
+        still_leased(&self.pool)
     }
 
     /// Whether the channel is still active with the same id and adapter.
@@ -454,6 +447,17 @@ impl NativeSendParts {
             ),
         }
     }
+}
+
+/// Refuses once the pool gave up the lease this task started under. The task's own capture
+/// outlives a revoke, and its transactions pass until the hub's epoch rises.
+pub(super) fn still_leased(pool: &Pool) -> Result<(), StoreError> {
+    let started_leased =
+        FenceCapture::current_for(pool).is_some_and(|lease| lease.is_armed_for(pool));
+    if started_leased && !pool.capture_fence().is_armed_for(pool) {
+        return Err(TransactionError::Stale(StaleAuthority::revoked()).into());
+    }
+    Ok(())
 }
 
 /// The adapter call itself.

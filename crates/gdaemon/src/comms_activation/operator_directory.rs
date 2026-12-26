@@ -82,13 +82,13 @@ impl OperatorDirectory for NativeOperatorDirectory {
             let definition = read_effective_agent_definition(&self.pool, name, project_id)
                 .await
                 .map_err(|_| DirectoryError)?;
-            Ok(definition.map(|definition| InstalledAgent {
-                enabled: definition.enabled,
-                operator_messaging: definition
-                    .body
-                    .get("operator_messaging")
-                    .and_then(Value::as_bool)
-                    == Some(true),
+            Ok(definition.map(|definition| {
+                let grants = |key: &str| definition.body.get(key) == Some(&Value::Bool(true));
+                InstalledAgent {
+                    enabled: definition.enabled,
+                    operator_messaging: grants("operator_messaging"),
+                    communications_admin: grants("communications_admin"),
+                }
             }))
         })
     }

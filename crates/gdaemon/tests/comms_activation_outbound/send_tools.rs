@@ -17,7 +17,7 @@ const SERVER: &str = "gobby-communications";
 const PROJECT: &str = "7c1d2e3f-0000-4000-8000-0000000000c3";
 const MISSING: &str = "pair2-channel-does-not-exist";
 
-fn seat(session: Uuid) -> ToolContext {
+pub(super) fn seat(session: Uuid) -> ToolContext {
     let session_id = session.to_string();
     ToolContext {
         session_id: Some(session_id.clone()),
@@ -31,7 +31,7 @@ fn seat(session: Uuid) -> ToolContext {
     }
 }
 
-fn daemon(session: Uuid) -> ToolContext {
+pub(super) fn daemon(session: Uuid) -> ToolContext {
     ToolContext {
         caller: Some(ToolCaller::DaemonOwned {
             launcher: LauncherScope::unbound(),
@@ -104,7 +104,7 @@ fn tools(rig: &Rig, directory: Directory) -> Result<ToolRegistry> {
     ))])?)
 }
 
-async fn call(
+pub(super) async fn call(
     tools: &ToolRegistry,
     tool: &str,
     context: ToolContext,
@@ -267,6 +267,7 @@ async fn operator_sends_need_a_grant_but_conversation_discovery_does_not() -> Re
         installed: Some(InstalledAgent {
             enabled: true,
             operator_messaging: false,
+            communications_admin: false,
         }),
         attached: Some(rig.session),
     };
@@ -339,6 +340,7 @@ async fn an_installed_operator_grant_sends_to_the_enrolled_dm() -> Result<()> {
             installed: Some(InstalledAgent {
                 enabled: true,
                 operator_messaging: true,
+                communications_admin: false,
             }),
             ..Directory::default()
         },
@@ -369,10 +371,12 @@ async fn operator_sends_require_an_enabled_definition_and_one_bound_channel() ->
     let enabled = Some(InstalledAgent {
         enabled: true,
         operator_messaging: true,
+        communications_admin: false,
     });
     let disabled = Some(InstalledAgent {
         enabled: false,
         operator_messaging: true,
+        communications_admin: false,
     });
     let grant_error = "Caller is not permitted to message the operator";
     let channel_error = "Operator messaging requires exactly one project-bound Telegram channel";

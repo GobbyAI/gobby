@@ -492,6 +492,7 @@ impl OperatorDirectory for Operator {
         self.answer(Some(InstalledAgent {
             enabled: true,
             operator_messaging: true,
+            communications_admin: false,
         }))
     }
     fn channels<'a>(&'a self) -> DirectoryCall<'a, Vec<ChannelConfig>> {
