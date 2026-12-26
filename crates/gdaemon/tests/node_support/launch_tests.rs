@@ -125,8 +125,14 @@ macro_rules! command_case {
         fn $test() -> Result<()> {
             let case = CommandCase::new($name)?;
             let environment = case.environment()?;
-            let mut expected =
-                serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?;
+            let mut actual = build_command(
+                &case.payload,
+                &case.cwd,
+                &case.home,
+                &case.sandbox,
+                &environment.env,
+            )?;
+            let expected = serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?;
             if case.payload.provider == "claude" {
                 let at = expected
                     .iter()
@@ -136,17 +142,12 @@ macro_rules! command_case {
                 let mut settings: Value = serde_json::from_str(&expected[at])?;
                 settings["disableAllHooks"] = json!(false);
                 settings["env"] = expected_claude_settings_env(&case, &environment.env)?;
-                expected[at] = serde_json::to_string(&settings)?;
+                let actual_settings = actual.get_mut(at).context("native settings payload")?;
+                assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
+                actual_settings.clone_from(&expected[at]);
             }
             assert_eq!(
-                build_command(
-                    &case.payload,
-                    &case.cwd,
-                    &case.home,
-                    &case.sandbox,
-                    &environment.env
-                )?,
-                expected,
+                actual, expected,
                 "{} command differs from the frozen oracle",
                 $name
             );
