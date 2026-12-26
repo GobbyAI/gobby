@@ -10464,6 +10464,22 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **Native memory writes from pipeline MCP steps (#26824 pair 7b-ii, landing 1191).** `a695007b3094ff7c7c440002ba38d00ee0f53d47` landed at `128436c614226e4b88af9ca9e8e14e6349987c7a`; activation at cutover. D1, scope evaluation: Python evaluates no tool scope for a pipeline MCP step memory write; native runs the session's ToolScopeEvaluation. Restrict narrows the write, and NotEvaluated refuses with "policy evaluation unavailable". Under Restrict, create refuses is_global with "Memory write policy does not permit a global memory" and merges only into a row of its own project and globality. This also applies to Restrict creates from Session and Agent callers (ruling `e19de820`). Python admits all of these. D2, step-supplied session_id: Python honors any session in the project; native admits only the run session and refuses any other reference with "session_id does not name the calling session" before resolving it. D3, attribution: the row keeps Python's attribution (source_session_id is the run session), and no audit or log line is written (rulings `d45b2fba`, `22b8579e`). The daemon-owned caller is carried only on the dispatch receipt. Activation condition on #26031: a persisted memory-write audit record.
 
+- **Pipeline completion webhook timestamp (#27442).** The Python oracle in
+  `tests/contracts/pipeline_execution/webhooks.json` records zero requests and one
+  error when an execution has a populated completion timestamp. Python passes the
+  stored datetime to HTTPX, whose JSON serializer rejects it before delivery.
+  Ruling `1d7b2f65` requires the native adapter to send a canonical UTC timestamp
+  and log only a fixed error class on delivery failure. The Python path stays in
+  service until activation and its oracle preserves the observed failure.
+
+- **Pipeline child environment and approval-event activation (#27442).** Python
+  exec children inherit the process environment. The native adapter supplies
+  only the explicitly provided map after running the shared pipeline environment
+  filter with credential suppression. An approval event carries the approval
+  token in the Python envelope. Before delivery becomes active, confine that
+  frame to people authorized to approve in its project and exclude agent
+  connections, per security review `e3849011`.
+
 <!-- gport:end found:PIPE-2 -->
 
 ### AG-5
