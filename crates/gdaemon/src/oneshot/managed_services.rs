@@ -238,7 +238,8 @@ impl Hub for OperatorHub<'_> {
 /// Holds the daemon's singleton for the whole migration, so that no daemon starts in between.
 /// A running daemon owns the schema, and a newer binary must not move it.
 fn apply(database_url: String, pid_file: &Path, require_owner: bool) -> Result<(), String> {
-    let claim = claim_pid_file(pid_file, Role::Maintenance).ok().flatten();
+    let claim = claim_pid_file(pid_file, Role::Maintenance)
+        .map_err(|error| format!("the daemon singleton could not be claimed: {error}"))?;
     let Some(_claim) = claim else {
         return if require_owner {
             Err(format!(

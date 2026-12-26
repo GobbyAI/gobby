@@ -464,6 +464,9 @@ async fn test_protection_refuses_docker() {
         ("1", None, false),
         ("unknown", None, false),
         ("1", Some("no"), false),
+        ("1", Some(" 1"), false),
+        ("1", Some("true "), false),
+        ("1", Some("yes\n"), false),
         ("1", Some("TRUE"), true),
         (" off ", None, true),
     ] {
@@ -554,6 +557,14 @@ async fn an_unhealthy_service_is_named_without_docker_text() {
             Some("docker lists more than one qdrant service container".into()),
         ),
         (
+            // The end of this answer alone would be healthy: its duplicate row is cut off.
+            format!(
+                "printf '{}'\nhead -c 70000 /dev/zero | tr '\\0' x\nprintf '\\n{every}'",
+                healthy("qdrant")
+            ),
+            Some("the docker service health check gave too much output".into()),
+        ),
+        (
             "echo synthetic-credential".into(),
             Some("the docker service health check gave an unreadable line".into()),
         ),
@@ -612,6 +623,19 @@ async fn the_environment_check_reads_the_hub_only_when_it_must() {
         (
             "database_url: \"unclosed hidden-word\n",
             "bootstrap.yaml is not valid YAML",
+        ),
+        // Valid YAML that the first and then the second bootstrap parser refuses.
+        (
+            "hub: \"postgresql://gobby:hidden-word@127.0.0.1:1/gobby\"\n",
+            "hub must be a boolean",
+        ),
+        (
+            "database_url: [\"postgresql://gobby:hidden-word@127.0.0.1:1/gobby\"]\n",
+            "a database, daemon address or front_door field is invalid",
+        ),
+        (
+            "front_door:\n  \"postgresql://gobby:hidden-word@127.0.0.1:1/gobby\": 1\n",
+            "a database, daemon address or front_door field is invalid",
         ),
     ] {
         machine.bootstrap(&format!("files_home: /srv/files\n{database_url}"));

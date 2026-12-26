@@ -143,8 +143,11 @@ impl Bootstrap {
                 .as_str()
                 .ok_or("services_bind_address must be a string")?,
         };
+        // This parser's texts are fixed once the YAML is valid. The next one's can quote a key
+        // or an address of the file.
         let view = parse_files_home_view(&text).map_err(|error| error.to_string())?;
-        let hub = parse_hub_database_bootstrap(&text).map_err(|error| error.to_string())?;
+        let hub = parse_hub_database_bootstrap(&text)
+            .map_err(|_| "a database, daemon address or front_door field is invalid")?;
         Ok(Self {
             datastore_mode: view.datastore_mode,
             files_home: view

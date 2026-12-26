@@ -10,6 +10,24 @@ use serde_json::json;
 
 use super::*;
 
+#[test]
+fn a_singleton_that_cannot_be_claimed_is_an_error() {
+    let home = tempfile::tempdir().expect("home");
+    fs::create_dir(home.path().join("gobby.pid.lock")).expect("a directory in the lock's place");
+    for require_owner in [false, true] {
+        let error = apply(
+            "postgresql://unused.invalid/gobby".into(),
+            &home.path().join("gobby.pid"),
+            require_owner,
+        )
+        .expect_err("the lock cannot be opened");
+        assert!(
+            error.starts_with("the daemon singleton could not be claimed: "),
+            "{error}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hub_is_migrated_and_read() -> Result<()> {
     let url = database_url_for_tests()?;

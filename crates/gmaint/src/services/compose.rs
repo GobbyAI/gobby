@@ -222,6 +222,10 @@ pub(super) async fn refusal(
         }
         Err(DockerError::Failed(_) | DockerError::Interrupted) => return failed("OSError"),
     };
+    // A lost row could be the unhealthy or the duplicate one.
+    if output.stdout_cut {
+        return Some("the docker service health check gave too much output".into());
+    }
     match String::from_utf8(output.stdout) {
         Ok(text) => unhealthy(&text),
         Err(_) => failed("UnicodeDecodeError"),

@@ -32,9 +32,16 @@ mod managed_services {
         let docker = root.path().join("docker");
         fs::write(
             &docker,
-            format!("#!/bin/sh\ntouch '{}'\n", called.display()),
+            // No program but this one is on the PATH that the subcommand gets.
+            format!("#!/bin/sh\n: > '{}'\n", called.display()),
         )?;
         fs::set_permissions(&docker, fs::Permissions::from_mode(0o755))?;
+        Command::new(&docker)
+            .env("PATH", root.path())
+            .assert()
+            .success();
+        assert!(called.exists(), "a launched docker leaves its mark");
+        fs::remove_file(&called)?;
         let home = root.path().join("home");
         fs::create_dir(&home)?;
         let assets = root.path().to_str().expect("a UTF-8 path");

@@ -40,6 +40,8 @@ pub struct Invocation<'a> {
 pub struct Output {
     pub code: i32,
     pub stdout: Vec<u8>,
+    /// The start of `stdout` was dropped, so it is no complete answer.
+    pub stdout_cut: bool,
     pub stderr: Vec<u8>,
 }
 
@@ -104,6 +106,7 @@ impl Docker {
         }
         Ok(Output {
             code,
+            stdout_cut: capture.stdout_total > capture.stdout.len() as u64,
             stdout: whole_lines(capture.stdout, capture.stdout_total),
             stderr: whole_lines(capture.stderr, capture.stderr_total),
         })
@@ -121,12 +124,12 @@ fn whole_lines(mut kept: Vec<u8>, total: u64) -> Vec<u8> {
 }
 
 fn ensure_allowed(environment: &ProviderEnvironment, context: &str) -> Result<(), String> {
-    let text = |name| {
-        value(environment, name).map(|value| value.to_string_lossy().trim().to_ascii_lowercase())
-    };
+    let text =
+        |name| value(environment, name).map(|value| value.to_string_lossy().to_ascii_lowercase());
     // Any other value protects, so that an unknown one fails closed.
     let protected = text("GOBBY_TEST_PROTECT")
-        .is_some_and(|value| !["", "0", "false", "no", "off"].contains(&value.as_str()));
+        .is_some_and(|value| !["", "0", "false", "no", "off"].contains(&value.trim()));
+    // Only these exact values opt in; one with a space around it does not.
     let opted_in = text("GOBBY_TEST_ALLOW_DOCKER")
         .is_some_and(|value| ["1", "true", "yes"].contains(&value.as_str()));
     if !protected || opted_in {
