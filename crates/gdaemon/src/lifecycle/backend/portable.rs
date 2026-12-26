@@ -80,7 +80,9 @@ impl BackendSupervisor {
                     recovering = false;
                     match result {
                         Ok(Some(outcome)) => {
-                            // Native work admission takes the final outcome at this boundary.
+                            if !super::shutdown_requested(shutdown) {
+                                self.attach_no_worker_outcome(&outcome);
+                            }
                             tracing::debug!(target: "gobby.lifecycle", ?outcome, "no-worker recovery finished");
                         }
                         Ok(None) => {}

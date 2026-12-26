@@ -4022,3 +4022,6 @@ async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Re
     assert_eq!(worker.python_requests.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[path = "no_worker_tests.rs"]
+mod no_worker;

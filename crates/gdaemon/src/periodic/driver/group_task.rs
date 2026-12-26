@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
+use crate::lifecycle::no_worker::NoWorkerAuthority;
 use crate::periodic::admission::PlanSegment;
 use crate::periodic::registry::{
     AttemptContext, GroupSpec, LastResult, NativeStop, Registry, StepOutcome, StepResult,
@@ -163,6 +164,7 @@ pub(super) struct GroupTask {
     pub(super) mode: watch::Receiver<Mode>,
     /// Fires at lease stop, or when this group's generation is replaced or detached.
     pub(super) native_stop: watch::Receiver<bool>,
+    pub(super) authority: Option<Arc<NoWorkerAuthority>>,
     /// Fences results to the attached generation. Lease-native tasks use their lease's registry.
     pub(super) generation: Option<u64>,
     /// The next lease-owned due time when the mapped effect must reattach to each generation.
@@ -171,7 +173,12 @@ pub(super) struct GroupTask {
 
 impl GroupTask {
     fn stopped(&self) -> bool {
-        *self.mode.borrow() != Mode::Run || *self.native_stop.borrow()
+        *self.mode.borrow() != Mode::Run
+            || *self.native_stop.borrow()
+            || self
+                .authority
+                .as_ref()
+                .is_some_and(|proof| !proof.is_current())
     }
 
     /// Sleeps until `due`. False when the lease or the group's generation stopped first.
@@ -227,7 +234,7 @@ impl GroupTask {
         let mut seq: u64 = 0;
         let mut previous_failure = None;
         loop {
-            if !self.sleep_until(due).await {
+            if !self.sleep_until(due).await || self.authority.is_some() && self.stopped() {
                 return;
             }
             seq += 1;
