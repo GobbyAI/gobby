@@ -24,6 +24,8 @@ const STT_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_AUDIO: &str = "No audio data provided";
 const STT_FAILED: &str = "Speech-to-text failed";
 const STT_TIMED_OUT: &str = "Speech-to-text timed out";
+const RECORDING_INVALID: &str = "The recording is invalid or too large.";
+const RECORDING_TOO_SHORT: &str = "Recording too short — try speaking a bit longer.";
 const NATIVE_STT_UNAVAILABLE: &str =
     "Native speech-to-text is unavailable. Check ffmpeg and Whisper model availability.";
 
@@ -344,7 +346,7 @@ impl VoiceWs {
         let Some(bytes) = decode_audio(input, self.host.max_message_bytes()) else {
             return send(
                 connection,
-                audio_status(target, request_id, "error", Some(STT_FAILED)),
+                audio_status(target, request_id, "error", Some(RECORDING_INVALID)),
             )
             .await;
         };
@@ -398,6 +400,13 @@ impl VoiceWs {
                 return send(
                     connection,
                     audio_status(target, request_id, "error", Some(STT_TIMED_OUT)),
+                )
+                .await;
+            }
+            Ok(Err(VoiceError::Transcription(SttError::TooShort))) => {
+                return send(
+                    connection,
+                    audio_status(target, request_id, "error", Some(RECORDING_TOO_SHORT)),
                 )
                 .await;
             }

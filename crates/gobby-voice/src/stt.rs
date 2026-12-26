@@ -88,6 +88,9 @@ pub enum SttError {
     /// The engine or a required dependency is unavailable.
     #[error("speech-to-text engine unavailable")]
     Unavailable,
+    /// The encoded input is below the minimum size for its format.
+    #[error("speech-to-text audio is too short")]
+    TooShort,
     /// The encoded input cannot be admitted or decoded.
     #[error("invalid speech-to-text audio")]
     InvalidAudio,
@@ -312,7 +315,7 @@ impl SttEngine for WhisperReadiness {
                 _ => 200,
             };
             if request.audio.len() < minimum {
-                return Err(SttError::InvalidAudio);
+                return Err(SttError::TooShort);
             }
             if Instant::now() >= request.deadline {
                 return Err(SttError::Timeout);

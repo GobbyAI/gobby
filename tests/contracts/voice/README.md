@@ -47,12 +47,12 @@ stream test also checks the ordered WebSocket metadata and PCM pairs from
 the native front door using a grant, temporary state and loopback or injected
 audio engines.
 
-These rows have differences at the exercised native boundaries.
+These rows document specific checks at the exercised native boundaries.
 
 | Case | Native behavior checked |
 | --- | --- |
-| `audio_malformed` | The base64 decoder detail becomes `Speech-to-text failed`. STT receives no audio. |
-| `audio_tiny` | The short-recording guidance becomes `Speech-to-text failed`. The one-byte recording reaches the injected STT boundary. |
+| `audio_malformed` | The WebSocket returns `The recording is invalid or too large.` before dispatching to STT. |
+| `audio_tiny` | The injected STT engine classifies the one-byte recording as too short. The WebSocket returns the recorded guidance `Recording too short — try speaking a bit longer.` |
 | `audio_no_stt` | The unbound service reproduces the recorded package-probe error. A bound native engine reporting unavailable is covered separately by the native WebSocket family tests. |
 | `audio_chat`, `audio_attached` | The duration is a nonnegative integer from the native clock. Python records a scripted 125 ms. |
 | `tts_order` | Each metadata frame also carries the native session, reply and subscription generation. |

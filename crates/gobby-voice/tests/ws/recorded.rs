@@ -153,7 +153,7 @@ impl SttEngine for Replay {
                 "sha256": format!("{:x}", Sha256::digest(request.audio))}));
             let text = match self.id.as_str() {
                 "audio_timeout" => return std::future::pending().await,
-                "audio_tiny" => return Err(SttError::InvalidAudio),
+                "audio_tiny" => return Err(SttError::TooShort),
                 "audio_generic_failure" => return Err(SttError::Failed),
                 "audio_empty" => "",
                 "audio_chat" | "audio_attached" => "Synthetic transcription.",
