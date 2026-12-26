@@ -631,8 +631,9 @@ fn spawn_http_cancels_batch_items_with_the_request() {
         seed_recording(run, &case, &raw).await?;
         let family = Box::leak(Box::new(AgentsFamily::new()));
         let (_lease, receiver) = watch::channel(LeaseState::Active);
-        let (door, frames, _) = spawn_door(run, family, receiver).await?;
+        let (door, frames, pool) = spawn_door(run, family, receiver).await?;
         let state = write_state(run.db).await?;
+        let sessions_before = web_chat_sessions(run.db).await?.len();
         let headers = [bearer(run.operator)];
         let request = json!({
             "method": "POST", "path": PATHS[1], "body": {
@@ -640,6 +641,7 @@ fn spawn_http_cancels_batch_items_with_the_request() {
             },
         });
         block_task_lookup(run.db).await?;
+        let before = pool.status();
         let reached = {
             let response = exchange(&door, &request, &headers);
             tokio::pin!(response);
@@ -648,17 +650,24 @@ fn spawn_http_cancels_batch_items_with_the_request() {
                 answer = &mut response => Err(format!("batch answered {} before unblocking", answer.status)),
             }
         };
+        let after_drop = pool.status();
         run.db
             .batch_execute("ROLLBACK")
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(reached?, 5);
+        assert_eq!(
+            after_drop.size - after_drop.available,
+            before.size - before.available,
+            "dropping the HTTP future releases all five blocked checkouts",
+        );
         wait_for_idle_pool(run.db).await?;
         assert_eq!(write_state(run.db).await?, state);
         assert!(frames.0.lock().expect("frame log").is_empty());
         let retry = exchange(&door, &request, &headers).await;
         assert_eq!(retry.status, 200);
         assert_eq!(retry.json()["succeeded"], 7);
+        assert_eq!(web_chat_sessions(run.db).await?.len(), sessions_before + 7);
         Ok(())
     });
 }
