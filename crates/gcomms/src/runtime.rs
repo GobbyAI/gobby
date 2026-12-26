@@ -161,11 +161,15 @@ impl Retry {
 struct State {
     stopping: bool,
     active: HashMap<String, Active>,
-    init_errors: HashMap<String, String>,
+    /// Why the channel with this ID last failed to activate under the name.
+    init_errors: HashMap<String, (Uuid, String)>,
     generations: HashMap<Uuid, u64>,
     selected: HashMap<String, Uuid>,
     connecting: HashMap<String, (Uuid, u64)>,
     retries: HashMap<String, Retry>,
+    /// Retries whose place under the name another retry took, each kept until its task ends
+    /// so that a deactivation or stop still drains it.
+    replaced_retries: Vec<(String, Retry)>,
     next_retry_id: u64,
     next_connect_id: u64,
     /// Retired generations per name, each kept until a section observes it `Done`.
@@ -187,11 +191,12 @@ impl State {
             && self.retries.get(name).is_some_and(|retry| retry.id == id)
     }
 
-    fn record_init_failure(&mut self, name: &str, detail: &str) {
+    fn record_init_failure(&mut self, name: &str, channel_id: Uuid, detail: &str) {
         let detail = if detail.is_empty() { "Error" } else { detail };
         let bounded = redact_and_bound(detail, INIT_ERROR_MAX_CHARS)
             .unwrap_or_else(|_| detail.chars().take(INIT_ERROR_MAX_CHARS).collect());
-        self.init_errors.insert(name.to_owned(), bounded);
+        self.init_errors
+            .insert(name.to_owned(), (channel_id, bounded));
     }
 }
 
@@ -591,12 +596,15 @@ impl ChannelRuntime {
 
     /// Activate the channel, or record why it failed and, for a transient failure of an
     /// enabled channel, schedule its retry (Python's `_activate_or_retry`). True when the
-    /// channel is active.
+    /// channel is active. Another channel's adapter or retry left under a reused name does
+    /// not count as this channel's.
     pub async fn activate_or_retry(&self, channel: &ChannelConfig) -> bool {
         {
             let state = self.state();
-            let active = state.active.contains_key(&channel.name);
-            if active || state.retries.contains_key(&channel.name) {
+            let active = state.active.get(&channel.name);
+            let active = active.is_some_and(|active| active.channel.id == channel.id);
+            let retry = state.retries.get(&channel.name);
+            if active || retry.is_some_and(|retry| retry.channel_id == channel.id) {
                 return active;
             }
         }
@@ -613,7 +621,7 @@ impl ChannelRuntime {
         {
             return false;
         }
-        state.record_init_failure(&channel.name, &activation_detail(&error));
+        state.record_init_failure(&channel.name, channel.id, &activation_detail(&error));
         if !(activation_transient(&error) && channel.enabled) {
             return false;
         }
@@ -626,7 +634,7 @@ impl ChannelRuntime {
                 self.clone()
                     .retry(channel.clone(), generation, id, Arc::clone(&cancel)),
             );
-        state.retries.insert(
+        let replaced = state.retries.insert(
             channel.name.clone(),
             Retry {
                 id,
@@ -637,6 +645,11 @@ impl ChannelRuntime {
                 task,
             },
         );
+        if let Some(replaced) = replaced {
+            state
+                .replaced_retries
+                .push((channel.name.clone(), replaced));
+        }
         false
     }
 
@@ -677,7 +690,7 @@ impl ChannelRuntime {
             if !state.retry_live(&name, channel.id, generation, id) {
                 break;
             }
-            state.record_init_failure(&name, &detail);
+            state.record_init_failure(&name, channel.id, &detail);
             if !transient {
                 break;
             }
@@ -691,44 +704,80 @@ impl ChannelRuntime {
         if state.retries.get(&name).is_some_and(|retry| retry.id == id) {
             state.retries.remove(&name);
         }
+        state.replaced_retries.retain(|(_, retry)| retry.id != id);
     }
 
     /// Disconnect the channel and clear its runtime state, cancelling and draining a pending
     /// retry and stopping its poll (Python's `deactivate_channel`). Passing the channel
     /// supersedes any activation still connecting it; a pending retry's activation is
     /// superseded either way.
+    ///
+    /// With the channel, everything that belongs to its ID ends, whatever name it runs under,
+    /// and another channel that took over `name` keeps running. Without it, everything under
+    /// `name` ends.
     pub async fn deactivate(&self, name: &str, channel: Option<&ChannelConfig>) {
+        let owned = |entry: &str, id: Uuid| {
+            channel.map_or_else(|| entry == name, |channel| channel.id == id)
+        };
         let transition = self.inner.transition.lock().await;
-        self.inner.polling.stop_polling(name).await;
+        // Publication needs the transition lock, so no poll starts for the channel after this.
+        let polled: Vec<String> = if channel.is_some() {
+            let state = self.state();
+            let active = state.active.iter();
+            active
+                .filter(|(entry, active)| owned(entry, active.channel.id))
+                .map(|(entry, _)| entry.clone())
+                .collect()
+        } else {
+            vec![name.to_owned()]
+        };
+        for entry in &polled {
+            self.inner.polling.stop_polling(entry).await;
+        }
         let handle = Handle::current();
-        let (retry, retired) = {
-            let mut state = self.state();
-            let retry = state.retries.remove(name);
+        let (retries, outcomes) = {
+            let mut guard = self.state();
+            let state = &mut *guard;
+            let pending = state
+                .retries
+                .extract_if(|entry, retry| owned(entry, retry.channel_id));
+            let mut retries: Vec<Retry> = pending.map(|(_, retry)| retry).collect();
+            // A replaced retry was superseded when its successor took the name.
             let superseded = channel
                 .map(|channel| channel.id)
                 .into_iter()
-                .chain(retry.as_ref().map(|retry| retry.channel_id))
+                .chain(retries.iter().map(|retry| retry.channel_id))
                 .collect::<std::collections::HashSet<_>>();
             for channel_id in superseded {
                 *state.generations.entry(channel_id).or_default() += 1;
             }
-            state.selected.remove(name);
-            state.connecting.remove(name);
-            state.init_errors.remove(name);
-            let active = state.active.remove(name);
-            if let Some(channel) = channel.or(active.as_ref().map(|active| &active.channel)) {
+            let replaced = state
+                .replaced_retries
+                .extract_if(.., |(entry, retry)| owned(entry, retry.channel_id));
+            retries.extend(replaced.map(|(_, retry)| retry));
+            state.selected.retain(|entry, id| !owned(entry, *id));
+            state.connecting.retain(|entry, (id, _)| !owned(entry, *id));
+            state
+                .init_errors
+                .retain(|entry, (id, _)| !owned(entry, *id));
+            let active: Vec<(String, Active)> = state
+                .active
+                .extract_if(|entry, active| owned(entry, active.channel.id))
+                .collect();
+            if let Some(channel) = channel.or(active.first().map(|(_, active)| &active.channel)) {
                 self.inner.limiter.remove_channel(channel.id);
             }
-            (
-                retry,
-                active.map(|active| retire(&mut state, &handle, name, active)),
-            )
+            let outcomes: Vec<_> = active
+                .into_iter()
+                .map(|(entry, active)| retire(state, &handle, &entry, active))
+                .collect();
+            (retries, outcomes)
         };
-        if let Some(outcome) = retired {
+        for outcome in outcomes {
             settled(outcome).await;
         }
         drop(transition);
-        if let Some(retry) = retry {
+        for retry in retries {
             retry.drain().await;
         }
     }
@@ -745,7 +794,8 @@ impl ChannelRuntime {
             state.selected.clear();
             state.connecting.clear();
             state.init_errors.clear();
-            let retries: Vec<Retry> = state.retries.drain().map(|(_, retry)| retry).collect();
+            let mut retries: Vec<Retry> = state.retries.drain().map(|(_, retry)| retry).collect();
+            retries.extend(state.replaced_retries.drain(..).map(|(_, retry)| retry));
             (retries, retire_all(&mut state, &handle))
         };
         for outcome in outcomes {
@@ -832,7 +882,7 @@ fn init_error(state: &State, name: &str) -> Value {
     state
         .init_errors
         .get(name)
-        .map_or(Value::Null, |error| Value::String(error.clone()))
+        .map_or(Value::Null, |(_, error)| Value::String(error.clone()))
 }
 
 fn object(value: Value) -> Map<String, Value> {
