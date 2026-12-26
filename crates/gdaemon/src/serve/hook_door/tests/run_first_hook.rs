@@ -66,6 +66,7 @@ fn a_replayed_first_hook_of_a_run_changes_no_conversation() -> Result<()> {
 /// Control for the row above, passes on RED: the same replay runs once the stored row holds its
 /// conversation. A queued tool decision is dropped and never runs.
 #[test]
+#[allow(clippy::print_stderr)]
 fn a_replayed_hook_of_a_run_uses_the_row_of_its_conversation() -> Result<()> {
     each_hook(|named| {
         let after = replayed(named, CONVERSATION, Some(OWN))?;
