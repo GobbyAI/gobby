@@ -358,6 +358,7 @@ async fn browser_request(
     let request = Request::builder()
         .method(method)
         .uri(path)
+        .header(header::HOST, "127.0.0.1:60887")
         .header(header::COOKIE, cookie)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)?;
@@ -411,7 +412,8 @@ async fn feedback_tab_shows_only_whole_project_runs_and_backlog() -> Result<()> 
     let spoofed_path = format!("/api/feedback/runs?project_id={OTHER_PROJECT}");
     let spoofed =
         browser_request(&door, &cookie, Method::GET, &spoofed_path, Body::empty()).await?;
-    assert_eq!(spoofed.json()?, runs);
+    assert_eq!(spoofed.status, StatusCode::FORBIDDEN);
+    assert!(!spoofed.json()?.to_string().contains(FOREIGN_RUN));
     for suffix in ["", "/observations", "/results"] {
         let own = format!("/api/feedback/review/{OWN_RUN}{suffix}");
         let own = browser_request(&door, &cookie, Method::GET, &own, Body::empty()).await?;
@@ -627,7 +629,7 @@ async fn feedback_http_review_fences_writes_before_and_after_review() -> Result<
         assert!(!reply.status.is_success(), "pause={pause}");
         assert_eq!(review_effects(&db).await?, before, "pause={pause}");
         assert_eq!(reviewer.calls.load(Ordering::SeqCst), usize::from(pause));
-        assert!(!root.path().join("docs").exists());
+        assert!(!root.path().join(".gobby/reports/feedback").exists());
     }
     Ok(())
 }

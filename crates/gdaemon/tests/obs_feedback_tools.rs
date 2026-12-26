@@ -297,7 +297,7 @@ pub(super) async fn seed_submission(db: &TestDb) -> Result<()> {
     db.client
         .batch_execute(
             "INSERT INTO projects (id, name) VALUES
-                 ('0b5f0000-0000-4000-8000-000000000d00', 'feedback-test-project');
+                 ('0b5f0000-0000-4000-8000-000000000d00', 'gobby');
              INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
              VALUES ('0b5f0000-0000-4000-8000-000000000d01', 'fixture-reviewer',
                      '21000000-0000-4000-8000-000000000002', 'claude',
@@ -446,7 +446,7 @@ async fn feedback_tools_authorize_only_the_live_assigned_reviewer() -> Result<()
     );
     assert_eq!(effects(&db.client).await?, replaced);
     assert_eq!(replaced["run"]["findings"], Value::Null);
-    assert!(!root.path().join("docs").exists());
+    assert!(!root.path().join(".gobby/reports/feedback").exists());
     Ok(())
 }
 
