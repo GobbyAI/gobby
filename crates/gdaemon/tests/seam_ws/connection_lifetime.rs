@@ -42,11 +42,13 @@ enum Mode {
 
 const MODES: [Mode; 2] = [Mode::Bridged, Mode::LegFree];
 
-/// No periodic check falls into a test that runs under this timing.
+/// No periodic check falls into a test that runs under this timing. A loaded host may not cut
+/// a check short either, so each one gets the time it has in production.
 fn no_period() -> ChannelTiming {
     ChannelTiming {
         key_recheck: Duration::from_secs(3600),
         idle_timeout: Duration::from_secs(3600),
+        recheck_deadline: ChannelTiming::default().recheck_deadline,
         ..channel_timing()
     }
 }
@@ -266,6 +268,13 @@ impl Setup {
             cookies,
             resolver,
         } = self;
+        let warnings = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_test_writer()
+                .finish(),
+        );
         let (send, events) = mpsc::unbounded_channel();
         let (release, gate) = oneshot::channel();
         let family: &'static BridgeFamily = Box::leak(Box::new(BridgeFamily(Mutex::new(Some(
@@ -329,6 +338,7 @@ impl Setup {
             runs,
             browsers,
             behind,
+            _warnings: warnings,
             _home: home,
         }
     }
@@ -375,6 +385,8 @@ struct Fixture {
     browsers: Arc<BrowserTestingRegistry>,
     /// How far the registry's clock runs behind the system clock.
     behind: Arc<Mutex<Duration>>,
+    /// Warnings of the server show up in the output of a failed test.
+    _warnings: tracing::subscriber::DefaultGuard,
     _home: tempfile::TempDir,
 }
 
