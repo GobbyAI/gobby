@@ -36,6 +36,8 @@ mod mcp_apply_persona;
 #[cfg(unix)]
 #[path = "mcp_merge.rs"]
 mod mcp_merge;
+#[path = "mcp_spawn_agent.rs"]
+mod mcp_spawn_agent;
 
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
@@ -614,7 +616,8 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         "get_inter_session_message",
         "get_inter_session_messages",
         "can_spawn_agent",
-        "evaluate_spawn"
+        "evaluate_spawn",
+        "spawn_agent",
     ]));
     let backends = BackendTable::compiled_default(&registry);
     for (name, read_only) in [
@@ -623,8 +626,9 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         ("send_message", false),
         ("get_inter_session_message", true),
         ("get_inter_session_messages", true),
+        ("spawn_agent", false),
     ] {
-        let tool = registry.tool("gobby-agents", name).expect("messaging tool");
+        let tool = registry.tool("gobby-agents", name).expect("agent tool");
         assert_eq!(tool.read_only(), read_only);
         assert_eq!(backends.backend("gobby-agents", name), Backend::Proxy);
     }
