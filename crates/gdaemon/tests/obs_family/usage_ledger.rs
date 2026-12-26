@@ -3,8 +3,12 @@ use super::*;
 async fn replay(name: &str) -> Result<()> {
     let case = Case::load(format!("obs_usage_ledger_{name}"))?;
     let db = open_db().await?;
-    case.seed(&db).await?;
-    seed_operator_session(&db).await?;
+    if case.fixture["seed"].is_array() {
+        case.seed(&db).await?;
+        seed_operator_session(&db).await?;
+    } else if case.fixture["credential"] == "operator" {
+        seed_operator(&db).await?;
+    }
     let door = ObsDoor::new(&db).await?;
     let cookie = match case.fixture["credential"].as_str() {
         Some("operator") => Some(format!("gobby_session={TOKEN}")),
