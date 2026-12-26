@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use gobby_agents::checkout_tools::families;
 use gobby_agents::mcp::{VerifiedCurrentSession, call_with_session};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_daemon::mcp::routing::{Backend, BackendTable};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -176,8 +177,9 @@ async fn clone_create_refuses_path_conflicts_without_touching_the_prior_owner() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clone_create_depth_and_existing_branch() -> Result<()> {
+async fn clone_create_refuses_invalid_depth() -> Result<()> {
     let fixture = Fixture::open_default().await?;
+    let before = fixture.rows().await?;
     let remote = format!("file://{}", fixture.root.join("remote.git").display());
     let reply = create(
         &fixture,
@@ -191,6 +193,13 @@ async fn clone_create_depth_and_existing_branch() -> Result<()> {
         "{reply}"
     );
     assert!(!clone_path(&fixture, "main").exists());
+    assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_create_reuses_a_branch_name_only_inside_the_clone() -> Result<()> {
+    let fixture = Fixture::open_default().await?;
     let registry = ToolRegistry::new(families(fixture.context.clone()))?;
     let checkout = clone_path(&fixture, "selected-path");
     let reply = registry
@@ -265,14 +274,15 @@ async fn clone_create_failed_pin_removes_only_the_new_checkout() -> Result<()> {
 async fn clone_create_can_retry_if_publication_fails_after_the_pin() -> Result<()> {
     let fixture = Fixture::open_default().await?;
     let before = fixture.snapshot().await?;
-    let conn = fixture.pool.get().await?;
-    conn.batch_execute(
-        "CREATE FUNCTION fixture_refuse_clone() RETURNS trigger LANGUAGE plpgsql AS $$
+    tokio::task::block_in_place(|| -> Result<()> {
+        connect_readwrite_without_grant(fixture._database.url())?.batch_execute(
+            "CREATE FUNCTION fixture_refuse_clone() RETURNS trigger LANGUAGE plpgsql AS $$
            BEGIN RAISE EXCEPTION 'fixture publication refusal'; END $$;
          CREATE TRIGGER fixture_refuse_clone BEFORE INSERT ON clones
            FOR EACH ROW EXECUTE FUNCTION fixture_refuse_clone();",
-    )
-    .await?;
+        )?;
+        Ok(())
+    })?;
     let arguments = json!({"branch_name": "publish"});
     let reply = create(&fixture, &arguments).await;
     assert_eq!(reply["result"]["success"], false, "{reply}");
@@ -284,8 +294,11 @@ async fn clone_create_can_retry_if_publication_fails_after_the_pin() -> Result<(
     assert_eq!(fixture.snapshot().await?, before);
     assert!(!clone_path(&fixture, "publish").exists());
 
-    conn.batch_execute("DROP TRIGGER fixture_refuse_clone ON clones")
-        .await?;
+    tokio::task::block_in_place(|| -> Result<()> {
+        connect_readwrite_without_grant(fixture._database.url())?
+            .batch_execute("DROP TRIGGER fixture_refuse_clone ON clones")?;
+        Ok(())
+    })?;
     let reply = create(&fixture, &arguments).await;
     assert_eq!(
         reply["result"]["clone"]["branch_name"], "publish",

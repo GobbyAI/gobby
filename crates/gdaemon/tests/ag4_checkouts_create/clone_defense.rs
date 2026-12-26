@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::json;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use super::super::world::{Fixture, PROJECT_HOME};
 use super::create;
@@ -66,8 +68,9 @@ async fn clone_create_refuses_unsafe_inputs_before_git() -> Result<()> {
 }
 
 async fn assert_pre_git_clone_refusals(spy: &Path) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
+    tracing_subscriber::registry()
+        .with(Targets::new().with_target("gobby_", tracing::Level::DEBUG))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
         .try_init()
         .map_err(|_| anyhow::anyhow!("cannot capture clone probe diagnostics"))?;
     let fixture = Fixture::open_default().await?;
