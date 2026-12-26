@@ -14,7 +14,7 @@ use gobby_daemon::hub_launch::composition::{
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -56,6 +56,9 @@ struct FakeIo {
     launch_pause: Option<Arc<Pause>>,
     health_pause: Option<Arc<Pause>>,
     inserted_user_content_in_argv: AtomicBool,
+    launch_budget: Mutex<Option<Duration>>,
+    compensated_run: Mutex<Option<Uuid>>,
+    compensation_finished: tokio::sync::Notify,
 }
 
 impl SpawnIo for FakeIo {
@@ -63,9 +66,15 @@ impl SpawnIo for FakeIo {
         machine.to_string() == NODE && !self.node_offline
     }
 
-    fn launch<'a>(&'a self, launch: AdmittedLaunch<'a>, _: Instant) -> BoxFut<'a, LaunchReceipt> {
+    fn launch<'a>(
+        &'a self,
+        launch: AdmittedLaunch<'a>,
+        deadline: Instant,
+    ) -> BoxFut<'a, LaunchReceipt> {
         Box::pin(async move {
             let identity = launch.identity;
+            *self.launch_budget.lock().unwrap() =
+                Some(deadline.saturating_duration_since(Instant::now()));
             if let Some(pause) = &self.launch_pause {
                 pause.entered.notify_one();
                 pause.release.notified().await;
@@ -120,6 +129,13 @@ impl SpawnIo for FakeIo {
                 pause.returned.notify_one();
             }
             LaunchReceipt { identity, outcome }
+        })
+    }
+
+    fn compensate(&self, run: Uuid, _: bool) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            *self.compensated_run.lock().unwrap() = Some(run);
+            self.compensation_finished.notify_one();
         })
     }
 

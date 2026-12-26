@@ -70,6 +70,7 @@ fn a_stale_host_does_not_dispatch_an_admitted_background_launch() -> Result<()> 
         assert_eq!(new_io.absence_checks.load(Ordering::SeqCst), 1);
         assert_eq!(new_io.hub.load(Ordering::SeqCst), 1);
         assert_eq!(run_status(pool, run).await?, "cancelled");
+        assert_eq!(*new_io.compensated_run.lock().unwrap(), Some(run));
         let old_mutex = pool
             .get()
             .await?
@@ -278,6 +279,8 @@ fn hub_refusal_settles_the_attempt_and_keeps_the_parent_claim() -> Result<()> {
             assert!(!row.get::<_, bool>(3));
             assert_eq!(receipt_count(pool, run).await?, 0);
             assert_eq!(io.hub.load(Ordering::SeqCst), 1);
+            notified(&io.compensation_finished).await?;
+            assert_eq!(*io.compensated_run.lock().unwrap(), Some(run));
             Ok(())
         },
     )
@@ -582,6 +585,164 @@ fn an_uncertain_health_probe_leaves_the_run_running() -> Result<()> {
                 "an uncertain probe must leave the run unsettled"
             );
             assert_eq!(run_status(pool, run).await?, "running");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_spawn_keeps_the_definition_timeout_and_prompt_only_seat_context() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, _| {
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE agent_definitions SET definition_json = definition_json || $1
+                 WHERE name = 'synthetic-open-recipient'",
+                &[&json!({"timeout": 45})],
+            )
+            .await?;
+        let context = json!({"first_job": "Synthetic first job", "worktree": null});
+        let mut args = spawn_arguments();
+        args["seat_context"] = context.clone();
+        let answer = call(registry, PARENT, args).await?;
+        let run = read_id(&answer, "run_id");
+        wait_for_status(pool, run, "running").await?;
+        let row = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT r.timeout_seconds, v.variables -> 'seat_context'
+                 FROM agent_runs r JOIN session_variables v ON v.session_id = r.child_session_id
+                 WHERE r.id = $1",
+                &[&run],
+            )
+            .await?;
+        assert_eq!(row.get::<_, Option<f32>>(0), Some(45.0));
+        assert_eq!(row.get::<_, Option<Value>>(1), Some(context));
+        Ok(())
+    })
+}
+
+#[test]
+fn an_explicit_zero_timeout_does_not_impose_a_run_timeout() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, _| {
+        let mut args = spawn_arguments();
+        args["timeout"] = json!(0);
+        let answer = call(registry, PARENT, args).await?;
+        let run = read_id(&answer, "run_id");
+        let row = pool
+            .get()
+            .await?
+            .query_one("SELECT timeout_seconds FROM agent_runs WHERE id = $1", &[&run])
+            .await?;
+        assert_eq!(row.get::<_, Option<f32>>(0), None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_day_long_run_timeout_does_not_extend_the_host_launch_deadline() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let mut args = spawn_arguments();
+        args["timeout"] = json!(86_400);
+        let answer = call(registry, PARENT, args).await?;
+        let run = read_id(&answer, "run_id");
+        wait_for_status(pool, run, "running").await?;
+        let budget = io.launch_budget.lock().unwrap().expect("launched once");
+        assert!(budget > Duration::ZERO);
+        assert!(budget <= Duration::from_secs(300));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_cancelled_run_after_launch_compensates_without_transferring_the_task() -> Result<()> {
+    let launch = Arc::new(Pause::default());
+    fixture(
+        FakeIo {
+            launch_pause: Some(Arc::clone(&launch)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["task_id"] = json!(TASK);
+            let answer = call(registry, PARENT, args).await?;
+            let run = read_id(&answer, "run_id");
+            notified(&launch.entered).await?;
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE agent_runs SET status = 'cancelled', completed_at = now()
+                     WHERE id = $1 AND status = 'pending'",
+                    &[&run],
+                )
+                .await?;
+            launch.release.notify_one();
+            notified(&launch.returned).await?;
+            notified(&io.compensation_finished).await?;
+
+            assert_eq!(*io.compensated_run.lock().unwrap(), Some(run));
+            assert_eq!(run_status(pool, run).await?, "cancelled");
+            assert_eq!(task_owner(pool).await?.to_string(), PARENT);
+            assert_eq!(receipt_count(pool, run).await?, 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> {
+    use gobby_core::session_variables::SessionVariableTransfer;
+
+    let launch = Arc::new(Pause::default());
+    fixture(
+        FakeIo {
+            launch_pause: Some(Arc::clone(&launch)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, _| {
+            let mut args = spawn_arguments();
+            args["task_id"] = json!(TASK);
+            let answer = call(registry, PARENT, args).await?;
+            let run = read_id(&answer, "run_id");
+            notified(&launch.entered).await?;
+            let observer = pool.get().await?;
+            pool.transaction(None, async |tx| {
+                let pid: i32 = tx
+                    .query_one(
+                        "SELECT pg_backend_pid() FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+                        &[&TASK],
+                    )
+                    .await?
+                    .try_get(0)?;
+                launch.release.notify_one();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let blocked = observer
+                            .query_one(
+                                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                 WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                                &[&pid],
+                            )
+                            .await?
+                            .get::<_, bool>(0);
+                        if blocked {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await??;
+                let variables = SessionVariableTransfer::new([Uuid::parse_str(PARENT)?]);
+                tx.execute("SET LOCAL lock_timeout = '250ms'", &[]).await?;
+                tx.acquire_lock(&variables).await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+            drop(observer);
+            wait_for_status(pool, run, "running").await?;
+            assert_eq!(task_owner(pool).await?, read_id(&answer, "child_session_id"));
+            assert_eq!(receipt_count(pool, run).await?, 1);
             Ok(())
         },
     )

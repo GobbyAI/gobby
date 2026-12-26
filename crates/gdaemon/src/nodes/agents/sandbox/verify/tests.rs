@@ -28,6 +28,36 @@ fn srt_content_pins_match_python_and_bundled_runner() {
 /// For a probe that ends by itself: only a hang reaches this, however loaded the host is.
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
+#[test]
+fn srt_verification_refuses_a_held_install_lock_within_a_bound() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = install_root(home.path());
+    let (held_tx, held_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let owner = std::thread::spawn(move || {
+        with_install_lock(&root, || {
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(HANG_GUARD).unwrap();
+            Ok(())
+        })
+    });
+    held_rx.recv_timeout(HANG_GUARD)?;
+
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+    let probe_path = home.path().to_owned();
+    let probe = std::thread::spawn(move || {
+        result_tx
+            .send(verify_srt_installation(&probe_path))
+            .unwrap();
+    });
+    let result = result_rx.recv_timeout(Duration::from_secs(2));
+    release_tx.send(())?;
+    owner.join().unwrap()?;
+    probe.join().unwrap();
+    assert!(result.context("verification waited on the held install lock")?.is_err());
+    Ok(())
+}
+
 fn node_script(dir: &Path, body: &str) -> Result<PathBuf> {
     let path = dir.join("node");
     fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
