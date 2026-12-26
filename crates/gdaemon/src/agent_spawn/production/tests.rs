@@ -1,9 +1,7 @@
 use super::*;
 
-use crate::nodes::agents::{
-    state::{WorkspaceMode, WorkspaceRecord},
-    workspace,
-};
+use crate::node_commands::WorkspaceMode;
+use crate::nodes::agents::{state::WorkspaceRecord, workspace};
 use anyhow::{Result, ensure};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
@@ -189,8 +187,8 @@ async fn exercise_worktree_retirement(url: &str) -> Result<()> {
 
     issuer_pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
     compensate_spawn(&pool, &credentials, machine, run, true).await;
-    assert!(kept, "worktree was removed before credential retirement");
     assert!(login_kept, "fixture did not withhold credential revocation");
+    assert!(kept, "worktree was removed before credential retirement");
     assert!(!worktree.path.exists());
     assert!(!worktree_registered(&pool, run).await?);
     assert!(credentials.live_binding_generation(run).await?.is_none());
