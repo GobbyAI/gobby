@@ -1,7 +1,7 @@
 //! Codex app-server JSON-RPC client (`src/gobby/adapters/codex_impl/`).
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -15,12 +15,13 @@ use tokio::task::JoinHandle;
 
 use super::claude::terminate;
 use super::content::{py_str, truthy};
-use super::diagnostics::{credential_values, diagnostic_excerpt, redact, redact_stderr};
-use super::launch::{AGENT_TOKEN, env_get, remove_key, resolve_executable, set_key};
+use super::diagnostics::{diagnostic_excerpt, redact, redact_stderr};
+use super::launch::SandboxCleanup;
 use super::transport::{StderrDrain, Writer};
 use super::{CallbackFuture, ChildEnvironment, ClientError, SandboxLaunch, SessionId};
 use attach::Outbound;
 use notifications::NotificationContext;
+use process_launch::LaunchCommand;
 use rpc::{Shared, lock};
 
 mod attach;
@@ -29,6 +30,7 @@ mod deadlines;
 mod notifications;
 #[cfg(all(test, unix))]
 mod prepared_launch_tests;
+mod process_launch;
 mod rpc;
 mod run;
 
@@ -49,6 +51,7 @@ pub struct CodexLaunchOptions {
     pub parent_env: ChildEnvironment,
     pub env_overrides: ChildEnvironment,
     pub experimental_api: bool,
+    /// A prepared command and cleanup for a spawned child. Incompatible with attachment.
     pub prepared_launch: Option<SandboxLaunch>,
     /// A running Codex daemon's `--listen unix://` socket. Set, the client attaches to it
     /// over WebSocket and spawns no child.
@@ -141,9 +144,17 @@ impl CodexClient {
     /// complete the `initialize` handshake (`client_lifecycle.py:21-106`). Dropping the
     /// future kills a spawned child.
     pub async fn connect(
-        options: CodexLaunchOptions,
+        mut options: CodexLaunchOptions,
         callbacks: CodexCallbacks,
     ) -> Result<Self, ClientError> {
+        if options.daemon_socket.is_some()
+            && let Some(prepared) = options.prepared_launch.take()
+        {
+            let _cleanup = SandboxCleanup(Some(prepared.cleanup));
+            return Err(ClientError::Refused(
+                "A prepared Codex launch cannot attach to an existing daemon".into(),
+            ));
+        }
         match options.daemon_socket.clone() {
             Some(socket) => attach::connect(&socket, options, callbacks).await,
             None => Self::spawn(options, callbacks).await,
@@ -154,35 +165,13 @@ impl CodexClient {
         options: CodexLaunchOptions,
         callbacks: CodexCallbacks,
     ) -> Result<Self, ClientError> {
-        let mut env = options.parent_env.clone();
-        for (key, value) in &options.env_overrides {
-            set_key(&mut env, key.clone(), value.clone());
-        }
-        // Collected before the token goes, so that its value is redacted too.
-        let credentials = credential_values(&env);
-        remove_key(&mut env, AGENT_TOKEN);
-        // Installed Codex hooks must not register nested daemon sessions.
-        set_key(&mut env, "GOBBY_HOOKS_DISABLED".into(), "1".into());
-
-        let program = Some(options.command.as_os_str())
-            .filter(|program| !program.is_empty())
-            .unwrap_or(OsStr::new("codex"));
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let program = resolve_executable(program, &cwd, env_get(&env, "PATH"));
-        let mut command = tokio::process::Command::new(program);
-        command.args(&options.global_args).arg("app-server");
-        for (flag, values) in [
-            ("-c", &options.config_overrides),
-            ("--enable", &options.enabled_features),
-            ("--disable", &options.disabled_features),
-        ] {
-            for value in values {
-                command.arg(flag).arg(value);
-            }
-        }
+        let LaunchCommand {
+            mut command,
+            credentials,
+            cleanup,
+            experimental_api,
+        } = options.into_launch_command()?;
         let spawned = command
-            .env_clear()
-            .envs(&env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -193,6 +182,8 @@ impl CodexClient {
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             return Err(start_failure("stdio was not piped", &[], &credentials));
         };
         let writer = Outbound::Lines(Writer::new(stdin));
@@ -201,12 +192,17 @@ impl CodexClient {
         let process = Process {
             child,
             stderr: StderrDrain::start(stderr),
+            cleanup_runtime: cleanup
+                .0
+                .as_ref()
+                .map(|_| tokio::runtime::Handle::current()),
+            cleanup,
         };
         Self::start(
             shared,
             move |deliveries| tokio::spawn(rpc::read(reader, stdout, deliveries)),
             Some(process),
-            options.experimental_api,
+            experimental_api,
             |error, stderr| start_failure(error, stderr, &credentials),
         )
         .await
@@ -240,13 +236,13 @@ impl CodexClient {
                 .running
                 .get_mut()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let Some(running) = running.as_ref() else {
+            let Some(running) = running.as_mut() else {
                 return Err(error);
             };
             let mut stderr = Vec::new();
-            if let Some(process) = &running.process {
-                process.stderr.wait_finished(STDERR_GRACE).await;
-                stderr = process.stderr.snapshot();
+            if let Some(Process { stderr: drain, .. }) = &mut running.process {
+                drain.wait_finished(STDERR_GRACE).await;
+                stderr = drain.snapshot();
             }
             let error = failure(&error.to_string(), &stderr);
             client.stop().await?;
@@ -595,6 +591,8 @@ struct Running {
 struct Process {
     child: Child,
     stderr: StderrDrain,
+    cleanup_runtime: Option<tokio::runtime::Handle>,
+    cleanup: SandboxCleanup,
 }
 
 /// Fail pending requests, stop the reader, callbacks and handlers, then terminate and
@@ -614,7 +612,12 @@ async fn teardown(shared: Arc<Shared>, running: Running) {
         tasks.shutdown().await;
     }
     match process {
-        Some(Process { mut child, stderr }) => {
+        Some(Process {
+            mut child,
+            stderr,
+            cleanup,
+            ..
+        }) => {
             if matches!(child.try_wait(), Ok(None)) {
                 terminate(&mut child);
             }
@@ -628,6 +631,7 @@ async fn teardown(shared: Arc<Shared>, running: Running) {
                 let _ = child.wait().await;
             }
             stderr.stop_and_join().await;
+            drop(cleanup);
         }
         None => {
             let _ = wait_for(CodexClock::ForcedClose, delivery).await;
@@ -642,6 +646,14 @@ impl Drop for CodexClient {
         self.shared.disconnect();
         // A teardown that has started finishes by itself.
         if let Some(running) = lock(&self.running).take() {
+            if let Some(runtime) = running
+                .process
+                .as_ref()
+                .and_then(|process| process.cleanup_runtime.clone())
+            {
+                runtime.spawn(teardown(self.shared.clone(), running));
+                return;
+            }
             running.reader.abort();
             running.delivery.abort();
             if let Some(process) = &running.process {
