@@ -3,6 +3,7 @@ use super::{
     result_text, tool_update,
 };
 use crate::lifecycle::LifecycleEvent;
+use serde_json::Value;
 
 #[tokio::test]
 async fn descriptive_titles_preserve_admitted_edits_and_commands() {
@@ -99,61 +100,75 @@ async fn descriptive_terminal_title_preserves_admitted_and_suppressed_reads() {
 #[tokio::test]
 async fn grok_search_replace_title_keeps_the_edit_admission() {
     let input = json!({"file_path":"target.txt","old_string":"old","new_string":"new"});
-    let result = exchange_tool_shapes(
-        json!({"name":"Edit","kind":"edit","rawInput":input}),
-        json!({"name":"search_replace","title":"search_replace","rawInput":input}),
-        json!({"content":{"type":"content","content":{"type":"text","text":"updated"}}}),
-        false,
-        false,
-    )
-    .await;
-    assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-    assert!(result.effect);
-    assert!(result.frames.iter().any(|frame| frame["done"] == true));
-    assert_eq!(result.hooks.len(), 2);
-    assert_eq!(result.hooks[1].0, LifecycleEvent::AfterTool);
-    assert_eq!(result.hooks[1].1["tool_name"], "Edit");
-    assert_eq!(result.hooks[1].1["tool_input"], input);
+    for observed in alias_reports("search_replace", &input) {
+        let result = exchange_tool_shapes(
+            json!({"name":"Edit","kind":"edit","rawInput":input}),
+            observed,
+            json!({"content":{"type":"content","content":{"type":"text","text":"updated"}}}),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
+        assert!(result.effect);
+        assert!(result.frames.iter().any(|frame| frame["done"] == true));
+        assert_eq!(result.hooks.len(), 2);
+        assert_eq!(result.hooks[1].0, LifecycleEvent::AfterTool);
+        assert_eq!(result.hooks[1].1["tool_name"], "Edit");
+        assert_eq!(result.hooks[1].1["tool_input"], input);
+    }
 }
 
 #[tokio::test]
 async fn grok_terminal_title_keeps_the_scoped_bash_admission() {
     let input = json!({"command":"printf fixture"});
-    let result = exchange_tool_shapes(
-        json!({"name":"Bash","kind":"execute","rawInput":input}),
-        json!({"name":"run_terminal_command","title":"run_terminal_command","rawInput":input}),
-        json!({"content":{"type":"content","content":{"type":"text","text":"fixture"}}}),
-        false,
-        false,
-    )
-    .await;
-    assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-    assert!(result.effect);
-    assert!(result.frames.iter().any(|frame| frame["done"] == true));
-    assert_eq!(result.hooks.len(), 2);
-    assert_eq!(result.hooks[1].0, LifecycleEvent::AfterTool);
-    assert_eq!(result.hooks[1].1["tool_name"], "Bash");
-    assert_eq!(result.hooks[1].1["tool_input"], input);
+    for observed in alias_reports("run_terminal_command", &input) {
+        let result = exchange_tool_shapes(
+            json!({"name":"Bash","kind":"execute","rawInput":input}),
+            observed,
+            json!({"content":{"type":"content","content":{"type":"text","text":"fixture"}}}),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
+        assert!(result.effect);
+        assert!(result.frames.iter().any(|frame| frame["done"] == true));
+        assert_eq!(result.hooks.len(), 2);
+        assert_eq!(result.hooks[1].0, LifecycleEvent::AfterTool);
+        assert_eq!(result.hooks[1].1["tool_name"], "Bash");
+        assert_eq!(result.hooks[1].1["tool_input"], input);
+    }
 }
 
 #[tokio::test]
 async fn grok_use_tool_title_keeps_the_nested_proxy_admission() {
     let input = json!({"server_name":"test-server","tool_name":"inspect","arguments":{}});
-    let result = exchange_tool_shapes(
-        json!({"name":"mcp__gobby__call_tool","kind":"other","rawInput":input}),
-        json!({"name":"use_tool","title":"use_tool","rawInput":{"tool_name":"call_tool","tool_input":input}}),
-        json!({"content":{"type":"content","content":{"type":"text","text":"fixture"}}}),
-        false,
-        false,
-    )
-    .await;
-    assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-    assert!(result.effect);
-    assert!(result.frames.iter().any(|frame| frame["done"] == true));
-    assert_eq!(result.hooks.len(), 2);
-    assert_eq!(result.hooks[1].0, LifecycleEvent::AfterTool);
-    assert_eq!(result.hooks[1].1["tool_name"], "mcp__gobby__call_tool");
-    assert_eq!(result.hooks[1].1["tool_input"], input);
+    let nested = json!({"tool_name":"call_tool","tool_input":input});
+    for observed in alias_reports("use_tool", &nested) {
+        let result = exchange_tool_shapes(
+            json!({"name":"mcp__gobby__call_tool","kind":"other","rawInput":input}),
+            observed,
+            json!({"content":{"type":"content","content":{"type":"text","text":"fixture"}}}),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
+        assert!(result.effect);
+        assert!(result.frames.iter().any(|frame| frame["done"] == true));
+        assert_eq!(result.hooks.len(), 2);
+        assert_eq!(result.hooks[1].0, LifecycleEvent::AfterTool);
+        assert_eq!(result.hooks[1].1["tool_name"], "mcp__gobby__call_tool");
+        assert_eq!(result.hooks[1].1["tool_input"], input);
+    }
+}
+
+fn alias_reports(alias: &str, input: &Value) -> [Value; 2] {
+    [
+        json!({"title":alias,"rawInput":input}),
+        json!({"title":alias,"name":alias,"rawInput":input}),
+    ]
 }
 
 #[tokio::test]
