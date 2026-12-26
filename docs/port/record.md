@@ -5317,6 +5317,8 @@ The native tools resolve exact IDs and prefixes within the verified caller's pro
 
 The native output wait uses a bounded linear regex engine. For the recorded `wait-output-pattern-timeout` case, Python returns `{"success":false,"error":"pattern_timeout","message":"pattern execution exceeded its time budget"}`. The native matcher finds no match and the wait reaches its deadline, returning `{"success":true,"matched":false,"reason":"timeout","status":"running"}`. For `wait-output-invalid-pattern`, the native result is `{"success":false,"error":"invalid_pattern","message":"invalid or unsupported regular expression"}`. The fixed message also covers unsupported syntax such as look-around and backreferences.
 
+Before switching `wait_for_output` to its native route, recheck the caller's authority and run visibility after terminal capture and before disclosing the captured output. Test an authority change while capture is in flight and verify that the response contains no terminal excerpt.
+
 #### Debt not to port
 
 <!-- gport:kept debt:AG-WAIT -->
