@@ -658,6 +658,116 @@ fn merge_verification_requires_a_test_target_beyond_option_values() -> Result<()
 }
 
 #[test]
+fn merge_verification_looks_up_bare_names_only_in_absolute_path_entries() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const PATH_FIXTURE: &str = "GOBBY_MERGE_TEST_LOOKUP_CHILD";
+    if std::env::var_os(PATH_FIXTURE).is_none() {
+        // Keep the synthetic PATH local to a fresh test process.
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "mcp_registry_hook::mcp_merge::merge_verification_looks_up_bare_names_only_in_absolute_path_entries",
+                "--nocapture",
+            ])
+            .env("PATH", ":lookup-fixtures:/usr/bin:/bin")
+            .env(PATH_FIXTURE, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return Ok(());
+    }
+
+    let gateway = Gateway::open()?;
+    let fixtures = gateway.root.join("lookup-fixtures");
+    fs::create_dir(&fixtures)?;
+    let shadowed = "printf expected";
+    let missing = "gobby-merge-missing-fixture";
+    for entry in [gateway.root.join("printf"), fixtures.join(missing)] {
+        fs::write(&entry, "#!/bin/sh\nprintf shadowed\n")?;
+        fs::set_permissions(entry, fs::Permissions::from_mode(0o755))?;
+    }
+    register_verification(
+        &gateway,
+        json!({"custom": {"stdout": shadowed, "missing": missing}}),
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let run = |command| {
+        runtime.block_on(gateway.call(
+            "verify_in_worktree",
+            &json!({"worktree_id": WORKTREE, "command": command}),
+        ))
+    };
+    let found = run(shadowed);
+    let refused = run(missing);
+    assert_eq!(
+        json!([found["exit_code"], found["stdout"], refused["error_code"]]),
+        json!([0, "expected", "verification_executable_not_found"]),
+    );
+    Ok(())
+}
+
+#[test]
+fn merge_verification_checks_checkout_relative_executable_paths() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let gateway = Gateway::open()?;
+    let local = gateway.root.join("verify-local");
+    let outside_root = tempfile::tempdir()?;
+    let outside = outside_root.path().join("verify-outside");
+    for fixture in [&local, &outside] {
+        fs::write(fixture, "#!/bin/sh\nprintf '%s' \"$1\"\n")?;
+        fs::set_permissions(fixture, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::create_dir(gateway.root.join("nested"))?;
+    symlink("verify-local", gateway.root.join("within"))?;
+    symlink(outside, gateway.root.join("outside"))?;
+    let direct = "./verify-local direct";
+    let within = "./within within";
+    let parent = "./nested/../verify-local parent";
+    let escaping = "./outside outside";
+    register_verification(
+        &gateway,
+        json!({"custom": {"direct": direct, "within": within, "parent": parent, "escaping": escaping}}),
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let run = |command| {
+        runtime.block_on(gateway.call(
+            "verify_in_worktree",
+            &json!({"worktree_id": WORKTREE, "command": command}),
+        ))
+    };
+    let direct = run(direct);
+    let within = run(within);
+    let parent = run(parent);
+    let escaping = run(escaping);
+    assert_eq!(
+        json!([
+            [direct["exit_code"], direct["stdout"]],
+            [within["exit_code"], within["stdout"]],
+            [parent["error_code"], parent["exit_code"]],
+            [escaping["error_code"], escaping["exit_code"]],
+        ]),
+        json!([
+            [0, "direct"],
+            [0, "within"],
+            ["verification_executable_outside_checkout", null],
+            ["verification_executable_outside_checkout", null],
+        ]),
+    );
+    Ok(())
+}
+
+#[test]
 fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result<()> {
     let gateway = Gateway::open()?;
     let env_names = r#"/usr/bin/perl -e 'print "$_\n" for sort keys %ENV'"#;
