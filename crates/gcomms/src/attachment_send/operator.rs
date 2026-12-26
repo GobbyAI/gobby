@@ -220,10 +220,13 @@ pub async fn operator_conversation(
         .identity(active.id, sender)
         .await
         .map_err(unavailable)?
-    else {
-        return refuse(NO_LINKED_IDENTITY);
-    };
-    recorded_dm(&metadata).ok_or_else(|| NO_RECORDED_DM.to_owned())
+        .ok_or_else(|| NO_LINKED_IDENTITY.to_owned())?;
+    let chat_id = recorded_dm(&identity.metadata).ok_or_else(|| NO_RECORDED_DM.to_owned())?;
+    Ok(OperatorConversation {
+        channel: active,
+        identity_id: identity.id,
+        chat_id,
+    })
 }
 
 /// The DM chat id (without `dm:`) an identity's metadata records, if it is a positive decimal.
