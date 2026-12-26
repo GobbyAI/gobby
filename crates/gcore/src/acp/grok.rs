@@ -97,7 +97,10 @@ pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, 
                     ),
                 )
             }
-            None => ("tool_update".into(), Value::Object(update)),
+            None => (
+                "tool_update".into(),
+                with_tool_metadata(Value::Object(update.clone()), &update),
+            ),
         },
         "tool_call_delta_chunk" => ("tool_call_delta".into(), Value::Object(update)),
         "" => (method.into(), Value::Object(update)),
@@ -112,8 +115,10 @@ fn with_tool_metadata(mut data: Value, update: &Map<String, Value>) -> Value {
         blocks.retain(|block| block["type"] != "unknown" || !block["raw"]["type"].is_null());
     }
     for key in ["tool_status", "tool_kind", "content_blocks", "locations"] {
-        if let Some(value) = metadata.remove(key).filter(truthy) {
-            data[key] = value;
+        if let Some(value) = metadata.remove(key).filter(truthy)
+            && let Some(fields) = data.as_object_mut()
+        {
+            fields.entry(key.to_owned()).or_insert(value);
         }
     }
     data

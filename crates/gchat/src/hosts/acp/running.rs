@@ -10,7 +10,7 @@ use crate::hosts::StopOutcome;
 use crate::hosts::state::{INTERRUPT_LIMIT, STOP_LIMIT};
 use crate::ws_turn::TurnIdentity;
 
-type ClientSlot = Arc<AsyncMutex<Option<RunningClient>>>;
+pub(super) type ClientSlot = Arc<AsyncMutex<Option<RunningClient>>>;
 
 pub(super) struct RunningClient {
     pub(super) client: AcpClient,
@@ -18,23 +18,12 @@ pub(super) struct RunningClient {
     pub(super) launch: Option<SessionLaunch>,
 }
 
-impl RunningClient {
-    pub(super) async fn stop(&mut self) -> Result<(), String> {
-        if !self.retiring {
-            self.retiring = true;
-            // A cancel delivery error does not provide shutdown proof. Continue
-            // to checked stop even when the writer is already closed.
-            let _ = tokio::time::timeout(INTERRUPT_LIMIT, self.client.cancel()).await;
-        }
-        self.client
-            .stop_checked()
-            .await
-            .map_err(|_| "ACP shutdown confirmation unavailable".to_owned())
-    }
-}
-
 #[derive(Default)]
-pub(super) struct RunningClients(Mutex<ClientRegistry>);
+pub(super) struct RunningClients {
+    registry: Mutex<ClientRegistry>,
+    #[cfg(test)]
+    pub(super) stop_failures: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 #[derive(Default)]
 struct ClientRegistry {
@@ -55,11 +44,47 @@ impl Drop for LifecycleLease<'_> {
 
 impl RunningClients {
     fn registry(&self) -> MutexGuard<'_, ClientRegistry> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn get(&self, target: &TurnIdentity) -> Option<ClientSlot> {
         self.registry().slots.get(target).cloned()
+    }
+
+    pub(super) fn allows_turn(&self, target: &TurnIdentity, slot: &ClientSlot) -> bool {
+        let registry = self.registry();
+        !registry.lifecycle.contains(&target.session_id)
+            && registry
+                .slots
+                .get(target)
+                .is_some_and(|current| Arc::ptr_eq(current, slot))
+    }
+
+    pub(super) async fn pause(&self, running: &mut RunningClient) -> Result<(), String> {
+        if !running.retiring {
+            if let Some(launch) = &mut running.launch {
+                launch.remember_session(&running.client);
+            }
+            running.retiring = true;
+            // Failed cancel delivery is compatible with unconfirmed shutdown.
+            let _ = tokio::time::timeout(INTERRUPT_LIMIT, running.client.cancel()).await;
+        }
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self
+                .stop_failures
+                .fetch_update(SeqCst, SeqCst, |count| count.checked_sub(1))
+                .is_ok()
+            {
+                return Err("ACP shutdown confirmation unavailable".into());
+            }
+        }
+        running
+            .client
+            .stop_checked()
+            .await
+            .map_err(|_| "ACP shutdown confirmation unavailable".to_owned())
     }
 
     pub(super) fn reserve_lifecycle(&self, session_id: &str) -> Result<LifecycleLease<'_>, String> {
@@ -72,7 +97,11 @@ impl RunningClients {
         })
     }
 
-    pub(super) async fn stop_session(&self, session_id: &str) -> Result<(), String> {
+    pub(super) async fn finish_session(
+        &self,
+        session_id: &str,
+        retire: bool,
+    ) -> Result<(), String> {
         let targets: Vec<_> = self
             .registry()
             .slots
@@ -81,9 +110,41 @@ impl RunningClients {
             .cloned()
             .collect();
         for target in targets {
-            self.stop(&target).await?;
+            if let Some(slot) = self.get(&target) {
+                self.finish_existing(&target, slot, retire).await?;
+            }
         }
         Ok(())
+    }
+
+    pub(super) async fn discard_paused(&self, target: &TurnIdentity) -> Result<(), String> {
+        let Some(slot) = self.get(target) else {
+            return Ok(());
+        };
+        tokio::time::timeout(STOP_LIMIT, async {
+            let mut running = slot.lock().await;
+            if !self.allows_turn(target, &slot) {
+                return Err("ACP turn reservation unavailable".into());
+            }
+            if let Some(running) = running.as_mut() {
+                if !running.retiring {
+                    return Err("ACP provider already exists for this target".into());
+                }
+                self.pause(running).await?;
+            }
+            self.retire(target, &slot);
+            Ok(())
+        })
+        .await
+        .map_err(|_| "ACP shutdown timed out".to_owned())?
+    }
+
+    pub(super) async fn pause_existing(
+        &self,
+        target: &TurnIdentity,
+        slot: ClientSlot,
+    ) -> Result<(), String> {
+        self.finish_existing(target, slot, false).await.map(|_| ())
     }
 
     pub(super) async fn start<T: Send + 'static>(
@@ -125,6 +186,15 @@ impl RunningClients {
         target: &TurnIdentity,
         slot: ClientSlot,
     ) -> Result<StopOutcome, String> {
+        self.finish_existing(target, slot, true).await
+    }
+
+    async fn finish_existing(
+        &self,
+        target: &TurnIdentity,
+        slot: ClientSlot,
+        retire: bool,
+    ) -> Result<StopOutcome, String> {
         tokio::time::timeout(STOP_LIMIT, async {
             let mut running = slot.lock().await;
             if !self
@@ -134,9 +204,13 @@ impl RunningClients {
                 return Ok(StopOutcome::AlreadyGone);
             }
             if let Some(running) = running.as_mut() {
-                running.stop().await?;
+                self.pause(running).await?;
             }
-            Ok(self.retire(target, &slot))
+            Ok(if retire {
+                self.retire(target, &slot)
+            } else {
+                StopOutcome::Stopped
+            })
         })
         .await
         .map_err(|_| "ACP shutdown timed out".to_owned())?

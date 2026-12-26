@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -27,6 +28,10 @@ use super::{
 use crate::child::StopLadder;
 
 const PROMPT_TIMEOUT_ENV_GROK: &str = "GOBBY_GROK_ACP_PROMPT_TIMEOUT_SECONDS";
+
+// Allow the normal stop ladder to settle, but retain ownership if the watchdog is alive and silent.
+#[cfg(any(unix, windows))]
+const CHECKED_START_CLEANUP_LIMIT: Duration = Duration::from_secs(12);
 
 fn lossy(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
@@ -55,18 +60,22 @@ pub struct StartFailure {
     pub unconfirmed: Option<Box<AcpClient>>,
 }
 
+impl From<ClientError> for StartFailure {
+    fn from(error: ClientError) -> Self {
+        Self {
+            error,
+            unconfirmed: None,
+        }
+    }
+}
+
 impl AcpClient {
     /// Start a provider and keep its client if a handshake failure leaves cleanup unconfirmed.
     pub async fn start_with_checked_cleanup(
         options: AcpLaunchOptions,
         callbacks: AcpCallbacks,
     ) -> Result<Self, StartFailure> {
-        Self::start(options, callbacks)
-            .await
-            .map_err(|error| StartFailure {
-                error,
-                unconfirmed: None,
-            })
+        Self::start_inner(options, callbacks, true).await
     }
 
     /// Launch the provider under the watchdog and complete the ACP handshake.
@@ -74,12 +83,23 @@ impl AcpClient {
         options: AcpLaunchOptions,
         callbacks: AcpCallbacks,
     ) -> Result<Self, ClientError> {
+        Self::start_inner(options, callbacks, false)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn start_inner(
+        options: AcpLaunchOptions,
+        callbacks: AcpCallbacks,
+        checked_cleanup: bool,
+    ) -> Result<Self, StartFailure> {
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (options, callbacks);
+            let _ = (options, callbacks, checked_cleanup);
             return Err(ClientError::Unsupported(
                 "ACP clients are not available on this platform".into(),
-            ));
+            )
+            .into());
         }
         #[cfg(any(unix, windows))]
         {
@@ -102,9 +122,8 @@ impl AcpClient {
                 process.take_stdout(),
                 process.take_stderr(),
             ) else {
-                return Err(ClientError::Launch(
-                    "ACP provider stdio is unavailable".into(),
-                ));
+                // Missing stdio follows the existing supervisor owner-drop path.
+                return Err(ClientError::Launch("ACP provider stdio is unavailable".into()).into());
             };
             let prompt_env = (options.cli_name == "grok")
                 .then(|| env_get(&options.base_env, PROMPT_TIMEOUT_ENV_GROK))
@@ -146,6 +165,20 @@ impl AcpClient {
                 stopped: false,
             };
             if let Err(error) = client.handshake(&options, &callbacks).await {
+                if checked_cleanup {
+                    return match tokio::time::timeout(
+                        CHECKED_START_CLEANUP_LIMIT,
+                        client.stop_checked(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => Err(error.into()),
+                        _ => Err(StartFailure {
+                            error,
+                            unconfirmed: Some(Box::new(client)),
+                        }),
+                    };
+                }
                 // The landed path signalled TERM before the stop ladder; a graceful stop is
                 // that TERM, now confirmed across the whole tree.
                 let _ = client
@@ -153,7 +186,7 @@ impl AcpClient {
                     .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
                     .await;
                 client.stop().await;
-                return Err(error);
+                return Err(error.into());
             }
             Ok(client)
         }
@@ -387,6 +420,24 @@ impl AcpClient {
 
     pub fn session_capabilities(&self) -> Value {
         self.conn.state().capabilities_json()
+    }
+
+    /// Whether the provider negotiated a route that can reopen saved history.
+    pub fn can_resume_or_load(&self) -> bool {
+        let state = self.conn.state();
+        state.supports("resume") || state.supports_load()
+    }
+
+    /// Check the process without treating an exit as proof that its descendants are gone.
+    pub fn process_has_exited(&mut self) -> bool {
+        #[cfg(any(unix, windows))]
+        {
+            !matches!(self.process.try_wait(), Ok(None))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            true
+        }
     }
 
     /// Send `session/prompt`; the returned stream owns the read side until done.

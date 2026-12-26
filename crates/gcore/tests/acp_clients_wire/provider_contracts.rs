@@ -45,6 +45,8 @@ for line in sys.stdin:
         .unwrap();
     let events = prompt(&mut client).await;
     client.stop().await;
+    let mut fallback = fallback;
+    fallback["tool_status"] = json!("calling");
     assert_eq!(
         events.unwrap(),
         [

@@ -20,6 +20,7 @@ use crate::ws_turn::{TurnChunk, TurnCompletion, TurnOutput, TurnRequest, TurnUsa
 
 #[derive(Default)]
 pub(super) struct ToolObservations {
+    grok: bool,
     allowed: Arc<Mutex<HashMap<String, ToolCall>>>,
     shown: HashSet<String>,
     completed: HashSet<String>,
@@ -42,6 +43,13 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl ToolObservations {
+    pub(super) fn new(provider: &str) -> Self {
+        Self {
+            grok: provider == "grok",
+            ..Self::default()
+        }
+    }
+
     pub(super) fn permission(&self, callbacks: Callbacks, turn: String) -> PreToolCallback {
         let callback = permission_callback(callbacks, turn);
         let allowed = self.allowed.clone();
@@ -81,17 +89,48 @@ impl ToolObservations {
         output: &mut TurnOutput<'_>,
         callbacks: &Callbacks,
     ) -> Result<(), StreamFailure> {
-        let name = data["tool_name"].as_str().map(tool_name);
+        let mut name = data["tool_name"].as_str().map(tool_name);
         let Some(id) = data["call_id"].as_str().filter(|id| !id.is_empty()) else {
             return Err(StreamFailure::UnapprovedTool);
         };
-        let read = name.filter(|name| matches!(*name, "Read" | "Glob" | "Grep" | "Ls" | "Fetch"));
+        let mut input = &data["tool_input"];
+        if self.grok {
+            name = match name {
+                Some("search_replace") => Some("Edit"),
+                Some("run_terminal_command") => Some("Bash"),
+                Some("use_tool") => {
+                    if input["tool_name"] != "call_tool" {
+                        return Err(StreamFailure::UnapprovedTool);
+                    }
+                    input = &input["tool_input"];
+                    if !input["server_name"].is_string()
+                        || !input["tool_name"].is_string()
+                        || !input["arguments"].is_object()
+                    {
+                        return Err(StreamFailure::UnapprovedTool);
+                    }
+                    Some("mcp__gobby__call_tool")
+                }
+                name => name,
+            };
+        }
         let side_effect = matches!(
             data["tool_kind"].as_str(),
             Some("edit" | "delete" | "move" | "execute")
-        ) || data["tool_input"].get("command").is_some();
+        ) || input.get("command").is_some()
+            || matches!(
+                name,
+                Some("Edit" | "Write" | "Bash" | "mcp__gobby__call_tool")
+            );
+        let read = name.filter(|name| matches!(*name, "Read" | "Glob" | "Grep" | "Ls" | "Fetch"));
+        let reported_read = self.grok && data["tool_kind"] == "read" && !side_effect;
+        let inferred_read = reported_read && input["file_path"].is_string();
+        if read.is_none() && inferred_read && name.is_some() {
+            name = Some("Read");
+        }
+        let read = read.or(inferred_read.then_some("Read"));
         if self.suppressed.contains(id) {
-            return if !side_effect && (read.is_some() || (terminal && name.is_none())) {
+            return if !side_effect && (read.is_some() || name.is_none() || reported_read) {
                 Ok(())
             } else {
                 Err(StreamFailure::UnapprovedTool)
@@ -102,9 +141,13 @@ impl ToolObservations {
             Some(call) => call,
             None => {
                 let Some(name) = read.filter(|_| !terminal && !side_effect) else {
+                    if reported_read && !terminal {
+                        self.suppressed.insert(id.into());
+                        return Ok(());
+                    }
                     return Err(StreamFailure::UnapprovedTool);
                 };
-                let input = data["tool_input"].as_object().cloned().unwrap_or_default();
+                let input = input.as_object().cloned().unwrap_or_default();
                 let call = ToolCall {
                     name: name.into(),
                     input: Value::Object(input),
@@ -130,7 +173,7 @@ impl ToolObservations {
                 "Read" | "Glob" | "Grep" | "Ls" | "Fetch"
             ))
             || name.is_some_and(|name| name != call.name)
-            || data["tool_input"]
+            || input
                 .as_object()
                 .is_some_and(|input| !input.is_empty() && call.input.as_object() != Some(input))
         {
@@ -344,7 +387,10 @@ fn grok_terminal_success(status: &str) -> Option<bool> {
 }
 
 fn tool_result_success(data: &Value) -> Option<bool> {
-    if let Some(status) = data["result"]["raw"].get("status") {
+    if let Some(status) = data["result"]["raw"]
+        .get("status")
+        .filter(|status| !status.is_null())
+    {
         return status.as_str().and_then(grok_terminal_success);
     }
     match data["tool_status"].as_str() {
@@ -359,10 +405,12 @@ fn terminal_grok_update(data: &Value) -> Option<Value> {
     let success = data["status"].as_str().and_then(grok_terminal_success)?;
     Some(json!({
         "call_id": data["toolCallId"],
-        "tool_name": data["name"],
+        "tool_name": data.get("name").filter(|name| name.is_string()).unwrap_or(&data["title"]),
         "tool_input": data.get("rawInput").unwrap_or(&data["input"]),
         "tool_kind": data["kind"],
         "locations": data["locations"],
+        "content_blocks": data["content_blocks"],
+        "raw_output": data["rawOutput"],
         "success": success,
     }))
 }

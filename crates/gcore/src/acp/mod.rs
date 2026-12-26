@@ -141,6 +141,7 @@ pub mod claude;
 pub mod codex;
 
 mod client;
+pub use client::StartFailure;
 mod content;
 #[cfg(test)]
 mod contracts;
