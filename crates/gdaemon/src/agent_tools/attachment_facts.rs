@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
 
-pub(super) struct MailboxFacts(pub(super) Arc<Pool>);
+pub(crate) struct MailboxFacts(pub(crate) Arc<Pool>);
 
 pub(super) struct Sender {
     pub(super) project: Uuid,

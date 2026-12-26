@@ -175,6 +175,22 @@ pub trait SendFacts: Send + Sync {
     fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>>;
 }
 
+/// Evaluate recipient admission using the same installed seat facts for sends and wakes.
+pub async fn recipient_policy(
+    facts: &dyn SendFacts,
+    sender: Sender,
+    recipients: &[Uuid],
+) -> Result<HashSet<Uuid>, DomainError> {
+    let Sender::Session(sender_id) = sender else {
+        return Ok(HashSet::new());
+    };
+    let ids: Vec<Uuid> = std::iter::once(sender_id)
+        .chain(recipients.iter().copied())
+        .collect();
+    let seats = facts.seats(&ids).await?;
+    Ok(withheld_recipients(sender, &seats, recipients))
+}
+
 /// A send's outcome (Python `MailboxSendResult`); `error_code` is `None` on success.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SendResult {
@@ -321,15 +337,12 @@ impl MessagingService {
             .facts
             .resolve(from_session, &target, project_id)
             .await?;
-        let withheld = if daemon {
-            HashSet::new()
+        let sender = if daemon {
+            Sender::Daemon
         } else {
-            let ids: Vec<Uuid> = std::iter::once(from_session)
-                .chain(recipients.iter().copied())
-                .collect();
-            let seats = self.facts.seats(&ids).await?;
-            withheld_recipients(Sender::Session(from_session), &seats, &recipients)
+            Sender::Session(from_session)
         };
+        let withheld = recipient_policy(self.facts.as_ref(), sender, &recipients).await?;
         if !withheld.is_empty() {
             if !fanout {
                 return Ok(SendResult {

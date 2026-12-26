@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use gobby_agents::messaging::admission::{RECIPIENT_REFUSED, REFUSAL, Sender, recipient_policy};
 use gobby_core::mcp::{
     LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer,
 };
@@ -12,10 +13,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::agent_tools::MailboxFacts;
 use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
-use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, TerminalToolEffects};
+use crate::state_services::terminal_effects::{TargetGate, TerminalToolEffects};
 use gobby_core::session_ref;
 
 mod caller_scope;
@@ -455,7 +457,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
     ) -> Value {
         let reference = &args.session_id;
         let keys = args.keys.as_str();
-        // Only a verified caller with a dispatch session reaches the worker.
+        // Only a verified caller with a dispatch session reaches terminal effects.
         let (Some(caller), Some(sender)) = (&ctx.caller, ctx.session_id.as_deref()) else {
             return refused(
                 "send_keys_caller_required",
@@ -479,13 +481,22 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             );
         }
         if wake {
-            match self.effects.recipient_policy(sender, &target.id).await {
-                Ok(RecipientPolicy::RecipientPolicy { withheld }) => {
-                    if withheld.contains(&target.id) {
-                        return refused("message_recipient_not_allowed", RECIPIENT_REFUSAL);
-                    }
+            let (Ok(sender_id), Ok(recipient)) =
+                (Uuid::parse_str(sender), Uuid::parse_str(&target.id))
+            else {
+                return unconfirmed();
+            };
+            let sender = if matches!(caller, ToolCaller::DaemonOwned { .. }) {
+                Sender::Daemon
+            } else {
+                Sender::Session(sender_id)
+            };
+            let facts = MailboxFacts(Arc::clone(&self.pool));
+            match recipient_policy(&facts, sender, &[recipient]).await {
+                Ok(withheld) if withheld.contains(&recipient) => {
+                    return refused(RECIPIENT_REFUSED, REFUSAL);
                 }
-                // A failed policy read is a D84 divergence: Python's read cannot fail here.
+                Ok(_) => {}
                 Err(_) => return unconfirmed(),
             }
         }
@@ -800,11 +811,6 @@ fn named_key(key: &str) -> bool {
             | "kpenter"
     )
 }
-
-/// team_communications.py `REFUSAL`.
-const RECIPIENT_REFUSAL: &str = "The recipient definition does not admit this sender's \
-    capabilities. Report to the report_to session named in your launch prompt, or through \
-    your report route. Use gobby-agents:send_message(target='session', target_id=<report route>).";
 
 /// The gate's refusal for a target with no live terminal (_terminal_send_keys_gate.py:38,
 /// :82-83, :352).

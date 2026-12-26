@@ -124,6 +124,12 @@ fn send_wake_refuses_a_sender_without_the_required_capability() -> Result<()> {
         response["error_code"], "message_recipient_not_allowed",
         "{response}"
     );
+    assert_eq!(
+        response["error"],
+        "The recipient definition does not admit this sender's capabilities. \
+         Report to the report_to session named in your launch prompt, or through your report \
+         route. Use gobby-agents:send_message(target='session', target_id=<report route>)."
+    );
     Ok(())
 }
 
