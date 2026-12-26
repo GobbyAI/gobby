@@ -25,6 +25,7 @@ mod context;
 mod delivery;
 mod events;
 mod hooks;
+mod permissions;
 pub mod ports;
 mod process;
 #[cfg(all(test, unix))]
@@ -33,11 +34,12 @@ mod tests;
 use delivery::Delivery;
 use hooks::{Staged, Turn};
 use ports::ClaudePort;
-use process::{Process, failure};
+use process::{Process, failure, permission_mode};
 
 /// Together they stay below the time the router gives an interrupt.
 const INTERRUPT_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
+const MODE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Stands in for `Host` where the daemon has no Claude port yet.
 pub(super) struct Unavailable;
@@ -246,8 +248,12 @@ impl Chat {
         callbacks: Callbacks,
     ) -> Result<TurnCompletion, TurnStreamError> {
         let _reading = self.reading.lock().await;
-        let mode = request.live_config.as_ref().map(|config| config.mode);
-        let process = self.ready(mode).await?;
+        // Never looser than the stored mode. An unsettled mode counts as plan mode.
+        let mode = callbacks
+            .permission_state(&request.request_id)
+            .map_or(ChatMode::Plan, |(mode, _)| mode);
+        let process = self.ready(Some(mode)).await?;
+        self.sync_mode(mode).await;
         let injected = request.injected_context.clone();
         let mut parts: Vec<String> = injected
             .into_iter()
@@ -260,6 +266,7 @@ impl Chat {
             parts: Mutex::new(parts),
             delivery: AsyncMutex::new(Delivery::new()),
             rests: AsyncMutex::default(),
+            decided: Mutex::default(),
             failed: Notify::new(),
         });
         self.state().turn = Some(turn.clone());
@@ -437,6 +444,33 @@ impl Chat {
         })
         .await;
         self.settle_interrupt(ended == Ok(true));
+    }
+
+    /// Tell the running CLI the chat's mode. The host judges every call itself, so a failure
+    /// only leaves the CLI behind until the next try.
+    async fn sync_mode(&self, mode: ChatMode) {
+        let Some(process) = self.state().process.clone() else {
+            return;
+        };
+        let wanted = permission_mode(mode);
+        let mut current = process.mode.lock().await;
+        if *current == Some(wanted) {
+            return;
+        }
+        let change = async {
+            let client = process.client.read().await;
+            client.set_permission_mode(wanted).await
+        };
+        // Unless the CLI confirms it, nobody knows whether it changed.
+        *current = None;
+        *current = matches!(timeout(MODE_LIMIT, change).await, Ok(Ok(()))).then_some(wanted);
+    }
+
+    async fn forget_mode(&self) {
+        let process = self.state().process.clone();
+        if let Some(process) = process {
+            *process.mode.lock().await = None;
+        }
     }
 
     async fn switch_model(&self, model: &str) {

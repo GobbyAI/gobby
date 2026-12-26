@@ -8,7 +8,7 @@ use gobby_core::acp::claude::{
 };
 use gobby_core::acp::{ClientError, SandboxOptions, SandboxRequest, SessionId};
 use serde_json::{Map, Value, json};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use super::ports::{ClaudePort, SandboxLists};
@@ -29,6 +29,8 @@ const HOOKS: [&str; 4] = [
 pub(super) struct Process {
     /// Only sending a prompt needs the write lock.
     pub client: RwLock<ClaudeClient>,
+    /// The CLI's permission mode. `None` when the CLI may have changed it by itself.
+    pub mode: Mutex<Option<&'static str>>,
     pub current_branch: Option<String>,
     pub worktree_path: Option<String>,
     // Dropped after the client, so the file never goes before its process.
@@ -136,6 +138,7 @@ impl Process {
             .map_err(|error| failure(&error))?;
         Ok(Self {
             client: RwLock::new(client),
+            mode: Mutex::new(Some(permission_mode(launch.permission_mode))),
             current_branch: inputs.current_branch,
             worktree_path: inputs.worktree_path,
             _prompt: prompt,
@@ -153,7 +156,7 @@ pub(super) fn failure(error: &ClientError) -> TurnStreamError {
 }
 
 /// Never a mode in which the CLI allows a tool without asking.
-fn permission_mode(mode: ChatMode) -> &'static str {
+pub(super) fn permission_mode(mode: ChatMode) -> &'static str {
     match mode {
         ChatMode::Plan => "plan",
         ChatMode::Normal | ChatMode::Bypass => "default",

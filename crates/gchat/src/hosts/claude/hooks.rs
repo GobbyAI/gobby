@@ -10,14 +10,14 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use super::Chat;
 use super::delivery::{Anchor, Delivery};
+use super::permissions::{Decided, Source, judge};
 use super::ports::StagedContext;
 use crate::build_compaction_context;
 use crate::hosts::state::Callbacks;
-use crate::turn_hooks::{ToolCall, ToolGate, ToolRefusal, ToolResult};
+use crate::turn_hooks::ToolResult;
 
-const TURN_OVER: &str = "This turn is over";
-const UNUSABLE_CALL: &str = "The tool call cannot be judged";
-const NOT_AVAILABLE: &str = "Tool permissions are not available";
+pub(super) const TURN_OVER: &str = "This turn is over";
+const NOT_AVAILABLE: &str = "The host serves no tools";
 const CONTEXT_FAILED: &str = "Session context is unavailable";
 
 /// What the callbacks of the running turn may use. It is gone when the turn ends.
@@ -30,6 +30,8 @@ pub(super) struct Turn {
     pub delivery: AsyncMutex<Delivery<Staged>>,
     /// Context that did not fit a subagent's answer, by agent. It goes with the turn.
     pub rests: AsyncMutex<HashMap<String, Vec<Value>>>,
+    /// Decisions a permission request can still take. They end with the turn.
+    pub decided: Mutex<Vec<Decided>>,
     /// Session context could not be read, which ends the turn.
     pub failed: Notify,
 }
@@ -58,14 +60,12 @@ pub(super) fn control(chat: Weak<Chat>) -> ClaudeControlCallback {
             match request {
                 ClaudeControlRequest::Hook(request) => Ok(hook(chat, &request["input"]).await),
                 ClaudeControlRequest::Permission(request) => {
-                    let reason = refuse(
-                        chat,
-                        &request["tool_name"],
-                        &request["input"],
-                        &request["tool_use_id"],
-                    )
-                    .await;
-                    Ok(json!({"behavior": "deny", "message": reason}))
+                    let input = &request["input"];
+                    let judged = judge(chat, Source::Request, &request, input).await;
+                    Ok(match judged {
+                        Ok(input) => json!({"behavior": "allow", "updatedInput": input}),
+                        Err(reason) => json!({"behavior": "deny", "message": reason}),
+                    })
                 }
                 ClaudeControlRequest::Mcp(_) => Err(CallbackError(NOT_AVAILABLE.into())),
             }
@@ -79,13 +79,22 @@ async fn hook(chat: Option<&Chat>, input: &Value) -> Value {
     }
     match input["hook_event_name"].as_str() {
         Some("PreToolUse") => {
-            let (name, arguments) = (&input["tool_name"], &input["tool_input"]);
-            let reason = refuse(chat, name, arguments, &input["tool_use_id"]).await;
-            json!({"hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": reason,
-            }})
+            let arguments = &input["tool_input"];
+            let mut output = json!({"hookEventName": "PreToolUse"});
+            match judge(chat, Source::Hook, input, arguments).await {
+                Ok(released) => {
+                    output["permissionDecision"] = "allow".into();
+                    // The CLI can run the call without a permission request.
+                    if released != *arguments {
+                        output["updatedInput"] = released;
+                    }
+                }
+                Err(reason) => {
+                    output["permissionDecision"] = "deny".into();
+                    output["permissionDecisionReason"] = reason.into();
+                }
+            }
+            json!({"hookSpecificOutput": output})
         }
         Some(name) => {
             let running = chat.and_then(|chat| Some((chat, chat.turn()?)));
@@ -103,35 +112,9 @@ async fn hook(chat: Option<&Chat>, input: &Value) -> Value {
     }
 }
 
-/// Judge one tool call and return why it may not run. No call may run yet.
-async fn refuse(chat: Option<&Chat>, name: &Value, input: &Value, id: &Value) -> String {
-    let Some(turn) = chat.and_then(Chat::turn) else {
-        return TURN_OVER.into();
-    };
-    let Some(name) = name.as_str().filter(|name| !name.is_empty()) else {
-        return UNUSABLE_CALL.into();
-    };
-    if !input.is_object() {
-        return UNUSABLE_CALL.into();
-    }
-    let Ok(hooks) = turn.callbacks.hooks(&turn.request_id) else {
-        return TURN_OVER.into();
-    };
-    let call = ToolCall {
-        name: name.into(),
-        input: input.clone(),
-        tool_use_id: id.as_str().map(Into::into),
-    };
-    match hooks.before_tool(call).await.gate {
-        ToolGate::Refuse(ToolRefusal::Hook(reason)) => reason,
-        ToolGate::Refuse(refusal) => refusal.to_string(),
-        ToolGate::Allow(_) | ToolGate::Ask(_) => NOT_AVAILABLE.into(),
-    }
-}
-
 /// The subagent a hook runs in, by its id or else by its transcript. Context given to a
 /// subagent never reaches the main agent.
-fn subagent(input: &Value) -> Option<&str> {
+pub(super) fn subagent(input: &Value) -> Option<&str> {
     let id = input["agent_id"].as_str().filter(|id| !id.is_empty());
     id.or_else(|| {
         input["transcript_path"].as_str().filter(|path| {
@@ -154,7 +137,7 @@ fn answer(name: &str, context: Option<String>) -> Value {
 }
 
 impl Chat {
-    fn turn(&self) -> Option<Arc<Turn>> {
+    pub(super) fn turn(&self) -> Option<Arc<Turn>> {
         self.state().turn.clone()
     }
 
