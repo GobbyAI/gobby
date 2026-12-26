@@ -1,6 +1,7 @@
 use serde_json::json;
 
-use super::{initialization, request, response};
+use super::{Initialization, initialization, request, response};
+use crate::turn_output::TurnStreamError;
 
 #[test]
 fn initialize_request_uses_the_factory_chat_envelope() {
@@ -58,9 +59,40 @@ fn initialize_only_accepts_a_correlated_session_result() {
         "id": "gobby-init-1",
         "result": {"sessionId": "sdk-42", "settings": {"modelId": "effective-model"}}
     });
-    assert_eq!(initialization(&frame, "gobby-init-2"), None);
+    assert_eq!(initialization(&frame, "gobby-init-2"), Ok(None));
     assert_eq!(
         initialization(&frame, "gobby-init-1"),
-        Some(("sdk-42", Some("effective-model")))
+        Ok(Some(Initialization {
+            session_id: "sdk-42",
+            model: Some("effective-model"),
+        }))
+    );
+}
+
+#[test]
+fn correlated_initialize_error_is_typed_and_never_starts_a_session() {
+    let frame = json!({
+        "jsonrpc": "2.0", "type": "response", "id":"gobby-init-1",
+        "factoryApiVersion": "1.0.0", "factoryProtocolVersion": "1.25.0",
+        "error": {"code":401, "message":"private fixture diagnostic"}
+    });
+    assert_eq!(initialization(&frame, "gobby-init-2"), Ok(None));
+    assert_eq!(
+        initialization(&frame, "gobby-init-1"),
+        Err(TurnStreamError::Auth)
+    );
+}
+
+#[test]
+fn correlated_initialize_result_without_session_id_is_an_error() {
+    let frame = json!({
+        "jsonrpc": "2.0", "type": "response", "id":"gobby-init-1",
+        "factoryApiVersion": "1.0.0", "factoryProtocolVersion": "1.25.0",
+        "result": {"settings": {"modelId": "effective-model"}}
+    });
+    assert_eq!(initialization(&frame, "gobby-init-2"), Ok(None));
+    assert_eq!(
+        initialization(&frame, "gobby-init-1"),
+        Err(TurnStreamError::Internal)
     );
 }
