@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use gobby_agents::coordination_wait::{WaitCondition, WaitRequest};
 use gobby_agents::messaging::{Message, WakeDispatcher, WakeOutcome};
 use gobby_core::domain_error::DomainError;
 use gobby_core::route_family::BoxFut;
@@ -35,14 +36,16 @@ impl WakeDispatcher for Wakes {
     }
 }
 
-async fn register(registry: &ToolRegistry, key: &str) -> Value {
-    call(
-        registry,
-        WAIT,
-        caller(WAITER),
-        json!({"owner_session": OWNER, "coordination_key": key}),
-    )
-    .await
+async fn register(pool: &Pool, key: &str) -> Result<String> {
+    Ok(CoordinationWaits(pool)
+        .register(WaitRequest {
+            waiter: WAITER,
+            owner: OWNER,
+            condition: WaitCondition::Key(key),
+            timeout_seconds: 900.0,
+        })
+        .await?
+        .id)
 }
 
 async fn wait_for_delivery(pool: &Pool, id: &str) -> Result<()> {
@@ -85,22 +88,19 @@ async fn stored(pool: &Pool, id: &str) -> Result<(String, bool, i64)> {
 #[test]
 fn shutdown_then_restart_recovers_backlog_once() -> Result<()> {
     fixture(async |pool| {
-        let registry = registry(Arc::clone(&pool), true)?;
         let wakes = Arc::new(Wakes::default());
         let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, wakes.clone())?;
-        let first = register(&registry, "first").await;
+        let first = register(&pool, "first").await?;
         deliver_message(&pool, OWNER, WAITER, Some("first")).await?;
-        wait_for_delivery(&pool, wait_id(&first)).await?;
+        wait_for_delivery(&pool, &first).await?;
         worker.shutdown().await?;
 
-        let second = register(&registry, "second").await;
-        let second = wait_id(&second);
+        let second = register(&pool, "second").await?;
         deliver_message(&pool, OWNER, WAITER, Some("second")).await?;
-        assert_eq!(stored(&pool, second).await?, ("released".into(), false, 0));
+        assert_eq!(stored(&pool, &second).await?, ("released".into(), false, 0));
 
         let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, wakes.clone())?;
-        let expired = register(&registry, "expired").await;
-        let expired = wait_id(&expired);
+        let expired = register(&pool, "expired").await?;
         pool.get()
             .await?
             .execute(
@@ -111,15 +111,15 @@ fn shutdown_then_restart_recovers_backlog_once() -> Result<()> {
             .await?;
         worker.shutdown().await?;
         let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, wakes.clone())?;
-        wait_for_delivery(&pool, second).await?;
-        wait_for_delivery(&pool, expired).await?;
+        wait_for_delivery(&pool, &second).await?;
+        wait_for_delivery(&pool, &expired).await?;
         worker.shutdown().await?;
         assert_eq!(
-            stored(&pool, wait_id(&first)).await?,
+            stored(&pool, &first).await?,
             ("released".into(), true, 1)
         );
-        assert_eq!(stored(&pool, second).await?, ("released".into(), true, 1));
-        assert_eq!(stored(&pool, expired).await?, ("timeout".into(), true, 1));
+        assert_eq!(stored(&pool, &second).await?, ("released".into(), true, 1));
+        assert_eq!(stored(&pool, &expired).await?, ("timeout".into(), true, 1));
         assert_eq!(wakes.0.lock().expect("wakes").len(), 3);
         Ok(())
     })
@@ -129,14 +129,12 @@ fn shutdown_then_restart_recovers_backlog_once() -> Result<()> {
 fn lost_lease_stops_worker_before_completion_writes_or_wake() -> Result<()> {
     for revoked in [false, true] {
         fixture(async |pool| {
-            let registry = registry(Arc::clone(&pool), true)?;
             let wakes = Arc::new(Wakes::default());
             let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, wakes.clone())?;
-            let first = register(&registry, "barrier").await;
+            let first = register(&pool, "barrier").await?;
             deliver_message(&pool, OWNER, WAITER, Some("barrier")).await?;
-            wait_for_delivery(&pool, wait_id(&first)).await?;
-            let pending = register(&registry, "fenced").await;
-            let pending = wait_id(&pending);
+            wait_for_delivery(&pool, &first).await?;
+            let pending = register(&pool, "fenced").await?;
             if revoked {
                 pool.revoke_fence();
             } else {
@@ -148,7 +146,7 @@ fn lost_lease_stops_worker_before_completion_writes_or_wake() -> Result<()> {
             }
             deliver_message(&pool, OWNER, WAITER, Some("fenced")).await?;
             tokio::time::timeout(LIMIT, worker.join()).await??;
-            assert_eq!(stored(&pool, pending).await?, ("released".into(), false, 0));
+            assert_eq!(stored(&pool, &pending).await?, ("released".into(), false, 0));
             assert_eq!(wakes.0.lock().expect("wakes").len(), 1);
             Ok(())
         })?;
