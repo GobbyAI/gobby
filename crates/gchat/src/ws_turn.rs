@@ -524,9 +524,7 @@ impl ChatRuntime {
             state.provider_modes.remove(&id);
         }
         if launched {
-            state
-                .connections
-                .retain(|_, binding| binding.conversation_id != id);
+            state.revoke_turn_delivery(&id);
         }
         state.conversations.insert(
             id.clone(),

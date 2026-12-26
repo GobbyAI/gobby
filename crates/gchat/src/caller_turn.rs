@@ -242,9 +242,7 @@ impl ChatRuntime {
         state.conversations.remove(conversation_id);
         state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);
-        state
-            .connections
-            .retain(|_, binding| binding.conversation_id != conversation_id);
+        state.revoke_turn_delivery(conversation_id);
         Ok(())
     }
 }

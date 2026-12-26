@@ -67,6 +67,15 @@ pub(crate) struct ChatState {
 }
 
 impl ChatState {
+    pub(crate) fn revoke_turn_delivery(&mut self, conversation_id: &str) {
+        for binding in self.connections.values_mut() {
+            if binding.conversation_id == conversation_id {
+                // Keep the socket bound while its next heartbeat reauthorizes turn output.
+                binding.delivery = None;
+            }
+        }
+    }
+
     pub(crate) fn effective_mode(&self, conversation: &str, ceiling: ChatMode) -> ChatMode {
         self.provider_modes
             .get(conversation)
