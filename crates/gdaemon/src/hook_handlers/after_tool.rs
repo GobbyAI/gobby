@@ -206,16 +206,20 @@ async fn settle(
     let pending = flag(&event.data, "_verification_pending");
 
     let (job_tree, shell_recorded) = if bash {
-        let tree = ports.receipt_job_tree(event, session_id).await?;
-        let recorded = ports
-            .record_worktree_shell_writes(event, session_id, tree.as_deref())
-            .await
-            .is_ok();
+        // Without its job tree the call's writes stay unsettled: its receipt is kept.
+        let tree = ports.receipt_job_tree(event, session_id).await;
+        let recorded = match &tree {
+            Ok(tree) => ports
+                .record_worktree_shell_writes(event, session_id, tree.as_deref())
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
         // edit_attribution.py:268-269: the session id alone, never the error, command or paths.
         if !recorded {
             tracing::warn!(session_id, "Failed to attribute worktree shell writes");
         }
-        (tree, recorded)
+        (tree.unwrap_or_default(), recorded)
     } else {
         (None, false)
     };
@@ -240,17 +244,19 @@ async fn settle(
         ports.release_worktree_edit_calls(event, session_id).await?;
     }
 
+    // A failed deferral still fails the hook, but only after the finished call is completed.
+    let mut deferred = Ok(());
     if bash && let Some(execution_id) = execution_id(event) {
         match background_receipt(&Value::Object(event.data.clone())) {
             Some(receipt) => {
-                ports
+                deferred = ports
                     .defer_git_operation_call(
                         session_id,
                         &execution_id,
                         &receipt,
                         job_tree.as_deref(),
                     )
-                    .await?;
+                    .await;
             }
             None if !pending => logged(
                 "finish git operation",
@@ -261,7 +267,8 @@ async fn settle(
             None => {}
         }
     }
-    ports.complete_task_bindings(event, session_id).await
+    ports.complete_task_bindings(event, session_id).await?;
+    deferred
 }
 
 /// `tool_execution_id` (`events.py:193`): the wrapped verification id, else the request id.

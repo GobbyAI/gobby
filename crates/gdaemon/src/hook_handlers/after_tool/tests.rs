@@ -387,6 +387,7 @@ async fn guarded_step_failures_continue_the_body() {
     for step in [
         "track",
         "handoff",
+        "job_tree",
         "shell_writes",
         "file_mutation",
         "adopt",
@@ -397,8 +398,11 @@ async fn guarded_step_failures_continue_the_body() {
 
         assert_plain_allow(response);
         let mut expected = BASH_ORDER.to_vec();
-        if step == "shell_writes" {
+        if matches!(step, "job_tree" | "shell_writes") {
             expected.retain(|call| *call != "adopt Some(\"fixture-tree\")");
+        }
+        if step == "job_tree" {
+            expected.retain(|call| *call != "shell_writes Some(\"fixture-tree\")");
         }
         assert_eq!(ports.calls(), expected, "{step}");
     }
@@ -406,7 +410,7 @@ async fn guarded_step_failures_continue_the_body() {
 
 #[tokio::test]
 async fn unguarded_step_failures_end_the_body() {
-    for (step, last) in [("normalize", 4), ("job_tree", 5), ("bindings", 10)] {
+    for (step, last) in [("normalize", 4), ("bindings", 10)] {
         let ports = Recorder::shell().failing(step);
         let response = after_tool(&mut bash_event(), &ports).await;
 
@@ -437,6 +441,7 @@ impl io::Write for LogOutput {
 #[tokio::test]
 async fn shell_write_failures_log_one_fixed_line_without_the_error() {
     for (step, text) in [
+        ("job_tree", "Failed to attribute worktree shell writes"),
         ("shell_writes", "Failed to attribute worktree shell writes"),
         ("adopt", "Failed to adopt shell writes to claimed tasks"),
     ] {
@@ -482,7 +487,7 @@ async fn failed_edit_call_release_ends_the_body() {
 }
 
 #[tokio::test]
-async fn failed_git_operation_deferral_ends_the_body() {
+async fn failed_git_operation_deferral_fails_the_hook_after_the_completion() {
     let ports = Recorder::shell().failing("defer_git");
     let response = after_tool(&mut receipt_event(), &ports).await;
 
@@ -493,9 +498,11 @@ async fn failed_git_operation_deferral_ends_the_body() {
         }),
     );
     let calls = ports.calls();
-    assert!(
-        calls
-            .last()
-            .is_some_and(|call| call.starts_with("defer_git "))
+    assert_eq!(
+        calls[calls.len() - 2..],
+        [
+            "defer_git fixture-execution Some(\"fixture-job\") Some(\"fixture-tree\")",
+            "bindings fixture-platform-session",
+        ],
     );
 }

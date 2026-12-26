@@ -1,11 +1,22 @@
-//! #27453: a shell scan that uses up its settlement cutoff must not leave the call open.
+//! #27453: a shell settlement that uses up its cutoff must not leave the call open.
 
 use super::*;
 use crate::hook_handlers::after_tool::after_tool;
 
-/// Runs the after-tool handler of [`SHELL_CALL`]. With `held`, another transaction keeps the
-/// checkout's shell lock until the handler returns, so the scan runs into its cutoff.
-fn settled_call(held: bool) -> anyhow::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Settlement {
+    Finishes,
+    /// Another transaction keeps the checkout's shell lock until the handler returns, so the
+    /// scan runs into its cutoff.
+    ScanCut,
+    /// The cutoff has passed before the job tree is read.
+    JobTreeCut,
+    /// The delivery's owner no longer matches its session.
+    Refused,
+}
+
+/// Runs the after-tool handler of [`SHELL_CALL`].
+fn settled_call(settlement: Settlement) -> anyhow::Result<()> {
     let (checkout, root) = shell_checkout()?;
     let key = format!("codex:{SHELL_CALL}");
     let seeded = json!({
@@ -24,7 +35,7 @@ fn settled_call(held: bool) -> anyhow::Result<()> {
         ).await?;
         std::fs::write(checkout.path().join("edited.txt"), "original shell edit\n")?;
         let holder = client.build_transaction().start().await?;
-        if held {
+        if settlement == Settlement::ScanCut {
             ShellWait::Checkout.hold(&holder, &root).await?;
         }
         let mut event = tool_event(
@@ -34,14 +45,27 @@ fn settled_call(held: bool) -> anyhow::Result<()> {
         event
             .metadata
             .insert("_platform_session_id".into(), json!(SESSION.to_string()));
+        let binding = WakeBinding {
+            external_id: if settlement == Settlement::Refused {
+                "another-conversation"
+            } else {
+                EXTERNAL
+            },
+            ..owner()
+        };
         let spare = Duration::from_secs(30);
-        let cutoff = Instant::now() + if held { SHELL_TEST_CUTOFF } else { spare };
+        let cutoff = Instant::now()
+            + match settlement {
+                Settlement::Finishes | Settlement::Refused => spare,
+                Settlement::ScanCut => SHELL_TEST_CUTOFF,
+                Settlement::JobTreeCut => Duration::ZERO,
+            };
         let deadline = cutoff + spare;
         let turns = RecordedTurns::default();
         let outcome = with_tools_at(
             pool,
             &turns,
-            Some(owner()),
+            Some(binding),
             Some(SHELL_CALL),
             (deadline, Some(cutoff)),
             LaneShellLedger,
@@ -56,31 +80,43 @@ fn settled_call(held: bool) -> anyhow::Result<()> {
         let after = variables(pool).await?;
         assert_eq!(
             after["worktree_shell_calls"][SHELL_CALL].is_object(),
-            held,
-            "the scan must be cut exactly when its lock is held: {after}"
+            settlement != Settlement::Finishes,
+            "only a finished settlement drops its receipt: {after}"
         );
-        assert_eq!(now >= cutoff, held, "the scan's cutoff");
+        assert_eq!(
+            now >= cutoff,
+            matches!(settlement, Settlement::ScanCut | Settlement::JobTreeCut),
+            "the settlement's cutoff"
+        );
+        let refused = settlement == Settlement::Refused;
         assert_eq!(
             (
-                outcome.is_ok(),
+                outcome.is_err(),
                 &after["task_tool_bindings"][&key]["pending"]
             ),
-            (true, &json!(false)),
-            "the finished call stays open: {outcome:?}"
+            (refused, &json!(refused)),
+            "only a refused owner leaves the call open: {outcome:?}"
         );
         Ok(())
     })
 }
 
-/// Control, passes on RED.
 #[test]
 fn a_shell_call_whose_scan_finishes_is_completed() -> anyhow::Result<()> {
-    settled_call(false)
+    settled_call(Settlement::Finishes)
 }
 
-/// FAIL at RED: the completion starts with the cutoff that the scan has used up, so the hook
-/// fails and the call stays open, although the delivery has time left.
 #[test]
 fn a_shell_call_whose_scan_is_cut_is_still_completed() -> anyhow::Result<()> {
-    settled_call(true)
+    settled_call(Settlement::ScanCut)
+}
+
+#[test]
+fn a_shell_call_whose_job_tree_is_cut_is_still_completed() -> anyhow::Result<()> {
+    settled_call(Settlement::JobTreeCut)
+}
+
+#[test]
+fn a_refused_owner_completes_no_shell_call() -> anyhow::Result<()> {
+    settled_call(Settlement::Refused)
 }
