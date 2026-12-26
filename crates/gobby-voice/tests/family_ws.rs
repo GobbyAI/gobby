@@ -19,6 +19,7 @@ use gobby_voice::VOICE;
 use gobby_voice::VoiceFamily;
 use gobby_voice::attached::AttachedSpeech;
 use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerWire};
+use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
 use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWsHost, VoiceWsHostPort};
 use serde_json::{Map, Value, json};
 
@@ -301,6 +302,71 @@ async fn voice_ws_shares_the_lane_attached_speech() {
         !speech.is_voice_mode("session"),
         "the detach releases the inserted AttachedSpeech"
     );
+}
+
+#[derive(Default)]
+struct RecordingStt(Mutex<Vec<(Vec<u8>, String)>>);
+
+impl SttEngine for RecordingStt {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        request: TranscribeRequest<'a>,
+    ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .push((request.audio.to_vec(), request.mime_type.to_owned()));
+            Ok(Transcription {
+                text: "Fixture transcript.".into(),
+                segments: Vec::new(),
+                language: None,
+                task: request.task,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn registered_voice_audio_uses_the_context_engine() {
+    let host = Arc::new(Host::default());
+    let speech = speech();
+    let engine = Arc::new(RecordingStt::default());
+    let mut services = extensions(Some(&host), Some(&speech));
+    services.insert(engine.clone() as Arc<dyn SttEngine>);
+    let voice = ports(&context(services));
+    let socket = Arc::new(Socket::default());
+    voice
+        .claims
+        .expect("Voice registers its claim port")
+        .handle(
+            &connection(browser(), &socket),
+            "voice_audio",
+            json!({
+                "conversation_id": "conversation",
+                "audio_data": "YQ==",
+                "mime_type": "audio/ogg",
+                "request_id": "fixture-request"
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *engine.0.lock().unwrap(),
+        [(b"a".to_vec(), "audio/ogg".to_owned())]
+    );
+    let sent = socket.0.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["status"], "transcribing");
+    assert_eq!(sent[1]["type"], "voice_transcription");
+    assert_eq!(sent[1]["text"], "Fixture transcript.");
+    assert_eq!(sent[1]["request_id"], "fixture-request");
+    assert_eq!(host.events().last(), Some(&"submit"));
 }
 
 #[tokio::test]

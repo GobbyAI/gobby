@@ -275,10 +275,18 @@ async fn voice_http_fixture(
     epoch: ConfigEpoch,
     configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
 ) -> StatusFixture {
+    voice_http_fixture_with_services(snapshot, epoch, Extensions::new(), configure).await
+}
+
+async fn voice_http_fixture_with_services(
+    snapshot: Option<VoiceStatusSnapshot>,
+    epoch: ConfigEpoch,
+    mut extensions: Extensions,
+    configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
+) -> StatusFixture {
     let home = tempfile::tempdir().expect("voice fixture home");
     let families = voice_families();
     let routes = native_routes();
-    let mut extensions = Extensions::new();
     extensions.insert(GrantTable::build(&families, &[]).expect("fixture grant table"));
     let grants: Arc<dyn GrantService> = Arc::new(StatusGrants);
     extensions.insert(grants);

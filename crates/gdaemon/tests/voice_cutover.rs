@@ -21,6 +21,7 @@ use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use gobby_voice::VoiceSttProbe;
 use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerStreams, ListenerWire};
+use gobby_voice::stt::SttEngine;
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -188,6 +189,26 @@ fn dormant_voice_has_no_effects() {
         ctx.extension::<VoiceSttProbe>().is_some(),
         "Native Voice binds the dormant service"
     );
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn native_voice_composition_binds_one_lazy_engine() {
+    let root = tempfile::tempdir().unwrap();
+    place_ffmpeg_sentinel(root.path());
+    for mode in [RunMode::Hub, RunMode::Standalone] {
+        let native = context(mode, RouteBackend::Native, root.path());
+        let http = native
+            .extension::<Arc<dyn SttEngine>>()
+            .expect("native voice must bind the shared STT engine");
+        let websocket = native.extension::<Arc<dyn SttEngine>>().unwrap();
+        assert!(Arc::ptr_eq(http.as_ref(), websocket.as_ref()));
+        assert!(http.is_available());
+        let proxy = context(mode, RouteBackend::Proxy, root.path());
+        assert!(proxy.extension::<Arc<dyn SttEngine>>().is_none());
+    }
+    assert!(!root.path().join("unused-home").exists());
+    assert!(!root.path().join("ffmpeg-ran").exists());
 }
 
 #[test]

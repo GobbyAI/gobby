@@ -92,6 +92,32 @@ async fn first_decoded_request_initializes_once() -> io::Result<()> {
 }
 
 #[tokio::test]
+async fn concurrent_first_requests_share_the_verified_model() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    let engine = fixture::<Vec<u8>>(&cache);
+    let loads = Arc::new(AtomicUsize::new(0));
+    let load = |loads: Arc<AtomicUsize>| {
+        move |mut model: File, _: File, control: WhisperLoadControl| {
+            control.check()?;
+            loads.fetch_add(1, Ordering::Relaxed);
+            let mut bytes = Vec::new();
+            model.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+    };
+    let deadline = fixture_deadline();
+    let (first, second) = tokio::join!(
+        engine.initialize(deadline, load(loads.clone())),
+        engine.initialize(deadline, load(loads.clone())),
+    );
+    let (first, second) = (first?, second?);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.as_slice(), b"abc");
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_or_corrupt_artifacts_never_reach_loader() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let cache = root.path().join("cache");

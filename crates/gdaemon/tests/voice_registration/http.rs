@@ -10,7 +10,7 @@ use axum::http::header::{CONTENT_TYPE, HeaderValue, LOCATION};
 use axum::http::{Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use gobby_core::admission::AgentClaims;
-use gobby_core::family::ConfigEpoch;
+use gobby_core::family::{ConfigEpoch, Extensions};
 use gobby_core::grant::AiCapability;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
@@ -18,13 +18,14 @@ use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
 use gobby_daemon::front_door::health::SERVED_BY_HEADER;
+use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription, TranscriptionTask};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use super::{
     REFERENCE_TEXT, STATUS_MACHINE, STATUS_PATH, STATUS_PROJECT, StatusFixture, bound_status,
-    listen, status_grant, status_json, voice_http_fixture,
+    listen, status_grant, status_json, voice_http_fixture, voice_http_fixture_with_services,
 };
 
 const TRANSCRIBE: &str = "/api/voice/transcribe";
@@ -274,6 +275,52 @@ async fn bounded_upload_and_fastapi_envelopes() {
     assert!(matches!(calls.try_recv(), Err(TryRecvError::Empty)));
     assert_eq!(accepted.requests.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(refused.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn native_http_transcribes_with_the_context_engine() {
+    struct FixtureStt;
+
+    impl SttEngine for FixtureStt {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn transcribe<'a>(
+            &'a self,
+            request: TranscribeRequest<'a>,
+        ) -> BoxFut<'a, Result<Transcription, SttError>> {
+            Box::pin(async move {
+                assert_eq!(request.audio, b"fixture audio");
+                assert_eq!(request.language, Some("fr"));
+                assert_eq!(request.task, TranscriptionTask::Transcribe);
+                Ok(Transcription {
+                    text: "Fixture transcript.".into(),
+                    language: Some("fr".into()),
+                    segments: Vec::new(),
+                    task: request.task,
+                })
+            })
+        }
+    }
+
+    let mut services = Extensions::new();
+    services.insert(Arc::new(FixtureStt) as Arc<dyn SttEngine>);
+    let epoch = active_config(json!({"voice.enabled": true, "voice.stt_enabled": true}));
+    let fixture = voice_http_fixture_with_services(None, epoch, services, |state| state).await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let reply = submit_audio(
+        &fixture,
+        &grant,
+        Some(b"fixture audio"),
+        &[("provider", "whisper"), ("language", "fr")],
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let result = status_json(reply).await;
+    assert_eq!(result["text"], "Fixture transcript.");
+    assert_eq!(result["provider"], "whisper");
+    assert_eq!(result["model"], "base");
 }
 
 #[tokio::test]
