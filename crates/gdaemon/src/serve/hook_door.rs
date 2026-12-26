@@ -9,16 +9,19 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gobby_agents::attention::AttentionStore;
 use gobby_agents::host::SharedAttentionHost;
-use gobby_agents::messaging::wake::LiveWakeDispatcher;
+use gobby_agents::messaging::WakeDispatcher;
+use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT, WakeRequest};
 use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
 use gobby_core::recovery_step::RecoveryRegistry;
+use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::processor::Processor;
 use gobby_sessions::transcript_service::TranscriptHost;
-use gobby_sessions::{StatusWorker, status_sink};
+use gobby_sessions::{StatusWorker, status_sink, status_sink_from};
 use gobby_terminals::write_api::Route;
 use gobby_terminals::ws::TerminalHandle;
 use tokio::runtime::Handle;
@@ -39,6 +42,7 @@ use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::native_seat_repair::SystemProbe;
 use crate::run_terminal::GtermRunHost;
+use crate::wake_host::replay::{self, Dispatch, WakeReplay};
 use crate::wake_host::{
     ComposerFeed, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
     TerminalHandles, TranscriptTurn, focus_observer,
@@ -60,6 +64,7 @@ pub(super) struct ServedDoor {
     door: Option<HookDoor>,
     drain: Option<Arc<HubInboxDrain>>,
     processor: Option<Arc<Processor>>,
+    replay: Option<Arc<WakeReplay>>,
     /// Rebuilt by the drop for its one spawned shutdown.
     dropped: bool,
 }
@@ -72,15 +77,18 @@ impl Drop for ServedDoor {
         if self.dropped {
             return;
         }
-        let Some(door) = self.door.take() else {
+        let door = self.door.take();
+        let replay = self.replay.take();
+        if door.is_none() && replay.is_none() && self.processor.is_none() {
             return;
-        };
+        }
         let drain = self.drain.take();
         if let Ok(runtime) = Handle::try_current() {
             runtime.spawn(shutdown(Some(ServedDoor {
-                door: Some(door),
+                door,
                 drain,
                 processor: self.processor.take(),
+                replay,
                 dropped: true,
             })));
         }
@@ -117,18 +125,21 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
         }
         return;
     };
-    let handles = lane_handles(ctx, parts, &inputs);
+    let mut handles = lane_handles(ctx, parts, &inputs);
     let mut composer_feed = None;
+    let mut replay = None;
     let wake_host = Arc::new_cyclic(|host| {
         let terminal = handles
             .as_ref()
             .and_then(|handles| terminal_handles(ctx, handles, host.clone(), &mut composer_feed));
-        NativeAttentionHost::new(
-            Arc::clone(&inputs.pool),
-            inputs.hub,
-            terminal,
-            status_sink(ctx),
-        )
+        let sink = match bind_wake_replay(ctx, parts, &inputs, host.clone(), handles.as_mut()) {
+            Some((coordinator, worker)) => {
+                replay = Some(coordinator);
+                status_sink_from(ctx.publisher(), Some(worker), ctx.extension())
+            }
+            None => status_sink(ctx),
+        };
+        NativeAttentionHost::new(Arc::clone(&inputs.pool), inputs.hub, terminal, sink)
     });
     let door = hook_extensions_with_backend(inputs, &mut parts.extensions, backend).await;
     parts.extensions.insert_shared(Arc::clone(&wake_host));
@@ -137,9 +148,10 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
         parts.extensions.insert(feed);
     }
     let mut lane_drain = None;
-    let served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
+    let mut served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
         lane_drain = drain;
     });
+    served.replay = replay;
     let hold_open_interactions = interactions(ctx, parts).await;
     if let Some(handles) = handles {
         parts
@@ -168,6 +180,66 @@ async fn publish_door(mut served: ServedDoor, parts: &mut ContextParts, native: 
     parts
         .extensions
         .insert(HookDoorHandoff(Mutex::new(Some(served))));
+}
+
+fn bind_wake_replay(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    inputs: &HookExtensionInputs,
+    host: Weak<NativeAttentionHost>,
+    handles: Option<&mut LaneHandles>,
+) -> Option<(Arc<WakeReplay>, Arc<StatusWorker>)> {
+    if !replay::owner_cut(ctx) {
+        return None;
+    }
+    let registry = parts.extensions.get::<RecoveryRegistry>()?;
+    let dispatcher = handles
+        .as_ref()
+        .map(|handles| Arc::clone(&handles.wake))
+        .unwrap_or_default();
+    let dispatch: Arc<Dispatch> = Arc::new(move |session| -> BoxFut<'static, _> {
+        let host = host.clone();
+        let dispatcher = Arc::clone(&dispatcher);
+        Box::pin(async move {
+            let host = host.upgrade().ok_or_else(|| {
+                DomainError::internal(std::io::Error::other("attention host has stopped"))
+            })?;
+            dispatcher
+                .dispatch(
+                    host.as_ref(),
+                    &NativeWebChatWake,
+                    WakeRequest {
+                        session,
+                        prompt: WAKE_PROMPT,
+                        require_unread: true,
+                        bypass_debounce: false,
+                        expected_terminal: None,
+                    },
+                )
+                .await
+        })
+    });
+    let replay = Arc::new(WakeReplay::new(
+        Arc::clone(&inputs.pool),
+        inputs.hub,
+        dispatch,
+    ));
+    if let Err(error) = replay.register(&registry) {
+        tracing::warn!(target: TARGET, ?error, "native wake replay registration refused");
+        return None;
+    }
+    let downstream = ctx
+        .extension::<StatusWorker>()
+        .unwrap_or_else(|| Arc::new(StatusWorker(Arc::new(|_, _| {}))));
+    let worker = replay.subscribe(downstream);
+    if let Some(handles) = handles {
+        handles.status = Arc::clone(&worker);
+    }
+    parts.extensions.insert_shared(Arc::clone(&worker));
+    parts.extensions.insert_shared(Arc::clone(&replay));
+    let wakes: Arc<dyn WakeDispatcher> = replay.clone();
+    parts.extensions.insert(wakes);
+    Some((replay, worker))
 }
 
 fn bind_drain_consumers(
@@ -202,6 +274,7 @@ fn bind_drain_consumers(
         door: Some(door),
         drain,
         processor: None,
+        replay: None,
         dropped: false,
     }
 }
@@ -428,6 +501,11 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
     let Some(mut served) = served else {
         return;
     };
+    if let Some(replay) = served.replay.take()
+        && let Err(error) = replay.close().await
+    {
+        tracing::error!(target: TARGET, %error, "wake replay did not stop");
+    }
     let drain = served.drain.take();
     if let Some(door) = served.door.take() {
         let counts = door.shutdown_audit(AUDIT_DRAIN_BOUND).await;
