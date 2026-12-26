@@ -566,6 +566,7 @@ struct Parts<D = Recorder> {
     activation: bool,
     /// The workspace reader serve inserts, which pane label announcements publish through.
     workspaces: Option<WorkspaceRead>,
+    edit_trigger: Option<Arc<gobby_codeindex::jobs::trigger::EditTrigger>>,
     /// The stop control the lanes read; `None` keeps one with no stop reserved.
     stop: Option<StopControl>,
     /// The attention store the lanes write; `None` keeps one that publishes nowhere.
@@ -606,6 +607,7 @@ impl<D> Parts<D> {
             status: None,
             activation: false,
             workspaces: None,
+            edit_trigger: None,
             stop: None,
             attention: None,
             completion: None,
@@ -638,6 +640,9 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
     let summarizes = model.is_some();
     if let Some(model) = model {
         extensions.insert(model);
+    }
+    if let Some(trigger) = parts.edit_trigger {
+        extensions.insert_shared(trigger);
     }
     let (config_publisher, config) = config_channel(parts.config);
     // Serve hands the door its lane handles only over the hub pool and the transcript host.
@@ -3784,9 +3789,9 @@ fn droid_tool_deny() -> Value {
     })
 }
 
-/// One warning names the delivery's keys, sorted, and none of its values (droid.py:131-138).
+/// One warning reports the count of delivery keys without logging any keys or values.
 #[test]
-fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Result<()> {
+fn a_droid_session_start_without_a_session_id_warns_with_key_count_only() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let binding = binding(&hub, Parts::with(&Recorder::new(allow)));
     let mut unnamed = Delivery::claude(
@@ -3823,10 +3828,17 @@ fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Res
     };
     assert!(line.contains("WARN"), "{line}");
     assert!(
-        line.contains(r#"input_data_keys=["cwd", "machine_id", "source"]"#),
+        line.ends_with("Droid SessionStart missing session id input_key_count=3"),
         "{line}"
     );
-    for value in ["synthetic-value", HUB, hub.project_dir.as_str()] {
+    for value in [
+        "cwd",
+        "machine_id",
+        "source",
+        "synthetic-value",
+        HUB,
+        hub.project_dir.as_str(),
+    ] {
         assert!(!line.contains(value), "{line}");
     }
     Ok(())
@@ -4826,6 +4838,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         status: None,
         activation: false,
         workspaces: None,
+        edit_trigger: None,
         stop: None,
         attention: None,
         completion: None,

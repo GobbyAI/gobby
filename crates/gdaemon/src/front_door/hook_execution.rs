@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gobby_core::admission::AgentClaims;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
@@ -36,7 +36,9 @@ use gobby_ingress::pipeline::ordering::HookManager;
 use gobby_ingress::pipeline::receipt::{ReceiptPreparation, UnboundReceiptPreparation};
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::processor::Processor;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_terminals::WorkspaceRead;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
@@ -93,6 +95,32 @@ struct DoorLanes {
     manager: HookManager,
 }
 
+fn build_lanes(handles: &LaneHandles, labels: Option<Arc<WorkspaceRead>>) -> Lanes {
+    Lanes::build(handles.clone(), None).announcing_labels(labels)
+}
+
+/// Registers the door's lanes during serve startup when native processor ownership is selected.
+pub(crate) fn registered_processor(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+) -> Result<Arc<Processor>, &'static str> {
+    if extensions.get::<Lanes>().is_none() {
+        let handles = extensions
+            .get::<LaneHandles>()
+            .ok_or("missing processor ports")?;
+        let lanes = build_lanes(&handles, extensions.get());
+        extensions.insert(lanes);
+    }
+    let lanes = extensions.get::<Lanes>().ok_or("missing processor lanes")?;
+    if !Arc::ptr_eq(pool, &lanes.handles().pool) {
+        return Err("processor lanes use a different serve pool");
+    }
+    lanes
+        .processor()
+        .cloned()
+        .ok_or("missing registered processor")
+}
+
 fn merge_rendered_mail_effects(staged: &StagedEffects, mail: &StagedEffects) -> StagedEffects {
     let mut merged = staged.merge(mail);
     if let Some(mail_ids) = mail.grok_context_ids.as_ref().and_then(Value::as_array) {
@@ -124,6 +152,12 @@ impl HookExecution {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn shares_lanes(&self, lanes: &Arc<Lanes>) -> bool {
+        self.door()
+            .is_some_and(|door| Arc::ptr_eq(&door.lanes, lanes))
+    }
+
     /// The door's lanes, built by the first delivery that finds serve's handles.
     fn door(&self) -> Option<&DoorLanes> {
         if let Some(door) = self.door.get() {
@@ -133,14 +167,9 @@ impl HookExecution {
             Some(lanes) => lanes,
             None => {
                 let handles = self.context.extension::<LaneHandles>()?;
-                return Some(self.door.get_or_init(|| {
-                    DoorLanes {
-                        lanes: Arc::new(
-                            Lanes::build(LaneHandles::clone(&handles), None)
-                                .announcing_labels(self.context.extension()),
-                        ),
-                        manager: HookManager::default(),
-                    }
+                return Some(self.door.get_or_init(|| DoorLanes {
+                    lanes: Arc::new(build_lanes(&handles, self.context.extension())),
+                    manager: HookManager::default(),
                 }));
             }
         };
@@ -403,6 +432,10 @@ impl HookExecution {
         let (mut delivery, delivery_id) =
             replay_evidence::AdmittedHookDelivery::project(&adapter, replayed);
         delivery.mutation_scope = mutation_scope;
+        // Both prebuilt lanes and lanes built on first use receive this delivery.
+        if !replayed && event.event_type == HookEventType::AfterTool && scope == EpochScope::Local {
+            delivery.edit_trigger = self.context.extension();
+        }
         let binding = PassBinding {
             delivery: &delivery,
             rows: &rows,

@@ -1,5 +1,6 @@
-//! HTTP authority for daemon-owned named endpoint generation.
+//! Authority for daemon-owned named endpoint generation and summary CLI discovery.
 
+use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use tokio::sync::watch;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring};
 
 use super::DormantAiHost;
+use super::native_host::{absolute_search_path, resolve_ai_program};
 use crate::ai_transport::{
     AiHttpTransport, Destination, PeerScope, REFUSED_DESTINATION, SystemResolver,
 };
@@ -27,11 +29,22 @@ pub(super) type SnapshotReceiver = watch::Receiver<Option<Arc<AiConfigSnapshot>>
 
 pub(super) struct GenerationHost {
     config: SnapshotReceiver,
+    summary_search_path: Option<OsString>,
 }
 
 impl GenerationHost {
     pub(super) fn new(config: SnapshotReceiver) -> Self {
-        Self { config }
+        Self {
+            config,
+            summary_search_path: None,
+        }
+    }
+
+    pub(super) fn for_summary(config: SnapshotReceiver) -> Self {
+        Self {
+            config,
+            summary_search_path: absolute_search_path(),
+        }
     }
 }
 
@@ -90,7 +103,12 @@ impl AiHost for GenerationHost {
     }
 
     fn which(&self, name: &str) -> Option<PathBuf> {
-        DormantAiHost.which(name)
+        let search_path = self.summary_search_path.as_deref()?;
+        if matches!(name, "claude" | "codex") {
+            resolve_ai_program(name, Some(search_path))
+        } else {
+            None
+        }
     }
 
     fn jitter(&self, low: f64, high: f64) -> f64 {

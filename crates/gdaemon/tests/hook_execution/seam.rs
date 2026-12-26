@@ -485,6 +485,14 @@ fn only_the_door_and_its_lanes_name_the_built_lanes() -> Result<()> {
 fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     let door = source("src/serve/hook_door.rs")?;
     let install = squeezed(body(&door, "pub(super) async fn install(")?);
+    assert_eq!(
+        install,
+        concat!(
+            "pub(super)asyncfninstall(ctx:&FamilyContext,parts:&mutContextParts){",
+            "install_with_processor(ctx,parts,NATIVE_PROCESSOR_CUT).await;}"
+        )
+    );
+    let install = squeezed(body(&door, "async fn install_with_processor(")?);
     let mut last = 0;
     for step in [
         "inputs(ctx,parts)",
@@ -494,7 +502,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         "lethold_open_interactions=interactions(ctx,parts).await;",
         "parts.extensions.insert(LaneHandles{drain:lane_drain,hold_open_interactions,..handles})",
         "lifecycle_feeds(ctx,parts,door)",
-        "HookDoorHandoff(Mutex::new(Some(served)))",
+        "publish_door(served,parts,native).await",
     ] {
         let at = install
             .find(step)
@@ -502,6 +510,18 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         ensure!(at >= last, "install runs `{step}` out of order");
         last = at;
     }
+
+    let publish = squeezed(body(&door, "async fn publish_door(")?);
+    let processor = publish
+        .find("install_processor(&mutserved,parts).await")
+        .context("the processor is installed before publication")?;
+    let handoff = publish
+        .find("HookDoorHandoff(Mutex::new(Some(served)))")
+        .context("the served door is published")?;
+    assert!(
+        processor < handoff,
+        "processor installation precedes handoff"
+    );
 
     let consumers = squeezed(body(&door, "fn bind_drain_consumers(")?);
     let recovery = consumers
@@ -879,7 +899,6 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
             .services
             .schedule_handoff(binding, &event)
             .await?;
-        assert!(attribution.notify_index.is_none());
         assert!(attribution.skills.installed(None, true).await?.is_empty());
         assert!(
             attribution

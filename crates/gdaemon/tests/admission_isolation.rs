@@ -780,7 +780,10 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// and its GET serves a confined caller too (`src/gobby/servers/routes/mcp/webhooks.py:31`).
 /// Its template list is served under the caller's selectors
 /// (`src/gobby/servers/routes/mcp/endpoints/templates.py:20`).
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 38] = [
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 39] = [
+    // The roster holds the caller's own project only
+    // (`src/gobby/servers/routes/attention.py:305-310`).
+    ("attention", "GET", "/api/attention/roster"),
     ("auth", "GET", "/api/auth/status"),
     ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),

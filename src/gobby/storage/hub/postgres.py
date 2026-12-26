@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import logging
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -14,7 +16,7 @@ from typing import Any, Literal, cast
 import psycopg
 from psycopg import sql as psycopg_sql
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
 
 from gobby.config.postgres_pool import DEFAULT_POSTGRES_POOL_CONFIG, PostgresPoolConfig
 from gobby.deployment import deployment_token
@@ -119,6 +121,12 @@ class PostgresHubDatabase:
         self._pool_closed = False
         self._pool_acquire_timeout_seconds = pool_config.acquire_timeout_seconds
         self._pool_open_timeout = pool_config.open_timeout_seconds
+        self._fence_condition = threading.Condition()
+        # The operation inside a fence can need a separate pooled connection.
+        self._fence_capacity = pool_config.max_size - 1
+        self._fence_checked_out = 0
+        self._fence_resizes = 0
+        self._fence_waiters: set[asyncio.Future[None]] = set()
         _OPEN_DATABASES.add(self)
 
     @property
@@ -235,7 +243,104 @@ class PostgresHubDatabase:
         if max_size < BOOTSTRAP_POOL_SIZE:
             raise ValueError(f"max_size must be at least {BOOTSTRAP_POOL_SIZE}")
         self.open()
-        self._pool.resize(min_size=BOOTSTRAP_POOL_SIZE, max_size=max_size)
+        with self._fence_condition:
+            self._fence_resizes += 1
+            try:
+                self._fence_condition.wait_for(
+                    lambda: self._pool_closed or self._fence_checked_out == 0
+                )
+                if self._pool_closed:
+                    raise PoolClosed("pool closed while resizing")
+                self._pool.resize(min_size=BOOTSTRAP_POOL_SIZE, max_size=max_size)
+                self._fence_capacity = max_size - 1
+            finally:
+                self._fence_resizes -= 1
+                self._notify_project_fence_waiters()
+
+    @property
+    def project_fence_query_timeout(self) -> float:
+        """Use the configured checkout timeout for lock cleanup."""
+        return self._pool_acquire_timeout_seconds
+
+    @asynccontextmanager
+    async def project_fence_session(self) -> AsyncIterator[psycopg.Connection[Any]]:
+        """Hold one normal pool slot and discard its session-level state on exit."""
+        deadline = time.monotonic() + self._pool_acquire_timeout_seconds
+        await self._reserve_project_fence_slot(deadline)
+        connection: psycopg.Connection[Any] | None = None
+        try:
+            opened, cancellation = await _postgres_pool._await_task_completion(
+                asyncio.create_task(asyncio.to_thread(self._get_project_fence_session, deadline))
+            )
+            connection = cast(psycopg.Connection[Any], opened)
+            if cancellation is not None:
+                raise cancellation
+            if self._pool_closed:
+                raise PoolClosed("pool closed while acquiring a project fence session")
+            yield connection
+        finally:
+            try:
+                if connection is not None:
+                    _, cancellation = await _postgres_pool._await_task_completion(
+                        asyncio.create_task(
+                            asyncio.to_thread(self._discard_project_fence_session, connection)
+                        )
+                    )
+                    if cancellation is not None:
+                        raise cancellation
+            finally:
+                with self._fence_condition:
+                    self._fence_checked_out -= 1
+                    self._fence_condition.notify_all()
+                    self._notify_project_fence_waiters()
+
+    async def _reserve_project_fence_slot(self, deadline: float) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PoolTimeout("timed out acquiring a PostgreSQL project fence slot")
+            with self._fence_condition:
+                if self._pool_closed:
+                    raise PoolClosed("pool closed while acquiring a project fence session")
+                if not self._fence_resizes and self._fence_checked_out < self._fence_capacity:
+                    self._fence_checked_out += 1
+                    return
+                waiter: asyncio.Future[None] = loop.create_future()
+                self._fence_waiters.add(waiter)
+            try:
+                await asyncio.wait_for(waiter, timeout=remaining)
+            except TimeoutError as exc:
+                raise PoolTimeout("timed out acquiring a PostgreSQL project fence slot") from exc
+            finally:
+                with self._fence_condition:
+                    self._fence_waiters.discard(waiter)
+
+    def _notify_project_fence_waiters(self) -> None:
+        def wake(waiter: asyncio.Future[None]) -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        for waiter in self._fence_waiters:
+            waiter.get_loop().call_soon_threadsafe(wake, waiter)
+
+    def _get_project_fence_session(self, deadline: float) -> psycopg.Connection[Any]:
+        self.open(wait=False)
+        connection: psycopg.Connection[Any] = self._pool.getconn(
+            timeout=max(deadline - time.monotonic(), 0)
+        )
+        try:
+            connection.autocommit = True
+        except BaseException:
+            self._discard_project_fence_session(connection)
+            raise
+        return connection
+
+    def _discard_project_fence_session(self, connection: psycopg.Connection[Any]) -> None:
+        try:
+            connection.close()
+        finally:
+            self._pool.putconn(connection)
 
     def verify_runtime_identity(self) -> None:
         """Acquire and verify one connection from a served runtime-role pool."""
@@ -455,14 +560,23 @@ class PostgresHubDatabase:
         schema_contract.apply_schema(self._conninfo)
 
     def close(self) -> None:
-        if getattr(self, "_pool_closed", False):
-            return
+        with self._fence_condition:
+            if self._pool_closed:
+                return
+            self._pool_closed = True
+            self._fence_condition.notify_all()
+            self._notify_project_fence_waiters()
         # Daemon shutdown reserves three seconds after its 17-second async
         # cleanup deadline before the CLI force-kills the process at 20
         # seconds. Leave a one-second scheduling margin inside that tail.
-        self._pool.close(timeout=_POOL_CLOSE_TIMEOUT_SECONDS)
+        try:
+            self._pool.close(timeout=_POOL_CLOSE_TIMEOUT_SECONDS)
+        except BaseException:
+            # The database stays registered, so a later close must retry.
+            with self._fence_condition:
+                self._pool_closed = False
+            raise
         self._pool_opened = False
-        self._pool_closed = True
         _OPEN_DATABASES.discard(self)
 
 

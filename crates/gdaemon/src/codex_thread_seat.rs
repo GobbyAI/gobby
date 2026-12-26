@@ -246,8 +246,8 @@ pub async fn resolve(
             let owner = facts
                 .other_owner(request.thread_id, *seat)
                 .await
-                .inspect_err(|reason| {
-                    tracing::warn!(%reason, "The owners of a Codex TUI cannot be read");
+                .inspect_err(|_| {
+                    tracing::warn!("The owners of a Codex TUI cannot be read");
                 });
             return Ok(if matches!(owner, Ok(SeatOwner::None)) {
                 ThreadSeat::Proven(*seat)

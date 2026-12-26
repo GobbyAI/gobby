@@ -27,11 +27,15 @@ pub use manifest::{DetectionState, ManifestError};
 pub use matcher::{
     CompiledManifest, DetectionMatch, IssueCode, ManifestIssue, MatchEvaluation, compile_manifest,
 };
-#[cfg(unix)]
 pub(crate) use prompt::pane_fingerprint;
 pub use prompt::{DetectedPrompt, PromptDetector, PromptKind};
 pub use quota::{ProviderQuotaExhaustion, capacity_pane_message, detect_provider_quota};
 pub use stall::{StallClassification, StallClassifier, StallRunState, StallStatus};
+
+/// The pane window an attention answer is fingerprinted over, on the hub and on a node, as
+/// Python's respond captures it: 15 lines within the host's default byte bound.
+pub(crate) const PROMPT_PANE_LINES: usize = 15;
+pub(crate) const PROMPT_PANE_BYTES: usize = 262_144;
 
 /// Per-run detector state the caller owns (#24382, plan 2.14). Hub-side policy counters, such as
 /// reprompts and reset-idle, stay with the hub and are not part of it.

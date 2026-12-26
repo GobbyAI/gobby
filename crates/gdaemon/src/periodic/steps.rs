@@ -47,7 +47,7 @@ static ROWS: &[Row] = &[
     Row("span-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["span-cleanup"])]),
     Row("unmodeled-observation-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["unmodeled-observation-cleanup"])]),
     Row("loop-progress-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["loop-progress-cleanup"])]),
-    Row("memory-reconcile", 0, DAY, None, &[], None, true, &[Seg::Python(&["memory-reconcile"])]),
+    Row("memory-reconcile", 221_000, DAY, None, &[], None, true, &[Seg::Python(&["memory-reconcile"])]),
     Row("skill-retention-purge", 0, DAY, None, &[], None, true, &[Seg::Python(&["skill-retention-purge"])]),
     Row("chat-attachment-cleanup", 0, HOUR, None, &[], None, true, &[Seg::Python(&["chat-attachment-sweep"])]),
     Row("metric-snapshot", 0, MINUTE, None, &[], None, true, &[Seg::Python(&["metric-snapshot"])]),

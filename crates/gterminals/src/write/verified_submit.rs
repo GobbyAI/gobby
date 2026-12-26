@@ -1,15 +1,16 @@
 //! Dormant verified text submission through the terminal write coordinator.
 
-use std::{sync::Arc, time::Duration};
+use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 use super::{
-    BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, Refusal, Runtime, Stage, Step,
-    Terminal, UNRESOLVED_MAX_SERIALIZED_BYTES, WriteFailure, WriteRequest, ascii_json_len,
-    fingerprint, invalid_key, repository,
+    AdmittedWrite, BoxFuture, Coordinator, Delivery, DeliveryMode, Kind, Origin, Outcome,
+    PromptIdentity, Refusal, RowCheck, Runtime, Stage, Step, Terminal,
+    UNRESOLVED_MAX_SERIALIZED_BYTES, WriteFailure, WriteRequest, ascii_json_len, fingerprint,
+    repository,
 };
 use crate::write_api::ActionHold;
 
@@ -302,7 +303,7 @@ impl VerifiedSubmitLease<'_> {
                 submit: false,
             };
             coordinator
-                .persist(id, key, Origin::Daemon, Some(&digest))
+                .persist(id, key, Origin::Daemon, Some(&digest), None)
                 .await?;
             match self
                 .dispatch(
@@ -437,12 +438,44 @@ impl VerifiedSubmitLease<'_> {
         if self.action_hold.is_some() || request.terminal_id != self.terminal_id {
             return Err(Refusal::RetiredToken);
         }
-        if let Some(failure) = invalid_key(request.step.kind, &request.step.payload) {
-            return Err(Refusal::Write(failure));
+        let coordinator = self.coordinator.get();
+        match coordinator.admit(&self.lock, request, None).await? {
+            ControlFlow::Continue(admitted) => {
+                coordinator
+                    .deliver(&self.lock, admitted, DeliveryMode::Guarded(guard))
+                    .await
+            }
+            ControlFlow::Break(outcome) => Ok(outcome),
         }
+    }
+
+    /// Store the latch of one write to this terminal under the held lock, only while its row
+    /// is `same`. Nothing is typed until [`Self::deliver`].
+    pub async fn admit(
+        &self,
+        request: WriteRequest,
+        same: RowCheck<'_>,
+    ) -> Result<ControlFlow<Outcome, AdmittedWrite>, Refusal> {
+        let request = WriteRequest {
+            terminal_id: self.terminal_id,
+            ..request
+        };
         self.coordinator
             .get()
-            .write_locked(request, Some(guard))
+            .admit(&self.lock, request, Some(same))
+            .await
+    }
+
+    /// Type an admitted write under the same lock.
+    pub async fn deliver(
+        &self,
+        admitted: AdmittedWrite,
+        prompt: Option<&PromptIdentity>,
+    ) -> Result<Outcome, Refusal> {
+        let mode = prompt.map_or(DeliveryMode::Ordinary, DeliveryMode::Prompt);
+        self.coordinator
+            .get()
+            .deliver(&self.lock, admitted, mode)
             .await
     }
 
@@ -526,7 +559,7 @@ impl VerifiedSubmitLease<'_> {
         let runtime = coordinator.runtime_for(&terminal)?;
         if !resuming {
             coordinator
-                .persist(id, &action, Origin::Daemon, Some(&key_digest))
+                .persist(id, &action, Origin::Daemon, Some(&key_digest), None)
                 .await?;
         }
         let step = Step {

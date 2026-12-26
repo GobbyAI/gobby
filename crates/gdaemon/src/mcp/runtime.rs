@@ -211,10 +211,8 @@ async fn read_node_name(
             }
             name
         }
-        Err(error) => {
-            tracing::warn!(
-                "/mcp exposure host not admitted; Tailscale node name read failed: {error}"
-            );
+        Err(_) => {
+            tracing::warn!("/mcp exposure host not admitted; Tailscale node name read failed");
             None
         }
     }
