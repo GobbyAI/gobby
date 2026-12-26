@@ -24,12 +24,12 @@ pub(super) fn signal_cancellation(
     signal: &watch::Sender<Option<Cancellation>>,
     reason: Cancellation,
 ) {
-    signal.send_if_modified(|cancelled| {
-        if cancelled.is_some() {
-            return false;
+    signal.send_if_modified(|cancelled| match (*cancelled, reason) {
+        (None, _) | (Some(Cancellation::Interrupted), Cancellation::Shutdown) => {
+            *cancelled = Some(reason);
+            true
         }
-        *cancelled = Some(reason);
-        true
+        _ => false,
     });
 }
 
