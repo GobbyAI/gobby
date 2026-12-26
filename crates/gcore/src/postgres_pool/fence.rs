@@ -65,8 +65,14 @@ pub struct FenceCapture {
 
 impl FenceCapture {
     /// Returns the fence for this capture while it is the pool's current armed binding.
-    pub fn write_fence_for(&self, _pool: &Pool) -> Result<WriteFence, TransactionError> {
-        Err(TransactionError::Unfenced)
+    ///
+    /// The returned fence is for database checks. It does not admit effects after this
+    /// binding is revoked. Use `with_current_binding` for subsequent local admission.
+    pub fn write_fence_for(&self, pool: &Pool) -> Result<WriteFence, TransactionError> {
+        self.with_current_binding(pool, || match &self.binding {
+            Binding::Armed(fence) => Ok(fence.as_ref().clone()),
+            _ => Err(TransactionError::Unfenced),
+        })?
     }
 
     /// Pin this pool's captured binding through one synchronous external effect.
