@@ -20,6 +20,37 @@ fn seed_context(rig: &Rig) {
     );
 }
 
+#[tokio::test]
+async fn provider_prompt_places_plan_feedback_before_carried_context() {
+    let rig = Rig::new();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    rig.start().await;
+    rig.fake.finish.notify_one();
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("first turn finishes");
+
+    seed_context(&rig);
+    let feedback = "Revise the previous plan";
+    let host = rig.hosts.session(&target()).expect("live host");
+    host.state().plan.request_changes(Some(feedback));
+    rig.start().await;
+    rig.fake.finish.notify_one();
+    frames.clear();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("next turn finishes");
+
+    let plan =
+        crate::hosts::interactions::managed_mode_context(ChatMode::Plan, false, Some(feedback))
+            .expect("Plan mode provides instructions");
+    assert_eq!(
+        rig.fake.prompts.lock().unwrap().last(),
+        Some(&format!("{plan}\n\n{SECRET}"))
+    );
+}
+
 #[test]
 fn runtime_shutdown_releases_waiters_without_spawning_an_interrupt() {
     let runtime = tokio::runtime::Builder::new_current_thread()
