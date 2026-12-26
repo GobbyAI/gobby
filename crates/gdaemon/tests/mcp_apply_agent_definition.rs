@@ -258,7 +258,10 @@ fn native_message_reads_preserve_pending_delivery() {
                 "gobby-agents",
                 "send_message",
                 attachment_context(SESSION),
-                json!({"target": "session", "target_id": RECIPIENT, "content": "  Still pending\n", "wake": false}),
+                json!({
+                    "target": "session", "target_id": RECIPIENT, "content": "  Still pending\n",
+                    "wake": false, "metadata": {"signoff_message": "Résumé", "sample": 1.0e-6},
+                }),
             )
             .await
             .expect("native send_message tool answer");
@@ -281,6 +284,12 @@ fn native_message_reads_preserve_pending_delivery() {
             assert_eq!(read["success"], true);
             assert_eq!(read["message"]["content"], "  Still pending\n");
             assert_eq!(read["message"].get("delivered_at"), Some(&Value::Null));
+            assert_eq!(read["message"]["has_signoff"], true);
+            assert_eq!(read["message"]["signoff_message"], "Résumé");
+            assert_eq!(
+                read["message"]["metadata_json"],
+                r#"{"sample":1e-06,"signoff_message":"Résumé","wake_requested":false}"#
+            );
         }
 
         let denied = registry
@@ -312,10 +321,58 @@ fn native_message_reads_preserve_pending_delivery() {
 
 #[test]
 fn native_message_send_checks_caller_and_preserves_wake_defaults() {
+    const FOREIGN: &str = "a3200000-0000-4000-8000-000000000005";
     fixture(async |pool, registry| {
         seed_attachment_seat(&pool, RECIPIENT, 2, "expired").await;
         seed_attachment_seat(&pool, BYSTANDER, 3, "idle").await;
+        seed_attachment_seat(&pool, FOREIGN, 4, "paused").await;
+        pool.get()
+            .await
+            .expect("move foreign fixture connection")
+            .execute(
+                "UPDATE sessions SET project_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&FOREIGN, &OTHER_PROJECT],
+            )
+            .await
+            .expect("place foreign fixture in another project");
         let context = attachment_context(SESSION);
+        let blank = registry
+            .call(
+                "gobby-agents",
+                "send_message",
+                context.clone(),
+                json!({"target": "session", "target_id": RECIPIENT, "content": " \t\n"}),
+            )
+            .await
+            .expect("native blank content refusal");
+        assert_eq!(
+            blank,
+            json!({"success": false, "error": "content is required."})
+        );
+        for (arguments, code) in [
+            (json!({"target": "session"}), "target_id_required"),
+            (
+                json!({"target": "project", "target_id": RECIPIENT}),
+                "target_id_forbidden",
+            ),
+            (
+                json!({"target": "global", "project_id": PROJECT}),
+                "project_scope_forbidden",
+            ),
+            (
+                json!({"target": "project", "project_id": PROJECT}),
+                "project_scope_forbidden",
+            ),
+        ] {
+            let mut arguments = arguments;
+            arguments["content"] = json!("Refused request");
+            let refused = registry
+                .call("gobby-agents", "send_message", context.clone(), arguments)
+                .await
+                .expect("native selector refusal");
+            assert_eq!(refused["success"], false);
+            assert_eq!(refused["error_code"], code);
+        }
         let spoofed = registry
             .call(
                 "gobby-agents",
@@ -341,7 +398,10 @@ fn native_message_send_checks_caller_and_preserves_wake_defaults() {
         assert_eq!(direct["delivery_status"], "sent_recipient_not_live");
         assert_eq!(direct["recipient_status"], "expired");
 
-        for (target, expected_wakes) in [("project", 0), ("global", 1)] {
+        for (target, recipients, expected_wakes) in [
+            ("project", json!([BYSTANDER]), 0),
+            ("global", json!([BYSTANDER, FOREIGN]), 2),
+        ] {
             let fanout = registry
                 .call(
                     "gobby-agents",
@@ -352,7 +412,7 @@ fn native_message_send_checks_caller_and_preserves_wake_defaults() {
                 .await
                 .expect("native fanout send");
             assert_eq!(fanout["success"], true);
-            assert_eq!(fanout["recipient_session_ids"], json!([BYSTANDER]));
+            assert_eq!(fanout["recipient_session_ids"], recipients);
             assert_eq!(
                 fanout["wake_results"]
                     .as_array()
@@ -361,6 +421,18 @@ fn native_message_send_checks_caller_and_preserves_wake_defaults() {
                 expected_wakes
             );
         }
+
+        let declined = registry
+            .call(
+                "gobby-agents",
+                "send_message",
+                context.clone(),
+                json!({"target": "project", "wake": true, "content": "Queue even without a wake worker"}),
+            )
+            .await
+            .expect("native fanout with declined wake");
+        assert_eq!(declined["success"], true);
+        assert_eq!(declined["delivery_status"], "sent_with_declined_wakes");
 
         let history = registry
             .call(
@@ -433,6 +505,39 @@ fn native_message_child_reports_to_parent_and_agent_target_reaches_child() {
         assert_eq!(reply["success"], true);
         assert_eq!(reply["target"], "agent");
         assert_eq!(reply["recipient_session_ids"], json!([RECIPIENT]));
+
+        let client = pool.get().await.expect("gate recipient connection");
+        client
+            .execute(
+                "UPDATE agent_definitions SET definition_json = definition_json || $2::jsonb
+                 WHERE name = $1",
+                &[
+                    &DEFINITION,
+                    &json!({"message_sender_capabilities": ["fixture-report-capability"]}),
+                ],
+            )
+            .await
+            .expect("restrict parent recipient");
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                &[&SESSION, &json!({"_agent_type": DEFINITION})],
+            )
+            .await
+            .expect("bind parent recipient definition");
+        drop(client);
+        let refused = registry
+            .call(
+                "gobby-agents",
+                "send_message",
+                attachment_context(RECIPIENT),
+                json!({"target": "parent", "content": "Refused child report", "wake": false}),
+            )
+            .await
+            .expect("native recipient capability refusal");
+        assert_eq!(refused["success"], false);
+        assert_eq!(refused["error_code"], "message_recipient_not_allowed");
+        assert_eq!(refused["message_ids"], json!([]));
     });
 }
 

@@ -212,14 +212,22 @@ impl MessagingService {
         request: SendMessage,
         attachment: &AttachmentDraft<'_>,
     ) -> Result<SendResult, DomainError> {
-        self.send_inner(request, Some(attachment), None).await
+        self.send_inner(request, Some(attachment), None, true).await
     }
 
     /// Resolve, admit and durably write one send, then dispatch its owed wakes (Python
     /// `MailboxService.send` behind the `send_message` sender checks). A refusal is a result
     /// with its `error_code`; `Err` is a validation or storage failure.
     pub async fn send(&self, request: SendMessage) -> Result<SendResult, DomainError> {
-        self.send_inner(request, None, None).await
+        self.send_inner(request, None, None, false).await
+    }
+
+    /// Sends user-authored MCP content verbatim after checking that it is not blank.
+    pub async fn send_preserving_content(
+        &self,
+        request: SendMessage,
+    ) -> Result<SendResult, DomainError> {
+        self.send_inner(request, None, None, true).await
     }
 
     /// Send a daemon notice and keep its committed wake state available through a deadline.
@@ -228,7 +236,8 @@ impl MessagingService {
         request: SendMessage,
         progress: &mut NoticeWakeProgress,
     ) -> Result<SendResult, DomainError> {
-        self.send_inner(request, None, Some((None, progress))).await
+        self.send_inner(request, None, Some((None, progress)), false)
+            .await
     }
 
     /// Send a post-admission daemon BACK with a commit-time stop and HOLD fence.
@@ -246,7 +255,7 @@ impl MessagingService {
             hold_content,
             is_stopping,
         };
-        self.send_inner(request, None, Some((Some(fence), progress)))
+        self.send_inner(request, None, Some((Some(fence), progress)), false)
             .await
     }
 
@@ -255,6 +264,7 @@ impl MessagingService {
         request: SendMessage,
         attachment: Option<&AttachmentDraft<'_>>,
         mut notice: Option<(Option<BackFence<'_>>, &mut NoticeWakeProgress)>,
+        preserve_content: bool,
     ) -> Result<SendResult, DomainError> {
         if let Some((_, progress)) = &mut notice {
             **progress = NoticeWakeProgress::default();
@@ -270,7 +280,7 @@ impl MessagingService {
             metadata,
             project_id,
         } = request;
-        let content = if attachment.is_some() {
+        let content = if preserve_content {
             content.as_str()
         } else {
             content.trim()
