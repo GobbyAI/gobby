@@ -1,4 +1,7 @@
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::sync::Mutex;
+
+use tracing::instrument::WithSubscriber;
 
 use super::*;
 
@@ -145,25 +148,26 @@ async fn receipt_symlink_does_not_admit_recovery() -> Result<()> {
 }
 
 #[tokio::test]
-async fn receipt_keeps_a_surviving_branch_after_tree_removal() -> Result<()> {
+async fn receipt_recovery_deletes_only_the_admitted_branch_after_tree_removal() -> Result<()> {
     let (fixture, gate, checkout, id) = setup("receipt-partial-effects").await?;
     interrupt_before_effect(&fixture, &gate).await?;
     git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
 
     let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
 
-    assert_eq!(report.completed, 0);
-    assert_eq!(status(&fixture, id).await?, "deleting");
-    assert!(receipt(&fixture, id).is_file());
-    git(
-        &fixture.source,
-        &[
+    assert_eq!(report.completed, 1);
+    assert!(!fixture.rows(Kind::Worktree).await?.contains(&id));
+    assert!(!receipt(&fixture, id).exists());
+    let branch = Command::new("git")
+        .current_dir(&fixture.source)
+        .args([
             "show-ref",
             "--verify",
             "--quiet",
             "refs/heads/receipt-partial-effects",
-        ],
-    )?;
+        ])
+        .status()?;
+    assert_eq!(branch.code(), Some(1));
     Ok(())
 }
 
@@ -224,5 +228,217 @@ async fn receipt_does_not_let_a_revoked_capture_remove_the_checkout() -> Result<
     assert!(checkout.join("tracked.txt").is_file());
     assert_eq!(status(&fixture, id).await?, "deleting");
     assert!(receipt(&fixture, id).is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandoned_receipt_and_temporary_file_do_not_block_new_expiry() -> Result<()> {
+    let (fixture, gate, checkout, id) = setup("receipt-abandoned").await?;
+    interrupt_before_effect(&fixture, &gate).await?;
+    let file = receipt(&fixture, id);
+    fs::copy(
+        &file,
+        receipts(&fixture).join(format!(".{id}.json.tmp-abandoned")),
+    )?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET status = 'merged' WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+
+    gate.resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), fixture.run(EXPIRED_WORKTREES)).await??;
+    assert!(!checkout.exists());
+    assert!(!file.exists());
+    assert!(!fixture.rows(Kind::Worktree).await?.contains(&id));
+    Ok(())
+}
+
+struct ReceiptLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for ReceiptLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("receipt log writer lock"))?
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn one_missing_receipt_is_reported_without_stopping_other_recovery() -> Result<()> {
+    let (fixture, gate, valid, valid_id) = setup("receipt-valid-later").await?;
+    git(
+        &fixture.source,
+        &[
+            "config",
+            "remote.privacy.url",
+            "https://privacy-fixture-only@example.invalid/repo",
+        ],
+    )?;
+    interrupt_before_effect(&fixture, &gate).await?;
+    let invalid = fixture.checkout(Kind::Worktree, "receipt-private-path")?;
+    let invalid_id = fixture
+        .register_expired(Kind::Worktree, "receipt-private-path", &invalid)
+        .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET status = 'deleting', created_at = now() + interval '1 second'
+             WHERE id = $1",
+            &[&invalid_id],
+        )
+        .await?;
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&logs);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || ReceiptLog(Arc::clone(&writer)))
+        .finish();
+    let report = gobby_agents::recovery::recover_deleting(&fixture.family)
+        .with_subscriber(subscriber)
+        .await;
+
+    assert_eq!(report.completed, 1);
+    assert_eq!(report.refused, 1);
+    assert!(!valid.exists());
+    assert!(!fixture.rows(Kind::Worktree).await?.contains(&valid_id));
+    assert_eq!(status(&fixture, invalid_id).await?, "deleting");
+    assert!(invalid.join("tracked.txt").is_file());
+    let bytes = logs
+        .lock()
+        .map_err(|_| anyhow::anyhow!("capture receipt diagnostics"))?;
+    let log = std::str::from_utf8(&bytes)?;
+    let id = invalid_id.to_string();
+    let notices: Vec<_> = log.lines().filter(|line| line.contains(&id)).collect();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("receipt_missing"));
+    assert!(!log.contains(path(&invalid)?));
+    assert!(!log.contains("privacy-fixture-only"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_branch_witness_preserves_the_existing_tree() -> Result<()> {
+    let (fixture, gate, checkout, id) = setup("receipt-branch-moved").await?;
+    interrupt_before_effect(&fixture, &gate).await?;
+    git(
+        &fixture.source,
+        &["commit", "--allow-empty", "-m", "changed removal ref"],
+    )?;
+    git(
+        &fixture.source,
+        &[
+            "update-ref",
+            "refs/heads/receipt-branch-moved",
+            "refs/heads/main",
+        ],
+    )?;
+
+    let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
+
+    assert_eq!(report.completed, 0);
+    assert_eq!(status(&fixture, id).await?, "deleting");
+    assert!(checkout.join("tracked.txt").is_file());
+    let revisions = Command::new("git")
+        .current_dir(&fixture.source)
+        .args(["rev-parse", "--verify", "refs/heads/receipt-branch-moved"])
+        .output()?;
+    let main = Command::new("git")
+        .current_dir(&fixture.source)
+        .args(["rev-parse", "--verify", "refs/heads/main"])
+        .output()?;
+    assert!(revisions.status.success());
+    assert!(main.status.success());
+    assert_eq!(revisions.stdout, main.stdout);
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_does_not_let_a_superseded_capture_remove_the_checkout() -> Result<()> {
+    let (fixture, gate, checkout, id) = setup("receipt-replaced-lease").await?;
+    let capture = fixture.pool.capture_fence();
+    let outcome = capture
+        .clone()
+        .scope(at_removal(&fixture, &gate, async || {
+            assert!(receipt(&fixture, id).is_file());
+            fixture
+                .pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                    &[&DEPLOYMENT],
+                )
+                .await?;
+            fixture.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            Ok(())
+        }))
+        .await;
+
+    assert!(outcome.is_err());
+    assert!(capture.refused());
+    assert_eq!(status(&fixture, id).await?, "deleting");
+    assert!(checkout.join("tracked.txt").is_file());
+    assert!(receipt(&fixture, id).is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_clone_with_a_tree_needs_a_receipt_for_recovery() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Clone, "receipt-clone")?;
+    let id = fixture
+        .register_expired(Kind::Clone, "receipt-clone", &checkout)
+        .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE clones SET status = 'deleting' WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+
+    let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
+
+    assert_eq!(report.attempted, 1);
+    assert_eq!(report.refused, 1);
+    assert!(fixture.rows(Kind::Clone).await?.contains(&id));
+    assert!(checkout.join("tracked.txt").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_or_public_receipt_preserves_the_checkout() -> Result<()> {
+    let (fixture, gate, checkout, id) = setup("receipt-invalid-file").await?;
+    interrupt_before_effect(&fixture, &gate).await?;
+    let file = receipt(&fixture, id);
+    let original = fs::read(&file)?;
+    fs::write(&file, b"{missing value")?;
+    let malformed = gobby_agents::recovery::recover_deleting(&fixture.family).await;
+    assert_eq!(malformed.refused, 1);
+    assert!(checkout.join("tracked.txt").is_file());
+
+    fs::write(&file, original)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+    let public = gobby_agents::recovery::recover_deleting(&fixture.family).await;
+    assert_eq!(public.refused, 1);
+    assert_eq!(status(&fixture, id).await?, "deleting");
+    assert!(checkout.join("tracked.txt").is_file());
     Ok(())
 }
