@@ -629,6 +629,67 @@ async fn startup_recovery_leaves_a_live_deletion_alone() -> Result<()> {
 }
 
 #[tokio::test]
+async fn checkout_start_warns_when_snapshot_read_fails() -> Result<()> {
+    use tracing::instrument::WithSubscriber;
+
+    let database = crate::fixture_database::empty_database().context("isolated empty test hub")?;
+    let home = tempfile::tempdir()?;
+    std::fs::write(home.path().join("machine_id"), Uuid::new_v4().to_string())?;
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-ag4-recovery-warning".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let worktrees: Option<String> = pool
+        .get()
+        .await?
+        .query_one("SELECT to_regclass('worktrees')::text", &[])
+        .await?
+        .get(0);
+    assert_eq!(worktrees, None);
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let context = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::new(pool)),
+        config,
+        home: home.path().to_path_buf(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Extensions::new(),
+    });
+    let file = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen()?))
+        .finish();
+    let family = CheckoutsFamily::new();
+    <CheckoutsFamily as RouteFamily<()>>::start(&family, &context)
+        .with_subscriber(subscriber)
+        .await
+        .map_err(|error| anyhow::anyhow!("checkout start: {error:?}"))?;
+    let log = std::fs::read_to_string(file.path())?;
+    let warnings: Vec<_> = log
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("Checkout startup recovery"))
+        .collect();
+    assert_eq!(
+        warnings,
+        ["WARN Checkout startup recovery could not read pending deletions"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn startup_recovery_runs_its_snapshot_under_the_first_managed_lease() -> Result<()> {
     use gobby_core::{
         bootstrap::RouteBackend,

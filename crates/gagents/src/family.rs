@@ -284,7 +284,16 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CheckoutsFamily {
             {
                 return Ok(());
             }
-            let batch = RecoveryBatch::capture(ctx).await.ok().flatten();
+            let batch = match RecoveryBatch::capture(ctx).await {
+                Ok(batch) => batch,
+                Err(_) => {
+                    tracing::warn!(
+                        target: "gobby",
+                        "Checkout startup recovery could not read pending deletions"
+                    );
+                    None
+                }
+            };
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.is_none() {
                 let mut started = State::new(ctx);
