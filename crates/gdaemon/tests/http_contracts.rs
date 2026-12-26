@@ -1143,6 +1143,10 @@ fn every_native_family_has_corpus_cases() {
     if case_families.contains("catalog_skills") {
         case_families.insert("skills".to_owned());
     }
+    // The mux corpus includes the external server management cut.
+    if case_families.contains("mux") {
+        case_families.insert("mcp-registry".to_owned());
+    }
     for (name, family) in v3["families"].as_object().expect("v3 manifest families") {
         // A proxy recording in one corpus does not undo native coverage in the other.
         if family["parity"] == "native" {

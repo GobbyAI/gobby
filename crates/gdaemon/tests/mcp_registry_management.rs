@@ -428,11 +428,25 @@ async fn recorded_management_mutations_match_answers_and_persist_scoped_rows() -
         .iter()
         .find(|server| server["id"] == json!(SEED_ID))
         .context("projected seeded server")?;
-    assert_eq!(
-        projected["env"],
-        json!({"VISIBLE": "$secret:fixture_reference"})
-    );
+    let mut expected = list["response"]["body"]["servers"]
+        .as_array()
+        .and_then(|servers| servers.iter().find(|server| server["name"] == "mux-stdio"))
+        .context("recorded external server")?
+        .clone();
+    expected["id"] = json!(SEED_ID);
+    expected["command"] = update["request"]["body"]["command"].clone();
+    expected["description"] = update["request"]["body"]["description"].clone();
+    expected["env"] = json!({"VISIBLE": "$secret:fixture_reference"});
+    assert_eq!(projected, &expected);
     assert_eq!(listed["total"], json!(servers.len()));
+
+    let mut no_match = read_fixture(IMPORT)?;
+    no_match["request"]["body"]["servers"] = json!(["unknown-fixture"]);
+    let (status, actual) = world.send(&no_match, Caller::BreakGlass).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(actual["success"], false);
+    assert_eq!(actual["requested"], json!(["unknown-fixture"]));
+    assert!(world.global("mux-stdio-source").await?.is_none());
 
     for raw in [PATCH, IMPORT, REMOVE] {
         let fixture = read_fixture(raw)?;
@@ -450,7 +464,15 @@ async fn recorded_management_mutations_match_answers_and_persist_scoped_rows() -
                 );
             }
             Some("POST") => {
-                assert!(world.global("mux-stdio-source").await?.is_some());
+                let imported = world
+                    .global("mux-stdio-source")
+                    .await?
+                    .context("imported row")?;
+                assert!(world.events.lock().unwrap().contains(&(
+                    imported.project_id,
+                    imported.id,
+                    LifecycleEffect::Warm { describe: true },
+                )));
             }
             Some("DELETE") => assert!(world.global("mux-stdio").await?.is_none()),
             _ => unreachable!("unexpected fixture mutation"),
@@ -713,6 +735,24 @@ async fn registry_tool_adapters_replay_recorded_mcp_results() -> Result<()> {
         project_id: Some(GLOBAL_PROJECT_ID.into()),
         ..ToolContext::default()
     };
+    let add = read_fixture(include_str!(
+        "../../../tests/contracts/v3/mux_mcp_add_mcp_server.json"
+    ))?;
+    for key in ["env", "headers"] {
+        let mut malformed = add["invocation"]["arguments"].clone();
+        malformed[key] = json!(SYNTHETIC_SECRET);
+        let result = registry
+            .call("gobby", "add_mcp_server", operator.clone(), malformed)
+            .await?;
+        assert!(
+            !result.to_string().contains(SYNTHETIC_SECRET),
+            "malformed credential input was reflected"
+        );
+        assert_eq!(result["success"], false);
+        assert!(world.global("mux-stdio-added").await?.is_none());
+    }
+    assert!(world.events.lock().unwrap().is_empty());
+
     for raw in [
         include_str!("../../../tests/contracts/v3/mux_mcp_add_mcp_server.json"),
         include_str!("../../../tests/contracts/v3/mux_mcp_list_mcp_servers.json"),
