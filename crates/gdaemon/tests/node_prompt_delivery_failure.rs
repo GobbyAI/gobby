@@ -83,7 +83,7 @@ enum Effect {
 }
 
 #[derive(Default)]
-struct Effects(Mutex<Vec<Effect>>);
+struct Effects(Mutex<Vec<Effect>>, Option<StopOutcome>);
 
 impl RunTerminal for Effects {
     fn present<'a>(
@@ -112,7 +112,7 @@ impl RunTerminal for Effects {
                     .clone(),
                 deadline,
             ));
-            Ok(Held::Attempt(StopOutcome::Confirmed))
+            Ok(Held::Attempt(self.1.unwrap_or(StopOutcome::Confirmed)))
         })
     }
 }
@@ -331,6 +331,64 @@ async fn settles_uninitialized_run_once_and_dispatches_bound_effects() -> Result
             ),
             Effect::Completion(RUN),
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unproven_prompt_failure_stop_retains_the_exact_workspace_hold() -> Result<()> {
+    let Some(mut fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    fixture.effects.1 = Some(StopOutcome::Uncertain);
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET resume_metadata_json = '{\"fixture\":true}'::jsonb WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    drop(client);
+    let services = fixture.services();
+    for failed in [true, false] {
+        expect_response(
+            submit(failure(RUN), Some(&services)).await,
+            StatusCode::OK,
+            json!({ "failed": failed }),
+        )
+        .await?;
+    }
+
+    let client = fixture.pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT status, resume_metadata_json::text FROM agent_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    assert_eq!(row.get::<_, String>(0), "error");
+    let metadata: Value = serde_json::from_str(&row.get::<_, String>(1))?;
+    assert_eq!(metadata["fixture"], true);
+    let marker = &metadata["remote_stop"];
+    assert_eq!(marker["run_id"], RUN.to_string());
+    assert_eq!(marker["terminal_id"], TERM.to_string());
+    assert_eq!(marker["machine_id"], NODE.to_string());
+    assert_eq!(marker["attempt_generation"], 1);
+    assert_eq!(marker["expected_host_epoch"], EPOCH);
+    assert_eq!(marker["workspace_held"], true);
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [
+            Effect::Stop(
+                TerminalIncarnation {
+                    terminal_id: TERM,
+                    attempt_generation: 1,
+                    host_epoch: Some(EPOCH.into()),
+                },
+                Duration::from_secs(5),
+            ),
+            Effect::Completion(RUN),
+        ],
     );
     Ok(())
 }

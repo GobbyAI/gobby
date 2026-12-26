@@ -690,6 +690,77 @@ async fn cancel_launched_run() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn cancel_with_stale_terminal_keeps_the_current_run() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let run_id = &fixture.launch.payload.run_id;
+    let current_terminal = uuid::Uuid::new_v4().to_string();
+    let stale_terminal = uuid::Uuid::new_v4().to_string();
+    fixture.known(run_id, &current_terminal).await?;
+
+    let reply = fixture
+        .call(command(
+            "cancel-stale",
+            "agent.cancel",
+            json!({"run_id": run_id, "terminal_id": stale_terminal, "signal": "KILL"}),
+        ))
+        .await;
+
+    error(&reply, "cancel-stale", "terminal_mismatch", "none");
+    let state = persisted_state(&fixture.launch.agents.home)?;
+    assert!(!state.cancelled.contains_key(run_id));
+    assert_eq!(
+        state.runs.get(run_id).context("current run")?.terminal_id,
+        current_terminal,
+    );
+    assert!(host_methods(&fixture).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_requires_original_epoch_to_prove_absence() -> Result<()> {
+    for (expected_epoch, status) in [
+        (Some(fake_gterm::EPOCH), "absent"),
+        (Some("different-host-epoch"), "unproven"),
+        (None, "unproven"),
+    ] {
+        let fixture = CommandsFixture::new(false).await?;
+        let run_id = &fixture.launch.payload.run_id;
+        let terminal_id = uuid::Uuid::new_v4().to_string();
+        fixture.known(run_id, &terminal_id).await?;
+
+        let reply = fixture
+            .call(command(
+                "stop-exact",
+                "agent.stop_exact",
+                json!({
+                    "run_id": run_id,
+                    "terminal_id": terminal_id,
+                    "expected_host_epoch": expected_epoch,
+                    "signal": "KILL",
+                }),
+            ))
+            .await;
+
+        ok(
+            &reply,
+            "stop-exact",
+            json!({"status": status, "observed_host_epoch": fake_gterm::EPOCH}),
+        );
+        assert!(host_methods(&fixture).is_empty());
+        assert!(
+            fixture
+                .launch
+                .host
+                .requests()
+                .iter()
+                .any(|request| request["method"] == "list"),
+            "absence is checked against authenticated host inventory",
+        );
+    }
+    Ok(())
+}
+
 struct AbortTask<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortTask<T> {
     fn drop(&mut self) {
