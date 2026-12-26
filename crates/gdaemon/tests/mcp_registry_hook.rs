@@ -382,6 +382,16 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .map(str::to_owned)
         .to_vec(),
     ));
+    expected.push((
+        "gobby-feedback".to_owned(),
+        [
+            "get_review_observations",
+            "get_review_results",
+            "submit_review",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
