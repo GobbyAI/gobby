@@ -275,6 +275,25 @@ fn python_gobby_home_matches_windows_inputs() {
     assert_eq!(windows_got, windows_want);
 }
 
+#[test]
+fn python_gobby_home_preserves_the_windows_drive_root_for_named_tilde() {
+    let profile = wide(r"C:\Josh");
+    let username = wide("Josh");
+    let inputs = WindowsHomeInputs {
+        userprofile: Some(&profile),
+        username: Some(&username),
+        ..WindowsHomeInputs::default()
+    };
+
+    assert_eq!(
+        [
+            windows_gobby_home(Some(&wide("~Other")), &inputs).unwrap(),
+            windows_gobby_home(Some(&wide(r"~Other\data")), &inputs).unwrap(),
+        ],
+        [wide(r"C:\Other"), wide(r"C:\Other\data")],
+    );
+}
+
 /// The platform resolver keeps a configured path that has no tilde, without reading any home
 /// input, and refuses nothing for it.
 #[test]
