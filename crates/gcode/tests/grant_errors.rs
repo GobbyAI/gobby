@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use gobby_core::grant::GrantError;
+use gobby_core::write_fence::{EPOCH_ENV, TOKEN_ENV};
 use serde_json::Value;
 
 fn gcode_bin() -> &'static str {
@@ -57,6 +58,8 @@ fn isolated_gcode_with_env(
         .env_remove("GOBBY_AGENT_API_TOKEN")
         .env_remove("GOBBY_AGENT_RUN_ID")
         .env_remove("GOBBY_MANAGED_EXECUTION_ID")
+        .env_remove(EPOCH_ENV)
+        .env_remove(TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -86,6 +89,38 @@ fn isolated_gcode_with_env(
             let _ = child.kill();
             let _ = child.wait();
             panic!("gcode timed out: {args:?}");
+        }
+    }
+}
+
+#[test]
+fn nightly_commands_refuse_partial_or_invalid_write_fence_environment() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let project = tempfile::tempdir().expect("temporary project");
+    let commands: &[&[&str]] = &[
+        &["repair"],
+        &["index", "--full"],
+        &["vector", "rebuild", "--full"],
+        &["vector", "reconcile"],
+    ];
+    let invalid: &[&[(&str, &str)]] = &[
+        &[(EPOCH_ENV, "1")],
+        &[(TOKEN_ENV, "fixture")],
+        &[(TOKEN_ENV, "fixture"), (EPOCH_ENV, "invalid")],
+    ];
+
+    for command in commands {
+        for environment in invalid {
+            let output = isolated_gcode_with_env(home.path(), project.path(), command, environment);
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "{command:?} accepted a malformed fence"
+            );
+            assert!(
+                diagnostic.contains("invalid write fence environment"),
+                "{command:?} reached unrelated dispatch: {diagnostic}"
+            );
         }
     }
 }
