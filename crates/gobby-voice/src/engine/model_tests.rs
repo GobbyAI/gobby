@@ -454,6 +454,21 @@ async fn assert_partial_download_discarded(
     !destination.exists()
 }
 
+fn remaining_model_files(directory: &Path) -> Vec<PathBuf> {
+    let mut remaining = Vec::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let path = entry.path();
+        if kind.is_dir() {
+            remaining.extend(remaining_model_files(&path));
+        } else if !kind.is_file() || path.extension().is_none_or(|extension| extension != "lock") {
+            remaining.push(path);
+        }
+    }
+    remaining
+}
+
 #[tokio::test]
 async fn shutting_down_during_first_download_discards_partial_model() {
     let mut fixture = fixture().await;
@@ -463,6 +478,10 @@ async fn shutting_down_during_first_download_discards_partial_model() {
     let (speech, destination, alive) = start_partial_download(&mut fixture, &running).await;
     running.stop().await;
     assert!(assert_partial_download_discarded(speech, destination, alive).await);
+    assert_eq!(
+        remaining_model_files(&fixture.paths.model_dir),
+        Vec::<PathBuf>::new()
+    );
     assert!(!fixture.spawned());
 }
 
@@ -478,6 +497,10 @@ async fn changing_settings_during_first_download_discards_partial_model() {
     Arc::make_mut(&mut next.active_values).insert("voice.enabled".into(), json!(false));
     running.config.send(next).unwrap();
     assert!(assert_partial_download_discarded(speech, destination, alive).await);
+    assert_eq!(
+        remaining_model_files(&fixture.paths.model_dir),
+        Vec::<PathBuf>::new()
+    );
     assert!(!fixture.spawned());
     running.stop().await;
 }
