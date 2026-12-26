@@ -344,6 +344,7 @@ impl LifecyclePort for LifecycleCalls {
             LifecyclePass {
                 decision: LifecycleDecision::NoDecision,
                 prompt_delivery: None,
+                plan_write: None,
             }
         })
     }

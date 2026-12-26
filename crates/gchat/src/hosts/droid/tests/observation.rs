@@ -69,6 +69,7 @@ impl LifecyclePort for Observation {
                         context,
                         Vec::new(),
                     )),
+                    plan_write: None,
                 };
             }
             let decision = if event == LifecycleEvent::BeforeTool {
@@ -84,6 +85,7 @@ impl LifecyclePort for Observation {
             LifecyclePass {
                 decision,
                 prompt_delivery: None,
+                plan_write: None,
             }
         })
     }

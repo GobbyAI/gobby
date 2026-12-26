@@ -71,6 +71,7 @@ impl LifecyclePort for Port {
             LifecyclePass {
                 decision,
                 prompt_delivery: None,
+                plan_write: None,
             }
         })
     }
