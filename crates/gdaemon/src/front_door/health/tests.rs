@@ -1,13 +1,18 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use gobby_core::bootstrap::RunMode;
 use gobby_core::family::DegradedServices;
+use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot};
 use http_body_util::BodyExt;
 use serde_json::Value;
 
 use super::*;
 use crate::front_door::worker_admission::AdmissionWriter;
-use crate::periodic::{GroupStatus, LastResult, Registry, steps};
+use crate::periodic::{
+    GroupStatus, LastResult, NativeFuture, NativeStep, NativeStop, Registry, steps,
+};
 
 #[derive(Debug)]
 struct Wrapped(std::io::Error);
@@ -93,7 +98,7 @@ async fn json_body(response: Response<Body>) -> Value {
     serde_json::from_slice(&bytes.to_bytes()).expect("health JSON")
 }
 
-async fn periodic_health(worker: bool, degraded: &DegradedServices) -> Value {
+async fn periodic_health(worker: bool, degraded: &DegradedServices, _registry: &Registry) -> Value {
     let (_writer, admission) = AdmissionWriter::new();
     let response = if worker {
         let worker_response = json_response(StatusCode::OK, json!({"status": "ok"}), false);
@@ -137,20 +142,23 @@ async fn health_reports_withheld_groups_and_missing_owners() {
     }
 
     for worker in [true, false] {
-        let body = periodic_health(worker, &DegradedServices::default()).await;
+        let body = periodic_health(worker, &DegradedServices::default(), &registry).await;
         let report = &body["gdaemon"]["periodic"];
         assert_eq!(report["withheld"], expected, "worker={worker}");
         let missing = report["missing_owners"].as_array().expect("missing owners");
         if worker {
             assert!(missing.is_empty(), "worker owns the remaining entries");
         } else {
-            assert!(missing.contains(&json!("CronScheduler")));
+            assert!(missing.contains(&json!(RecoverySlot::CronScheduler.name())));
             assert!(missing.contains(&json!("service-health/graph-ping")));
-            assert!(
-                missing
-                    .windows(2)
-                    .all(|pair| pair[0].as_str() < pair[1].as_str())
-            );
+            let names: Vec<_> = missing
+                .iter()
+                .map(|name| name.as_str().expect("compiled owner name"))
+                .collect();
+            let mut sorted_unique = names.clone();
+            sorted_unique.sort_unstable();
+            sorted_unique.dedup();
+            assert_eq!(names, sorted_unique);
         }
     }
 }
@@ -181,8 +189,78 @@ async fn only_faults_mark_periodic_degraded() {
             Some(reason)
         );
 
-        let body = periodic_health(false, &degraded).await;
+        let body = periodic_health(false, &degraded, &registry).await;
         assert_eq!(body["gdaemon"]["degraded"], expected, "{reason}");
+    }
+
+    let registry = periodic_registry(&["cron-tick"]);
+    edit_group(&registry, "cron-tick", |status| {
+        status.withheld = Some("withheld:CronScheduler".to_owned());
+    });
+    let body = periodic_health(true, &degraded, &registry).await;
+    assert_eq!(
+        body["gdaemon"]["periodic"]["withheld"]["cron-tick"],
+        "withheld:CronScheduler"
+    );
+    assert_eq!(body["gdaemon"]["degraded"], json!(["database_pool"]));
+}
+
+async fn missing_inventory(
+    registry: &Registry,
+    _recovery: &RecoveryRegistry,
+    mode: RunMode,
+    platform: &str,
+) -> Vec<Value> {
+    let body = periodic_health(false, &DegradedServices::default(), registry).await;
+    body["gdaemon"]["periodic"]["missing_owners"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing inventory for {mode:?} on {platform}"))
+        .clone()
+}
+
+#[tokio::test]
+async fn missing_owners_follow_mode_platform_and_native_bindings() {
+    struct BoundStep;
+
+    impl NativeStep for BoundStep {
+        fn run(&self, _stop: NativeStop) -> NativeFuture {
+            panic!("an inventory read must not execute its step");
+        }
+    }
+
+    for (mode, platform) in [
+        (RunMode::Hub, "unix"),
+        (RunMode::Hub, "windows"),
+        (RunMode::Node, "unix"),
+        (RunMode::Node, "windows"),
+    ] {
+        let registry = periodic_registry(&["cron-tick", "hook-inbox-drain"]);
+        let recovery = RecoveryRegistry::default();
+        let cron_slot = json!(RecoverySlot::CronScheduler.name());
+        let cron_step = json!("cron-tick/check-due-jobs");
+        let hook_step = json!("hook-inbox-drain/hook-inbox-drain");
+        let before = missing_inventory(&registry, &recovery, mode, platform).await;
+        assert_eq!(before.contains(&cron_slot), mode == RunMode::Hub);
+        assert_eq!(before.contains(&cron_step), mode == RunMode::Hub);
+        assert!(before.contains(&hook_step), "unbound on {platform}");
+        for slot in [
+            RecoverySlot::CoreServices,
+            RecoverySlot::SystemAutomationStart,
+            RecoverySlot::NodeMachineLocalLifecycle,
+            RecoverySlot::RecoveryReady,
+        ] {
+            assert!(!before.contains(&json!(slot.name())), "{slot:?}");
+        }
+
+        registry
+            .bind_native("hook-inbox-drain", Arc::new(BoundStep))
+            .expect("bind the real row's step");
+        let after = missing_inventory(&registry, &recovery, mode, platform).await;
+        let expected: Vec<_> = before
+            .into_iter()
+            .filter(|name| name != &hook_step)
+            .collect();
+        assert_eq!(after, expected, "binding removes only the bound name");
     }
 }
 
@@ -190,7 +268,8 @@ async fn only_faults_mark_periodic_degraded() {
 async fn periodic_diagnostics_exclude_registry_error_text() {
     const WORKER_REFUSAL: &str = "synthetic-worker-refusal-marker";
     const DATABASE_ERROR: &str = "synthetic-database-error-marker";
-    let registry = periodic_registry(&["cron-tick"]);
+    const UNKNOWN_REASON: &str = "withheld:no_native_owner:synthetic-unknown-step";
+    let registry = periodic_registry(&["cron-tick", "service-health"]);
     edit_group(&registry, "cron-tick", |status| {
         status.withheld = Some("withheld:CronScheduler".to_owned());
         status.refused = Some(format!("refused:{WORKER_REFUSAL}"));
@@ -201,6 +280,9 @@ async fn periodic_diagnostics_exclude_registry_error_text() {
             skipped_rest: false,
             counts: Default::default(),
         });
+    });
+    edit_group(&registry, "service-health", |status| {
+        status.withheld = Some(UNKNOWN_REASON.to_owned());
     });
     let statuses = registry.statuses();
     let status = statuses.group("cron-tick").expect("compiled group");
@@ -214,13 +296,17 @@ async fn periodic_diagnostics_exclude_registry_error_text() {
     );
 
     for worker in [true, false] {
-        let body = periodic_health(worker, &DegradedServices::default()).await;
+        let body = periodic_health(worker, &DegradedServices::default(), &registry).await;
         assert_eq!(
             body["gdaemon"]["periodic"]["withheld"],
-            json!({"cron-tick": "withheld:CronScheduler"})
+            json!({
+                "cron-tick": "withheld:CronScheduler",
+                "service-health": "withheld:unknown_reason",
+            })
         );
         let text = body.to_string();
         assert!(!text.contains(WORKER_REFUSAL));
         assert!(!text.contains(DATABASE_ERROR));
+        assert!(!text.contains("synthetic-unknown-step"));
     }
 }

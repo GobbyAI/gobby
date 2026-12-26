@@ -45,15 +45,19 @@ impl AuthorityFixture {
     }
 
     fn attach(&self, handle: &DriverHandle) -> bool {
+        let (generation, succeeded) = {
+            let reached = self.progress.borrow();
+            (reached.spawn, reached.succeeded.iter().copied().collect())
+        };
         handle.attach_native(
             NoWorkerAuthority::issue_for_periodic_test(
-                GENERATION,
+                generation,
                 self.fence.clone(),
                 self.lease.subscribe(),
                 self.progress.subscribe(),
                 self.stopping.subscribe(),
             ),
-            self.progress.borrow().succeeded.iter().copied().collect(),
+            succeeded,
         )
     }
 }
@@ -407,6 +411,104 @@ async fn a_missing_recovery_slot_withholds_a_bound_row() {
         );
         assert_eq!(probe.run_count(), usize::from(slot_succeeded));
         handle.drain().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_safe_periodic_warning_follows_each_generation() {
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const WORKER_REFUSAL: &str = "synthetic-worker-refusal-marker";
+    const DATABASE_ERROR: &str = "synthetic-database-error-marker";
+    const UNKNOWN_STEP: &str = "synthetic-unknown-step";
+    const WARNING: &str = "periodic generation withheld work";
+
+    let output = Output::default();
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let warnings = || {
+        String::from_utf8(output.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(WARNING))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let sweep = crate::periodic::sweep::sweep_group();
+    let sweep_name = sweep.group.clone();
+    let cron = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|spec| spec.group == "cron-tick")
+        .expect("compiled cron row");
+    let registry = registry_with_defaults(vec![sweep, cron]);
+    registry.update(0, None, |status| {
+        status.refused = Some(format!("refused:{WORKER_REFUSAL}"));
+        status.withheld = Some(format!("withheld:no_native_owner:{UNKNOWN_STEP}"));
+    });
+    registry.update(1, None, |status| {
+        status.last_result = Some(crate::periodic::LastResult {
+            ok: false,
+            error: Some(DATABASE_ERROR.to_owned()),
+            timed_out: false,
+            skipped_rest: false,
+            counts: Default::default(),
+        });
+    });
+    let authority = AuthorityFixture::new();
+    let handle = authority.driver(&registry);
+    assert!(warnings().is_empty(), "no warning before attachment");
+
+    for generation in [GENERATION, GENERATION + 1] {
+        authority
+            .progress
+            .send_modify(|reached| reached.spawn = generation);
+        assert!(authority.attach(&handle));
+        settle_for(SECOND).await;
+        assert_eq!(registry.generation(), Some(generation));
+        let statuses = registry.statuses();
+        let cron = statuses.group("cron-tick").unwrap();
+        assert_eq!(cron.withheld.as_deref(), Some("withheld:CronScheduler"));
+        assert_eq!(
+            cron.last_result.as_ref().unwrap().error.as_deref(),
+            Some(DATABASE_ERROR)
+        );
+        let sweep = statuses.group(&sweep_name).unwrap();
+        assert_eq!(sweep.refused, Some(format!("refused:{WORKER_REFUSAL}")));
+    }
+
+    handle.drain().await;
+    let warnings = warnings();
+    assert_eq!(warnings.len(), 2, "one warning per attached generation");
+    for (warning, generation) in warnings.iter().zip([GENERATION, GENERATION + 1]) {
+        assert!(warning.contains(&format!("generation={generation}")));
+        assert!(warning.contains("cron-tick"));
+        assert!(warning.contains("withheld:CronScheduler"));
+        assert!(warning.contains("cron-tick/check-due-jobs"));
+        assert!(warning.contains("withheld:unknown_reason"));
+        assert!(!warning.contains(UNKNOWN_STEP));
+        assert!(!warning.contains(WORKER_REFUSAL));
+        assert!(!warning.contains(DATABASE_ERROR));
     }
 }
 
