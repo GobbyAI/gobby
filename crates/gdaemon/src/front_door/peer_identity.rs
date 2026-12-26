@@ -5,8 +5,10 @@
 //! pending observation of the accepted socket's endpoints, which the OS is asked about
 //! only when a consumer reads it, so traffic that never asks pays no process scan.
 
+use std::cell::Cell;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::http::Request;
 use gobby_core::admission::{
@@ -150,57 +152,145 @@ pub(crate) fn local_tuple(peer: SocketAddr, local: SocketAddr) -> Option<Accepte
     local_pair.then_some(AcceptedTuple { client, server })
 }
 
+/// The reads one resolution may still repeat. A busy host can cut a read short; only such an
+/// inconclusive read is repeated, never an answer.
+struct Repeats {
+    left: u8,
+    until: Instant,
+}
+
+impl Repeats {
+    fn new() -> Self {
+        Self {
+            left: 2,
+            until: Instant::now() + Duration::from_secs(1),
+        }
+    }
+
+    /// Whether one more read may run, which this call then counts.
+    fn take(&mut self) -> bool {
+        let granted = self.left > 0 && Instant::now() < self.until;
+        if granted {
+            self.left -= 1;
+        }
+        granted
+    }
+}
+
 /// The one live owner of `tuple`'s client socket, with its claimant, or `None` when the
 /// table misses, refuses, finds more than one owner, or reads a different owner or start
-/// on the second look.
+/// on the second look. Each refusal logs its class and nothing about any process.
 pub(crate) fn resolve(
     table: &dyn ProcessTable,
     tuple: AcceptedTuple,
 ) -> Option<VerifiedSocketPeer> {
-    let pid = sole_owner(table.socket_owners(tuple)?)?;
-    let start = table.start(pid)?;
-    let claimant = claimant(table, pid);
-    // The second look: the same one owner, started at the same instant, so a socket that
-    // closed or a pid reused while the claimant was read proves nothing.
-    let stable = sole_owner(table.socket_owners(tuple)?)? == pid && table.start(pid)? == start;
-    stable.then(|| VerifiedSocketPeer::new(pid, start, claimant))
+    prove(table, tuple)
+        .inspect_err(|class| tracing::warn!(class, "could not prove the socket peer"))
+        .ok()
 }
 
-/// The only pid among `owners`; a socket two processes share has no one owner.
-fn sole_owner(mut owners: Vec<u32>) -> Option<u32> {
+/// [`resolve`], with the class of a refusal.
+fn prove(
+    table: &dyn ProcessTable,
+    tuple: AcceptedTuple,
+) -> Result<VerifiedSocketPeer, &'static str> {
+    let mut repeats = Repeats::new();
+    let pid = sole_owner(table, tuple, &mut repeats)?;
+    let start = table.start(pid).ok_or("start_unread")?;
+    let claimant = loop {
+        match claimant(table, pid) {
+            Err(Unread) if repeats.take() => {}
+            read => break read,
+        }
+    };
+    // The second look: the same one owner, started at the same instant, so a socket that
+    // closed or a pid reused while the claimant was read proves nothing.
+    if sole_owner(table, tuple, &mut repeats)? != pid
+        || table.start(pid).ok_or("start_unread")? != start
+    {
+        return Err("owner_changed");
+    }
+    let claimant = claimant.unwrap_or_else(|Unread| {
+        tracing::warn!(
+            class = "claimant_unread",
+            "could not read the socket peer's CLI"
+        );
+        None
+    });
+    Ok(VerifiedSocketPeer::new(pid, start, claimant))
+}
+
+/// The only pid holding the socket; a socket two processes share has no one owner.
+fn sole_owner(
+    table: &dyn ProcessTable,
+    tuple: AcceptedTuple,
+    repeats: &mut Repeats,
+) -> Result<u32, &'static str> {
+    let mut owners = loop {
+        if let Some(owners) = table.socket_owners(tuple) {
+            break owners;
+        }
+        if !repeats.take() {
+            return Err("incomplete_scan");
+        }
+    };
     owners.sort_unstable();
     owners.dedup();
     match owners.as_slice() {
-        [pid] => Some(*pid),
-        [] | [_, _, ..] => None,
+        [pid] => Ok(*pid),
+        [] => Err("no_owner"),
+        [_, _, ..] => Err("several_owners"),
     }
 }
 
+/// A read on the way to the claimant failed, so nothing is known about it.
+struct Unread;
+
+/// The process that adopts one whose parent exited. An unprivileged daemon may be refused
+/// every read of it, so when it cannot be read it counts as no parent.
+const INIT_PID: u32 = 1;
+
 /// The CLI the socket owner's parent proves, as Python's claimant resolves it
-/// (`hooks/session_claimant.py:159-184`): none when the parent is missing or cannot be
-/// read, or is a shared host of another user. A `codex` whose arguments read empty or not at
-/// all may be a shared host, so it proves nothing either.
-fn claimant(table: &dyn ProcessTable, pid: u32) -> Option<PeerClaimant> {
-    let parent_pid = table.info(pid)?.parent?;
-    let parent = table.info(parent_pid)?;
+/// (`hooks/session_claimant.py:159-184`): none when the parent is missing or is a shared
+/// host of another user. A `codex` whose arguments read empty may be a shared host, so it
+/// proves nothing either.
+fn claimant(table: &dyn ProcessTable, pid: u32) -> Result<Option<PeerClaimant>, Unread> {
+    let Some(parent_pid) = table.info(pid).ok_or(Unread)?.parent else {
+        return Ok(None);
+    };
+    let parent = match table.info(parent_pid) {
+        Some(parent) => parent,
+        None if parent_pid == INIT_PID => return Ok(None),
+        None => return Err(Unread),
+    };
     if is_codex_shared_host(&parent) {
         // The worker is the operator's own; another user's worker proves nothing.
-        if table.real_uid(parent_pid)? != table.own_uid() {
-            return None;
+        if table.real_uid(parent_pid).ok_or(Unread)? != table.own_uid() {
+            return Ok(None);
         }
-        let start = table.start(parent_pid)?;
-        return Some(PeerClaimant::SharedHost { parent_pid, start });
+        let start = table.start(parent_pid).ok_or(Unread)?;
+        return Ok(Some(PeerClaimant::SharedHost { parent_pid, start }));
     }
     if !is_single_session_cli(&parent) {
-        return None;
+        // Without its arguments the parent was not judged; with empty ones it was.
+        return parent.argv.map(|_| None).ok_or(Unread);
     }
-    let cli_pid = stable_cli_pid_with(parent_pid, |pid| table.info(pid))?;
-    let start = table.start(cli_pid)?;
-    Some(PeerClaimant::Cli {
+    // The walk keeps the parent when the process above it cannot be read, so note that here.
+    let unread = Cell::new(false);
+    let cli_pid = stable_cli_pid_with(parent_pid, |pid| {
+        let info = table.info(pid);
+        if info.is_none() && pid != INIT_PID {
+            unread.set(true);
+        }
+        info
+    });
+    let cli_pid = cli_pid.filter(|_| !unread.get()).ok_or(Unread)?;
+    let start = table.start(cli_pid).ok_or(Unread)?;
+    Ok(Some(PeerClaimant::Cli {
         parent_pid,
         cli_pid,
         start,
-    })
+    }))
 }
 
 struct TableProbe {
