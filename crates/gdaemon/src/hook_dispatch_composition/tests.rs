@@ -75,6 +75,7 @@ mod manager_start;
 mod post_compact;
 mod project_reads;
 mod recorded_receipt;
+pub(crate) use recorded_receipt::native_receipt_lifecycle;
 mod summary;
 mod typed_stop;
 
@@ -401,7 +402,7 @@ impl Webhooks for Fixture {
     }
 }
 
-struct Release;
+pub(crate) struct Release;
 
 impl AdmissionRelease for Release {
     fn release(&mut self) {}

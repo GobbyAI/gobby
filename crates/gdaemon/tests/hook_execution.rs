@@ -566,6 +566,7 @@ struct Parts<D = Recorder> {
     activation: bool,
     /// The workspace reader serve inserts, which pane label announcements publish through.
     workspaces: Option<WorkspaceRead>,
+    edit_trigger: Option<Arc<gobby_codeindex::jobs::trigger::EditTrigger>>,
     /// The stop control the lanes read; `None` keeps one with no stop reserved.
     stop: Option<StopControl>,
     /// The attention store the lanes write; `None` keeps one that publishes nowhere.
@@ -606,6 +607,7 @@ impl<D> Parts<D> {
             status: None,
             activation: false,
             workspaces: None,
+            edit_trigger: None,
             stop: None,
             attention: None,
             completion: None,
@@ -638,6 +640,9 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
     let summarizes = model.is_some();
     if let Some(model) = model {
         extensions.insert(model);
+    }
+    if let Some(trigger) = parts.edit_trigger {
+        extensions.insert_shared(trigger);
     }
     let (config_publisher, config) = config_channel(parts.config);
     // Serve hands the door its lane handles only over the hub pool and the transcript host.
@@ -4826,6 +4831,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         status: None,
         activation: false,
         workspaces: None,
+        edit_trigger: None,
         stop: None,
         attention: None,
         completion: None,

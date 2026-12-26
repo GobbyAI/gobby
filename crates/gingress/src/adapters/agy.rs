@@ -241,6 +241,18 @@ impl<'a> AgyAdapter<'a> {
             event
                 .metadata
                 .insert("original_tool_name".into(), name.clone());
+            // Path readers that use file_paths directly need the same complete target set.
+            if matches!(name.as_str(), Some("read_file" | "write_file"))
+                && let Some(paths) = event
+                    .data
+                    .get("canonical_file_paths")
+                    .filter(|paths| paths.as_array().is_some_and(|paths| paths.len() > 1))
+                    .cloned()
+                && let Some(Value::Object(args)) = event.data.get_mut("tool_input")
+                && args.get("Path").is_some_and(Value::is_string)
+            {
+                args.insert("file_paths".into(), paths);
+            }
         }
         // Python's tool_input is the toolCall's own args dict, so normalization writes
         // show in both places.

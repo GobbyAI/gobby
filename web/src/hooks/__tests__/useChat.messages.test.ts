@@ -267,7 +267,7 @@ describe("useChat message and conversation state", () => {
 
       act(() => {
         reconnectWs.simulateClose();
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(4_000);
       });
       act(() => mockWs.instances[2].simulateOpen());
 

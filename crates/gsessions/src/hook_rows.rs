@@ -928,7 +928,9 @@ impl<'a> HookRows<'a> {
 /// Whether a usage write changed its row. A failed one is logged and does not stop the hook.
 fn written(session_id: Uuid, write: Result<u64, TransactionError>) -> bool {
     write
-        .inspect_err(|error| tracing::error!(%session_id, %error, "Failed to update session usage"))
+        .inspect_err(|error| {
+            tracing::error!(%session_id, error_class = error.log_class(), "Failed to update session usage");
+        })
         .is_ok_and(|changed| changed > 0)
 }
 
@@ -957,7 +959,7 @@ fn status_succeeded(session_id: Uuid, status: &str, result: Row) -> bool {
             false
         }
         Err(error) => {
-            tracing::error!(%session_id, status, %error, "Failed to update session status");
+            tracing::error!(%session_id, status, error_class = error.class().as_str(), "Failed to update session status");
             false
         }
     }

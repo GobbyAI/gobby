@@ -117,6 +117,28 @@ pub enum TransactionError {
     DeadlinePassed,
 }
 
+impl TransactionError {
+    /// Classify a transaction failure without formatting database or pool error payloads.
+    pub fn log_class(&self) -> &'static str {
+        match self {
+            Self::Pool(_) => "pool",
+            Self::Server(_) => "statement",
+            Self::IndeterminateCommit(_) | Self::IndeterminateCommitTimeout => {
+                "indeterminate_commit"
+            }
+            Self::RollbackUnconfirmed(_) => "rollback_unconfirmed",
+            Self::Aborted => "aborted",
+            Self::SnapshotCallbackRegistered => "snapshot_callback",
+            Self::LockOrder { .. } => "lock_order",
+            Self::EmptyLockTarget => "empty_lock_target",
+            Self::Row(_) => "row",
+            Self::Stale(_) => "stale_authority",
+            Self::Unfenced => "unfenced",
+            Self::DeadlinePassed => "deadline_passed",
+        }
+    }
+}
+
 /// One open transaction, lent to the `Pool::transaction` closure.
 pub struct Transaction<'c> {
     inner: deadpool_postgres::Transaction<'c>,

@@ -515,25 +515,48 @@ impl MemoryStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut connection = self.pool.get().await?;
         const UPDATE: &str = "UPDATE memories
             SET surfaced_count = COALESCE(surfaced_count, 0) + 1, last_surfaced_at = now()
             WHERE id = $1 AND deleted_at IS NULL
               AND (last_surfaced_at IS NULL OR now() - last_surfaced_at >= make_interval(secs => $2))";
         if self.compare.load(Ordering::Acquire) {
-            let transaction = connection.transaction().await?;
-            let mut result = Ok(());
-            for id in ids {
-                if let Err(error) = transaction.execute(UPDATE, &[&id, &debounce]).await {
-                    result = Err(error);
-                    break;
+            // Compare checks the same statements, then rolls back the batch even on success.
+            enum Shadow {
+                RollBack,
+                Failed(TransactionError),
+            }
+            impl From<TransactionError> for Shadow {
+                fn from(error: TransactionError) -> Self {
+                    Self::Failed(error)
                 }
             }
-            transaction.rollback().await?;
-            result?;
+            let result = self
+                .pool
+                .fenced_transaction(None, async |tx| {
+                    for id in ids {
+                        tx.execute(UPDATE, &[&id, &debounce]).await?;
+                    }
+                    Err::<(), _>(Shadow::RollBack)
+                })
+                .await;
+            if let Err(Shadow::Failed(error)) = result {
+                return Err(error.into());
+            }
         } else {
             for id in ids {
-                if connection.execute(UPDATE, &[&id, &debounce]).await.is_err() {
+                let result = self
+                    .pool
+                    .fenced_transaction(None, async |tx| {
+                        tx.execute(UPDATE, &[&id, &debounce]).await
+                    })
+                    .await;
+                if let Err(error) = result {
+                    if matches!(
+                        error,
+                        TransactionError::Stale(_) | TransactionError::Unfenced
+                    ) {
+                        return Err(error.into());
+                    }
                     log::warn!("Memory surfaced statistics update failed");
                 }
             }

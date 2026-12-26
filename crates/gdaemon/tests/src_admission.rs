@@ -26,6 +26,7 @@ use gobby_core::family::{
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, Credential, Gate, PathMatch, RouteClaim, RouteFamily};
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -104,8 +105,11 @@ fn unconfigured_state(addr: SocketAddr) -> Result<FrontDoorState> {
 struct LiveFixture;
 
 impl CapabilityLiveness for LiveFixture {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

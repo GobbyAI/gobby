@@ -18,10 +18,11 @@ use gobby_agents::host::{
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, PathMatch};
 use gobby_daemon::front_door::FrontDoor;
 use gobby_daemon::front_door::browser_testing::ObservedPeer;
 use gobby_daemon::front_door::compare::{CompareLog, Outcome};
+use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::front_door::waivers::WaiverManifest;
 use http_body_util::BodyExt;
 use serde_json::Value;
@@ -229,6 +230,98 @@ async fn compare_attention_mutations_call_python_only() {
     let rows = records(home.path());
     assert_eq!(rows.len(), WRITES.len());
     assert!(rows.iter().all(|row| row["native_status"].is_null()));
+}
+
+#[test]
+fn the_registry_holds_the_attention_family_and_its_four_claims() {
+    let family = FAMILIES
+        .iter()
+        .find(|family| family.name() == "attention")
+        .expect("the registry holds the attention family");
+    assert_eq!(family.default_backend(), RouteBackend::Proxy);
+    let claims: Vec<_> = family
+        .route_claims()
+        .iter()
+        .map(|claim| (claim.method.clone(), claim.path))
+        .collect();
+    assert_eq!(
+        claims,
+        [
+            (Some(Method::GET), PathMatch::Exact(ROSTER)),
+            (
+                Some(Method::POST),
+                PathMatch::Template("/api/attention/{}/metadata"),
+            ),
+            (
+                Some(Method::POST),
+                PathMatch::Template("/api/attention/{}/seen"),
+            ),
+            (
+                Some(Method::POST),
+                PathMatch::Template("/api/attention/{}/respond"),
+            ),
+        ],
+    );
+}
+
+/// Sends the roster read and the three writes through the registered families, and returns each
+/// answer with the requests Python got.
+async fn registered_attention(
+    routes: BTreeMap<String, RouteBackend>,
+) -> Result<(Vec<(StatusCode, Value)>, Vec<String>)> {
+    let (backend, seen) = python().await;
+    let home = tempfile::tempdir()?;
+    let (state, _) = attention_state(backend, home.path(), &RosterFixture, RouteBackend::Proxy);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    let door = FrontDoor::new(state, table);
+    let respond = json!({
+        "attention_id": "episode", "fingerprint": REPLAY_FINGERPRINT, "answer": {"option": 1},
+    })
+    .to_string();
+    let mut answers = Vec::new();
+    for (method, path, body) in [
+        (Method::GET, ROSTER, b"".as_slice()),
+        (Method::POST, WRITES[0].0, WRITES[0].1),
+        (Method::POST, WRITES[1].0, WRITES[1].1),
+        (Method::POST, WRITES[2].0, respond.as_bytes()),
+    ] {
+        let request = attention_request(method, path, body);
+        let peer = ([127, 0, 0, 1], 8080).into();
+        let response = tokio::time::timeout(TIMEOUT, door.handle(request, peer, false)).await?;
+        let status = response.status();
+        let body = response.into_body().collect().await?.to_bytes();
+        answers.push((status, serde_json::from_slice(&body)?));
+    }
+    let received = seen.lock().expect("proxy requests");
+    let received = received.iter().map(|(_, path, _)| path.clone()).collect();
+    Ok((answers, received))
+}
+
+#[tokio::test]
+async fn default_routes_send_every_attention_request_to_python() -> Result<()> {
+    let (answers, received) = registered_attention(BTreeMap::new()).await?;
+    assert_eq!(
+        received,
+        [ROSTER, WRITES[0].0, WRITES[1].0, WRITES[2].0],
+        "each request reaches Python once",
+    );
+    let statuses: Vec<_> = answers.iter().map(|(status, _)| *status).collect();
+    let created = StatusCode::CREATED;
+    assert_eq!(statuses, [StatusCode::OK, created, created, created]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_routes_answer_every_attention_request_without_python() -> Result<()> {
+    let routes = BTreeMap::from([("attention".to_owned(), RouteBackend::Native)]);
+    let (answers, received) = registered_attention(routes).await?;
+    assert_eq!(received, Vec::<String>::new(), "Python gets no request");
+    let missing_store = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"detail": {"code": "attention_unavailable"}}),
+    );
+    assert_eq!(answers, vec![missing_store; 4]);
+    Ok(())
 }
 
 const REPLAY_SESSION: &str = "00000000-0000-4000-8000-000000000101";

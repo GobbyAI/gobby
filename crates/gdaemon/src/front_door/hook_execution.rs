@@ -403,6 +403,10 @@ impl HookExecution {
         let (mut delivery, delivery_id) =
             replay_evidence::AdmittedHookDelivery::project(&adapter, replayed);
         delivery.mutation_scope = mutation_scope;
+        // Both prebuilt lanes and lanes built on first use receive this delivery.
+        if !replayed && event.event_type == HookEventType::AfterTool && scope == EpochScope::Local {
+            delivery.edit_trigger = self.context.extension();
+        }
         let binding = PassBinding {
             delivery: &delivery,
             rows: &rows,

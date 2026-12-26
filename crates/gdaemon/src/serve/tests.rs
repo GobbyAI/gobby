@@ -9,6 +9,9 @@ use gobby_core::family::Extensions;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
+#[cfg(unix)]
+mod summary_cli;
+
 mod serving_owner {
     mod switch_routes;
 
@@ -71,7 +74,7 @@ mod serving_owner {
         }
     }
 
-    fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
+    pub(super) fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
         let url = match database_url_for_tests() {
             Ok(url) => url,
             Err(DbUrlError::Unset) => {
@@ -483,11 +486,14 @@ async fn accept_loop_serves_after_transient_emfile() -> Result<()> {
 struct AlwaysLive;
 
 impl crate::front_door::admission::browser::CapabilityLiveness for AlwaysLive {
-    fn is_live<'a>(
+    fn try_is_live<'a>(
         &'a self,
         _claims: &'a gobby_core::admission::AgentClaims,
-    ) -> gobby_core::route_family::BoxFut<'a, bool> {
-        Box::pin(async { true })
+    ) -> gobby_core::route_family::BoxFut<
+        'a,
+        Result<bool, crate::front_door::admission::agent::AuthorityUnavailable>,
+    > {
+        Box::pin(async { Ok(true) })
     }
 }
 

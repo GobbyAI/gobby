@@ -21,6 +21,7 @@ pub struct NativeTools {
     post_dispatch: Arc<dyn PostDispatch>,
     leases: Option<Arc<Leases>>,
     proxy: Option<Arc<ProxyBackend>>,
+    machine: Option<String>,
     pub(super) compare: Option<super::compare::CompareBackend>,
 }
 
@@ -39,8 +40,21 @@ impl NativeTools {
             post_dispatch: Arc::new(NoPostDispatch),
             leases: None,
             proxy: None,
+            machine: None,
             compare: None,
         }
+    }
+
+    /// These tools with `machine`, this daemon's own machine id, given to every handler as
+    /// `ToolContext::machine_id`. Without one a handler that needs it reads or refuses.
+    pub fn with_machine(mut self, machine: Option<String>) -> Self {
+        self.machine = machine;
+        self
+    }
+
+    /// This daemon's machine id, when one is bound.
+    pub fn machine(&self) -> Option<&str> {
+        self.machine.as_deref()
     }
 
     /// Binds Compare for a table explicitly constructed with Compare entries.

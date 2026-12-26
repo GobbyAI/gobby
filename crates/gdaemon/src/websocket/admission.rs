@@ -65,6 +65,14 @@ pub(super) fn decide<B>(entry: EntryMode, request: &Request<B>) -> Result<Caller
     }
 }
 
+/// The refusal on `entry` of a caller whose credential cannot be followed.
+pub(super) fn unproven(entry: EntryMode) -> Refused {
+    match entry {
+        EntryMode::Direct => Refused::Http(StatusCode::FORBIDDEN, INVALID_TOKEN),
+        EntryMode::Browser => Refused::Close,
+    }
+}
+
 /// Python's browser owner reads only the forwarded credential headers and the identity
 /// the front door stamped for a resolved key. It never sees a session selector, so a
 /// resolved key upgrades as an unbound API-key caller even where native admission refused

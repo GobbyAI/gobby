@@ -241,7 +241,11 @@ async fn compact_web_chat(
             })
             .await;
         if let Err(error) = &recorded {
-            tracing::warn!(%session_id, %attempt_id, %error, "compact delivery was not recorded");
+            let error_class = match error {
+                HandoffError::Refused(_) => "refused",
+                HandoffError::Storage(error) => error.log_class(),
+            };
+            tracing::warn!(%session_id, %attempt_id, error_class, "compact delivery was not recorded");
         }
         result["handoff_delivered"] = Value::Bool(recorded.is_ok());
     }

@@ -329,6 +329,62 @@ async fn recorded_http_cleanup_previews_for_admitted_callers() -> Result<()> {
 }
 
 #[tokio::test]
+async fn stale_lease_refuses_rebound_mcp_cleanup() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rebind};
+    let fixture = Fixture::open().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let before = fixture.rows().await?;
+    let capture = fixture.pool.capture_fence();
+    rebind(&owner, &fixture.pool).await?;
+    let caller = fixture.caller("api_key")?;
+    let args = json!({"dry_run": false});
+    let cleanup = || {
+        gobby_agents::mcp::call(
+            &fixture.context,
+            fixture.project,
+            &caller,
+            "gobby-worktrees",
+            "cleanup_stale_worktrees",
+            &args,
+        )
+    };
+    let reply = capture.clone().scope(cleanup()).await;
+    assert_eq!(fixture.rows().await?, before, "{reply:?}");
+    assert!(reply.is_err() && capture.refused());
+    assert_eq!(cleanup().await?["success"], true);
+    assert_eq!(fixture.rows().await?[0]["status"], "abandoned");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_lease_refuses_cleanup_but_allows_preview() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let fixture = Fixture::open().await?;
+    let shard: Value = serde_json::from_str(HTTP)?;
+    let path = http_path(&shard)?;
+    let cases = shard["cases"].as_array().context("HTTP cleanup cases")?;
+    let cleanup = cases
+        .iter()
+        .find(|case| case["variant"] == "cleanup")
+        .context("cleanup")?;
+    let preview = cases
+        .iter()
+        .find(|case| case["variant"] == "default" && case["envelope"]["status"] == 200)
+        .context("preview")?;
+    let before = fixture.rows().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    rotate(&owner).await?;
+    assert_eq!(fixture.http(path, preview).await?["status"], 200);
+    let reply = fixture.http(path, cleanup).await?;
+    assert_eq!(fixture.rows().await?, before, "{reply}");
+    assert!(
+        reply["status"].as_u64().is_some_and(|status| status >= 400),
+        "{reply}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn recorded_http_cleanup_marks_only_the_stale_worktree() -> Result<()> {
     let fixture = Fixture::open().await?;
     let shard: Value = serde_json::from_str(HTTP)?;

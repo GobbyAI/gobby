@@ -3,8 +3,8 @@
 use super::{
     ActiveChannel, ActiveChannels, AdapterError, Arc, BindingComms, BindingSession, BoxFut,
     ChannelConfig, ChannelConfigWriter, ChannelRuntime, FallbackComms, FallbackSession, Map, Mutex,
-    Path, PathBuf, Pool, Row, RuntimeView, SendError, StoreError, TELEGRAM_AGENT_TARGETS, Uuid,
-    Value, open_transcript, send,
+    NativeSend, Outgoing, Path, PathBuf, Pool, Row, RuntimeView, SendError, StoreError,
+    TELEGRAM_AGENT_TARGETS, Uuid, Value, open_transcript,
 };
 use gobby_comms::store;
 use gobby_sessions::variables::effective_agent_role;
@@ -21,6 +21,7 @@ pub(super) struct OperatorStore {
     pub(super) pool: Arc<Pool>,
     pub(super) machine: Uuid,
     pub(super) view: Arc<RuntimeView>,
+    pub(super) sender: NativeSend,
     pub(super) roots: Arc<[PathBuf]>,
     pub(super) writes: Arc<Mutex<()>>,
 }
@@ -377,9 +378,11 @@ impl FallbackComms for ProjectSessions<'_> {
                 .active_channel(name)
                 .filter(|entry| super::operator_project(&entry.config) == Some(self.project))
                 .ok_or(SendError::Unavailable)?;
-            send(&entry, content, metadata)
-                .await
-                .map_err(|_| SendError::Unavailable)
+            let outgoing = Outgoing::text(content, None, metadata, None);
+            match self.store.sender.deliver(entry, outgoing).await {
+                Ok(message) if message.status == "sent" => Ok(()),
+                Ok(_) | Err(_) => Err(SendError::Unavailable),
+            }
         })
     }
 }
