@@ -10,6 +10,8 @@ use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_test_support::hub_guard::database_url_for_tests;
 use tokio_postgres::NoTls;
 
+mod file_credit;
+
 const PROJECT: &str = "27453000-0000-4000-8000-0000000000b1";
 const OWNER: &str = "27453000-0000-4000-8000-0000000000b2";
 const TASK: &str = "27453000-0000-4000-8000-0000000000c1";

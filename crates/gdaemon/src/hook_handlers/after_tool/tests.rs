@@ -388,9 +388,7 @@ async fn guarded_step_failures_continue_the_body() {
         "track",
         "handoff",
         "job_tree",
-        "shell_writes",
         "file_mutation",
-        "adopt",
         "finish_git",
     ] {
         let ports = Recorder::shell().failing(step);
@@ -398,11 +396,36 @@ async fn guarded_step_failures_continue_the_body() {
 
         assert_plain_allow(response);
         let mut expected = BASH_ORDER.to_vec();
-        if matches!(step, "job_tree" | "shell_writes") {
-            expected.retain(|call| *call != "adopt Some(\"fixture-tree\")");
-        }
         if step == "job_tree" {
-            expected.retain(|call| *call != "shell_writes Some(\"fixture-tree\")");
+            expected.retain(|call| {
+                !matches!(
+                    *call,
+                    "adopt Some(\"fixture-tree\")" | "shell_writes Some(\"fixture-tree\")"
+                )
+            });
+        }
+        assert_eq!(ports.calls(), expected, "{step}");
+    }
+}
+
+/// RED: a lost file credit is swallowed. The call is completed first, then the hook fails, so that
+/// a replay can credit the files.
+#[tokio::test]
+async fn a_failed_file_credit_fails_the_hook_after_the_completion() {
+    for step in ["shell_writes", "adopt"] {
+        let ports = Recorder::shell().failing(step);
+        let response = after_tool(&mut bash_event(), &ports).await;
+
+        assert_eq!(
+            response,
+            Err(HandlerError::Handler {
+                message: format!("{step} failed"),
+            }),
+            "{step}",
+        );
+        let mut expected = BASH_ORDER.to_vec();
+        if step == "shell_writes" {
+            expected.retain(|call| *call != "adopt Some(\"fixture-tree\")");
         }
         assert_eq!(ports.calls(), expected, "{step}");
     }
@@ -461,7 +484,8 @@ async fn shell_write_failures_log_one_fixed_line_without_the_error() {
         let response = after_tool(&mut bash_event(), &ports).await;
         drop(guard);
 
-        assert_plain_allow(response);
+        // Only the missing job tree of a finished call leaves the hook successful.
+        assert_eq!(response.is_ok(), step == "job_tree", "{step}: {response:?}");
         let logged = String::from_utf8(output.0.lock().expect("log").clone()).expect("utf-8 log");
         let lines: Vec<&str> = logged.lines().collect();
         assert_eq!(lines.len(), 1, "{step}: {logged}");
