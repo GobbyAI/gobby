@@ -26,6 +26,9 @@ mod client_loop;
 #[path = "command_mode.rs"]
 mod command_mode;
 
+#[path = "config_verb.rs"]
+mod config_verb;
+
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
 
@@ -63,6 +66,9 @@ mod host_upgrade_recovery;
 #[path = "info_dialogs.rs"]
 mod info_dialogs;
 
+#[path = "install_assets.rs"]
+mod install_assets;
+
 #[path = "keybind_help.rs"]
 mod keybind_help;
 
@@ -71,6 +77,9 @@ mod keymap;
 
 #[path = "lease_control.rs"]
 mod lease_control;
+
+#[path = "lease_verb.rs"]
+mod lease_verb;
 
 #[path = "logging.rs"]
 mod logging;
@@ -86,6 +95,9 @@ mod mcp_server;
 
 #[path = "menu_bar.rs"]
 mod menu_bar;
+
+#[path = "operator_dispatch.rs"]
+mod operator_dispatch;
 
 #[path = "outage_direct_input.rs"]
 mod outage_direct_input;
@@ -157,6 +169,9 @@ mod turn_status;
 
 #[path = "ui_carve_guard.rs"]
 mod ui_carve_guard;
+
+#[path = "v1a_goldens.rs"]
+mod v1a_goldens;
 
 #[path = "workspace.rs"]
 mod workspace;

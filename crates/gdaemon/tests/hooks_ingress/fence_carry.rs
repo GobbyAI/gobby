@@ -232,6 +232,7 @@ fn answer(response: Value, evaluated: bool) -> AdapterOutcome {
         evaluated,
         credential: None,
         hold: None,
+        notice: None,
     }
 }
 

@@ -64,6 +64,12 @@ async fn answers_are_retried_as_in_python() {
     let cases = fixture["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 44);
     for case in cases {
+        let mut expected = case.clone();
+        // Native channel holds are capped. The Python capture still defines every
+        // other observable result, including retry decisions and reported waits.
+        for wait in expected["backoffs"].as_array_mut().expect("backoffs") {
+            *wait = json!(wait.as_f64().expect("wait").min(120.0));
+        }
         let replies = case["replies"].as_array().expect("replies");
         let next = Cell::new(0);
         let begun = RefCell::new(Vec::new());
@@ -112,7 +118,79 @@ async fn answers_are_retried_as_in_python() {
         ] {
             answer[key] = value;
         }
-        assert_eq!(&answer, case);
+        assert_eq!(answer, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn telegram_huge_json_retry_after_caps_the_hold_without_retrying() {
+    let attempts = Cell::new(0);
+    let waits = Mutex::new(Vec::new());
+    let started = Instant::now();
+    let error = with_retries(
+        None,
+        &|wait| waits.lock().expect("waits").push(wait),
+        || {
+            attempts.set(attempts.get() + 1);
+            assert_eq!(
+                attempts.get(),
+                1,
+                "an oversized wait must end the retry loop"
+            );
+            std::future::ready(read_reply(
+                "sendMessage",
+                TOKEN,
+                429,
+                None,
+                br#"{"parameters":{"retry_after":18446744073709551615}}"#,
+            ))
+        },
+    )
+    .await
+    .expect_err("a rate-limited reply");
+    let TelegramHttpError::Status { retry_after, .. } = error else {
+        panic!("expected a status error, got {error:?}");
+    };
+    assert_eq!(retry_after, Some(Duration::from_secs(u64::MAX)));
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(
+        *waits.lock().expect("waits"),
+        [Duration::from_secs(120)],
+        "the channel hold must be capped at 120 seconds"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn telegram_invalid_json_retry_after_uses_the_header_or_retry_backoff() {
+    for body in [
+        br#"{"parameters":{"retry_after":-1}}"#.as_slice(),
+        br#"{"parameters":{"retry_after":"unreadable"}}"#.as_slice(),
+    ] {
+        for (header, expected) in [(Some("7"), 7), (None, 1)] {
+            let attempts = Cell::new(0);
+            let waits = Mutex::new(Vec::new());
+            let started = Instant::now();
+            with_retries(
+                None,
+                &|wait| waits.lock().expect("waits").push(wait),
+                || {
+                    let result = if attempts.get() == 0 {
+                        read_reply("sendMessage", TOKEN, 429, header, body)
+                    } else {
+                        read_reply("sendMessage", TOKEN, 200, None, b"{}")
+                    };
+                    attempts.set(attempts.get() + 1);
+                    std::future::ready(result)
+                },
+            )
+            .await
+            .expect("the retry succeeds");
+            let expected = Duration::from_secs(expected);
+            assert_eq!(attempts.get(), 2);
+            assert_eq!(*waits.lock().expect("waits"), [expected]);
+            assert_eq!(started.elapsed(), expected);
+        }
     }
 }
 

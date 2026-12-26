@@ -372,6 +372,9 @@ impl ProcessTree {
         let reader = Receiver::from_owned_fd(reader.into())?;
         let mut command = Command::new(spec.command);
         command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::null())
             .args(&spec.args)
             .stdout(writer.try_clone()?)
             .stderr(writer)

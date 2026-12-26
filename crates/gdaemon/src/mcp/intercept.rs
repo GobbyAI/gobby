@@ -57,16 +57,18 @@ use serde_json::{Map, Value, json};
 use super::argument_check;
 use super::authority::{AuthorityClass, DispatchedPair, EffectAuthority};
 use super::call_tool::{self, ClientGuard, WrapperRead};
+mod policy_route;
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
 use super::discovery;
-use super::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use super::dispatch::{CallContext, CanonicalCall, PreDispatch};
 use super::error_code;
+use super::external::{self, GatewayCall};
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::in_process::{self, BoundDispatch};
 use super::metrics::Recorder;
 use super::preflight::Served;
-use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyCall};
+use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyCall, RestForm};
 use super::py_text;
 use super::request_budget::{self, DispatchPhase, NativeCallMetrics};
 use super::routing::{Backend, BackendTable, Dispatch};
@@ -76,6 +78,7 @@ use super::session::{
 };
 use super::surface::{Read, read_capped, resend, too_large};
 use super::variable_doors;
+pub(super) use policy_route::policy_route_where;
 
 /// The principal a Native handler is given for a caller Python reads as the operator.
 const OPERATOR_PRINCIPAL: &str = "operator";
@@ -243,6 +246,9 @@ impl Call<'_> {
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
         let native = matches!(selected, Dispatch::Native(_));
+        let external = (!direct)
+            .then(|| self.tools.external_for(&read.server))
+            .flatten();
         let pool = self.metrics_pool.filter(|_| native);
         let policy = match selected {
             Dispatch::Native(policy) => {
@@ -261,7 +267,10 @@ impl Call<'_> {
                         .iter()
                         .any(|closed| *closed == read.tool) =>
             {
-                Arc::clone(self.tools.proxy()?.policy())
+                Arc::clone(match external {
+                    Some(external) => external.policy(),
+                    None => self.tools.proxy()?.policy(),
+                })
             }
             Dispatch::Proxy => return None,
         };
@@ -298,6 +307,36 @@ impl Call<'_> {
             server: raw,
             ..call.clone()
         };
+        if external.is_some() && !native {
+            if let Some(refusal) = guard.refusal {
+                return failure(refusal);
+            }
+            let leg = GatewayCall {
+                context,
+                caller,
+                canonical: call,
+                served: Served::Mcp,
+                enforce: true,
+                offload: true,
+                cli_internal: false,
+                intent: read.intent,
+                timeout: guard.timeout,
+            };
+            let result = external::dispatch(
+                Arc::clone(self.tools),
+                leg,
+                self.cancel,
+                None,
+                None,
+                Some((Arc::clone(self.table), ticket)),
+            )
+            .await;
+            return if result.form == RestForm::ToolResult {
+                Some(sse(id, self.session, result.result))
+            } else {
+                answer(call_tool::shape(result.result, guard.capped))
+            };
+        }
         if native {
             context.preserve_failure_identity(&call);
         }
@@ -437,8 +476,13 @@ impl Call<'_> {
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
+                        caller_machine: context
+                            .effect_authority
+                            .as_ref()
+                            .and_then(EffectAuthority::verified_machine),
                         principal: handler_principal(&context),
                         caller: handler_caller(&context),
+                        machine_id: tools.machine().map(str::to_owned),
                         intent: read.intent.clone(),
                         dispatch_authority: bound.as_ref().map(|bound| bound.authority().clone()),
                         ..ToolContext::default()
@@ -534,94 +578,14 @@ pub(super) async fn policy_route(
     call: CanonicalCall,
     proxy: bool,
 ) -> Result<(CanonicalCall, Target), Value> {
-    let not_after = *context
-        .policy_not_after
-        .get_or_init(|| context.policy_deadline(policy.deadline()));
-    let decided = tokio::time::timeout_at(not_after, policy.before(context, &call)).await;
-    if let Some(attempt) = context.failure_attempt.get() {
-        use crate::front_door::hook_runtime::pre_dispatch_failure::FailureKind;
-
-        let failure = match &decided {
-            Ok(Ok(PolicyOutcome::Deny(_))) => attempt
-                .evaluation_error
-                .get()
-                .copied()
-                .map(FailureKind::Evaluation),
-            Err(_) => Some(FailureKind::Elapsed),
-            _ => None,
-        };
-        if let Some(kind) = failure {
-            let payload = match decided {
-                Ok(Ok(PolicyOutcome::Deny(payload))) => payload,
-                _ => call_tool::failure("policy evaluation unavailable"),
-            };
-            let elapsed = matches!(kind, FailureKind::Elapsed);
-            let receipt = attempt.offer(kind);
-            if let Some(budget) = &context.request_budget {
-                budget.publish_reply(&payload, false);
-            }
-            let reply_at = if elapsed {
-                not_after
-            } else {
-                context
-                    .request_budget
-                    .as_ref()
-                    .and_then(|budget| budget.deadline())
-                    .unwrap_or_else(|| attempt.writer.reply_wait_limit())
-            };
-            return Err(attempt
-                .writer
-                .settle_reply(receipt, reply_at, payload)
-                .await);
-        }
-        attempt.receipt.take();
-    }
-    let native =
-        |server: &str, tool: &str| matches!(table.dispatch(server, tool), Dispatch::Native(_));
-    match decided {
-        Ok(Ok(PolicyOutcome::Allow)) if native(&call.server, &call.tool) => {
-            Ok((call, Target::Native))
-        }
-        Ok(Ok(PolicyOutcome::Allow)) => Ok((call, Target::Proxy)),
-        Ok(Ok(PolicyOutcome::Deny(payload))) => Err(payload),
-        Ok(Ok(PolicyOutcome::NativeRewrite { call, scope }))
-            if native(&call.server, &call.tool) =>
-        {
-            context
-                .authorize_native_rewrite(&call, *scope)
-                .map(|()| (call, Target::Native))
-                .map_err(|_| call_tool::failure("policy evaluation refused"))
-        }
-        Ok(Ok(PolicyOutcome::Rewrite {
-            server,
-            tool,
-            arguments,
-        })) => {
-            let (arguments, target) = if native(&server, &tool) {
-                let mut merged = call.arguments;
-                merged.extend(arguments);
-                (merged, Target::Native)
-            } else if proxy {
-                (arguments, Target::Proxy)
-            } else {
-                return Err(call_tool::failure(format!(
-                    "policy rewrote the call to {server}:{tool}, which is not served natively"
-                )));
-            };
-            let call = CanonicalCall {
-                server,
-                tool,
-                arguments,
-            };
-            Ok((call, target))
-        }
-        Ok(Ok(PolicyOutcome::NativeRewrite { .. })) | Ok(Err(PolicyError::Refused)) => {
-            Err(call_tool::failure("policy evaluation refused"))
-        }
-        Ok(Err(PolicyError::Unavailable)) | Err(_) => {
-            Err(call_tool::failure("policy evaluation unavailable"))
-        }
-    }
+    policy_route_where(
+        |server, tool| matches!(table.dispatch(server, tool), Dispatch::Native(_)),
+        policy,
+        context,
+        call,
+        proxy,
+    )
+    .await
 }
 
 /// What [`invoke`] made of one call.
@@ -675,7 +639,12 @@ pub(super) async fn detached<T: Send + 'static>(
 
 /// The failure of a call whose task ended without a result.
 fn no_result(server: &str, tool: &str, error: &tokio::task::JoinError) -> Value {
-    tracing::warn!("call to {server}:{tool} ended without a result: {error}");
+    let error_class = if error.is_panic() {
+        "panic"
+    } else {
+        "cancelled"
+    };
+    tracing::warn!(server, tool, error_class, "call ended without a result");
     failed(
         server,
         tool,

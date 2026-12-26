@@ -151,6 +151,7 @@ struct Effects {
     /// Answered in order. The last answer repeats.
     locators: Mutex<VecDeque<Result<Locator, AttachFailure>>>,
     streams: Mutex<VecDeque<Stream>>,
+    open_refusal: Option<AttachFailure>,
     window: Duration,
     sizing: Option<Arc<SizingProbe>>,
     writing: Option<Arc<WriteProbe>>,
@@ -184,6 +185,7 @@ impl Effects {
         let effects = Self {
             locators: Mutex::new(locators.into_iter().collect()),
             streams: Mutex::new(receivers),
+            open_refusal: None,
             window: HOST_UPGRADE_BUDGET,
             sizing: None,
             writing: None,
@@ -298,6 +300,9 @@ impl TerminalEffects for Effects {
         _: RenderEncoding,
     ) -> BoxFuture<'a, Result<Box<dyn FrameStream>, AttachFailure>> {
         Box::pin(async {
+            if let Some(refusal) = self.open_refusal {
+                return Err(refusal);
+            }
             let stream = self.streams.lock().expect("streams").pop_front();
             Ok(Box::new(stream.expect("no stream is left to open")) as Box<dyn FrameStream>)
         })
@@ -782,6 +787,20 @@ async fn an_incomplete_locator_is_refused_for_direct_delivery() {
 }
 
 #[tokio::test]
+async fn a_host_capacity_refusal_reaches_the_attaching_client() {
+    let (mut effects, _) = Effects::new([Ok(locator(EPOCH, 1))], 0);
+    effects.open_refusal = Some(AttachFailure::HostCapacity);
+    let fixture = Fixture::new(effects);
+    let mut client = Client::new(1);
+    let payload = json!({"frame_delivery": "proxy"});
+    fixture.send(&client, "terminal_attach", payload).await;
+    let refused = client.next("terminal_attach_result").await;
+    assert_eq!(refused["success"], false);
+    assert_eq!(refused["code"], "capacity");
+    assert!(fixture.lease.registry().close_admission().await.is_empty());
+}
+
+#[tokio::test]
 async fn create_and_kill_publish_numbered_events_and_kill_ends_the_relay() {
     let (effects, streams) = Effects::new([Ok(locator(EPOCH, 1))], 1);
     let mut fixture = Fixture::new(effects);
@@ -958,6 +977,29 @@ fn write_answer(client: &mut Client, seq: u64, outcome: &str, reason: Option<&st
     assert_eq!(result["client_write_seq"], seq);
     assert_eq!(result["outcome"], outcome);
     assert_eq!(result["reason"], json!(reason));
+}
+
+#[tokio::test]
+async fn a_worker_refusal_reaches_the_writer_and_is_not_retried() {
+    let (mut effects, _) = Effects::new([Ok(locator(EPOCH, 1))], 0);
+    let probe = Arc::new(WriteProbe {
+        answers: Mutex::new(VecDeque::from([OperatorWriteOutcome::Refused {
+            reason: "held".into(),
+        }])),
+        ..WriteProbe::default()
+    });
+    effects.writing = Some(Arc::clone(&probe));
+    let fixture = Fixture::new(effects);
+    let mut writer = Client::new(1);
+    let id = writing_attachment(&fixture, &mut writer, "direct").await;
+
+    for _ in 0..2 {
+        fixture
+            .send(&writer, "terminal_input", input(&id, 1, "x"))
+            .await;
+        write_answer(&mut writer, 1, "refused", Some("held"));
+    }
+    assert_eq!(probe.calls.lock().expect("write calls").len(), 1);
 }
 
 #[tokio::test]

@@ -402,3 +402,84 @@ fn an_unselected_or_malformed_rule_has_no_shape() {
         );
     }
 }
+#[test]
+fn claim_handoff_matches_only_the_selected_enabled_rule_and_its_task_scope() {
+    let selected = selecting(&["fixture-stage", "fixture-disabled"]);
+    let stage = json!({
+        "event": "task_attestation",
+        "when": "task['category'] == 'code'",
+        "claim_handoff": {
+            "kind": "fixture-inspected",
+            "result": "fixture-accepted",
+            "recipient_agent": "fixture-next-stage"
+        }
+    });
+    let rules = [
+        row("fixture-stage", true, 10, json!([]), stage.clone()),
+        row("fixture-disabled", false, 20, json!([]), stage.clone()),
+        row("fixture-unselected", true, 30, json!([]), stage),
+    ];
+    let decision = |category, result| {
+        DefinitionAdmission.claim_handoff(
+            &selected,
+            &rules,
+            &json!({"category": category}),
+            &Evidence {
+                kind: "fixture-inspected",
+                result,
+                reference: None,
+            },
+        )
+    };
+    assert_eq!(
+        decision("code", "fixture-accepted").unwrap().as_deref(),
+        Some("fixture-next-stage")
+    );
+    assert_eq!(decision("docs", "fixture-accepted").unwrap(), None);
+    assert_eq!(decision("code", "fixture-refused").unwrap(), None);
+}
+
+#[test]
+fn claim_handoff_refuses_ambiguous_or_invalid_selected_stages() {
+    let selected = selecting(&["fixture-first", "fixture-second"]);
+    let rule = |when: &str| {
+        json!({
+            "event": "task_attestation",
+            "when": when,
+            "claim_handoff": {
+                "kind": "fixture-inspected",
+                "result": "fixture-accepted",
+                "recipient_agent": "fixture-recipient"
+            }
+        })
+    };
+    let decision = |rules: &[Value]| {
+        DefinitionAdmission.claim_handoff(
+            &selected,
+            rules,
+            &json!({"category": "code"}),
+            &Evidence {
+                kind: "fixture-inspected",
+                result: "fixture-accepted",
+                reference: None,
+            },
+        )
+    };
+    let first = row(
+        "fixture-first",
+        true,
+        1,
+        json!([]),
+        rule("task['category'] == 'code'"),
+    );
+    let second = row(
+        "fixture-second",
+        true,
+        2,
+        json!([]),
+        rule("task['category'] == 'code'"),
+    );
+    assert!(decision(&[first, second]).is_err());
+    let invalid = row("fixture-first", true, 1, json!([]), rule("task["));
+    assert!(decision(&[invalid]).is_err());
+}

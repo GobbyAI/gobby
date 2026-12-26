@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
 
-pub(super) struct MailboxFacts(pub(super) Arc<Pool>);
+pub(crate) struct MailboxFacts(pub(crate) Arc<Pool>);
 
 pub(super) struct Sender {
     pub(super) project: Uuid,
@@ -124,8 +124,12 @@ impl SendFacts for MailboxFacts {
         })
     }
 
-    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
-        Box::pin(durable_seats(&self.0, self, ids))
+    fn seats<'a>(
+        &'a self,
+        sender: Uuid,
+        ids: &'a [Uuid],
+    ) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
+        Box::pin(durable_seats(&self.0, self, sender, ids))
     }
 }
 

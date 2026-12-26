@@ -13,7 +13,9 @@ use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
 use crate::turn_hooks::ContextQueue;
-use crate::ws_config::{ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim};
+use crate::ws_config::{
+    ChatMode, ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim,
+};
 use crate::ws_decisions::{DecisionHost, decision_claim};
 use crate::ws_observe::{ObserveRuntime, observe_claim};
 use crate::ws_turn::{ActiveTurn, TurnHost, TurnIdentity, turn_claim};
@@ -58,9 +60,20 @@ pub(crate) struct ChatState {
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
     pub(crate) unsettled_modes: HashSet<String>,
+    pub(crate) provider_modes: HashMap<String, ChatMode>,
     pub(crate) active_turns: HashMap<String, ActiveTurn>,
     /// The tool context a live conversation owes its next prompt, for one whole identity.
     pub(crate) tool_contexts: HashMap<String, (TurnIdentity, ContextQueue)>,
+}
+
+impl ChatState {
+    pub(crate) fn effective_mode(&self, conversation: &str, ceiling: ChatMode) -> ChatMode {
+        self.provider_modes
+            .get(conversation)
+            .copied()
+            .filter(|mode| mode.level() < ceiling.level())
+            .unwrap_or(ceiling)
+    }
 }
 
 pub(crate) struct ChatBinding {
@@ -90,6 +103,18 @@ impl ChatRuntime {
     /// The state itself, for a turn that reads the live mode while it runs.
     pub(crate) fn shared_state(&self) -> Arc<Mutex<ChatState>> {
         Arc::clone(&self.state)
+    }
+
+    /// The shared state and ports needed by owned cleanup. Observation, decision,
+    /// reconnect and turn hosts are absent. The caller passes any turn host separately.
+    pub(crate) fn teardown_handle(&self) -> Self {
+        Self {
+            state: self.shared_state(),
+            lifecycle: self.lifecycle.clone(),
+            config_host: self.config_host.clone(),
+            speech: self.speech.clone(),
+            ..Self::default()
+        }
     }
 
     /// Store a newly opened conversation without replacing an existing binding.

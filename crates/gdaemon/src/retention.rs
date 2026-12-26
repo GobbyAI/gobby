@@ -1,5 +1,6 @@
 //! Hub-global token-event retention. Raw details expire; lifetime usage does not.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -24,7 +25,7 @@ struct CycleReport {
 }
 
 /// Startup jitter spreads connection attempts; the advisory lock elects the owner.
-pub(crate) async fn run(pool: Pool, machine_id: uuid::Uuid, mut stop: watch::Receiver<bool>) {
+pub(crate) async fn run(pool: Arc<Pool>, machine_id: uuid::Uuid, mut stop: watch::Receiver<bool>) {
     let mut delay = Duration::from_secs((machine_id.as_u128() % 901) as u64);
     loop {
         if wait_or_stop(&mut stop, delay).await {

@@ -40,6 +40,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
 use super::fixtures::{Recorder, Rig, RigOptions, WAIT, channel};
+use super::rate_limits::{assert_hold, replies};
 
 const NAME: &str = "a6-discord";
 const TOKEN_NAME: &str = "A6_DISCORD_BOT_TOKEN";
@@ -363,6 +364,51 @@ fn rig(rest: &Rest, gateway: &Gateway) -> Result<Rig> {
         },
         ..RigOptions::default()
     })
+}
+
+#[tokio::test]
+async fn discord_429_reaches_only_its_channel_limiter() -> Result<()> {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peer_calls = Arc::clone(&calls);
+    let rest = Rig::serve(
+        Router::new()
+            .route(
+                "/api/v10/gateway/bot",
+                get(|| async { axum::Json(json!({"url": DISCOVERY_URL})) }),
+            )
+            .route(
+                "/api/v10/channels/{destination}/messages",
+                post(move || {
+                    let calls = Arc::clone(&peer_calls);
+                    async move { replies(&calls, json!({"id": "fixture-send"}), false) }
+                }),
+            ),
+    )
+    .await?;
+    let gateway = Gateway::start().await?;
+    let rig = Rig::compose(RigOptions {
+        endpoints: LoopbackEndpoints {
+            discord: Some(DiscordLoopback {
+                rest,
+                gateway: gateway.address,
+            }),
+            ..LoopbackEndpoints::default()
+        },
+        ..RigOptions::default()
+    })?;
+    rig.seed_secret(TOKEN_NAME, TOKEN).await?;
+    rig.seed_secret(KEY_NAME, &hex(&[0x5a; 32])).await?;
+    let runtime = rig.activation.runtime();
+    let limited = discord_channel("limited");
+    let unaffected = discord_channel("unaffected");
+    for row in [&limited, &unaffected] {
+        rig.seed_channel(row).await?;
+        runtime
+            .activate(row)
+            .await
+            .expect("fixture Discord channel activates");
+    }
+    assert_hold(&rig, &calls, &limited.name, &unaffected.name, DESTINATION).await
 }
 
 /// The production process logger, writing under `dir`.

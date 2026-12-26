@@ -67,6 +67,30 @@ fn decode_args(value: &Value) -> Value {
     }
 }
 
+fn normalize_file_args(raw_name: &str, args: &mut Map<String, Value>) {
+    if let Some(path @ Value::String(_)) = args.get("Path").cloned() {
+        match args.get("file_path") {
+            None => {
+                args.insert("file_path".into(), path);
+            }
+            Some(existing) if existing != &path => {
+                // Keep both targets visible to the shared mutation path checks.
+                if let Some(Value::Array(paths)) = args.get_mut("file_paths") {
+                    paths.push(path);
+                } else {
+                    args.insert("file_paths".into(), Value::Array(vec![path]));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if raw_name == "write_file"
+        && let Some(content) = args.get("Content").cloned()
+    {
+        args.entry("content").or_insert(content);
+    }
+}
+
 /// `normalize_agy_tool_call`. The flag says the returned `tool_input` is the call's own
 /// `args` object, which Python shares by reference with `toolCall.args`.
 fn tool_call(raw_name: &str, input: Option<&Value>) -> (Vec<(&'static str, Value)>, bool) {
@@ -95,6 +119,11 @@ fn tool_call(raw_name: &str, input: Option<&Value>) -> (Vec<(&'static str, Value
             };
             shared = false;
         }
+    }
+    if matches!(raw_name, "read_file" | "write_file")
+        && let Some(args) = tool_input.as_object_mut()
+    {
+        normalize_file_args(raw_name, args);
     }
     let mut fields = vec![("tool_name", name), ("tool_input", tool_input)];
     if input.is_object() {

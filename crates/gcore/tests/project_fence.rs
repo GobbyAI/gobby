@@ -1,6 +1,6 @@
 //! Isolated PostgreSQL checks for the project write fence.
 
-use std::{sync::Arc, time::Duration};
+use std::{io::Write as _, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use gobby_core::{
@@ -11,7 +11,10 @@ use gobby_core::{
 };
 use gobby_test_support::{
     database::{RunDatabase, start_run_database},
-    hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+    hub_guard::{
+        DbUrlError, FIXTURE_DATABASE_PREFIX, check_derived_url, check_test_hub,
+        database_url_for_tests,
+    },
 };
 use uuid::Uuid;
 
@@ -327,5 +330,49 @@ async fn two_shared_transactions_hold_the_same_project_fence_together() -> anyho
     })
     .await
     .context("same-project sharers did not enter together")??;
+    Ok(())
+}
+
+// Executed by the prepared Python integration suite against its own isolated hub.
+#[tokio::test]
+async fn python_probe_gate() -> anyhow::Result<()> {
+    let mode = match std::env::var("GOBBY_FENCE_TEST_MODE") {
+        Ok(mode) => mode,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let database_url = std::env::var("GOBBY_FENCE_TEST_DSN")?;
+    let database_name = std::env::var("GOBBY_FENCE_TEST_DATABASE")?;
+    anyhow::ensure!(database_name.starts_with(FIXTURE_DATABASE_PREFIX));
+    check_derived_url(&database_url, &database_name, None)?;
+    let project_id = std::env::var("GOBBY_FENCE_TEST_PROJECT")?.parse()?;
+    let pool = Arc::new(Pool::build(
+        &database_url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-project-fence-python-probe".to_owned(),
+            acquire_timeout: CHECKOUT_BUDGET,
+        },
+    )?);
+    let fence = ProjectWriteFence::new(pool);
+    match mode.as_str() {
+        "writer" => match fence.writer(project_id, async {}).await {
+            Ok(()) => println!("project fence admitted"),
+            Err(ProjectFenceError::Busy) => println!("project fence refused"),
+            Err(error) => return Err(error.into()),
+        },
+        "exclusive" => {
+            fence
+                .exclusive(project_id, CHECKOUT_BUDGET, async {
+                    println!("project fence admitted");
+                    std::io::stdout().flush()?;
+                    tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
+                        .await??;
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await??;
+        }
+        _ => anyhow::bail!("unknown project fence probe mode"),
+    }
     Ok(())
 }

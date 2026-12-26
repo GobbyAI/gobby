@@ -613,6 +613,32 @@ impl NativeRecoveryStep for Classification {
 }
 
 #[tokio::test]
+async fn native_cron_without_a_binding_refuses_recovery_and_worker_fallback() {
+    let ctx = FamilyContext::unconfigured();
+    let cron = FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.name() == "cron")
+        .expect("cron family");
+    let activation = [gobby_core::family::lifecycle::ActivationEntry {
+        family: cron,
+        backend: gobby_core::bootstrap::RouteBackend::Native,
+    }];
+    let owners = OwnerSnapshot::resolve(OWNER_TABLE, &activation, &ctx).expect("owner table");
+    let fx = Fixture::new();
+    fx.driver.install_owners(Arc::new(owners));
+    let requests = order_requests(&[CRON]);
+    let (_, channel, _) = fx.attempt(replies(&requests, Vec::new())).await;
+    assert_eq!(cron_frames(&channel), 0);
+    assert!(fx.reached().failed.contains(&RecoverySlot::CronScheduler));
+    assert!(
+        !fx.reached()
+            .succeeded
+            .contains(&RecoverySlot::CronScheduler)
+    );
+}
+
+#[tokio::test]
 async fn activated_native_classification_controls_cron_without_a_worker_frame() {
     let ctx = FamilyContext::unconfigured();
     let hooks = FAMILIES

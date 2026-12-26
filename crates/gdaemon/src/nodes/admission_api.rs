@@ -62,8 +62,8 @@ impl NodeAdmissionAuthority for HubNodeAdmission {
             let Some(keys) = self.keys.as_ref() else {
                 return Err(AuthorityUnavailable);
             };
-            let identity = keys.resolve(sha256).await.map_err(|error| {
-                tracing::warn!(error = %error, "node admission key lookup failed");
+            let identity = keys.resolve(sha256).await.map_err(|_| {
+                tracing::warn!("node admission key lookup failed");
                 AuthorityUnavailable
             })?;
             Ok(identity.map(|identity| ApiKeyIdentity {
@@ -78,8 +78,8 @@ impl NodeAdmissionAuthority for HubNodeAdmission {
         sha256: &'a str,
     ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
         Box::pin(async move {
-            self.sessions.user_for_hash(sha256).await.map_err(|error| {
-                tracing::warn!(error = %error, "node admission session lookup failed");
+            self.sessions.user_for_hash(sha256).await.map_err(|_| {
+                tracing::warn!("node admission session lookup failed");
                 AuthorityUnavailable
             })
         })
@@ -115,8 +115,8 @@ impl NodeAdmissionAuthority for HubNodeAdmission {
             if Uuid::parse_str(project_id).is_err() {
                 return Ok(false);
             }
-            live_project(&self.pool, project_id).await.map_err(|error| {
-                tracing::warn!(error = %error, "node admission project lookup failed");
+            live_project(&self.pool, project_id).await.map_err(|_| {
+                tracing::warn!("node admission project lookup failed");
                 AuthorityUnavailable
             })
         })

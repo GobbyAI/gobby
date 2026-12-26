@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod answer_mailbox;
+mod native_actions;
 mod recorded_sends;
 
 use std::collections::{HashMap, VecDeque};
@@ -10,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use gobby_agents::messaging::WakeDispatcher;
 use gobby_comms::adapter::{
     AdapterCall, ChannelAdapter, FetchedAttachment, InboundAttachment, InboundDelivery,
     InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity, SecretLookup,
@@ -17,7 +20,7 @@ use gobby_comms::adapter::{
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::InboundSink;
@@ -34,7 +37,7 @@ use gobby_core::mcp::{ToolCaller, ToolContext, ToolFamily, ToolRegistry, ToolSer
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::{
-    CommsActivation, NativeCommsInputs, OperatorIo, OperatorIoInputs,
+    CommsActions, CommsActivation, NativeCommsInputs, OperatorIo, OperatorIoInputs,
 };
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
@@ -82,7 +85,17 @@ impl Rig {
     async fn with_operator_inputs(
         adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
         config: Map<String, Value>,
+        operator: OperatorIoInputs,
+    ) -> Result<Self> {
+        Self::composed(adapters, config, operator, None).await
+    }
+
+    /// With `wakes` the owner answers natively and `actions` is never reached.
+    async fn composed(
+        adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+        config: Map<String, Value>,
         mut operator: OperatorIoInputs,
+        wakes: Option<Arc<dyn WakeDispatcher>>,
     ) -> Result<Self> {
         let database = crate::fixture_database::ready_database().context("isolated A3 hub")?;
         let pool = Arc::new(Pool::build(
@@ -131,7 +144,10 @@ impl Rig {
             NativeCommsInputs {
                 pool: pool.clone(),
                 machine_id: machine,
-                actions: actions.clone(),
+                actions: match wakes {
+                    Some(wakes) => CommsActions::Native(wakes),
+                    None => CommsActions::Supplied(actions.clone()),
+                },
                 adapters,
                 secrets: Arc::new(SecretStore::new(pool.clone(), root.clone())),
             },
@@ -566,8 +582,12 @@ impl InboundComms for Actions {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
+    ) -> InboundCall<'a, OperatorTarget> {
+        Box::pin(async { Ok(OperatorTarget::Nobody) })
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
 
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {

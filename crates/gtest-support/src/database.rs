@@ -4,8 +4,12 @@
 
 use std::fmt;
 use std::future::Future;
+use std::time::{Duration, Instant};
 
-use tokio_postgres::{Client, NoTls, error::SqlState};
+use tokio_postgres::{
+    Client, NoTls,
+    error::{DbError, SqlState},
+};
 
 use crate::hub_guard::{self, GuardMode, HARNESS_DATABASE_PREFIX, HubGuard, HubGuardError};
 
@@ -91,23 +95,62 @@ pub fn start_run_database(guard: &HubGuard) -> Result<RunDatabase, DatabaseError
     start_run_database_as(guard, std::process::id(), &new_run_suffix())
 }
 
+/// Create an owned test-hub database from `template0` without installing extensions.
+pub fn start_extension_free_run_database(guard: &HubGuard) -> Result<RunDatabase, DatabaseError> {
+    let validated =
+        hub_guard::check_test_hub(Some(&guard.base), &|name| std::env::var(name).ok(), None)?;
+    if guard.mode != GuardMode::TestHub || validated.mode != GuardMode::TestHub {
+        return Err(HubGuardError {
+            rule: "ARG",
+            detail: "an extension-free database requires an owned test-hub database".into(),
+        }
+        .into());
+    }
+    start_run_database_from(
+        &validated,
+        std::process::id(),
+        &new_run_suffix(),
+        RunDatabaseSource::ExtensionFree,
+    )
+}
+
 /// `start_run_database` with an explicit pid and run suffix.
 pub fn start_run_database_as(
     guard: &HubGuard,
     pid: u32,
     run_suffix: &str,
 ) -> Result<RunDatabase, DatabaseError> {
-    start_run_database_from(guard, pid, run_suffix, None)
+    start_run_database_from(guard, pid, run_suffix, RunDatabaseSource::SearchExtension)
 }
 
 /// Clone the public-schema template for the checkout's schema identity on the test hub.
 /// `initialize` runs only to build that template: when it is missing, or when it holds another
 /// schema version than the checkout pins for this assets hash. A start rebuilds it at most once.
+/// A build repeats `initialize` after a lock timeout, for as long as fixtures with their own
+/// database wait for the cluster-wide catalog lock.
 pub fn start_migrated_run_database(
     guard: &HubGuard,
     runner_protocol: u32,
     assets_root_hash: &str,
-    initialize: impl FnOnce(&str) -> anyhow::Result<()> + Send + 'static,
+    initialize: impl FnMut(&str) -> anyhow::Result<()> + Send + 'static,
+) -> Result<RunDatabase, DatabaseError> {
+    start_migrated_run_database_within(
+        guard,
+        runner_protocol,
+        assets_root_hash,
+        gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        initialize,
+    )
+}
+
+/// [`start_migrated_run_database`], where no new try of `initialize` starts once `deadline` has
+/// passed since the first one.
+pub fn start_migrated_run_database_within(
+    guard: &HubGuard,
+    runner_protocol: u32,
+    assets_root_hash: &str,
+    deadline: Duration,
+    initialize: impl FnMut(&str) -> anyhow::Result<()> + Send + 'static,
 ) -> Result<RunDatabase, DatabaseError> {
     if guard.mode == GuardMode::Rehearsal {
         return start_run_database(guard);
@@ -126,12 +169,12 @@ pub fn start_migrated_run_database(
     let mut stale = None;
     loop {
         // The oid is read before the clone, so a template replaced in between is never called stale.
-        let oid = ensure_template(guard, &template, pinned, stale, &mut initialize)?;
+        let oid = ensure_template(guard, &template, pinned, stale, deadline, &mut initialize)?;
         let run = start_run_database_from(
             guard,
             std::process::id(),
             &new_run_suffix(),
-            Some(&template),
+            RunDatabaseSource::MigratedTemplate(&template),
         )?;
         let Some(pinned) = pinned else {
             return Ok(run);
@@ -183,15 +226,55 @@ fn version_mismatch(subject: &str, held: Option<i64>, pinned: i64) -> DatabaseEr
     ))
 }
 
+/// Run `initialize` on the staging database, again after each lock timeout until `deadline`.
+/// Every other error ends the build at once.
+fn initialize_staging(
+    url: &str,
+    deadline: Duration,
+    mut initialize: impl FnMut(&str) -> anyhow::Result<()>,
+) -> Result<(), DatabaseError> {
+    let started = Instant::now();
+    let mut tries = 0_u32;
+    loop {
+        tries += 1;
+        let Err(error) = initialize(url) else {
+            return Ok(());
+        };
+        if !is_lock_timeout(&error) {
+            return Err(DatabaseError::Template(format!("{error:#}")));
+        }
+        if started.elapsed() >= deadline {
+            return Err(DatabaseError::Template(format!(
+                "no lock within {:?}, tries: {tries}, last error: {error:#}",
+                started.elapsed()
+            )));
+        }
+    }
+}
+
+/// Whether `error` is a lock timeout. The SQLSTATE decides; only an error without one, such as
+/// the output of `gdaemon schema apply`, is judged by its text.
+fn is_lock_timeout(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<DbError>())
+        .map_or_else(
+            || format!("{error:#}").contains("lock timeout"),
+            |cause| cause.code() == &SqlState::LOCK_NOT_AVAILABLE,
+        )
+}
+
 /// Return the oid of a published `template` other than `stale`, building and publishing one when
 /// there is none. The replacement is ready before the stale template is touched, and both renames
-/// are one transaction, so a concurrent clone always finds the name.
+/// are one transaction, so a concurrent clone always finds the name. The template's advisory lock
+/// is held for the whole build, so other starts on the same template wait for it.
 fn ensure_template(
     guard: &HubGuard,
     template: &str,
     pinned: Option<i64>,
     stale: Option<u32>,
-    initialize: &mut Option<impl FnOnce(&str) -> anyhow::Result<()> + Send + 'static>,
+    deadline: Duration,
+    initialize: &mut Option<impl FnMut(&str) -> anyhow::Result<()> + Send + 'static>,
 ) -> Result<u32, DatabaseError> {
     let admin_url = hub_guard::maintenance_url(&guard.base);
     hub_guard::check_maintenance_url(&admin_url)?;
@@ -223,8 +306,7 @@ fn ensure_template(
         // Until publication, failures and crashes use the ordinary run database cleanup.
         let mut staging = tokio::task::spawn_blocking(move || {
             let staging = start_run_database(&guard)?;
-            initialize(staging.url())
-                .map_err(|error| DatabaseError::Template(format!("{error:#}")))?;
+            initialize_staging(staging.url(), deadline, initialize)?;
             if let Some(pinned) = pinned {
                 let held = schema_version(staging.url())?;
                 if held != Some(pinned) {
@@ -286,11 +368,17 @@ async fn template_oid(client: &Client, name: &str) -> Result<Option<u32>, Databa
     Ok(row.map(|row| row.get(0)))
 }
 
+enum RunDatabaseSource<'a> {
+    SearchExtension,
+    ExtensionFree,
+    MigratedTemplate(&'a str),
+}
+
 fn start_run_database_from(
     guard: &HubGuard,
     pid: u32,
     run_suffix: &str,
-    template: Option<&str>,
+    source: RunDatabaseSource<'_>,
 ) -> Result<RunDatabase, DatabaseError> {
     if guard.mode == GuardMode::Rehearsal {
         return Ok(RunDatabase {
@@ -303,16 +391,24 @@ fn start_run_database_from(
     let name = hub_guard::harness_database_name(pid, run_suffix)?;
     let admin = hub_guard::maintenance_url(&guard.base);
     sweep_dead_pid(&admin)?;
-    if template.is_none() {
+    if matches!(source, RunDatabaseSource::SearchExtension) {
         // A raw run database is migrated by its caller; a template clone already was.
         ensure_migration_roles(&admin)?;
     }
     let url = hub_guard::derive_run_url(guard, &name, None)?;
     hub_guard::check_derived_url(&url, &name, None)?;
+    let template = match source {
+        RunDatabaseSource::SearchExtension => None,
+        RunDatabaseSource::ExtensionFree => Some("template0"),
+        RunDatabaseSource::MigratedTemplate(template) => Some(template),
+    };
     create_database_from(&admin, &name, template)?;
-    let setup = match template {
-        Some(template) => restore_template_acl(&admin, template, &name),
-        None => install_search_extension(&url),
+    let setup = match source {
+        RunDatabaseSource::SearchExtension => install_search_extension(&url),
+        RunDatabaseSource::ExtensionFree => Ok(()),
+        RunDatabaseSource::MigratedTemplate(template) => {
+            restore_template_acl(&admin, template, &name)
+        }
     };
     let run = RunDatabase {
         name: Some(name),

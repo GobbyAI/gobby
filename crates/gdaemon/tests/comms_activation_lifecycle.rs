@@ -16,7 +16,7 @@ use gobby_comms::adapter::{
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, HubInboundSink, InboundCall, InboundComms, InboundIdentity,
-    OperatorQuestionClaim, OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionClaim, OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::{InboundSink, PollingManager, SinkError};
@@ -28,7 +28,7 @@ use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolError, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs};
+use gobby_daemon::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 use gobby_runtime::secrets::SecretStore;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -375,8 +375,12 @@ impl InboundComms for ChannelLookup {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
+    ) -> InboundCall<'a, OperatorTarget> {
         panic!("stale poll reconciled an operator target")
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
 
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
@@ -806,7 +810,7 @@ async fn native_owner_requires_the_configured_root() -> Result<(), SinkError> {
                 secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
                 pool,
                 adapters: Arc::new(QueueFactory(Mutex::default())),
-                actions: store.clone(),
+                actions: CommsActions::Supplied(store.clone()),
             },
         )
     };

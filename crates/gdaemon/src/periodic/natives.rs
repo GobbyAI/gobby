@@ -1,9 +1,11 @@
 //! The native steps bound before admission at each lease's start.
 
+mod agent_cleanup;
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
 mod hourly_isolation;
+mod memory_background;
 mod model_metadata;
 mod provider_capabilities;
 mod skills_retention;
@@ -529,6 +531,22 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .cohort(dream_retention::COHORT)
     .cut(dream_retention::CUT, dream_retention::cut_active),
     NativeEntry::existing(
+        memory_background::RECONCILE,
+        memory_background::RECONCILE,
+        Some(dream_retention::FAMILY),
+        true,
+        memory_background::reconcile,
+    )
+    .cut(dream_retention::CUT, dream_retention::cut_active),
+    NativeEntry::existing(
+        "session-kg",
+        memory_background::GRAPH_QUEUE,
+        Some(dream_retention::FAMILY),
+        true,
+        memory_background::graph_queue,
+    )
+    .cut(dream_retention::CUT, dream_retention::cut_active),
+    NativeEntry::existing(
         "session-expire",
         DEFINITION_PURGE,
         Some(gobby_templates::ROUTE_FAMILY),
@@ -618,6 +636,31 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        agent_cleanup::ZOMBIES,
+        agent_cleanup::ZOMBIES,
+        Some("agents"),
+        true,
+        agent_cleanup::zombies,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        agent_cleanup::MAILBOX_RETENTION,
+        Some("agents"),
+        true,
+        agent_cleanup::mailbox_retention,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    #[cfg(unix)]
+    NativeEntry::existing(
+        "session-expire",
+        agent_cleanup::PROMPTS,
+        Some("agents"),
+        false,
+        agent_cleanup::prompts,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
     NativeEntry::existing(
         model_metadata::GROUP,
         model_metadata::FETCH,
@@ -736,6 +779,8 @@ fn code_index_group(group: &str, step: &str, hub_only: bool) -> GroupSpec {
     }
 }
 
+#[cfg(test)]
+mod agent_cleanup_tests;
 #[cfg(test)]
 mod compact_workflow_prune_tests {
     use std::path::Path;

@@ -58,7 +58,7 @@ pub(super) fn socket_owners(tuple: AcceptedTuple) -> Option<Vec<u32>> {
 
 /// This daemon's effective user, which decides whose unread processes the scan may pass
 /// over (the shared-host claimant compares real users through `own_uid`).
-fn own_euid() -> u32 {
+pub(super) fn own_euid() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -66,7 +66,7 @@ fn own_euid() -> u32 {
 /// The process's effective user, from the short BSD info, which the OS answers for every
 /// user's processes (the full BSD info refuses other users' processes). A set-user-id
 /// process such as `login` runs as root while its real user is the caller's.
-fn effective_uid(pid: u32) -> Option<u32> {
+pub(super) fn effective_uid(pid: u32) -> Option<u32> {
     let pid = c_int::try_from(pid).ok()?;
     // libc binds neither the flavor nor `struct proc_bsdshortinfo`, so the reply is read
     // as 32-bit words at the offset `<sys/proc_info.h>` fixes.

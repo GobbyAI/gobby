@@ -59,7 +59,8 @@ fn trigger_step_builds_only_with_the_shared_trigger() {
         "6f0b7a52-3c1e-4c55-9d1e-2b8f1c7d4a01",
     )
     .expect("machine id");
-    let built = |extensions: Extensions| {
+    let fence = gobby_core::write_fence::WriteFence::new("test-deployment", 1);
+    let built = |extensions: Extensions, fenced: bool| {
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let pool = Pool::build(
             DSN,
@@ -69,7 +70,8 @@ fn trigger_step_builds_only_with_the_shared_trigger() {
                 acquire_timeout: Duration::from_secs(1),
             },
         )
-        .expect("unconnected pool");
+        .expect("unconnected pool")
+        .with_fence(fence.clone());
         let family = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: None,
@@ -83,20 +85,39 @@ fn trigger_step_builds_only_with_the_shared_trigger() {
             startup: None,
             extensions,
         });
-        trigger_step(&NativeContext {
+        let native = NativeContext {
             family: Some(&family),
+            fence: fenced.then_some(&fence),
             ..context(home.path())
-        })
+        };
+        if !fenced {
+            for result in [
+                sync_step(&native),
+                maintenance_step(&native),
+                trigger_step(&native),
+            ] {
+                let Err(error) = result else {
+                    panic!("a daemon step built without a lease fence");
+                };
+                assert!(error.to_string().contains("fence"));
+                assert_no_connection_string(&format!("{error} {error:?}"));
+            }
+        }
+        trigger_step(&native)
     };
 
     let mut shared = Extensions::new();
     shared.insert(EditTrigger::new());
     assert!(
-        built(shared).is_ok(),
+        built(shared, true).is_ok(),
         "the step builds with the shared trigger"
     );
 
-    let Err(error) = built(Extensions::new()) else {
+    let mut shared = Extensions::new();
+    shared.insert(EditTrigger::new());
+    assert!(built(shared, false).is_err());
+
+    let Err(error) = built(Extensions::new(), true) else {
         panic!("the trigger step built without the shared trigger");
     };
     assert!(
