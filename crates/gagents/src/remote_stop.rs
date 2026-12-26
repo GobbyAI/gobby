@@ -2,7 +2,6 @@
 
 use gobby_core::postgres_pool::Transaction;
 use gobby_terminals::repository::Terminal;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -16,12 +15,21 @@ const NORMALIZE_METADATA: &str = "CASE
 END";
 
 /// Durable prompt-failure effects, independent of the terminal's stop obligation.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug)]
 pub struct PromptFailureRecovery {
     pub run_id: Uuid,
     pub machine_id: Uuid,
     pub revoke_pending: bool,
+}
+
+impl PromptFailureRecovery {
+    fn as_value(&self) -> Value {
+        json!({
+            "run_id": self.run_id,
+            "machine_id": self.machine_id,
+            "revoke_pending": self.revoke_pending,
+        })
+    }
 }
 
 pub(crate) async fn record_prompt_failure_in(
@@ -29,11 +37,11 @@ pub(crate) async fn record_prompt_failure_in(
     run_id: Uuid,
     machine_id: Uuid,
 ) -> Result<(), RunReadError> {
-    let record = json!(PromptFailureRecovery {
+    let record = PromptFailureRecovery {
         run_id,
         machine_id,
-        revoke_pending: true
-    });
+        revoke_pending: true,
+    };
     let sql = format!(
         "UPDATE agent_runs SET resume_metadata_json = jsonb_set(
              CASE WHEN jsonb_typeof({NORMALIZE_METADATA}) = 'object' THEN {NORMALIZE_METADATA}
@@ -41,7 +49,7 @@ pub(crate) async fn record_prompt_failure_in(
              '{{remote_prompt_failure}}', $2)
          WHERE id = $1"
     );
-    tx.execute(&sql, &[&run_id, &record]).await?;
+    tx.execute(&sql, &[&run_id, &record.as_value()]).await?;
     Ok(())
 }
 
@@ -63,8 +71,12 @@ pub async fn prompt_failure_recovery_in(
     let invalid = || RunReadError::Decode {
         column: "remote_prompt_failure",
     };
-    let record: PromptFailureRecovery = serde_json::from_value(value).map_err(|_| invalid())?;
-    if record.run_id != run_id || Some(record.machine_id) != row.get::<_, Option<Uuid>>(0) {
+    let record = PromptFailureRecovery {
+        run_id,
+        machine_id: row.get::<_, Option<Uuid>>(0).ok_or_else(invalid)?,
+        revoke_pending: value["revoke_pending"].as_bool().ok_or_else(invalid)?,
+    };
+    if value != record.as_value() {
         return Err(invalid());
     }
     Ok(Some(record))
@@ -81,8 +93,11 @@ pub async fn record_prompt_revoked_in(
          WHERE id = $1 AND machine_id = $2 AND status = 'error'
            AND ({NORMALIZE_METADATA}) -> 'remote_prompt_failure' = $3"
     );
-    tx.execute(&sql, &[&record.run_id, &record.machine_id, &json!(record)])
-        .await?;
+    tx.execute(
+        &sql,
+        &[&record.run_id, &record.machine_id, &record.as_value()],
+    )
+    .await?;
     Ok(())
 }
 
