@@ -1,9 +1,9 @@
-//! `merge_worktree` part A and `push_branch` on the native checkout family (#26878).
+//! `merge_worktree` and `push_branch` on the native checkout family.
 //!
 //! Part A is Python's `_merge_worktree_impl` up to the checkout mutation lock
 //! (`worktrees/_sync.py:151-375`): resolution, the refusals, and the reconciled answer for a
-//! merged row with its schema-identity cutover advisory. A call that passes every refusal
-//! and is not reconciled still fails closed as unavailable until part B. `push_branch` is
+//! merged row with its schema-identity cutover advisory. Part B covers the checkout
+//! transaction and settlement. `push_branch` is
 //! `_sync.py:889-949`, with the caller's remote and branch names refused before Git runs
 //! (named difference: Python passes them raw, which allows option and transport injection).
 //! The recorded rows replay through the shared sync fixture, which repeats the recorder's
@@ -12,7 +12,6 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use gobby_core::domain_error::{DomainError, DomainErrorClass, mcp::error_result};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -334,28 +333,217 @@ async fn merge_refusals_match_python() -> Result<()> {
     Ok(())
 }
 
-/// A row that passes every refusal and is not yet merged needs part B: it fails closed as
-/// unavailable and moves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unreconciled_merge_fails_closed() -> Result<()> {
+async fn recorded_clean_merge_lands_and_settles() -> Result<()> {
+    let recording: Value = serde_json::from_str(MERGE)?;
+    let case = recording["cases"]
+        .as_array()
+        .context("merge cases")?
+        .iter()
+        .find(|case| case["variant"] == "no-tracked-gobby")
+        .context("clean merge case")?;
     let fixture = Fixture::open(Base::WorktreeAhead).await?;
-    let git_before = tokio::task::block_in_place(|| fixture.git_state())?;
+    let mut recorded_before = recorded_git(&case["git"]["before"]);
+    let mut recorded_after = recorded_git(&case["git"]["after"]);
+    // The shared checkout fixture measures tracked.txt only.
+    for state in [&mut recorded_before, &mut recorded_after] {
+        for repository in state
+            .as_object_mut()
+            .context("recorded repositories")?
+            .values_mut()
+        {
+            if let Some(files) = repository.get_mut("files").and_then(Value::as_object_mut) {
+                files.remove(".gobby/synthetic-sync.txt");
+            }
+        }
+    }
+    assert_eq!(fixture.git_state()?, recorded_before);
     let (rows_before, _) = fixture.rows().await?;
-    let unavailable = error_result(&DomainError::new(
-        DomainErrorClass::Unavailable,
-        "Checkout tools are not active",
-    ));
+    let answer = fixture
+        .merge(fixture.materialize(&case["arguments"])?)
+        .await;
+    let head = git(&fixture.checkout(), &["rev-parse", "HEAD"])?;
+    let head = head.trim();
+    let recorded_head = case["envelope"]["result"]["merge_sha"]
+        .as_str()
+        .context("recorded merge SHA")?;
+    let substitute_head = |value: &Value| -> Result<Value> {
+        Ok(serde_json::from_str(
+            &value.to_string().replace(recorded_head, head),
+        )?)
+    };
     assert_eq!(
-        fixture
-            .merge(json!({"worktree_id": WORKTREE.to_string()}))
-            .await,
-        json!({ "result": unavailable })
+        answer,
+        substitute_head(&fixture.materialize(&case["envelope"])?)?
+    );
+    assert_eq!(fixture.git_state()?, substitute_head(&recorded_after)?);
+    let parents = git(
+        &fixture.checkout(),
+        &["rev-list", "--parents", "-1", "HEAD"],
+    )?;
+    let source = git(&fixture.worktree, &["rev-parse", "HEAD"])?;
+    assert_eq!(
+        parents.split_whitespace().collect::<Vec<_>>(),
+        [head, BASE, source.trim()]
+    );
+    let delta = &case["db"]["delta"]["worktrees"]["changed"][0];
+    let mut rows_expected = rows_before;
+    let row = &mut rows_expected["worktrees"][0];
+    let rows_after = fixture.rows().await?.0;
+    for key in ["status", "merged_at", "cleanup_after"] {
+        assert_eq!(row[key], delta["before"][key]);
+        row[key] = if delta["after"][key] == "<datetime>" {
+            let actual = rows_after["worktrees"][0][key].as_str().context(key)?;
+            assert!(!actual.is_empty());
+            json!(actual)
+        } else {
+            delta["after"][key].clone()
+        };
+    }
+    assert_eq!(rows_after, rows_expected);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_target_lands_by_fast_forward_and_keeps_index() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let target = fixture.checkout();
+    std::fs::write(target.join("local.txt"), "staged user data\n")?;
+    git(&target, &["add", "local.txt"])?;
+    std::fs::write(target.join("local.txt"), "unstaged user data\n")?;
+    let entry = git(&target, &["ls-files", "--stage", "--", "local.txt"])?;
+    let remote_before = fixture.git_state()?["bare_refs"].clone();
+    let answer = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(answer["result"]["landing"], "fast-forward", "{answer}");
+    assert_eq!(answer["result"]["merged"], true, "{answer}");
+    assert_eq!(answer["result"]["pushed"], false, "{answer}");
+    let head = git(&target, &["rev-parse", "HEAD"])?;
+    assert_eq!(answer["result"]["merge_sha"], head.trim());
+    assert_eq!(head, git(&fixture.worktree, &["rev-parse", "HEAD"])?);
+    assert_eq!(
+        git(&target, &["ls-files", "--stage", "--", "local.txt"])?,
+        entry
     );
     assert_eq!(
-        tokio::task::block_in_place(|| fixture.git_state())?,
-        git_before
+        std::fs::read_to_string(target.join("local.txt"))?,
+        "unstaged user data\n"
     );
-    assert_eq!(fixture.rows().await?.0, rows_before);
+    assert_eq!(fixture.git_state()?["bare_refs"], remote_before);
+    assert_eq!(
+        fixture.status().await?,
+        json!({"status":"merged","merged":true,"cleanup":true})
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_target_dirt_is_refused_without_changes() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    std::fs::write(fixture.checkout().join("tracked.txt"), "user data\n")?;
+    let git_before = fixture.git_state()?;
+    let rows_before = fixture.rows().await?;
+    let answer = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(answer["result"]["success"], false, "{answer}");
+    assert_eq!(
+        answer["result"]["error"],
+        "Target checkout has uncommitted changes that overlap merge"
+    );
+    assert_eq!(
+        answer["result"]["overlapping_dirty_paths"],
+        json!(["tracked.txt"])
+    );
+    assert_eq!(fixture.git_state()?, git_before);
+    assert_eq!(fixture.rows().await?, rows_before);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_merge_aborts_and_keeps_checkout_and_rows() -> Result<()> {
+    let fixture = Fixture::open(Base::Diverged).await?;
+    let git_before = fixture.git_state()?;
+    let rows_before = fixture.rows().await?;
+    let answer = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(answer["result"]["success"], false, "{answer}");
+    assert_eq!(answer["result"]["has_conflicts"], true, "{answer}");
+    assert_eq!(answer["result"]["merged"], false, "{answer}");
+    assert_eq!(answer["result"]["conflicted_files"], json!(["tracked.txt"]));
+    assert!(!fixture.checkout().join(".git/MERGE_HEAD").exists());
+    assert_eq!(fixture.git_state()?, git_before);
+    assert_eq!(fixture.rows().await?, rows_before);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gobby_only_dirt_and_a_preexisting_stash_survive_landing() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let target = fixture.checkout();
+    std::fs::write(target.join("tracked.txt"), "earlier user data\n")?;
+    git(&target, &["stash", "push", "-m", "earlier stash"])?;
+    let stash = git(&target, &["stash", "list", "--format=%H"])?;
+    assert!(!stash.trim().is_empty());
+    std::fs::create_dir_all(target.join(".gobby"))?;
+    let metadata = target.join(".gobby/synthetic-sync.txt");
+    std::fs::write(&metadata, "base sync state\n")?;
+    git(&target, &["add", ".gobby/synthetic-sync.txt"])?;
+    git(&target, &["commit", "-m", "Track sync state"])?;
+    std::fs::write(&metadata, "dirty sync state\n")?;
+    let answer = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(answer["result"]["landing"], "merge", "{answer}");
+    assert_eq!(answer["result"]["merged"], true, "{answer}");
+    assert_eq!(std::fs::read_to_string(metadata)?, "dirty sync state\n");
+    assert_eq!(git(&target, &["stash", "list", "--format=%H"])?, stash);
+    assert_eq!(
+        fixture.status().await?,
+        json!({"status":"merged","merged":true,"cleanup":true})
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_refuses_repository_filter_configuration() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let target = fixture.checkout();
+    git(
+        &target,
+        &[
+            "config",
+            "filter.fixture.clean",
+            "fixture-filter-placeholder",
+        ],
+    )?;
+    let before = fixture.git_state()?;
+    let rows = fixture.rows().await?;
+    let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(reply["result"]["success"], false, "{reply}");
+    let error = reply["result"]["error"]
+        .as_str()
+        .context("config refusal")?;
+    assert!(error.contains("filter"), "{reply}");
+    assert!(!error.contains("fixture-filter-placeholder"), "{reply}");
+    assert_eq!(fixture.git_state()?, before);
+    assert_eq!(fixture.rows().await?, rows);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_refuses_incoming_attributes_that_hide_conflicts() -> Result<()> {
+    let fixture = Fixture::open(Base::Diverged).await?;
+    std::fs::write(
+        fixture.worktree.join(".gitattributes"),
+        "*.txt merge=union\n",
+    )?;
+    git(&fixture.worktree, &["add", ".gitattributes"])?;
+    git(&fixture.worktree, &["commit", "-m", "Set merge attribute"])?;
+    let before = fixture.git_state()?;
+    let rows = fixture.rows().await?;
+    let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(reply["result"]["success"], false, "{reply}");
+    let error = reply["result"]["error"]
+        .as_str()
+        .context("attribute refusal")?;
+    assert!(error.contains("attribute"), "{reply}");
+    assert_eq!(fixture.git_state()?, before);
+    assert_eq!(fixture.rows().await?, rows);
     Ok(())
 }
 
@@ -371,6 +559,40 @@ async fn stale_lease_refuses_merge_reconciliation() -> Result<()> {
     let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
     assert_eq!(fixture.status().await?, before, "{reply}");
     assert_eq!(reply["result"]["isError"], true, "{reply}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_lease_refuses_merge_and_push_before_git_moves() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    rotate(&owner).await?;
+    assert_fenced_writes(&fixture).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_lease_refuses_merge_and_push_before_git_moves() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let _owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
+    fixture.pool.revoke_fence();
+    assert_fenced_writes(&fixture).await
+}
+
+async fn assert_fenced_writes(fixture: &Fixture) -> Result<()> {
+    let git_before = fixture.git_state()?;
+    let rows_before = fixture.rows().await?;
+    let merged = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(merged["result"]["isError"], true, "{merged}");
+    assert_eq!(fixture.git_state()?, git_before);
+    assert_eq!(fixture.rows().await?, rows_before);
+
+    let pushed = fixture
+        .push(json!({"worktree_id": WORKTREE, "target_branch": "published"}))
+        .await;
+    assert_eq!(pushed["result"]["isError"], true, "{pushed}");
+    assert_eq!(fixture.git_state()?, git_before);
+    assert_eq!(fixture.rows().await?, rows_before);
     Ok(())
 }
 
@@ -405,20 +627,16 @@ async fn merged_row_on_target_is_reconciled() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_row_on_target_is_not_reconciled() -> Result<()> {
     let fixture = Fixture::open(Base::WorktreeAhead).await?;
-    tokio::task::block_in_place(|| fixture.fast_forward())?;
+    let sha = tokio::task::block_in_place(|| fixture.fast_forward())?;
     let answer = fixture
         .merge(json!({"worktree_id": WORKTREE.to_string()}))
         .await;
-    assert_eq!(
-        answer,
-        json!({ "result": error_result(&DomainError::new(
-            DomainErrorClass::Unavailable,
-            "Checkout tools are not active",
-        )) })
-    );
+    assert_eq!(answer["result"]["merged"], true, "{answer}");
+    assert_eq!(answer["result"]["merge_sha"], sha, "{answer}");
+    assert!(answer["result"].get("reconciled").is_none(), "{answer}");
     assert_eq!(
         fixture.status().await?,
-        json!({"status": "active", "merged": false, "cleanup": false})
+        json!({"status": "merged", "merged": true, "cleanup": true})
     );
     Ok(())
 }
@@ -574,6 +792,33 @@ async fn push_refusals_and_failure_match_python() -> Result<()> {
         fixture.push(json!({"worktree_id": id})).await,
         failure(format!("Detached worktree '{id}' cannot be pushed"))
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_refuses_repository_credential_helpers() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    git(
+        &fixture.checkout(),
+        &[
+            "config",
+            "credential.helper",
+            "fixture-credential-placeholder",
+        ],
+    )?;
+    let before = fixture.git_state()?;
+    let rows = fixture.rows().await?;
+    let reply = fixture
+        .push(json!({"worktree_id": WORKTREE, "target_branch": "published"}))
+        .await;
+    assert_eq!(reply["result"]["success"], false, "{reply}");
+    let error = reply["result"]["error"]
+        .as_str()
+        .context("credential configuration refusal")?;
+    assert!(error.contains("credential"), "{reply}");
+    assert!(!reply.to_string().contains("fixture-credential-placeholder"));
+    assert_eq!(fixture.git_state()?, before);
+    assert_eq!(fixture.rows().await?, rows);
     Ok(())
 }
 
