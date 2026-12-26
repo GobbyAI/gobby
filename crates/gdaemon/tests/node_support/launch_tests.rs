@@ -16,6 +16,8 @@ use gobby_daemon::nodes::agents::{
 #[cfg(unix)]
 use std::collections::BTreeMap;
 #[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -925,6 +927,13 @@ fn droid_settings_from_spawn(fixture: &LaunchFixture) -> Result<(PathBuf, Vec<St
 #[cfg(unix)]
 fn verify_droid_settings_file(fixture: &LaunchFixture, path: &Path) -> Result<()> {
     assert!(path.is_absolute());
+    assert_eq!(
+        path,
+        fixture
+            .tree
+            .path("run_root")
+            .join("assets/droid-settings.json")
+    );
     assert!(fs::symlink_metadata(path)?.is_file());
     assert!(fs::canonicalize(path)?.starts_with(&fixture.agents.home));
     assert_eq!(file_mode(path)?, 0o600);
@@ -1024,6 +1033,113 @@ async fn droid_refused_commit_removes_settings_after_aborting_child() -> Result<
     let (path, _) = droid_settings_from_spawn(&fixture)?;
     assert_eq!(failure.reason, ExitReason::LaunchFailed);
     assert!(!path.exists(), "remove settings after the aborted start");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_settings_write_failure_refuses_before_spawn() -> Result<()> {
+    let fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    let assets = fixture.tree.path("run_root").join("assets");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&assets)?;
+    let target = fixture.agents.home.join("untouched-settings-fixture");
+    fs::write(&target, b"fixture boundary")?;
+    let settings = assets.join("droid-settings.json");
+    std::os::unix::fs::symlink(&target, &settings)?;
+
+    let failure = launch_with(
+        &fixture.agents,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.tree.path("workspace"),
+    )
+    .await
+    .expect_err("existing settings link must refuse launch");
+    assert_eq!(failure.reason, ExitReason::PrepareFailed);
+    assert_eq!(fs::read(&target)?, b"fixture boundary");
+    assert_eq!(fs::read_link(settings)?, target);
+    assert!(
+        !fixture
+            .host
+            .requests()
+            .iter()
+            .any(|request| request["method"] == "spawn")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_ambiguous_start_keeps_settings_until_exact_absence() -> Result<()> {
+    let fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.host.lose_next_commit_reply();
+    let failure = launch_with(
+        &fixture.agents,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.tree.path("workspace"),
+    )
+    .await
+    .expect_err("fake host lost the commit reply and refused the retry");
+    let (path, _) = droid_settings_from_spawn(&fixture)?;
+    assert_eq!(failure.reason, ExitReason::LaunchFailed);
+    assert!(path.exists(), "an ambiguous start must retain ownership");
+    {
+        let mut state = fixture.agents.state.lock().await;
+        state.acknowledge_exit(&fixture.payload.run_id);
+        state.commit(&fixture.agents.home, &fixture.agents.changed)?;
+    }
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    assert!(path.exists(), "report acknowledgement does not prove exit");
+    reconcile(&reopened).await?;
+    assert!(!path.exists(), "exact inventory absence permits cleanup");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_lost_exit_event_retires_settings_on_reconcile() -> Result<()> {
+    let fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.launch().await?;
+    let (path, _) = droid_settings_from_spawn(&fixture)?;
+    fixture.host.clear_inventory();
+
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    assert!(
+        path.exists(),
+        "startup keeps an owned artifact before inventory"
+    );
+    reconcile(&reopened).await?;
+    assert!(!path.exists(), "inventory recovers the missing exit event");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_startup_sweep_removes_orphan_settings_and_preserves_owned_settings() -> Result<()> {
+    let fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.launch().await?;
+    let (owned, _) = droid_settings_from_spawn(&fixture)?;
+    let orphan = fixture
+        .agents
+        .home
+        .join("run/sandbox/ab687dc7-f640-45aa-8688-0c63e8485d7f/assets/droid-settings.json");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(orphan.parent().context("orphan asset directory")?)?;
+    fs::write(&orphan, br#"{"hooks":{"hooksDisabled":false}}"#)?;
+    fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600))?;
+
+    NodeAgents::open(&fixture.agents.home)?;
+
+    assert!(!orphan.exists(), "startup sweeps unowned runtime settings");
+    verify_droid_settings_file(&fixture, &owned)?;
     Ok(())
 }
 
