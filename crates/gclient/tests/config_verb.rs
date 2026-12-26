@@ -65,12 +65,17 @@ async fn get_reads_one_key() {
     let program = OperatorProgram::new();
     let snapshot = json!({
         "revision": 7,
-        "desired": {"code_index": {"limit": 20}, "service": {"token": "********"}},
-        "active": {"code_index": {"limit": 10}, "service": {"token": "********"}},
+        "desired": {"code_index": {"limit": 20}, "service": {"token": "********", "label": "name\u{202e}"}},
+        "active": {"code_index": {"limit": 10}, "service": {"token": "********", "label": "name\u{202e}"}},
         "pending_restart_keys": ["code_index.limit"],
         "failed_live_keys": {}
     });
-    for key in ["code_index.limit", "service.token", "code_index.missing"] {
+    for key in [
+        "code_index.limit",
+        "service.token",
+        "service.label",
+        "code_index.missing",
+    ] {
         daemon.enqueue("GET", VALUES, 200, snapshot.clone());
         let output = program
             .run(daemon.url(), Some(OPERATOR), &["config", "get", key])
@@ -87,6 +92,12 @@ async fn get_reads_one_key() {
                 assert_exit(&output, 0);
                 assert_eq!(text(&output.stdout).trim(), "\"********\"");
             }
+            "service.label" => {
+                assert_exit(&output, 0);
+                assert!(!text(&output.stdout).contains('\u{202e}'));
+                let value: Value = serde_json::from_slice(&output.stdout).expect("config JSON");
+                assert_eq!(value, json!("name\u{202e}"));
+            }
             _ => {
                 assert_exit(&output, 1);
                 assert!(
@@ -96,7 +107,7 @@ async fn get_reads_one_key() {
         }
     }
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     for request in requests {
         assert_eq!(request.method, "GET");
         assert_eq!(request.target, VALUES);
@@ -246,11 +257,13 @@ async fn config_set_refusals_never_retry() {
             "outcome unknown; re-read before retrying",
         ),
         (500, json!({"detail": "private-diagnostic"}), "HTTP 500"),
+        (502, json!({"detail": "private-diagnostic"}), "HTTP 502"),
         (
             504,
             json!({"detail": {"code": "revision_conflict", "message": "private-diagnostic"}}),
             "HTTP 504",
         ),
+        (204, Value::Null, "could not read configuration response"),
     ] {
         let daemon = MockDaemon::start(OPERATOR).await;
         enqueue_read(&daemon, 7);
@@ -266,6 +279,9 @@ async fn config_set_refusals_never_retry() {
         let stderr = text(&output.stderr);
         assert!(stderr.contains(expected), "{stderr}");
         assert!(!stderr.contains("private-diagnostic"));
+        if status >= 500 || status == 204 {
+            assert!(stderr.contains("outcome unknown"), "{stderr}");
+        }
         if status == 422 {
             assert!(stderr.contains("action: apply with cutover"));
         }
@@ -335,6 +351,47 @@ async fn config_validation_escapes_terminal_control_characters() {
 }
 
 #[tokio::test]
+async fn config_set_help_and_refusal_point_to_the_secrets_command() {
+    let program = OperatorProgram::new();
+    let daemon = MockDaemon::start(OPERATOR).await;
+    let help = program
+        .run(daemon.url(), None, &["config", "set", "--help"])
+        .await;
+    assert_exit(&help, 0);
+    assert!(text(&help.stdout).contains("VALUE is visible in the process list"));
+    assert!(text(&help.stdout).contains("gobby secrets set"));
+    assert!(daemon.requests().is_empty());
+
+    let secret = "fixture-secret-value";
+    for flags in [&[][..], &["--json"][..]] {
+        enqueue_read(&daemon, 7);
+        daemon.enqueue(
+            "PATCH",
+            VALUES,
+            403,
+            json!({"error": {
+                "code": "secret_key_requires_secrets_route",
+                "message": format!("Secret-classified key rejected {secret}"),
+                "path": [], "retryable": false,
+            }}),
+        );
+        let mut args = vec!["config", "set", "service.token", secret];
+        args.extend(flags);
+        let output = program.run(daemon.url(), Some(OPERATOR), &args).await;
+        assert_exit(&output, 1);
+        assert!(output.stdout.is_empty());
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains("secret_key_requires_secrets_route"));
+        assert!(stderr.contains("gobby secrets set"));
+        assert!(!stderr.contains(secret));
+    }
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1].method, "PATCH");
+    assert_eq!(requests[3].method, "PATCH");
+}
+
+#[tokio::test]
 async fn config_set_prints_apply_status() {
     let daemon = MockDaemon::start(OPERATOR).await;
     let program = OperatorProgram::new();
@@ -364,7 +421,26 @@ async fn config_set_prints_apply_status() {
             assert_eq!(value, result);
         }
     }
-    assert_eq!(daemon.requests().len(), 4);
+    enqueue_read(&daemon, 8);
+    daemon.enqueue(
+        "PATCH",
+        VALUES,
+        200,
+        json!({
+            "committed": true, "revision": 8, "changed_keys": [],
+            "apply_status": "applied", "pending_restart_keys": [], "failed_live_keys": {}
+        }),
+    );
+    let output = program
+        .run(
+            daemon.url(),
+            Some(OPERATOR),
+            &["config", "set", "code_index.limit", "20"],
+        )
+        .await;
+    assert_exit(&output, 0);
+    assert!(text(&output.stdout).contains("changed_keys: []"));
+    assert_eq!(daemon.requests().len(), 6);
 }
 
 #[tokio::test]
