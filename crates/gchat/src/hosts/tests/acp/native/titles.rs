@@ -175,6 +175,50 @@ async fn grok_descriptive_read_title_preserves_the_turn() {
 }
 
 #[tokio::test]
+async fn grok_unknown_reported_name_is_refused_with_read_title() {
+    assert_unknown_report_refused("Read").await;
+}
+
+#[tokio::test]
+async fn grok_unknown_reported_name_is_refused_with_grep_title() {
+    assert_unknown_report_refused("Grep").await;
+}
+
+async fn assert_unknown_report_refused(title: &str) {
+    let call = json!({
+        "name": "fixture_unknown_tool",
+        "title": title,
+        "rawInput": {"file_path": "target.txt"}
+    });
+    let update = tool_update(Some("completed"), result_text());
+    let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert!(frames.iter().all(|frame| frame["done"] != true));
+    assert!(frames.iter().all(|frame| frame["type"] != "tool_status"));
+    assert!(port.tools.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn grok_unknown_terminal_name_cannot_reuse_an_admitted_read() {
+    for content in [None, result_text()] {
+        let call = json!({
+            "name": "Read",
+            "title": "Read target.txt",
+            "kind": "read",
+            "rawInput": {"file_path": "target.txt"}
+        });
+        let mut update = tool_update(Some("completed"), content);
+        update["name"] = "fixture_unknown_tool".into();
+        update["title"] = "Read".into();
+        let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
+        assert!(frames.iter().any(|frame| frame["type"] == "error"));
+        let hooks = port.tools.lock().unwrap();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+    }
+}
+
+#[tokio::test]
 async fn grok_sentence_cannot_authorize_an_unapproved_tool() {
     for call in [
         json!({"title":"Read target.txt","kind":"execute","rawInput":{"file_path":"target.txt"}}),
