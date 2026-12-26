@@ -334,7 +334,7 @@ fn replay_recording(hub: &Hub, registry: &ToolRegistry, suffix: &str) -> Result<
     if tool == "prepare_plan_review_round" {
         args["project"] = json!(fixture.project());
         if suffix.ends_with("symlinked_path") {
-            symlink(&fixture.plan(), args["plan_path"].as_str().context("link")?)?;
+            symlink(fixture.plan(), args["plan_path"].as_str().context("link")?)?;
         }
     }
     if tool == "bind_static_review_seats" {
