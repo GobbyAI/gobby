@@ -332,6 +332,9 @@ impl ProviderHost for Provider {
             if request.request_id == interactions::APPROVAL_ORDER {
                 interactions::drive_approval_order(output, &callbacks).await?;
             }
+            if request.request_id == interactions::UNDECIDED_APPROVAL {
+                interactions::drive_undecided_approval(output, &callbacks).await?;
+            }
             if request.request_id == lifecycle::ORPHAN_CANCEL {
                 lifecycle::emit_orphan_before_stop(output).await?;
             }

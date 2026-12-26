@@ -247,13 +247,31 @@ async fn live_bound_approval_reports_pending_id_before_decision() {
 }
 
 pub(super) const APPROVAL_ORDER: &str = "approval-order";
+pub(super) const UNDECIDED_APPROVAL: &str = "undecided-approval";
+
+async fn emit_tool_call(output: &mut TurnOutput<'_>, id: &str) -> Result<(), String> {
+    use crate::turn_output::{ToolCallEvent, TurnEvent};
+
+    output
+        .event(TurnEvent::ToolCall(ToolCallEvent {
+            tool_call_id: id.into(),
+            tool_name: "Read".into(),
+            server_name: String::new(),
+            arguments: Default::default(),
+            status: None,
+            tool_kind: None,
+            locations: None,
+            content_blocks: None,
+            raw_output: None,
+        }))
+        .await
+        .map_err(|_| "output closed".to_owned())
+}
 
 pub(super) async fn drive_approval_order(
     output: &mut TurnOutput<'_>,
     callbacks: &Callbacks,
 ) -> Result<(), String> {
-    use crate::turn_output::{ToolCallEvent, TurnEvent};
-
     let (first, second) = tokio::join!(
         callbacks.approval(APPROVAL_ORDER, "oldest", "Read"),
         callbacks.approval(APPROVAL_ORDER, "matching", "Read"),
@@ -261,22 +279,59 @@ pub(super) async fn drive_approval_order(
     first.map_err(|_| "first approval refused".to_owned())?;
     second.map_err(|_| "second approval refused".to_owned())?;
     for id in ["matching", "different-provider-id"] {
-        output
-            .event(TurnEvent::ToolCall(ToolCallEvent {
-                tool_call_id: id.into(),
-                tool_name: "Read".into(),
-                server_name: String::new(),
-                arguments: Default::default(),
-                status: None,
-                tool_kind: None,
-                locations: None,
-                content_blocks: None,
-                raw_output: None,
-            }))
-            .await
-            .map_err(|_| "output closed".to_owned())?;
+        emit_tool_call(output, id).await?;
     }
     Ok(())
+}
+
+pub(super) async fn drive_undecided_approval(
+    output: &mut TurnOutput<'_>,
+    callbacks: &Callbacks,
+) -> Result<(), String> {
+    let approval = callbacks.approval(UNDECIDED_APPROVAL, "still-pending", "Read");
+    let foreign_call = async {
+        emit_tool_call(output, "foreign-provider-id").await?;
+        output
+            .chunk(TurnChunk {
+                content: "foreign call emitted".into(),
+                content_blocks: Vec::new(),
+            })
+            .await
+            .map_err(|_| "output closed".to_owned())
+    };
+    let (decision, sent) = tokio::join!(biased; approval, foreign_call);
+    sent?;
+    decision.map_err(|_| "approval refused".to_owned())
+}
+
+#[tokio::test]
+async fn foreign_provider_id_cannot_consume_an_undecided_approval() {
+    let rig = Rig::new();
+    rig.send("chat_message", UNDECIDED_APPROVAL).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["content"] == "foreign call emitted"
+    })
+    .await
+    .expect("provider emitted its foreign tool id");
+    let pending = rig.pending().await.expect("approval remains answerable");
+    assert_eq!(pending.interactions.len(), 1);
+    assert_eq!(pending.interactions[0]["interaction_id"], "still-pending");
+    assert_eq!(
+        rig.decide(&target(), tool("still-pending", ToolDecision::Approve))
+            .await,
+        DecisionOutcome::Quiet
+    );
+    assert!(rig.pending().await.is_none());
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("the real approval decision released the waiter");
+    assert!(
+        frames.iter().all(|frame| {
+            frame["status"] != "calling" || frame["tool_call_id"] != "still-pending"
+        })
+    );
 }
 
 #[tokio::test]

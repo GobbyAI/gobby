@@ -4,6 +4,7 @@ use crate::turn_output::TurnEvent;
 const CEILING: &str = "provider-mode-ceiling";
 const PLAN_CEILING: &str = "provider-plan-ceiling";
 const RESELECT: &str = "provider-mode-user-reset";
+const LOWER: &str = "provider-mode-user-lowers-ceiling";
 const APPROVE: &str = "provider-mode-plan-approved";
 const TIGHTEN: &str = "provider-mode-tighten-before-restore";
 const RESTORED: &str = "provider-mode-restored";
@@ -86,6 +87,7 @@ pub(super) enum Probe {
     Ceiling,
     PlanCeiling,
     Reselect,
+    Lower,
     Approve,
     Tighten,
     Restored,
@@ -99,6 +101,7 @@ impl Probe {
             CEILING => Some(Self::Ceiling),
             PLAN_CEILING => Some(Self::PlanCeiling),
             RESELECT => Some(Self::Reselect),
+            LOWER => Some(Self::Lower),
             APPROVE => Some(Self::Approve),
             TIGHTEN => Some(Self::Tighten),
             RESTORED => Some(Self::Restored),
@@ -173,6 +176,7 @@ pub(super) async fn drive(
             ("bypass", Some(ChatMode::Bypass)),
         ],
         Probe::Reselect | Probe::Approve | Probe::Tighten => &[("plan", Some(ChatMode::Plan))],
+        Probe::Lower => &[("normal", Some(ChatMode::Normal))],
         Probe::Restored => return sample_gate(fake, callbacks, request, "restored").await,
         Probe::Stale(candidate) => {
             fake.provider_mode_ready.notify_one();
@@ -199,7 +203,7 @@ pub(super) async fn drive(
         sample_gate(fake, callbacks, request, id).await?;
     }
     match probe {
-        Probe::Reselect => {
+        Probe::Reselect | Probe::Lower => {
             fake.provider_mode_ready.notify_one();
             fake.resume_mode_probe.notified().await;
         }
@@ -211,7 +215,12 @@ pub(super) async fn drive(
         }
         _ => return Ok(()),
     }
-    sample_gate(fake, callbacks, request, "after-gobby-choice").await
+    sample_gate(fake, callbacks, request, "after-gobby-choice").await?;
+    if matches!(probe, Probe::Lower) {
+        mode(output, "normal", Some(ChatMode::Normal)).await?;
+        sample_gate(fake, callbacks, request, "after-provider-repeat").await?;
+    }
+    Ok(())
 }
 
 async fn finish_probe(rig: &Rig) -> Vec<Value> {
@@ -300,6 +309,46 @@ async fn reselecting_stored_mode_clears_the_provider_restriction() {
         [ObservedGate::PlanRefusal, ObservedGate::Ask]
     );
     assert_eq!(provider_changes(&frames), [("plan", "plan")]);
+}
+
+#[tokio::test]
+async fn lowering_stored_mode_applies_to_the_next_gate_and_refuses_a_looser_repeat() {
+    let rig = Rig::new();
+    rig.send("chat_message", LOWER).await;
+    tokio::time::timeout(WAIT, rig.fake.provider_mode_ready.notified())
+        .await
+        .expect("provider reported normal before the user lowers the ceiling");
+    rig.runtime
+        .handle(
+            &rig.connection,
+            "set_mode",
+            json!({"conversation_id": ID, "mode": "plan"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.runtime.live_configuration(ID).unwrap().mode,
+        ChatMode::Plan
+    );
+    rig.fake.resume_mode_probe.notify_one();
+    let frames = finish_probe(&rig).await;
+    assert_eq!(
+        *rig.fake.mode_gate_results.lock().unwrap(),
+        [
+            ObservedGate::Ask,
+            ObservedGate::PlanRefusal,
+            ObservedGate::PlanRefusal
+        ]
+    );
+    assert_eq!(provider_changes(&frames), [("normal", "normal")]);
+    assert_eq!(
+        rig.fake
+            .calls()
+            .iter()
+            .filter(|call| *call == "persist mode")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
