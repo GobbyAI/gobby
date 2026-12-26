@@ -559,7 +559,10 @@ async fn an_exposed_name_is_found_only_as_written() {
 #[test]
 fn an_exposed_name_is_prefixed_bounded_and_free_of_control_characters() {
     let object = json!({"type": "object"});
-    assert!(expose("pipeline:usable", object.clone()).is_ok());
+    // Python lists a pipeline with an empty name under the bare prefix.
+    for name in ["pipeline:usable", "pipeline:"] {
+        assert!(expose(name, object.clone()).is_ok(), "{name}");
+    }
     let too_long = format!("pipeline:{}", "x".repeat(129 - "pipeline:".len()));
     for name in [
         "",

@@ -1112,6 +1112,8 @@ fn text_values_are_coerced_as_python_does() {
         let digits = value.to_string();
         let matches = match case["type"].as_str().unwrap() {
             "bool" => value.as_bool() == Some(text == "True"),
+            // As in the renderer, an integer past 64 bits stays text: a JSON number would lose digits.
+            "int" if text.parse::<i64>().is_err() && text.parse::<u64>().is_err() => value == input,
             "int" => value.is_number() && digits == text,
             // JSON has no infinity and no NaN: the text stays as it came.
             "float" if text.ends_with("inf") || text == "nan" => value == input,
@@ -1191,12 +1193,17 @@ fn a_run_belongs_to_the_calling_session() {
     let Some(rig) = Rig::new(&[success(), exposed("synthetic-owned")]) else {
         return;
     };
+    // Python's tool has no such parameters and refuses them.
+    let claimed = json!({"name": "synthetic-runtime-success", "session_id": ORIGIN,
+                         "project_id": OTHER_PROJECT});
+    let refused = rig.try_call("run_pipeline", operator(), claimed);
+    assert!(
+        matches!(refused, Err(ToolError::InvalidArguments(_))),
+        "{refused:?}"
+    );
+    assert_eq!(rig.count(), 0);
     for (tool, arguments) in [
-        (
-            "run_pipeline",
-            json!({"name": "synthetic-runtime-success", "session_id": ORIGIN,
-                   "project_id": OTHER_PROJECT}),
-        ),
+        ("run_pipeline", json!({"name": "synthetic-runtime-success"})),
         (
             "pipeline:synthetic-owned",
             json!({"session_id": ORIGIN, "project_id": OTHER_PROJECT}),
