@@ -59,11 +59,41 @@ fn reviewed_routing_refuses_unknown_sections_and_plan_owned_fields() -> Result<(
             json!({"1.1": {"depends_on": ["1.1"]}}),
             "cannot depend on itself",
         ),
+        (
+            json!({"1.1": {"category": "code", "assigned_agent": "synthetic-agent"}}),
+            "assigned_agent is forbidden for category code",
+        ),
+        (
+            json!({"1.1": {"implementation_domain": "backend"}}),
+            "implementation_domain is forbidden for category docs",
+        ),
     ] {
         let result = derive_manifest_entries(&structure, routing.as_object().context("routing")?);
         let error = result.expect_err("invalid reviewed routing must be refused");
         assert!(error.contains(expected), "{error}");
     }
+    Ok(())
+}
+
+#[test]
+fn reviewed_routing_expands_phase_dependencies_and_sets_non_code_agent() -> Result<()> {
+    let path = Path::new(".gobby/plans/task-1-synthetic.md");
+    let plan = format!(
+        "{PLAN}\n## P2 Follow-up\n`kind: framing`\n\n\
+         ### 2.1 Follow-up docs [category: docs]\n`kind: deliverable`\n\n\
+         Target: `docs/follow-up.md`\n\n**Acceptance:**\n\
+         - 2.1.1 — Follow-up exists. file: `docs/follow-up.md`\n"
+    );
+    let structure = validate_implementation_structure(path, plan.as_bytes(), None)
+        .map_err(|errors| anyhow::anyhow!("{errors:?}"))?;
+    let routing = json!({"2.1": {
+        "assigned_agent": "synthetic-agent", "depends_on": ["P1", "1.1"]
+    }});
+    let entries = derive_manifest_entries(&structure, routing.as_object().context("routing")?)
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(entries[1]["depends_on"], json!(["1.1"]));
+    assert_eq!(entries[1]["assigned_agent"], "synthetic-agent");
+    assert!(entries[1].get("implementation_domain").is_none());
     Ok(())
 }
 
