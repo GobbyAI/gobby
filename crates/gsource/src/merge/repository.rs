@@ -185,7 +185,10 @@ impl Repository {
             OUTPUT_MAX,
         )
         .await
-        .map_err(|_| Error::ExecutionUnavailable)?;
+        .map_err(|error| match error.kind() {
+            ErrorKind::TimedOut => Error::TimedOut,
+            _ => Error::ExecutionUnavailable,
+        })?;
         self.current()?;
         Ok(GitOutput {
             status: output
