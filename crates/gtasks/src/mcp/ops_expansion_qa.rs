@@ -31,6 +31,8 @@ async fn run(
     arguments: &Arguments<RunExpansionQaCoverage>,
 ) -> Result<Value, ToolError> {
     use super::ops_expansion::parse_run_id;
+    use gobby_core::mcp::ToolCaller;
+
     use super::{scope, write_failure};
     use crate::write::WriteError;
     use crate::write::expansion::{QaRequest, qa_coverage};
@@ -38,6 +40,19 @@ async fn run(
     let tree = arguments.str("task_tree").unwrap_or("db");
     if tree != "db" {
         return Ok(json!({"ok": false, "error": "unsupported_task_tree", "task_tree": tree}));
+    }
+    // Only a daemon-owned call may name no project; the run's own project counts there.
+    let caller_project = match &context.caller {
+        Some(ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. }) => {
+            Some(project_id.as_str())
+        }
+        Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }) => {
+            scope::context_project(context)
+        }
+        Some(ToolCaller::DaemonOwned { .. }) | None => None,
+    };
+    if caller_project.is_none() && !matches!(context.caller, Some(ToolCaller::DaemonOwned { .. })) {
+        return Ok(json!({"ok": false, "error": "no verified caller project for expansion QA"}));
     }
     let run_id = arguments.str("run_id").unwrap_or_default();
     let request = QaRequest {
@@ -48,7 +63,7 @@ async fn run(
         root_task: arguments.str("root_task"),
         project_id: arguments.str("project_id"),
         regenerate: arguments.bool("regenerate").unwrap_or(false),
-        caller_project: scope::context_project(context),
+        caller_project,
         machine: context.machine_id.as_deref(),
     };
     match qa_coverage(pool, &request).await {

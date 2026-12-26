@@ -1,7 +1,7 @@
 //! Plan coverage for the QA of an expansion run (`tasks/expansion_qa_coverage.py`).
 //!
 //! Differences from Python: the plan must lie in the checkout's plan folder with no symlink on its
-//! path, the project must be the run's, and a caller bound to another project is refused.
+//! path, the project must be the run's, and a caller of another or of no project is refused.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +33,7 @@ pub(crate) struct QaRequest<'a> {
     pub root_task: Option<&'a str>,
     pub project_id: Option<&'a str>,
     pub regenerate: bool,
+    /// The caller's verified project. `None` only for a daemon-owned call.
     pub caller_project: Option<&'a str>,
     pub machine: Option<&'a str>,
 }
@@ -342,13 +343,6 @@ async fn coverage_in(
         return drift(tx, run.id, &expected, &plan_hash, &actual).await;
     }
 
-    let fields = Map::from_iter([
-        ("plan_file_path".to_owned(), json!(plan_path)),
-        ("plan_file_hash".to_owned(), json!(actual)),
-        ("expansion_run_id".to_owned(), json!(run.id)),
-    ]);
-    set_artifacts_in(tx, &task.to_string(), &fields).await?;
-
     let tasks = coverage_tasks(tx, run.project_id).await?;
     let absolute = folder.absolute(&path);
     let record = PlanRecord {
@@ -395,6 +389,13 @@ async fn coverage_in(
             "base_commit_sha": artifacts.base_commit, "expansion_run_id": run.id,
         },
     });
+    // Last, so no task row is locked while the plan is evaluated and the manifest written.
+    let fields = Map::from_iter([
+        ("plan_file_path".to_owned(), json!(plan_path)),
+        ("plan_file_hash".to_owned(), json!(actual)),
+        ("expansion_run_id".to_owned(), json!(run.id)),
+    ]);
+    set_artifacts_in(tx, &task.to_string(), &fields).await?;
     let status = save(tx, run.id, &result, None).await?;
     Ok(json!({
         "ok": true, "run_id": run.id, "passed": passed, "manifest_path": manifest,
