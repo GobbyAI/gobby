@@ -119,11 +119,15 @@ fn runtime(
 }
 
 fn notice_count(fixture: &Fixture, run: Uuid) -> i64 {
+    notices_for(fixture, FIRST, run)
+}
+
+fn notices_for(fixture: &Fixture, session: Uuid, run: Uuid) -> i64 {
     fixture.query(
         "SELECT count(*) FROM inter_session_messages
          WHERE to_session = $1 AND message_type = 'completion_notification'
            AND metadata_json ->> 'completion_id' = $2",
-        &[&FIRST, &run.to_string()],
+        &[&session, &run.to_string()],
     )[0]
     .get(0)
 }
@@ -287,7 +291,7 @@ fn startup_recovers_other_prepares_after_a_checkout_disappears() -> Result<()> {
 
         cleanup.recover_and_run(&compiler).await?;
 
-        let live = notice.await.context("other prepare must still notify")?;
+        let live = notice.await.expect("other prepare must still notify");
         assert_eq!(live["status"], "compiled");
         assert_eq!(reads.read(id).await, Ok(DurableCompletion::Settled(live)));
         assert_eq!(reads.read(missing_id).await, Ok(DurableCompletion::Pending));
@@ -344,6 +348,63 @@ fn start_request(plan_file: Option<&str>, auto_apply: bool) -> StartExpansion {
 }
 
 #[test]
+fn foreign_session_cannot_start_an_expansion_on_another_projects_task() {
+    let fixture = fixture();
+    fixture.query(
+        "UPDATE sessions SET project_id = $1 WHERE id = $2",
+        &[&OTHER_PROJECT, &SECOND],
+    );
+    let pool = pool(&fixture);
+    let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+
+    let result = fixture.run(runtime.start(SECOND, start_request(None, false)));
+
+    assert!(matches!(result, Err(ExpansionRuntimeError::TaskNotFound)));
+    assert!(
+        fixture
+            .query("SELECT id FROM expansion_runs", &[])
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .query("SELECT completion_id FROM completion_subscribers", &[])
+            .is_empty()
+    );
+}
+
+#[test]
+fn foreign_session_cannot_cancel_a_prepared_run() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    let id = run(&fixture, "running", 60, false);
+    seed_prepared(&fixture, id, checkout.path())?;
+    fixture.query(
+        "UPDATE sessions SET project_id = $1 WHERE id = $2",
+        &[&OTHER_PROJECT, &SECOND],
+    );
+    let pool = pool(&fixture);
+    let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+    let state = || {
+        fixture.query(
+            "SELECT jsonb_build_array(status, checkpoints_json) FROM expansion_runs WHERE id = $1",
+            &[&id],
+        )[0]
+        .get::<_, Value>(0)
+    };
+    let before = state();
+
+    let result = fixture.run(runtime.cancel(SECOND, id));
+
+    assert!(matches!(result, Err(ExpansionRuntimeError::RunNotFound)));
+    assert_eq!(state(), before);
+    assert_eq!(
+        fs::read_to_string(checkout.path().join(PLAN_PATH))?,
+        ORIGINAL
+    );
+    Ok(())
+}
+
+#[test]
 fn immediate_contract_expansion_subscribes_before_compiling_and_applies() -> Result<()> {
     let fixture = fixture();
     let checkout = tempfile::tempdir()?;
@@ -368,11 +429,12 @@ fn immediate_contract_expansion_subscribes_before_compiling_and_applies() -> Res
     fixture.run(async {
         let accepted = runtime
             .start(FIRST, start_request(Some(PLAN_PATH), true))
-            .await?;
+            .await
+            .expect("the session can start a contract expansion");
         let result = waiter
             .wait(accepted.id, Some(Duration::from_secs(10)), &reads)
             .await
-            .context("accepted contract expansion must settle")?;
+            .expect("accepted contract expansion must settle");
         assert_eq!(result["status"], "completed");
         assert_eq!(
             reads.read(accepted.id).await,
@@ -394,11 +456,14 @@ fn model_expansion_without_guarded_context_fails_once_without_provider_io() -> R
     let reads = CompletionReads::native(pool);
 
     fixture.run(async {
-        let accepted = runtime.start(FIRST, start_request(None, true)).await?;
+        let accepted = runtime
+            .start(FIRST, start_request(None, true))
+            .await
+            .expect("the session can start a model-backed run");
         let live = waiter
             .wait(accepted.id, Some(Duration::from_secs(10)), &reads)
             .await
-            .context("model refusal must settle")?;
+            .expect("model refusal must settle");
         assert_eq!(live["status"], "failed");
         assert_eq!(
             live["error"],
@@ -443,11 +508,14 @@ fn exhausted_prepare_checkout_busy_settles_once_without_a_checkpoint() -> Result
         .await?;
         let accepted = runtime
             .start(FIRST, start_request(Some(PLAN_PATH), false))
-            .await?;
+            .await
+            .expect("checkout contention at prepare must follow admission");
+        // The compiler's eight-second prepare WRITE_TIMEOUT ends its retries. The waiter
+        // timeout is only a test bound for a missing settlement.
         let live = waiter
             .wait(accepted.id, Some(Duration::from_secs(15)), &reads)
             .await
-            .context("exhausted prepare must settle")?;
+            .expect("exhausted prepare must settle");
         lock.rollback().await?;
         assert_eq!(live["status"], "failed");
         assert_eq!(
@@ -485,11 +553,12 @@ fn resumed_compile_only_run_stays_applicable_without_a_second_settlement() -> Re
     fixture.run(async {
         let accepted = runtime
             .start(FIRST, start_request(Some(PLAN_PATH), false))
-            .await?;
+            .await
+            .expect("the session can start a compile-only expansion");
         let live = waiter
             .wait(accepted.id, Some(Duration::from_secs(10)), &reads)
             .await
-            .context("compile-only run must settle")?;
+            .expect("compile-only run must settle");
         assert_eq!(live["status"], "compiled");
         assert_eq!(
             reads.read(accepted.id).await,
@@ -528,11 +597,15 @@ fn cancellation_of_unowned_running_prepare_wins_and_resume_only_cleans_up() -> R
         assert_pending(wait.as_mut());
 
         assert_eq!(
-            runtime.cancel(FIRST, id).await?.status,
+            runtime
+                .cancel(FIRST, id)
+                .await
+                .expect("cancel is admitted")
+                .status,
             ExpansionStatus::Cancelled
         );
         assert_eq!(
-            wait.await.context("cancel must settle the waiter")?["status"],
+            wait.await.expect("cancel must settle the waiter")["status"],
             "cancelled"
         );
 
@@ -555,5 +628,244 @@ fn cancellation_of_unowned_running_prepare_wins_and_resume_only_cleans_up() -> R
         ORIGINAL
     );
     assert!(!checkout.path().join(".gobby/plans/coverage").exists());
+    Ok(())
+}
+
+#[test]
+fn revoked_expansion_lease_refuses_start_and_cancel_without_writes() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    let id = run(&fixture, "running", 60, false);
+    seed_prepared(&fixture, id, checkout.path())?;
+    let pool = pool(&fixture);
+    let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+    let state = || {
+        fixture.query(
+            "SELECT jsonb_build_array(status, checkpoints_json) FROM expansion_runs WHERE id = $1",
+            &[&id],
+        )[0]
+        .get::<_, Value>(0)
+    };
+    let before = state();
+    pool.revoke_fence();
+
+    let mut request = start_request(Some(PLAN_PATH), false);
+    request.force_new = true;
+    let start = fixture.run(runtime.start(FIRST, request));
+    let cancel = fixture.run(runtime.cancel(FIRST, id));
+
+    assert!(matches!(
+        start,
+        Err(ExpansionRuntimeError::LeaseUnavailable)
+    ));
+    assert!(matches!(
+        cancel,
+        Err(ExpansionRuntimeError::LeaseUnavailable)
+    ));
+    assert_eq!(state(), before);
+    assert_eq!(fixture.query("SELECT id FROM expansion_runs", &[]).len(), 1);
+    assert!(
+        fixture
+            .query("SELECT completion_id FROM completion_subscribers", &[])
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.path().join(PLAN_PATH))?,
+        ORIGINAL
+    );
+    Ok(())
+}
+
+#[test]
+fn lease_loss_before_prepare_leaves_the_run_for_the_successor() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let pool = pool(&fixture);
+    let (runtime, wake) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+    let id = fixture.run(async {
+        let mut client = pool.get().await?;
+        let lock = client.transaction().await?;
+        lock.query_one(
+            "SELECT project_id FROM project_checkouts WHERE machine_id = $1 AND project_id = $2
+             FOR UPDATE",
+            &[&MACHINE, &PROJECT],
+        )
+        .await?;
+        let accepted = runtime
+            .start(FIRST, start_request(Some(PLAN_PATH), true))
+            .await
+            .expect("the lease admits the run before it is revoked");
+        timeout(Duration::from_secs(2), async {
+            let observer = pool.get().await?;
+            loop {
+                let row = observer
+                    .query_one(
+                        "SELECT status FROM expansion_runs WHERE id = $1",
+                        &[&accepted.id],
+                    )
+                    .await?;
+                if row.get::<_, &str>(0) == "running" {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("worker enters running while prepare is blocked")??;
+
+        pool.revoke_fence();
+        lock.rollback().await?;
+
+        assert!(
+            timeout(Duration::from_secs(2), wake.0.notified())
+                .await
+                .is_err()
+        );
+        Ok::<_, anyhow::Error>(accepted.id)
+    })?;
+    assert_eq!(row(&fixture, id), ("running".into(), None, false));
+    assert_eq!(notice_count(&fixture, id), 0);
+    assert!(
+        fixture
+            .query("SELECT id FROM tasks WHERE parent_task_id = $1", &[&ROOT])
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.path().join(PLAN_PATH))?,
+        ORIGINAL
+    );
+    assert!(!checkout.path().join(".gobby/plans/coverage").exists());
+    Ok(())
+}
+
+fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    fixture.sql(
+        "CREATE TABLE expansion_worker_entries (run_id uuid NOT NULL);
+         CREATE FUNCTION witness_expansion_worker() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.status = 'running' THEN
+             INSERT INTO expansion_worker_entries VALUES (NEW.id);
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER witness_expansion_worker AFTER UPDATE OF status ON expansion_runs
+         FOR EACH ROW EXECUTE FUNCTION witness_expansion_worker();",
+    );
+    let pool = pool(&fixture);
+    let waiter = Arc::new(CompletionWaiter::default());
+    let (runtime, wake) = runtime(&pool, &waiter);
+    let reads = CompletionReads::native(Arc::clone(&pool));
+
+    fixture.run(async {
+        let mut client = pool.get().await?;
+        let lock = client.transaction().await?;
+        lock.query_one(
+            "SELECT project_id FROM project_checkouts WHERE machine_id = $1 AND project_id = $2
+             FOR UPDATE",
+            &[&MACHINE, &PROJECT],
+        )
+        .await?;
+        let first = runtime.start(FIRST, start_request(Some(PLAN_PATH), false));
+        let second = runtime.start(FIRST, start_request(Some(PLAN_PATH), false));
+        let (first, second) = if concurrent {
+            tokio::join!(first, second)
+        } else {
+            (first.await, second.await)
+        };
+        let first = first.expect("the first caller starts an expansion");
+        let second = second.expect("the second caller reuses the live expansion");
+        assert_eq!(first.id, second.id);
+        assert_eq!(fixture.query("SELECT id FROM expansion_runs", &[]).len(), 1);
+        lock.rollback().await?;
+        let result = waiter
+            .wait(first.id, Some(Duration::from_secs(10)), &reads)
+            .await
+            .expect("the reused run must settle");
+        assert_eq!(result["status"], "compiled");
+        timeout(Duration::from_secs(2), wake.0.notified()).await?;
+        assert_eq!(notice_count(&fixture, first.id), 1);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(fixture
+        .query("SELECT run_id FROM expansion_worker_entries", &[])
+        .len())
+}
+
+#[test]
+fn repeated_start_reuses_the_live_expansion() -> Result<()> {
+    assert_eq!(observed_workers_for_duplicate_starts(false)?, 1);
+    Ok(())
+}
+
+#[test]
+fn concurrent_starts_reuse_the_same_live_expansion() -> Result<()> {
+    assert_eq!(observed_workers_for_duplicate_starts(true)?, 1);
+    Ok(())
+}
+
+#[test]
+fn reused_run_settling_before_subscription_commit_is_visible_to_the_caller() -> Result<()> {
+    let fixture = fixture();
+    let id = run(&fixture, "running", 0, false);
+    fixture.sql(
+        "CREATE FUNCTION pause_expansion_subscription() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM pg_advisory_xact_lock(72817);
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_expansion_subscription BEFORE INSERT ON completion_subscribers
+         FOR EACH ROW EXECUTE FUNCTION pause_expansion_subscription();",
+    );
+    let pool = pool(&fixture);
+    let (runtime, wake) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+    fixture.run(async {
+        let mut client = pool.get().await?;
+        let gate = client.transaction().await?;
+        gate.query_one("SELECT pg_advisory_xact_lock(72817)", &[])
+            .await?;
+        let mut start = std::pin::pin!(runtime.start(SECOND, start_request(None, false)));
+        let subscription_blocked = async {
+            let observer = pool.get().await?;
+            loop {
+                let locks = observer
+                    .query(
+                        "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objid = 72817
+                         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                         AND NOT granted",
+                        &[],
+                    )
+                    .await?;
+                if !locks.is_empty() {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result = &mut start => panic!("reused start returned before subscribing: {result:?}"),
+            ready = timeout(Duration::from_secs(2), subscription_blocked) => {
+                ready.context("start reached its subscription write")??;
+            }
+        }
+        assert_eq!(
+            runtime.cancel(FIRST, id).await?.status,
+            ExpansionStatus::Cancelled
+        );
+        gate.rollback().await?;
+
+        let reused = start.await.expect("reused start commits its subscription");
+
+        assert_eq!(reused.id, id);
+        if reused.status != ExpansionStatus::Cancelled {
+            timeout(Duration::from_secs(2), wake.0.notified()).await?;
+            assert_eq!(notices_for(&fixture, SECOND, id), 1);
+        }
+        assert!(notices_for(&fixture, SECOND, id) <= 1);
+        Ok::<_, anyhow::Error>(())
+    })?;
     Ok(())
 }
