@@ -501,7 +501,26 @@ async fn repeated_permission_for_one_call_id_cannot_select_another_option() {
 async fn observe_without_permission(
     name: &str,
     status: &str,
-    content: Value,
+    content: Option<Value>,
+) -> (Vec<Value>, Arc<Port>) {
+    let update = tool_update(Some(status), content);
+    play_tool_notifications(Some(name), [update.clone(), update]).await
+}
+
+fn tool_update(status: Option<&str>, content: Option<Value>) -> Value {
+    let mut update = json!({"sessionUpdate":"tool_call_update","toolCallId":"observed-1"});
+    if let Some(status) = status {
+        update["status"] = status.into();
+    }
+    if let Some(content) = content {
+        update["content"] = content;
+    }
+    update
+}
+
+async fn play_tool_notifications(
+    name: Option<&str>,
+    updates: [Value; 2],
 ) -> (Vec<Value>, Arc<Port>) {
     let (workspace, rig, host, port) = fixture(false);
     let root = &workspace.0;
@@ -511,19 +530,17 @@ async fn observe_without_permission(
             "params": {"sessionId": "local-acp", "update": update}
         })
     };
-    let call = event(json!({
-        "sessionUpdate": "tool_call", "toolCallId": "observed-1", "name": name,
-        "rawInput": {"file_path":"target.txt"}
-    }));
-    let result = event(json!({
-        "sessionUpdate": "tool_call_update", "toolCallId": "observed-1", "status": status,
-        "content": content,
-    }));
-    fs::write(
-        root.join("tool-events.jsonl"),
-        format!("{call}\n{call}\n{result}\n{result}\n"),
-    )
-    .unwrap();
+    let mut notifications = String::new();
+    if let Some(name) = name {
+        let call = event(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "observed-1", "name": name,
+            "rawInput": {"file_path":"target.txt"}
+        }));
+        notifications.push_str(&format!("{call}\n{call}\n"));
+    }
+    let [first, second] = updates.map(event);
+    notifications.push_str(&format!("{first}\n{second}\n"));
+    fs::write(root.join("tool-events.jsonl"), notifications).unwrap();
     let mut frames = start(&rig, root, false).await;
     fs::write(root.join("send-result"), "").unwrap();
     fs::write(root.join("send-content"), "").unwrap();
@@ -536,8 +553,8 @@ async fn observe_without_permission(
     (frames, port)
 }
 
-fn result_text() -> Value {
-    json!([{"type":"content","content":{"type":"text","text":"fixture result"}}])
+fn result_text() -> Option<Value> {
+    Some(json!([{"type":"content","content":{"type":"text","text":"fixture result"}}]))
 }
 
 #[tokio::test]
@@ -572,39 +589,14 @@ async fn notification_only_shell_ends_the_turn_without_observing_the_effect() {
 #[tokio::test]
 async fn grok_tool_failed_with_text_is_reported_as_failure() {
     let (frames, port) = observe_without_permission("Read", "failed", result_text()).await;
-    let result = frames
+    let mut results = frames
         .iter()
-        .find(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "error")
+        .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "error");
+    let result = results
+        .next()
         .expect("a failed tool reports a failed result");
     assert_eq!(result["result"]["output"], "fixture result");
-    let hooks = port.tools.lock().unwrap();
-    assert_eq!(hooks.len(), 2);
-    assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
-    assert!(frames.iter().any(|frame| frame["done"] == true));
-}
-
-#[tokio::test]
-async fn grok_tool_completed_without_text_finishes_once() {
-    let (frames, port) = observe_without_permission("Read", "completed", json!({})).await;
-    let results = frames
-        .iter()
-        .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "completed")
-        .count();
-    assert_eq!(results, 1);
-    let hooks = port.tools.lock().unwrap();
-    assert_eq!(hooks.len(), 2);
-    assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
-    assert!(frames.iter().any(|frame| frame["done"] == true));
-}
-
-#[tokio::test]
-async fn grok_tool_failed_without_text_finishes_once() {
-    let (frames, port) = observe_without_permission("Read", "failed", json!({})).await;
-    let results = frames
-        .iter()
-        .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "error")
-        .count();
-    assert_eq!(results, 1);
+    assert!(results.next().is_none());
     let hooks = port.tools.lock().unwrap();
     assert_eq!(hooks.len(), 2);
     assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
@@ -613,14 +605,106 @@ async fn grok_tool_failed_without_text_finishes_once() {
 }
 
 #[tokio::test]
+async fn grok_tool_completed_without_text_finishes_once() {
+    for content in [None, Some(json!([])), Some(json!({}))] {
+        let (frames, port) = observe_without_permission("Read", "completed", content).await;
+        let results = frames
+            .iter()
+            .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "completed")
+            .count();
+        assert_eq!(results, 1);
+        let hooks = port.tools.lock().unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
+        assert_eq!(hooks[1].1["is_error"], false);
+        assert!(frames.iter().any(|frame| frame["done"] == true));
+    }
+}
+
+#[tokio::test]
+async fn grok_tool_failed_without_text_finishes_once() {
+    for content in [None, Some(json!([])), Some(json!({}))] {
+        let (frames, port) = observe_without_permission("Read", "failed", content).await;
+        let results = frames
+            .iter()
+            .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "error")
+            .count();
+        assert_eq!(results, 1);
+        let hooks = port.tools.lock().unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
+        assert_eq!(hooks[1].1["is_error"], true);
+        assert!(frames.iter().any(|frame| frame["done"] == true));
+    }
+}
+
+#[tokio::test]
 async fn grok_tool_in_progress_with_text_does_not_finish() {
-    let (frames, port) = observe_without_permission("Read", "in_progress", result_text()).await;
-    assert!(frames.iter().all(|frame| {
-        frame["tool_call_id"] != "observed-1"
-            || !matches!(frame["status"].as_str(), Some("completed" | "error"))
-    }));
-    let hooks = port.tools.lock().unwrap();
-    assert_eq!(hooks.len(), 1);
-    assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+    for status in ["in_progress", "pending", "error", "provider_future_state"] {
+        let (frames, port) = observe_without_permission("Read", status, result_text()).await;
+        assert!(frames.iter().all(|frame| {
+            frame["tool_call_id"] != "observed-1"
+                || !matches!(frame["status"].as_str(), Some("completed" | "error"))
+        }));
+        let hooks = port.tools.lock().unwrap();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+        assert!(frames.iter().any(|frame| frame["done"] == true));
+    }
+}
+
+#[tokio::test]
+async fn grok_terminal_update_without_admission_fails_closed() {
+    let update = tool_update(Some("completed"), None);
+    let (frames, port) = play_tool_notifications(None, [update.clone(), update]).await;
+    assert!(port.tools.lock().unwrap().is_empty());
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["tool_call_id"] != "observed-1")
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["message"] == crate::turn_output::STREAM_UNAVAILABLE)
+    );
+    assert!(frames.iter().all(|frame| frame["done"] != true));
+}
+
+#[tokio::test]
+async fn grok_tool_text_without_status_keeps_legacy_completion() {
+    let update = tool_update(None, result_text());
+    let (frames, port) = play_tool_notifications(Some("Read"), [update.clone(), update]).await;
+    let mut results = frames
+        .iter()
+        .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "completed");
+    assert_eq!(
+        results.next().unwrap()["result"]["output"],
+        "fixture result"
+    );
+    assert!(results.next().is_none());
+    assert_eq!(port.tools.lock().unwrap()[1].0, LifecycleEvent::AfterTool);
     assert!(frames.iter().any(|frame| frame["done"] == true));
+}
+
+#[tokio::test]
+async fn grok_tool_progress_cannot_replace_the_completed_output() {
+    let update = tool_update(
+        Some("in_progress"),
+        Some(json!([{"type":"content","content":{"type":"text","text":"partial"}}])),
+    );
+    let completed = tool_update(Some("completed"), result_text());
+    let (frames, port) = play_tool_notifications(Some("Read"), [update, completed]).await;
+    let mut results = frames
+        .iter()
+        .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "completed");
+    assert_eq!(
+        results.next().unwrap()["result"]["output"],
+        "fixture result"
+    );
+    assert!(results.next().is_none());
+    let hooks = port.tools.lock().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
+    assert_eq!(hooks[1].1["tool_response"]["output"], "fixture result");
 }

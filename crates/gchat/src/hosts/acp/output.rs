@@ -147,7 +147,10 @@ impl ToolObservations {
                     tool_name: call.name.clone(),
                     server_name: String::new(),
                     arguments: call.input.as_object().cloned().unwrap_or_default(),
-                    status: data["tool_status"].as_str().map(str::to_owned),
+                    status: data["tool_status"]
+                        .as_str()
+                        .filter(|_| !terminal)
+                        .map(str::to_owned),
                     tool_kind: data["tool_kind"].as_str().map(str::to_owned),
                     locations: data["locations"].as_array().cloned(),
                     content_blocks: data["content_blocks"].as_array().cloned(),
@@ -304,14 +307,24 @@ pub(super) async fn stream(
                     .observe(data, false, request, output, &callbacks)
                     .await?
             }
-            AcpEvent::ToolResult(data) => {
+            AcpEvent::ToolResult(mut data) => {
+                let success = tool_result_success(&data);
+                if let Some(success) = success {
+                    data["success"] = success.into();
+                }
                 tools
-                    .observe(data, true, request, output, &callbacks)
+                    .observe(data, success.is_some(), request, output, &callbacks)
                     .await?
             }
             AcpEvent::Provider { event_type, data } => {
                 if matches!(event_type.as_str(), "plan_update" | "plan") {
                     structured_plan = plan_text(&data);
+                } else if event_type == "tool_update" {
+                    if let Some(data) = terminal_grok_update(&data) {
+                        tools
+                            .observe(data, true, request, output, &callbacks)
+                            .await?;
+                    }
                 } else if let Some(event) = provider_event(&event_type, &data, chunk_seen) {
                     chunk_seen |= matches!(&event, TurnEvent::Text(_));
                     emit(output, event).await?;
@@ -320,6 +333,38 @@ pub(super) async fn stream(
         }
     }
     Err(TurnStreamError::Connection.into())
+}
+
+fn grok_terminal_success(status: &str) -> Option<bool> {
+    match status {
+        "completed" => Some(true),
+        "failed" => Some(false),
+        _ => None,
+    }
+}
+
+fn tool_result_success(data: &Value) -> Option<bool> {
+    if let Some(status) = data["result"]["raw"].get("status") {
+        return status.as_str().and_then(grok_terminal_success);
+    }
+    match data["tool_status"].as_str() {
+        Some("completed") => Some(true),
+        Some("error") => Some(false),
+        Some(_) => None,
+        None => Some(data["success"].as_bool().unwrap_or(false)),
+    }
+}
+
+fn terminal_grok_update(data: &Value) -> Option<Value> {
+    let success = data["status"].as_str().and_then(grok_terminal_success)?;
+    Some(json!({
+        "call_id": data["toolCallId"],
+        "tool_name": data["name"],
+        "tool_input": data.get("rawInput").unwrap_or(&data["input"]),
+        "tool_kind": data["kind"],
+        "locations": data["locations"],
+        "success": success,
+    }))
 }
 
 fn field(data: &Value, key: &str) -> Option<Value> {
@@ -332,6 +377,11 @@ fn delivery_proof(event: &AcpEvent) -> bool {
         AcpEvent::Provider { event_type, data } => {
             event_type == "content_delta"
                 || (event_type == "message" && data["role"] == "assistant")
+                || (event_type == "tool_update"
+                    && data["status"]
+                        .as_str()
+                        .and_then(grok_terminal_success)
+                        .is_some())
         }
         AcpEvent::Error { .. } => false,
     }
