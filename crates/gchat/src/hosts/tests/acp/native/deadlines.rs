@@ -1,0 +1,77 @@
+use tokio::time::timeout;
+
+use super::recovery::wait_for_record;
+use super::*;
+use crate::hosts::StopOutcome;
+
+#[tokio::test]
+async fn configured_attach_deadline_retires_the_peer_before_retry() {
+    for unconfirmed in [false, true] {
+        let (workspace, rig, host, _) =
+            fixture_with_timeout(false, "grok", Some(Duration::from_millis(750)));
+        let root = &workspace.0;
+        let notifications = root.join("attach-notifications");
+        fs::write(&notifications, "").unwrap();
+        host.stop_failures
+            .store(2 * usize::from(unconfirmed), Ordering::SeqCst);
+        let request = super::super::super::request("grok");
+        let mut prepare = rig.hosts.prepare(&request);
+        let result = timeout(Duration::from_secs(5), &mut prepare).await;
+        fs::remove_file(&notifications).unwrap();
+        if result.is_err() {
+            let _ = timeout(Duration::from_secs(3), prepare).await;
+            host.stop_failures.store(0, Ordering::SeqCst);
+            host.stop(&target()).await.unwrap();
+        }
+        assert!(
+            result
+                .expect("attach notifications must not extend the deadline")
+                .is_err()
+        );
+        let launches = || {
+            fs::read_to_string(root.join("launches"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(launches(), 1);
+        if unconfirmed {
+            assert!(rig.hosts.prepare(&request).await.is_err());
+            assert_eq!(launches(), 1);
+        } else {
+            assert_eq!(
+                host.stop(&target()).await.unwrap(),
+                StopOutcome::AlreadyGone
+            );
+        }
+        rig.hosts.prepare(&request).await.unwrap();
+        host.stop(&target()).await.unwrap();
+        assert_eq!(launches(), 2);
+    }
+}
+
+#[tokio::test]
+async fn configured_attach_deadline_reaps_peer_after_prepare_is_dropped() {
+    let (workspace, rig, host, _) =
+        fixture_with_timeout(false, "grok", Some(Duration::from_millis(750)));
+    let root = &workspace.0;
+    let notifications = root.join("attach-notifications");
+    fs::write(&notifications, "").unwrap();
+    let request = super::super::super::request("grok");
+    let mut prepare = rig.hosts.prepare(&request);
+    let attaching = root.join("attaching");
+    let pid = tokio::select! {
+        _ = &mut prepare => panic!("prepare returned before the attach test began"),
+        pid = wait_for_record(&attaching) => pid,
+    };
+    drop(prepare);
+
+    let result = timeout(Duration::from_secs(5), host.stop(&target())).await;
+    fs::remove_file(notifications).unwrap();
+    if result.is_err() {
+        host.stop(&target()).await.unwrap();
+    }
+    result.expect("Stop must join the expired attach").unwrap();
+    let exits = fs::read_to_string(root.join("exits")).unwrap();
+    assert!(exits.lines().any(|exit| exit == pid.trim()));
+}

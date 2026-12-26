@@ -46,7 +46,7 @@ async fn lose_provider_during_turn(root: &Path, rig: &Rig) {
     fs::remove_file(root.join("die-after-prompt")).unwrap();
 }
 
-async fn wait_for_record(path: &Path) -> String {
+pub(super) async fn wait_for_record(path: &Path) -> String {
     timeout(Duration::from_secs(4), async {
         loop {
             if let Ok(record) = fs::read_to_string(path)

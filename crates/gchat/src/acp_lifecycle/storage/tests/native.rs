@@ -95,6 +95,7 @@ async fn native_fixture(
             dispatch_arg: "--acp-supervisor".into(),
         },
         sandbox_prepare: None,
+        test_request_timeout: None,
         supports_cached_auth: false,
     })
     .map_err(anyhow::Error::msg)?;

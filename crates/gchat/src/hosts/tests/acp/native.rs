@@ -18,6 +18,7 @@ use crate::lifecycle::{
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 
+mod deadlines;
 mod events;
 mod recovery;
 mod titles;
@@ -64,6 +65,11 @@ while IFS= read -r frame; do
             printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s}}\n' "$(request_id "$frame")" "$capabilities"
             ;;
         *'"method":"session/new"'*|*'"method":"session/resume"'*|*'"method":"session/load"'*)
+            if [ -f attach-notifications ]; then printf '%s\n' "$$" > attaching; fi
+            while [ -f attach-notifications ]; do
+                printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local-acp","update":{"sessionUpdate":"session_info_update"}}}'
+                sleep 0.1
+            done
             if [ -f fail-attach ]; then
                 printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture refuses attach"}}\n' "$(request_id "$frame")"
                 continue
@@ -167,6 +173,14 @@ fn fixture_for_provider(
     plan_mode: bool,
     provider: &'static str,
 ) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>) {
+    fixture_with_timeout(plan_mode, provider, None)
+}
+
+fn fixture_with_timeout(
+    plan_mode: bool,
+    provider: &'static str,
+    test_request_timeout: Option<Duration>,
+) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>) {
     let workspace =
         Scratch(std::env::temp_dir().join(format!("gchat-native-acp-{}", Uuid::new_v4())));
     fs::create_dir(&workspace.0).unwrap();
@@ -186,6 +200,7 @@ fn fixture_for_provider(
                 dispatch_arg: "--acp-supervisor".into(),
             },
             sandbox_prepare: None,
+            test_request_timeout,
             supports_cached_auth: false,
         })
         .unwrap(),

@@ -34,6 +34,8 @@ pub struct AcpProviderConfig {
     pub environment: ChildEnvironment,
     pub supervisor: SupervisorCommand,
     pub sandbox_prepare: Option<SandboxPrepare>,
+    #[cfg(test)]
+    pub(crate) test_request_timeout: Option<Duration>,
     pub supports_cached_auth: bool,
 }
 
@@ -199,7 +201,13 @@ impl AcpProviderConfig {
             roots: vec![cwd.to_owned()],
             additional_directories: Vec::new(),
             session_id: None,
-            request_timeout: REQUEST_LIMIT,
+            request_timeout: {
+                #[cfg(test)]
+                let request_timeout = self.test_request_timeout.unwrap_or(REQUEST_LIMIT);
+                #[cfg(not(test))]
+                let request_timeout = REQUEST_LIMIT;
+                request_timeout
+            },
             prompt_timeout: None,
             protocol_version: 1,
             auto_session: false,
