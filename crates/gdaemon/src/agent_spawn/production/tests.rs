@@ -95,7 +95,7 @@ fn test_pool(url: &str) -> Result<Arc<Pool>> {
         url,
         PoolSettings {
             max_size: 3,
-            application_name: "gobby-native-spawn-retirement-fixture".into(),
+            application_name: "gobby-gdaemon-spawn-retirement-fixture".into(),
             acquire_timeout: Duration::from_secs(3),
         },
     )?))
