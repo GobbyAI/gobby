@@ -3,6 +3,8 @@ use anyhow::{Context, Result, ensure};
 use gobby_agents::checkout_merge_test::inherit_mutation_locks;
 use gobby_core::durable_file::try_exclusive_lock;
 use std::fs::{File, OpenOptions};
+use std::mem::MaybeUninit;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,6 +16,19 @@ const ROOT: &str = "GOBBY_CHECKOUT_LOCK_WITNESS_ROOT";
 const ROLE: &str = "GOBBY_CHECKOUT_LOCK_WITNESS_ROLE";
 const REF: &str = "refs/heads/lock-witness";
 const WAIT: Duration = Duration::from_secs(15);
+const SPAWN_WRITER: &str = r#"
+for lock in target.lock clone.lock; do
+    found=no
+    for descriptor in /dev/fd/*; do
+        if [ "$GOBBY_CHECKOUT_LOCK_WITNESS_ROOT/$lock" -ef "$descriptor" ]; then
+            found=yes
+            break
+        fi
+    done
+    printf '%s=%s\n' "$lock" "$found"
+done > "$GOBBY_CHECKOUT_LOCK_WITNESS_ROOT/shell-holds"
+"$1" --ignored --exact "$2" >/dev/null &
+"#;
 
 fn subprocess(root: &Path, role: &str) -> Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
@@ -54,11 +69,7 @@ fn owner(root: &Path, inherit: bool) -> Result<()> {
     assert!(try_exclusive_lock(&clone)?);
     let mut child = Command::new("/bin/sh");
     child
-        .args([
-            "-c",
-            "\"$1\" --ignored --exact \"$2\" >/dev/null &",
-            "checkout-lock-witness",
-        ])
+        .args(["-c", SPAWN_WRITER, "checkout-lock-witness"])
         .arg(std::env::current_exe()?)
         .arg(SUBPROCESS)
         .env(ROOT, root)
@@ -72,6 +83,22 @@ fn owner(root: &Path, inherit: bool) -> Result<()> {
 }
 
 fn writer(root: &Path) -> Result<()> {
+    let mut holds = String::new();
+    for name in ["target.lock", "clone.lock"] {
+        let file = std::fs::metadata(root.join(name))?;
+        let found = (3..256).any(|fd| {
+            let mut stat = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: fstat accepts a raw descriptor, including a closed one. The
+            // result is read only on success, when fstat initialized it.
+            if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+                return false;
+            }
+            let stat = unsafe { stat.assume_init() };
+            stat.st_dev as u128 == file.dev() as u128 && stat.st_ino as u128 == file.ino() as u128
+        });
+        holds.push_str(&format!("{name}={found}\n"));
+    }
+    std::fs::write(root.join("writer-holds"), holds)?;
     std::fs::write(root.join("descendant-ready"), b"")?;
     until("descendant release", || Ok(root.join("release").exists()))?;
     let original = std::fs::read_to_string(root.join("old"))?;
@@ -97,7 +124,7 @@ fn lock_subprocess() -> Result<()> {
     }
 }
 
-fn after_owner_death(role: &str) -> Result<[bool; 2]> {
+fn after_owner_death(role: &str) -> Result<([bool; 2], String, String)> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     git(root, &["init", "--initial-branch=main"])?;
@@ -139,15 +166,20 @@ fn after_owner_death(role: &str) -> Result<[bool; 2]> {
         Ok(try_exclusive_lock(&target)? && try_exclusive_lock(&clone)?)
     })?;
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), incoming);
-    Ok(held)
+    Ok((
+        held,
+        std::fs::read_to_string(root.join("shell-holds"))?,
+        std::fs::read_to_string(root.join("writer-holds"))?,
+    ))
 }
 
 #[test]
 fn surviving_mutator_descendant_holds_both_checkout_locks_after_owner_death() -> Result<()> {
+    let (held, shell, writer) = after_owner_death("owner")?;
     assert_eq!(
-        after_owner_death("owner")?,
+        held,
         [true, true],
-        "successor took a lock before descendant exit"
+        "successor took a lock before descendant exit\nshell: {shell}writer: {writer}"
     );
     Ok(())
 }
@@ -155,7 +187,7 @@ fn surviving_mutator_descendant_holds_both_checkout_locks_after_owner_death() ->
 #[test]
 fn without_inheritance_the_same_witness_observes_both_locks_released_early() -> Result<()> {
     assert_eq!(
-        after_owner_death("owner-without-inheritance")?,
+        after_owner_death("owner-without-inheritance")?.0,
         [false, false]
     );
     Ok(())

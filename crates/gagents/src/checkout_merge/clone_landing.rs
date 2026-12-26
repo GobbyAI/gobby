@@ -169,7 +169,7 @@ fn digest(text: &str) -> String {
 async fn snapshot(target: &GuardedCheckout) -> Result<String, GitVerificationError> {
     Ok(digest(
         &serde_json::to_string(&(
-            target.index().await?,
+            target.index_entries().await?,
             target.status().await?,
             target.tracked_diff(".").await?,
         ))
@@ -178,7 +178,7 @@ async fn snapshot(target: &GuardedCheckout) -> Result<String, GitVerificationErr
 }
 
 async fn staged_index(target: &GuardedCheckout) -> Result<String, GitVerificationError> {
-    let index = target.index().await?;
+    let index = target.index_entries().await?;
     let paths = target.staged_paths().await?;
     Ok(digest(&landing::staged_entries(&index, &paths).join("\n")))
 }
@@ -227,6 +227,9 @@ fn unsettled(path: &Path, reference: &str, operation: Option<&Operation>) -> Val
         }
         if let Some(stash) = &operation.stash {
             result["stash_sha"] = json!(stash);
+        }
+        if operation.incoming != operation.source_oid {
+            result["source_sha"] = json!(operation.incoming);
         }
     }
     result
@@ -422,6 +425,9 @@ async fn execute(
         Err(Stop::Denied(error))
             if operation.landed.is_none()
                 && operation.stash.is_none()
+                && operation.source_oid == operation.incoming
+                && authority.target.branch().await.as_deref()
+                    == Ok(operation.original_branch.as_str())
                 && authority
                     .target
                     .temporary_ref(
@@ -593,6 +599,9 @@ async fn advance(
 
         match land(authority, record, operation, &stage, &mut effects).await {
             Ok(()) => {}
+            Err(Stop::Refused(_)) if operation.incoming != operation.source_oid => {
+                return Err(Stop::Unsettled);
+            }
             Err(Stop::Refused(reply)) => {
                 restore(authority, operation, &mut effects, stashed_here).await?;
                 switch_back(authority, operation, &mut effects).await?;
@@ -791,7 +800,7 @@ async fn land(
         )
         .await?;
     } else {
-        let index = target.index().await?;
+        let index = target.index_entries().await?;
         if operation.incoming == operation.source_oid
             && !target
                 .is_ancestor(&operation.start, &operation.source_oid)
@@ -845,7 +854,7 @@ async fn land(
                 Some(&marker),
             )
             .await?;
-        let final_index = target.index().await.map_err(|_| Stop::Unsettled)?;
+        let final_index = target.index_entries().await.map_err(|_| Stop::Unsettled)?;
         if !succeeded(&output)
             || landing::staged_entries(&index, stage)
                 != landing::staged_entries(&final_index, stage)

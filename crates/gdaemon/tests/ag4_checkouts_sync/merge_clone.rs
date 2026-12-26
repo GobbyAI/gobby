@@ -1298,11 +1298,13 @@ async fn rotating_after_the_late_head_read_refuses_worktree_git_mutation() -> Re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn target_move_after_source_sync_is_unsettled_and_leaves_the_exact_stash_intact() -> Result<()>
 {
-    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
+    let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
     let target = fixture.root.join("checkout");
-    let source_before = git(&fixture.worktree, &["rev-parse", "HEAD"])?;
     std::fs::create_dir(target.join(".gobby"))?;
-    let start = commit_file(&target, ".gobby/synthetic-sync.txt", "clean sync\n")?;
+    let common = commit_file(&target, ".gobby/synthetic-sync.txt", "clean sync\n")?;
+    git(&fixture.worktree, &["merge", "--ff-only", &common])?;
+    let source_before = commit_file(&fixture.worktree, "source-only.txt", "source tip\n")?;
+    let start = commit_file(&target, "target-only.txt", "target tip\n")?;
     let tree = git(&target, &["rev-parse", "HEAD^{tree}"])?;
     let moved = git(
         &target,

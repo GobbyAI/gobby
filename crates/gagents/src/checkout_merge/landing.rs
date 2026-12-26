@@ -390,7 +390,7 @@ async fn perform(
         .await?;
         "merge"
     } else {
-        let index = target.index().await?;
+        let index = target.index_entries().await?;
         if !target.is_ancestor(&target_head, &source_head).await? {
             let source_path = PathBuf::from(&names.worktree);
             let source = GuardedCheckout::open(&source_path, MERGE_TIMEOUT).await?;
@@ -428,7 +428,7 @@ async fn perform(
                 None,
             )
             .await?;
-        let final_index = target.index().await.map_err(|_| Stop::Unsettled)?;
+        let final_index = target.index_entries().await.map_err(|_| Stop::Unsettled)?;
         if !succeeded(&output)
             || staged_entries(&final_index, &stage) != staged_entries(&index, &stage)
         {

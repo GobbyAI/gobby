@@ -113,6 +113,11 @@ impl GuardedCheckout {
         self.0.index().await
     }
 
+    /// Exact index entries, without the index file's volatile stat cache.
+    pub async fn index_entries(&self) -> Result<String, GitVerificationError> {
+        self.0.text(&["ls-files", "--stage", "-z"]).await
+    }
+
     /// Read the NUL-separated records of Git porcelain v1 status.
     pub async fn status(&self) -> Result<Vec<String>, GitVerificationError> {
         self.0.status().await
