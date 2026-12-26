@@ -256,12 +256,7 @@ async fn finish_prompt_failure(
             tracing::warn!(%run_id, "Remote prompt-delivery failure revocation was not confirmed");
         }
     }
-    if let Some(terminal) = terminal
-        && let Some(epoch) = terminal
-            .host_epoch
-            .as_deref()
-            .filter(|epoch| !epoch.is_empty())
-    {
+    if let Some(terminal) = terminal {
         let stop_owed = pool
             .fenced_transaction_until(deadline(), None, async |tx| {
                 let held = locked_prompt_hold(tx, run_id).await?;
@@ -274,7 +269,7 @@ async fn finish_prompt_failure(
             .await?;
         if stop_owed {
             check_capture(fence)?;
-            stop_exact(services, fence, run_id, machine_id, terminal, epoch).await?;
+            stop_exact(services, fence, run_id, machine_id, terminal).await?;
         }
     }
     let deliver = pool
@@ -304,8 +299,11 @@ async fn stop_exact(
     run_id: Uuid,
     machine_id: Uuid,
     terminal: &TerminalIncarnation,
-    epoch: &str,
 ) -> Result<(), RunReadError> {
+    let epoch = terminal
+        .host_epoch
+        .as_deref()
+        .filter(|epoch| !epoch.is_empty());
     let request_id = Uuid::new_v4();
     let reply = internal_api::dispatch(
         services.nodes,
@@ -319,14 +317,16 @@ async fn stop_exact(
             payload: StopExactPayload {
                 run_id: run_id.to_string(),
                 terminal_id: terminal.terminal_id.to_string(),
-                expected_host_epoch: Some(epoch.to_owned()),
+                expected_host_epoch: epoch.map(str::to_owned),
                 signal: CancelSignal::Term,
             },
         }),
         EFFECT_TIMEOUT_MS,
     )
     .await;
-    if !matches!(&reply, ReplyFrame::Ok(reply) if fence_stop_epoch(Ok(&reply.result)) == Some(epoch))
+    // A null-epoch request can fence a late spawn, but no reply can prove group death.
+    if epoch.is_none()
+        || !matches!(&reply, ReplyFrame::Ok(reply) if fence_stop_epoch(Ok(&reply.result)) == epoch)
     {
         tracing::warn!(%run_id, "Remote prompt-delivery failure terminal stop was not confirmed");
         return Ok(());
