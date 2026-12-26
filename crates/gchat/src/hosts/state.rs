@@ -82,6 +82,13 @@ impl State {
             .map(|turn| &turn.hooks)
     }
 
+    fn callback_hooks(&self, token: &Arc<()>, request_id: &str) -> Result<&TurnHooks, ToolRefusal> {
+        if !self.matches_callback(token, request_id) {
+            return Err(ToolRefusal::Stopped);
+        }
+        self.current_hooks(token).ok_or(ToolRefusal::Stopped)
+    }
+
     pub fn active_token(&self) -> Option<Arc<()>> {
         self.active.as_ref().map(|turn| turn.token.clone())
     }
@@ -325,6 +332,26 @@ pub struct Callbacks {
 }
 
 impl Callbacks {
+    /// Read the effective permission mode and plan approval for the active turn.
+    pub fn permission_state(&self, request_id: &str) -> Result<(ChatMode, bool), ToolRefusal> {
+        let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
+        let state = session.state();
+        let hooks = state.callback_hooks(&self.token, request_id)?;
+        Ok((hooks.settled_mode()?, state.plan.approved))
+    }
+
+    /// Start a fresh plan while keeping the stored user mode as the ceiling.
+    pub fn enter_plan(&self, request_id: &str) -> Result<(), ToolRefusal> {
+        let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
+        let mut state = session.state();
+        let hooks = state.callback_hooks(&self.token, request_id)?;
+        if !hooks.provider_mode(ChatMode::Plan, ChatMode::Plan.as_str()) {
+            return Err(ToolRefusal::Stopped);
+        }
+        state.plan.clear_approval();
+        Ok(())
+    }
+
     pub async fn prompt_delivered(&self, request_id: &str) -> Result<(), LifecycleError> {
         let session = self.session.upgrade().ok_or(LifecycleError::Unavailable)?;
         let hooks = self
@@ -359,25 +386,14 @@ impl Callbacks {
             return false;
         };
         let state = session.state();
-        if !state.matches_callback(&self.token, request_id) {
-            return false;
-        }
-        let Some(hooks) = state.current_hooks(&self.token) else {
-            return false;
-        };
-        hooks.provider_mode(mode, provider_mode_id)
+        state
+            .callback_hooks(&self.token, request_id)
+            .is_ok_and(|hooks| hooks.provider_mode(mode, provider_mode_id))
     }
 
     pub fn hooks(&self, request_id: &str) -> Result<TurnHooks, ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         let state = session.state();
-        if !state.matches_callback(&self.token, request_id) {
-            return Err(ToolRefusal::Stopped);
-        }
-        state
-            .active
-            .as_ref()
-            .map(|turn| turn.hooks.clone())
-            .ok_or(ToolRefusal::Stopped)
+        state.callback_hooks(&self.token, request_id).cloned()
     }
 }

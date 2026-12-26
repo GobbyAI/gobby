@@ -81,9 +81,13 @@ impl PlanState {
     }
 
     pub fn request_changes(&mut self, feedback: Option<&str>) {
+        self.clear_approval();
+        self.feedback = feedback.map(Arc::from);
+    }
+
+    pub(super) fn clear_approval(&mut self) {
         self.approved = false;
         self.pending_mode = None;
-        self.feedback = feedback.map(Arc::from);
     }
 
     pub fn clear_feedback(&mut self) {
