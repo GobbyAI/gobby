@@ -8795,6 +8795,10 @@
       "definition": "CREATE INDEX idx_lifecycle_events_task ON $schema.task_lifecycle_events USING btree (task_id, created_at)"
     },
     {
+      "name": "idx_loop_progress_call",
+      "definition": "CREATE INDEX idx_loop_progress_call ON $schema.loop_progress USING btree (session_id, progress_type, (\nCASE\n    WHEN (details IS JSON OBJECT WITH UNIQUE KEYS) THEN md5(((details)::json ->> 'call_id'::text))\n    WHEN (details IS JSON OBJECT) THEN '!'::text\n    ELSE NULL::text\nEND)) WHERE (\nCASE\n    WHEN (details IS JSON OBJECT WITH UNIQUE KEYS) THEN md5(((details)::json ->> 'call_id'::text))\n    WHEN (details IS JSON OBJECT) THEN '!'::text\n    ELSE NULL::text\nEND IS NOT NULL)"
+    },
+    {
       "name": "idx_loop_progress_high_value",
       "definition": "CREATE INDEX idx_loop_progress_high_value ON $schema.loop_progress USING btree (session_id, is_high_value, recorded_at DESC) WHERE (is_high_value IS TRUE)"
     },

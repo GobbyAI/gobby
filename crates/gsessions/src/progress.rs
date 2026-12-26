@@ -21,6 +21,17 @@ pub use classify::{classify_tool_call, classify_tool_start};
 // serialized together. Persisted history is not a streak after a restart.
 static PASSIVE_WAITS: Mutex<BTreeMap<Uuid, u64>> = Mutex::const_new(BTreeMap::new());
 
+// Keep this expression and the exceptional-key bucket in sync with the index.
+const FIND_CALL: &str = "SELECT details, recorded_at FROM (
+    SELECT details, recorded_at, CASE
+        WHEN details IS JSON OBJECT WITH UNIQUE KEYS THEN md5(details::json ->> 'call_id')
+        WHEN details IS JSON OBJECT THEN '!'
+    END AS call_key
+    FROM loop_progress WHERE session_id = $1 AND progress_type = $2
+) AS progress
+WHERE call_key IS NOT NULL AND call_key = ANY (ARRAY[md5($4::text), '!'])
+  AND details LIKE $3 ESCAPE '\\'";
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProgressKind {
@@ -120,12 +131,13 @@ pub async fn record_event(
     let (row, inserted) = pool
         .transaction(None, async |txn| {
             if let (Some(id), Some(pattern)) = (call_id, &pattern) {
+                // PostgreSQL text cannot carry NUL. Such stored IDs use the
+                // exceptional bucket and still get the exact JSON comparison.
+                let text_id = (!id.contains('\0')).then_some(id);
                 let candidates = txn
                     .query(
-                        "SELECT details, recorded_at FROM loop_progress
-                         WHERE session_id = $1 AND progress_type = $2
-                           AND details LIKE $3 ESCAPE '\\'",
-                        &[&session_id, &event.kind.as_str(), pattern],
+                        FIND_CALL,
+                        &[&session_id, &event.kind.as_str(), pattern, &text_id],
                     )
                     .await?;
                 if let Some(row) = candidates
@@ -331,6 +343,7 @@ mod tests {
             let replay = record_event(&pool, SESSION, Some("old-call"), tool_call(now)).await?;
 
             assert_eq!(replay.recorded_at, stored.recorded_at);
+            eprintln!("recording a new call read {rows_read} loop_progress rows");
             assert!(
                 (0..=32).contains(&rows_read),
                 "recording a new call read {rows_read} loop_progress rows"
@@ -397,7 +410,8 @@ mod tests {
             assert_eq!(report.migrations_applied, 1);
             assert!(!report.baseline_applied);
 
-            let replay = record_event(&pool, SESSION, Some("before-upgrade"), tool_call(now)).await?;
+            let replay =
+                record_event(&pool, SESSION, Some("before-upgrade"), tool_call(now)).await?;
             assert_eq!(replay.recorded_at, stored.recorded_at);
             let replay = record_event(&pool, SESSION, Some("null\0byte"), tool_call(now)).await?;
             assert!(replay.recorded_at < now - TimeDelta::days(5));
@@ -405,10 +419,16 @@ mod tests {
             let count: i64 = pool
                 .get()
                 .await?
-                .query_one("SELECT count(*) FROM loop_progress WHERE session_id = $1", &[&SESSION])
+                .query_one(
+                    "SELECT count(*) FROM loop_progress WHERE session_id = $1",
+                    &[&SESSION],
+                )
                 .await?
                 .try_get(0)?;
-            assert_eq!(count, 17, "both upgrade and new INSERTs must preserve all rows");
+            assert_eq!(
+                count, 17,
+                "both upgrade and new INSERTs must preserve all rows"
+            );
             Ok(())
         })
     }
