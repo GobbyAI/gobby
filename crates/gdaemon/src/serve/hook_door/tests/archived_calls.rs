@@ -327,8 +327,9 @@ fn a_close_whose_lease_is_superseded_keeps_the_hook_queued() -> Result<()> {
                 drained.set(true);
             },
             async {
-                while !drained.get() {
-                    let blocks_the_close: bool = held
+                let mut waited = false;
+                while !drained.get() && !waited {
+                    waited = held
                         .query_one(
                             "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
                                AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
@@ -336,25 +337,28 @@ fn a_close_whose_lease_is_superseded_keeps_the_hook_queued() -> Result<()> {
                         )
                         .await?
                         .try_get(0)?;
-                    if blocks_the_close {
-                        break;
+                    if !waited {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
                 held.batch_execute(&format!(
                     "UPDATE deployment_runtime SET fencing_epoch = 2
                      WHERE deployment_token = '{DEPLOYMENT}'; COMMIT"
                 ))
                 .await?;
-                anyhow::Ok(())
+                anyhow::Ok(waited)
             }
         );
-        superseded?;
+        let waited = superseded?;
         drop(held);
         assert!(seat.queued(FILE), "the hook waits for the successor");
         assert_eq!(seat.archived()?, 0);
         let after = seat.variables(SESSION).await?;
         assert!(open(&after["task_tool_bindings"][binding(CALL)]), "{after}");
+        assert!(
+            waited,
+            "the close waited on the row when the lease was lost"
+        );
         Ok(())
     })
 }

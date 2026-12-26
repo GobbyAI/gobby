@@ -120,6 +120,12 @@ pub(super) fn stopped_calls(variables: &Value, stopped: &BTreeSet<String>) -> St
     }
 }
 
+/// The checkout root and registration of the call's shell entry.
+pub(super) fn shell_entry(variables: &Value, call_id: &str) -> Option<(String, Option<String>)> {
+    let entry = variables.get(CALLS)?.get(call_id)?;
+    Some((entry["root"].as_str()?.to_owned(), registration(entry)))
+}
+
 pub(super) struct ScopedState {
     pub(super) terminal: Value,
     pub(super) variables: Value,
@@ -679,7 +685,7 @@ impl Store<'_> {
 pub(super) enum Completion {
     /// The call's own result, which does not end a background call.
     Reported,
-    /// The call's recorded job tree, stopped and empty.
+    /// The call's recorded job tree, stopped and empty, or its archived final result.
     JobsStopped,
 }
 

@@ -372,6 +372,47 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         Ok(stopped)
     }
 
+    /// The session's variables, read inside the admitted scope. A session of another machine has
+    /// none here.
+    pub(crate) async fn scoped_variables(&self, session: Uuid) -> anyhow::Result<Option<Value>> {
+        let Some(store) = self.store(session) else {
+            return Ok(None);
+        };
+        Ok(Some(store.read_until(self.cutoff).await?.variables))
+    }
+
+    /// Settles the shell entry that `variables` hold for a call whose final result was archived.
+    /// Nothing scanned the checkout when the call ended, so none of its files are credited. An
+    /// entry registered again since that read stays.
+    pub(crate) async fn settle_archived(
+        &self,
+        session: Uuid,
+        variables: &Value,
+        call_id: &str,
+    ) -> anyhow::Result<()> {
+        let (Some(store), Some((root, registration))) =
+            (self.store(session), store::shell_entry(variables, call_id))
+        else {
+            return Ok(());
+        };
+        let now = now();
+        store
+            .settle_recorded(
+                &self.ledger,
+                &root,
+                call_id,
+                None,
+                store::ShellEditTime {
+                    now,
+                    edited_at: now,
+                    cutoff: self.cutoff,
+                },
+                store::Completion::JobsStopped,
+                registration.as_deref(),
+            )
+            .await
+    }
+
     /// Settles each stopped call on its own, so one that fails leaves only itself waiting.
     async fn settle_stopped(
         &self,

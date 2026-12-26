@@ -15,7 +15,10 @@ use crate::normalize::segments::truthy;
 
 mod lifecycle;
 pub use lifecycle::complete_until;
-pub use lifecycle::{AdmittedSession, BindingStart, begin_turn, complete, complete_denied, start};
+pub use lifecycle::{
+    AdmittedSession, BindingStart, UnreadableStart, begin_turn, complete, complete_archived,
+    complete_denied, start,
+};
 
 #[cfg(test)]
 mod tests;
@@ -134,29 +137,41 @@ fn continuation_alias(event: &HookEvent) -> Option<String> {
     Some(format!("{}:{kind}:{token}", event.source.as_str()))
 }
 
+/// The bindings that the event names: the exact call alone, else every call with its alias.
+fn named_bindings<'a>(
+    bindings: &'a Map<String, Value>,
+    event: &HookEvent,
+) -> Vec<(&'a str, &'a Value)> {
+    let key = execution_id(event).map(|id| format!("{}:{id}", event.source.as_str()));
+    if let Some((key, call)) = key.as_ref().and_then(|key| bindings.get_key_value(key)) {
+        return vec![(key, call)];
+    }
+    let alias = continuation_alias(event);
+    bindings
+        .iter()
+        .filter(|(_, call)| {
+            call.get("aliases")
+                .and_then(Value::as_array)
+                .is_some_and(|aliases| {
+                    aliases.iter().filter_map(Value::as_str).any(|candidate| {
+                        Some(candidate) == key.as_deref() || Some(candidate) == alias.as_deref()
+                    })
+                })
+        })
+        .map(|(key, call)| (key.as_str(), call))
+        .collect()
+}
+
 fn matching_binding<'a>(
     variables: &Map<String, Value>,
     bindings: &'a Map<String, Value>,
     event: &HookEvent,
 ) -> Option<(&'a str, &'a Value)> {
-    let key = execution_id(event).map(|id| format!("{}:{id}", event.source.as_str()));
-    if let Some((key, call)) = key.as_ref().and_then(|key| bindings.get_key_value(key)) {
-        return Some((key, call));
+    let mut named = named_bindings(bindings, event);
+    if let Some(found) = named.pop() {
+        return named.is_empty().then_some(found);
     }
-    let alias = continuation_alias(event);
-    let mut matches = bindings.iter().filter(|(_, call)| {
-        call.get("aliases")
-            .and_then(Value::as_array)
-            .is_some_and(|aliases| {
-                aliases.iter().filter_map(Value::as_str).any(|candidate| {
-                    Some(candidate) == key.as_deref() || Some(candidate) == alias.as_deref()
-                })
-            })
-    });
-    if let Some((key, call)) = matches.next() {
-        return matches.next().is_none().then_some((key, call));
-    }
-    if key.is_some() {
+    if execution_id(event).is_some() {
         return None;
     }
     let selection_count = variables
