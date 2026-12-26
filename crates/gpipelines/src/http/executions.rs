@@ -14,7 +14,7 @@ use axum::http::{Method, Request, Response, StatusCode};
 use gobby_core::admission::{self, Admission, BrowserScope, Caller, ObjectScope, Refusal};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::mcp::LauncherScope;
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
@@ -158,7 +158,9 @@ impl PipelineExecutions {
         Fut: Future<Output = Result<Response<Body>, Error>> + Send + 'static,
     {
         let work = operation(Arc::clone(&self.control));
-        tokio::spawn(self.pool.capture_fence().scope(work))
+        let fence =
+            FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+        tokio::spawn(fence.scope(work))
             .await
             .map_err(|_| Error::internal())?
     }

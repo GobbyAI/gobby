@@ -4,6 +4,7 @@
 //! (`src/gobby/workflows/pipeline_executor_steps.py:178-262`).
 
 use gobby_core::mcp::LauncherScope;
+use gobby_core::postgres_pool::FenceCapture;
 use serde_json::{Map, Value};
 
 use super::context::truthy;
@@ -23,9 +24,9 @@ impl Executor {
     /// Approve the step holding `token` and resume its run from the definition captured at
     /// launch, or from the loader when the row has none.
     ///
-    /// A second gate returns the waiting row. A failed or refused step is an error; any
-    /// other failure while resuming returns the run's current row. The run goes on under
-    /// `launcher`, the approver's caller scope.
+    /// A second gate returns the waiting row. A failed step, refused step, or lease refusal
+    /// is an error. Other failures while resuming return the run's current row. The run goes
+    /// on under `launcher`, the approver's caller scope.
     pub async fn approve(
         &self,
         token: &str,
@@ -103,6 +104,11 @@ impl Executor {
             }
             decided => return decided,
         };
+        // The persisted row is readable after losing the lease, but returning it would
+        // report the refused continuation as a success.
+        if FenceCapture::current_refused() {
+            return Err(error);
+        }
         let Some(id) = resumed else {
             return Err(error);
         };

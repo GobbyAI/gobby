@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use axum::body::Body;
@@ -30,10 +31,10 @@ const RELOAD: RouteClaim = RouteClaim {
     peer: PeerRule::Any,
     kind: Kind::Any,
 };
-static CLAIMS: [RouteClaim; 7] = {
+static CLAIMS: LazyLock<[RouteClaim; 7]> = LazyLock::new(|| {
     let [list, search, detail, run, approve, reject] = executions::execution_claims();
     [RELOAD, list, search, detail, run, approve, reject]
-};
+});
 
 pub(super) struct WorkflowReloadFamily;
 
@@ -67,7 +68,7 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
     }
 
     fn route_claims(&self) -> &'static [RouteClaim] {
-        &CLAIMS
+        CLAIMS.as_slice()
     }
 
     fn serve_claim<'a>(

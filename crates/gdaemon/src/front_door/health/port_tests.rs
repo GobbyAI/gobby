@@ -43,6 +43,7 @@ fn pipeline_decision_fallback_redacts_tokens_in_logs() {
         .with_writer(log.try_clone().expect("clone log writer"))
         .finish();
     let token = "synthetic-approval-token-that-must-not-be-logged";
+    let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     tracing::subscriber::with_default(subscriber, || {
         for action in ["approve", "%72eject"] {
             let request = Request::post(format!("/api/pipelines/{action}/{token}"))
@@ -57,6 +58,9 @@ fn pipeline_decision_fallback_redacts_tokens_in_logs() {
         .expect("read captured log");
     assert_eq!(captured.matches("no route claims this request").count(), 2);
     assert!(!captured.contains(token), "approval token reached the log");
+    assert_eq!(captured.matches("method=POST").count(), 2);
+    assert!(captured.contains("path=/api/pipelines/approve/<redacted>"));
+    assert!(captured.contains("path=/api/pipelines/reject/<redacted>"));
 }
 
 struct FixtureKey(String);
