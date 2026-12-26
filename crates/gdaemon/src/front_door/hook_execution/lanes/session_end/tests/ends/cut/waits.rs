@@ -119,19 +119,15 @@ async fn seed(fixture: &Fixture, activity: bool, text: Option<&str>) -> anyhow::
 
 /// What this process logs from here on. The pass runs on worker threads, so the subscriber is the
 /// process's own; nextest gives each row its process.
-fn logs() -> anyhow::Result<Arc<Mutex<Vec<u8>>>> {
-    let logs = Arc::new(Mutex::new(Vec::new()));
+fn logs() -> anyhow::Result<tempfile::NamedTempFile> {
+    let logs = tempfile::NamedTempFile::new()?;
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
         .with_ansi(false)
-        .with_writer(Arc::clone(&logs))
+        .with_writer(Mutex::new(logs.reopen()?))
         .try_init()
         .map_err(|error| anyhow::anyhow!("another subscriber is set: {error}"))?;
     Ok(logs)
-}
-
-fn logged(logs: &Mutex<Vec<u8>>) -> String {
-    String::from_utf8_lossy(&logs.lock().expect("logs")).into_owned()
 }
 
 /// One pass settles the queued end whole, with one warning for each wait that was cut. Answers the
@@ -145,7 +141,7 @@ async fn settles_in_one_pass(
     let queued = spool(fixture)?;
     let (lifetime, _driver) = lifetime(fixture, hangs, reserve).await?;
     let pass = lifetime.pass().await?;
-    let logs = logged(&logs);
+    let logs = std::fs::read_to_string(logs.path())?;
     assert_eq!(pass, (1, 0), "one pass settles the end: {logs}");
     assert!(!queued.exists());
     assert!(
