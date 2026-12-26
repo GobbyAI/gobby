@@ -274,7 +274,7 @@ fn spawn_http_bound_host_failure_releases_claim_and_publishes_no_task_update() {
             .map_err(|error| error.to_string())?;
         assert_eq!(row.get::<_, Option<String>>(0), None);
         assert_eq!(row.get::<_, i64>(1), 1, "launcher exists after the attempt");
-        assert_eq!(row.get::<_, Vec<String>>(2), ["failed"]);
+        assert_eq!(row.get::<_, Vec<String>>(2), ["error"]);
         assert_eq!(io.dispatches(), 1);
         assert!(frames.0.lock().expect("frame log").is_empty());
         Ok(())
