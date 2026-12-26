@@ -511,12 +511,32 @@ fn agy_mail_at_invocation(invocation: u32) -> Option<(Value, Value)> {
         assert_eq!(status, 200, "{} {response}", hook["hook_type"]);
         response
     };
-    if invocation > 0 {
-        post(&envelope_id(now_ms()), &envelope);
-    }
+    let first = (invocation > 0).then(|| {
+        let id = envelope_id(now_ms());
+        let response = post(&id, &envelope);
+        (id, response)
+    });
     let seed = seed_command(&daemon, &["message", &credentials.session_id]);
     let message = seed["message_id"].as_str().expect("message id");
-    if invocation > 0 {
+    let assert_preliminary_delivery = |id: &str, event: &str, response: &Value| {
+        assert!(!response.to_string().contains(message), "{event}");
+        let state = seed_command(&daemon, &["receipt-state", &credentials.session_id, id]);
+        assert!(state["staged_payload"]["pending_message_ids"].is_null());
+        assert!(delivered_at(&daemon, message).is_null());
+        if let Some(receipt) = response.get(RECEIPT_FIELD).filter(|value| !value.is_null()) {
+            acknowledge(&home, id, receipt);
+            assert!(
+                wait_until(WAIT, || {
+                    seed_command(&daemon, &["receipt-state", &credentials.session_id, id])["state"]
+                        == "acknowledged"
+                }),
+                "{event}: the preliminary receipt was acknowledged"
+            );
+            assert!(delivered_at(&daemon, message).is_null(), "{event}");
+        }
+    };
+    if let Some((id, response)) = first {
+        assert_preliminary_delivery(&id, "initial PreInvocation", &response);
         for event in ["PostInvocation", "PreToolUse", "PostToolUse"] {
             let mut other = envelope.clone();
             other["hook_type"] = json!(event);
@@ -525,10 +545,7 @@ fn agy_mail_at_invocation(invocation: u32) -> Option<(Value, Value)> {
             });
             let id = envelope_id(now_ms());
             let response = post(&id, &other);
-            assert!(!response.to_string().contains(message), "{event}");
-            let state = seed_command(&daemon, &["receipt-state", &credentials.session_id, &id]);
-            assert!(state["staged_payload"]["pending_message_ids"].is_null());
-            assert!(delivered_at(&daemon, message).is_null());
+            assert_preliminary_delivery(&id, event, &response);
         }
     }
     envelope["input_data"]["invocationNum"] = json!(invocation);
