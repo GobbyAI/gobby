@@ -250,6 +250,45 @@ async fn connected_turn_delivers_text_and_one_terminal_frame() {
 }
 
 #[tokio::test]
+async fn duplicate_idle_cannot_complete_the_next_turn_before_its_acknowledgement() {
+    const SECOND_ANSWER: &str = "answer to the second fixture turn";
+    let second_text = notification(json!({
+        "type":"assistant_text_delta", "messageId":"assistant-2", "blockIndex":0,
+        "textDelta":SECOND_ANSWER
+    }));
+    let script = format!(
+        "{}stdout {}\nstdout {idle}\nstdout {idle}\nreply-json-rpc {}\nstdout {second_text}\nstdout {idle}\nhang\n",
+        start_and_read_prompt(),
+        text(),
+        response(json!({})),
+        idle = idle()
+    );
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    assert_eq!(
+        fixture.turn("first-turn", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(
+        fixture.turn("second-turn", "second fixture prompt").await,
+        CallerTurnEnd::Finished
+    );
+    let frames = fixture.frames();
+    fixture.stop().await;
+
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["request_id"] == "second-turn" && frame["content"] == SECOND_ANSWER),
+        "the next turn must reach its own answer after the duplicate idle"
+    );
+    assert_eq!(completed(&frames, "first-turn"), 1);
+    assert_eq!(completed(&frames, "second-turn"), 1);
+    assert!(frames.iter().all(|frame| frame["type"] != "error"));
+    assert!(fixture.record(1).is_some());
+    assert!(fixture.record(2).is_none());
+}
+
+#[tokio::test]
 async fn thinking_delta_is_visible_while_unknown_notification_is_ignored() {
     let thinking = notification(json!({
         "type": "thinking_text_delta",
