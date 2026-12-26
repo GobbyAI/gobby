@@ -476,11 +476,11 @@ impl Callbacks {
     pub fn enter_plan(&self, request_id: &str) -> Result<(), ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         let mut state = session.state();
-        let hooks = state.callback_hooks(&self.token, request_id)?;
+        let hooks = state.callback_hooks(&self.token, request_id)?.clone();
+        state.plan.clear_approval();
         if !hooks.provider_mode(ChatMode::Plan, ChatMode::Plan.as_str()) {
             return Err(ToolRefusal::Stopped);
         }
-        state.plan.clear_approval();
         Ok(())
     }
 
