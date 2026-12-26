@@ -1,16 +1,22 @@
 //! acp is unavailable until its provider host is installed.
 
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 use gobby_core::acp::{PreToolCallback, PreToolDecision, normalize_acp_tool_name};
+#[cfg(test)]
 use gobby_sessions::approval_policy::approval_key_for_tool;
 
+#[cfg(test)]
 use super::state::Callbacks;
+#[cfg(test)]
 use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolRefusal};
 
 pub(super) struct Host;
 impl super::ProviderHost for Host {}
 
+#[cfg(test)]
 pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreToolCallback {
     Arc::new(move |request| {
         let callbacks = callbacks.clone();
@@ -75,6 +81,7 @@ pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreTool
     })
 }
 
+#[cfg(test)]
 pub(super) fn permission_reply(input: ToolInput) -> PreToolDecision {
     match input {
         ToolInput::Unchanged(_) => PreToolDecision::Allow {
