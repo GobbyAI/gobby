@@ -792,6 +792,65 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_yaml_error_omits_parser_payload() {
+        let marker = "synthetic_bootstrap_key_marker";
+        let malformed = format!("{marker}: first\n{marker}: second\n");
+        let error = parse_hub_database_bootstrap(&malformed).unwrap_err();
+        for (style, rendered) in [
+            ("plain", format!("{error}")),
+            ("chain", format!("{error:#}")),
+            ("debug", format!("{error:?}")),
+        ] {
+            assert!(
+                !rendered.contains(marker),
+                "{style} error prints the YAML key"
+            );
+            assert!(
+                rendered.contains("invalid bootstrap YAML"),
+                "{style}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_yaml_syntax_error_keeps_location() {
+        let error = parse_hub_database_bootstrap("mode: [\n").unwrap_err();
+        let rendered = error.to_string();
+        assert!(rendered.starts_with("invalid bootstrap YAML"), "{rendered}");
+        assert!(
+            rendered.contains("line") && rendered.contains("column"),
+            "{rendered}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_file_permission_error_remains_distinct() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no inputs and does not modify process state.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bootstrap.yaml");
+        assert!(read_hub_database_bootstrap_file(&path).unwrap().is_none());
+        std::fs::write(&path, "mode: standalone\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let error = read_hub_database_bootstrap_file(&path).unwrap_err();
+        let rendered = error.to_string();
+        assert!(
+            rendered.starts_with("failed to read Gobby bootstrap"),
+            "{rendered}"
+        );
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string();
+        assert!(
+            rendered.to_lowercase().contains(&denied.to_lowercase()),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn hub_bootstrap_rejects_bad_front_door() {
         for (contents, needle) in [
             (

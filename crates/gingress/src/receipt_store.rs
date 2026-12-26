@@ -511,6 +511,30 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn receipt_store_handler_message_omits_internal_error_chain() {
+        let marker = "synthetic receipt driver detail";
+        let source = std::io::Error::other(marker);
+        let error = anyhow::Error::new(source).context("receipt transaction failed");
+        let DispatchError::Handler(HandlerError::Handler { message }) = store_error(error) else {
+            panic!("expected a handler error for a receipt transaction failure");
+        };
+        assert!(message.starts_with("hook receipt store"));
+        assert!(
+            !message.contains(marker),
+            "handler error exposed its source"
+        );
+    }
+
+    #[test]
+    fn receipt_store_preserves_the_typed_replay_scope_refusal() {
+        let error = anyhow::Error::new(ReplayScopeChanged).context("receipt transaction failed");
+        assert!(matches!(
+            store_error(error),
+            DispatchError::CallerScopeRefused
+        ));
+    }
+
+    #[test]
     fn carried_receipt_drops_notice_ids_without_rerender() -> anyhow::Result<()> {
         let old = json!({
             "step_transition_notice_ids": ["00000000-0000-0000-0000-000000000001"],

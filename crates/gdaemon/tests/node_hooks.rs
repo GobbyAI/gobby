@@ -859,6 +859,44 @@ async fn ingress_failure_dispositions() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn hook_log() -> anyhow::Result<(
+    tempfile::NamedTempFile,
+    impl tracing::Subscriber + Send + Sync,
+)> {
+    let file = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen()?))
+        .finish();
+    Ok((file, subscriber))
+}
+
+#[tokio::test]
+async fn ingress_forwarding_warning_omits_the_envelope_header() -> anyhow::Result<()> {
+    use tracing::instrument::WithSubscriber as _;
+
+    let marker = "synthetic-envelope-header-marker";
+    let hub = FakeHub::start().await?;
+    let node = NodeHome::new(&hub)?;
+    hub.shutdown().await;
+    let (log, subscriber) = hook_log()?;
+    let answer = call_hook(
+        node.node.clone(),
+        hook_request(Some(marker), "hook-response.v1", "pre_tool_use"),
+    )
+    .with_subscriber(subscriber)
+    .await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(node.node.hook_ledger.marker(marker).await?.is_none());
+    let rendered = fs::read_to_string(log.path())?;
+    assert!(rendered.contains("gobby.hooks") && rendered.contains("forwarding failed"));
+    assert!(
+        !rendered.contains(marker),
+        "warning printed the envelope header"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn ingress_sweeps_receipts_first() -> anyhow::Result<()> {
     let hub = FakeHub::start().await?;
@@ -1374,6 +1412,41 @@ async fn receipts_failed_post_and_orphan_restore() -> anyhow::Result<()> {
     assert!(ledger.is_processed("original").await?);
     assert_eq!(hub.requests().len(), 2);
     hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_ack_type_warning_omits_the_response_string() -> anyhow::Result<()> {
+    use tracing::instrument::WithSubscriber as _;
+
+    let marker = "synthetic-node-ack-type-marker";
+    let hub = FakeHub::start().await?;
+    hub.script(
+        RECEIPTS,
+        vec![(
+            StatusCode::OK,
+            json!({"acknowledged": marker, "carrying_envelope_ids": []}),
+        )],
+    );
+    let node = NodeHome::new(&hub)?;
+    let ledger = &node.node.hook_ledger;
+    fs::create_dir_all(&ledger.inbox)?;
+    let path = ledger.inbox.join(format!("{ACK_ID}.json"));
+    fs::write(&path, serde_json::to_vec(&receipt())?)?;
+    let (log, subscriber) = hook_log()?;
+    sweep_receipts(&node.node, ledger)
+        .with_subscriber(subscriber)
+        .await?;
+    assert!(path.exists(), "malformed acknowledgment remains retryable");
+    assert!(!ledger.is_processed(ACK_ID).await?);
+    assert_eq!(hub.requests().len(), 1);
+    hub.shutdown().await;
+    let rendered = fs::read_to_string(log.path())?;
+    assert!(rendered.contains("node receipt forwarding failed; retaining acknowledgment"));
+    assert!(
+        !rendered.contains(marker),
+        "warning printed the response string"
+    );
     Ok(())
 }
 

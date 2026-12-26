@@ -165,3 +165,34 @@ pub(crate) fn unix_now() -> i64 {
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+#[path = "../tests/common/logging.rs"]
+mod logging;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{StatusCode, internal, logging::Recorder};
+
+    #[test]
+    fn grant_warning_omits_debug_diagnostics() {
+        let marker = "synthetic-grant-debug-marker";
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let _recording = tracing::subscriber::set_default(Recorder(Arc::clone(&records)));
+        let response = internal(std::io::Error::other(marker));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let events = records.lock().unwrap();
+        let [(target, level, message)] = events.as_slice() else {
+            panic!("expected one presentation error");
+        };
+        assert_eq!(target, "gobby.runtime");
+        assert_eq!(*level, tracing::Level::ERROR);
+        assert!(message.contains("grant presentation failed"));
+        assert!(
+            !message.contains(marker),
+            "grant warning printed its Debug payload"
+        );
+    }
+}
