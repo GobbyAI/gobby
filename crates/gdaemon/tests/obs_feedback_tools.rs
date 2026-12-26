@@ -393,12 +393,24 @@ async fn feedback_tools_authorize_only_the_live_assigned_reviewer() -> Result<()
     assert_eq!(denied["success"], false);
     assert_eq!(effects(&db.client).await?, before);
 
+    db.client.batch_execute("BEGIN").await?;
     db.client
         .execute(
             "UPDATE agent_runs SET status = 'completed' WHERE id = $1",
             &[&REVIEWER_RUN],
         )
         .await?;
+    let retiring = tokio::time::timeout(
+        Duration::from_secs(4),
+        call(&entry, &assigned, SUBMIT, args.clone()),
+    )
+    .await;
+    db.client.batch_execute("COMMIT").await?;
+    let denied = retiring.context("submission waited for a retiring reviewer")??;
+    assert_eq!(denied["success"], false);
+    assert_eq!(denied["error"], "Feedback review submission was refused");
+    assert_eq!(effects(&db.client).await?, before);
+    assert!(!root.path().join(".gobby/reports/feedback").exists());
     let denied = call(&entry, &assigned, SUBMIT, args.clone()).await?;
     assert_eq!(denied["success"], false);
     let denied = call(&entry, &assigned, OBSERVATIONS, query.clone()).await?;

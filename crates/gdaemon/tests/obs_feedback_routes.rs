@@ -365,15 +365,8 @@ async fn browser_request(
     send(door, request).await
 }
 
-#[tokio::test]
-async fn feedback_tab_shows_only_whole_project_runs_and_backlog() -> Result<()> {
-    let db = open_db().await?;
-    seed_operator(&db).await?;
-    seed_scope_matrix(&db).await?;
-    let home = tempfile::tempdir()?;
-    let pool = Arc::new(lease_writer(&db.client, db.url()).await);
-    let (door, browser) = native_door(pool, home.path(), Extensions::new())?;
-    let cookie = format!(
+fn confined_cookie(browser: &BrowserTestingRegistry) -> String {
+    format!(
         "gobby_session={}",
         browser.mint(
             &OPERATOR.to_string(),
@@ -388,7 +381,18 @@ async fn feedback_tab_shows_only_whole_project_runs_and_backlog() -> Result<()> 
                 exp: 1_700_003_600,
             },
         ),
-    );
+    )
+}
+
+#[tokio::test]
+async fn feedback_tab_shows_only_whole_project_runs_and_backlog() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    seed_scope_matrix(&db).await?;
+    let home = tempfile::tempdir()?;
+    let pool = Arc::new(lease_writer(&db.client, db.url()).await);
+    let (door, browser) = native_door(pool, home.path(), Extensions::new())?;
+    let cookie = confined_cookie(&browser);
     let get = |path| browser_request(&door, &cookie, Method::GET, path, Body::empty());
 
     let status = get("/api/feedback/status").await?;
@@ -443,6 +447,55 @@ async fn feedback_tab_shows_only_whole_project_runs_and_backlog() -> Result<()> 
     )
     .await?;
     assert_eq!(write.status, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn feedback_project_reads_hide_cumulative_digest() -> Result<()> {
+    const FOREIGN_DIGEST: &str = "# Cumulative digest\nForeign project digest marker";
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    seed_scope_matrix(&db).await?;
+    let own: Uuid = OWN_RUN.parse()?;
+    let foreign: Uuid = FOREIGN_RUN.parse()?;
+    db.client
+        .execute(
+            "UPDATE feedback_review_runs SET
+                 actions = coalesce(actions, '{}'::jsonb)
+                     || jsonb_build_object('report_path', '.gobby/reports/feedback/gobby-feedback-20990101.md'),
+                 created_at = CASE WHEN id = $1 THEN '2099-01-01 02:00:00+00'::timestamptz
+                                   ELSE '2099-01-01 01:00:00+00'::timestamptz END,
+                 digest_md = $3
+             WHERE id IN ($1, $2)",
+            &[&own, &foreign, &FOREIGN_DIGEST],
+        )
+        .await?;
+    let home = tempfile::tempdir()?;
+    let pool = Arc::new(lease_writer(&db.client, db.url()).await);
+    let (door, browser) = native_door(pool, home.path(), Extensions::new())?;
+    let cookie = confined_cookie(&browser);
+    let operator = format!("gobby_session={OPERATOR_TOKEN}");
+    let detail = format!("/api/feedback/review/{OWN_RUN}");
+    let mut project_digests = Vec::new();
+    for (path, pointer) in [
+        ("/api/feedback/status", "/latest_run"),
+        ("/api/feedback/runs", "/runs/0"),
+        (detail.as_str(), "/run"),
+    ] {
+        for (auth, is_operator) in [(&operator, true), (&cookie, false)] {
+            let reply = browser_request(&door, auth, Method::GET, path, Body::empty()).await?;
+            assert_eq!(reply.status, StatusCode::OK, "{path}");
+            let body = reply.json()?;
+            let run = body.pointer(pointer).context("feedback run projection")?;
+            assert_eq!(run["id"], OWN_RUN, "{path}");
+            if is_operator {
+                assert_eq!(run["digest_md"], FOREIGN_DIGEST, "{path}");
+            } else {
+                project_digests.push(run["digest_md"].clone());
+            }
+        }
+    }
+    assert_eq!(project_digests, [Value::Null, Value::Null, Value::Null]);
     Ok(())
 }
 
