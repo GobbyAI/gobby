@@ -1,8 +1,14 @@
 use super::{
-    ExitReason, SrtInstallation, exec_with_private_stdin, sandbox_from_inputs, write_private,
+    ExitReason, LaunchContext, LaunchFailure, NodeAgents, RunPhase, SpawnPayload, SrtInstallation,
+    exec_with_private_stdin, prepare_plan, sandbox_from_inputs, settle_exit, write_private,
 };
+use crate::nodes::agents::state::RunRecord;
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -12,6 +18,201 @@ fn installation() -> SrtInstallation {
         node: PathBuf::new(),
         runner: PathBuf::new(),
     }
+}
+
+struct DroidPlanFixture {
+    _temp: tempfile::TempDir,
+    gobby_home: PathBuf,
+    workspace: PathBuf,
+    executable: PathBuf,
+    context: LaunchContext,
+    payload: SpawnPayload,
+}
+
+impl DroidPlanFixture {
+    fn new(resume: Option<&str>) -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let gobby_home = root.join("gobby");
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let build = root.join("build");
+        let bin = root.join("bin");
+        for path in [&gobby_home, &home, &workspace, &build, &bin] {
+            fs::create_dir(path)?;
+        }
+        let executable = bin.join("droid");
+        let preflight = bin.join("preflight");
+        for (path, status) in [(&executable, 99), (&preflight, 0)] {
+            fs::write(path, format!("#!/bin/sh\nexit {status}\n"))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+
+        let corpus: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/node_launch/corpus.json"
+        )))?;
+        let payload = corpus["cases"]
+            .as_array()
+            .context("launch cases")?
+            .iter()
+            .find(|case| case["name"] == "droid-exec")
+            .context("Droid exec case")?;
+        let mut payload: SpawnPayload =
+            serde_json::from_value(payload["inputs"]["payload"].clone())?;
+        payload.resume_session_id = resume.map(str::to_owned);
+        payload.source_root = workspace.to_str().context("workspace path")?.into();
+        payload.build_root = build.to_str().context("build path")?.into();
+        payload.extra_env.clear();
+        payload.prompt.clear();
+
+        let path_env = bin.to_str().context("fixture binary path")?.to_owned();
+        let context = LaunchContext {
+            installation: SrtInstallation {
+                root: bin,
+                node: preflight.clone(),
+                runner: preflight,
+            },
+            front_door_url: "http://127.0.0.1:17890".into(),
+            home: home.clone(),
+            ambient: BTreeMap::from([
+                ("HOME".into(), home.to_str().context("home path")?.into()),
+                ("PATH".into(), path_env.clone()),
+            ]),
+            path_env,
+            cache_env: BTreeMap::new(),
+            daemon_port: 17890,
+            websocket_port: 17891,
+            platform: "linux".into(),
+        };
+        Ok(Self {
+            _temp: temp,
+            gobby_home,
+            workspace,
+            executable,
+            context,
+            payload,
+        })
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.gobby_home
+            .join("run/sandbox")
+            .join(&self.payload.run_id)
+            .join("assets/droid-settings.json")
+    }
+
+    fn prepare(&self) -> Result<Vec<String>, LaunchFailure> {
+        prepare_plan(
+            &self.gobby_home,
+            &self.context,
+            &self.payload.run_id,
+            &self.payload,
+            &self.workspace,
+        )
+        .map(|(argv, _)| argv)
+    }
+}
+
+#[test]
+fn droid_exec_plan_passes_one_private_settings_path_for_fresh_and_resume() -> Result<()> {
+    for resume in [None, Some("fixture-resume")] {
+        let fixture = DroidPlanFixture::new(resume)?;
+        let argv = fixture
+            .prepare()
+            .map_err(|error| anyhow::anyhow!("{}", error.detail))?;
+        let provider_index = argv
+            .iter()
+            .position(|arg| Path::new(arg) == fixture.executable)
+            .context("prepared plan includes the fake Droid executable")?;
+        let settings = fixture.settings_path();
+        let mut expected = vec!["exec"];
+        if let Some(resume) = resume {
+            expected.extend(["--session-id", resume]);
+        }
+        expected.extend([
+            "--cwd",
+            fixture.workspace.to_str().context("workspace path")?,
+            "--model",
+            "model-x",
+            "--reasoning-effort",
+            "high",
+            "--auto",
+            "high",
+            "--settings",
+            settings.to_str().context("settings path")?,
+        ]);
+        assert_eq!(&argv[provider_index + 1..], expected.as_slice());
+        assert!(settings.is_absolute());
+        let metadata = fs::symlink_metadata(&settings)?;
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(settings.parent().context("settings directory")?)?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(settings)?)?,
+            json!({"hooks": {"hooksDisabled": false}})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn droid_exec_plan_refuses_a_preexisting_settings_link() -> Result<()> {
+    let fixture = DroidPlanFixture::new(None)?;
+    let settings = fixture.settings_path();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(settings.parent().context("settings directory")?)?;
+    let target = fixture.gobby_home.join("sentinel");
+    fs::write(&target, b"preserve this file")?;
+    symlink(&target, &settings)?;
+
+    let failure = fixture
+        .prepare()
+        .expect_err("an existing link must refuse preparation");
+    assert_eq!(failure.reason, ExitReason::PrepareFailed);
+    assert_eq!(failure.detail, "droid_settings_file_unavailable");
+    assert_eq!(fs::read_link(&settings)?, target);
+    assert_eq!(fs::read(&target)?, b"preserve this file");
+    Ok(())
+}
+
+#[tokio::test]
+async fn droid_settings_retire_on_the_exact_host_exit() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let agents = NodeAgents::open(home.path())?;
+    let run_id = "run-fixture";
+    let assets = home.path().join("run/sandbox").join(run_id).join("assets");
+    let settings = assets.join("droid-settings.json");
+    write_private(&assets, &settings, "{}")?;
+    {
+        let mut state = agents.state.lock().await;
+        state.runs.insert(
+            run_id.into(),
+            RunRecord {
+                terminal_id: "terminal-fixture".into(),
+                phase: RunPhase::Launched,
+                accepted_at_ms: 1,
+                workspace: None,
+                host_terminal_id: Some("host-fixture".into()),
+                prompt_exit_pending: false,
+            },
+        );
+        state.commit(&agents.home, &agents.changed)?;
+    }
+
+    settle_exit(&agents, "different-host-fixture", Some(0)).await?;
+    assert!(settings.is_file());
+    settle_exit(&agents, "host-fixture", Some(0)).await?;
+    assert!(!settings.exists());
+    Ok(())
 }
 
 #[test]
