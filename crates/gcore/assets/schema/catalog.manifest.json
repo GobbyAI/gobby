@@ -8069,6 +8069,10 @@
       "definition": "CREATE OR REPLACE FUNCTION $schema.enforce_chat_attachments_bound_at_write_once()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\nIF OLD.bound_at IS NOT NULL AND NEW.bound_at IS DISTINCT FROM OLD.bound_at THEN\nRAISE EXCEPTION 'chat_attachments.bound_at is write-once';\nEND IF;\nRETURN NEW;\nEND;\n$function$"
     },
     {
+      "name": "$schema.gobby_admit_code_index_write(requested_token text, requested_epoch bigint)",
+      "definition": "CREATE OR REPLACE FUNCTION $schema.gobby_admit_code_index_write(requested_token text, requested_epoch bigint)\n RETURNS boolean\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\nAS $function$\nDECLARE\nlive_epoch bigint;\nBEGIN\nIF requested_token IS NULL OR requested_token = '' OR requested_epoch IS NULL\nOR pg_catalog.current_setting('transaction_isolation') <> 'read committed'\nTHEN\nRETURN false;\nEND IF;\nPERFORM pg_catalog.pg_advisory_xact_lock_shared(\n('x' || pg_catalog.substr(pg_catalog.encode(pg_catalog.sha256(\npg_catalog.convert_to(\n'gobby:' || requested_token || ':agent-terminal-transition', 'UTF8'\n)\n), 'hex'), 1, 16))::bit(64)::bigint\n);\nSELECT runtime.fencing_epoch INTO live_epoch\nFROM $schema.deployment_runtime AS runtime\nWHERE runtime.deployment_token = requested_token;\nRETURN COALESCE(live_epoch = requested_epoch, false);\nEND;\n$function$"
+    },
+    {
       "name": "$schema.gobby_shared_preload_libraries()",
       "definition": "CREATE OR REPLACE FUNCTION $schema.gobby_shared_preload_libraries()\n RETURNS text\n LANGUAGE sql\n STABLE SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\nAS $function$SELECT current_setting('shared_preload_libraries')$function$"
     },

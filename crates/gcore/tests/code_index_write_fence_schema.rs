@@ -35,20 +35,29 @@ fn code_index_write_fence_is_a_current_epoch_check_without_table_access() -> any
     };
     seed_epoch(&mut client)?;
 
-    let public_can_execute: bool = client
+    let execute_grantees: Vec<String> = client
         .query_one(
-            "SELECT EXISTS (
-                SELECT FROM pg_catalog.pg_proc AS p
+            "SELECT ARRAY(
+                SELECT CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                       ELSE pg_catalog.pg_get_userbyid(acl.grantee)::text END
+                FROM pg_catalog.pg_proc AS p
                 CROSS JOIN LATERAL pg_catalog.aclexplode(
                     COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
                 ) AS acl
                 WHERE p.oid = 'public.gobby_admit_code_index_write(text,bigint)'::regprocedure
-                  AND acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+                  AND acl.grantee <> p.proowner
+                  AND acl.privilege_type = 'EXECUTE'
             )",
             &[],
-        )?
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "function ACL lookup failed with SQLSTATE {}",
+                error.code().map_or("none", SqlState::code)
+            )
+        })?
         .get(0);
-    assert!(!public_can_execute);
+    assert_eq!(execute_grantees, ["gobby_gcode_capability"]);
     let owner_can_read_secret: bool = client
         .query_one(
             "SELECT pg_catalog.has_column_privilege(
@@ -59,12 +68,34 @@ fn code_index_write_fence_is_a_current_epoch_check_without_table_access() -> any
         )?
         .get(0);
     assert!(!owner_can_read_secret);
+    let mut probe = client.transaction()?;
+    probe.batch_execute(
+        "CREATE ROLE gobby_fence_acl_probe NOLOGIN NOINHERIT;
+         GRANT USAGE ON SCHEMA public TO gobby_fence_acl_probe;
+         SET LOCAL ROLE gobby_fence_acl_probe",
+    )?;
+    let denied = probe
+        .query(CHECK, &[&TOKEN, &4_i64])
+        .expect_err("a new role with schema access cannot execute the function");
+    assert_eq!(denied.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+    probe.rollback()?;
+
     client.batch_execute("SET ROLE gobby_daemon_runtime")?;
     let denied = client
         .query(CHECK, &[&TOKEN, &4_i64])
         .expect_err("a role without the function grant cannot call it");
     assert_eq!(denied.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
     client.batch_execute("RESET ROLE")?;
+
+    let mut managed = client.transaction()?;
+    managed.batch_execute(
+        "CREATE ROLE gobby_fence_capability_probe NOLOGIN INHERIT;
+         GRANT gobby_gcode_capability TO gobby_fence_capability_probe
+             WITH ADMIN FALSE, INHERIT TRUE, SET FALSE;
+         SET LOCAL ROLE gobby_fence_capability_probe",
+    )?;
+    assert!(admits(&mut managed, Some(TOKEN), Some(4))?);
+    managed.rollback()?;
 
     client.batch_execute("SET ROLE gobby_gcode_capability")?;
     assert!(admits(&mut client, Some(TOKEN), Some(4))?);
@@ -135,5 +166,60 @@ fn code_index_write_fence_reads_the_epoch_after_the_shared_lock() -> anyhow::Res
         "the code-index fence check did not wait for the daemon's lock: {result:?}"
     );
     assert!(!result?, "the old epoch must refuse after the lock");
+    Ok(())
+}
+
+#[test]
+fn code_index_write_fence_blocks_rotation_until_commit() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    seed_epoch(&mut client)?;
+
+    let url = test_database_url().expect("scratch database has an isolated hub");
+    let mut config: Config = url.parse()?;
+    config.dbname(&database.name);
+    let mut rotating = config.connect(NoTls)?;
+    rotating.batch_execute("SET statement_timeout = '6s'")?;
+    let pid: i32 = rotating.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+    let key = WriteFence::new(TOKEN, 4).key();
+    let mut admitted = client.transaction()?;
+    admitted.batch_execute("SET LOCAL ROLE gobby_gcode_capability")?;
+    let accepted: bool = admitted.query_one(CHECK, &[&TOKEN, &4_i64])?.get(0);
+    assert!(accepted);
+
+    let rotation = thread::spawn(move || -> anyhow::Result<()> {
+        let mut tx = rotating.transaction()?;
+        tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&key])?;
+        tx.execute(
+            "UPDATE public.deployment_runtime SET fencing_epoch = 5 WHERE deployment_token = $1",
+            &[&TOKEN],
+        )?;
+        tx.commit()?;
+        Ok(())
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let waiting = loop {
+        let waiting: bool = admitted
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT FROM pg_catalog.pg_locks
+                    WHERE pid = $1 AND locktype = 'advisory'
+                      AND mode = 'ExclusiveLock' AND NOT granted
+                )",
+                &[&pid],
+            )?
+            .get(0);
+        if waiting || rotation.is_finished() || Instant::now() >= deadline {
+            break waiting;
+        }
+    };
+    admitted.commit()?;
+    rotation.join().expect("join lease rotation")?;
+    assert!(waiting, "rotation must wait for the admitted transaction");
+    assert!(!admits(&mut client, Some(TOKEN), Some(4))?);
     Ok(())
 }
