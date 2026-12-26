@@ -413,8 +413,14 @@ async fn replay_claim(
     );
     assert!(peer_frames.try_recv().is_err(), "extra peer setup frame");
     let baseline = effects.host_calls.load(Ordering::Relaxed);
-    let before_kill = if effects.refuse_kill {
-        let lease = lease.expect("kill fixture bound a lease");
+    let verify_unchanged = effects.refuse_kill
+        || case.name.ends_with("_unowned")
+        || matches!(
+            case.name.as_str(),
+            "input_not_holder" | "release_control_not_holder" | "take_control_held"
+        );
+    let before = if verify_unchanged {
+        let lease = lease.expect("refusal fixture bound a lease");
         Some((
             lease.registry().snapshot(TERMINAL).await,
             lease.inventory_snapshot(),
@@ -458,7 +464,7 @@ async fn replay_claim(
             let actual = std::iter::from_fn(|| frames.try_recv().ok())
                 .map(|frame| {
                     let WsFrame::Text(text) = frame else {
-                        panic!("unexpected {side} frame {frame:?}");
+                        panic!("unexpected non-text frame on {side}");
                     };
                     let mut value = serde_json::from_str(&text).unwrap();
                     normalize(&mut value, &attachment, &peer_id, epoch.as_deref());
@@ -468,10 +474,26 @@ async fn replay_claim(
             equal &= compare(side, index, &actual, expected);
         }
     }
-    if let Some((registry, snapshot)) = before_kill {
-        let lease = lease.expect("kill fixture bound a lease");
+    if let Some((registry, snapshot)) = before {
+        let lease = lease.expect("refusal fixture bound a lease");
         assert_eq!(lease.registry().snapshot(TERMINAL).await, registry);
         assert_eq!(lease.inventory_snapshot(), snapshot);
+        // Inspect the live attachments after the final recorded request. Closing
+        // admission at this point leaves their state intact and returns the IDs.
+        let mut actual: Vec<_> = lease
+            .registry()
+            .close_admission()
+            .await
+            .into_iter()
+            .map(|token| token.id.to_string())
+            .collect();
+        let mut expected: Vec<_> = [attachment, peer_id]
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "refusal changed the live attachment set");
     }
     (baseline, equal)
 }
