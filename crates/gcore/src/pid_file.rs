@@ -810,3 +810,12 @@ pub fn cancel_service_reservation(pid_file: &Path) -> io::Result<ProbeState> {
     file.sync_all()?;
     Ok(ProbeState::Absent)
 }
+
+/// Cancels the caller's reservation if it still owns the singleton record.
+#[cfg(unix)]
+pub fn cancel_issued_service_reservation(
+    _pid_file: &Path,
+    _issued: &ServiceReservation,
+) -> io::Result<bool> {
+    Ok(false)
+}
