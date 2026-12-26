@@ -1062,6 +1062,60 @@ async fn a_reconnect_that_is_cut_short_still_owns_the_old_process() {
     assert_eq!(rig.logged("start").len(), 2);
 }
 
+/// The first process waits for `go` before the handshake, so its start is still running.
+const SLOW: &str = "if START == 1:\n    log(event='pid', pid=os.getpid())\n    until('go')\n";
+
+/// A rig whose first start is cut short as soon as its process exists.
+async fn cut_start() -> Rig {
+    let rig = Rig::new(TURNS);
+    let cli = rig.root.0.join("claude");
+    let script = fs::read_to_string(&cli).unwrap();
+    let handshake = "reply(initialize)\n";
+    assert_eq!(script.matches(handshake).count(), 1);
+    let slow = script.replace(handshake, &format!("{SLOW}{handshake}"));
+    fs::write(&cli, slow).unwrap();
+
+    let request = TurnRequest {
+        target: target(),
+        request_id: "first".into(),
+        message_id: None,
+        provider: Some("claude".into()),
+        model: None,
+        content: "hello".into(),
+        content_blocks: Vec::new(),
+        pending: None,
+        live_config: None,
+        injected_context: None,
+    };
+    let row = rig.fake.read(ID, None).await.unwrap().unwrap();
+    let launch = rig.fake.launch("claude", &request, &row).await.unwrap();
+    tokio::select! {
+        _ = rig.host.start(&request, launch) => panic!("the start did not wait"),
+        begun = eventually(|| rig.logged("pid").len() == 1) => assert!(begun),
+    }
+    rig
+}
+
+#[tokio::test]
+async fn a_stop_that_gives_up_on_a_slow_start_leaves_no_process() {
+    let rig = cut_start().await;
+    assert!(first_runs(&rig));
+    let cut = tokio::time::timeout(Duration::from_millis(200), rig.host.stop(&target())).await;
+    assert!(cut.is_err(), "the stop has to wait for the start");
+    rig.touch("go");
+    assert!(eventually(|| !first_runs(&rig)).await);
+    assert_eq!(rig.logged("start").len(), 1);
+}
+
+#[tokio::test]
+async fn a_stop_after_a_dropped_start_returns_when_its_process_is_gone() {
+    let rig = cut_start().await;
+    rig.touch("go");
+    assert!(rig.host.stop(&target()).await.is_ok());
+    assert!(!first_runs(&rig));
+    assert!(rig.host.chat(&target()).is_none());
+}
+
 // History
 
 #[tokio::test]
@@ -1595,7 +1649,8 @@ async fn resolved_lists_that_protect_nothing_start_nothing() {
 #[tokio::test]
 async fn resolved_lists_that_open_the_root_start_nothing() {
     let mut started = Vec::new();
-    for root in ["/", "//", "/.", "/**", "/fixture/.."] {
+    // Nobody checked what a relative entry resolves to.
+    for root in ["/", "//", "/.", "/**", "/fixture/..", "../../..", "**"] {
         let mut lists = rendered_lists();
         lists.allow_write.push(root.into());
         if starts_with_lists(&lists).await {
