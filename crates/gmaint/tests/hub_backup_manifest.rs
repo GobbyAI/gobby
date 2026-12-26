@@ -1,10 +1,11 @@
 //! The hub backup's manifest, integrity checks and targets.
+#![cfg(unix)]
 
-use std::{error::Error, fs, path::Path, process::Command};
+use std::{error::Error, fs, io, path::Path, process::Command};
 
 use gobby_maintenance::hub_backup::{
     integrity::verify_artifacts,
-    inventory::{archive_inventory, qdrant_points_digest},
+    inventory::{archive_inventory, qdrant_points_digest, tar_stream_inventory},
     manifest::{ArtifactRecord, load_manifest, write_manifest},
 };
 use serde_json::{Value, json};
@@ -126,12 +127,52 @@ fn unsafe_artifacts_are_refused() -> TestResult {
         std::os::unix::fs::symlink(&home, backup.join("linked-parent"))?;
         artifact.path = "linked-parent/outside.txt".into();
         assert!(verify_artifacts(&backup, std::slice::from_ref(&artifact)).is_err());
+        fs::hard_link(home.join("outside.txt"), backup.join("hardlink.txt"))?;
+        artifact.path = "hardlink.txt".into();
+        assert!(verify_artifacts(&backup, std::slice::from_ref(&artifact)).is_err());
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn staged_backup_publishes_without_clobbering() -> TestResult {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    use gobby_maintenance::hub_backup::integrity::{
+        create_staging_directory, open_exclusive_binary, publish_staged_backup,
+    };
+
+    let root = tempfile::tempdir()?;
+    let output = root.path().canonicalize()?.join("nested/backup");
+    let stage = create_staging_directory(&output)?;
+    assert_eq!(stage.parent(), output.parent());
+    assert_eq!(stage.metadata()?.permissions().mode() & 0o777, 0o700);
+    let artifact = stage.join("fixture.txt");
+    open_exclusive_binary(&artifact)?.write_all(b"fixture")?;
+    assert_eq!(artifact.metadata()?.permissions().mode() & 0o777, 0o600);
+    assert!(open_exclusive_binary(&artifact).is_err());
+    fs::create_dir(&output)?;
+    assert!(publish_staged_backup(&stage, &output).is_err());
+    assert!(artifact.is_file());
+    fs::remove_dir(&output)?;
+    publish_staged_backup(&stage, &output)?;
+    assert_eq!(fs::read(output.join("fixture.txt"))?, b"fixture");
+    assert!(!stage.exists());
     Ok(())
 }
 
 #[test]
 fn content_digests_match_python() -> TestResult {
+    struct Bytewise<'a>(&'a [u8]);
+
+    impl io::Read for Bytewise<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let length = output.len().min(1);
+            io::Read::read(&mut self.0, &mut output[..length])
+        }
+    }
+
     let root = tempfile::tempdir()?;
     let home = root.path().canonicalize()?;
     let archive = home.join("fixture.tar.gz");
@@ -168,9 +209,11 @@ print(json.dumps({
         &[&archive, &input],
     )?;
     let expected: Value = serde_json::from_slice(&reference)?;
+    let inventory = archive_inventory(&archive, "fixture")?;
+    assert_eq!(serde_json::to_value(&inventory)?, expected["archive"]);
     assert_eq!(
-        serde_json::to_value(archive_inventory(&archive, "fixture")?)?,
-        expected["archive"]
+        tar_stream_inventory(Bytewise(&fs::read(&archive)?), "fixture")?,
+        inventory
     );
     assert_eq!(qdrant_points_digest(&points)?, expected["points"]);
     Ok(())
