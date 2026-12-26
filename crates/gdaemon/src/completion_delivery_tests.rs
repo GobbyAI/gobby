@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    COMPOSED_OP, EXISTING_OP, HubPorts, RereadFailed, completion_delivery, hub_pending,
-    serve_completion,
+    COMPOSED_OP, EXISTING_OP, HubPorts, PendingRead, RereadFailed, attempt, completion_delivery,
+    hub_pending, serve_completion,
 };
+use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
 use anyhow::Result;
