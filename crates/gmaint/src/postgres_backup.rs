@@ -12,6 +12,8 @@ use target::Target;
 
 /// The dump inside a backup directory.
 pub const DUMP_NAME: &str = "gobby.dump";
+/// The dump until the backup is complete. A directory without [`DUMP_NAME`] is no backup.
+pub const PARTIAL_NAME: &str = "gobby.dump.partial";
 /// What was dumped, and the dump's checksum.
 pub const METADATA_NAME: &str = "metadata.json";
 /// The checksums of the dump and of the metadata, in the format of `shasum`.

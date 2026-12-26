@@ -18,8 +18,8 @@ use gobby_maintenance::hub_backup::integrity::file_digest;
 use gobby_maintenance::hub_backup::rehearsal::{PROFILE_ENV, RehearsalProfile};
 use gobby_maintenance::postgres_backup::target::container;
 use gobby_maintenance::postgres_backup::{
-    DUMP_NAME, Database, HubDatabase, Inspection, METADATA_NAME, PostgresBackup, RestoreOptions,
-    SUMS_NAME,
+    DUMP_NAME, Database, HubDatabase, Inspection, METADATA_NAME, PARTIAL_NAME, PostgresBackup,
+    RestoreOptions, SUMS_NAME,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -50,6 +50,12 @@ impl Machine {
 
     /// `list` and `restore` are shell steps of the two `pg_restore` calls.
     fn with_steps(list: &str, restore: &str) -> Self {
+        let dump = format!("ls -lnd out out/{PARTIAL_NAME} > modes; printf '%s' '{DUMP}'");
+        Self::with_dump(&dump, list, restore)
+    }
+
+    /// `dump` is the shell step of `pg_dump`.
+    fn with_dump(dump: &str, list: &str, restore: &str) -> Self {
         let root = tempfile::tempdir().expect("root");
         let at = root.path().canonicalize().expect("root");
         let (home, bin) = (at.join("home"), at.join("bin"));
@@ -73,7 +79,7 @@ impl Machine {
                  cd '{}'\n\
                  echo \"$@\" >> calls\n\
                  case \"$*\" in\n\
-                 *pg_dump*) ls -lnd out out/{DUMP_NAME} > modes; printf '%s' '{DUMP}' ;;\n\
+                 *pg_dump*) {dump} ;;\n\
                  *--list*) {list} ;;\n\
                  *) cat > restored; {restore} ;;\n\
                  esac\n",
@@ -137,6 +143,16 @@ impl Machine {
             .await
             .map(|restored| restored.sha256_verified)
     }
+
+    /// Cancels once the fake docker has written `started`. False when it never did.
+    async fn cancel_when_started(&self, cancel: &CancelSignal) -> bool {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !self.path("started").exists() && Instant::now() < limit {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+        self.path("started").exists()
+    }
 }
 
 fn write_metadata(directory: &Path, metadata: &Value) {
@@ -155,6 +171,8 @@ fn mode(path: &Path) -> u32 {
 struct Recorder {
     pid_file: PathBuf,
     events: Mutex<Vec<&'static str>>,
+    /// The step that fails.
+    broken: Option<&'static str>,
 }
 
 impl Recorder {
@@ -162,15 +180,20 @@ impl Recorder {
         Self {
             pid_file: machine.pid_file(),
             events: Mutex::default(),
+            broken: None,
         }
     }
 
-    fn record(&self, step: &'static str) {
+    fn record(&self, step: &'static str) -> Result<(), String> {
         let mut events = self.events.lock().expect("events");
         events.push(step);
         if a_daemon_can_start(&self.pid_file) {
             events.push("a daemon can start");
         }
+        if self.broken == Some(step) {
+            return Err(format!("{step} broke"));
+        }
+        Ok(())
     }
 
     fn events(&self) -> Vec<&'static str> {
@@ -187,7 +210,7 @@ fn a_daemon_can_start(pid_file: &Path) -> bool {
 impl Database for Recorder {
     async fn inspect(&self, database_url: &str) -> Result<Inspection, String> {
         assert!(database_url.contains(PASSWORD), "the whole address");
-        self.record("inspect");
+        self.record("inspect")?;
         Ok(Inspection {
             server_version: "18.1".into(),
             pg_search: true,
@@ -197,12 +220,11 @@ impl Database for Recorder {
     }
 
     async fn reset(&self, _database_url: &str) -> Result<(), String> {
-        self.record("reset");
-        Ok(())
+        self.record("reset")
     }
 
     async fn release_restored_epoch(&self, _database_url: &str) -> Result<Option<Uuid>, String> {
-        self.record("release");
+        self.record("release")?;
         Ok(Some(EPOCH))
     }
 }
@@ -232,6 +254,14 @@ fn only_named_targets_resolve() {
             false
         ),
         Err("The managed gobby_test PostgreSQL target requires GOBBY_TEST_PROTECT=1".into())
+    );
+    // A test must not reach the operator's own hub.
+    assert_eq!(
+        container(&url("gobby", "127.0.0.1", "60891", "gobby"), None, true),
+        Err(
+            "The managed production PostgreSQL target is refused while GOBBY_TEST_PROTECT is on"
+                .into()
+        )
     );
 
     let service = |digit: &str, role: &str, port: u16| {
@@ -441,9 +471,8 @@ async fn no_daemon_starts_during_a_restore() {
     assert_eq!(restored, Ok(true));
     assert!(started, "pg_restore ran");
     assert!(!can_start, "a daemon could start during pg_restore");
-    // The recorder adds an entry when a daemon could start during a step. The release is the
-    // last write.
-    assert_eq!(database.events()[..2], ["reset", "release"]);
+    // The recorder adds an entry when a daemon could start during a step, the last probe too.
+    assert_eq!(database.events(), ["reset", "release", "inspect"]);
     assert!(
         a_daemon_can_start(&machine.pid_file()),
         "the claim outlived the restore"
@@ -493,6 +522,198 @@ async fn dumps_are_created_private() {
     assert_eq!(mode(&output), 0o700);
     for name in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
         assert_eq!(mode(&output.join(name)), 0o600, "{name}");
+    }
+
+    // An empty directory that others can open is closed to them before pg_dump starts.
+    let machine = Machine::new();
+    let output = machine.path("out");
+    fs::create_dir(&output).expect("out");
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o755)).expect("mode");
+    machine
+        .backup
+        .backup(
+            &Recorder::new(&machine),
+            Some(&output),
+            &CancelSignal::new(),
+        )
+        .await
+        .expect("backup");
+    assert!(machine.read("modes").starts_with("drwx------"));
+
+    // A link could lead the dump anywhere.
+    let machine = Machine::new();
+    let (output, elsewhere) = (machine.path("out"), machine.path("elsewhere"));
+    fs::create_dir(&elsewhere).expect("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, &output).expect("link");
+    let refusal = machine
+        .backup
+        .backup(
+            &Recorder::new(&machine),
+            Some(&output),
+            &CancelSignal::new(),
+        )
+        .await
+        .expect_err("a linked directory");
+    assert_eq!(
+        refusal,
+        format!("Backup directory is not a directory: {}", output.display())
+    );
+    assert_eq!(fs::read_dir(&elsewhere).expect("elsewhere").count(), 0);
+    assert!(machine.calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_unfinished_backup_is_no_backup() {
+    let reads = "cat > /dev/null";
+    for (dump, list, cancelled) in [
+        ("printf part; echo 'no such role' >&2; exit 3", reads, false),
+        (": > started; printf part; exec sleep 30", reads, true),
+        ("printf part", "cat > /dev/null; exit 1", false),
+    ] {
+        let machine = Machine::with_dump(dump, list, "");
+        let database = Recorder::new(&machine);
+        let output = machine.path("out");
+        let cancel = CancelSignal::new();
+        let backup = machine.backup.backup(&database, Some(&output), &cancel);
+        let result = if cancelled {
+            let (result, started) = tokio::join!(backup, machine.cancel_when_started(&cancel));
+            assert!(started, "pg_dump ran");
+            result
+        } else {
+            backup.await
+        };
+        let refusal = result.expect_err(dump);
+        assert!(refusal.starts_with("Docker pg_"), "{dump}: {refusal}");
+        for name in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
+            assert!(!output.join(name).exists(), "{dump}: {name}");
+        }
+        assert!(a_daemon_can_start(&machine.pid_file()), "{dump}");
+    }
+
+    // The last moment before the end: everything is there under its name except the dump.
+    let machine = Machine::new();
+    let database = Recorder::new(&machine);
+    let backup = machine.sound_backup();
+    let partial = backup.join(PARTIAL_NAME);
+    fs::rename(backup.join(DUMP_NAME), &partial).expect("partial");
+    let options = RestoreOptions {
+        clean: true,
+        allow_unverified: true,
+    };
+    for (source, expected) in [
+        (&backup, "PostgreSQL dump not found: "),
+        (&partial, "PostgreSQL dump is incomplete: "),
+    ] {
+        let refusal = machine
+            .backup
+            .restore(&database, source, options, &CancelSignal::new())
+            .await
+            .expect_err("an incomplete backup");
+        assert!(refusal.starts_with(expected), "{refusal}");
+    }
+    assert!(database.events().is_empty());
+    assert!(machine.calls().is_empty());
+}
+
+#[tokio::test]
+async fn only_plain_backup_files_are_read() {
+    type Swap = fn(&Path);
+    let swaps: [(&str, Swap); 3] = [
+        ("symlink", |path| {
+            let moved = path.with_extension("moved");
+            fs::rename(path, &moved).expect("moved");
+            std::os::unix::fs::symlink(&moved, path).expect("link");
+        }),
+        ("fifo", |path| {
+            fs::remove_file(path).expect("removed");
+            let made = std::process::Command::new("mkfifo").arg(path).status();
+            assert!(made.expect("mkfifo").success());
+        }),
+        ("directory", |path| {
+            fs::remove_file(path).expect("removed");
+            fs::create_dir(path).expect("directory");
+        }),
+    ];
+    for name in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
+        for (kind, swap) in swaps {
+            let machine = Machine::new();
+            let database = Recorder::new(&machine);
+            let backup = machine.sound_backup();
+            swap(&backup.join(name));
+            let refusal = machine
+                .restore(&database, &backup)
+                .await
+                .expect_err("no plain file");
+            assert_eq!(
+                refusal,
+                format!(
+                    "PostgreSQL backup file is not a plain file: {}",
+                    backup.join(name).display()
+                ),
+                "{kind}"
+            );
+            assert!(database.events().is_empty(), "{name} {kind}");
+            assert!(machine.calls().is_empty(), "{name} {kind}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_restore_says_that_the_database_is_incomplete() {
+    const INCOMPLETE: &str = "The target database is incomplete: run the restore again.";
+    // pg_restore prints rows in its errors, so its text stays out.
+    let machine = Machine::with_steps(
+        "cat > /dev/null",
+        "echo 'COPY notes, line 1: row-7781' >&2; exit 1",
+    );
+    let database = Recorder::new(&machine);
+    let refusal = machine
+        .restore(&database, &machine.sound_backup())
+        .await
+        .expect_err("a failed pg_restore");
+    assert_eq!(
+        refusal,
+        format!("Docker pg_restore failed: exit 1. {INCOMPLETE}")
+    );
+    assert_eq!(database.events(), ["reset"]);
+    assert!(a_daemon_can_start(&machine.pid_file()));
+
+    let machine = Machine::with_steps("cat > /dev/null", ": > started; exec sleep 30");
+    let database = Recorder::new(&machine);
+    let backup = machine.sound_backup();
+    let cancel = CancelSignal::new();
+    let options = RestoreOptions {
+        clean: true,
+        allow_unverified: false,
+    };
+    let (result, started) = tokio::join!(
+        machine.backup.restore(&database, &backup, options, &cancel),
+        machine.cancel_when_started(&cancel)
+    );
+    assert!(started, "pg_restore ran");
+    assert_eq!(
+        result.expect_err("an interrupted pg_restore"),
+        format!("Docker pg_restore failed: interrupted. {INCOMPLETE}")
+    );
+    assert!(a_daemon_can_start(&machine.pid_file()));
+
+    // The reset can stop between its two statements. Later steps fail on a complete database.
+    for (step, expected) in [
+        ("reset", format!("reset broke. {INCOMPLETE}")),
+        ("release", "release broke".to_owned()),
+        ("inspect", "inspect broke".to_owned()),
+    ] {
+        let machine = Machine::new();
+        let database = Recorder {
+            broken: Some(step),
+            ..Recorder::new(&machine)
+        };
+        let refusal = machine
+            .restore(&database, &machine.sound_backup())
+            .await
+            .expect_err(step);
+        assert_eq!(refusal, expected);
+        assert!(a_daemon_can_start(&machine.pid_file()), "{step}");
     }
 }
 

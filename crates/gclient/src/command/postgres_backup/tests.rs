@@ -4,6 +4,10 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
+use gobby_core::pid_file::{claim_pid_file, Role};
+
+use super::run_with;
+use crate::command::comms::Console;
 use crate::command::operator::cli_golden::CliGolden;
 use crate::command::operator_dispatch::{self, OperatorContext};
 
@@ -80,6 +84,48 @@ async fn goldens_replay() {
         expected.push(&path);
         assert_eq!(arguments(root.path()), expected, "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_restore_without_a_yes_changes_nothing() {
+    const QUESTION: &str = "Restore PostgreSQL backup into the configured target database? [y/N]: ";
+    let line = ["restore", "--clean", "bin"].map(str::to_owned);
+    for (input, exit, stdout, stderr) in [
+        // The end of the input is no answer.
+        ("", 1, "", "Aborted!\n"),
+        ("n\n", 0, "Aborted.\n", ""),
+        ("\n", 0, "Aborted.\n", ""),
+    ] {
+        let (root, context) = machine(0);
+        let mut console = Console::scripted(input);
+        let output = run_with(&line, &context, &mut console).await;
+        assert_eq!(output.exit, exit, "{input:?}");
+        assert_eq!(output.stdout, stdout, "{input:?}");
+        assert_eq!(output.stderr.trim_start_matches('\n'), stderr, "{input:?}");
+        assert_eq!(console.shown(), QUESTION, "{input:?}");
+        assert!(arguments(root.path()).is_empty(), "{input:?}");
+    }
+
+    let (root, context) = machine(0);
+    let output = run_with(&line, &context, &mut Console::scripted("y\n")).await;
+    assert_eq!((output.exit, output.stderr.as_str()), (0, ""));
+    let source = root.path().join("bin").display().to_string();
+    assert_eq!(
+        arguments(root.path()),
+        ["postgres-backup", "restore", &source, "--clean"]
+    );
+
+    // A running daemon is refused before the question.
+    let (root, context) = machine(0);
+    let _daemon = claim_pid_file(&root.path().join("gobby.pid"), Role::Daemon)
+        .expect("claim")
+        .expect("no other daemon");
+    let mut console = Console::scripted("y\n");
+    let output = run_with(&line, &context, &mut console).await;
+    assert_eq!(output.exit, 1);
+    assert_eq!(output.stderr, "Error: Stop the daemon first: gobby stop\n");
+    assert_eq!(console.shown(), "");
+    assert!(arguments(root.path()).is_empty());
 }
 
 #[tokio::test]
