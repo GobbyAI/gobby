@@ -5,6 +5,7 @@
 //! identity and generation policy stay in `gobby-core`, and nothing here copies them.
 
 pub mod expose;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub mod files_archive;
 pub mod hub_backup;
 pub mod pack;

@@ -4,11 +4,23 @@
 //! refuse a files home that holds a Gobby key file, and no error text carries a path.
 
 use std::{
-    fmt, io,
+    collections::HashMap,
+    fmt,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
-use gobby_core::{files_home::FilesHomeError, pid_file::PidFileClaim};
+use gobby_core::{
+    files_home::{FilesHomeError, RelPath},
+    pid_file::{
+        MaintenanceAdmission, MaintenanceClaimError, PidFileClaim, require_maintenance_claim,
+    },
+};
+use rustix::{
+    fd::OwnedFd,
+    fs::{self, Mode, OFlags},
+};
 
 pub mod bootstrap;
 pub mod restore;
@@ -27,9 +39,9 @@ impl OperatorPath {
         Self(path.into())
     }
 
-    /// The path for the operator's terminal, with control characters escaped.
+    /// The path for the operator's terminal, with everything unprintable escaped.
     pub fn for_terminal(&self) -> String {
-        String::new()
+        self.0.escape_debug().to_string()
     }
 }
 
@@ -47,6 +59,7 @@ pub enum SpecialKind {
     Socket,
     Device,
     HardLink,
+    /// Another kind of file, or a name that is not UTF-8.
     Other,
 }
 
@@ -88,10 +101,40 @@ pub enum FilesArchiveError {
     Bootstrap,
     #[error("restoring the archived API key requires the archived machine_id")]
     MachineId,
-    #[error(transparent)]
-    FilesHome(#[from] FilesHomeError),
-    #[error("files archive I/O failed")]
-    Io(#[from] io::Error),
+    /// Never holds the name of a parked entry or the text of an I/O error: use `From`.
+    #[error("{0}")]
+    FilesHome(FilesHomeError),
+    /// Only the kind, because the text of an I/O error can carry a path.
+    #[error("files archive I/O failed: {0}")]
+    Io(io::ErrorKind),
+}
+
+impl From<io::Error> for FilesArchiveError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+impl From<FilesHomeError> for FilesArchiveError {
+    fn from(error: FilesHomeError) -> Self {
+        Self::FilesHome(without_names(error))
+    }
+}
+
+fn without_names(error: FilesHomeError) -> FilesHomeError {
+    match error {
+        FilesHomeError::AfterCapture { step, restored, .. } => FilesHomeError::AfterCapture {
+            step,
+            parked: None,
+            restored,
+        },
+        FilesHomeError::StageCleanup { cause, cleanup } => FilesHomeError::StageCleanup {
+            cause: Box::new(without_names(*cause)),
+            cleanup: Box::new(without_names(*cleanup)),
+        },
+        FilesHomeError::Io(error) => FilesHomeError::Io(error.kind().into()),
+        error => error,
+    }
 }
 
 impl FilesArchiveError {
@@ -120,10 +163,135 @@ impl HomeClaim {
 /// Holds off the daemon and other maintenance of `gobby_home`. Keep it until the last write.
 /// A claim that this process already holds refuses as well, its own daemon claim included.
 pub fn maintenance_claim(gobby_home: &Path) -> Result<HomeClaim, FilesArchiveError> {
-    let _ = gobby_home;
-    Err(unbuilt())
+    match require_maintenance_claim(&gobby_home.join("gobby.pid"), None) {
+        Ok(MaintenanceAdmission::Acquired(claim)) => Ok(HomeClaim {
+            gobby_home: gobby_home.to_owned(),
+            _claim: claim,
+        }),
+        Ok(MaintenanceAdmission::HeldByThisProcess) | Err(MaintenanceClaimError::Busy(_)) => {
+            Err(FilesArchiveError::Busy)
+        }
+        Err(MaintenanceClaimError::Unavailable) => Err(FilesArchiveError::ClaimUnavailable),
+    }
 }
 
-fn unbuilt() -> FilesArchiveError {
-    io::Error::from(io::ErrorKind::Unsupported).into()
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
+/// Opens a files home itself, never through a link in its last component.
+fn open_root(files_home: &Path) -> io::Result<OwnedFd> {
+    Ok(fs::open(
+        files_home,
+        DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?)
+}
+
+/// Opens the directory that `path` leads to.
+fn open_directory(path: &Path) -> io::Result<OwnedFd> {
+    Ok(fs::open(path, DIRECTORY, Mode::empty())?)
+}
+
+/// The device and inode of an open object.
+fn identity(object: &OwnedFd) -> io::Result<(u64, u64)> {
+    let metadata = std::fs::File::from(object.try_clone()?).metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Whether `directory` is `root` or below it. This compares opened directories, so another path
+/// text for the same directory changes nothing.
+fn is_within(mut directory: OwnedFd, root: (u64, u64)) -> io::Result<bool> {
+    loop {
+        let current = identity(&directory)?;
+        if current == root {
+            return Ok(true);
+        }
+        let parent = fs::openat(&directory, "..", DIRECTORY, Mode::empty())?;
+        if identity(&parent)? == current {
+            return Ok(false);
+        }
+        directory = parent;
+    }
+}
+
+/// Python reads a backslash in a member name as a separator, so both directions check it as one.
+fn normalized(name: &str) -> String {
+    name.replace('\\', "/")
+}
+
+/// Whether a component names a Gobby key file. Both case mappings are needed: a file system that
+/// ignores case also takes letters such as the Kelvin sign for `k`.
+fn names_key_file(path: &str) -> bool {
+    path.split('/').any(|component| {
+        let folded = component.to_uppercase().to_lowercase();
+        KEY_FILE_NAMES.contains(&folded.as_str())
+    })
+}
+
+const MAX_MEMBERS: usize = 100_000;
+const MAX_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+
+/// The members of one archive, checked before anything is opened or written.
+#[derive(Default)]
+struct MemberGraph {
+    /// Normalized path, and whether it is a directory.
+    names: HashMap<String, bool>,
+    bytes: u64,
+}
+
+impl MemberGraph {
+    fn add(&mut self, name: &str, is_dir: bool, size: u64) -> Result<RelPath, FilesArchiveError> {
+        let name = normalized(name);
+        if names_key_file(&name) {
+            return Err(FilesArchiveError::KeyFile);
+        }
+        let rel = RelPath::new(&name).map_err(|_| FilesArchiveError::UnsafeMember)?;
+        if self.names.insert(name, is_dir).is_some() {
+            return Err(FilesArchiveError::Duplicate);
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        if self.names.len() > MAX_MEMBERS || self.bytes > MAX_BYTES {
+            return Err(FilesArchiveError::Limit);
+        }
+        Ok(rel)
+    }
+
+    /// Refuses a file that another member uses as its directory.
+    fn finish(&self) -> Result<(), FilesArchiveError> {
+        for name in self.names.keys() {
+            for (end, _) in name.match_indices('/') {
+                if self.names.get(&name[..end]) == Some(&false) {
+                    return Err(FilesArchiveError::PrefixConflict);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads exactly `left` bytes: an earlier end is an error, not a shorter file.
+struct Exact<R> {
+    source: R,
+    left: u64,
+}
+
+impl<R: Read> Exact<R> {
+    fn new(source: R, left: u64) -> Self {
+        Self { source, left }
+    }
+}
+
+impl<R: Read> Read for Exact<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 || buffer.is_empty() {
+            return Ok(0);
+        }
+        let read = self.source.by_ref().take(self.left).read(buffer)?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= read as u64;
+        Ok(read)
+    }
 }
