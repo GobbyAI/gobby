@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, ClientRequest, ListToolsRequest, ReadResourceRequest,
     ReadResourceRequestParams, ServerResult,
@@ -406,7 +407,7 @@ impl Pool {
             .filter(|(id, _)| server_id.is_none_or(|wanted| wanted == id.as_str()))
             .map(|(id, server)| (id.clone(), Arc::clone(&server.gate)))
             .collect();
-        for (id, gate) in gates {
+        join_all(gates.into_iter().map(|(id, gate)| async move {
             let _turn = gate.lock().await;
             let connection = lock(&self.state)
                 .servers
@@ -415,7 +416,8 @@ impl Pool {
             if let Some(connection) = connection {
                 connection.close().await;
             }
-        }
+        }))
+        .await;
     }
 
     /// Every server the pool has tried, ordered by id.
@@ -442,7 +444,13 @@ impl Pool {
     /// Refuses new requests and connects, then closes every connection and stops every server
     /// process. It returns once every connect in progress has finished and been closed.
     pub async fn shutdown(&self) {
-        lock(&self.state).shut_down = true;
+        {
+            let mut state = lock(&self.state);
+            state.shut_down = true;
+            for call in state.calls.values() {
+                call.fire();
+            }
+        }
         self.disconnect(None).await;
     }
 

@@ -141,5 +141,10 @@ path = "tests/code_index_children.rs"
 name = "transcript_check"
 path = "tests/transcript_check/main.rs"
 
+[[test]]
+name = "mcp_external_dispatch"
+path = "tests/mcp_external_dispatch.rs"
+required-features = ["mcp-fixture"]
+
 # Native platform integrations keep their unsafe boundaries local.
 [lints]
