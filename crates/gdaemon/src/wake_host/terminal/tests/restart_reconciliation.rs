@@ -1,0 +1,277 @@
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use gobby_agents::runs::RunReadError;
+use gobby_core::postgres_pool::TransactionError;
+use gobby_core::write_fence::WriteFence;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{Interrupt, LOCAL, PROJECT, Rig, UNSETTLED, active_seat, before_restart};
+
+const DEPLOYMENT: &str = "restart-reconcile-test";
+
+// These entry points are bound to the native steps after the tests-first commit.
+async fn reconcile_runs(_: &Rig, _: Option<&[Uuid]>, _: &[Uuid]) -> Result<(), RunReadError> {
+    Ok(())
+}
+
+async fn reconcile_sessions(_: &Rig, _: i64, _: &[Uuid]) -> Result<(), TransactionError> {
+    Ok(())
+}
+
+async fn fenced_rig() -> Result<Rig> {
+    let rig = Rig::new().await?;
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'restart-reconcile-fixture')",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    rig.hub.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+    Ok(rig)
+}
+
+#[derive(Debug, PartialEq)]
+struct RunState {
+    status: String,
+    reason: Option<String>,
+    metadata: Option<Value>,
+    updated_at: DateTime<Utc>,
+}
+
+impl RunState {
+    fn fenced(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("reconciliation_pending"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+}
+
+async fn run_state(rig: &Rig, run: Uuid) -> Result<RunState> {
+    let row = rig
+        .hub
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT status, terminal_reason, resume_metadata_json, updated_at
+             FROM agent_runs WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    Ok(RunState {
+        status: row.try_get(0)?,
+        reason: row.try_get(1)?,
+        metadata: row.try_get(2)?,
+        updated_at: row.try_get(3)?,
+    })
+}
+
+async fn session_status(rig: &Rig, session: Uuid) -> Result<String> {
+    Ok(rig
+        .hub
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&session])
+        .await?
+        .try_get(0)?)
+}
+
+async fn terminal_run(rig: &Rig, state: &str, fenced: bool) -> Result<(Uuid, Uuid)> {
+    let (run, terminal, parent, child) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    rig.hub
+        .session(parent, "active", 0, "terminal", None)
+        .await?;
+    rig.hub
+        .session(child, "active", 1, "terminal", None)
+        .await?;
+    rig.hub
+        .terminal(terminal, LOCAL, PROJECT, state, Some(child))
+        .await?;
+    let client = rig.hub.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO agent_runs
+                 (id, parent_session_id, child_session_id, machine_id, provider, prompt,
+                  status, terminal_id, resume_metadata_json)
+             VALUES ($1, $2, $3, $4, 'codex', 'fixture', 'running', $5, $6)",
+            &[
+                &run,
+                &parent,
+                &child,
+                &LOCAL,
+                &terminal,
+                &json!({"reconciliation_pending": fenced, "fixture": "preserve"}),
+            ],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE terminals SET agent_run_id = $1 WHERE id = $2",
+            &[&run, &terminal],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+            &[&run, &child],
+        )
+        .await?;
+    Ok((run, terminal))
+}
+
+#[tokio::test]
+async fn restart_keeps_a_live_terminal_and_clears_only_the_resolved_fence() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (live, terminal) = terminal_run(&rig, "live", true).await?;
+    let (held, _) = terminal_run(&rig, "live", true).await?;
+    let before = run_state(&rig, held).await?;
+    reconcile_runs(&rig, Some(&[live, held]), &[held]).await?;
+    let recovered = run_state(&rig, live).await?;
+    assert_eq!(recovered.status, "running");
+    assert!(!recovered.fenced());
+    assert_eq!(recovered.metadata.as_ref().unwrap()["fixture"], "preserve");
+    assert_eq!(run_state(&rig, held).await?, before);
+    let row = rig
+        .hub
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT terminal_id FROM agent_runs WHERE id = $1", &[&live])
+        .await?;
+    assert_eq!(row.get::<_, Uuid>(0), terminal);
+
+    reconcile_runs(&rig, Some(&[live, held]), &[held]).await?;
+    assert_eq!(run_state(&rig, live).await?, recovered);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_parks_an_exited_terminal_once_without_relaunching() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (run, _) = terminal_run(&rig, "exited", false).await?;
+    reconcile_runs(&rig, None, &[]).await?;
+    let ended = run_state(&rig, run).await?;
+    assert_eq!(ended.status, "cancelled");
+    assert_eq!(ended.reason.as_deref(), Some("daemon_stop"));
+    reconcile_runs(&rig, None, &[]).await?;
+    assert_eq!(run_state(&rig, run).await?, ended);
+    let count: i64 = rig
+        .hub
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT count(*) FROM agent_runs", &[])
+        .await?
+        .get(0);
+    assert_eq!(count, 1);
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_rechecks_only_captured_runs_and_keeps_uncertain_evidence_fenced() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (uncertain, terminal) = terminal_run(&rig, "pending", false).await?;
+    let (later, _) = terminal_run(&rig, "live", true).await?;
+    let later_before = run_state(&rig, later).await?;
+    reconcile_runs(&rig, None, &[later]).await?;
+    let fenced = run_state(&rig, uncertain).await?;
+    assert_eq!(fenced.status, "running");
+    assert!(fenced.fenced());
+    reconcile_runs(&rig, Some(&[uncertain]), &[]).await?;
+    assert_eq!(run_state(&rig, uncertain).await?, fenced);
+
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET state = 'exited' WHERE id = $1",
+            &[&terminal],
+        )
+        .await?;
+    reconcile_runs(&rig, Some(&[uncertain]), &[]).await?;
+    assert_eq!(run_state(&rig, uncertain).await?.status, "cancelled");
+    assert_eq!(run_state(&rig, later).await?, later_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_sweep_leaves_live_seats_and_never_writes_to_the_pane() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let active = active_seat(&rig, 410, UNSETTLED, before_restart()).await?;
+    let horizon = Utc::now().timestamp_millis();
+    rig.pane.fire(Interrupt::Turn(Some(true))).await;
+    reconcile_sessions(&rig, horizon, &[]).await?;
+    assert_eq!(session_status(&rig, active).await?, "active");
+
+    let eligible = active_seat(&rig, 412, UNSETTLED, before_restart()).await?;
+    rig.pane.fire(Interrupt::Turn(Some(false))).await;
+    reconcile_sessions(&rig, horizon, &[active]).await?;
+    assert_eq!(session_status(&rig, eligible).await?, "idle");
+    assert_eq!(session_status(&rig, active).await?, "active");
+    let effects = rig.hub.sent.take();
+    assert_eq!(effects.len(), 1);
+    reconcile_sessions(&rig, horizon, &[active]).await?;
+    assert!(rig.hub.sent.take().is_empty());
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_run_and_session_steps_refuse_revoked_or_replaced_authority() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (run, _) = terminal_run(&rig, "exited", false).await?;
+    let before = run_state(&rig, run).await?;
+    let session = active_seat(&rig, 414, UNSETTLED, before_restart()).await?;
+    let horizon = Utc::now().timestamp_millis();
+    let first = rig.hub.pool.capture_fence();
+    rig.hub.pool.revoke_fence();
+    assert!(matches!(
+        first.clone().scope(reconcile_runs(&rig, None, &[])).await,
+        Err(RunReadError::Transaction(TransactionError::Stale(_)))
+    ));
+    assert!(matches!(
+        first
+            .clone()
+            .scope(reconcile_sessions(&rig, horizon, &[]))
+            .await,
+        Err(TransactionError::Stale(_))
+    ));
+
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    rig.hub.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    assert!(matches!(
+        first.clone().scope(reconcile_runs(&rig, None, &[])).await,
+        Err(RunReadError::Transaction(TransactionError::Stale(_)))
+    ));
+    assert!(matches!(
+        first.scope(reconcile_sessions(&rig, horizon, &[])).await,
+        Err(TransactionError::Stale(_))
+    ));
+    assert_eq!(run_state(&rig, run).await?, before);
+    assert_eq!(session_status(&rig, session).await?, "active");
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
