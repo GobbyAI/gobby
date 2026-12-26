@@ -73,7 +73,7 @@ fn refuses_a_symlinked_prompt_directory_without_touching_its_target() {
 }
 
 #[test]
-fn ages_child_symlinks_by_their_targets_without_deleting_the_targets() {
+fn agent_cleanup_keeps_child_symlinks_without_reading_outside_targets() {
     let root = tempfile::tempdir().unwrap();
     let prompts = root.path().join("gobby-prompts");
     fs::create_dir(&prompts).unwrap();
@@ -89,8 +89,8 @@ fn ages_child_symlinks_by_their_targets_without_deleting_the_targets() {
     symlink(&fresh, &fresh_link).unwrap();
     symlink(root.path().join("missing-target"), &dangling).unwrap();
 
-    assert_eq!(sweep_prompt_files(&prompts, now), 1);
-    assert!(!stale_link.is_symlink());
+    assert_eq!(sweep_prompt_files(&prompts, now), 0);
+    assert!(stale_link.is_symlink());
     assert!(stale.is_file());
     assert!(fresh_link.is_symlink());
     assert!(fresh.is_file());

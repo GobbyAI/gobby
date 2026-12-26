@@ -266,9 +266,9 @@ impl<S: Subscriber> Layer<S> for Events {
     }
 }
 
-async fn assert_logged_outcomes(notice: Notice, stall: bool) -> Result<()> {
+async fn logged_outcome_count(notice: Notice, stall: bool) -> Result<Option<usize>> {
     let Some(rig) = Rig::open(stall).await? else {
-        return Ok(());
+        return Ok(None);
     };
     if !stall {
         rig.pool
@@ -328,12 +328,6 @@ async fn assert_logged_outcomes(notice: Notice, stall: bool) -> Result<()> {
                 && fields.contains_key("reason")
         })
         .collect();
-    assert_eq!(
-        outcomes.len(),
-        expected.len(),
-        "{notice:?} needs one outcome per accepted recipient; expected {expected:?} for rows \
-         {rows:?}; records seen: {records:?}"
-    );
     for &(session, reasons) in expected {
         let session_id = session.to_string();
         let message_id = rows[&session].0.to_string();
@@ -346,22 +340,31 @@ async fn assert_logged_outcomes(notice: Notice, stall: bool) -> Result<()> {
         assert_eq!(fields["message_id"], message_id, "{records:?}");
         assert!(reasons.contains(&fields["reason"].as_str()), "{records:?}");
     }
-    Ok(())
+    Ok(Some(outcomes.len()))
 }
 
 #[tokio::test]
 async fn daemon_back_logs_one_outcome_per_accepted_recipient() -> Result<()> {
-    assert_logged_outcomes(Notice::Back, true).await
+    if let Some(count) = logged_outcome_count(Notice::Back, true).await? {
+        assert_eq!(count, 4);
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn daemon_hold_logs_one_outcome_per_accepted_recipient() -> Result<()> {
-    assert_logged_outcomes(Notice::Hold, true).await
+    if let Some(count) = logged_outcome_count(Notice::Hold, true).await? {
+        assert_eq!(count, 4);
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn notice_batch_completed_logs_delivered_and_declined() -> Result<()> {
-    assert_logged_outcomes(Notice::Back, false).await
+    if let Some(count) = logged_outcome_count(Notice::Back, false).await? {
+        assert_eq!(count, 3);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -466,7 +469,11 @@ impl SendFacts for RestrictedRecipient {
         })
     }
 
-    fn seats<'a>(&'a self, _: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
+    fn seats<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a [Uuid],
+    ) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
         Box::pin(async {
             Ok(vec![
                 SeatFacts {

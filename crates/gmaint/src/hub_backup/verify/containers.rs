@@ -1,0 +1,1 @@
+//! Disposable store verification containers.

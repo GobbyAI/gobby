@@ -37,7 +37,7 @@ use gobby_comms::discord::DiscordAdapter;
 use gobby_comms::inbound::files::{AttachmentRoot, StoredInboundAttachment};
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::InboundSink;
@@ -57,7 +57,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::attachment_delivery::{
     AttachmentDelivery, DeliveryError, DeliveryParts, DeliverySend, Destination,
 };
-use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs};
+use gobby_daemon::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
@@ -408,8 +408,12 @@ impl InboundComms for Actions {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
+    ) -> InboundCall<'a, OperatorTarget> {
         unreachable!("no operator channel")
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
         unreachable!("no operator channel")
@@ -629,7 +633,7 @@ impl Rig {
         let inputs = NativeCommsInputs {
             pool: pool.clone(),
             machine_id: machine,
-            actions: Arc::new(Actions),
+            actions: CommsActions::Supplied(Arc::new(Actions)),
             adapters: Arc::new(OneAdapter(adapter.clone())),
             secrets: Arc::new(SecretStore::new(pool.clone(), home.clone())),
         };

@@ -36,6 +36,7 @@ from gobby.storage.embedding_generation_state import (
     EmbeddingGenerationState,
     managed_projection_targets,
 )
+from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.worktrees import LocalWorktreeManager
 from gobby.sync.memories import MemoryBackupManager
 
@@ -142,7 +143,6 @@ class MemoryServiceBundle:
 
 def _runner_project_write_fence(database: HubDatabase) -> ProjectWriteFence:
     from gobby.projects.write_fence import ProjectWriteFence
-    from gobby.storage.hub.postgres import PostgresHubDatabase
     from gobby.storage.projects import LocalProjectManager
 
     return ProjectWriteFence(

@@ -77,6 +77,30 @@ pub struct RunRequest {
     pub launcher: LauncherScope,
 }
 
+/// A refusal or failure before the execution starts.
+#[derive(Debug)]
+pub enum RunStartError {
+    Missing(String),
+    Disabled(String),
+    Definition { name: String, error: String },
+    Inputs(String),
+    Storage(DomainError),
+}
+
+impl fmt::Display for RunStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(name) => write!(f, "Pipeline '{name}' not found"),
+            Self::Disabled(name) => write!(f, "Pipeline '{name}' is disabled"),
+            Self::Definition { name, error } => write!(f, "Invalid pipeline '{name}': {error}"),
+            Self::Inputs(error) => f.write_str(error),
+            Self::Storage(error) => write!(f, "Failed to create execution record: {error}"),
+        }
+    }
+}
+
+type RunResult = Result<PipelineExecution, ExecError>;
+
 /// A resume of one failed execution.
 pub struct ResumeRequest {
     pub execution_id: Uuid,
@@ -206,6 +230,38 @@ impl RunControl {
 
     /// Starts a pipeline and answers at once with its execution id.
     pub async fn run(&self, request: RunRequest) -> Result<Value, DomainError> {
+        let name = request.name.clone();
+        match self.run_background(request).await {
+            Ok(id) => Ok(json!({
+                "success": true,
+                "status": "running",
+                "execution_id": id.to_string(),
+                "message": format!(
+                    "Pipeline '{name}' started. You will be notified when it completes."
+                ),
+            })),
+            Err(error) => Ok(refused(error.to_string())),
+        }
+    }
+
+    /// Starts a tracked execution and returns its ID before the steps finish.
+    pub async fn run_background(&self, request: RunRequest) -> Result<Uuid, RunStartError> {
+        self.launch(request, None).await
+    }
+
+    /// Waits for a tracked execution. Dropping the waiter leaves the execution running.
+    /// The outer result is admission and the inner result is execution.
+    pub async fn run_foreground(&self, request: RunRequest) -> Result<RunResult, RunStartError> {
+        let (reply, finished) = oneshot::channel();
+        let id = self.launch(request, Some(reply)).await?;
+        Ok(self.wait_for_run(id, finished).await)
+    }
+
+    async fn launch(
+        &self,
+        request: RunRequest,
+        reply: Option<oneshot::Sender<RunResult>>,
+    ) -> Result<Uuid, RunStartError> {
         let RunRequest {
             name,
             inputs,
@@ -214,17 +270,14 @@ impl RunControl {
             continuation_prompt,
             launcher,
         } = request;
-        let pipeline = match self.enabled(&name, project_id).await {
-            Ok(pipeline) => pipeline,
-            Err(reply) => return Ok(reply),
-        };
+        let pipeline = self.enabled(&name, project_id).await?;
         if let Some(refusal) = input_refusal(&pipeline, &inputs) {
-            return Ok(refused(refusal));
+            return Err(RunStartError::Inputs(refusal));
         }
-        let created = self
+        let execution = self
             .store
             .create_execution(CreateExecution {
-                pipeline_name: name.clone(),
+                pipeline_name: name,
                 inputs_json: Some(python_json(&Value::Object(inputs.clone()))),
                 session_id,
                 continuation_prompt,
@@ -232,30 +285,16 @@ impl RunControl {
                 project_id: Some(project_id),
                 ..CreateExecution::default()
             })
-            .await;
-        let execution = match created {
-            Ok(execution) => execution,
-            Err(error) => {
-                return Ok(refused(format!(
-                    "Failed to create execution record: {error}"
-                )));
-            }
-        };
+            .await
+            .map_err(RunStartError::Storage)?;
         // A cancel that came before this turn has settled the row, and the run then claims nothing.
         let _turn = self.turn(execution.id).await;
         self.store_subscription(execution.id, session_id).await;
         let mut request = ExecuteRequest::new(pipeline, inputs, project_id);
         request.session_id = session_id;
         request.launcher = launcher;
-        self.execute(execution.id, request);
-        Ok(json!({
-            "success": true,
-            "status": "running",
-            "execution_id": execution.id.to_string(),
-            "message": format!(
-                "Pipeline '{name}' started. You will be notified when it completes."
-            ),
-        }))
+        self.execute(execution.id, request, reply);
+        Ok(execution.id)
     }
 
     /// Resumes a failed execution from its failure point, on the definition it was launched with.
@@ -276,8 +315,8 @@ impl RunControl {
             )));
         }
         let name = execution.pipeline_name;
-        if let Err(reply) = self.enabled(&name, execution.project_id).await {
-            return Ok(reply);
+        if let Err(error) = self.enabled(&name, execution.project_id).await {
+            return Ok(refused(error.to_string()));
         }
         let Some(pipeline) = execution
             .definition_json
@@ -340,7 +379,7 @@ impl RunControl {
         let mut execute = ExecuteRequest::new(pipeline, inputs, execution.project_id);
         execute.session_id = request.session_id.or(execution.session_id);
         execute.launcher = request.launcher;
-        self.execute(id, execute);
+        self.execute(id, execute, None);
         Ok(json!({
             "success": true,
             "status": "resuming",
@@ -384,6 +423,10 @@ impl RunControl {
             });
             finished
         };
+        self.wait_for_run(id, finished).await
+    }
+
+    async fn wait_for_run(&self, id: Uuid, finished: oneshot::Receiver<RunResult>) -> RunResult {
         if let Ok(result) = finished.await {
             return result;
         }
@@ -559,25 +602,38 @@ impl RunControl {
     }
 
     /// The current definition of an enabled pipeline, or the refusal.
-    async fn enabled(&self, name: &str, project_id: Uuid) -> Result<Value, Value> {
+    async fn enabled(&self, name: &str, project_id: Uuid) -> Result<Value, RunStartError> {
         match self.loader.load_pipeline(name, project_id).await {
-            Err(error) => Err(refused(format!("Invalid pipeline '{name}': {error}"))),
-            Ok(None) => Err(refused(format!("Pipeline '{name}' not found"))),
+            Err(error) => Err(RunStartError::Definition {
+                name: name.to_owned(),
+                error,
+            }),
+            Ok(None) => Err(RunStartError::Missing(name.to_owned())),
             Ok(Some(pipeline)) if pipeline["enabled"] == false => {
-                Err(refused(format!("Pipeline '{name}' is disabled")))
+                Err(RunStartError::Disabled(name.to_owned()))
             }
             Ok(Some(pipeline)) => Ok(pipeline),
         }
     }
 
     /// Starts a stored execution, and records a failure the executor left open.
-    fn execute(&self, execution_id: Uuid, mut request: ExecuteRequest) {
+    fn execute(
+        &self,
+        execution_id: Uuid,
+        mut request: ExecuteRequest,
+        reply: Option<oneshot::Sender<RunResult>>,
+    ) {
         request.execution_id = Some(execution_id);
         let (executor, store) = (Arc::clone(&self.executor), Arc::clone(&self.store));
         self.start(execution_id, async move {
-            match executor.execute(request).await {
-                Ok(_) | Err(ExecError::ApprovalRequired(_)) => {}
-                Err(error) => fail_unfinished(&store, execution_id, &error.to_string()).await,
+            let result = executor.execute(request).await;
+            if let Err(error) = &result
+                && !matches!(error, ExecError::ApprovalRequired(_))
+            {
+                fail_unfinished(&store, execution_id, &error.to_string()).await;
+            }
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
             }
         });
     }

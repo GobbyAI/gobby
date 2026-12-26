@@ -84,7 +84,9 @@ pub(super) fn resolve_rule_events(
     if is_turn_start(event) {
         resolved.push(RuleTriggerEvent::TurnStart);
     }
-    if is_turn_end(event) {
+    // AGY emits AfterAgent after each model invocation and Stop on normal turn completion.
+    // Interrupt and session-exit paths without Stop do not run turn-end rules.
+    if is_turn_end(event) && event != HookEventType::AfterAgent {
         resolved.push(RuleTriggerEvent::TurnEnd);
     }
     if let Some(trigger) = RuleTriggerEvent::from_wire(event.as_str()) {

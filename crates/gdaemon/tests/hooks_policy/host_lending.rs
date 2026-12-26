@@ -83,6 +83,166 @@ fn rule_pass_lends_stop_analysis_to_the_stop_rule() -> Result<()> {
 }
 
 #[test]
+fn agy_post_invocation_binds_clean_stop_facts() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    seed_empty_session_variables(&hub)?;
+    let project = Path::new(&hub.project_dir).canonicalize()?;
+    let root = hub.home.canonicalize()?;
+    let transcript_dir = root.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&transcript_dir)?;
+    let transcript = transcript_dir.join("transcript_full.jsonl");
+    let at = chrono::Utc::now().to_rfc3339();
+    let entries = [
+        json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": &at,
+               "step_index": 0, "content": "Validate the fixture"}),
+        json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": &at,
+               "step_index": 1, "tool_calls": [{"name": "write_to_file", "args": {"path": "blocked"}}]}),
+        json!({"source": "MODEL", "type": "TOOL_RESULT", "created_at": &at,
+               "step_index": 2, "status": "ERROR", "content": "The fixture write was denied"}),
+        json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": &at,
+               "step_index": 3, "tool_calls": [{"name": "run_command", "args": {"command": "cargo test"}}]}),
+        json!({"source": "MODEL", "type": "TOOL_RESULT", "created_at": &at,
+               "step_index": 4, "status": "ERROR", "content": "The command exited with code 1."}),
+    ];
+    let lines: Vec<_> = entries.iter().map(Value::to_string).collect();
+    std::fs::write(&transcript, lines.join("\n") + "\n")?;
+    let mut conn = connect_readwrite_without_grant(hub.database.url())?;
+    conn.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[&uuid(HUB)?, &uuid(PROJECT)?, &project.to_str()],
+    )?;
+    conn.execute(
+        "UPDATE sessions SET transcript_path = $1 WHERE id = $2",
+        &[&transcript.to_str(), &uuid(SESSION)?],
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-model-boundary-defaults",
+        10,
+        json!({"event": "after_agent",
+            "when": "found_work_shirk == False and found_work_shirk_confirmed == False \
+                     and terminal_validation_failure == False \
+                     and not terminal_validation_failure_commands and unclaimed_found_work == False",
+            "effects": [{"type": "set_variable", "variable": "fixture_clean_boundary", "value": true}],
+        }),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-model-boundary-block",
+        20,
+        json!({"event": "after_agent", "when": "found_work_shirk or terminal_validation_failure",
+            "effects": [{"type": "block", "reason": "Fixture stop analysis found a failure"}],
+        }),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-stop-validation-block",
+        30,
+        json!({"event": "stop",
+            "when": "terminal_validation_failure and terminal_validation_failure_commands == ['cargo test']",
+            "effects": [{"type": "block", "reason": "Fixture cargo test failed"}],
+        }),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            hub_paths: Some(HubPathFacts {
+                home: root.clone(),
+                gobby_home: root.clone(),
+                claude_config_home: root.join(".claude"),
+                temp_dir: root.clone(),
+                cwd: root,
+                environment: HostEnvironment::new([]),
+            }),
+            ..seams(&hub)
+        },
+    );
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let delivery = super::fifo_delivery(&hub, "agy", "PostInvocation", SESSION);
+    let outcome = run(&port, &delivery)?
+        .map_err(|error| anyhow!("the AGY model boundary policy was unavailable: {error:?}"))?;
+    assert!(outcome.response.get("terminationBehavior").is_none());
+    let variables = session_variables(&hub)?;
+    assert_eq!(
+        variables.get("fixture_clean_boundary"),
+        Some(&json!(true)),
+        "the AGY PostInvocation rule can read all clean boundary facts",
+    );
+    assert!(!variables.contains_key("_found_work_analysis_cache_key"));
+    let stop = super::fifo_delivery(&hub, "agy", "Stop", SESSION);
+    let outcome = run(&port, &stop)?
+        .map_err(|error| anyhow!("the AGY Stop policy was unavailable: {error:?}"))?;
+    assert_eq!(outcome.response.get("decision"), Some(&json!("continue")));
+    assert_eq!(
+        outcome.response.get("reason"),
+        Some(&json!(
+            "Rule enforced by Gobby: [fixture-stop-validation-block]\nFixture cargo test failed"
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_runs_turn_end_rules_at_stop_only() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    seed_empty_session_variables(&hub)?;
+    seed_rule(
+        &hub,
+        "fixture-generic-turn-end",
+        10,
+        json!({"event": "turn_end",
+            "effects": [{"type": "set_variable", "variable": "fixture_turn_end", "value": true}],
+        }),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-explicit-model-boundary",
+        20,
+        json!({"event": "after_agent",
+            "effects": [{"type": "block", "reason": "Fixture explicit model boundary block"}],
+        }),
+    )?;
+    let policy = seams(&hub);
+    let tools = policy.inline_tools.clone();
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, policy);
+    let port = adapter_execution(super::context_with_receipts(&hub, passes.hook, &tools)?);
+    let boundary = Delivery::claude(
+        "PostInvocation",
+        EpochScope::Local,
+        json!({"conversationId": EXTERNAL, "workspacePaths": [hub.project_dir],
+               "machine_id": HUB, "executionNum": 1}),
+    )
+    .source("agy")
+    .header(SESSION)
+    .envelope(super::AGY_ENVELOPE);
+    let outcome = run(&port, &boundary)?
+        .map_err(|error| anyhow!("the AGY model boundary policy was unavailable: {error:?}"))?;
+    assert!(
+        !session_variables(&hub)?.contains_key("fixture_turn_end"),
+        "the turn_end rule must wait for AGY Stop",
+    );
+    assert_eq!(
+        outcome.response.get("terminationBehavior"),
+        Some(&json!("force_continue")),
+        "an explicit after_agent block can still continue AGY",
+    );
+    let stop = super::fifo_delivery(&hub, "agy", "Stop", SESSION)
+        .envelope("n-1767225600000-fixture-agy-stop");
+    run(&port, &stop)?
+        .map_err(|error| anyhow!("the AGY Stop policy was unavailable: {error:?}"))?;
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_turn_end"),
+        Some(&json!(true))
+    );
+    Ok(())
+}
+
+#[test]
 fn rule_pass_lends_the_hub_scratch_root_to_a_path_condition() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;

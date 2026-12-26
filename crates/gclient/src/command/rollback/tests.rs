@@ -307,10 +307,6 @@ fn unported_commands_refuse_until_their_pair_lands() {
         rollback(bin.path(), &["restore", "1"]),
         failed(1, "Error: gobby rollback restore is not ported yet.\n"),
     );
-    assert_eq!(
-        rollback(bin.path(), &["hold", "clear"]),
-        failed(1, "Error: gobby rollback hold clear is not ported yet.\n"),
-    );
 }
 
 #[test]

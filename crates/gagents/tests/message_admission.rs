@@ -315,7 +315,11 @@ impl SendFacts for FixtureFacts {
         Box::pin(async move { Ok(self.resolution.clone()) })
     }
 
-    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
+    fn seats<'a>(
+        &'a self,
+        _: Uuid,
+        ids: &'a [Uuid],
+    ) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
         Box::pin(async move {
             Ok(self
                 .seats
@@ -1017,8 +1021,12 @@ impl SendFacts for DurableFacts {
         Box::pin(async move { Ok(self.resolution.clone()) })
     }
 
-    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
-        Box::pin(durable_seats(&self.pool, &FixtureDefinitions, ids))
+    fn seats<'a>(
+        &'a self,
+        sender: Uuid,
+        ids: &'a [Uuid],
+    ) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
+        Box::pin(durable_seats(&self.pool, &FixtureDefinitions, sender, ids))
     }
 }
 
@@ -1111,7 +1119,7 @@ async fn durable_seats_match_python() -> Result<()> {
     expected.sort_by_key(|seat| seat.session_id);
     let mut ids: Vec<Uuid> = expected.iter().map(|seat| seat.session_id).collect();
     ids.push(Uuid::new_v4());
-    let mut seats = durable_seats(&fixture.pool, &FixtureDefinitions, &ids).await?;
+    let mut seats = durable_seats(&fixture.pool, &FixtureDefinitions, roled, &ids).await?;
     seats.sort_by_key(|seat| seat.session_id);
     assert_eq!(seats, expected, "a session with no row is omitted");
     Ok(())

@@ -1,7 +1,7 @@
-use super::{
-    ExportError, ExportName, PosixHomeInputs, WindowsHomeInputs, posix_gobby_home,
-    windows_gobby_home, windows_stem_refused,
-};
+use crate::HomeUnresolved;
+use crate::home::{PosixHomeInputs, WindowsHomeInputs, posix_gobby_home, windows_gobby_home};
+
+use super::{ExportError, ExportName, windows_stem_refused};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
@@ -141,7 +141,7 @@ fn python_gobby_home_matches_configured_default_and_tilde() {
             .map(|path| String::from_utf8_lossy(&path).into_owned())
             .map_err(|error| error.to_string())
     };
-    let unresolved = Err(ExportError::HomeUnresolved.to_string());
+    let unresolved = Err(HomeUnresolved.to_string());
     let posix_cases = vec![
         (posix(None, &with_home), Ok("/home/me/.gobby".to_owned())),
         (
@@ -189,7 +189,7 @@ fn python_gobby_home_matches_configured_default_and_tilde() {
 /// `USERPROFILE`, else `HOMEDRIVE` and `HOMEPATH`, with `USERNAME` for a named account.
 #[test]
 fn python_gobby_home_matches_windows_inputs() {
-    let unresolved = Err(ExportError::HomeUnresolved.to_string());
+    let unresolved = Err(HomeUnresolved.to_string());
     let profile = wide(r"C:\Users\me");
     let me = wide("me");
     let you = wide("you");
@@ -273,6 +273,25 @@ fn python_gobby_home_matches_windows_inputs() {
     ];
     let (windows_got, windows_want): (Vec<_>, Vec<_>) = windows_cases.into_iter().unzip();
     assert_eq!(windows_got, windows_want);
+}
+
+#[test]
+fn python_gobby_home_preserves_the_windows_drive_root_for_named_tilde() {
+    let profile = wide(r"C:\Josh");
+    let username = wide("Josh");
+    let inputs = WindowsHomeInputs {
+        userprofile: Some(&profile),
+        username: Some(&username),
+        ..WindowsHomeInputs::default()
+    };
+
+    assert_eq!(
+        [
+            windows_gobby_home(Some(&wide("~Other")), &inputs).unwrap(),
+            windows_gobby_home(Some(&wide(r"~Other\data")), &inputs).unwrap(),
+        ],
+        [wide(r"C:\Other"), wide(r"C:\Other\data")],
+    );
 }
 
 /// The platform resolver keeps a configured path that has no tilde, without reading any home

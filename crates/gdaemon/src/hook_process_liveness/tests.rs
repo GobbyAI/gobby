@@ -38,6 +38,14 @@ impl ProcessTable for Unreadable {
     fn own_uid(&self) -> u32 {
         u32::MAX
     }
+
+    fn effective_uid(&self, _pid: u32) -> Option<u32> {
+        None
+    }
+
+    fn own_euid(&self) -> u32 {
+        u32::MAX
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

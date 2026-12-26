@@ -1,0 +1,427 @@
+//! Read and publish plan files beneath a held, metadata-guarded checkout.
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::path::{Component, Path, PathBuf};
+
+use gobby_core::checkout_paths::{PathError, Target};
+use gobby_core::git_checkout::CheckoutIdentity;
+use gobby_core::held_directory;
+use gobby_core::project_metadata::{self, MAX_LOCK_WAIT, MetadataGuard, MetadataRefusal};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
+use rustix::io::Errno;
+
+const PLAN_FOLDER: &str = ".gobby/plans";
+pub const MAX_PLAN_BYTES: u64 = 8 * 1024 * 1024;
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+#[derive(Debug, thiserror::Error)]
+pub enum FileError {
+    #[error("Plan file is outside the project plan folder")]
+    Outside,
+    #[error("Plan file path contains a symlink")]
+    Symlink,
+    #[error("plan file not found: {0}")]
+    Missing(PathBuf),
+    #[error("Plan file exceeds the configured byte limit")]
+    Limit,
+    #[error("plan or coverage file changed before publication")]
+    Changed,
+    #[error("archive destination already exists: {0}")]
+    ArchiveExists(PathBuf),
+    #[error("coverage manifest path collides with another spelling")]
+    CaseCollision,
+    #[error("project metadata refused: {0:?}")]
+    Metadata(MetadataRefusal),
+    #[error("the registered project metadata does not own this checkout")]
+    WrongProject,
+    #[error("could not access the project plan folder: {0}")]
+    Io(#[from] io::Error),
+}
+
+pub struct PlanFolder {
+    root: PathBuf,
+    checkout: File,
+    plans: OwnedFd,
+    metadata: MetadataGuard,
+}
+
+impl PlanFolder {
+    /// Hold the project's metadata guard and open its plan folder without following links.
+    pub fn open(root: PathBuf, project_id: &str) -> Result<Self, FileError> {
+        let checkout = held_directory::open(&root)?;
+        let root = root.canonicalize()?;
+        if !held_directory::still_names(&root, &checkout) {
+            return Err(FileError::Changed);
+        }
+        let held = OwnedFd::from(checkout.try_clone()?);
+        let metadata = project_metadata::lock_in(&checkout, &root, MAX_LOCK_WAIT)
+            .map_err(FileError::Metadata)?;
+        let marker = metadata
+            .read_bounded(MAX_PLAN_BYTES)
+            .map_err(FileError::Metadata)?;
+        if !marker.as_ref().is_some_and(|object| {
+            object
+                .get("id")
+                .or_else(|| object.get("project_id"))
+                .and_then(serde_json::Value::as_str)
+                == Some(project_id)
+        }) {
+            return Err(FileError::WrongProject);
+        }
+        let plans = Target::below(&held, Path::new(PLAN_FOLDER))
+            .and_then(Target::directory)
+            .map_err(|error| path_error(error, &root.join(PLAN_FOLDER)))?;
+        Ok(Self {
+            root,
+            checkout,
+            plans,
+            metadata,
+        })
+    }
+
+    pub fn relative(&self, input: &Path) -> Result<PathBuf, FileError> {
+        let full = self.root.join(input);
+        let tail = full
+            .strip_prefix(self.root.join(PLAN_FOLDER))
+            .map_err(|_| FileError::Outside)?;
+        if tail.as_os_str().is_empty()
+            || tail
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(FileError::Outside);
+        }
+        Ok(tail.to_owned())
+    }
+
+    pub fn absolute(&self, relative: &Path) -> PathBuf {
+        self.root.join(Self::stored_path(relative))
+    }
+
+    pub fn stored_path(relative: &Path) -> PathBuf {
+        Path::new(PLAN_FOLDER).join(relative)
+    }
+
+    /// Git identity from the same checkout descriptor as the metadata and plan file reads.
+    pub fn checkout_identity(&self) -> Option<CheckoutIdentity> {
+        self.verify_folder().ok()?;
+        CheckoutIdentity::observe(&self.root, &self.checkout)
+            .ok()
+            .filter(CheckoutIdentity::is_current)
+    }
+
+    pub fn read(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
+        self.verify_folder()?;
+        let file = Target::below(&self.plans, relative)
+            .and_then(Target::open_file)
+            .map_err(|error| path_error(error, &self.absolute(relative)))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_PLAN_BYTES {
+            return Err(FileError::Limit);
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn optional(&self, path: &Path) -> Result<Option<Vec<u8>>, FileError> {
+        match self.read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(FileError::Missing(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn verify_source(&self, path: &Path, expected: &[u8]) -> Result<(), FileError> {
+        if self.optional(path)?.as_deref() != Some(expected) {
+            return Err(FileError::Changed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refuse_case_aliases(&self, path: &Path) -> Result<(), FileError> {
+        let mut directory = self.plans.try_clone()?;
+        let mut components = path.components().peekable();
+        while let Some(Component::Normal(part)) = components.next() {
+            let spelling = part.to_string_lossy();
+            for entry in fs::Dir::read_from(&directory).map_err(io::Error::from)? {
+                let entry = entry.map_err(io::Error::from)?;
+                let name = entry.file_name().to_string_lossy();
+                if name != spelling && name.eq_ignore_ascii_case(&spelling) {
+                    return Err(FileError::CaseCollision);
+                }
+            }
+            if components.peek().is_none() {
+                break;
+            }
+            directory = match fs::openat(&directory, part, DIR_FLAGS, Mode::empty()) {
+                Ok(child) => child,
+                Err(Errno::NOENT) => return Ok(()),
+                Err(error) => {
+                    return Err(path_error(PathError::Unopened(error), &self.absolute(path)));
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// Place an exclusive archive link while keeping the registered source readable until commit.
+    /// An identical pair of links can be left by an interrupted attempt and reused on retry.
+    pub fn stage_archive(
+        &self,
+        source: &Path,
+        completed: &Path,
+        bytes: &[u8],
+    ) -> Result<ArchiveMove, FileError> {
+        self.verify_source(source, bytes)?;
+        let (from, name) = self.parent(source, false)?;
+        let (to, destination) = self.parent(completed, true)?;
+        self.verify_source(source, bytes)?;
+        let original =
+            fs::statat(&from, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        if fs::FileType::from_raw_mode(original.st_mode) != fs::FileType::RegularFile {
+            return Err(FileError::Changed);
+        }
+        match fs::linkat(&from, &name, &to, &destination, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => {
+                let existing = fs::statat(&to, &destination, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(io::Error::from)?;
+                if !same_file(&existing, &original) {
+                    return Err(FileError::ArchiveExists(self.absolute(completed)));
+                }
+            }
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        let archive = ArchiveMove {
+            from,
+            name,
+            to,
+            destination,
+            original,
+        };
+        archive.verify()?;
+        Ok(archive)
+    }
+
+    /// Settle a committed archive that still has its source link after an interrupted cleanup.
+    pub fn finish_archive(&self, completed: &Path) -> Result<(), FileError> {
+        let source = completed
+            .strip_prefix("completed")
+            .map_err(|_| FileError::Outside)?;
+        if source.as_os_str().is_empty() {
+            return Err(FileError::Outside);
+        }
+        let (from, name) = match self.parent(source, false) {
+            Ok(opened) => opened,
+            Err(FileError::Missing(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let original = match fs::statat(&from, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        let (to, destination) = self.parent(completed, false)?;
+        let current =
+            fs::statat(&to, &destination, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        if !same_file(&original, &current) {
+            return Err(FileError::ArchiveExists(self.absolute(completed)));
+        }
+        let archive = ArchiveMove {
+            from,
+            name,
+            to,
+            destination,
+            original,
+        };
+        archive.finish()?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_coverage(&self, path: &Path, previous: &[u8]) -> Result<(), FileError> {
+        let (parent, name) = self.parent(path, false)?;
+        self.verify_source(path, previous)?;
+        fs::unlinkat(&parent, &name, AtFlags::empty()).map_err(io::Error::from)?;
+        Ok(())
+    }
+
+    /// Atomically replace a plan, preserving ordinary permission bits, after rechecking its bytes.
+    pub fn replace_plan(
+        &self,
+        path: &Path,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> Result<(), FileError> {
+        self.verify_source(path, expected)?;
+        let (parent, name) = self.parent(path, false)?;
+        let stat =
+            fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        Self::stage(
+            &parent,
+            &name,
+            replacement,
+            Mode::from_raw_mode(stat.st_mode & 0o777),
+            true,
+            || self.verify_source(path, expected),
+        )
+    }
+
+    pub(crate) fn publish_coverage(
+        &self,
+        path: &Path,
+        previous: Option<&[u8]>,
+        bytes: &[u8],
+        plan: &Path,
+        plan_bytes: &[u8],
+    ) -> Result<(), FileError> {
+        self.verify_source(plan, plan_bytes)?;
+        let (parent, name) = self.parent(path, true)?;
+        Self::stage(
+            &parent,
+            &name,
+            bytes,
+            Mode::from_raw_mode(0o600),
+            previous.is_some(),
+            || {
+                self.verify_source(plan, plan_bytes)?;
+                if self.optional(path)?.as_deref() != previous {
+                    return Err(FileError::Changed);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn stage(
+        parent: &OwnedFd,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+        mode: Mode,
+        replace: bool,
+        verify: impl FnOnce() -> Result<(), FileError>,
+    ) -> Result<(), FileError> {
+        let stage = format!(".plan-{}.tmp", uuid::Uuid::new_v4());
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut file = File::from(
+            fs::openat(parent, stage.as_str(), flags, Mode::from_raw_mode(0o600))
+                .map_err(io::Error::from)?,
+        );
+        let result = (|| {
+            file.write_all(bytes)?;
+            fs::fchmod(&file, mode).map_err(io::Error::from)?;
+            file.sync_all()?;
+            verify()?;
+            if replace {
+                fs::renameat(parent, stage.as_str(), parent, name).map_err(io::Error::from)?;
+            } else {
+                fs::renameat_with(parent, stage.as_str(), parent, name, RenameFlags::NOREPLACE)
+                    .map_err(io::Error::from)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::unlinkat(parent, stage.as_str(), AtFlags::empty());
+        }
+        result
+    }
+
+    fn parent(&self, path: &Path, create: bool) -> Result<(OwnedFd, OsString), FileError> {
+        self.verify_folder()?;
+        let mut directory = self.plans.try_clone()?;
+        let parent = path.parent().ok_or(FileError::Outside)?;
+        for part in parent.components() {
+            let Component::Normal(part) = part else {
+                return Err(FileError::Outside);
+            };
+            if create {
+                match fs::mkdirat(&directory, part, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(io::Error::from(error).into()),
+                }
+            }
+            directory = fs::openat(&directory, part, DIR_FLAGS, Mode::empty())
+                .map_err(|error| path_error(PathError::Unopened(error), &self.absolute(path)))?;
+        }
+        let name = path.file_name().ok_or(FileError::Outside)?.to_owned();
+        Ok((directory, name))
+    }
+
+    fn verify_folder(&self) -> Result<(), FileError> {
+        let checkout = held_directory::still_names(&self.root, &self.checkout);
+        let metadata = self
+            .metadata
+            .is_current_in(&self.checkout)
+            .map_err(FileError::Metadata)?;
+        let root = OwnedFd::from(self.checkout.try_clone()?);
+        let current = Target::below(&root, Path::new(PLAN_FOLDER))
+            .and_then(Target::directory)
+            .map_err(|error| path_error(error, &self.root.join(PLAN_FOLDER)))?;
+        let current = fs::fstat(&current).map_err(io::Error::from)?;
+        let held = fs::fstat(&self.plans).map_err(io::Error::from)?;
+        if !checkout || !metadata || current.st_ino != held.st_ino || current.st_dev != held.st_dev
+        {
+            return Err(FileError::Changed);
+        }
+        Ok(())
+    }
+}
+
+fn path_error(error: PathError, path: &Path) -> FileError {
+    match error {
+        PathError::Outside | PathError::Unopened(Errno::LOOP) => FileError::Symlink,
+        PathError::Missing | PathError::Unopened(Errno::NOENT) => {
+            FileError::Missing(path.to_owned())
+        }
+        PathError::Denied => FileError::Io(io::ErrorKind::PermissionDenied.into()),
+        PathError::Unopened(error) => FileError::Io(error.into()),
+    }
+}
+
+pub struct ArchiveMove {
+    from: OwnedFd,
+    name: OsString,
+    to: OwnedFd,
+    destination: OsString,
+    original: fs::Stat,
+}
+
+impl ArchiveMove {
+    fn verify(&self) -> Result<(), FileError> {
+        let source = fs::statat(&self.from, &self.name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)?;
+        let destination = fs::statat(&self.to, &self.destination, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)?;
+        if !same_file(&source, &self.original) || !same_file(&destination, &self.original) {
+            return Err(FileError::Changed);
+        }
+        Ok(())
+    }
+
+    /// After rollback the source is still present. Remove only the link staged by the archive.
+    pub fn rollback(self) -> Result<(), FileError> {
+        self.verify()?;
+        fs::unlinkat(&self.to, &self.destination, AtFlags::empty()).map_err(io::Error::from)?;
+        Ok(())
+    }
+
+    /// After commit the destination owns the content. Remove the old source link.
+    pub fn finish(self) -> Result<(), FileError> {
+        self.verify()?;
+        fs::unlinkat(&self.from, &self.name, AtFlags::empty()).map_err(io::Error::from)?;
+        Ok(())
+    }
+}
+
+fn same_file(left: &fs::Stat, right: &fs::Stat) -> bool {
+    fs::FileType::from_raw_mode(left.st_mode) == fs::FileType::RegularFile
+        && fs::FileType::from_raw_mode(right.st_mode) == fs::FileType::RegularFile
+        && left.st_dev == right.st_dev
+        && left.st_ino == right.st_ino
+}

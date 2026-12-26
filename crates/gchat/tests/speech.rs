@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_chat::speech::ChatSpeech;
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{
     AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
     PersonaDelivery, WorktreeSelector,
@@ -135,27 +136,35 @@ struct FakeHost {
 }
 
 impl TurnHost for FakeHost {
-    fn resolve(&self, conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        Some(TurnIdentity {
-            conversation_id: conversation.into(),
-            project_id: PROJECT.into(),
-            session_id: SESSION.into(),
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move {
+            Ok(Some(TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: PROJECT.into(),
+                session_id: SESSION.into(),
+            }))
         })
     }
 
-    fn prepare(&self, _request: &TurnRequest) -> Result<TurnSession, String> {
-        Ok(TurnSession {
-            config: LiveConfig {
-                mode: ChatMode::Plan,
-                provider: Some("claude".into()),
-                ..LiveConfig::default()
-            },
-            message_id: MESSAGE_ID.into(),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode: ChatMode::Plan,
+                    provider: Some("claude".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: MESSAGE_ID.into(),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -163,14 +172,14 @@ impl TurnHost for FakeHost {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             let chunks: &[&str] = match request.content.as_str() {
                 "block" => {
                     output
                         .chunk(chunk("unfinished"))
                         .await
-                        .map_err(|_| "output closed".to_owned())?;
+                        .map_err(|_| TurnStreamError::OutputClosed)?;
                     self.started.notify_one();
                     std::future::pending::<()>().await;
                     &[]
@@ -179,8 +188,8 @@ impl TurnHost for FakeHost {
                     output
                         .chunk(chunk("partial"))
                         .await
-                        .map_err(|_| "output closed".to_owned())?;
-                    return Err("fixture failure".into());
+                        .map_err(|_| TurnStreamError::OutputClosed)?;
+                    return Err(TurnStreamError::Internal);
                 }
                 "blank" => &["  ", "\n"],
                 _ => &["hello ", "world"],
@@ -189,18 +198,24 @@ impl TurnHost for FakeHost {
                 output
                     .chunk(chunk(text))
                     .await
-                    .map_err(|_| "output closed".to_owned())?;
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
             }
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk-session".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
 
-    fn end(&self, _target: &TurnIdentity, _reason: TurnEnd) -> Result<(), String> {
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -403,6 +418,10 @@ async fn blank_failed_or_stopped_turn_speaks_nothing() {
         .log
         .wait_for(|frame| frame["type"] == "error" && frame["request_id"] == "fail")
         .await;
+    assert!(fixture.log.entries().iter().any(|entry| {
+        matches!(entry, Entry::Frame(frame) if frame["request_id"] == "fail"
+            && frame["type"] == "error" && frame["message"] == "Chat provider unavailable")
+    }));
     start_blocked(&fixture, &owner, "stopped").await;
     dispatch(
         &fixture.runtime,

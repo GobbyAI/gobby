@@ -73,6 +73,7 @@ async fn r44d_no_worker_python_segment_still_runs_a_later_own_scope_native() {
         spec,
         mode,
         native_stop,
+        authority: None,
         generation: None,
         due: None,
     };

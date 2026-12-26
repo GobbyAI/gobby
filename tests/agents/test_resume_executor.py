@@ -1362,18 +1362,29 @@ async def test_resume_vllm_endpoint_reports_unresolved_secret(
     assert runner._test_runtime.create_calls == 0
 
 
+@pytest.mark.parametrize(
+    ("execution_mode", "cli_mode", "prompt_flag"),
+    [
+        ("interactive", "terminal", "--prompt-interactive"),
+        ("one_shot", "agent", "--print"),
+        (None, "agent", "--print"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_agy_resume_uses_conversation_and_add_dir(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_agy_resume_uses_conversation_and_preserves_terminal_lifetime(
+    monkeypatch: pytest.MonkeyPatch, execution_mode: str | None, cli_mode: str, prompt_flag: str
 ) -> None:
+    from gobby.agents.provider_capabilities import agent_run_is_headless
+
     metadata = _resume_metadata()
-    metadata["provider"] = "agy"
-    metadata["auto_approve"] = True
+    metadata.update(provider="agy", auto_approve=True)
+    if execution_mode is not None:
+        metadata.update(execution_mode=execution_mode, provider_cli_mode=cli_mode)
     runner = _runner()
     spawner = MagicMock()
     spawner.spawn.return_value = _spawn_result()
     finalize = AsyncMock()
-    _patch_common(monkeypatch, spawner=spawner, finalize=finalize)
+    prepare = _patch_common(monkeypatch, spawner=spawner, finalize=finalize)
     record = SimpleNamespace(
         supported=True,
         reason="Antigravity 1.1.18 meets required version 1.1.18.",
@@ -1405,6 +1416,13 @@ async def test_agy_resume_uses_conversation_and_add_dir(
     assert command[add_dir_at : add_dir_at + 2] == ["--add-dir", "/repo"]
     assert "--dangerously-skip-permissions" in command
     assert "--mode" not in command
+    prompt_at = command.index(prompt_flag)
+    assert command[prompt_at : prompt_at + 2] == [prompt_flag, "Continue"]
+    successor = prepare.call_args.kwargs["resume_metadata_json"]
+    assert successor["provider_cli_mode"] == cli_mode
+    assert agent_run_is_headless(
+        SimpleNamespace(provider="agy", resume_metadata_json=successor)
+    ) == (execution_mode != "interactive")
     assert result.error != "resume_unsupported_provider:agy"
 
 

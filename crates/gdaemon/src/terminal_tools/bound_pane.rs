@@ -171,11 +171,7 @@ fn send_wake_refuses_a_seat_whose_only_pane_is_the_stored_context() -> Result<()
         "send_wake",
         json!({"session_id": TARGET}),
         State::Sessions,
-        [
-            Answer::Reply(json!({"_type": "RecipientPolicy", "withheld": []})),
-            Answer::Reply(Value::Null),
-            Answer::Reply(json!({"_type": "Delivered"})),
-        ],
+        [],
         &unbound_seat(),
         |_| {},
     )?
@@ -193,7 +189,7 @@ fn send_wake_refuses_a_seat_whose_only_pane_is_the_stored_context() -> Result<()
         fields.remove("idempotency_key");
     }
     assert_eq!(response, expected);
-    assert_eq!(result.ops(), ["recipient_policy"]);
+    assert!(result.ops().is_empty());
     Ok(())
 }
 

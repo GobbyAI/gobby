@@ -8,6 +8,7 @@ mod terminal_ws;
 
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
+use crate::hook_inbox_drain::{HookRecoveryPool, HookRecoveryPoolBinding};
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::stop::budget::T4_SERVICES;
 use crate::nodes::NativeRoutes;
@@ -37,6 +38,7 @@ pub(crate) struct ActiveServices {
     bm25_repair: Option<JoinHandle<()>>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
     terminal_ws: Option<Arc<TerminalHandle>>,
+    recovery_pool: Option<HookRecoveryPoolBinding>,
     /// The families this lease activated, deactivated at stop.
     activated: Vec<ActivationEntry<FrontDoorState>>,
 }
@@ -70,10 +72,12 @@ impl ActiveServices {
             bm25_repair: None,
             terminals: None,
             terminal_ws: None,
+            recovery_pool: None,
             activated: Vec::new(),
         };
         let terminal_ws = serves_terminal_ws(families, mode);
         let mut host = None;
+        let mut recovery_pool = None;
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
             let share = crate::native_pools::lease_pool_share(families.ctx.budget());
@@ -102,8 +106,10 @@ impl ActiveServices {
                     .await?
                     .map(HostAttach::new);
             }
+            let active = Arc::new(pools.active);
+            recovery_pool = Some(Arc::clone(&active));
             services.retention = Some(tokio::spawn(crate::retention::run(
-                pools.active,
+                active,
                 uuid::Uuid::parse_str(&machine)?,
                 retention_shutdown,
             )));
@@ -139,6 +145,11 @@ impl ActiveServices {
             fence.as_ref(),
         );
         run_after_admission(&families.ctx, fence).await;
+        if let (Some(slot), Some(pool)) =
+            (families.ctx.extension::<HookRecoveryPool>(), recovery_pool)
+        {
+            services.recovery_pool = Some(slot.bind(pool));
+        }
         Ok(services)
     }
 
@@ -155,11 +166,12 @@ impl ActiveServices {
     /// [`Self::stop`] with `sockets` run once the families have deactivated and before the
     /// terminal host stops. It resolves to the end that cuts the steps after it.
     async fn stop_around(
-        self,
+        mut self,
         drain: bool,
         wait: TeardownWait,
         sockets: impl Future<Output = TeardownWait>,
     ) -> Result<()> {
+        drop(self.recovery_pool.take());
         let mode = if drain {
             StopMode::Drain
         } else {
@@ -562,6 +574,7 @@ pub(crate) mod tests {
             bm25_repair: None,
             terminals,
             terminal_ws: None,
+            recovery_pool: None,
             activated: Vec::new(),
         }
     }

@@ -122,7 +122,11 @@ impl ToolFamily for PipelineDefinitionTools {
                 true,
             ),
         ];
-        ToolServer::new("gobby-workflows", "Workflow definition tools", tools)
+        ToolServer::new(
+            "gobby-workflows",
+            gobby_templates::mcp::WORKFLOWS_SERVER_DESCRIPTION,
+            tools,
+        )
     }
 }
 

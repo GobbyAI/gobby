@@ -14,6 +14,8 @@ use tokio::time::{Instant, sleep};
 
 use super::*;
 
+mod native_schedule;
+
 const GENERATION: u64 = 7;
 const MS: Duration = Duration::from_millis(1);
 const SECOND: Duration = Duration::from_secs(1);
