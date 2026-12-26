@@ -105,15 +105,25 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
 
 #[tokio::test]
 async fn approved_mcp_call_reports_its_result_under_the_item_id() {
-    approved_mcp_fixture(false).await;
+    let frames = approved_mcp_fixture(false).await;
+    assert!(frames.iter().any(|frame| frame["done"] == true));
 }
 
 #[tokio::test]
 async fn second_equal_mcp_call_cannot_reuse_an_approval() {
-    approved_mcp_fixture(true).await;
+    let frames = approved_mcp_fixture(true).await;
+    assert!(frames.iter().all(|frame| frame["done"] != true));
+    assert!(frames.iter().any(|frame| {
+        frame["tool_call_id"] == "mcp-item-2" && frame.to_string().contains("may have run")
+    }));
+    assert!(
+        !frames.iter().any(|frame| {
+            frame["tool_call_id"] == "mcp-item-2" && frame["status"] == "completed"
+        })
+    );
 }
 
-async fn approved_mcp_fixture(repeat: bool) {
+async fn approved_mcp_fixture(repeat: bool) -> Vec<Value> {
     let approval = r#"approval 40 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","serverName":"fixture-ask","mode":"form","requestedSchema":{"type":"object","properties":{}},"message":"Allow Codex to run tool \"lookup\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":{"key":"sample"}}}'"#;
     let item = r#"event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"mcp-item-1","type":"mcpToolCall","server":"fixture-ask","tool":"lookup","arguments":{"key":"sample"},"status":"inProgress"}}'
 event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"mcp-item-1","type":"mcpToolCall","server":"fixture-ask","tool":"lookup","arguments":{"key":"sample"},"status":"completed","result":{"value":"fixture-result"}}}'"#;
@@ -134,7 +144,7 @@ event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"m
     }
     finished(turn).await;
     assert_eq!(response(&fixture.wire(), 40)["result"]["action"], "accept");
-    let frames = fixture.output.frames.lock().unwrap();
+    let frames = std::mem::take(&mut *fixture.output.frames.lock().unwrap());
     let tool_frames: Vec<_> = frames
         .iter()
         .filter(|frame| frame["type"] == "tool_status" && frame["tool_call_id"] == "mcp-item-1")
@@ -143,15 +153,7 @@ event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"m
     assert_eq!(tool_frames[0]["status"], "calling");
     assert_eq!(tool_frames[1]["status"], "completed");
     assert!(tool_frames[1].to_string().contains("fixture-result"));
-    assert_eq!(frames.iter().any(|frame| frame["done"] == true), !repeat);
-    if repeat {
-        assert!(frames.iter().any(|frame| {
-            frame["tool_call_id"] == "mcp-item-2" && frame.to_string().contains("may have run")
-        }));
-        assert!(!frames.iter().any(|frame| {
-            frame["tool_call_id"] == "mcp-item-2" && frame["status"] == "completed"
-        }));
-    }
+    frames
 }
 
 #[tokio::test]
