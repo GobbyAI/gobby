@@ -575,6 +575,15 @@ impl TurnHooks {
         }
     }
 
+    /// Read the effective mode for a running turn with a settled mode.
+    pub(crate) fn settled_mode(&self) -> Result<ChatMode, ToolRefusal> {
+        let Some((mode, false)) = self.mode() else {
+            return Err(ToolRefusal::Stopped);
+        };
+        self.running()?;
+        Ok(mode)
+    }
+
     /// The conversation's mode, and whether a change of it is unsettled. `None` when the live
     /// conversation is gone or belongs to another identity.
     fn mode(&self) -> Option<(ChatMode, bool)> {
