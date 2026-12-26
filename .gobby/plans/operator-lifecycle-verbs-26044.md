@@ -554,6 +554,7 @@ Targets:
 - Install prints no `Python:` or `CLI:` line, names the distribution, and prints that distribution's upgrade line.
 - Install and enable reserve the commanded start (1.2). When the service manager never starts the unit, release the reservation; Python leaves it live for 30 seconds (`docs/port/record.md`, line 2664).
 - 1.2 has only the operator's unconditional cancellation, which could remove a newer reservation. This leaf adds a cancellation to gobby-core that compares the issued nonce and nonce path with the current reservation under its lock. A mismatch leaves both files untouched. The wire format and the unconditional cancellation stay.
+- Intended difference from Python: install, uninstall and disable refuse while a daemon runs and name `gobby stop`, because Python's versions stop it without the handoff and protected-run checks. Reinstalling the service under a live daemon therefore takes two commands. The PID record and the singleton lock decide, never HTTP, and a malformed record refuses. The check stays in force through the call that changes the service, so no daemon starts in between. enable changes nothing when a daemon already runs. Every verb that changes something takes the activation admission first (lead's ruling, 2026-12-25).
 - `service.rs` exports the start, stop and restart calls that 3.2, 3.3 and 3.4 use.
 - Goldens: every `cli_v1a_service` case; install takes a fixture copy (D9). Test to replay: `tests/cli/test_cli_service.py`. Path values are quoted for XML and for systemd. Security read required.
 
@@ -568,6 +569,8 @@ Targets:
 - 3.5.5 - Tests write to temporary unit directories only. test: `crates/gclient/src/command/service/tests.rs::unit_paths_stay_in_the_test_home`.
 - 3.5.6 - A reservation that gclient issues at 1800000000.0000067 is expired at 1800000030.0000067, with the features that gclient ships. test: `crates/gclient/src/command/service/tests.rs::a_reservation_expires_exactly`.
 - 3.5.7 - A cancellation with the issued nonce removes that reservation, and a newer reservation survives it. test: `crates/gcore/tests/pid_file_record.rs::a_late_cancel_keeps_a_newer_reservation`.
+- 3.5.8 - With a live daemon or a malformed record, install, uninstall and disable refuse, name `gobby stop` and make no service-manager call; enable with a live daemon makes none either. test: `crates/gclient/src/command/service/tests.rs::a_live_daemon_is_left_alone`.
+- 3.5.9 - A daemon start is refused from the check until the service change is done. test: `crates/gclient/src/command/service/tests.rs::no_daemon_starts_during_a_service_change`.
 
 ### 3.6 status (depends: 1.4, 2.3, 3.1, 3.5)
 `kind: deliverable`
