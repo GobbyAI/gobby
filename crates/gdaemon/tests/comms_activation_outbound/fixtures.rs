@@ -293,7 +293,7 @@ pub(super) struct Rig {
     pub(super) pool: Arc<Pool>,
     sender: NativeSend,
     files: Arc<DeliverySend>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
     database: RunDatabase,
 }
 
@@ -383,7 +383,7 @@ impl Rig {
             pool,
             sender,
             files: Arc::new(DeliverySend::new(Arc::new(delivery))),
-            _home: home,
+            home,
             database,
         })
     }
@@ -501,6 +501,11 @@ impl Rig {
 
     pub(super) async fn send(&self, kind: Kind, channel: &str, metadata: Value) -> Result<Answer> {
         Ok(self.start(kind, channel, None, metadata).await?)
+    }
+
+    pub(super) fn attachment_root_is_empty(&self) -> Result<bool> {
+        let mut entries = self.home.path().join("comms_attachments").read_dir()?;
+        Ok(entries.next().transpose()?.is_none())
     }
 
     /// The outbound rows of a channel, oldest first.
