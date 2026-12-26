@@ -138,7 +138,10 @@ async fn seed_mailbox(pool: &Pool, group: &str, attachments: &Path) -> Result<()
             .replace("%(machine_id)s", &format!("'{MACHINE}'"))
             .replace(
                 "%(attachments_dir)s",
-                &format!("'{}'", attachments.display().to_string().replace('\'', "''")),
+                &format!(
+                    "'{}'",
+                    attachments.display().to_string().replace('\'', "''")
+                ),
             );
         client.batch_execute(&sql).await?;
     }
@@ -299,19 +302,28 @@ async fn replay_mailbox(state: LeaseState, batch_boundary: bool) -> Result<Vec<b
 
 #[tokio::test]
 async fn agent_cleanup_replays_recorded_mailbox_effects() -> Result<()> {
-    assert_eq!(replay_mailbox(LeaseState::Admitted, false).await?, [true; 2]);
+    assert_eq!(
+        replay_mailbox(LeaseState::Admitted, false).await?,
+        [true; 2]
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn agent_cleanup_refuses_writes_after_local_revocation() -> Result<()> {
-    assert_eq!(replay_mailbox(LeaseState::Revoked, false).await?, [false; 2]);
+    assert_eq!(
+        replay_mailbox(LeaseState::Revoked, false).await?,
+        [false; 2]
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn agent_cleanup_refuses_writes_after_durable_replacement() -> Result<()> {
-    assert_eq!(replay_mailbox(LeaseState::Replaced, false).await?, [false; 2]);
+    assert_eq!(
+        replay_mailbox(LeaseState::Replaced, false).await?,
+        [false; 2]
+    );
     Ok(())
 }
 
@@ -359,7 +371,9 @@ async fn agent_cleanup_stopped_prompt_sweep_leaves_stale_file() -> Result<()> {
         let module = module_path!().split_once("::").unwrap().1;
         let status = std::process::Command::new(std::env::current_exe()?)
             .arg("--exact")
-            .arg(format!("{module}::agent_cleanup_stopped_prompt_sweep_leaves_stale_file"))
+            .arg(format!(
+                "{module}::agent_cleanup_stopped_prompt_sweep_leaves_stale_file"
+            ))
             .env("TMPDIR", root.path())
             .env(CHILD, root.path())
             .status()?;
