@@ -175,13 +175,14 @@ impl HostWindows for Windows {
 }
 
 /// Whether OLD's turn is open. SESSION is never in one. It is asked about only when OLD proves
-/// itself on a pane that SESSION holds.
-struct OldTurn(Mutex<Option<bool>>);
+/// itself on a pane that SESSION holds. The count is how often OLD's turn was read.
+struct OldTurn(Mutex<Option<bool>>, AtomicUsize);
 
 impl TurnProbe for OldTurn {
     fn turn_open(&self, session: Uuid) -> BoxFut<'_, Option<bool>> {
         Box::pin(async move {
             if session == OLD {
+                self.1.fetch_add(1, Ordering::Relaxed);
                 *self.0.lock().expect("turn")
             } else {
                 Some(false)
@@ -259,7 +260,7 @@ impl Scene {
             create_time: CLI_START,
         };
         let windows = Arc::new(Windows(Mutex::new(Some(vec![window]))));
-        let turn = Arc::new(OldTurn(Mutex::new(Some(false))));
+        let turn = Arc::new(OldTurn(Mutex::new(Some(false)), AtomicUsize::new(0)));
         let fault = Fault::default();
         Self {
             linker: new_linker(&fixture, &host, &windows, &turn, &fault),
@@ -716,6 +717,22 @@ fn a_code_that_ends_before_the_lock_binds_nothing() -> anyhow::Result<()> {
     })
 }
 
+/// B3 (FAIL at RED: the code stays open). A hook that cannot be tied to its session arrives
+/// between the code and the match. It may be the holder's, so the code binds nothing.
+#[test]
+fn a_code_voided_before_its_match_binds_nothing() -> anyhow::Result<()> {
+    with_old_thread(CLI, CLI_START, async |scene| {
+        let before = scene.fixture.snapshot().await?;
+        let code = scene.code(SESSION, &limits());
+        scene.show(&code);
+        scene.linker.codes.void_open();
+        assert_eq!(scene.link(&code).await, unbound(Refusal::CodeEnded));
+        assert_eq!(scene.fixture.snapshot().await?, before);
+        assert_eq!(scene.prove(SESSION).await, BOUND, "a later code is fine");
+        Ok(())
+    })
+}
+
 /// B3 (FAIL at RED: no pane found). The thread's newer code replaces the older one.
 #[test]
 fn an_older_code_of_the_thread_refuses() -> anyhow::Result<()> {
@@ -929,17 +946,19 @@ fn a_hook_of_the_old_thread_after_the_code_keeps_its_pane() -> anyhow::Result<()
     })
 }
 
-/// M4 (FAIL at RED: no pane found). OLD's turn starts between the search and the lock.
+/// M4 (FAIL at RED: the turn is read again under the locks). OLD's turn starts between the search
+/// and the lock. Its hook tells, so no transcript is read while the rows are locked.
 #[test]
 fn a_turn_that_starts_before_the_lock_keeps_the_pane() -> anyhow::Result<()> {
     with_old_thread(CLI, CLI_START, async |scene| {
-        let turn = Arc::clone(&scene.turn);
-        scene.before_lock(async move { *turn.0.lock().expect("turn") = Some(true) });
+        let linker = Arc::clone(&scene.linker);
+        scene.before_lock(async move { linker.codes.hook_arrived(OLD) });
         let outcome = scene.prove(SESSION).await;
         assert_eq!(outcome, unbound(Refusal::HolderBusy));
         assert_eq!(scene.holder().await?, Some(OLD));
-        *scene.turn.0.lock().expect("turn") = Some(false);
+        sleep(Duration::from_millis(5)).await;
         assert_eq!(scene.prove(SESSION).await, BOUND);
+        assert_eq!(scene.turn.1.load(Ordering::Relaxed), 2, "once per attempt");
         Ok(())
     })
 }

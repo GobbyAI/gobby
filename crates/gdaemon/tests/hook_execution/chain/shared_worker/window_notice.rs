@@ -388,3 +388,31 @@ fn each_hook_is_noted_for_its_own_thread() -> Result<()> {
     assert!(!windows.codes.hook_since(uuid(SECOND.session)?, before));
     Ok(())
 }
+
+/// M3 without a readable session (FAIL at RED: the code stays open). The hook may be one of the
+/// pane's holder, so it ends every open code. A hook whose session is read ends none of another
+/// thread.
+#[test]
+fn a_hook_whose_session_cannot_be_read_voids_the_open_codes() -> Result<()> {
+    let codex = CodexDir::new()?;
+    let (host, other) = (codex.host()?, codex.tui(&SECOND)?);
+    let hub = new_hub()?;
+    seed_thread(&hub, &FIRST, host.cli, &other, &json!({}))?;
+    let windows = linker(&hub)?;
+    let limits = WindowLimits::default();
+    let open = || {
+        let code = windows.codes.issue(owner(&SECOND, host.cli.pid)?, &limits);
+        code.context("a code for the other thread")
+    };
+    let prompt = thread_hook(&hub, &FIRST, "UserPromptSubmit", host.cli, &json!({}));
+    let code = open()?;
+    answer(&hub, Some(&windows), &prompt)?;
+    assert!(windows.codes.spend(&code), "a read session ends no code");
+
+    let code = open()?;
+    sql(&hub, "ALTER TABLE sessions RENAME TO sessions_away")?;
+    // Without its sessions the hub refuses or fails the hook itself; only the code matters here.
+    let _ = answer(&hub, Some(&windows), &prompt);
+    assert!(!windows.codes.spend(&code), "the code is void");
+    Ok(())
+}

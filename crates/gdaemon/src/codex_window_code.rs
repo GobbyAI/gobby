@@ -174,6 +174,9 @@ impl WindowCodes {
                 .is_some()
     }
 
+    /// Ends every code that is open now.
+    pub fn void_open(&self) {}
+
     /// Notes that a hook of `session` arrived.
     pub fn hook_arrived(&self, session: Uuid) {
         let mut hooks = locked(&self.hooks);
