@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::document::{
     PlanKind, PlanSection, PlanSectionKind, collect_section_outline, compute_fence_mask,
@@ -84,7 +84,7 @@ pub fn prepare_contract_manifest(
     if manifest_marker {
         return Err(format!("{}: missing manifest entries", plan_path.display()));
     }
-    let entries = derive_entries(&structure)?;
+    let entries = derive_manifest_entries(&structure, &Map::new())?;
     let yaml = serde_yaml::to_string(&entries)
         .map_err(|error| format!("Could not encode the synthesized task manifest: {error}"))?;
     let body = std::str::from_utf8(plan_bytes).expect("plan decoding validated UTF-8");
@@ -99,7 +99,10 @@ pub fn prepare_contract_manifest(
     Ok(ContractManifest::Synthesized(bytes))
 }
 
-fn derive_entries(structure: &PlanStructure<'_>) -> Result<Vec<Value>, String> {
+pub fn derive_manifest_entries(
+    structure: &PlanStructure<'_>,
+    _routing_decisions: &Map<String, Value>,
+) -> Result<Vec<Value>, String> {
     let graph = Plan::new(&structure.sections);
     let details: HashMap<_, _> = structure
         .details
