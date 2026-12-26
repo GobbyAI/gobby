@@ -53,6 +53,33 @@ async fn permission_state_tracks_plan_entry_and_invalidates_old_approval() {
 }
 
 #[tokio::test]
+async fn refused_plan_entry_clears_approval_after_mode_settles() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    callbacks.enter_plan(TURN).expect("tighten to Plan");
+    let host = rig.hosts.session(&target()).expect("live host");
+    host.state().plan.approve(ChatMode::Normal);
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, true))
+    );
+
+    rig.runtime.state().unsettled_modes.insert(ID.into());
+    assert!(matches!(
+        callbacks.enter_plan(TURN),
+        Err(ToolRefusal::Stopped)
+    ));
+    rig.runtime.state().unsettled_modes.remove(ID);
+
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, false))
+    );
+    finish_probe(&rig).await;
+}
+
+#[tokio::test]
 async fn plan_callbacks_refuse_stale_token_wrong_request_and_unsettled_mode() {
     let rig = Rig::new();
     rig.fake.normal_mode.store(true, Ordering::SeqCst);
