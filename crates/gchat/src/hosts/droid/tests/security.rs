@@ -2,6 +2,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
 use std::{env, fs, time::Duration};
 
+use gobby_core::child::fake::Record;
 use serde_json::{Value, json};
 
 use super::fixture::Fixture;
@@ -125,8 +126,9 @@ async fn symlink_target_inside_the_workspace_can_receive_proceed_once() {
 async fn default_chat_hosts_refuses_before_starting_a_droid_child() {
     const ISOLATED: &str = "GOBBY_TEST_DROID_DORMANCY_CHILD";
     const FAKE_CHILD: &str = "GOBBY_TEST_FAKE_CHILD";
+    const EXIT_SCRIPT: &str = "launch 1\nexit 88\n";
     if env::var_os(ISOLATED).is_some() {
-        let fixture = Fixture::new("launch 1\nexit 88\n", ChatMode::Bypass);
+        let fixture = Fixture::new(EXIT_SCRIPT, ChatMode::Bypass);
         let prepared = fixture.prepare_default("droid-dormant").await;
         assert!(
             prepared.is_err(),
@@ -147,6 +149,9 @@ async fn default_chat_hosts_refuses_before_starting_a_droid_child() {
         &droid,
     )
     .expect("stage fake Droid executable");
+    // The fake reads and records beside the executable, even with a different cwd.
+    fs::write(isolated.path().join(".fake-child-script"), EXIT_SCRIPT)
+        .expect("write fake Droid PATH script");
     let (_, test_name) = concat!(
         module_path!(),
         "::default_chat_hosts_refuses_before_starting_a_droid_child"
@@ -173,5 +178,9 @@ async fn default_chat_hosts_refuses_before_starting_a_droid_child() {
     assert!(
         output.status.success() && stdout.contains("1 passed; 0 failed"),
         "isolated dormancy check did not pass: {stdout}\n{stderr}"
+    );
+    assert!(
+        Record::read(isolated.path(), 1).is_none(),
+        "default Droid host spawned the PATH fake"
     );
 }
