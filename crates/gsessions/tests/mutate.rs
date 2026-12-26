@@ -1456,6 +1456,44 @@ async fn assert_lifecycle_delete_expires_referenced_session(pool: &Pool) -> Resu
 }
 
 #[test]
+fn lifecycle_delete_leaves_unrelated_statement_failures_as_errors() -> Result<()> {
+    with_session("active", async |pool| {
+        pool.get()
+            .await?
+            .batch_execute(
+                "RESET ROLE;
+                 CREATE FUNCTION reject_fixture_session_delete() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     RAISE EXCEPTION USING ERRCODE = '23514';
+                 END;
+                 $$;
+                 CREATE TRIGGER reject_fixture_session_delete BEFORE DELETE ON sessions
+                     FOR EACH ROW EXECUTE FUNCTION reject_fixture_session_delete();
+                 SET ROLE gobby_daemon_runtime;",
+            )
+            .await?;
+        let (effects, sink) = record_status_effects();
+        pool.transaction_with_savepoints(None, async |transaction| -> Result<_> {
+            let error = delete_session_for_lifecycle_in(transaction, SESSION, sink)
+                .await
+                .expect_err("a check violation must remain a delete error");
+            assert_eq!(error.class(), DomainErrorClass::Internal);
+            let row = transaction
+                .query_one("SELECT status FROM sessions WHERE id = $1", &[&SESSION])
+                .await?;
+            assert_eq!(row.get::<_, &str>(0), "active");
+            Ok(())
+        })
+        .await?;
+        let (status, _, _) = status_and_marker(&pool).await?;
+        assert_eq!(status, "active");
+        assert!(effects.lock().unwrap().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
 fn lifecycle_delete_reports_deleted_then_missing() -> Result<()> {
     with_session("active", async |pool| {
         let (effects, sink) = record_status_effects();
