@@ -457,9 +457,14 @@ async fn door_start(
             "source": "startup",
             "terminal_context": context,
         });
+        let (start_hook, submit_hook) = if blocked_submit {
+            ("session_start", "user_prompt_submit")
+        } else {
+            ("session-start", "user-prompt-submit")
+        };
         let outcome = door
             .execute(delivery(
-                "session-start",
+                start_hook,
                 input.clone(),
                 "n-1767225600000-launch-door",
             ))
@@ -493,12 +498,14 @@ async fn door_start(
                     input["hook_event_name"] = json!("UserPromptSubmit");
                     input["prompt"] = json!(text);
                     let result = door.execute(delivery(
-                        "user-prompt-submit", input, "n-1767225600001-launch-door",
+                        submit_hook, input, "n-1767225600001-launch-door",
                     )).await;
                     if caller == StartCaller::ReplyFailure {
                         assert!(result.is_err(), "the final CLI reply must fail after the handler");
                     } else if blocked_submit {
-                        assert_eq!(result?.response.get("decision"), Some(&json!("block")));
+                        let response = result?.response;
+                        assert_eq!(response.get("decision"), Some(&json!("deny")));
+                        assert_eq!(response.get("continue"), Some(&json!(false)));
                     } else {
                         result?;
                     }
