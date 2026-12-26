@@ -37,9 +37,13 @@ pub struct ClaudeLaunchOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub system_prompt: Option<String>,
+    /// Passes the prompt by path, which keeps its text out of the process list.
+    pub system_prompt_file: Option<PathBuf>,
     pub allowed_tools: Vec<String>,
     pub permission_mode: Option<String>,
     pub mcp_servers: Option<Value>,
+    /// Loads only `mcp_servers`, never a server the project or user configured.
+    pub strict_mcp_config: bool,
     pub settings: Option<PathBuf>,
     pub setting_sources: Vec<String>,
     pub hooks: Option<Value>,

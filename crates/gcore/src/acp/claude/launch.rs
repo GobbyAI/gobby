@@ -354,6 +354,85 @@ fn unsupported_version(output: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
+    fn flags(options: ClaudeLaunchOptions) -> Vec<String> {
+        build_flags(&options, true)
+            .unwrap()
+            .into_iter()
+            .map(|flag| flag.into_string().unwrap())
+            .collect()
+    }
+
+    fn with_gobby_mcp() -> ClaudeLaunchOptions {
+        ClaudeLaunchOptions {
+            mcp_servers: Some(serde_json::json!({"gobby": {"command": "gmcp", "args": []}})),
+            ..ClaudeLaunchOptions::default()
+        }
+    }
+
+    #[test]
+    fn default_flags_stay_as_the_sdk_builds_them() {
+        assert_eq!(
+            flags(ClaudeLaunchOptions {
+                system_prompt: Some("prompt".into()),
+                ..with_gobby_mcp()
+            }),
+            [
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--system-prompt",
+                "prompt",
+                "--permission-prompt-tool",
+                "stdio",
+                "--mcp-config",
+                r#"{"mcpServers": {"gobby": {"command": "gmcp", "args": []}}}"#,
+                "--setting-sources=",
+                "--input-format",
+                "stream-json",
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_mcp_config_adds_only_its_flag() {
+        let mut strict = flags(ClaudeLaunchOptions {
+            strict_mcp_config: true,
+            ..with_gobby_mcp()
+        });
+        let flag = strict
+            .iter()
+            .position(|flag| flag == "--strict-mcp-config")
+            .expect("the strict flag is passed");
+        strict.remove(flag);
+        assert_eq!(strict, flags(with_gobby_mcp()));
+    }
+
+    #[test]
+    fn a_system_prompt_file_replaces_the_prompt_argument() {
+        let argv = flags(ClaudeLaunchOptions {
+            system_prompt_file: Some("/private/prompt".into()),
+            ..ClaudeLaunchOptions::default()
+        });
+        assert_eq!(argv[3..5], ["--system-prompt-file", "/private/prompt"]);
+        assert!(!argv.contains(&"--system-prompt".into()), "{argv:?}");
+    }
+
+    #[test]
+    fn a_system_prompt_and_its_file_are_refused_without_the_text() {
+        let refused = build_flags(
+            &ClaudeLaunchOptions {
+                system_prompt: Some("private persona".into()),
+                system_prompt_file: Some("/private/prompt".into()),
+                ..ClaudeLaunchOptions::default()
+            },
+            true,
+        );
+        let Err(ClientError::Launch(message)) = refused else {
+            panic!("a prompt and a prompt file must be refused");
+        };
+        assert!(!message.contains("private persona"), "{message}");
+    }
+
     #[test]
     fn mcp_config_matches_python_json_dumps() {
         let servers = serde_json::json!({
