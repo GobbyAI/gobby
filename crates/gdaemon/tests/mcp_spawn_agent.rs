@@ -1,0 +1,468 @@
+//! Spawn contracts through the dormant native tool with synthetic host effects.
+
+use anyhow::Result;
+use gobby_core::family::Extensions;
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
+use gobby_daemon::agent_spawn::{SpawnHost, SpawnIo, TerminalHealth};
+use gobby_daemon::hub_launch::HubLaunchReply;
+use gobby_daemon::hub_launch::composition::{
+    AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute,
+};
+use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use crate::fixture_database::migrated_database;
+
+const CALLER: &str = "92000000-0000-4000-8000-000000000001";
+const PARENT: &str = "92000000-0000-4000-8000-000000000002";
+const PROJECT: &str = "91000000-0000-4000-8000-000000000001";
+const MACHINE: &str = "95000000-0000-4000-8000-000000000001";
+const NODE: &str = "95000000-0000-4000-8000-000000000002";
+const USER: &str = "94000000-0000-4000-8000-000000000001";
+const TASK: &str = "93000000-0000-4000-8000-000000000001";
+const DEPLOYMENT: &str = "9700000000000001";
+const REFUSAL: &str =
+    include_str!("../../../tests/contracts/v3/agents_mcp_ag1_spawn_agent_refused.json");
+const LOCAL: &str =
+    include_str!("../../../tests/contracts/agents_launch/cases/local_spawn_tool.json");
+
+#[derive(Default)]
+struct FakeIo {
+    hub: AtomicUsize,
+    node: AtomicUsize,
+    lose_node_reply: bool,
+    dead_after_launch: bool,
+    health_checks: AtomicUsize,
+}
+
+impl SpawnIo for FakeIo {
+    fn node_connected(&self, machine: Uuid) -> bool {
+        machine.to_string() == NODE
+    }
+
+    fn launch<'a>(&'a self, launch: AdmittedLaunch<'a>, _: Instant) -> BoxFut<'a, LaunchReceipt> {
+        Box::pin(async move {
+            let identity = launch.identity;
+            let outcome = match launch.route {
+                LaunchRoute::Hub(_) => {
+                    self.hub.fetch_add(1, Ordering::SeqCst);
+                    LaunchOutcome::HubReply(Box::new(HubLaunchReply {
+                        success: true,
+                        status: "running".into(),
+                        run_id: identity.run_id.to_string(),
+                        child_session_id: Some(identity.child_session_id.to_string()),
+                        terminal_id: identity.terminal_id.map(|id| id.to_string()),
+                        pid: Some(12345),
+                        backend: Some("native".into()),
+                        error: None,
+                        error_detail: None,
+                        message: None,
+                        codex_session_id: None,
+                        locator: None,
+                        retryable_infrastructure: false,
+                        prior_attempt: None,
+                    }))
+                }
+                LaunchRoute::Node(_) => {
+                    self.node.fetch_add(1, Ordering::SeqCst);
+                    if self.lose_node_reply {
+                        LaunchOutcome::InDoubt
+                    } else {
+                        LaunchOutcome::NodeAccepted
+                    }
+                }
+            };
+            LaunchReceipt { identity, outcome }
+        })
+    }
+
+    fn health(&self, _: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
+        Box::pin(async move {
+            let check = self.health_checks.fetch_add(1, Ordering::SeqCst);
+            if self.dead_after_launch && check > 0 {
+                TerminalHealth::Dead {
+                    snapshot: Some(format!(
+                        "{}\npassword=spawn-fixture-secret\nprovider exited",
+                        "x".repeat(2048)
+                    )),
+                }
+            } else {
+                TerminalHealth::Live
+            }
+        })
+    }
+}
+
+async fn call(registry: &ToolRegistry, caller: &str, args: Value) -> Result<Value> {
+    Ok(registry
+        .call("gobby-agents", "spawn_agent", context(caller), args)
+        .await?)
+}
+
+#[tokio::test]
+async fn spawn_agent_refuses_an_absent_host_without_connecting_to_a_hub() -> Result<()> {
+    let pool = super::lazy_pool();
+    let registry = registry(&pool, &mut Extensions::new())?;
+    let answer = registry
+        .call(
+            "gobby-agents",
+            "spawn_agent",
+            context(PARENT),
+            spawn_arguments(),
+        )
+        .await;
+    assert!(matches!(answer, Err(ToolError::Failed { code, message })
+        if code == "native_spawn_unavailable" && message == "Native agent spawn is unavailable"));
+    assert_eq!(pool.status().size, 0);
+    Ok(())
+}
+
+#[test]
+fn spawn_agent_replays_authority_refusal_before_model_and_task_resolution() -> Result<()> {
+    let case: Value = serde_json::from_str(REFUSAL)?;
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let before = launch_rows(pool).await?;
+        let mut args = case["invocation"]["arguments"].clone();
+        assert_eq!(
+            call(registry, CALLER, args.clone()).await?,
+            case["response"]
+        );
+        args["parent_session_id"] = json!(PARENT);
+        assert_eq!(call(registry, CALLER, args).await?, case["response"]);
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(
+            io.hub.load(Ordering::SeqCst) + io.node.load(Ordering::SeqCst),
+            0
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn spawn_agent_replays_missing_placement_and_live_resume() -> Result<()> {
+    let recording: Value = serde_json::from_str(LOCAL)?;
+    let cases = recording["cases"].as_array().expect("local spawn cases");
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let before = launch_rows(pool).await?;
+        for id in [
+            "local-placed-preflight-refused",
+            "local-resume-session-refused",
+        ] {
+            let case = cases.iter().find(|case| case["id"] == id).expect(id);
+            let mut args = spawn_arguments();
+            let mut expected = case["expect"]["result"]["spawn"].clone();
+            let error = expected["error"].as_str().expect("refusal message");
+            if let Some(workspace) = case["input"]["placement"]["tab"]["workspace"].as_str() {
+                expected["error"] = json!(error.replace("@uuid:1@", workspace));
+                args["placement"] = case["input"]["placement"].clone();
+            } else {
+                expected["error"] = json!(error.replace("@session:seat@", CALLER));
+                args["resume_session_id"] = json!(CALLER);
+            }
+            assert_eq!(call(registry, PARENT, args).await?, expected, "{id}");
+            assert_eq!(launch_rows(pool).await?, before, "{id}");
+        }
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn spawn_agent_replays_hub_launch_and_records_the_transferred_claim() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let mut args = spawn_arguments();
+        args["task_id"] = json!(TASK);
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], true);
+        assert_eq!(answer["status"], "starting");
+        let run = read_id(&answer, "run_id");
+        let child = read_id(&answer, "child_session_id");
+        wait_for_status(pool, run, "running").await?;
+        let row = pool.get().await?.query_one(
+            "SELECT t.claimed_by_session_id, m.metadata_json FROM tasks t
+             JOIN inter_session_messages m ON m.from_session = $1 AND m.message_type = 'agent_started'
+             WHERE t.id = $2::text::uuid AND m.to_session = $3::text::uuid",
+            &[&child, &TASK, &PARENT],
+        ).await?;
+        assert_eq!(row.get::<_, Option<Uuid>>(0), Some(child));
+        let receipt: Value = row.get(1);
+        assert_eq!(
+            receipt,
+            json!({"run_id": run, "child_session_id": child, "claim": true})
+        );
+        assert_eq!(io.hub.load(Ordering::SeqCst), 1);
+        assert_eq!(io.node.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn spawn_agent_does_not_redispatch_or_compensate_a_remote_launch_in_doubt() -> Result<()> {
+    fixture(
+        FakeIo {
+            lose_node_reply: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["machine"] = json!(NODE);
+            args["task_id"] = json!(TASK);
+            let first = call(registry, PARENT, args.clone()).await?;
+            let run = read_id(&first, "run_id");
+            assert_eq!(call(registry, PARENT, args).await?["success"], false);
+            let row = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT r.machine_id, r.status, t.id, t.state, d.run_id
+                     FROM agent_runs r JOIN terminals t ON r.id = t.agent_run_id
+                     JOIN task_dispatch_mutex d ON d.task_id = r.task_id WHERE r.id = $1",
+                    &[&run],
+                )
+                .await?;
+            assert_eq!(row.get::<_, Uuid>(0).to_string(), NODE);
+            assert_eq!(row.get::<_, String>(1), "pending");
+            assert!(!row.get::<_, Uuid>(2).is_nil());
+            assert_ne!(row.get::<_, String>(3), "exited");
+            assert_eq!(row.get::<_, Uuid>(4), run);
+            assert_eq!(io.node.load(Ordering::SeqCst), 1);
+            assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn spawn_agent_health_fails_a_dead_attempt_with_a_bounded_redacted_tail() -> Result<()> {
+    fixture(
+        FakeIo {
+            dead_after_launch: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let answer = call(registry, PARENT, spawn_arguments()).await?;
+            assert_eq!(answer["success"], true);
+            let run = read_id(&answer, "run_id");
+            wait_for_status(pool, run, "failed").await?;
+            let row = pool
+                .get()
+                .await?
+                .query_one("SELECT error FROM agent_runs WHERE id = $1", &[&run])
+                .await?;
+            let error: String = row.get(0);
+            let tail = error
+                .split_once("\nPane output:\n")
+                .expect("bounded pane tail")
+                .1;
+            let tail = tail
+                .split_once("\ncapture_id=")
+                .map_or(tail, |(text, _)| text);
+            assert!(tail.chars().count() <= 1_024);
+            assert!(tail.contains("provider exited"));
+            assert!(!error.contains("spawn-fixture-secret"));
+            assert_eq!(io.health_checks.load(Ordering::SeqCst), 2);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn spawn_agent_refuses_revoked_and_superseded_authority() -> Result<()> {
+    for revoked in [true, false] {
+        fixture(FakeIo::default(), async |pool, registry, io| {
+            let before = launch_rows(pool).await?;
+            let capture = pool.capture_fence();
+            if revoked {
+                pool.revoke_fence();
+            } else {
+                store_epoch(pool, 2).await?;
+            }
+            let answer = capture
+                .clone()
+                .scope(call(registry, PARENT, spawn_arguments()))
+                .await;
+            assert!(capture.refused(), "the captured lease must refuse spawn");
+            if let Ok(answer) = answer {
+                assert_eq!(answer["success"], false);
+            }
+            assert_eq!(launch_rows(pool).await?, before);
+            assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn read_id(answer: &Value, field: &str) -> Uuid {
+    Uuid::parse_str(answer[field].as_str().expect(field)).expect("spawn UUID")
+}
+
+async fn wait_for_status(pool: &Pool, run: Uuid, status: &str) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let row = pool
+                .get()
+                .await?
+                .query_one("SELECT status FROM agent_runs WHERE id = $1", &[&run])
+                .await?;
+            if row.get::<_, String>(0) == status {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?
+}
+
+fn fixture(
+    io: FakeIo,
+    test: impl AsyncFnOnce(&Pool, &ToolRegistry, &FakeIo) -> Result<()>,
+) -> Result<()> {
+    let url = database_url_for_tests().expect("isolated hub URL");
+    let guard =
+        check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None).expect("isolated hub");
+    let database = migrated_database(&guard).expect("migrate spawn fixture");
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 3,
+            application_name: "gobby-gdaemon-spawn-fixture".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?);
+    let checkout = tempfile::tempdir()?;
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            seed(
+                &pool,
+                checkout.path().to_str().expect("UTF-8 fixture checkout"),
+            )
+            .await?;
+            store_epoch(&pool, 1).await?;
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+            let io = Arc::new(io);
+            let mut services = Extensions::new();
+            services.insert(SpawnHost::new(
+                Arc::clone(&pool),
+                MACHINE.parse()?,
+                io.clone(),
+                Duration::from_millis(50),
+            )?);
+            let registry = registry(&pool, &mut services)?;
+            test(&pool, &registry, &io).await
+        });
+    drop(pool);
+    database.teardown().expect("drop spawn fixture");
+    result
+}
+
+fn registry(pool: &Arc<Pool>, services: &mut Extensions) -> Result<ToolRegistry> {
+    Ok(production_registry(&mut ServeDeps {
+        composer_release: None,
+        pool: Arc::clone(pool),
+        services,
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    })?)
+}
+
+fn context(session: &str) -> ToolContext {
+    ToolContext {
+        session_id: Some(session.into()),
+        machine_id: Some(MACHINE.into()),
+        project_id: Some(PROJECT.into()),
+        caller: Some(ToolCaller::Session {
+            session_id: session.into(),
+            user_id: Some(USER.into()),
+            project_id: PROJECT.into(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+fn spawn_arguments() -> Value {
+    json!({
+        "agent": "synthetic-open-recipient",
+        "prompt": "Synthetic prompt.",
+        "parent_session_id": PARENT,
+        "provider": "claude"
+    })
+}
+
+async fn seed(pool: &Pool, path: &str) -> Result<()> {
+    let client = pool.get().await?;
+    let definition = json!({
+        "name": "synthetic-open-recipient",
+        "surfaces": ["spawn"],
+        "prompts": {"agent": "Synthetic caller."},
+        "spawnable_agents": ["synthetic-allowed-child"]
+    });
+    client.execute(
+        "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+         VALUES ('96000000-0000-4000-8000-000000000001', 'synthetic-open-recipient', true, $1, 'custom')",
+        &[&definition],
+    ).await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash)
+            VALUES ('{USER}', 'spawn@example.test', 'Synthetic', 'synthetic');
+         INSERT INTO machines (id, hostname, owner_user_id)
+            VALUES ('{MACHINE}', 'spawn-hub', '{USER}'), ('{NODE}', 'spawn-node', '{USER}');
+         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'spawn-fixture');
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+            VALUES ('{CALLER}', 'spawn-caller', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active'),
+                   ('{PARENT}', 'spawn-parent', '{MACHINE}', 'claude', '{PROJECT}', 2, 'active');
+         INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                provider, prompt, agent_name, status)
+            VALUES ('97000000-0000-4000-8000-000000000001', '{MACHINE}', '{PARENT}', '{CALLER}',
+                    'claude', 'Synthetic caller.', 'synthetic-open-recipient', 'running');
+         UPDATE sessions SET agent_run_id = '97000000-0000-4000-8000-000000000001',
+                             agent_depth = 1, parent_session_id = '{PARENT}' WHERE id = '{CALLER}';
+         INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+            VALUES ('{TASK}', '{PROJECT}', 'Synthetic task', 1, '{PARENT}');"
+        ))
+        .await?;
+    client
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $3::text::uuid, $4), ($2::text::uuid, $3::text::uuid, $4)",
+            &[&MACHINE, &NODE, &PROJECT, &path],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn store_epoch(pool: &Pool, epoch: i64) -> Result<()> {
+    pool.get().await?.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, $2, 'synthetic') ON CONFLICT (deployment_token) DO UPDATE SET fencing_epoch = $2",
+        &[&DEPLOYMENT, &epoch],
+    ).await?;
+    Ok(())
+}
+
+async fn launch_rows(pool: &Pool) -> Result<[i64; 4]> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT (SELECT count(*) FROM agent_runs), (SELECT count(*) FROM terminals),
+                (SELECT count(*) FROM sessions), (SELECT count(*) FROM task_dispatch_mutex)",
+            &[],
+        )
+        .await?;
+    Ok([row.get(0), row.get(1), row.get(2), row.get(3)])
+}
