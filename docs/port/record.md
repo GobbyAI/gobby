@@ -10995,3 +10995,25 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **Found Work** `crates/gdaemon/src/state_services.rs` publishes the existing fenced active pool for hook barrier classification after service startup, and clears the binding before service teardown. `crates/gdaemon/src/native_pools.rs` shares the existing two-second database wait bound with front-door authentication.
 - A latched Notification waited for a session row while barrier classification waited for an agent run row. Both operations used the serve pool. Classification now uses the lease-scoped active pool and the Notification drain keeps its serve connection. A fresh key lookup can reach the existing admission gate while both recovery operations are waiting.
 - If the serve pool is occupied anyway, the key lookup returns the existing typed unavailable response within the CLI deadline. Key usage bookkeeping runs separately with the captured write fence. Shutdown after admission opens still has the protected-runs wait in `crates/gdaemon/src/admin_lifecycle/bindings.rs` and the handoff guard in `crates/gdaemon/src/admin_lifecycle/handlers.rs`.
+
+### #27424 Native merge verification and AI tiers
+
+- Native verification accepts exact argv from the registered primary checkout's
+  `.gobby/project.json` for the caller's machine and project. Python classifies
+  commands using the worktree marker. A native classifier match cannot authorize
+  undeclared argv, including commands declared only in the worktree. Native
+  built-in read-only Git probes still use the guarded Git configuration.
+- A declared program runs directly in the held checkout directory. Its build or
+  test recipes can evaluate files from that checkout. The daemon releases its
+  transaction and metadata locks before launch, passes only the six permitted
+  environment keys, caps each configured-command output stream at 64 KiB, and
+  uses the shared child runner for time limits and process cleanup.
+- Python's start handler drops the AI result when Git still reports conflicts.
+  Native start stores an entire validated tier under the original invocation's
+  fence, leaves the parent resolution pending, and directs the caller to
+  `merge_apply`. Failed tiers leave the pending conflicts as they were. Apply
+  checks the same worktree, index, merge identity, and original conflict bytes
+  before writing the stored content. Resolve tries a whole-file answer when
+  hunk resolution fails.
+- Default merge routing stays on Proxy. A live model check remains an activation
+  condition. The native test witnesses use a fake model.

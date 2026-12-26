@@ -3856,6 +3856,7 @@ dependencies = [
  "anyhow",
  "axum",
  "gobby-core",
+ "gobby-runtime",
  "gobby-test-support",
  "rustix 1.1.4",
  "serde_json",

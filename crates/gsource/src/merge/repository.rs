@@ -22,7 +22,7 @@ use super::GitVerificationError as Error;
 /// The daemon's limit for reading a checkout, `OUTPUT_MAX` in `checkout_read.rs`.
 const OUTPUT_MAX: u64 = 8 * 1024 * 1024;
 /// The daemon's limit for one file, `FILE_MAX` in `checkout_create_effects.rs`.
-const FILE_MAX: u64 = 1024 * 1024;
+pub(super) const FILE_MAX: u64 = 1024 * 1024;
 /// The Python merge resolver's limit for one Git merge, in `worktrees/merge/resolver.py`.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 /// The mode Git gives a tracked symbolic link.
@@ -141,6 +141,11 @@ impl Repository {
         self.identity.root_path()
     }
 
+    pub(super) fn into_verification_directory(self) -> Result<(OwnedFd, CheckoutIdentity), Error> {
+        self.current()?;
+        Ok((self.root, self.identity))
+    }
+
     pub(super) fn owns_repository_of(&self, other: &Self) -> bool {
         self.identity.owns_common_directory_of(&other.identity)
     }
@@ -199,17 +204,7 @@ impl Repository {
         env: &[(&str, &OsStr)],
     ) -> Result<GitOutput, Error> {
         self.current()?;
-        let mut command = clean_git();
-        command
-            .envs(env.iter().copied())
-            .env("LC_ALL", "C")
-            .env("GIT_EDITOR", "false")
-            .args(
-                FIXED
-                    .iter()
-                    .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
-            )
-            .args(args);
+        let command = git_command(args, env);
         let remaining = self
             .deadline
             .lock()
@@ -696,6 +691,21 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+pub(super) fn git_command(args: &[&str], env: &[(&str, &OsStr)]) -> std::process::Command {
+    let mut command = clean_git();
+    command
+        .envs(env.iter().copied())
+        .env("LC_ALL", "C")
+        .env("GIT_EDITOR", "false")
+        .args(
+            FIXED
+                .iter()
+                .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
+        )
+        .args(args);
+    command
 }
 
 /// Whether a lowercase key may hold this value. The list is closed: a setting is here because

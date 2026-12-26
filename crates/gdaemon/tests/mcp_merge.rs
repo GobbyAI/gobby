@@ -548,7 +548,10 @@ fn start_args() -> Result<Value> {
 #[test]
 fn merge_verification_runs_only_the_configured_command_in_the_checkout() -> Result<()> {
     let gateway = Gateway::open()?;
-    register_verification(&gateway, json!({"build": "/bin/pwd"}))?;
+    register_verification(
+        &gateway,
+        json!({"build": "/bin/pwd", "unit_tests": "pytest", "custom": {"argv": "/bin/echo README.m?"}}),
+    )?;
     let local_marker = gateway.root.join(".gobby");
     fs::create_dir(&local_marker)?;
     fs::write(
@@ -569,6 +572,9 @@ fn merge_verification_runs_only_the_configured_command_in_the_checkout() -> Resu
     assert_eq!(admitted["exit_code"], 0, "{admitted}");
     assert_eq!(admitted["stdout"], format!("{}\n", gateway.root.display()));
     assert_eq!(admitted["stderr"], "");
+    let literal = run("/bin/echo README.m?");
+    assert_eq!(literal["exit_code"], 0, "{literal}");
+    assert_eq!(literal["stdout"], "README.m?\n", "{literal}");
     let altered = run("/bin/pwd -P");
     assert_eq!(altered["success"], false, "{altered}");
     assert_eq!(altered["failure_category"], "code");
@@ -576,6 +582,11 @@ fn merge_verification_runs_only_the_configured_command_in_the_checkout() -> Resu
     let undeclared = run("/bin/pwd -L");
     assert_eq!(undeclared["success"], false, "{undeclared}");
     assert!(undeclared.get("exit_code").is_none(), "{undeclared}");
+    let unscoped = run("pytest");
+    assert_eq!(
+        unscoped,
+        recorded!("verify_in_worktree_unscoped_test")["response"]
+    );
     Ok(())
 }
 
@@ -789,7 +800,10 @@ fn merge_apply_refuses_a_conflict_changed_after_model_resolution() -> Result<()>
     let before = snapshot(&mut db)?;
     fs::write(&file, &changed)?;
     let refused = runtime.block_on(gateway.call("merge_apply", &id));
-    assert!(refused["error_code"].is_string(), "{refused}");
+    assert_eq!(
+        refused["error_code"], "git_execution_unavailable",
+        "{refused}"
+    );
     assert!(refused.get("commit_sha").is_none(), "{refused}");
     assert_eq!(fs::read_to_string(&file)?, changed);
     assert_eq!(fs::read(root.join(".git/index"))?, index);
@@ -1090,6 +1104,7 @@ fn model_replies_are_checked_against_live_hunks_before_storage() -> Result<()> {
         .enable_all()
         .build()?;
     let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
+    model.prompts.lock().unwrap().clear();
     let id = json!({"resolution_id":started["resolution_id"]});
     let status = runtime.block_on(gateway.call("merge_status", &id));
     let mut args =
@@ -1130,7 +1145,8 @@ fn model_replies_are_checked_against_live_hunks_before_storage() -> Result<()> {
     assert_eq!(fs::read(root.join(".git/index"))?, index);
     assert_eq!(fs::read(root.join("README.md"))?, file);
     let prompts = model.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 5);
+    assert_eq!(prompts.len(), 9);
+    assert!(prompts[8].contains("---HUNK SEPARATOR---"));
     assert!(
         prompts
             .iter()

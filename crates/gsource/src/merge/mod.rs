@@ -26,6 +26,8 @@ mod resolution;
 #[cfg(unix)]
 mod tools;
 #[cfg(unix)]
+mod verification;
+#[cfg(unix)]
 pub use tools::{MergeFamily, MergeResolver};
 
 #[cfg(test)]
