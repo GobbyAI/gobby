@@ -205,9 +205,45 @@ impl GuardedCheckout {
         authority: &A,
         change: Change<'_>,
     ) -> Result<GitOutput, ChangeError<A::Error>> {
+        self.change_checked(authority, change, None, None).await
+    }
+
+    /// Apply a landing effect only while HEAD still names the expected starting commit.
+    pub async fn change_at<A: CheckoutAuthority>(
+        &self,
+        authority: &A,
+        change: Change<'_>,
+        expected_head: &str,
+        reflog: Option<&str>,
+    ) -> Result<GitOutput, ChangeError<A::Error>> {
+        self.change_checked(authority, change, Some(expected_head), reflog)
+            .await
+    }
+
+    async fn change_checked<A: CheckoutAuthority>(
+        &self,
+        authority: &A,
+        change: Change<'_>,
+        expected_head: Option<&str>,
+        reflog: Option<&str>,
+    ) -> Result<GitOutput, ChangeError<A::Error>> {
         let args = self.prepare(change).await.map_err(ChangeError::Refused)?;
         authority.check().await.map_err(ChangeError::Denied)?;
-        let result = self.0.run(&args).await;
+        if let Some(expected) = expected_head
+            && self.oid("HEAD").await.as_deref() != Ok(expected)
+        {
+            return Err(ChangeError::Refused(GitVerificationError::RefusedCheckout));
+        }
+        let result = if let Some(marker) = reflog {
+            self.0
+                .run_with_env(
+                    &args,
+                    &[("GIT_REFLOG_ACTION", std::ffi::OsStr::new(marker))],
+                )
+                .await
+        } else {
+            self.0.run(&args).await
+        };
         authority
             .check()
             .await

@@ -18,6 +18,8 @@ mod checkout_cleanup;
 mod checkout_create;
 mod checkout_gate;
 mod checkout_git;
+#[cfg(unix)]
+mod checkout_locks;
 mod checkout_merge;
 #[cfg(all(unix, feature = "checkout-merge-test-support"))]
 pub mod checkout_merge_test;

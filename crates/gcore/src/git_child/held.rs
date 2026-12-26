@@ -1,7 +1,10 @@
 use std::env;
 use std::ffi::OsString;
+use std::fs::File;
+use std::future::Future;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -10,6 +13,41 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
 
 const FALLBACK_PATHS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+
+tokio::task_local! {
+    static MUTATION_LOCKS: Vec<File>;
+}
+
+/// Carry close-released checkout locks into every held Git child in this scope.
+pub async fn with_mutation_locks<T>(locks: Vec<File>, work: impl Future<Output = T>) -> T {
+    MUTATION_LOCKS.scope(locks, work).await
+}
+
+/// Retain each open file description through exec, even if the daemon dies first.
+pub fn inherit_mutation_locks(
+    command: &mut std::process::Command,
+    locks: &[&File],
+) -> io::Result<()> {
+    let inherited = locks
+        .iter()
+        .map(|file| file.try_clone())
+        .collect::<io::Result<Vec<_>>>()?;
+    if !inherited.is_empty() {
+        // SAFETY: only the forked child clears close-on-exec. The copies owned by
+        // the command keep the descriptors valid, and fcntl is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                for file in &inherited {
+                    if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(())
+}
 
 /// [`run_git_in_held_directory`] that keeps at most `cap` bytes from each pipe and fails,
 /// with no partial output, when either pipe carries more.
@@ -39,6 +77,12 @@ async fn run_in_held_directory(
     cap: Option<u64>,
 ) -> io::Result<Output> {
     crate::held_directory::start_in(command.as_std_mut(), root.try_clone()?);
+    if let Ok(result) = MUTATION_LOCKS.try_with(|locks| {
+        let files: Vec<_> = locks.iter().collect();
+        inherit_mutation_locks(command.as_std_mut(), &files)
+    }) {
+        result?;
+    }
     let mut child = command
         .env("PATH", search_path())
         .stdin(Stdio::null())

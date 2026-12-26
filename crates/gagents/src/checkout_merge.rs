@@ -16,6 +16,8 @@ use crate::{
     deletion::Kind,
 };
 #[cfg(unix)]
+use gobby_core::git_child::with_mutation_locks;
+#[cfg(unix)]
 use gobby_core::postgres_pool::FenceCapture;
 #[cfg(not(unix))]
 use gobby_core::postgres_pool::TransactionError;
@@ -261,7 +263,16 @@ async fn merge(
         Probe::Refused(refusal) => return Ok(refusal),
         #[cfg(unix)]
         Probe::Unreconciled(target_worktree) => {
-            return landing::land(&names, target_worktree, &authority, task).await;
+            let Some(lock) = crate::checkout_locks::target(context.home(), &names.repo)
+                .map_err(DomainError::internal)?
+            else {
+                return Ok(failure("Target checkout is busy"));
+            };
+            return with_mutation_locks(
+                vec![lock],
+                landing::land(&names, target_worktree, &authority, task),
+            )
+            .await;
         }
         #[cfg(not(unix))]
         Probe::Unreconciled(target_worktree) => {
@@ -629,6 +640,11 @@ async fn push(
     };
     let authority = authority::WorktreeAuthority::new(&admitted, project, caller, &root);
     let _lock = authority::lock_repository(&root).await;
+    let Some(lock) =
+        crate::checkout_locks::target(context.home(), &root).map_err(DomainError::internal)?
+    else {
+        return Ok(failure("Target checkout is busy"));
+    };
     let mut answer = json!({
         "worktree_id": id,
         "worktree_path": checkout.path,
@@ -640,7 +656,7 @@ async fn push(
         "stdout": "",
         "stderr": "",
     });
-    let result = async {
+    let result = with_mutation_locks(vec![lock], async {
         let project = GuardedCheckout::open(&root, PUSH_TIMEOUT)
             .await
             .map_err(|e| PushError::Change(ChangeError::Refused(e)))?;
@@ -659,7 +675,7 @@ async fn push(
             .current()
             .map_err(|_| PushError::Change(ChangeError::Unsettled))?;
         Ok(pushed)
-    }
+    })
     .await;
     let error = match result {
         Ok(output) => {

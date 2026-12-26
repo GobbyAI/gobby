@@ -7,8 +7,7 @@ use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(15);
 
-/// Compile-only interface for the RED ownership-lifetime test.
-pub fn inherit_mutation_locks(_command: &mut std::process::Command, _locks: &[&std::fs::File]) {}
+pub use gobby_core::git_child::inherit_mutation_locks;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Effect {

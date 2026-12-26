@@ -47,13 +47,15 @@ fn until(description: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<(
     Ok(())
 }
 
-fn owner(root: &Path) -> Result<()> {
+fn owner(root: &Path, inherit: bool) -> Result<()> {
     let target = lock_file(root, "target.lock")?;
     let clone = lock_file(root, "clone.lock")?;
     assert!(try_exclusive_lock(&target)?);
     assert!(try_exclusive_lock(&clone)?);
     let mut child = subprocess(root, "child")?;
-    inherit_mutation_locks(&mut child, &[&target, &clone]);
+    if inherit {
+        inherit_mutation_locks(&mut child, &[&target, &clone])?;
+    }
     ensure!(child.status()?.success(), "inherited lock child failed");
     Ok(())
 }
@@ -77,7 +79,8 @@ fn lock_subprocess() -> Result<()> {
     let root = std::env::var_os(ROOT).context("lock witness root")?;
     let root = Path::new(&root);
     match std::env::var(ROLE)?.as_str() {
-        "owner" => owner(root),
+        "owner" => owner(root, true),
+        "owner-without-inheritance" => owner(root, false),
         "child" => {
             ensure!(
                 subprocess(root, "writer")?.status()?.success(),
@@ -90,8 +93,7 @@ fn lock_subprocess() -> Result<()> {
     }
 }
 
-#[test]
-fn surviving_mutator_descendant_holds_both_checkout_locks_after_owner_death() -> Result<()> {
+fn after_owner_death(role: &str) -> Result<[bool; 2]> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     git(root, &["init", "--initial-branch=main"])?;
@@ -104,7 +106,7 @@ fn surviving_mutator_descendant_holds_both_checkout_locks_after_owner_death() ->
     std::fs::write(root.join("new"), &incoming)?;
 
     let _release = Release(root.join("release"));
-    let mut owner = subprocess(root, "owner")?.spawn()?;
+    let mut owner = subprocess(root, role)?.spawn()?;
     let reached = until("mutating descendant", || {
         ensure!(
             owner.try_wait()?.is_none(),
@@ -119,10 +121,10 @@ fn surviving_mutator_descendant_holds_both_checkout_locks_after_owner_death() ->
     assert!(!status.success());
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), original);
 
-    let mut held = Vec::new();
-    for name in ["target.lock", "clone.lock"] {
-        held.push(!try_exclusive_lock(&lock_file(root, name)?)?);
-    }
+    let held = [
+        !try_exclusive_lock(&lock_file(root, "target.lock")?)?,
+        !try_exclusive_lock(&lock_file(root, "clone.lock")?)?,
+    ];
     std::fs::write(root.join("release"), b"")?;
     until("descendant Git effect", || {
         Ok(root.join("descendant-done").exists())
@@ -133,10 +135,24 @@ fn surviving_mutator_descendant_holds_both_checkout_locks_after_owner_death() ->
         Ok(try_exclusive_lock(&target)? && try_exclusive_lock(&clone)?)
     })?;
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), incoming);
+    Ok(held)
+}
+
+#[test]
+fn surviving_mutator_descendant_holds_both_checkout_locks_after_owner_death() -> Result<()> {
     assert_eq!(
-        held,
+        after_owner_death("owner")?,
         [true, true],
         "successor took a lock before descendant exit"
+    );
+    Ok(())
+}
+
+#[test]
+fn without_inheritance_the_same_witness_observes_both_locks_released_early() -> Result<()> {
+    assert_eq!(
+        after_owner_death("owner-without-inheritance")?,
+        [false, false]
     );
     Ok(())
 }

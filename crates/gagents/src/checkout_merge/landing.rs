@@ -52,10 +52,32 @@ impl Effects {
     async fn run(
         &mut self,
         checkout: &GuardedCheckout,
-        authority: &WorktreeAuthority<'_>,
+        authority: &impl CheckoutAuthority<Error = DomainError>,
         change: Change<'_>,
     ) -> Result<GitOutput, Stop> {
-        match checkout.change(authority, change).await {
+        self.result(checkout.change(authority, change).await)
+    }
+
+    async fn run_at(
+        &mut self,
+        checkout: &GuardedCheckout,
+        authority: &impl CheckoutAuthority<Error = DomainError>,
+        change: Change<'_>,
+        original: &str,
+        reflog: Option<&str>,
+    ) -> Result<GitOutput, Stop> {
+        self.result(
+            checkout
+                .change_at(authority, change, original, reflog)
+                .await,
+        )
+    }
+
+    fn result(
+        &mut self,
+        result: Result<GitOutput, ChangeError<DomainError>>,
+    ) -> Result<GitOutput, Stop> {
+        match result {
             Ok(output) => {
                 self.changed = true;
                 Ok(output)
@@ -371,7 +393,13 @@ async fn perform(
             source_head = source.oid("HEAD").await.map_err(|_| Stop::Unsettled)?;
         }
         let output = effects
-            .run(target, authority, Change::FastForward(&source_head))
+            .run_at(
+                target,
+                authority,
+                Change::FastForward(&source_head),
+                &target_head,
+                None,
+            )
             .await?;
         let final_index = target.index().await.map_err(|_| Stop::Unsettled)?;
         if !succeeded(&output)
@@ -422,7 +450,7 @@ async fn merge_step(
     step: Option<&str>,
 ) -> Result<(), Stop> {
     let output = effects
-        .run(checkout, authority, Change::Merge(incoming))
+        .run_at(checkout, authority, Change::Merge(incoming), original, None)
         .await?;
     if succeeded(&output) {
         return Ok(());
