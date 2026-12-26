@@ -105,10 +105,21 @@ impl BackendSupervisor {
                 }
                 BetweenWorkers::Exit(exit) => return Ok(exit),
             }
-            let mut backend = BackendChild::spawn_fenced(
+            let viewer_epoch = self
+                .terminal_focus
+                .as_ref()
+                .map(|focus| {
+                    focus
+                        .registry()
+                        .map(|registry| registry.epoch())
+                        .context("terminal_focus_refill: native viewer registry is unavailable")
+                })
+                .transpose()?;
+            let mut backend = BackendChild::spawn_worker(
                 &self.config,
                 self.spawn_generations(),
                 self.spawn_epoch(),
+                viewer_epoch,
             )
             .await?;
             #[cfg(test)]

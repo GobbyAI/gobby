@@ -69,8 +69,10 @@ from gobby.config.bootstrap_io import update_bootstrap_yaml
 def route_row(data):
     routes = data.setdefault("front_door", {}).setdefault("routes", {})
     routes["startup_progress"] = "native"
-    if len(sys.argv) > 2:
+    if sys.argv[2]:
         routes["hooks"] = sys.argv[2]
+    if sys.argv[3]:
+        routes["terminal_ws"] = "proxy"
 
 
 update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", route_row)
@@ -216,7 +218,12 @@ fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
             .arg("-c")
             .arg(ROUTE_OVERRIDE)
             .arg(context.home)
-            .args(hooks_backend)
+            .arg(hooks_backend.unwrap_or_default())
+            .arg(if case.directives["terminal_ws_proxy"] == true {
+                "proxy"
+            } else {
+                ""
+            })
             .current_dir(context.repo_root)
             .env("GOBBY_HOME", context.home)
             .env("GOBBY_TEST_PROTECT", "1")

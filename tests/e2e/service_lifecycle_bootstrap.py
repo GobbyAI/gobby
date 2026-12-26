@@ -321,6 +321,53 @@ def _terminal_wake_recorded(home: Path) -> Callable[[Any], Any]:
     return wrap
 
 
+def _focus_recorded(home: Path) -> Callable[[Any], Any]:
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def recorded(**params: Any) -> bool:
+            kind = params["kind"]
+            held = home / "service-hold-focus-refill"
+            if kind == "snapshot" and held.exists():
+                _append(
+                    home,
+                    OPS,
+                    {
+                        "pid": os.getpid(),
+                        "op": "terminal_focus_changed",
+                        "kind": "snapshot_waiting",
+                        "generation": params["generation"],
+                        "terminal_count": len(params["focused_terminals"] or ()),
+                    },
+                )
+                deadline = time.monotonic() + 45.0
+                while held.exists() and time.monotonic() < deadline:
+                    await asyncio.sleep(POLL_SECONDS)
+                if held.exists():
+                    return False
+            refused = kind != "refill_pending" and (home / "service-refuse-focus-refill").exists()
+            accepted = False if refused else bool(await original(**params))
+            _append(
+                home,
+                OPS,
+                {
+                    "pid": os.getpid(),
+                    "op": "terminal_focus_changed",
+                    "kind": kind,
+                    "generation": params["generation"],
+                    "sequence": params["sequence"],
+                    "focused": params["focused"],
+                    "terminal_count": len(params["focused_terminals"] or ()),
+                    "result": accepted,
+                    "ms": _now_ms(),
+                },
+            )
+            return accepted
+
+        return recorded
+
+    return wrap
+
+
 def _sdk_wake_recorded(home: Path) -> Callable[[Any], Any]:
     def wrap(original: Any) -> Any:
         @functools.wraps(original)
@@ -503,6 +550,12 @@ def install(home: Path, patches: ExitStack) -> None:
     park.replace(*WAKE_TARGET, _wake_recorded(home))
     park.replace(*SDK_WAKE_TARGET, _sdk_wake_recorded(home))
     park.replace(*TERMINAL_WAKE_TARGET, _terminal_wake_recorded(home))
+    park.replace("gobby.worker.terminal_ops", "terminal_focus_changed", _focus_recorded(home))
+    park.replace(
+        "gobby.worker.recovery",
+        "wake_replay_open",
+        _recorded_op(home, directives, "wake_replay_open"),
+    )
     park.replace(*DRAIN_TARGET, _drain_recorded(home))
     park.replace(*BROADCAST_TARGET, _broadcast_recorded(home))
     holds = directives.get("hold") or []
