@@ -877,6 +877,27 @@ fn an_alias_does_not_replace_an_earlier_member() -> TestResult {
         assert_eq!(fs::read(homes.files.join(first))?, b"first");
     }
 
+    // The names differ in a directory above the parent, with and without directory members.
+    let folder = |name| member(EntryType::Directory, name, 0o755, "", b"");
+    for members in [
+        vec![file("Wiki/x/a.md", b"a"), file("wiki/y/b.md", b"b")],
+        vec![folder("Wiki/x/"), folder("wiki/y/")],
+    ] {
+        let homes = Homes::new()?;
+        let result = homes.restore(Cursor::new(archive_of(&members)))?;
+        assert!(homes.files.join("Wiki/x").is_dir());
+        if ignores_case {
+            assert!(
+                matches!(result, Err(FilesArchiveError::Duplicate)),
+                "{result:?}"
+            );
+            assert!(!homes.files.join("Wiki/y").exists());
+        } else {
+            result?;
+            assert!(homes.files.join("wiki/y").is_dir());
+        }
+    }
+
     // One name is a file and the other a directory.
     let directory = || member(EntryType::Directory, "WIKI/", 0o755, "", b"");
     for (members, first) in [

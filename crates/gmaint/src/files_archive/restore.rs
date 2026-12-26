@@ -116,14 +116,22 @@ pub fn restore_files_home(
 struct Placed(HashMap<Identity, String>);
 
 impl Placed {
-    /// Creates or finds the directory `rel`, which no other name may already have reached.
+    /// Creates or finds the directory `rel` and every directory above it, from the top down. No
+    /// other name may already have reached one of them, so an alias stops before anything is
+    /// created below it.
     fn directory(&mut self, files: &FilesHome, rel: &RelPath) -> Result<(), FilesArchiveError> {
-        files.ensure_dir(rel)?;
-        let name = rel.as_str().to_owned();
-        match self.0.insert(files.dir_identity(rel)?, name) {
-            Some(earlier) if earlier != rel.as_str() => Err(FilesArchiveError::Duplicate),
-            _ => Ok(()),
+        let path = rel.as_str();
+        let ends = path.match_indices('/').map(|(end, _)| end);
+        for end in ends.chain([path.len()]) {
+            let name = &path[..end];
+            let step = RelPath::new(name)?;
+            files.ensure_dir(&step)?;
+            let earlier = self.0.insert(files.dir_identity(&step)?, name.to_owned());
+            if earlier.is_some_and(|earlier| earlier != name) {
+                return Err(FilesArchiveError::Duplicate);
+            }
         }
+        Ok(())
     }
 }
 
