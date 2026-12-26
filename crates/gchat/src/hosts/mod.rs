@@ -1,4 +1,5 @@
 //! Shared host boundary for native chat providers.
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -546,6 +547,39 @@ impl ChatHosts {
     }
 }
 
+fn wrap_injected_context(plan: Option<&str>, carried: Option<&str>) -> Option<String> {
+    const TAG: &[u8] = b"gobby-context";
+    let plan = plan.filter(|text| !text.is_empty());
+    let carried = carried.filter(|text| !text.is_empty());
+    let body = match (plan, carried) {
+        (Some(plan), Some(carried)) => Cow::Owned(format!("{plan}\n\n{carried}")),
+        (Some(body), None) | (None, Some(body)) => Cow::Borrowed(body),
+        (None, None) => return None,
+    };
+
+    let mut wrapped = String::from("<gobby-context>\n");
+    let mut copied = 0;
+    for (angle, _) in body.match_indices('<') {
+        let after = body[angle + 1..].trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+        let after = after.strip_prefix('/').map_or(after, |text| {
+            text.trim_start_matches(|ch: char| ch.is_ascii_whitespace())
+        });
+        if let Some((name, suffix)) = after.as_bytes().split_at_checked(TAG.len())
+            && name.eq_ignore_ascii_case(TAG)
+            && suffix
+                .first()
+                .is_none_or(|byte| matches!(*byte, b'>' | b'/') || byte.is_ascii_whitespace())
+        {
+            wrapped.push_str(&body[copied..angle]);
+            wrapped.push_str("&lt;");
+            copied = angle + 1;
+        }
+    }
+    wrapped.push_str(&body[copied..]);
+    wrapped.push_str("\n</gobby-context>");
+    Some(wrapped)
+}
+
 impl TurnHost for ChatHosts {
     fn storage_owner(&self, target: &TurnIdentity) -> Option<state::StorageOwner> {
         // Mint under the same lock that serializes replacement and explicit end.
@@ -623,17 +657,11 @@ impl TurnHost for ChatHosts {
             output.bind_callbacks(callbacks.clone());
             drop(gate);
             let mut adjusted;
-            let request = if let Some(mut context) = context {
+            let request = if let Some(injected) =
+                wrap_injected_context(context.as_deref(), request.injected_context.as_deref())
+            {
                 adjusted = request.clone();
-                if let Some(prompt) = adjusted
-                    .injected_context
-                    .as_deref()
-                    .filter(|text| !text.is_empty())
-                {
-                    context.push_str("\n\n");
-                    context.push_str(prompt);
-                }
-                adjusted.injected_context = Some(context);
+                adjusted.injected_context = Some(injected);
                 &adjusted
             } else {
                 request

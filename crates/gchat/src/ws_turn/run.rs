@@ -71,6 +71,29 @@ impl TurnControl {
             && matches!(self.owner, TurnOwner::Connection(_))
     }
 
+    async fn storage_refused(
+        &mut self,
+        sender: &dyn WsSender,
+        request: &TurnRequest,
+        message_id: &str,
+    ) -> Option<Result<(), WsHandlerError>> {
+        let result = self
+            .while_running(terminal_error(
+                sender,
+                self.owner,
+                request,
+                message_id,
+                "INTERNAL_ERROR",
+                "Chat target is unavailable",
+                "Chat target is unavailable",
+            ))
+            .await;
+        match result {
+            Some(result) => Some(result),
+            None => self.interrupted(sender, request, message_id).await,
+        }
+    }
+
     async fn interrupted(
         &self,
         sender: &dyn WsSender,
@@ -116,15 +139,7 @@ pub(super) async fn run_turn(
             WriteResult::Written => {}
             WriteResult::Refused => {
                 return control
-                    .while_running(terminal_error(
-                        sender,
-                        control.owner,
-                        &request,
-                        &session.message_id,
-                        "INTERNAL_ERROR",
-                        "Chat target is unavailable",
-                        "Chat target is unavailable",
-                    ))
+                    .storage_refused(sender, &request, &session.message_id)
                     .await;
             }
             WriteResult::Failed => {
@@ -142,15 +157,7 @@ pub(super) async fn run_turn(
         }
         if storage.status(true).await == WriteResult::Refused {
             return control
-                .while_running(terminal_error(
-                    sender,
-                    control.owner,
-                    &request,
-                    &session.message_id,
-                    "INTERNAL_ERROR",
-                    "Chat target is unavailable",
-                    "Chat target is unavailable",
-                ))
+                .storage_refused(sender, &request, &session.message_id)
                 .await;
         }
     }
@@ -161,13 +168,16 @@ pub(super) async fn run_turn(
         .await
     {
         Some(Ok(context)) => {
-            if let Some(context) = context {
-                if let Some(injected) = &mut request.injected_context {
-                    injected.push_str("\n\n");
-                    injected.push_str(&context);
-                } else {
-                    request.injected_context = Some(context);
+            if let Some(mut context) = context.filter(|context| !context.is_empty()) {
+                if let Some(explicit) = request
+                    .injected_context
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                {
+                    context.push_str("\n\n");
+                    context.push_str(explicit);
                 }
+                request.injected_context = Some(context);
             }
         }
         Some(Err(reason)) => {

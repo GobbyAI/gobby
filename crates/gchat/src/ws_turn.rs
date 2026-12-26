@@ -336,10 +336,7 @@ impl ChatRuntime {
             content_blocks: blocks.cloned().unwrap_or_default(),
             pending: self.pending_configuration(&id),
             live_config: self.live_configuration(&id),
-            injected_context: field(frame, "inject_context").map(|text| {
-                text.replace("<gobby-context>", "&lt;gobby-context&gt;")
-                    .replace("</gobby-context>", "&lt;/gobby-context&gt;")
-            }),
+            injected_context: field(frame, "inject_context").map(str::to_owned),
         };
         self.start_authorized_turn(connection, host, id, request, effort)
             .await

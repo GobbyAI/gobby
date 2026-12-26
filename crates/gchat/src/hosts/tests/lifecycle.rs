@@ -20,6 +20,22 @@ fn seed_context(rig: &Rig) {
     );
 }
 
+#[test]
+fn wrapper_neutralizes_unfinished_spaced_and_self_closing_tags() {
+    let cases = [
+        ("</gobby-context", "&lt;/gobby-context"),
+        ("<gobby-context x=1", "&lt;gobby-context x=1"),
+        ("< / gobby-context >", "&lt; / gobby-context >"),
+        ("<Gobby-context/>", "&lt;Gobby-context/>"),
+        ("雪<gobby-context>é", "雪&lt;gobby-context>é"),
+        ("<gobby-context-extra> a < b", "<gobby-context-extra> a < b"),
+    ];
+    let actual = cases.map(|(body, _)| crate::hosts::wrap_injected_context(None, Some(body)));
+    let expected =
+        cases.map(|(_, body)| Some(format!("<gobby-context>\n{body}\n</gobby-context>")));
+    assert_eq!(actual, expected);
+}
+
 #[tokio::test]
 async fn provider_prompt_wraps_plan_context_on_its_own() {
     let rig = Rig::new();
