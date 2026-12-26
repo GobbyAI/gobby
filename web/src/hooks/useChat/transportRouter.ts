@@ -103,8 +103,8 @@ export function routeTransportMessage(
   let parsed: unknown;
   try {
     parsed = JSON.parse(event.data);
-  } catch (e) {
-    console.error("Failed to parse WebSocket message:", e);
+  } catch {
+    console.error("Failed to parse WebSocket message:");
     return;
   }
 
@@ -184,7 +184,7 @@ export function routeTransportMessage(
       handleTokenEvent(data, ctx);
       return;
     case "subscribe_success":
-      handleSubscribeSuccess(data);
+      handleSubscribeSuccess();
       return;
     case "chat_deleted":
       handleChatDeleted(data, ctx);

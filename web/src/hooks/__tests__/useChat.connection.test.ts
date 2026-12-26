@@ -267,7 +267,7 @@ describe("useChat connection lifecycle", () => {
     const getCalls = captureDiagnosticCalls();
     const marker = "fixture-private-subscription";
     await loadModule();
-    renderHook(() => useChat());
+    const { result } = renderHook(() => useChat());
     const ws = mockWs.instances[0];
     act(() => ws.simulateOpen());
     act(() =>
@@ -277,6 +277,7 @@ describe("useChat connection lifecycle", () => {
       }),
     );
 
+    expect(result.current.isConnected).toBe(true);
     expectSafeDiagnostic(getCalls(), "Subscribed to events:", marker);
   });
 

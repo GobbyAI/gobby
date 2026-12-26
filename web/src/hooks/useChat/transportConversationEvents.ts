@@ -383,13 +383,13 @@ export function handleConnectionEstablished(
     }
   }
   if (import.meta.env.DEV) {
-    console.debug("Connection established:", data);
+    console.debug("Connection established:");
   }
 }
 
-export function handleSubscribeSuccess(data: Record<string, unknown>) {
+export function handleSubscribeSuccess() {
   if (import.meta.env.DEV) {
-    console.debug("Subscribed to events:", data);
+    console.debug("Subscribed to events:");
   }
 }
 
