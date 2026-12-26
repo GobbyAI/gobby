@@ -55,7 +55,11 @@ network)
         inspect)
             [ "$3" = "$FIXTURE_NETWORK" ] || exit 97
             if [ -f "$FIXTURE_ROOT/network-removed" ]; then
-                printf 'Error: No such network: %s\n' "$3" >&2
+                if [ "$FIXTURE_OWNERSHIP" = network-wrong-absence ]; then
+                    printf 'Error response from daemon: network wrong-id not found\n' >&2
+                else
+                    printf 'Error response from daemon: network %s not found\n' "$3" >&2
+                fi
                 exit 1
             fi
             name=$(/bin/cat "$FIXTURE_ROOT/network-name")
@@ -97,18 +101,38 @@ run)
         printf 'not-a-container-id\n'
         exit 0
     fi
+    case "$FIXTURE_OWNERSHIP" in
+        cancel-run-*)
+            printf x > "$FIXTURE_ROOT/run-started"
+            /bin/sleep 3
+            ;;
+    esac
     printf '%s\n' "$FIXTURE_ID"
     case "$FIXTURE_OWNERSHIP" in run-failed-*) exit 1 ;; esac
     ;;
 cp) ;;
 container|inspect)
     for target do :; done
-    [ "$target" = "$FIXTURE_ID" ] || exit 92
+    name=$(/bin/cat "$FIXTURE_ROOT/name")
+    if [ "$target" != "$FIXTURE_ID" ]; then
+        [ "$target" = "$name" ] || exit 92
+        case "$FIXTURE_OWNERSHIP" in
+            cancel-run-owned|cancel-run-nonce) ;;
+            cancel-run-missing|invalid-id)
+                printf 'Error response from daemon: No such container: %s\n' "$target" >&2
+                exit 1
+                ;;
+            *) exit 92 ;;
+        esac
+    fi
     if [ -f "$FIXTURE_ROOT/removed" ]; then
-        printf 'Error: No such container: %s\n' "$target" >&2
+        if [ "$FIXTURE_OWNERSHIP" = container-wrong-absence ]; then
+            printf 'Error response from daemon: No such container: wrong-id\n' >&2
+        else
+            printf 'Error response from daemon: No such container: %s\n' "$target" >&2
+        fi
         exit 1
     fi
-    name=$(/bin/cat "$FIXTURE_ROOT/name")
     nonce=$(/bin/cat "$FIXTURE_ROOT/nonce")
     id=$FIXTURE_ID
     disposable=true
@@ -116,7 +140,7 @@ container|inspect)
     case "$FIXTURE_OWNERSHIP" in
         id) id=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff ;;
         name) name=other-run ;;
-        nonce|run-failed-nonce) nonce=other-run ;;
+        nonce|run-failed-nonce|cancel-run-nonce) nonce=other-run ;;
         label) disposable=false ;;
         compose) compose=',"com.docker.compose.project":"existing-hub"' ;;
         malformed) printf 'not JSON\n'; exit 0 ;;
@@ -126,14 +150,19 @@ container|inspect)
         network=$(/bin/cat "$FIXTURE_ROOT/network-name")
         ip=127.0.0.1
         extra_port=
+        binding=
         extra_network=
         case "$FIXTURE_OWNERSHIP" in
             public-port) ip=0.0.0.0 ;;
+            empty-host) ip= ;;
             extra-port) extra_port=',"6334/tcp":[{"HostIp":"127.0.0.1","HostPort":"6344"}]' ;;
             extra-network) extra_network=',"foreign":{"NetworkID":"unexpected"}' ;;
         esac
-        settings=$(printf ',"NetworkSettings":{"Ports":{"6333/tcp":[{"HostIp":"%s","HostPort":"%s"}]%s},"Networks":{"%s":{"NetworkID":"%s"}%s}}' \
-            "$ip" "$FIXTURE_PORT" "$extra_port" "$network" "$FIXTURE_NETWORK" "$extra_network")
+        if [ "$FIXTURE_OWNERSHIP" != missing-port ]; then
+            binding=$(printf '"6333/tcp":[{"HostIp":"%s","HostPort":"%s"}]' "$ip" "$FIXTURE_PORT")
+        fi
+        settings=$(printf ',"NetworkSettings":{"Ports":{%s%s},"Networks":{"%s":{"NetworkID":"%s"}%s}}' \
+            "$binding" "$extra_port" "$network" "$FIXTURE_NETWORK" "$extra_network")
     fi
     printf '[{"Id":"%s","Name":"/%s","Config":{"Labels":{"io.gobby.disposable":"%s","io.gobby.run-id":"%s"%s}}%s}]\n' \
         "$id" "$name" "$disposable" "$nonce" "$compose" "$settings"
@@ -143,7 +172,7 @@ rm)
     printf '%s\n' "$target" >> "$FIXTURE_ROOT/removals"
     [ "$target" = "$FIXTURE_ID" ] || exit 93
     case "$FIXTURE_OWNERSHIP" in
-        owned|network-nonce|run-failed-owned|public-port|extra-port|extra-network) ;;
+        owned|network-nonce|run-failed-owned|public-port|extra-port|extra-network|empty-host|missing-port|server-error|redirect|cancel-run-owned|container-wrong-absence|network-wrong-absence) ;;
         *) exit 93 ;;
     esac
     : > "$FIXTURE_ROOT/removed"
@@ -363,12 +392,25 @@ async fn qdrant_fixture(
     Arc<AtomicUsize>,
     tokio::task::JoinHandle<io::Result<()>>,
 ) {
+    qdrant_fixture_with_redirect(ownership, None).await
+}
+
+async fn qdrant_fixture_with_redirect(
+    ownership: &str,
+    redirect_port: Option<u16>,
+) -> (
+    Fixture,
+    u16,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = server.local_addr().unwrap().port();
     let fixture = Fixture::new(ownership, Some(port));
     let key_file = fixture.state.path().join("qdrant-key");
     let requests = Arc::new(AtomicUsize::new(0));
     let request_count = requests.clone();
+    let fail = ownership == "server-error";
     let task = tokio::spawn(async move {
         loop {
             let (stream, _) = server.accept().await?;
@@ -377,6 +419,7 @@ async fn qdrant_fixture(
             let mut line = String::new();
             socket.read_line(&mut line).await?;
             let path = line.split_whitespace().nth(1).unwrap_or_default();
+            let count_request = path.ends_with("/count");
             let result = match path {
                 "/" | "/readyz" => json!(true),
                 "/collections/memory/points/count" => json!({"count": 1}),
@@ -413,6 +456,23 @@ async fn qdrant_fixture(
                     b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 ).await?;
                 continue;
+            }
+            if count_request {
+                if let Some(port) = redirect_port {
+                    let response = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    socket.get_mut().write_all(response.as_bytes()).await?;
+                    continue;
+                }
+                if fail {
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{expected_key}",
+                        expected_key.len()
+                    );
+                    socket.get_mut().write_all(response.as_bytes()).await?;
+                    continue;
+                }
             }
             let body = json!({"result": result, "status": "ok"});
             let header = format!(
@@ -559,7 +619,9 @@ async fn matching_postgres_falkor_and_volume_archives_are_verified() {
         .expect("the matching PostgreSQL roles, rows and schema must verify");
     assert!(status.verified);
     assert_eq!(proof["roles_checked"], 1);
-    assert_isolated(&postgres_fixture.calls("calls"), "none", None);
+    let postgres_calls = postgres_fixture.calls("calls");
+    assert!(postgres_calls.contains("<PGOPTIONS=-c event_triggers=off>"));
+    assert_isolated(&postgres_calls, "none", None);
 
     let falkor_fixture = Fixture::new("owned", None);
     let (status, proof) = falkor_fixture
@@ -612,10 +674,9 @@ fn assert_isolated(calls: &str, network: &str, port: Option<&str>) {
         .split("<run>\n")
         .nth(1)
         .unwrap()
-        .split("<container>\n")
-        .next()
-        .unwrap();
-    assert!(!run_args.contains("<-v>"));
+        .lines()
+        .take_while(|line| !matches!(*line, "<cp>" | "<exec>" | "<container>" | "<rm>"));
+    assert!(!run_args.into_iter().any(|line| line == "<-v>"));
     for mount in arguments("<--mount>") {
         assert!(mount.starts_with("<type=bind,src="), "{mount}");
         assert!(mount.ends_with(",readonly>"), "{mount}");
@@ -633,7 +694,11 @@ async fn an_invalid_launch_identity_is_never_removed_by_name() {
         .unwrap_err();
     assert!(error.to_string().contains("may remain"), "{error}");
     assert!(fixture.calls("calls").contains("<run>"));
-    assert!(!fixture.calls("calls").contains("<inspect>"));
+    assert!(
+        fixture
+            .calls("calls")
+            .contains(&format!("<inspect>\n<{}>", fixture.calls("name")))
+    );
     assert!(fixture.calls("removals").is_empty());
 }
 
@@ -659,6 +724,79 @@ async fn a_failed_launch_settles_only_a_confirmed_container() {
 }
 
 #[tokio::test]
+async fn cancelled_launch_recovers_only_an_owned_id() {
+    for ownership in ["cancel-run-owned", "cancel-run-nonce", "cancel-run-missing"] {
+        let fixture = Fixture::new(ownership, None);
+        let marker = fixture.state.path().join("run-started");
+        let fifo = tokio::process::Command::new("mkfifo")
+            .arg(&marker)
+            .status()
+            .await
+            .unwrap();
+        assert!(fifo.success());
+        let mut notification = PipeOptions::new().open_receiver(&marker).unwrap();
+        let _keep_open = PipeOptions::new().open_sender(&marker).unwrap();
+        let cancel = CancelSignal::new();
+        let stop = async {
+            assert_eq!(notification.read_u8().await.unwrap(), b'x');
+            cancel.cancel();
+        };
+        let manifest = falkor(&fixture, 1);
+        let (result, signalled) = tokio::join!(
+            fixture.verify_until("falkordb", &manifest, &cancel),
+            tokio::time::timeout(WAIT, stop),
+        );
+        signalled.expect("cancel must target the in-flight launch");
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+        let calls = fixture.calls("calls");
+        assert!(calls.contains(&format!("<inspect>\n<{}>", fixture.calls("name"))));
+        if ownership == "cancel-run-owned" {
+            assert!(!error.to_string().contains("may remain"), "{error}");
+            assert_eq!(
+                fixture.calls("removals").lines().collect::<Vec<_>>(),
+                [CONTAINER_ID]
+            );
+        } else {
+            assert!(error.to_string().contains("may remain"), "{error}");
+            assert!(fixture.calls("removals").is_empty(), "{ownership}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_inspection_for_another_id_cannot_confirm_absence() {
+    let fixture = Fixture::new("container-wrong-absence", None);
+    let error = fixture
+        .verify("falkordb", &falkor(&fixture, 1))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("could not confirm removal of scratch container"),
+        "{error}"
+    );
+
+    let (fixture, _, _, server) = qdrant_fixture("network-wrong-absence").await;
+    let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
+    let error = fixture
+        .verify("qdrant", &qdrant(&fixture, 1, &digest))
+        .await
+        .unwrap_err();
+    server.abort();
+    if let Ok(finished) = server.await {
+        finished.expect("fixture server must handle every request");
+    }
+    assert!(
+        error
+            .to_string()
+            .contains("could not confirm removal of scratch network"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn a_foreign_network_is_not_removed() {
     let (fixture, _, _, server) = qdrant_fixture("network-nonce").await;
     let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
@@ -681,38 +819,116 @@ async fn a_foreign_network_is_not_removed() {
 
 #[tokio::test]
 async fn qdrant_refuses_unexpected_bindings_before_http() {
-    for ownership in ["public-port", "extra-port", "extra-network"] {
-        let (fixture, _, requests, server) = qdrant_fixture(ownership).await;
-        let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
-        let result = fixture
-            .verify("qdrant", &qdrant(&fixture, 1, &digest))
-            .await;
+    for ownership in ["public-port", "extra-port", "empty-host", "missing-port"] {
+        assert_eq!(
+            qdrant_refused_binding_requests(ownership).await,
+            0,
+            "{ownership}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn qdrant_refuses_other_networks_before_http() {
+    assert_eq!(qdrant_refused_binding_requests("extra-network").await, 0);
+}
+
+async fn qdrant_refused_binding_requests(ownership: &str) -> usize {
+    let (fixture, _, requests, server) = qdrant_fixture(ownership).await;
+    let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
+    let result = fixture
+        .verify("qdrant", &qdrant(&fixture, 1, &digest))
+        .await;
+    server.abort();
+    if let Ok(finished) = server.await {
+        finished.expect("fixture server must handle every request");
+    }
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("scratch Qdrant binding"),
+        "{ownership}: {error}"
+    );
+    let key = fixture.calls("qdrant-key");
+    assert!(!key.is_empty());
+    assert!(!error.to_string().contains(&key));
+    assert_eq!(
+        fixture.calls("removals").lines().collect::<Vec<_>>(),
+        [CONTAINER_ID]
+    );
+    requests.load(Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn qdrant_replay_errors_are_redacted_and_keys_differ() {
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let (fixture, _, requests, server) = qdrant_fixture("server-error").await;
+        let error = fixture
+            .verify("qdrant", &qdrant(&fixture, 1, &"0".repeat(64)))
+            .await
+            .unwrap_err();
         server.abort();
         if let Ok(finished) = server.await {
             finished.expect("fixture server must handle every request");
         }
-        let error = result.unwrap_err();
+        assert!(requests.load(Ordering::Relaxed) >= 2);
         assert!(
-            error.to_string().contains("scratch Qdrant binding"),
-            "{ownership}: {error}"
+            error.to_string().contains("scratch Qdrant request failed"),
+            "{error}"
         );
-        assert_eq!(requests.load(Ordering::Relaxed), 0, "{ownership}");
-        assert_eq!(
-            fixture.calls("removals").lines().collect::<Vec<_>>(),
-            [CONTAINER_ID]
-        );
+        let key = fixture.calls("qdrant-key");
+        assert!(key.len() >= 32);
+        assert!(!error.to_string().contains(&key));
+        keys.push(key);
     }
+    assert_ne!(keys[0], keys[1]);
+}
+
+#[tokio::test]
+async fn qdrant_redirect_never_contacts_the_second_listener() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let redirected = listener.local_addr().unwrap().port();
+    let mut redirect_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = BufReader::new(stream);
+        let mut request = String::new();
+        socket.read_line(&mut request).await?;
+        socket.get_mut().write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ).await
+    });
+    let (fixture, _, requests, server) =
+        qdrant_fixture_with_redirect("redirect", Some(redirected)).await;
+    let error = fixture
+        .verify("qdrant", &qdrant(&fixture, 1, &"0".repeat(64)))
+        .await
+        .unwrap_err();
+    server.abort();
+    if let Ok(finished) = server.await {
+        finished.expect("fixture server must handle every request");
+    }
+    assert!(requests.load(Ordering::Relaxed) >= 2);
+    assert!(
+        error.to_string().contains("scratch Qdrant request failed"),
+        "{error}"
+    );
+    if let Ok(finished) =
+        tokio::time::timeout(Duration::from_millis(100), &mut redirect_server).await
+    {
+        finished
+            .expect("second listener must respond")
+            .expect("second listener I/O");
+        panic!("the second listener received a redirected request");
+    }
+    redirect_server.abort();
+    let _ = redirect_server.await;
 }
 
 #[tokio::test]
 async fn corrupt_artifacts_are_refused_before_container_start() {
     let fixture = Fixture::new("owned", None);
     let manifest = falkor(&fixture, 1);
-    fs::write(
-        fixture.backup.join("falkordb/dump.rdb"),
-        b"changed after backup",
-    )
-    .unwrap();
+    fs::write(fixture.backup.join("falkordb/dump.rdb"), b"changed after").unwrap();
     let error = fixture.verify("falkordb", &manifest).await.unwrap_err();
     assert!(error.to_string().contains("digest"), "{error}");
     assert!(fixture.calls("calls").is_empty());
@@ -757,47 +973,59 @@ async fn postgres_globals_and_replay_errors_do_not_disclose_credentials() {
 
 #[tokio::test]
 async fn volume_archives_cannot_escape_scratch() {
-    for link_target in [None, Some("../outside"), Some("inside")] {
-        let fixture = Fixture::new("owned", None);
-        let mut manifest = volume(&fixture, false);
-        let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o600);
-        if let Some(target) = link_target {
-            if target == "inside" {
-                let mut regular = tar::Header::new_gnu();
-                regular.set_mode(0o600);
-                regular.set_size(4);
-                regular.set_cksum();
-                archive
-                    .append_data(&mut regular, target, &b"data"[..])
-                    .unwrap();
-            }
-            header.set_path("link").unwrap();
-            header.set_size(0);
-            header.set_entry_type(tar::EntryType::Symlink);
-            header.set_link_name(target).unwrap();
-        } else {
-            header.as_mut_bytes()[..10].copy_from_slice(b"../outside");
-            header.set_size(4);
-        }
-        header.set_cksum();
-        let body: &[u8] = if link_target.is_some() { b"" } else { b"data" };
-        archive.append(&header, body).unwrap();
-        let bytes = archive.into_inner().unwrap().finish().unwrap();
-        manifest.artifacts[0] = artifact(&fixture.backup, "volumes/fixture.tar.gz", &bytes);
-        let entries_before = fs::read_dir(fixture.state.path()).unwrap().count();
-        let error = fixture.verify("volumes", &manifest).await.unwrap_err();
-        assert!(
-            error.to_string().contains("unsafe") || error.to_string().contains("link"),
-            "{error}"
-        );
-        assert!(!fixture.state.path().join("outside").exists());
+    assert_eq!(
+        archive_refusal(None).await,
+        "volume archive has an unsafe member path"
+    );
+}
+
+#[tokio::test]
+async fn volume_archives_refuse_linked_members() {
+    for target in ["../outside", "inside"] {
         assert_eq!(
-            fs::read_dir(fixture.state.path()).unwrap().count(),
-            entries_before
+            archive_refusal(Some(target)).await,
+            "volume archive has a linked or special member"
         );
     }
+}
+
+async fn archive_refusal(link_target: Option<&str>) -> String {
+    let fixture = Fixture::new("owned", None);
+    let mut manifest = volume(&fixture, false);
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o600);
+    if let Some(target) = link_target {
+        if target == "inside" {
+            let mut regular = tar::Header::new_gnu();
+            regular.set_mode(0o600);
+            regular.set_size(4);
+            regular.set_cksum();
+            archive
+                .append_data(&mut regular, target, &b"data"[..])
+                .unwrap();
+        }
+        header.set_path("link").unwrap();
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_link_name(target).unwrap();
+    } else {
+        header.as_mut_bytes()[..10].copy_from_slice(b"../outside");
+        header.set_size(4);
+    }
+    header.set_cksum();
+    let body: &[u8] = if link_target.is_some() { b"" } else { b"data" };
+    archive.append(&header, body).unwrap();
+    let bytes = archive.into_inner().unwrap().finish().unwrap();
+    manifest.artifacts[0] = artifact(&fixture.backup, "volumes/fixture.tar.gz", &bytes);
+    let entries_before = fs::read_dir(fixture.state.path()).unwrap().count();
+    let error = fixture.verify("volumes", &manifest).await.unwrap_err();
+    assert!(!fixture.state.path().join("outside").exists());
+    assert_eq!(
+        fs::read_dir(fixture.state.path()).unwrap().count(),
+        entries_before
+    );
+    error.to_string()
 }
 
 #[tokio::test]
