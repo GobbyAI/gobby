@@ -65,15 +65,13 @@ struct Output(Mutex<Vec<Value>>);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_str(&text).unwrap());
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&text).unwrap());
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -84,6 +82,7 @@ impl WsSender for Output {
 #[derive(Default)]
 struct Fake {
     normal_mode: AtomicBool,
+    provider_mode_context: AtomicBool,
     mode_gate_results: Mutex<Vec<provider_mode::ObservedGate>>,
     provider_mode_ready: Notify,
     resume_mode_probe: Notify,
@@ -279,6 +278,23 @@ impl HostPorts for Fake {
 struct Provider(&'static str, Arc<Fake>);
 
 impl ProviderHost for Provider {
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        let custom = self.1.provider_mode_context.load(Ordering::SeqCst);
+        if custom && mode == ChatMode::Normal {
+            return Some("Provider mode instructions".into());
+        }
+        let mut context = super::interactions::managed_mode_context(mode, approved, feedback)?;
+        if custom {
+            context.push_str(provider_mode::PLAN_CONTEXT_MARKER);
+        }
+        Some(context)
+    }
+
     fn start<'a>(
         &'a self,
         request: &'a TurnRequest,
@@ -322,14 +338,13 @@ impl ProviderHost for Provider {
         Box::pin(async move {
             self.1.record(&format!("stream {}", request.request_id));
             assert!(callbacks.hooks(&request.request_id).is_ok());
-            let plan_mode = self.1.plan_mode.load(Ordering::SeqCst);
-            if plan_mode {
-                self.1
-                    .prompts
-                    .lock()
-                    .unwrap()
-                    .push(request.injected_context.clone().unwrap_or_default());
-            }
+            let track_prompt = self.1.plan_mode.load(Ordering::SeqCst)
+                || self.1.provider_mode_context.load(Ordering::SeqCst);
+            self.1
+                .prompts
+                .lock()
+                .unwrap()
+                .push(request.injected_context.clone().unwrap_or_default());
             *self.1.stream_callbacks.lock().unwrap() = Some(callbacks.clone());
             self.1.started.notify_one();
             if request.request_id == APPROVAL_SPLIT {
@@ -369,6 +384,9 @@ impl ProviderHost for Provider {
             if request.request_id == interactions::UNDECIDED_APPROVAL {
                 interactions::drive_undecided_approval(output, &callbacks).await?;
             }
+            if request.request_id == interactions::FLAGGED_APPROVAL {
+                interactions::drive_flagged_approval(output, &callbacks).await?;
+            }
             if request.request_id == lifecycle::ORPHAN_CANCEL {
                 lifecycle::emit_orphan_before_stop(output).await?;
             }
@@ -376,7 +394,7 @@ impl ProviderHost for Provider {
             if self.1.stream_failed.load(Ordering::SeqCst) {
                 return Err(TurnStreamError::Internal);
             }
-            if plan_mode {
+            if track_prompt {
                 callbacks
                     .prompt_delivered(&request.request_id)
                     .await

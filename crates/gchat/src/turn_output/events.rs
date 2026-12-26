@@ -33,6 +33,15 @@ pub struct ToolCallEvent {
     pub raw_output: Option<Value>,
 }
 
+impl ToolCallEvent {
+    pub(super) fn display_status(&self) -> &str {
+        self.status
+            .as_deref()
+            .filter(|status| !matches!(*status, "" | "pending_approval"))
+            .unwrap_or("calling")
+    }
+}
+
 /// A tool's result, distinct from a provider stream failure.
 pub struct ToolResultEvent {
     pub tool_call_id: String,

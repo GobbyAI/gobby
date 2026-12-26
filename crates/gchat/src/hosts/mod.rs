@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::turn_hooks::TurnPolicy;
 use crate::turn_output::{STREAM_UNAVAILABLE as UNAVAILABLE, TurnStreamError};
+use crate::ws_config::ChatMode;
 use crate::ws_turn::{
     TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
 };
@@ -33,6 +34,17 @@ pub enum StopOutcome {
 }
 
 pub trait ProviderHost: Send + Sync {
+    /// Render mode context while the chat state is locked. Implementations must
+    /// be pure and include supplied feedback whenever they return context.
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        interactions::managed_mode_context(mode, approved, feedback)
+    }
+
     /// A failed start must leave no provider process behind. A cancelled start
     /// may be partial, so the router calls stop on the provider it selected.
     fn start<'a>(
@@ -250,6 +262,17 @@ impl TurnHost for ChatHosts {
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
+            self.prepare_with_host_status(request)
+                .await
+                .map(|(session, _)| session)
+        })
+    }
+
+    fn prepare_with_host_status<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        Box::pin(async move {
             let target = &request.target;
             let gate = self.registry.lock(target).await;
             let current = self.registry.ready(target).await?;
@@ -285,7 +308,7 @@ impl TurnHost for ChatHosts {
                     .clone()
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 state.started = Some(started.clone());
-                return Ok(started);
+                return Ok((started, false));
             }
             let launch = self
                 .ports
@@ -320,7 +343,7 @@ impl TurnHost for ChatHosts {
             }
             session.state().started = Some(started.clone());
             starting.gate.take();
-            Ok(started)
+            Ok((started, true))
         })
     }
 
@@ -347,6 +370,7 @@ impl TurnHost for ChatHosts {
             let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())
                 .map_err(|_| TurnStreamError::Internal)?;
+            output.bind_callbacks(callbacks.clone());
             drop(gate);
             let mut adjusted;
             let request = if let Some(context) = context {
