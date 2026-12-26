@@ -3750,6 +3750,14 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Native start refuses symlinked plan paths and pending project metadata recovery before
   creating a run. It stores the plan path relative to its selected, registered checkout and the
   worker verifies that checkout again before reading the plan.
+- Python and native expansion both leave a run `pending` if the daemon stops after the run
+  commits and before its worker starts. The stale sweep checks `running` and `applying`.
+  A later start with reuse enabled returns the pending run. Call `resume_expansion_run` with
+  that run ID to schedule a worker.
+- Before activating native expansion, prove that revoking or changing the caller's project
+  after the initial read prevents the separate parent-scoped stale sweep from writing under
+  stale authority. Also prove that an indeterminate cancel which committed still settles live
+  and durable subscribers when no other writer owns completion delivery.
 <!-- gport:end debt:PLANS -->
 
 ### AI-2: AI 2: embedding switch and the serving lease
