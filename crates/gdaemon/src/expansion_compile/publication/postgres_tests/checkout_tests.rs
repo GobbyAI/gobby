@@ -3,12 +3,20 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use gobby_plans::expansion_runs::ExpansionStatus;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{Fixture, ORIGINAL, PLAN_PATH, PROJECT, RUN};
-use crate::expansion_compile::publication::{Recovery, read_run, recover_registered};
+use super::{Fixture, ORIGINAL, PLAN_PATH, PROJECT, RUN, TASK};
+use crate::expansion_compile::{
+    CompileChecks,
+    contract::{open_folder, read_source},
+    inputs::parent_task,
+    publication::{Recovery, read_run, recover_registered},
+    store_compile,
+};
 
 const OWNER: Uuid = Uuid::from_u128(0x79210);
 const MACHINE: Uuid = Uuid::from_u128(0x79211);
@@ -16,6 +24,7 @@ const SESSION: Uuid = Uuid::from_u128(0x79212);
 const FIRST: Uuid = Uuid::from_u128(0x79213);
 const SECOND: Uuid = Uuid::from_u128(0x79214);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(0x79215);
+const OTHER_MACHINE: Uuid = Uuid::from_u128(0x79216);
 
 struct Checkouts {
     fixture: Fixture,
@@ -247,5 +256,117 @@ async fn prepared_checkout_without_a_binding_cannot_recover() -> Result<()> {
     ).await?;
     checkouts.assert_refused().await?;
     assert_eq!(fs::read_to_string(checkouts.fixture.plan_path())?, ORIGINAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_primary_root_cannot_recover() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let primary = checkouts.primary.path().canonicalize()?;
+    let rebound = checkouts.fixture.root.path().canonicalize()?;
+    let client = checkouts.fixture.pool.get().await?;
+    let binding = json!({
+        "kind": "primary",
+        "root_digest": format!("{:x}", Sha256::digest(primary.as_os_str().as_encoded_bytes())),
+    });
+    client.execute(
+        "UPDATE expansion_runs SET checkpoints_json = jsonb_set(checkpoints_json, '{compile_prepare,checkout}', $2)
+         WHERE id = $1",
+        &[&RUN, &binding],
+    ).await?;
+    client
+        .execute(
+            "UPDATE project_checkouts SET root_path = $3 WHERE machine_id = $1 AND project_id = $2",
+            &[
+                &MACHINE,
+                &PROJECT,
+                &rebound.to_str().context("test path is UTF-8")?,
+            ],
+        )
+        .await?;
+    drop(client);
+    checkouts.assert_refused().await?;
+    assert_eq!(fs::read_to_string(rebound.join(PLAN_PATH))?, ORIGINAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_worktree_on_another_machine_cannot_recover() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let client = checkouts.fixture.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&OTHER_MACHINE, &OWNER],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE worktrees SET machine_id = $2 WHERE id = $1",
+            &[&FIRST, &OTHER_MACHINE],
+        )
+        .await?;
+    drop(client);
+    checkouts.assert_refused().await?;
+    assert_eq!(fs::read_to_string(checkouts.fixture.plan_path())?, ORIGINAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_prepare_commits_the_checkout_binding_with_the_candidate() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let fixture = &checkouts.fixture;
+    let pool = &fixture.pool;
+    let root = fixture.root.path().canonicalize()?;
+    let client = pool.get().await?;
+    client
+        .execute(
+            "UPDATE sessions SET workspace_path = $2 WHERE id = $1",
+            &[&SESSION, &root.to_str().context("test path is UTF-8")?],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE expansion_runs SET checkpoints_json = '{}'::jsonb WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    drop(client);
+    let run = read_run(pool, RUN).await?;
+    let parent = parent_task(pool, PROJECT, TASK).await?;
+    let source = read_source(pool, MACHINE, &run, &parent).await?;
+    let folder = open_folder(source.root.clone(), PROJECT).await?;
+    let (_sender, cancelled) = watch::channel(false);
+    let checks = CompileChecks {
+        spec: fixture.prepared.compiled_spec.clone(),
+        validation: fixture.prepared.compile_validation.clone(),
+        qa: fixture.prepared.expansion_qa.clone(),
+    };
+    store_compile(
+        pool,
+        &run,
+        pool.capture_fence(),
+        &cancelled,
+        Some((&folder, &source)),
+        &checks,
+        Some(&fixture.prepared),
+    )
+    .await?;
+    let committed = read_run(pool, RUN).await?;
+    let checkpoints = committed.checkpoints.context("prepare must commit")?;
+    assert_eq!(committed.status, ExpansionStatus::Running);
+    assert_eq!(
+        checkpoints["compile_prepare"]["candidate"],
+        fixture.prepared.candidate
+    );
+    assert_eq!(
+        checkpoints["compile_prepare"]["checkout"],
+        json!({
+            "kind": "worktree",
+            "id": FIRST,
+            "root_digest": format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes())),
+        })
+    );
+    assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
     Ok(())
 }

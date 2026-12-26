@@ -191,16 +191,16 @@ impl ExpansionCompiler {
         } else {
             None
         };
-        let stored = self
-            .store_compile(
-                &run,
-                fence.clone(),
-                &cancelled,
-                folder.as_ref().zip(source.as_ref()),
-                &checks,
-                prepare.as_ref(),
-            )
-            .await?;
+        let stored = store_compile(
+            &self.pool,
+            &run,
+            fence.clone(),
+            &cancelled,
+            folder.as_ref().zip(source.as_ref()),
+            &checks,
+            prepare.as_ref(),
+        )
+        .await?;
         match folder {
             Some(folder) if checkpoint(&stored)?.is_some() => Ok(recovered_run(
                 publication::recover(&self.pool, fence, folder, stored, Some(&cancelled)).await?,
@@ -208,19 +208,20 @@ impl ExpansionCompiler {
             _ => Ok(stored),
         }
     }
+}
 
-    async fn store_compile(
-        &self,
-        run: &ExpansionRun,
-        fence: FenceCapture,
-        cancelled: &watch::Receiver<bool>,
-        source: Option<(&PlanFolder, &Source)>,
-        checks: &CompileChecks,
-        prepare: Option<&PreparedPlan>,
-    ) -> Result<ExpansionRun> {
-        ensure_running(cancelled)?;
-        let run_id = run.id;
-        fence.clone().scope(self.pool.transaction_finalizing_until(
+async fn store_compile(
+    pool: &Pool,
+    run: &ExpansionRun,
+    fence: FenceCapture,
+    cancelled: &watch::Receiver<bool>,
+    source: Option<(&PlanFolder, &Source)>,
+    checks: &CompileChecks,
+    prepare: Option<&PreparedPlan>,
+) -> Result<ExpansionRun> {
+    ensure_running(cancelled)?;
+    let run_id = run.id;
+    fence.clone().scope(pool.transaction_finalizing_until(
             Instant::now() + WRITE_TIMEOUT, WRITE_TIMEOUT, None, true, async |tx| {
                 let locked = lock_run(tx, run_id).await?;
                 ensure!(locked.project_id == run.project_id
@@ -236,7 +237,7 @@ impl ExpansionCompiler {
                     if let Some(plan) = prepare {
                         lock_registration(tx, folder, &locked, &source.path, plan.registry_id).await?;
                     }
-                    fence.with_current_binding(&self.pool, || folder.verify_source(&source.path, &source.bytes))??;
+                    fence.with_current_binding(pool, || folder.verify_source(&source.path, &source.bytes))??;
                 }
                 ensure_running(cancelled)?;
                 if let Some(prepare) = prepare {
@@ -257,11 +258,10 @@ impl ExpansionCompiler {
                 }
                 let stored = expansion_runs::get(tx, run_id).await?.context("expansion run disappeared during compile")?;
                 ensure_running(cancelled)?;
-                fence.with_current_binding(&self.pool, || ())?;
+                fence.with_current_binding(pool, || ())?;
                 Ok(stored)
             },
-        )).await
-    }
+    )).await
 }
 
 struct CompileChecks {
