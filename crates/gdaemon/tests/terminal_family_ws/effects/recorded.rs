@@ -94,6 +94,7 @@ struct Effects {
     spawns: AtomicUsize,
     host_calls: AtomicUsize,
     writes: AtomicUsize,
+    ownership_reads: AtomicUsize,
     inventory_reads: AtomicUsize,
 }
 
@@ -143,6 +144,7 @@ impl Effects {
             spawns: AtomicUsize::new(0),
             host_calls: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
+            ownership_reads: AtomicUsize::new(0),
             inventory_reads: AtomicUsize::new(0),
         }
     }
@@ -161,6 +163,7 @@ impl TerminalEffects for Effects {
         &self,
         machine: Uuid,
     ) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {
+        self.ownership_reads.fetch_add(1, Ordering::Relaxed);
         self.base.machine_owner(machine)
     }
 
@@ -276,6 +279,7 @@ fn case_context(
     effects: Arc<Effects>,
     published: Arc<Published>,
     missing_manager: bool,
+    home: std::path::PathBuf,
 ) -> (Arc<FamilyContext>, Option<Arc<TerminalLease>>) {
     let handle = TerminalHandle::default();
     let lease = (!missing_manager).then(|| TerminalLease::new(effects));
@@ -292,7 +296,7 @@ fn case_context(
         budget: None,
         serve_pool: None,
         config,
-        home: Default::default(),
+        home,
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
@@ -311,6 +315,10 @@ async fn replay(case: Recording) {
     assert!(case.peer_replies.is_empty() || case.frames.len() == case.peer_replies.len());
     let effects = Arc::new(Effects::new(&case.name).await);
     let published = Arc::new(Published::default());
+    let home = tempfile::tempdir().expect("isolated inventory home");
+    tokio::fs::write(home.path().join("machine_id"), MACHINE.to_string())
+        .await
+        .expect("isolated machine identity");
     let (context, lease) = case_context(
         Arc::clone(&effects),
         Arc::clone(&published),
@@ -318,6 +326,7 @@ async fn replay(case: Recording) {
             case.name.as_str(),
             "create_manager_unavailable" | "list_no_manager"
         ),
+        home.path().to_owned(),
     );
     let before = effects.host_calls.load(Ordering::Relaxed);
     let (host_baseline, replies_match) = if case.name.starts_with("confined_") {
@@ -350,6 +359,23 @@ async fn replay(case: Recording) {
             effects.inventory_reads.load(Ordering::Relaxed),
             0,
             "inventory reached through a denied request"
+        );
+    }
+    if case.name == "list_not_owned" {
+        assert_eq!(
+            effects.ownership_reads.load(Ordering::Relaxed),
+            1,
+            "foreign owner lookup"
+        );
+    }
+    if matches!(
+        case.name.as_str(),
+        "list_first_page" | "list_next_page" | "list_states_match" | "list_page_too_large"
+    ) {
+        assert_eq!(
+            effects.inventory_reads.load(Ordering::Relaxed),
+            1,
+            "recorded inventory query"
         );
     }
     if effects.refuse_kill {
@@ -485,11 +511,12 @@ async fn replay_claim(
             .close_admission()
             .await
             .into_iter()
-            .map(|token| token.id.to_string())
+            .map(|token| token.id)
             .collect();
         let mut expected: Vec<_> = [attachment, peer_id]
             .into_iter()
             .filter(|id| !id.is_empty())
+            .map(|id| Uuid::parse_str(&id).expect("wire attachment UUID"))
             .collect();
         actual.sort_unstable();
         expected.sort_unstable();
@@ -504,7 +531,7 @@ async fn replay_browser(case: &Recording, context: Arc<FamilyContext>) -> bool {
         &OWNER.to_string(),
         &AgentClaims {
             kind: "agent_run".into(),
-            session_id: "terminal-recording-session".into(),
+            session_id: "terminal-fixture-session".into(),
             project_id: PROJECT.into(),
             machine_id: MACHINE.to_string(),
             agent_run_id: Some("terminal-recording-run".into()),
