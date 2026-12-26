@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gobby_core::{domain_error::DomainError, git_child::GitOutput};
+use gobby_core::{
+    domain_error::DomainError,
+    git_child::{GitOutput, with_mutation_locks},
+};
 use gobby_source::{
     checkout_guard::{Change, ChangeError, CheckoutAuthority, GuardedCheckout},
     merge::GitVerificationError,
@@ -17,7 +20,7 @@ use super::{
 
 const MERGE_TIMEOUT: Duration = Duration::from_secs(120);
 
-enum Stop {
+pub(super) enum Stop {
     Refused(Value),
     Denied(DomainError),
     Unsettled,
@@ -42,7 +45,7 @@ pub(super) fn guard_error(error: GitVerificationError) -> String {
 }
 
 #[derive(Default)]
-struct Effects {
+pub(super) struct Effects {
     changed: bool,
     original_branch: Option<String>,
     stash: Option<String>,
@@ -58,7 +61,7 @@ impl Effects {
         self.result(checkout.change(authority, change).await)
     }
 
-    async fn run_at(
+    pub(super) async fn run_at(
         &mut self,
         checkout: &GuardedCheckout,
         authority: &impl CheckoutAuthority<Error = DomainError>,
@@ -82,26 +85,29 @@ impl Effects {
                 self.changed = true;
                 Ok(output)
             }
+            Err(ChangeError::Refused(GitVerificationError::RefusedCheckout)) if self.changed => {
+                Err(Stop::Unsettled)
+            }
             Err(ChangeError::Refused(error)) => Err(error.into()),
             Err(ChangeError::Denied(error)) if !self.changed => Err(Stop::Denied(error)),
             Err(ChangeError::Denied(_) | ChangeError::Unsettled) => Err(Stop::Unsettled),
         }
     }
 
-    async fn stash(
+    pub(super) async fn stash_named(
         &mut self,
         target: &GuardedCheckout,
-        authority: &WorktreeAuthority<'_>,
+        authority: &impl CheckoutAuthority<Error = DomainError>,
+        marker: &str,
     ) -> Result<(), Stop> {
-        let marker = format!("gobby-merge-{}", Uuid::new_v4());
         let result = self
-            .run(target, authority, Change::StashGobby(&marker))
+            .run(target, authority, Change::StashGobby(marker))
             .await;
         if result.is_err() {
             target.reserve_recovery();
         }
         self.stash = target
-            .stash_by_marker(&marker)
+            .stash_by_marker(marker)
             .await
             .map_err(|_| Stop::Unsettled)?;
         if let Some(oid) = &self.stash {
@@ -115,6 +121,10 @@ impl Effects {
         } else {
             Err(Stop::Unsettled)
         }
+    }
+
+    pub(super) fn stash_oid(&self) -> Option<&str> {
+        self.stash.as_deref()
     }
 
     async fn restore(
@@ -231,6 +241,7 @@ async fn open_repositories(
 }
 
 pub(super) async fn land(
+    home: &Path,
     names: &Names,
     target_worktree: Option<String>,
     authority: &WorktreeAuthority<'_>,
@@ -254,56 +265,83 @@ pub(super) async fn land(
         target: linked_target.as_ref().unwrap_or(&project),
         target_worktree: target_name,
     };
-    let result = perform(names, &repositories, authority, &mut effects).await;
-    if matches!(result, Err(Stop::Unsettled))
-        || effects
-            .restore(repositories.target, authority)
-            .await
-            .is_err()
-    {
-        return Ok(unsettled(names, target_name, &effects));
-    }
-    let (mode, sha, mark) = match result {
-        Ok(landed) => landed,
-        Err(Stop::Refused(details)) => {
-            return Ok(answer(names, target_name, with_stash(details, &effects)));
+    let identity = match project.repository_id().await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return Ok(answer(
+                names,
+                target_name,
+                super::failure(guard_error(error)),
+            ));
         }
-        Err(Stop::Denied(error)) => return Err(error),
-        Err(Stop::Unsettled) => return Ok(unsettled(names, target_name, &effects)),
     };
-    let cutover = match names.cutover_required(authority.pool, task).await {
-        Ok(cutover) => cutover,
-        Err(_) => return Ok(unsettled(names, target_name, &effects)),
+    let Some(lock) =
+        crate::checkout_locks::target(home, identity).map_err(DomainError::internal)?
+    else {
+        return Ok(answer(
+            names,
+            target_name,
+            super::failure("Target checkout is busy"),
+        ));
     };
-    if project.current().is_err()
-        || repositories
-            .target
-            .oid(&names.target_ref())
-            .await
-            .as_deref()
-            != Ok(sha.as_str())
-        || authority.check().await.is_err()
-    {
-        return Ok(unsettled(names, target_name, &effects));
-    }
-    if mark && !matches!(authority.settle().await, Ok(true)) {
-        return Ok(unsettled(names, target_name, &effects));
-    }
-    let mut details = json!({
-        "message": format!("Merged {} into local {}", names.source, names.target),
-        "landing": mode,
-        "merged": true,
-        "pushed": false,
-        "merge_sha": sha,
-        "target_head_sha": sha,
-        "commit_sha": sha,
-        "cutover_required": cutover,
-    });
-    if cutover {
-        details["changed_schema_identity_path"] = json!(SCHEMA_IDENTITY_PATH);
-        details["cutover_command"] = json!(CUTOVER_COMMAND);
-    }
-    Ok(answer(names, target_name, with_stash(details, &effects)))
+    with_mutation_locks(vec![lock], async {
+        #[cfg(feature = "checkout-merge-test-support")]
+        {
+            authority.check().await?;
+            crate::checkout_merge_test::admitted();
+        }
+        let result = perform(names, &repositories, authority, &mut effects).await;
+        if matches!(result, Err(Stop::Unsettled))
+            || effects
+                .restore(repositories.target, authority)
+                .await
+                .is_err()
+        {
+            return Ok(unsettled(names, target_name, &effects));
+        }
+        let (mode, sha, mark) = match result {
+            Ok(landed) => landed,
+            Err(Stop::Refused(details)) => {
+                return Ok(answer(names, target_name, with_stash(details, &effects)));
+            }
+            Err(Stop::Denied(error)) => return Err(error),
+            Err(Stop::Unsettled) => return Ok(unsettled(names, target_name, &effects)),
+        };
+        let cutover = match names.cutover_required(authority.pool, task).await {
+            Ok(cutover) => cutover,
+            Err(_) => return Ok(unsettled(names, target_name, &effects)),
+        };
+        if project.current().is_err()
+            || repositories
+                .target
+                .oid(&names.target_ref())
+                .await
+                .as_deref()
+                != Ok(sha.as_str())
+            || authority.check().await.is_err()
+        {
+            return Ok(unsettled(names, target_name, &effects));
+        }
+        if mark && !matches!(authority.settle().await, Ok(true)) {
+            return Ok(unsettled(names, target_name, &effects));
+        }
+        let mut details = json!({
+            "message": format!("Merged {} into local {}", names.source, names.target),
+            "landing": mode,
+            "merged": true,
+            "pushed": false,
+            "merge_sha": sha,
+            "target_head_sha": sha,
+            "commit_sha": sha,
+            "cutover_required": cutover,
+        });
+        if cutover {
+            details["changed_schema_identity_path"] = json!(SCHEMA_IDENTITY_PATH);
+            details["cutover_command"] = json!(CUTOVER_COMMAND);
+        }
+        Ok(answer(names, target_name, with_stash(details, &effects)))
+    })
+    .await
 }
 
 async fn perform(
@@ -332,42 +370,24 @@ async fn perform(
         effects.original_branch = Some(original_branch);
     }
     let target_head = target.oid("HEAD").await?;
-    target.preflight(&source_head).await?;
-    let stage = target.staged_paths().await?;
-    let records = target.status().await?;
-    let dirty = status_paths(&records)?;
-    let changed = target.incoming_paths(&source_head).await?;
-    let mut overlapping: Vec<_> = dirty
-        .iter()
-        .filter_map(|(path, _)| (!is_gobby(path)).then_some(*path))
-        .chain(stage.iter().map(String::as_str))
-        .filter(|dirty| changed.iter().any(|incoming| overlaps(dirty, incoming)))
-        .collect();
-    overlapping.sort_unstable();
-    overlapping.dedup();
-    if !overlapping.is_empty() {
-        let dirty_files: Vec<_> = dirty
-            .iter()
-            .filter_map(|(path, entry)| (!is_gobby(path)).then_some(*entry))
-            .collect();
-        return Err(Stop::Refused(json!({
-            "success": false,
-            "error": "Target checkout has uncommitted changes that overlap merge",
-            "dirty_files": dirty_files,
-            "overlapping_dirty_paths": overlapping,
-        })));
-    }
-
-    if dirty
-        .iter()
-        .any(|(path, line)| is_gobby(path) && !line.starts_with("??"))
-        && !stage.iter().any(|path| is_gobby(path))
-    {
-        effects.stash(target, authority).await?;
+    let (stage, stash) = inspect_target(target, &source_head).await?;
+    if stash {
+        let marker = format!("gobby-merge-{}", Uuid::new_v4());
+        effects.stash_named(target, authority, &marker).await?;
     }
 
     let mode = if stage.is_empty() {
-        merge_step(target, authority, effects, &target_head, &source_head, None).await?;
+        let late = WorktreeWrite(authority);
+        merge_step(
+            target,
+            &late,
+            effects,
+            &target_head,
+            &source_head,
+            None,
+            None,
+        )
+        .await?;
         "merge"
     } else {
         let index = target.index().await?;
@@ -388,14 +408,21 @@ async fn perform(
                 &source_head,
                 &target_head,
                 Some("sync-into-branch"),
+                None,
             )
             .await?;
             source_head = source.oid("HEAD").await.map_err(|_| Stop::Unsettled)?;
         }
+        #[cfg(feature = "checkout-merge-test-support")]
+        crate::checkout_merge_test::before(
+            crate::checkout_merge_test::Effect::WorktreeBeforeFastForward,
+        )
+        .await;
+        let late = WorktreeWrite(authority);
         let output = effects
             .run_at(
                 target,
-                authority,
+                &late,
                 Change::FastForward(&source_head),
                 &target_head,
                 None,
@@ -430,7 +457,55 @@ async fn perform(
     settled.map_err(|_| Stop::Unsettled)
 }
 
-fn staged_entries<'a>(index: &'a str, paths: &[String]) -> Vec<&'a str> {
+struct WorktreeWrite<'a>(&'a WorktreeAuthority<'a>);
+
+impl CheckoutAuthority for WorktreeWrite<'_> {
+    type Error = DomainError;
+
+    async fn check(&self) -> Result<(), DomainError> {
+        #[cfg(feature = "checkout-merge-test-support")]
+        crate::checkout_merge_test::before(crate::checkout_merge_test::Effect::WorktreeMerge).await;
+        self.0.check().await
+    }
+}
+
+pub(super) async fn inspect_target(
+    target: &GuardedCheckout,
+    source_head: &str,
+) -> Result<(Vec<String>, bool), Stop> {
+    target.preflight(source_head).await?;
+    let stage = target.staged_paths().await?;
+    let records = target.status().await?;
+    let dirty = status_paths(&records)?;
+    let changed = target.incoming_paths(source_head).await?;
+    let mut overlapping: Vec<_> = dirty
+        .iter()
+        .filter_map(|(path, _)| (!is_gobby(path)).then_some(*path))
+        .chain(stage.iter().map(String::as_str))
+        .filter(|dirty| changed.iter().any(|incoming| overlaps(dirty, incoming)))
+        .collect();
+    overlapping.sort_unstable();
+    overlapping.dedup();
+    if !overlapping.is_empty() {
+        let dirty_files: Vec<_> = dirty
+            .iter()
+            .filter_map(|(path, entry)| (!is_gobby(path)).then_some(*entry))
+            .collect();
+        return Err(Stop::Refused(json!({
+            "success": false,
+            "error": "Target checkout has uncommitted changes that overlap merge",
+            "dirty_files": dirty_files,
+            "overlapping_dirty_paths": overlapping,
+        })));
+    }
+    let stash = dirty
+        .iter()
+        .any(|(path, line)| is_gobby(path) && !line.starts_with("??"))
+        && !stage.iter().any(|path| is_gobby(path));
+    Ok((stage, stash))
+}
+
+pub(super) fn staged_entries<'a>(index: &'a str, paths: &[String]) -> Vec<&'a str> {
     index
         .split_terminator('\0')
         .filter(|entry| {
@@ -441,16 +516,23 @@ fn staged_entries<'a>(index: &'a str, paths: &[String]) -> Vec<&'a str> {
         .collect()
 }
 
-async fn merge_step(
+pub(super) async fn merge_step(
     checkout: &GuardedCheckout,
-    authority: &WorktreeAuthority<'_>,
+    authority: &impl CheckoutAuthority<Error = DomainError>,
     effects: &mut Effects,
     original: &str,
     incoming: &str,
     step: Option<&str>,
+    reflog: Option<&str>,
 ) -> Result<(), Stop> {
     let output = effects
-        .run_at(checkout, authority, Change::Merge(incoming), original, None)
+        .run_at(
+            checkout,
+            authority,
+            Change::Merge(incoming),
+            original,
+            reflog,
+        )
         .await?;
     if succeeded(&output) {
         return Ok(());

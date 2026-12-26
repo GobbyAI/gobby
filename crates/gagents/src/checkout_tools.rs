@@ -24,7 +24,7 @@ use crate::checkout_gate::{Principal, admit, route_refusal};
 
 /// The recorded tools that have no native handler.
 #[cfg(unix)]
-const UNHANDLED: &[&str] = &["create_clone", "merge_clone"];
+const UNHANDLED: &[&str] = &["create_clone"];
 #[cfg(not(unix))]
 const UNHANDLED: &[&str] = &[
     "merge_worktree",

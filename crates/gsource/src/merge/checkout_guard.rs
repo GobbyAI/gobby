@@ -1,6 +1,7 @@
 //! Git effects in an admitted checkout, independent of merge-resolution rows.
 
 use std::future::Future;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +10,9 @@ use gobby_core::git_child::{GitExit, GitOutput};
 use super::GitVerificationError;
 use super::repository::Repository;
 
+mod clone_transfer;
 mod push;
+pub use clone_transfer::TemporaryRef;
 
 /// A caller's authority over the checkout for the duration of one request.
 pub trait CheckoutAuthority: Sync {
@@ -73,6 +76,16 @@ impl GuardedCheckout {
     /// Require both checkouts to share Git's common repository directory.
     pub fn owns_repository_of(&self, other: &Self) -> bool {
         self.0.owns_repository_of(&other.0)
+    }
+
+    /// The inode shared by every held checkout of this Git repository.
+    pub async fn repository_id(&self) -> Result<(u64, u64), GitVerificationError> {
+        let dir = self.0.common_directory().await?;
+        let metadata = dir
+            .metadata()
+            .map_err(|_| GitVerificationError::RefusedCheckout)?;
+        self.current()?;
+        Ok((metadata.dev(), metadata.ino()))
     }
 
     /// Verify the checkout still identifies the held repository.
@@ -228,12 +241,12 @@ impl GuardedCheckout {
         reflog: Option<&str>,
     ) -> Result<GitOutput, ChangeError<A::Error>> {
         let args = self.prepare(change).await.map_err(ChangeError::Refused)?;
-        authority.check().await.map_err(ChangeError::Denied)?;
         if let Some(expected) = expected_head
             && self.oid("HEAD").await.as_deref() != Ok(expected)
         {
             return Err(ChangeError::Refused(GitVerificationError::RefusedCheckout));
         }
+        authority.check().await.map_err(ChangeError::Denied)?;
         let result = if let Some(marker) = reflog {
             self.0
                 .run_with_env(

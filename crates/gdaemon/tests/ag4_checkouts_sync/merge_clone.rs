@@ -1,4 +1,6 @@
-use super::{Base, CLONE, Fixture, MACHINE, PROJECT, api_key, clone_status, git as fixture_git};
+use super::{
+    Base, CLONE, Fixture, MACHINE, PROJECT, WORKTREE, api_key, clone_status, git as fixture_git,
+};
 use anyhow::{Context, Result};
 use gobby_agents::checkout_merge_test::{self, Effect, Observer};
 use serde_json::{Value, json};
@@ -819,6 +821,68 @@ async fn replacing_the_admitted_clone_with_an_ordinary_repository_refuses_fetch(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_the_locked_target_directory_refuses_the_admitted_fetch() -> Result<()> {
+    let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
+    let target = fixture.root.join("checkout");
+    let head = git(&target, &["rev-parse", "HEAD"])?;
+    let incoming = commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
+    let rows = fixture.rows().await?;
+    let replacement = fixture.root.join("replacement-target");
+    git(
+        &fixture.root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            target.to_str().context("target path")?,
+            replacement.to_str().context("replacement path")?,
+        ],
+    )?;
+    let (mut operation, mut observer) = observe_effect(&fixture, Effect::Fetch);
+    observed(&mut operation, &mut observer, Effect::Fetch).await?;
+    let original = fixture.root.join("original-target");
+    std::fs::rename(&target, &original)?;
+    std::fs::rename(&replacement, &target)?;
+    observer.release.send(()).expect("release clone fetch");
+
+    let reply = operation.await?;
+    assert_ne!(reply["success"], true, "{reply}");
+    for checkout in [&target, &original] {
+        assert_eq!(git(checkout, &["rev-parse", "HEAD"])?, head);
+        assert_no_temporary_refs(checkout)?;
+        assert!(!checkout.join("from-clone.txt").exists());
+        assert!(git(checkout, &["cat-file", "-e", &incoming]).is_err());
+    }
+    assert_eq!(fixture.rows().await?, rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn requested_local_branch_lands_and_restores_the_original_checkout_branch() -> Result<()> {
+    let fixture = Fixture::open(Base::Unchanged).await?;
+    let target = fixture.root.join("checkout");
+    let base = git(&target, &["rev-parse", "HEAD"])?;
+    let source = commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
+    git(&target, &["branch", "destination", "main"])?;
+
+    let reply = call(
+        &fixture,
+        &json!({"clone_id": CLONE, "target_branch": "destination"}),
+    )
+    .await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(git(&target, &["symbolic-ref", "--short", "HEAD"])?, "main");
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, base);
+    assert_eq!(
+        reply["merge_sha"],
+        git(&target, &["rev-parse", "destination"])?
+    );
+    assert_eq!(git(&target, &["rev-parse", "destination^2"])?, source);
+    assert_eq!(clone_status(&fixture).await?, "merged");
+    assert_no_temporary_refs(&target)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_merge_owner_releases_the_clone_and_retry_recovers_its_ref() -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
     let target = fixture.root.join("checkout");
@@ -1046,4 +1110,130 @@ async fn interrupted_stash_reports_and_retains_its_exact_oid_before_retry() -> R
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interruption_after_landing_reports_exact_stash_and_commit_until_restored() -> Result<()> {
     interrupted_stash(Effect::Restore).await
+}
+
+async fn worktree_call(fixture: &Fixture, tool: &str) -> Value {
+    fixture
+        .mcp(
+            &api_key(),
+            "gobby-worktrees",
+            tool,
+            &json!({"worktree_id": WORKTREE}),
+        )
+        .await["result"]
+        .clone()
+}
+
+fn observe_worktree(fixture: &Arc<Fixture>, effect: Effect) -> (JoinHandle<Value>, Observer) {
+    let (gate, observer) = checkout_merge_test::arm(effect);
+    let capture = fixture.pool.capture_fence();
+    let fixture = Arc::clone(fixture);
+    let operation = tokio::spawn(
+        capture.scope(gate.scope(async move { worktree_call(&fixture, "merge_worktree").await })),
+    );
+    (operation, observer)
+}
+
+#[tokio::test]
+async fn lock_held_via_linked_checkout_refuses_merge_and_push_for_the_same_repository() -> Result<()>
+{
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let target = fixture.root.join("checkout");
+    let _lock =
+        checkout_merge_test::hold_target_lock(fixture.context.home(), &fixture.worktree).await?;
+    let before = fixture.git_state()?;
+    let rows = fixture.rows().await?;
+    let index = std::fs::read(target.join(".git/index"))?;
+    for tool in ["merge_worktree", "push_branch"] {
+        let reply = worktree_call(&fixture, tool).await;
+        assert_eq!(reply["error"], "Target checkout is busy", "{tool}: {reply}");
+        assert_eq!(fixture.git_state()?, before);
+        assert_eq!(fixture.rows().await?, rows);
+        assert_eq!(std::fs::read(target.join(".git/index"))?, index);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotating_after_the_late_head_read_refuses_worktree_git_mutation() -> Result<()> {
+    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
+    let target = fixture.root.join("checkout");
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let before = fixture.git_state()?;
+    let rows = fixture.rows().await?;
+    let index = std::fs::read(target.join(".git/index"))?;
+    let (mut operation, mut observer) = observe_worktree(&fixture, Effect::WorktreeMerge);
+    observed(&mut operation, &mut observer, Effect::WorktreeMerge).await?;
+    rebind(&owner, &fixture.pool).await?;
+    observer
+        .release
+        .send(())
+        .expect("release late worktree authority");
+
+    let reply = operation.await?;
+    assert_eq!(reply["isError"], true, "{reply}");
+    assert_eq!(fixture.git_state()?, before);
+    assert_eq!(fixture.rows().await?, rows);
+    assert_eq!(std::fs::read(target.join(".git/index"))?, index);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn target_move_after_source_sync_is_unsettled_and_leaves_the_exact_stash_intact() -> Result<()>
+{
+    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
+    let target = fixture.root.join("checkout");
+    let source_before = git(&fixture.worktree, &["rev-parse", "HEAD"])?;
+    std::fs::create_dir(target.join(".gobby"))?;
+    let start = commit_file(&target, ".gobby/synthetic-sync.txt", "clean sync\n")?;
+    let tree = git(&target, &["rev-parse", "HEAD^{tree}"])?;
+    let moved = git(
+        &target,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &start,
+            "-m",
+            "Concurrent fixture writer",
+        ],
+    )?;
+    std::fs::write(
+        target.join(".gobby/synthetic-sync.txt"),
+        "retain sync changes\n",
+    )?;
+    std::fs::write(target.join("staged.txt"), "keep staged\n")?;
+    git(&target, &["add", "--", "staged.txt"])?;
+    let staged = git(&target, &["ls-files", "--stage", "--", "staged.txt"])?;
+    let (mut operation, mut observer) =
+        observe_worktree(&fixture, Effect::WorktreeBeforeFastForward);
+    observed(
+        &mut operation,
+        &mut observer,
+        Effect::WorktreeBeforeFastForward,
+    )
+    .await?;
+    let synced = git(&fixture.worktree, &["rev-parse", "HEAD"])?;
+    assert_ne!(synced, source_before);
+    let stash = git(&target, &["rev-parse", "refs/stash"])?;
+    git(&target, &["update-ref", "refs/heads/main", &moved, &start])?;
+    observer
+        .release
+        .send(())
+        .expect("release worktree fast-forward");
+
+    let reply = operation.await?;
+    assert_eq!(reply["error_code"], "merge_unsettled", "{reply}");
+    assert_eq!(reply["stash_sha"], stash, "{reply}");
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, moved);
+    assert_eq!(
+        git(&target, &["ls-files", "--stage", "--", "staged.txt"])?,
+        staged
+    );
+    assert_eq!(git(&target, &["rev-parse", "refs/stash"])?, stash);
+    assert_eq!(
+        std::fs::read_to_string(target.join(".gobby/synthetic-sync.txt"))?,
+        "clean sync\n"
+    );
+    Ok(())
 }

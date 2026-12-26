@@ -230,13 +230,43 @@ async fn remove(
     let pool = ctx
         .serve_pool()
         .ok_or_else(|| unavailable("hub unavailable"))?;
-    let effects = ctx
-        .extension::<Arc<dyn MachineEffects>>()
-        .ok_or_else(|| unavailable("checkout effects unavailable"))?;
     let local = read_machine_id_from_home(ctx.home())
         .ok()
         .and_then(|id| id.parse::<Uuid>().ok())
         .ok_or_else(|| unavailable("machine identity unavailable"))?;
+    #[cfg(unix)]
+    let _clone_lock = if matches!(kind, Kind::Clone) {
+        let row = pool
+            .get()
+            .await
+            .map_err(DomainError::internal)?
+            .query_opt(
+                "SELECT c.project_id, m.owner_user_id FROM clones c JOIN machines m ON m.id=c.machine_id \
+                 WHERE c.id=$1 AND c.machine_id=$2",
+                &[&id, &local],
+            )
+            .await
+            .map_err(DomainError::internal)?;
+        if row.is_some_and(|row| {
+            let row_project = row.get(0);
+            project.is_none_or(|expected| expected == row_project)
+                && caller.is_none_or(|caller| authorized(caller, row_project, row.get(1)))
+        }) {
+            let Some(lock) =
+                crate::checkout_locks::clone(ctx.home(), id).map_err(DomainError::internal)?
+            else {
+                return Ok(Outcome::Refused(refusal("clone_busy")));
+            };
+            Some(lock)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effects = ctx
+        .extension::<Arc<dyn MachineEffects>>()
+        .ok_or_else(|| unavailable("checkout effects unavailable"))?;
     let recovery = surface == LocalRemovalSurface::Recovery;
     let table = kind.table();
     let path_column = kind.path_column();

@@ -8,8 +8,14 @@ use std::path::{Path, PathBuf};
 
 use gobby_core::durable_file::try_exclusive_lock;
 use rustix::fs::{Mode, OFlags, open};
+use uuid::Uuid;
 
 pub(crate) fn state_directory(home: &Path) -> io::Result<PathBuf> {
+    let owner = rustix::process::geteuid().as_raw();
+    let root = fs::symlink_metadata(home)?;
+    if !root.is_dir() || root.uid() != owner || root.mode() & 0o022 != 0 {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     let path = home.join("checkout-merge");
     if let Err(error) = DirBuilder::new().mode(0o700).create(&path)
         && error.kind() != ErrorKind::AlreadyExists
@@ -17,19 +23,19 @@ pub(crate) fn state_directory(home: &Path) -> io::Result<PathBuf> {
         return Err(error);
     }
     let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
         return Err(ErrorKind::PermissionDenied.into());
     }
     Ok(path)
 }
 
-pub(crate) fn target(home: &Path, root: &Path) -> io::Result<Option<File>> {
-    let metadata = fs::symlink_metadata(root)?;
-    if !metadata.is_dir() {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    let name = format!("target-{}-{}.lock", metadata.dev(), metadata.ino());
+pub(crate) fn target(home: &Path, (device, inode): (u64, u64)) -> io::Result<Option<File>> {
+    let name = format!("target-{device}-{inode}.lock");
     lock(home, &name)
+}
+
+pub(crate) fn clone(home: &Path, id: Uuid) -> io::Result<Option<File>> {
+    lock(home, &format!("clone-{id}.lock"))
 }
 
 fn lock(home: &Path, name: &str) -> io::Result<Option<File>> {

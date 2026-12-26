@@ -9,6 +9,21 @@ const WAIT: Duration = Duration::from_secs(15);
 
 pub use gobby_core::git_child::inherit_mutation_locks;
 
+pub async fn hold_target_lock(
+    home: &std::path::Path,
+    checkout: &std::path::Path,
+) -> anyhow::Result<std::fs::File> {
+    let checkout = gobby_source::checkout_guard::GuardedCheckout::open(checkout, WAIT)
+        .await
+        .map_err(|error| anyhow::anyhow!("test checkout: {error:?}"))?;
+    let identity = checkout
+        .repository_id()
+        .await
+        .map_err(|error| anyhow::anyhow!("test repository identity: {error:?}"))?;
+    crate::checkout_locks::target(home, identity)?
+        .ok_or_else(|| anyhow::anyhow!("test target lock is already held"))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Effect {
     Fetch,
@@ -16,6 +31,8 @@ pub enum Effect {
     Restore,
     DeleteTemporaryRef,
     Settle,
+    WorktreeMerge,
+    WorktreeBeforeFastForward,
 }
 
 pub struct Gate {

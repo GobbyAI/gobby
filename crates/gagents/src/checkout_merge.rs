@@ -3,6 +3,8 @@
 #[cfg(unix)]
 mod authority;
 #[cfg(unix)]
+mod clone_landing;
+#[cfg(unix)]
 mod landing;
 
 use crate::{
@@ -59,6 +61,10 @@ pub(crate) async fn mcp(
         }
         #[cfg(unix)]
         ("gobby-worktrees", "push_branch") => Some(push(context, project, caller, arguments).await),
+        #[cfg(unix)]
+        ("gobby-clones", "merge_clone") => {
+            Some(clone_landing::merge(context, project, caller, arguments).await)
+        }
         _ => None,
     }
 }
@@ -263,16 +269,7 @@ async fn merge(
         Probe::Refused(refusal) => return Ok(refusal),
         #[cfg(unix)]
         Probe::Unreconciled(target_worktree) => {
-            let Some(lock) = crate::checkout_locks::target(context.home(), &names.repo)
-                .map_err(DomainError::internal)?
-            else {
-                return Ok(failure("Target checkout is busy"));
-            };
-            return with_mutation_locks(
-                vec![lock],
-                landing::land(&names, target_worktree, &authority, task),
-            )
-            .await;
+            return landing::land(context.home(), &names, target_worktree, &authority, task).await;
         }
         #[cfg(not(unix))]
         Probe::Unreconciled(target_worktree) => {
@@ -640,11 +637,6 @@ async fn push(
     };
     let authority = authority::WorktreeAuthority::new(&admitted, project, caller, &root);
     let _lock = authority::lock_repository(&root).await;
-    let Some(lock) =
-        crate::checkout_locks::target(context.home(), &root).map_err(DomainError::internal)?
-    else {
-        return Ok(failure("Target checkout is busy"));
-    };
     let mut answer = json!({
         "worktree_id": id,
         "worktree_path": checkout.path,
@@ -656,7 +648,7 @@ async fn push(
         "stdout": "",
         "stderr": "",
     });
-    let result = with_mutation_locks(vec![lock], async {
+    let result = async {
         let project = GuardedCheckout::open(&root, PUSH_TIMEOUT)
             .await
             .map_err(|e| PushError::Change(ChangeError::Refused(e)))?;
@@ -668,14 +660,30 @@ async fn push(
                 gobby_source::merge::GitVerificationError::RefusedCheckout,
             )));
         }
-        let pushed = worktree
-            .push(&authority, remote, &source, &target, force_with_lease)
-            .await?;
+        let identity = project
+            .repository_id()
+            .await
+            .map_err(|e| PushError::Change(ChangeError::Refused(e)))?;
+        let Some(lock) =
+            crate::checkout_locks::target(context.home(), identity).map_err(|error| {
+                PushError::Change(ChangeError::Denied(DomainError::internal(error)))
+            })?
+        else {
+            return Err(PushError::Change(ChangeError::Denied(DomainError::new(
+                DomainErrorClass::Conflict,
+                "Target checkout is busy",
+            ))));
+        };
+        let pushed = with_mutation_locks(
+            vec![lock],
+            worktree.push(&authority, remote, &source, &target, force_with_lease),
+        )
+        .await?;
         project
             .current()
             .map_err(|_| PushError::Change(ChangeError::Unsettled))?;
         Ok(pushed)
-    })
+    }
     .await;
     let error = match result {
         Ok(output) => {
@@ -696,7 +704,14 @@ async fn push(
         }
         Err(PushError::RefusedRemote) => "Push remote credentials or transport refused".into(),
         Err(PushError::Change(ChangeError::Refused(error))) => landing::guard_error(error),
-        Err(PushError::Change(ChangeError::Denied(error))) => return Err(error),
+        Err(PushError::Change(ChangeError::Denied(error))) => {
+            if error.class() == DomainErrorClass::Conflict
+                && error.message() == "Target checkout is busy"
+            {
+                return Ok(failure(error.message()));
+            }
+            return Err(error);
+        }
         Err(PushError::Change(ChangeError::Unsettled)) => {
             answer["error_code"] = json!("push_unsettled");
             "Push outcome is unsettled".into()
