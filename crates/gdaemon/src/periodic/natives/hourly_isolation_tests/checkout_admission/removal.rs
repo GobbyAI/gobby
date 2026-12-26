@@ -5,6 +5,9 @@ mod paused_checkout_removal;
 
 use paused_checkout_removal::PausedRemoval;
 
+#[cfg(unix)]
+mod receipts;
+
 async fn setup(branch: &str) -> Result<(Fixture, Arc<PausedRemoval>, PathBuf, Uuid)> {
     let effects = Arc::new(PausedRemoval::default());
     let fixture = Fixture::with_effects(Some(effects.clone())).await?;
