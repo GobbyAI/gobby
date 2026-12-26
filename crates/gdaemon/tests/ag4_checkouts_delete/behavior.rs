@@ -1048,6 +1048,44 @@ async fn remote_http_clone_delete_dispatches_to_owner() -> Result<()> {
 
 #[tokio::test]
 async fn remote_http_worktree_delete_refuses_a_durable_stop_hold_before_dispatch() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(|marker| json!({ "remote_stop": marker }), true)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_worktree_delete_refuses_a_malformed_stop_marker() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(|_| json!({ "remote_stop": [] }), true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_http_worktree_delete_refuses_a_hold_in_string_metadata() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(
+        |marker| json!(json!({ "remote_stop": marker }).to_string()),
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_http_worktree_delete_allows_a_well_formed_foreign_run_marker() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(
+        |mut marker| {
+            marker["run_id"] = json!(Uuid::new_v4());
+            json!({ "remote_stop": marker })
+        },
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn remote_worktree_delete_with_stop_metadata(
+    metadata: impl FnOnce(Value) -> Value,
+    expected_hold: bool,
+) -> Result<()> {
     let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
     let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
     let remote = Uuid::new_v4();
@@ -1061,16 +1099,14 @@ async fn remote_http_worktree_delete_refuses_a_durable_stop_hold_before_dispatch
 
     let run = Uuid::new_v4();
     let terminal = Uuid::new_v4();
-    let metadata = json!({
-        "remote_stop": {
-            "run_id": run,
-            "terminal_id": terminal,
-            "machine_id": remote,
-            "attempt_generation": 1,
-            "expected_host_epoch": "remote-hold-host",
-            "workspace_held": true,
-        },
-    });
+    let metadata = metadata(json!({
+        "run_id": run,
+        "terminal_id": terminal,
+        "machine_id": remote,
+        "attempt_generation": 1,
+        "expected_host_epoch": "remote-hold-host",
+        "workspace_held": true,
+    }));
     let client = fixture.pool.get().await?;
     client
         .execute(
@@ -1105,10 +1141,16 @@ async fn remote_http_worktree_delete_refuses_a_durable_stop_hold_before_dispatch
     drop(client);
 
     let (status, body) = fixture.http_delete().await?;
-    assert_eq!(status, 409, "{body}");
-    assert_eq!(fixture.row_status().await?, Some("active".into()));
-    assert!(fixture.checkout.exists());
-    assert!(effects.frames.lock().unwrap().is_empty());
+    if expected_hold {
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(fixture.row_status().await?, Some("active".into()));
+        assert!(fixture.checkout.exists());
+        assert!(effects.frames.lock().unwrap().is_empty());
+    } else {
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(fixture.row_status().await?, None);
+        assert_eq!(effects.frames.lock().unwrap().len(), 1);
+    }
     Ok(())
 }
 

@@ -1832,6 +1832,268 @@ async fn a_sweep_cannot_settle_a_run_with_an_unproven_remote_stop_hold() -> Resu
 }
 
 #[tokio::test]
+async fn an_absent_orphaned_terminal_places_a_hold_before_sweep() -> Result<()> {
+    absence_holds_before_sweep("orphaned").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_absent_exited_terminal_without_group_proof_places_a_hold_before_sweep() -> Result<()> {
+    absence_holds_before_sweep("exited").await?;
+    Ok(())
+}
+
+async fn absence_holds_before_sweep(state: &str) -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", state).await? else {
+        return Ok(());
+    };
+    let before = fixture.rows().await?;
+    let attempt = fixture.attempt_generation().await?;
+    let settled = apply_absent_started(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        attempt,
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(settled, None);
+    let marker = remote_stop_marker(&fixture).await?;
+    let swept = apply_sweep_cleanup(&fixture.pool, sink(), NODE, RUN).await?;
+    let marker = marker.expect("absence without process-group proof needs a workspace hold");
+    assert_eq!(marker["run_id"], RUN.to_string());
+    assert_eq!(marker["machine_id"], NODE.to_string());
+    assert_eq!(marker["terminal_id"], TERM.to_string());
+    assert_eq!(marker["attempt_generation"], attempt);
+    assert_eq!(marker["expected_host_epoch"], "reconcile-effects-host");
+    assert_eq!(marker["workspace_held"], true);
+    assert!(!swept);
+    assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+async fn remote_stop_marker(fixture: &Fixture) -> Result<Option<serde_json::Value>> {
+    let client = fixture.pool.get().await?;
+    let marker: Option<String> = client
+        .query_one(
+            "SELECT (resume_metadata_json -> 'remote_stop')::text
+             FROM agent_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?
+        .get(0);
+    Ok(marker.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+#[tokio::test]
+async fn a_malformed_remote_stop_marker_blocks_sweep() -> Result<()> {
+    held_metadata_blocks_sweep(r#"{"remote_stop": []}"#).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_nonboolean_workspace_hold_blocks_sweep() -> Result<()> {
+    let metadata = serde_json::json!({
+        "remote_stop": {
+            "run_id": RUN,
+            "machine_id": NODE,
+            "terminal_id": TERM,
+            "attempt_generation": 1,
+            "expected_host_epoch": "reconcile-effects-host",
+            "workspace_held": "true",
+        }
+    });
+    held_metadata_blocks_sweep(&metadata.to_string()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_legacy_metadata_blocks_sweep() -> Result<()> {
+    held_metadata_blocks_sweep(r#""{remote_stop""#).await?;
+    Ok(())
+}
+
+async fn held_metadata_blocks_sweep(metadata: &str) -> Result<()> {
+    let Some(fixture) = Fixture::new("running", metadata, "exited").await? else {
+        return Ok(());
+    };
+    let before = fixture.rows().await?;
+    assert!(!apply_sweep_cleanup(&fixture.pool, sink(), NODE, RUN).await?);
+    assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_hold_row_rolls_back_the_fenced_transaction() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    let result = fixture
+        .pool
+        .fenced_transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE agent_runs SET prompt = 'rollback witness' WHERE id = $1",
+                &[&RUN],
+            )
+            .await?;
+            let terminal = gobby_terminals::repository::get_for_update(tx, TERM)
+                .await?
+                .expect("seeded terminal");
+            gobby_agents::remote_stop::hold_in(tx, UNKNOWN, &terminal).await
+        })
+        .await;
+    let client = fixture.pool.get().await?;
+    let prompt: String = client
+        .query_one("SELECT prompt FROM agent_runs WHERE id = $1", &[&RUN])
+        .await?
+        .get(0);
+    assert!(result.is_err(), "the hold writer found no run to update");
+    assert_eq!(prompt, "fixture");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rewriting_an_equal_hold_is_idempotent_but_an_unequal_hold_is_refused() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", r#"{"unrelated": true}"#, "live").await? else {
+        return Ok(());
+    };
+    let row = absent(NODE, RUN, TERM);
+    let attempt = fixture.attempt_generation().await?;
+    assert_eq!(
+        apply_absent_started(&fixture.pool, sink(), row, attempt, died_inputs()).await?,
+        None
+    );
+    let original = remote_stop_marker(&fixture).await?;
+    assert!(original.is_some());
+    assert_eq!(
+        apply_absent_started(&fixture.pool, sink(), row, attempt, died_inputs()).await?,
+        None
+    );
+    assert_eq!(remote_stop_marker(&fixture).await?, original);
+
+    fixture
+        .setup(&format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{TERM}'"
+        ))
+        .await?;
+    let current_attempt = fixture.attempt_generation().await?;
+    let result =
+        apply_absent_started(&fixture.pool, sink(), row, current_attempt, died_inputs()).await;
+    assert!(
+        result.is_err(),
+        "a hold for another attempt cannot confirm the write"
+    );
+    assert_eq!(remote_stop_marker(&fixture).await?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_remote_stop_marker_blocks_clean_exit_admission() -> Result<()> {
+    let Some(fixture) = provider_fixture(r#"{"remote_stop": []}"#).await? else {
+        return Ok(());
+    };
+    fixture.lifecycle(COMPLETED_TURN).await?;
+    let before = fixture.rows().await?;
+    assert!(admit_fixture_exit(&fixture).await?.is_none());
+    assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_hold_after_admission_blocks_clean_exit_settlement() -> Result<()> {
+    let Some(fixture) = provider_fixture("{}").await? else {
+        return Ok(());
+    };
+    fixture.lifecycle(COMPLETED_TURN).await?;
+    let admitted = admit_fixture_exit(&fixture)
+        .await?
+        .context("the clean exit was admitted before the malformed hold")?;
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET resume_metadata_json = '{{\"remote_stop\": []}}' WHERE id = '{RUN}'"
+        ))
+        .await?;
+    assert_eq!(
+        remote_stop_marker(&fixture).await?,
+        Some(serde_json::json!([]))
+    );
+    let before = fixture.rows().await?;
+    let owners = CleanExitOwners::default();
+    settle_clean_exit(&fixture.pool, &owners, sink(), &owners, admitted).await?;
+    assert_eq!(fixture.rows().await?, before);
+    assert_eq!(owners.completions(), 0);
+    assert!(owners.releases().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_proof_leaves_the_workspace_held_while_authority_is_uncertain() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    let row = absent(NODE, RUN, TERM);
+    let attempt = fixture.attempt_generation().await?;
+    assert_eq!(
+        apply_absent_started(&fixture.pool, sink(), row, attempt, died_inputs()).await?,
+        None
+    );
+    let before = fixture.rows().await?;
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        row,
+        attempt,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, None);
+    let marker = remote_stop_marker(&fixture)
+        .await?
+        .context("authority is still uncertain, so the workspace stays held")?;
+    assert_eq!(marker["terminal_stop_pending"], false);
+    assert_eq!(marker["workspace_held"], true);
+    assert_eq!(fixture.rows().await?, before);
+    assert!(!apply_sweep_cleanup(&fixture.pool, sink(), NODE, RUN).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_proof_of_a_new_attempt_keeps_the_prior_attempts_workspace_hold() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    let row = absent(NODE, RUN, TERM);
+    let attempt = fixture.attempt_generation().await?;
+    assert_eq!(
+        apply_absent_started(&fixture.pool, sink(), row, attempt, died_inputs()).await?,
+        None
+    );
+    let marker = remote_stop_marker(&fixture).await?;
+    assert!(marker.is_some());
+    fixture
+        .setup(&format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{TERM}'"
+        ))
+        .await?;
+    let before = fixture.rows().await?;
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        row,
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, None);
+    assert_eq!(remote_stop_marker(&fixture).await?, marker);
+    assert_eq!(fixture.rows().await?, before);
+    assert!(!apply_sweep_cleanup(&fixture.pool, sink(), NODE, RUN).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_hold_after_clean_exit_admission_prevents_completion_and_release() -> Result<()> {
     let Some(fixture) = provider_fixture("{}").await? else {
         return Ok(());
