@@ -115,6 +115,32 @@ async fn a_terminal_effect_queued_before_the_loss_is_refused_at_its_dispatch() {
     assert_eq!(killed, Err("the worker is unavailable".to_owned()));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_resize_queued_before_the_loss_sends_no_frame() {
+    let (_, terminal, request) = fixture();
+    let rig = rig([
+        Answer::Held(json!({"outcome": "delivered", "reason": null})),
+        Answer::Reply(json!({"applied": true})),
+    ]);
+    let fence = WriteFence::new("terminallost0003", 1);
+    let effects = effects(&fence, &rig);
+    let mut in_flight = effects.operator_write(&terminal, &request);
+    assert!(futures_util::poll!(in_flight.as_mut()).is_pending());
+    tokio::task::yield_now().await;
+    assert_eq!(rig.worker.ops(), [OP]);
+    let mut queued = effects.resize(&terminal, 40, 120);
+    assert!(futures_util::poll!(queued.as_mut()).is_pending());
+
+    fence.mark_lost();
+    rig.worker.release();
+    let written = in_flight.await;
+    let resized = queued.await;
+
+    assert_eq!(rig.worker.ops(), [OP], "the queued resize sent no frame");
+    assert!(matches!(written, Ok(OperatorWriteOutcome::Delivered)));
+    assert!(resized.is_err());
+}
+
 #[tokio::test]
 async fn terminal_reads_still_answer_after_the_loss() -> anyhow::Result<()> {
     let Some(db) = TestDb::open().await? else {
