@@ -23,6 +23,7 @@ use crate::hub_launch::composition::{
     AdmittedLaunch, LaunchOutcome, LaunchReceipt, dispatch_launch,
 };
 use crate::lifecycle::worker_ops::WorkerOps;
+use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
 use crate::node_commands::SpawnPayload;
 use crate::nodes::agents::launch::{LaunchContext, prepare};
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
@@ -63,7 +64,6 @@ impl Binding {
         let (binding, receiver) = watch::channel::<Option<Arc<SpawnHost>>>(None);
         extensions.insert(receiver);
         extensions.insert(Self(binding));
-        extensions.insert(SpawnOccupancy::default());
     }
 
     pub(crate) async fn start(
@@ -75,7 +75,21 @@ impl Binding {
         home: &Path,
         fence: WriteFence,
     ) {
+        let native_spawn = context
+            .extension::<NativeToolsSlot>()
+            .and_then(|slot| slot.get())
+            .is_some_and(|tools| {
+                tools.table().backend("gobby-agents", "spawn_agent") == Backend::Native
+            });
+        if !native_spawn {
+            return;
+        }
         let NativeRoutes::Hub(nodes) = routes else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "hub_route",
+                "Native spawn host unavailable"
+            );
             return;
         };
         let Some(worker) = context.extension::<WorkerOps>() else {
@@ -148,14 +162,6 @@ impl Binding {
                 .as_deref()
                 .cloned();
             let occupancy = context.extension::<SpawnOccupancy>();
-            if let Some(owner) = &occupancy
-                && owner.holds_all(&[]).is_err()
-            {
-                let _ = crate::workspace_effects::restore_occupancy(pool, machine, owner, async {
-                    Ok(Vec::new())
-                })
-                .await;
-            }
             self.0.send_replace(Some(Arc::new(
                 host.with_completion(completion).with_occupancy(occupancy),
             )));
@@ -230,7 +236,6 @@ impl SpawnIo for HostIo {
                     project: payload.project_id.parse().ok()?,
                     child: payload.session_id.parse().ok()?,
                     run: payload.run_id.parse().ok()?,
-                    timeout: Duration::from_secs(payload.timeout_seconds),
                 },
             )
             .await

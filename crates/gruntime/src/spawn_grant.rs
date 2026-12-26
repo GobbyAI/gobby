@@ -34,7 +34,6 @@ pub struct SpawnGrantRequest<'a> {
     pub project: Uuid,
     pub child: Uuid,
     pub run: Uuid,
-    pub timeout: Duration,
 }
 
 /// A fixed refusal. Underlying credential and database errors may carry secrets.
@@ -89,7 +88,6 @@ pub async fn issue_spawn_grant(
     let user_home = request.user_home.to_owned();
     let run = request.run;
     let generation = issued.credential_generation;
-    let deadline = request.timeout.as_secs_f64();
     let deployment = GrantDeployment {
         token: token.to_owned(),
         fencing_epoch: fence.epoch,
@@ -104,6 +102,11 @@ pub async fn issue_spawn_grant(
     };
     let materialized = tokio::task::spawn_blocking(move || {
         let valid_until = epoch_seconds(issued.expires_at).ok_or(SpawnGrantUnavailable)?;
+        let deadline = issued
+            .expires_at
+            .duration_since(now)
+            .map_err(|_| SpawnGrantUnavailable)?
+            .as_secs_f64();
         let postgres = PostgresCapability::Direct {
             dsn: issued.scoped_database_url().ok_or(SpawnGrantUnavailable)?,
             role_name: issued.role_name,

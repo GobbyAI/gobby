@@ -1,5 +1,4 @@
 use std::num::NonZeroU32;
-use std::time::Duration;
 
 use gobby_agents::spawn_eligibility::MAX_AGENT_DEPTH;
 use serde_json::Value;
@@ -11,6 +10,7 @@ use crate::node_commands::{
     DroidMode, Sandbox, SandboxBackend, SandboxMode, SpawnMode, SpawnMonitor, SpawnPayload,
     SpawnWorkspace,
 };
+use crate::nodes::agents::commands::PREPARE_TIMEOUT;
 
 use super::SpawnHost;
 use super::admission::Attempt;
@@ -49,7 +49,7 @@ pub(super) fn payload(
     } else {
         Vec::new()
     };
-    let timeout = args.timeout.unwrap_or(300.0).clamp(1.0, 86_400.0) as u64;
+    let timeout = selected.run_timeout(args).unwrap_or_default() as u64;
     let mode = if selected.checkout.cwd == selected.root {
         selected.checkout.mode
     } else {
@@ -138,7 +138,7 @@ pub(super) fn payload(
             auto_enter_agent_terminals: false,
             auto_enter_agent_interval_seconds: 1,
             auto_enter_approval_prompts: false,
-            init_timeout_seconds: timeout,
+            init_timeout_seconds: PREPARE_TIMEOUT.as_secs(),
         },
     }
 }
@@ -148,13 +148,11 @@ pub(super) async fn run(
     attempt: &Attempt,
     payload: SpawnPayload,
 ) -> LaunchOutcome {
-    let deadline = Instant::now() + Duration::from_secs(payload.timeout_seconds);
-    let route;
+    let deadline = Instant::now() + PREPARE_TIMEOUT;
     let plan;
-    let cwd;
     let machine = attempt.identity.machine_id.to_string();
-    if attempt.identity.machine_id == host.machine {
-        cwd = payload
+    let route = if attempt.identity.machine_id == host.machine {
+        let cwd = payload
             .workspace
             .path
             .as_deref()
@@ -163,7 +161,8 @@ pub(super) async fn run(
             Ok(Some(plan)) => plan,
             Ok(None) | Err(_) => return LaunchOutcome::NotDispatched,
         };
-        route = LaunchRoute::Hub(HubLaunchRequest {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        LaunchRoute::Hub(HubLaunchRequest {
             argv: &plan.argv,
             env: &plan.env,
             project_id: &payload.project_id,
@@ -174,13 +173,12 @@ pub(super) async fn run(
             title: payload.agent_name.as_deref(),
             auth_cli: &payload.provider,
             cwd: &plan.cwd,
-            timeout_ms: NonZeroU32::new((payload.timeout_seconds * 1000) as u32)
-                .unwrap_or(NonZeroU32::MIN),
+            timeout_ms: NonZeroU32::new(remaining.as_millis() as u32).unwrap_or(NonZeroU32::MIN),
             retry_terminal_id: Some(&payload.terminal_id),
-        });
+        })
     } else {
-        route = LaunchRoute::Node(Box::new(payload));
-    }
+        LaunchRoute::Node(Box::new(payload))
+    };
     if !host.authorized().await {
         return LaunchOutcome::InDoubt;
     }

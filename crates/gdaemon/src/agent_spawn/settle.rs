@@ -26,6 +26,11 @@ pub(super) async fn started(
         &Uuid::NAMESPACE_URL,
         format!("gobby:agent-started:{parent}:{run}").as_bytes(),
     );
+    if let Some(task) = attempt.claimed_task {
+        // Ordinary task claims lock this row before taking session-variable locks.
+        tx.query_opt("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", &[&task])
+            .await?;
+    }
     let seats = SessionVariableTransfer::new([attempt.actor, parent, child]);
     tx.acquire_lock(&seats).await?;
     tx.query(
@@ -43,14 +48,6 @@ pub(super) async fn started(
     {
         return Ok(false);
     }
-    if let Some(placement) = attempt.placement {
-        let Some(terminal) = repository::get(tx, placement.terminal_id).await? else {
-            return Ok(false);
-        };
-        if !bind_owned(tx, placement, &terminal).await? {
-            return Ok(false);
-        }
-    }
     let pid = pid.and_then(|value| i32::try_from(value).ok());
     if tx
         .execute(
@@ -64,6 +61,15 @@ pub(super) async fn started(
         != 1
     {
         return Ok(false);
+    }
+    if let Some(placement) = attempt.placement {
+        let terminal = repository::get(tx, placement.terminal_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("launch placement terminal is missing"))?;
+        anyhow::ensure!(
+            bind_owned(tx, placement, &terminal).await?,
+            "launch placement is no longer owned"
+        );
     }
     tx.execute(
         "UPDATE sessions SET status = 'active', updated_at = now()

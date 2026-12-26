@@ -41,6 +41,12 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub(super) fn run_timeout(&self, args: &SpawnArgs) -> Option<f64> {
+        args.timeout
+            .or_else(|| self.body["timeout"].as_f64())
+            .filter(|seconds| *seconds > 0.0)
+    }
+
     pub(super) fn reasoning(&self, args: &SpawnArgs) -> SpawnReasoningResolution {
         resolve_spawn_reasoning(SpawnReasoningInput {
             provider: &self.provider,

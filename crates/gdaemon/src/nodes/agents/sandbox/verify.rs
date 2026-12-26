@@ -115,7 +115,7 @@ fn with_install_lock<T>(
         .or_else(|_| OpenOptions::new().read(true).open(&lock_path))
         .map_err(|error| lockout(format!("managed SRT lock: {error}")))?;
     // SAFETY: `file` owns a valid descriptor for the whole call; flock only reads it.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(lockout("managed SRT install lock could not be acquired"));
     }
     let result = body();

@@ -83,7 +83,7 @@ async fn task(
     let row = tx
         .query_opt(
             "SELECT id, seq_num, claimed_by_session_id, state_bucket IN ('ready', 'in_progress')
-         FROM tasks WHERE project_id = $1 AND id = $2",
+         FROM tasks WHERE project_id = $1 AND id = $2 FOR UPDATE",
             &[&project, &id],
         )
         .await?;
@@ -227,6 +227,9 @@ pub(super) async fn prepare(
         },
     );
     variables.insert("_agent_type".into(), json!(&args.agent));
+    if let Some(context) = &args.seat_context {
+        variables.insert("seat_context".into(), json!(context));
+    }
     let cwd = &selection.checkout.cwd;
     let mut metadata = build_resume_metadata(&ResumeLaunchFacts {
         provider: &selection.provider,
@@ -291,7 +294,7 @@ pub(super) async fn prepare(
         model: selection.model.as_deref(),
         reasoning,
         reasoning_message: resolved_reasoning.message.as_deref(),
-        timeout_seconds: args.timeout.map(|seconds| seconds as f32),
+        timeout_seconds: selection.run_timeout(args).map(|seconds| seconds as f32),
         worktree_id: selection.checkout.worktree,
         clone_id: selection.checkout.clone,
         claimed_session_id: claimed_task.map(|_| child),
