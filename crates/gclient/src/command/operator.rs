@@ -7,7 +7,7 @@ use std::time::Duration;
 use gobby_core::json::{indent::dumps2, Json};
 use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
-use reqwest::{Client, Method, Response, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
@@ -237,6 +237,19 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<reqwest::Result<Response>, CommandError> {
+        let request = self.request_builder(method, path, query, project, body, deadline)?;
+        Ok(request.send().await)
+    }
+
+    fn request_builder(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<RequestBuilder, CommandError> {
         // URL parsing can normalize dot segments and discard tabs and newlines.
         if path
             .iter()
@@ -264,7 +277,7 @@ impl OperatorClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        Ok(request.send().await)
+        Ok(request)
     }
 
     /// The body, or nothing when it is longer than `success_limit` for a success and
