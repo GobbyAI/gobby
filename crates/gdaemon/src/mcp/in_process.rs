@@ -25,6 +25,7 @@ use gobby_memory::{MemoryFamily, MemoryWritePolicy};
 use gobby_workflows::definitions::ToolScope;
 use gobby_workflows::engine::driver::SessionBinding;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority, EffectAuthority};
 use super::call_tool;
@@ -71,6 +72,51 @@ enum Outbound {
 /// A carrier's hold on its receipt.
 /// Carries invocation identity and the classification for an exact canonical call, if present.
 struct Lease(Weak<Receipt>, Option<(CanonicalCall, ToolScopeEvaluation)>);
+
+/// Authority for a terminal tool to recheck the admitted API-key caller under its binding lock.
+pub(crate) struct ApiKeyDispatchCaller {
+    receipt: Arc<Receipt>,
+    pub(crate) session: Uuid,
+    pub(crate) project: Option<Uuid>,
+    pub(crate) user: Uuid,
+}
+
+impl ApiKeyDispatchCaller {
+    pub(crate) fn from_context(ctx: &ToolContext) -> Option<Self> {
+        let ToolCaller::ApiKey { user_id } = ctx.caller.as_ref()? else {
+            return None;
+        };
+        let session = ctx.session_id.as_deref()?;
+        let lease = ctx.dispatch_authority.as_ref()?.receipt::<Lease>()?;
+        let receipt = lease.0.upgrade()?;
+        if !matches!(&receipt.caller, ToolCaller::ApiKey { user_id: admitted } if admitted == user_id)
+            || !matches!(
+                &receipt.outbound,
+                Outbound::Credential(VerifiedCredential::ApiKey(_))
+            )
+            || receipt.session_id.as_deref() != Some(session)
+            || receipt.ended.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let project = receipt
+            .project_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .ok()?;
+        Some(Self {
+            receipt,
+            session: Uuid::parse_str(session).ok()?,
+            project,
+            user: Uuid::parse_str(user_id).ok()?,
+        })
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        !self.receipt.ended.load(Ordering::Acquire)
+    }
+}
 
 /// Reads the restriction for the admitted session, project and final normalized call.
 /// The dispatch must retain its `BoundDispatch` through the authorized use.

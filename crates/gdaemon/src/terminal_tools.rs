@@ -21,6 +21,7 @@ use crate::state_services::terminal_effects::{TargetGate, TerminalToolEffects};
 use gobby_core::session_ref;
 
 mod caller_scope;
+pub(crate) mod target_gate;
 mod transcript;
 
 /// The hub's transcripts as the terminal tools read them. The family is built before the
@@ -46,26 +47,43 @@ pub(crate) fn family<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
     transcripts: TerminalTranscripts,
+    native_gate: Option<Arc<target_gate::NativeTargetGate>>,
 ) -> Box<dyn ToolFamily> {
-    family_with(
+    family_with_owner(
         pool,
         ops,
         Arc::new(move || transcripts.current()),
         INVOKE_DEADLINE,
+        native_gate,
     )
 }
 
 /// The family over a given source of the hub's transcripts, each worker invoke held to
 /// `invoke_budget`.
+#[cfg(test)]
 fn family_with<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
     transcripts: HubTranscriptsSource,
     invoke_budget: Duration,
 ) -> Box<dyn ToolFamily> {
+    family_with_owner(pool, ops, transcripts, invoke_budget, None)
+}
+
+fn family_with_owner<C: WorkerChannel + Send + 'static>(
+    pool: Arc<Pool>,
+    ops: WorkerOps<C>,
+    transcripts: HubTranscriptsSource,
+    invoke_budget: Duration,
+    native_gate: Option<Arc<target_gate::NativeTargetGate>>,
+) -> Box<dyn ToolFamily> {
     Box::new(TerminalTools(Arc::new(TerminalService {
         pool,
-        effects: TerminalToolEffects { ops, invoke_budget },
+        effects: TerminalToolEffects {
+            ops,
+            invoke_budget,
+            native_gate,
+        },
         transcripts,
     })))
 }
@@ -90,7 +108,7 @@ fn capture_lines() -> i64 {
     50
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendKeysArgs {
     session_id: String,
@@ -339,16 +357,13 @@ pub(crate) async fn terminal_for_session(
     terminal_context: Option<&Value>,
     use_context: bool,
 ) -> anyhow::Result<Option<Terminal>> {
+    let session_id = Uuid::parse_str(session_id)?;
     pool.transaction(None, async |tx| {
-        let bound = tx
-            .query_opt(
-                "SELECT id FROM terminals WHERE session_id = $1::text::uuid
-                 AND state IN ('live', 'pending') ORDER BY updated_at DESC LIMIT 1",
-                &[&session_id],
-            )
-            .await?;
-        if let Some(row) = bound {
-            return Ok(repository::get(tx, row.try_get(0)?).await?);
+        if let Some(id) = repository::session_binding::live_for_session(tx, session_id).await? {
+            return Ok(repository::get(tx, id).await?.filter(|terminal| {
+                terminal.session_id == Some(session_id)
+                    && matches!(terminal.state, State::Live | State::Pending)
+            }));
         }
         if !use_context || session_type != "terminal" {
             return Ok(None);
@@ -360,7 +375,6 @@ pub(crate) async fn terminal_for_session(
         else {
             return Ok(None);
         };
-        let session_id = Uuid::parse_str(session_id)?;
         Ok(repository::get(tx, id).await?.filter(|terminal| {
             matches!(terminal.state, State::Live | State::Pending)
                 && Some(terminal.project_id) == project_id
@@ -476,6 +490,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         }
         let target = match self.session(reference, ctx.project_id.as_deref()).await {
             Ok(Some(target)) => target,
+            Ok(None) if api_key_owner => return unconfirmed(),
             Ok(None) => {
                 return refused(
                     "send_keys_target_not_found",
@@ -515,12 +530,39 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         // gates, clears or types into that pane.
         let bound = match self.terminal_for_session(&target, false).await {
             Ok(Some(terminal)) => terminal,
+            Ok(None) if api_key_owner => return unconfirmed(),
             Ok(None) => {
                 return json!({"success": false, "error_code": "send_keys_no_live_terminal",
                     "error": NO_LIVE_TERMINAL, "recovery": null});
             }
             Err(_) => return unconfirmed(),
         };
+
+        if let Some(gate) = &self.effects.native_gate {
+            if Uuid::parse_str(&target.id).ok() != bound.session_id
+                || Some(bound.project_id) != target.project_id
+                || bound.machine_id != target.machine_id
+            {
+                return unconfirmed();
+            }
+            if api_key_owner && (wake || forbidden_speed_command) {
+                if !gate
+                    .api_key_admits(ctx, &bound, self.effects.invoke_budget)
+                    .await
+                {
+                    return unconfirmed();
+                }
+                if let Some(response) = self
+                    .send_policy_refusal(sender, &target.id, wake, forbidden_speed_command)
+                    .await
+                {
+                    return response;
+                }
+            }
+            return gate
+                .deliver_keys(ctx, bound, args, wake, key, self.effects.invoke_budget)
+                .await;
+        }
 
         let named = (!args.literal).then(|| crate::casefold::casefold(keys));
         let clear_held = named
@@ -530,15 +572,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             .terminal_context
             .as_ref()
             .filter(|context| context.is_object());
-        match self
+        let cleared = match self
             .effects
             .send_keys_target_refusal(&target.id, context, clear_held, wake)
             .await
         {
-            Ok(None) => {}
-            Ok(Some(TargetGate::ComposerCleared)) => {
-                return json!({"success": true, "cleared": true});
-            }
+            Ok(None) => false,
+            Ok(Some(TargetGate::ComposerCleared)) => true,
             Ok(Some(TargetGate::SendKeysRefusal {
                 code,
                 message,
@@ -548,13 +588,15 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 return json!({"success": false, "error_code": code, "error": message, "recovery": recovery});
             }
             Err(_) => return unconfirmed(),
-        }
-        // The gate awaits the worker, so the binding is read again: the write goes only to the
-        // pane that was bound when the gate ran, and only while it still is.
+        };
+        // Both a clear acknowledgement and a pending write require the same live binding.
         let terminal = match self.terminal_for_session(&target, false).await {
-            Ok(Some(terminal)) if terminal.id == bound.id => terminal,
+            Ok(Some(terminal)) if target_gate::same_binding(&bound, &terminal) => terminal,
             _ => return unconfirmed(),
         };
+        if cleared {
+            return json!({"success": true, "cleared": true});
+        }
         let (kind, payload, submit) = match named.as_deref() {
             Some(key) if named_key(key) => ("key", key, false),
             Some(_) => {
@@ -580,6 +622,33 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             "submit": submit, "idempotency_key": key,
         });
         write_result(self.effects.write_terminal(request).await, &target.id)
+    }
+
+    async fn send_policy_refusal(
+        &self,
+        sender: &str,
+        target: &str,
+        wake: bool,
+        forbidden_speed_command: bool,
+    ) -> Option<Value> {
+        if forbidden_speed_command {
+            return Some(refused(
+                "send_keys_speed_command_forbidden",
+                "send_keys cannot toggle provider speed mode; ask the user to run it",
+            ));
+        }
+        if wake {
+            match self.effects.recipient_policy(sender, target).await {
+                Ok(RecipientPolicy::RecipientPolicy { withheld }) => {
+                    if withheld.iter().any(|session| session == target) {
+                        return Some(refused("message_recipient_not_allowed", RECIPIENT_REFUSAL));
+                    }
+                }
+                // A failed policy read is a D84 divergence: Python's read cannot fail here.
+                Err(_) => return Some(unconfirmed()),
+            }
+        }
+        None
     }
 
     /// Whether the caller may write to the terminal's machine. Python answers every
@@ -887,4 +956,4 @@ fn indeterminate(detail: Option<&str>) -> Value {
 
 #[cfg(test)]
 #[path = "terminal_tools/tests.rs"]
-mod tests;
+pub(crate) mod tests;

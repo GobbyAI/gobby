@@ -7,9 +7,10 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 use super::{
-    AdmittedWrite, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, PromptIdentity,
-    Refusal, RowCheck, Runtime, Stage, Step, Terminal, UNRESOLVED_MAX_SERIALIZED_BYTES,
-    WriteFailure, WriteRequest, ascii_json_len, fingerprint, repository,
+    AdmittedWrite, BoxFuture, Coordinator, Delivery, DeliveryMode, Kind, Origin, Outcome,
+    PromptIdentity, Refusal, RowCheck, Runtime, Stage, Step, Terminal,
+    UNRESOLVED_MAX_SERIALIZED_BYTES, WriteFailure, WriteRequest, ascii_json_len, fingerprint,
+    repository,
 };
 use crate::write_api::ActionHold;
 
@@ -52,6 +53,10 @@ pub enum VerifiedWrite {
 pub enum ComposerKey {
     Enter,
     EraseLeft(usize),
+    KillLeft,
+    KillRight,
+    Backspace,
+    Delete,
 }
 
 /// Recheck authority and composer provenance at the point of a guarded write.
@@ -66,6 +71,23 @@ pub trait VerifiedWriteGuard: Send + Sync {
 
     /// Observe an admitted dispatch immediately before invoking the writer.
     fn before_dispatch(&self, _write: VerifiedWrite) {}
+
+    /// Dispatch an admitted effect. Owners may fence it across the runtime call.
+    /// `None` proves the runtime was never invoked.
+    fn dispatch_guarded<'a>(
+        &'a self,
+        runtime: &'a dyn Runtime,
+        terminal: &'a Terminal,
+        step: &'a Step,
+    ) -> BoxFuture<'a, Option<Result<Delivery, WriteFailure>>> {
+        Box::pin(async move {
+            Some(
+                runtime
+                    .write_with_composer(terminal, step, self.composer_ledger())
+                    .await,
+            )
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -174,31 +196,46 @@ impl VerifiedSubmitLease<'_> {
             return None;
         }
         let composer = guard.and_then(|(guard, _)| guard.composer_ledger());
-        let Some(hold) = self.action_hold else {
-            if let Some((guard, _)) = guard
-                && !matches!(write, VerifiedWrite::Paste)
-            {
-                guard.before_dispatch(write);
-            }
-            return Some(runtime.write_with_composer(terminal, &step, composer).await);
+        let admitted = match self.action_hold {
+            Some(hold) => Some(hold.begin_verified().ok()?),
+            None => None,
         };
-        let admitted = hold.begin_verified().ok()?;
-        if let Some((guard, _)) = guard {
+        if let Some((guard, _)) = guard
+            && (admitted.is_some() || !matches!(write, VerifiedWrite::Paste))
+        {
             guard.before_dispatch(write);
+        }
+        let shared_receipt =
+            matches!(self.coordinator, CoordinatorRef::Shared(_)) && composer.is_some();
+        if admitted.is_none() && !shared_receipt {
+            return match guard {
+                Some((guard, _)) => {
+                    guard
+                        .dispatch_guarded(runtime.as_ref(), terminal, &step)
+                        .await
+                }
+                None => Some(runtime.write_with_composer(terminal, &step, None).await),
+            };
         }
         let runtime = Arc::clone(runtime);
         let terminal = terminal.clone();
         let lock = Arc::clone(&self.lock);
         // Once admitted, the write owns both the gate effect and the terminal
         // mutex until the runtime returns, even if the submitter goes away.
-        let task = hold.runtime().spawn(async move {
+        let write = async move {
             let _lock = lock;
             let result = runtime
                 .write_with_composer(&terminal, &step, composer)
                 .await;
-            admitted.finish();
+            if let Some(admitted) = admitted {
+                admitted.finish();
+            }
             result
-        });
+        };
+        let task = match self.action_hold {
+            Some(hold) => hold.runtime().spawn(write),
+            None => tokio::spawn(write),
+        };
         Some(task.await.unwrap_or_else(|error| {
             Ok(Delivery::Uncertain {
                 detail: format!("verified write task ended: {error}"),
@@ -391,6 +428,27 @@ impl Coordinator {
 }
 
 impl VerifiedSubmitLease<'_> {
+    /// Use the same write latch and coordinator serialization as an ordinary write,
+    /// keeping the caller's bound dispatch guard through the actual delivery.
+    pub async fn write_guarded(
+        &self,
+        request: WriteRequest,
+        guard: &dyn VerifiedWriteGuard,
+    ) -> Result<Outcome, Refusal> {
+        if self.action_hold.is_some() || request.terminal_id != self.terminal_id {
+            return Err(Refusal::RetiredToken);
+        }
+        let coordinator = self.coordinator.get();
+        match coordinator.admit(&self.lock, request, None).await? {
+            ControlFlow::Continue(admitted) => {
+                coordinator
+                    .deliver(&self.lock, admitted, DeliveryMode::Guarded(guard))
+                    .await
+            }
+            ControlFlow::Break(outcome) => Ok(outcome),
+        }
+    }
+
     /// Store the latch of one write to this terminal under the held lock, only while its row
     /// is `same`. Nothing is typed until [`Self::deliver`].
     pub async fn admit(
@@ -414,9 +472,10 @@ impl VerifiedSubmitLease<'_> {
         admitted: AdmittedWrite,
         prompt: Option<&PromptIdentity>,
     ) -> Result<Outcome, Refusal> {
+        let mode = prompt.map_or(DeliveryMode::Ordinary, DeliveryMode::Prompt);
         self.coordinator
             .get()
-            .deliver(&self.lock, admitted, prompt)
+            .deliver(&self.lock, admitted, mode)
             .await
     }
 
@@ -424,6 +483,15 @@ impl VerifiedSubmitLease<'_> {
     pub async fn probe(&self, probe: &dyn ComposerProbe) -> Result<ComposerState, Refusal> {
         let terminal = self.coordinator.get().require(self.terminal_id).await?;
         Ok(read_composer(probe, &terminal).await)
+    }
+
+    /// Observe the post-key composer through the full redraw window.
+    pub async fn settled_composer(
+        &self,
+        probe: &dyn ComposerProbe,
+    ) -> Result<ComposerState, Refusal> {
+        let terminal = self.coordinator.get().require(self.terminal_id).await?;
+        Ok(final_composer(probe, &terminal).await)
     }
 
     /// Send one guarded Enter or a bounded drain on this lease. Hold an
@@ -444,6 +512,10 @@ impl VerifiedSubmitLease<'_> {
                 (VerifiedWrite::Drain, Kind::Input, "\x7f".repeat(count))
             }
             ComposerKey::EraseLeft(_) => return Ok(None),
+            ComposerKey::KillLeft => (VerifiedWrite::Drain, Kind::Key, "ctrl_u".into()),
+            ComposerKey::KillRight => (VerifiedWrite::Drain, Kind::Key, "ctrl_k".into()),
+            ComposerKey::Backspace => (VerifiedWrite::Drain, Kind::Key, "backspace".into()),
+            ComposerKey::Delete => (VerifiedWrite::Drain, Kind::Key, "delete".into()),
         };
         let coordinator = self.coordinator.get();
         let id = self.terminal_id;

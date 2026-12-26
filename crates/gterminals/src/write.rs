@@ -33,8 +33,8 @@ use uuid::Uuid;
 use crate::leases::Registry;
 use crate::repository::{self, Backend, RepositoryError, Terminal};
 use crate::write_api::Fence;
-use held::require_row;
 pub use held::{AdmittedWrite, PromptIdentity, RowCheck};
+use held::{DeliveryMode, require_row};
 use wake_dispatch::dispatch_wake;
 
 mod held;
@@ -414,7 +414,9 @@ impl Coordinator {
     pub async fn write(&self, request: WriteRequest) -> Result<Outcome, Refusal> {
         let held = self.acquire(request.terminal_id).await;
         match self.admit(&held, request, None).await? {
-            ControlFlow::Continue(admitted) => self.deliver(&held, admitted, None).await,
+            ControlFlow::Continue(admitted) => {
+                self.deliver(&held, admitted, DeliveryMode::Ordinary).await
+            }
             ControlFlow::Break(outcome) => Ok(outcome),
         }
     }
