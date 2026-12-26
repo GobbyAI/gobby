@@ -21,9 +21,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use self::contract::{
-    ContractJob, Source, compile_contract, open_folder, read_source, resolve_root,
-};
+use self::contract::{ContractJob, Source, compile_contract, open_folder, read_source};
 use self::inputs::{Agents, parent_task, tdd_skills};
 use self::publication::{
     PreparedPlan, Recovery, WRITE_TIMEOUT, checkpoint, lock_registration, lock_run, read_run,
@@ -61,6 +59,8 @@ impl ExpansionCompiler {
     }
 
     /// Reconcile a previously prepared plan without consulting the model or configuration.
+    /// The runtime entry point must first admit the caller in the run's project and treat a
+    /// different project's run the same as an unknown run.
     pub async fn recover_prepared(
         &self,
         run_id: Uuid,
@@ -71,15 +71,15 @@ impl ExpansionCompiler {
         if checkpoint(&run)?.is_none() {
             return Ok(None);
         }
-        let (root, _) = resolve_root(&self.pool, self.machine_id, &run).await?;
-        let folder = open_folder(root, run.project_id).await?;
-        match publication::recover(&self.pool, fence, folder, run, None).await? {
+        match publication::recover_registered(&self.pool, self.machine_id, fence, run, None).await?
+        {
             Recovery::Recovered(recovered) => Ok(Some(recovered)),
             Recovery::Unprepared(_) => Ok(None),
         }
     }
 
-    /// Compile a running expansion or resume its pending publication.
+    /// Compile a running expansion or resume its pending publication after the runtime admits
+    /// the caller in the run's project. A different project's run must look like an unknown run.
     pub async fn compile(
         &self,
         run_id: Uuid,
@@ -88,10 +88,15 @@ impl ExpansionCompiler {
     ) -> Result<ExpansionRun, CompileError> {
         let run = read_run(&self.pool, run_id).await?;
         if checkpoint(&run)?.is_some() {
-            let (root, _) = resolve_root(&self.pool, self.machine_id, &run).await?;
-            let folder = open_folder(root, run.project_id).await?;
             return Ok(recovered_run(
-                publication::recover(&self.pool, fence, folder, run, Some(&cancelled)).await?,
+                publication::recover_registered(
+                    &self.pool,
+                    self.machine_id,
+                    fence,
+                    run,
+                    Some(&cancelled),
+                )
+                .await?,
             ));
         }
         if run.status.is_terminal() || run.status == ExpansionStatus::Compiled {

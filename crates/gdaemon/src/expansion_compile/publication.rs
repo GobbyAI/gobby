@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use super::contract::{open_folder, resolve_root};
 use super::{RecoveredPrepare, ensure_running};
 
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -162,8 +163,7 @@ pub(super) async fn recover(
                     path == plan_path(folder, &run, &locked)?,
                     "run plan identity changed"
                 );
-                let record =
-                    lock_registration(tx, folder, &run, &path, locked.registry_id).await?;
+                let record = lock_registration(tx, folder, &run, &path, locked.registry_id).await?;
                 let observed = folder.read(&path)?;
                 let action = publication_action(run.status, current_file(&observed, &locked))
                     .map_err(anyhow::Error::msg)?;
@@ -171,8 +171,9 @@ pub(super) async fn recover(
                 if action != PublicationAction::Abandon {
                     let candidate = locked.candidate.as_bytes();
                     let source = decode_plan(candidate)?;
+                    let plan_id = record.plan_id.clone();
                     let structure =
-                        validate_implementation_structure(&path, candidate, Some(&record.plan_id))
+                        validate_implementation_structure(&path, candidate, Some(&plan_id))
                             .map_err(|errors| {
                                 anyhow::anyhow!("prepared plan structure is invalid: {errors:?}")
                             })?;
@@ -215,6 +216,18 @@ pub(super) async fn recover(
             },
         ))
         .await
+}
+
+pub(super) async fn recover_registered(
+    pool: &Pool,
+    machine: Uuid,
+    fence: FenceCapture,
+    run: ExpansionRun,
+    cancelled: Option<&watch::Receiver<bool>>,
+) -> Result<Recovery> {
+    let (root, _) = resolve_root(pool, machine, &run).await?;
+    let folder = open_folder(root, run.project_id).await?;
+    recover(pool, fence, folder, run, cancelled).await
 }
 
 async fn settle_prepared(

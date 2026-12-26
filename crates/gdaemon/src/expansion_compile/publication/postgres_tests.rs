@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 use super::{PreparedPlan, finish_prepared_plan};
 
+mod checkout_tests;
+
 const PROJECT: Uuid = Uuid::from_u128(0x79201);
 const TASK: Uuid = Uuid::from_u128(0x79202);
 const RUN: Uuid = Uuid::from_u128(0x79203);

@@ -168,7 +168,7 @@ pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
                 anyhow::bail!("contract plan failed validation: {errors:?}")
             }
             PlanCompletionOutcome::ExemptionsUnavailable(error) => {
-                anyhow::bail!("plan exemptions unavailable: {error}")
+                anyhow::bail!("plan exemptions unavailable: {error:?}")
             }
         };
         let index = HubSymbolIndex::from_pool(pool, runtime, machine);

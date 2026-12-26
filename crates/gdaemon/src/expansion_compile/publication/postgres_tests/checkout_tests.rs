@@ -1,0 +1,251 @@
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{Fixture, ORIGINAL, PLAN_PATH, PROJECT, RUN};
+use crate::expansion_compile::publication::{Recovery, read_run, recover_registered};
+
+const OWNER: Uuid = Uuid::from_u128(0x79210);
+const MACHINE: Uuid = Uuid::from_u128(0x79211);
+const SESSION: Uuid = Uuid::from_u128(0x79212);
+const FIRST: Uuid = Uuid::from_u128(0x79213);
+const SECOND: Uuid = Uuid::from_u128(0x79214);
+const OTHER_PROJECT: Uuid = Uuid::from_u128(0x79215);
+
+struct Checkouts {
+    fixture: Fixture,
+    primary: tempfile::TempDir,
+    second: tempfile::TempDir,
+}
+
+impl Checkouts {
+    async fn new() -> Result<Self> {
+        let fixture = Fixture::new("running").await?;
+        let primary = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        for dir in [primary.path(), second.path()] {
+            fs::create_dir_all(dir.join(".gobby/plans"))?;
+            fs::write(
+                dir.join(".gobby/project.json"),
+                json!({"id": PROJECT}).to_string(),
+            )?;
+            fs::write(dir.join(PLAN_PATH), ORIGINAL)?;
+        }
+        let first_root = fixture.root.path().canonicalize()?;
+        let primary_root = primary.path().canonicalize()?;
+        let second_root = second.path().canonicalize()?;
+        let (primary_path, first_path, second_path) = (
+            primary_root.to_str().context("test path is UTF-8")?,
+            first_root.to_str().context("test path is UTF-8")?,
+            second_root.to_str().context("test path is UTF-8")?,
+        );
+        let client = fixture.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1, 'fixture@example.test', 'Fixture', 'x')",
+                &[&OWNER],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&MACHINE, &OWNER],
+            )
+            .await?;
+        client.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &primary_path],
+        ).await?;
+        client
+            .execute(
+                "INSERT INTO worktrees (id, machine_id, project_id, worktree_path)
+             VALUES ($1, $3, $4, $5), ($2, $3, $4, $6)",
+                &[
+                    &FIRST,
+                    &SECOND,
+                    &MACHINE,
+                    &PROJECT,
+                    &first_path,
+                    &second_path,
+                ],
+            )
+            .await?;
+        client.execute(
+            "INSERT INTO sessions (id, external_id, source, machine_id, project_id, workspace_path)
+             VALUES ($1, 'fixture-checkout', 'codex', $2, $3, $4)",
+            &[&SESSION, &MACHINE, &PROJECT, &second_path],
+        ).await?;
+        let checkout = json!({
+            "kind": "worktree",
+            "id": FIRST,
+            "root_digest": format!("{:x}", Sha256::digest(first_root.as_os_str().as_encoded_bytes())),
+        });
+        client
+            .execute(
+                "UPDATE expansion_runs SET triggering_session_id = $2,
+                checkpoints_json = jsonb_set(checkpoints_json, '{compile_prepare,checkout}', $3)
+             WHERE id = $1",
+                &[&RUN, &SESSION, &checkout],
+            )
+            .await?;
+        drop(client);
+        Ok(Self {
+            fixture,
+            primary,
+            second,
+        })
+    }
+
+    async fn recover(&self) -> Result<Recovery> {
+        let pool = &self.fixture.pool;
+        recover_registered(
+            pool,
+            MACHINE,
+            pool.capture_fence(),
+            read_run(pool, RUN).await?,
+            None,
+        )
+        .await
+    }
+
+    async fn assert_refused(&self) -> Result<()> {
+        let error = self
+            .recover()
+            .await
+            .err()
+            .context("unavailable prepared checkout must refuse")?;
+        assert!(error.to_string().contains("prepared checkout"));
+        let run = read_run(&self.fixture.pool, RUN).await?;
+        assert!(
+            run.checkpoints
+                .as_ref()
+                .and_then(|value| value.get("compile_prepare"))
+                .is_some()
+        );
+        assert_eq!(
+            fs::read_to_string(self.second.path().join(PLAN_PATH))?,
+            ORIGINAL
+        );
+        assert_eq!(
+            fs::read_to_string(self.primary.path().join(PLAN_PATH))?,
+            ORIGINAL
+        );
+        assert_eq!(
+            self.fixture.registry_hash().await?,
+            self.fixture.prepared.original_hash
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn moved_session_recovers_only_in_pinned_worktree() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    assert!(matches!(checkouts.recover().await?, Recovery::Recovered(_)));
+    assert_eq!(
+        fs::read_to_string(checkouts.fixture.plan_path())?,
+        checkouts.fixture.prepared.candidate
+    );
+    assert_eq!(
+        fs::read_to_string(checkouts.second.path().join(PLAN_PATH))?,
+        ORIGINAL
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unregistered_worktree_cannot_recover_through_the_moved_session() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    checkouts
+        .fixture
+        .pool
+        .get()
+        .await?
+        .execute("DELETE FROM worktrees WHERE id = $1", &[&FIRST])
+        .await?;
+    checkouts.assert_refused().await?;
+    assert_eq!(fs::read_to_string(checkouts.fixture.plan_path())?, ORIGINAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn worktree_with_same_id_and_new_root_cannot_recover() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let rebound = tempfile::tempdir()?;
+    let root = rebound.path().canonicalize()?;
+    fs::create_dir_all(root.join(".gobby/plans"))?;
+    fs::write(
+        root.join(".gobby/project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )?;
+    fs::write(root.join(PLAN_PATH), ORIGINAL)?;
+    checkouts
+        .fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET worktree_path = $2 WHERE id = $1",
+            &[&FIRST, &root.to_str().context("test path is UTF-8")?],
+        )
+        .await?;
+    checkouts.assert_refused().await?;
+    assert_eq!(fs::read_to_string(root.join(PLAN_PATH))?, ORIGINAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn worktree_of_a_foreign_project_cannot_recover() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let client = checkouts.fixture.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'Foreign')",
+            &[&OTHER_PROJECT],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE worktrees SET project_id = $2 WHERE id = $1",
+            &[&FIRST, &OTHER_PROJECT],
+        )
+        .await?;
+    drop(client);
+    checkouts.assert_refused().await?;
+    assert_eq!(fs::read_to_string(checkouts.fixture.plan_path())?, ORIGINAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn link_at_the_registered_root_cannot_recover() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let replacement = tempfile::tempdir()?;
+    let root = checkouts.fixture.root.path();
+    let moved_root = replacement.path().join(Path::new("formerly-registered"));
+    fs::rename(root, &moved_root)?;
+    symlink(&moved_root, root)?;
+    let refused = checkouts.assert_refused().await;
+    fs::remove_file(root)?;
+    refused?;
+    assert_eq!(fs::read_to_string(moved_root.join(PLAN_PATH))?, ORIGINAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_checkout_without_a_binding_cannot_recover() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    checkouts.fixture.pool.get().await?.execute(
+        "UPDATE expansion_runs SET checkpoints_json = checkpoints_json #- '{compile_prepare,checkout}'
+         WHERE id = $1",
+        &[&RUN],
+    ).await?;
+    checkouts.assert_refused().await?;
+    assert_eq!(fs::read_to_string(checkouts.fixture.plan_path())?, ORIGINAL);
+    Ok(())
+}
