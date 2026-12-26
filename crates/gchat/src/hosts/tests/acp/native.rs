@@ -68,6 +68,14 @@ while IFS= read -r frame; do
             printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s}}\n' "$(request_id "$frame")" "$capabilities"
             ;;
         *'"method":"session/new"'*|*'"method":"session/resume"'*|*'"method":"session/load"'*)
+            case "$frame" in
+                *'"method":"session/resume"'*|*'"method":"session/load"'*)
+                    if [ -f refuse-history ]; then
+                        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture cannot reopen session"}}\n' "$(request_id "$frame")"
+                        continue
+                    fi
+                    ;;
+            esac
             if [ -f attach-notifications ]; then printf '%s\n' "$$" > attaching; fi
             while [ -f attach-notifications ]; do
                 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local-acp","update":{"sessionUpdate":"session_info_update"}}}'

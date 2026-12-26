@@ -127,6 +127,8 @@ async fn exit_before_first_prompt_can_start_fresh_with_the_system_context() {
     let (workspace, rig, host, _) = fixture(false);
     let root = &workspace.0;
     *rig.fake.system_prompt_override.lock().unwrap() = Some("first context after restart".into());
+    fs::write(root.join("can-resume"), "").unwrap();
+    fs::write(root.join("refuse-history"), "").unwrap();
     fs::write(root.join("die-after-attach"), "").unwrap();
     rig.hosts
         .prepare(&super::super::super::request("grok"))
@@ -135,6 +137,10 @@ async fn exit_before_first_prompt_can_start_fresh_with_the_system_context() {
     let _ = wait_for_record(&root.join("exits")).await;
     assert_eq!(prompts(root), 0);
     fs::remove_file(root.join("die-after-attach")).unwrap();
+    rig.hosts
+        .prepare(&super::super::super::request("grok"))
+        .await
+        .unwrap();
 
     release_turn(root);
     send_turn(&rig, TURN).await;
@@ -143,8 +149,71 @@ async fn exit_before_first_prompt_can_start_fresh_with_the_system_context() {
     assert!(frames.iter().any(|frame| frame["done"] == true));
     let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
     assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 2);
+    assert!(!requests.contains("\"method\":\"session/resume\""));
+    assert!(!requests.contains("\"method\":\"session/load\""));
     assert_eq!(requests.matches("first context after restart").count(), 1);
     assert_eq!(prompts(root), 1);
+}
+
+#[tokio::test]
+async fn switch_model_before_first_prompt_creates_fresh_session_with_system_context() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    *rig.fake.system_prompt_override.lock().unwrap() = Some("first context after switch".into());
+    fs::write(root.join("can-resume"), "").unwrap();
+    fs::write(root.join("refuse-history"), "").unwrap();
+    rig.hosts
+        .prepare(&super::super::super::request("grok"))
+        .await
+        .unwrap();
+    assert_eq!(prompts(root), 0);
+
+    rig.hosts
+        .switch_model(&target(), "new-model")
+        .await
+        .unwrap();
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    let frames = outcome(&rig, TURN).await;
+    host.stop(&target()).await.unwrap();
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+    assert_eq!(launches(root).len(), 2);
+    assert_eq!(prompts(root), 1);
+
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 2);
+    assert!(requests.lines().any(|line| {
+        line.contains("\"method\":\"session/new\"") && line.contains("\"model\":\"new-model\"")
+    }));
+    assert!(!requests.contains("\"method\":\"session/resume\""));
+    assert!(!requests.contains("\"method\":\"session/load\""));
+    assert_eq!(requests.matches("first context after switch").count(), 1);
+}
+
+#[tokio::test]
+async fn switch_model_after_first_prompt_does_not_replace_refused_history() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("can-resume"), "").unwrap();
+    fs::write(root.join("refuse-history"), "").unwrap();
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    let frames = outcome(&rig, TURN).await;
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+    assert_eq!(prompts(root), 1);
+
+    assert!(
+        rig.hosts
+            .switch_model(&target(), "new-model")
+            .await
+            .is_err()
+    );
+    host.stop(&target()).await.unwrap();
+    assert_eq!(launches(root).len(), 2);
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
+    assert_eq!(requests.matches("\"method\":\"session/resume\"").count(), 1);
+    assert!(!requests.contains("\"method\":\"session/load\""));
 }
 
 #[tokio::test]
