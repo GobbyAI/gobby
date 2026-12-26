@@ -4,6 +4,8 @@
 //! here instead of starting or stopping anything, and these tests need no change.
 
 use gobby_client::command::gdaemon_exec::Gdaemon;
+#[cfg(unix)]
+use gobby_client::command::operator_dispatch::OperatorContext;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -147,13 +149,13 @@ fn the_gobby_name_reads_operator_verbs() {
 #[tokio::test]
 async fn a_missing_gdaemon_exits_three() {
     let root = tempfile::tempdir().expect("temporary directories");
-    let home = root.path().join("home");
+    let bin_dir = root.path().join("bin");
     let on_path = root.path().join("path");
-    let managed = install(&home.join("bin"), "managed");
+    let managed = install(&bin_dir, "managed");
     let fallback = install(&on_path, "fallback");
     let search: Option<&OsStr> = Some(on_path.as_os_str());
 
-    let found = Gdaemon::find(&home, search).expect("the managed binary");
+    let found = Gdaemon::find(&bin_dir, search).expect("the managed binary");
     assert_eq!(found.path(), managed);
     #[cfg(unix)]
     {
@@ -171,15 +173,87 @@ async fn a_missing_gdaemon_exits_three() {
     }
 
     std::fs::remove_file(&managed).expect("remove the managed binary");
-    let found = Gdaemon::find(&home, search).expect("the binary on PATH");
+    let found = Gdaemon::find(&bin_dir, search).expect("the binary on PATH");
     assert_eq!(found.path(), fallback);
+
+    // The same directory under a relative name is not searched.
+    #[cfg(unix)]
+    {
+        let relative = from_working_directory(&on_path);
+        assert!(relative.join("gdaemon").is_file(), "{relative:?}");
+        let error = Gdaemon::find(&bin_dir, Some(relative.as_os_str()))
+            .expect_err("a relative PATH entry is skipped");
+        assert_eq!(error.code, 3);
+    }
 
     std::fs::remove_file(&fallback).expect("remove the binary on PATH");
     for search in [search, None] {
-        let error = Gdaemon::find(&home, search).expect_err("no gdaemon is left");
+        let error = Gdaemon::find(&bin_dir, search).expect_err("no gdaemon is left");
         assert_eq!(error.code, 3);
         assert!(error.message.contains("gdaemon"), "{}", error.message);
     }
+}
+
+/// `absolute`, reached through the parents of the working directory.
+#[cfg(unix)]
+fn from_working_directory(absolute: &Path) -> PathBuf {
+    let working = std::env::current_dir().expect("working directory");
+    let root: PathBuf = working.components().skip(1).map(|_| "..").collect();
+    root.join(absolute.strip_prefix("/").expect("an absolute path"))
+}
+
+/// Set for the copy of this test program that reports what its environment resolves to.
+#[cfg(unix)]
+const RESOLVE_GDAEMON: &str = "GOBBY_TEST_RESOLVE_GDAEMON";
+
+/// A verb runs the `gdaemon` that a promotion replaces, wherever `GOBBY_HOME` is.
+#[cfg(unix)]
+#[test]
+fn verbs_run_the_gdaemon_that_promotions_replace() {
+    if std::env::var_os(RESOLVE_GDAEMON).is_some() {
+        let context = OperatorContext::from_process().expect("operator context");
+        let gdaemon = context.gdaemon().expect("a gdaemon");
+        println!("resolved={}", gdaemon.path().display());
+        return;
+    }
+    let root = tempfile::tempdir().expect("temporary directories");
+    let user = root.path().join("user");
+    let gobby_home = root.path().join("home");
+    let override_dir = root.path().join("override");
+    let on_path = root.path().join("path");
+    let in_home = install(&gobby_home.join("bin"), "home");
+    let overriding = install(&override_dir, "override");
+    let default = install(&user.join(".gobby/bin"), "default");
+    let fallback = install(&on_path, "fallback");
+    let resolve = |override_dir: Option<&Path>| {
+        let mut command = Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "operator_dispatch::verbs_run_the_gdaemon_that_promotions_replace",
+                "--nocapture",
+            ])
+            .env(RESOLVE_GDAEMON, "1")
+            .env("HOME", &user)
+            .env("GOBBY_HOME", &gobby_home)
+            .env("PATH", &on_path)
+            .env_remove("GOBBY_NATIVE_BIN_DIR");
+        if let Some(directory) = override_dir {
+            command.env("GOBBY_NATIVE_BIN_DIR", directory);
+        }
+        let output = command.output().expect("run the copy");
+        let stdout = text(&output.stdout);
+        let (_, resolved) = stdout
+            .split_once("resolved=")
+            .unwrap_or_else(|| panic!("nothing resolved: {stdout}{}", text(&output.stderr)));
+        PathBuf::from(resolved.lines().next().expect("a path"))
+    };
+
+    assert_eq!(resolve(Some(&override_dir)), overriding);
+    assert_eq!(resolve(None), default);
+    std::fs::remove_file(&default).expect("remove the default binary");
+    assert_eq!(resolve(None), fallback);
+    assert!(in_home.is_file(), "the home's binary was there throughout");
 }
 
 /// A `gdaemon` in `directory` that prints `label`, its arguments and `SLOT_VALUE`, then exits 7.

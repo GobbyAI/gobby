@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::CommandError;
 
+pub mod probe;
 #[path = "projects.rs"]
 pub mod projects;
 #[path = "tasks.rs"]
@@ -115,6 +116,14 @@ pub(crate) enum Fetched {
     Refused(OperatorReply),
 }
 
+fn unanswered(error: &reqwest::Error) -> CommandError {
+    CommandError::connection(if error.is_timeout() {
+        "daemon request timed out"
+    } else {
+        "daemon request failed"
+    })
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct OperatorOutput {
     pub exit: i32,
@@ -213,6 +222,21 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<Response, CommandError> {
+        self.exchange(method, path, query, project, body, deadline)
+            .await?
+            .map_err(|error| unanswered(&error))
+    }
+
+    /// The outer error is a request that cannot be made, the inner one a transport failure.
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<reqwest::Result<Response>, CommandError> {
         // URL parsing can normalize dot segments and discard tabs and newlines.
         if path
             .iter()
@@ -240,31 +264,34 @@ impl OperatorClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        request.send().await.map_err(|error| {
-            CommandError::connection(if error.is_timeout() {
-                "daemon request timed out"
-            } else {
-                "daemon request failed"
-            })
-        })
+        Ok(request.send().await)
     }
 
-    async fn read_reply(mut response: Response) -> Result<OperatorReply, CommandError> {
-        let status = response.status();
+    /// The body of a success, or of another status when it is within [`MAX_ERROR_BODY`].
+    async fn read_body(mut response: Response) -> Result<Vec<u8>, CommandError> {
+        let bounded = !response.status().is_success();
         let mut bytes = Vec::new();
-        if !is_gateway_failure(status) {
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| CommandError::connection("could not read daemon response"))?
-            {
-                if !status.is_success() && bytes.len() + chunk.len() > MAX_ERROR_BODY {
-                    bytes.clear();
-                    break;
-                }
-                bytes.extend_from_slice(&chunk);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| CommandError::connection("could not read daemon response"))?
+        {
+            if bounded && bytes.len() + chunk.len() > MAX_ERROR_BODY {
+                bytes.clear();
+                break;
             }
+            bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
+    }
+
+    async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
+        let status = response.status();
+        let bytes = if is_gateway_failure(status) {
+            Vec::new()
+        } else {
+            Self::read_body(response).await?
+        };
         let body = serde_json::from_slice(&bytes).ok();
         let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok(OperatorReply { status, body, text })
