@@ -398,6 +398,11 @@ fn an_end_cut_after_its_status_write_is_archived_and_the_sweep_ends_its_run() ->
 /// An end cut before its status write leaves its session live, so the replay fence admits it.
 #[test]
 fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> anyhow::Result<()> {
+    // The drain runs on worker threads. Its warnings say why a pass leaves the end queued.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .try_init();
     run(async |fixture| {
         seed_dead_run(&fixture).await?;
         fixture

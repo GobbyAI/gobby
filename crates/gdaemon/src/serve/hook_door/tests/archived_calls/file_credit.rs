@@ -80,11 +80,15 @@ async fn whole_pass(seat: &Seat) -> Result<()> {
 }
 
 /// Whether `done` holds after a whole pass. On a busy machine a pass can be cut at its time limit,
-/// so there are up to three.
+/// so there are up to three. A run that needed more than one says so.
 async fn passes_until(seat: &Seat, done: impl AsyncFn() -> Result<bool>) -> Result<bool> {
-    for _ in 0..3 {
+    for pass in 1..=3 {
         whole_pass(seat).await?;
-        if done().await? {
+        let done = done().await?;
+        if pass > 1 {
+            eprintln!("PASSES needed more than one: pass {pass}, done {done}");
+        }
+        if done {
             return Ok(true);
         }
         assert!(seat.queued(FILE), "an unsettled hook stays queued");
@@ -98,11 +102,12 @@ async fn settles(seat: &Seat) -> Result<bool> {
 
 /// A pass whose credit fails: the call is closed, and its hook and its entry stay.
 async fn failed_pass(seat: &Seat) -> Result<Value> {
-    passes_until(seat, async || {
+    let closed = passes_until(seat, async || {
         let variables = seat.variables(SESSION).await?;
         Ok(!open(&variables["task_tool_bindings"][binding(CALL)]))
     })
     .await?;
+    assert!(closed, "a pass closes the call");
     assert!(seat.queued(FILE), "the hook waits for its credit");
     assert!(!seat.ran(FILE).await?);
     let failed = seat.variables(SESSION).await?;
