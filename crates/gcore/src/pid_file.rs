@@ -18,10 +18,12 @@
 //! A producer handing its description to a child detaches by close alone. An adopted
 //! description becomes an owned claim only after acceptance.
 
+mod checked_daemon;
 mod inheritance;
 pub mod platform;
 mod record;
 
+pub use checked_daemon::{CheckedDaemonIdentity, read_checked_daemon};
 pub use inheritance::{
     InheritedClaimError, InheritedClaimInput, LOCK_FD_ENV, LOCK_GENERATION_ENV, LOCK_ROLE_ENV,
     adopt_inherited_claim,
