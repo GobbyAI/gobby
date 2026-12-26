@@ -18,7 +18,9 @@ use super::questions::{
     Button, PERSONAL, approval, configure, poll, sent_button, session_after, shared_channel,
     stored_session,
 };
-use super::{TraceBuffer, WAIT, deliver_telegram_update, outbound, telegram_channel};
+use super::{
+    TraceBuffer, WAIT, deliver_telegram_update, fixture_schema_change, outbound, telegram_channel,
+};
 
 const OPERATOR: i64 = 4200;
 const MEMBER: i64 = 4999;
@@ -513,13 +515,11 @@ async fn a_failed_check_of_the_presser_is_polled_again() -> Result<()> {
         let before = state(&native, &channel).await?;
         let press = [approve.pressed(&native, presser, presser, None)?];
 
-        let client = native.rig.pool.get().await?;
         let away = format!("ALTER TABLE {table} RENAME TO {table}_away");
-        client.batch_execute(&away).await?;
+        fixture_schema_change(&native.rig, away).await?;
         let unread = poll(&native, &channel, &press).await;
         let back = format!("ALTER TABLE {table}_away RENAME TO {table}");
-        client.batch_execute(&back).await?;
-        drop(client);
+        fixture_schema_change(&native.rig, back).await?;
         let handled = matches!(unread, Ok((true, _)));
         assert!(!handled, "{table}: the press was acknowledged");
         assert_eq!(state(&native, &channel).await?, before, "{table}");
