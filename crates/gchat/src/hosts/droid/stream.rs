@@ -52,7 +52,10 @@ pub(super) async fn read_turn(
             true
         } else if let Some(payload) = notification(&frame, &connection.sdk_session) {
             if idle(payload) {
-                return Ok(observed.finish(connection));
+                if acknowledged {
+                    return Ok(observed.finish(connection));
+                }
+                continue;
             }
             observed
                 .event(payload, cwd, request_id, output, callbacks)
