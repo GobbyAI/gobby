@@ -33,7 +33,7 @@ pub struct OperatorContext {
     pub gobby_home: PathBuf,
     /// The managed binaries that promotions replace, as Python's `native_bin_dir`.
     pub bin_dir: PathBuf,
-    /// `PATH`, searched for a `gdaemon` that the home does not hold.
+    /// `PATH`, searched for a `gdaemon` that `bin_dir` does not hold.
     pub search_path: Option<OsString>,
     /// `$GOBBY_SESSION_ID`.
     pub session: Option<String>,
@@ -82,13 +82,14 @@ impl OperatorContext {
         OperatorClient::new(&self.daemon_url()?, token.as_deref().map(str::trim))
     }
 
-    /// The installed `gdaemon`, for its one-shot subcommands.
+    /// The installed `gdaemon`, for its one-shot subcommands. It is the one that a promotion
+    /// replaces, so that both use the same generation.
     ///
     /// # Errors
     ///
     /// Exits 3 when there is none.
     pub fn gdaemon(&self) -> Result<Gdaemon, CommandError> {
-        Gdaemon::find(&self.gobby_home, self.search_path.as_deref())
+        Gdaemon::find(&self.bin_dir, self.search_path.as_deref())
     }
 }
 
