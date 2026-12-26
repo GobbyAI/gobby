@@ -1911,6 +1911,196 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
 /// need a held lease run on the isolated test hub under the lease fixtures' key, each with its
 /// own temporary home, token and prefix, in nextest's serial database group.
 mod gate {
+    struct RetryDrain {
+        calls: AtomicUsize,
+        called: Notify,
+    }
+
+    struct RetryClassification;
+
+    impl gobby_core::recovery_step::NativeRecoveryStep for RetryClassification {
+        fn run<'a>(
+            &'a self,
+            _: &'a gobby_core::family::FamilyContext,
+            input: gobby_core::recovery_step::StepInput<'a>,
+        ) -> gobby_core::route_family::BoxFut<
+            'a,
+            std::result::Result<
+                gobby_core::recovery_step::StepOutput,
+                gobby_core::family::lifecycle::HookError,
+            >,
+        > {
+            Box::pin(async move {
+                use gobby_core::recovery_step::{BarrierOutcome, StepOutput};
+
+                assert!(
+                    input.drain.is_some(),
+                    "only a successful drain reaches classification"
+                );
+                Ok(StepOutput::Outcome(BarrierOutcome {
+                    settled: true,
+                    session_recovery_safe: true,
+                    excluded_session_ids: Vec::new(),
+                    queued_run_ids: Vec::new(),
+                    queued_session_ids: Vec::new(),
+                }))
+            })
+        }
+    }
+
+    impl gobby_core::recovery_step::NativeRecoveryStep for RetryDrain {
+        fn run<'a>(
+            &'a self,
+            _: &'a gobby_core::family::FamilyContext,
+            _: gobby_core::recovery_step::StepInput<'a>,
+        ) -> gobby_core::route_family::BoxFut<
+            'a,
+            std::result::Result<
+                gobby_core::recovery_step::StepOutput,
+                gobby_core::family::lifecycle::HookError,
+            >,
+        > {
+            Box::pin(async move {
+                use gobby_core::family::lifecycle::HookError;
+                use gobby_core::recovery_step::{DrainFields, StepOutput};
+
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.called.notify_one();
+                if call == 0 {
+                    return Err(HookError::Ordinary {
+                        message: "the first drain failed".into(),
+                    });
+                }
+                Ok(StepOutput::Drain(DrainFields {
+                    replayed: 0,
+                    timed_out: false,
+                    unresolved_run_ids: Vec::new(),
+                    unresolved_session_ids: Vec::new(),
+                    residue_hook_count: 0,
+                    live_hook_count: 0,
+                    receipt_count: 0,
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_worker_retries_failed_native_drain_on_the_same_lease() -> anyhow::Result<()> {
+        hub_case(async |hub| check_no_worker_drain_retry(hub, false).await).await
+    }
+
+    #[tokio::test]
+    async fn no_worker_lease_loss_during_retry_delay_cancels_the_round() -> anyhow::Result<()> {
+        hub_case(async |hub| check_no_worker_drain_retry(hub, true).await).await
+    }
+
+    async fn check_no_worker_drain_retry(hub: &Hub, lose_lease: bool) -> anyhow::Result<()> {
+        use crate::lifecycle::recovery::RECOVERY_ORDER;
+        use gobby_core::recovery_step::{RecoveryRegistry, StepTiming};
+
+        let (lease, _) = held_lease(hub).await?;
+        let first_fence = lease
+            .lock_as("test capture lease")
+            .await
+            .write_fence()
+            .unwrap();
+        let drain = Arc::new(RetryDrain {
+            calls: AtomicUsize::new(0),
+            called: Notify::new(),
+        });
+        let registry = RecoveryRegistry::default();
+        registry
+            .register(
+                "fixture-hooks",
+                RecoverySlot::HookInboxDrain,
+                StepTiming::EveryStart,
+                drain.clone(),
+            )
+            .expect("register the native drain");
+        registry
+            .register(
+                "fixture-hooks",
+                RecoverySlot::HookBarrierClassification,
+                StepTiming::EveryStart,
+                Arc::new(RetryClassification),
+            )
+            .expect("register the native classification");
+        let progress = RecoveryProgress::new();
+        let driver = Arc::new(RecoveryDriver::new(
+            RECOVERY_ORDER,
+            registry.freeze(),
+            Vec::new(),
+            gobby_core::family::FamilyContext::unconfigured(),
+            progress.clone(),
+            gobby_core::bootstrap::RunMode::Standalone,
+            0,
+        ));
+        let mut supervisor = supervisor_over(
+            hub.home.path(),
+            Some(Arc::clone(&lease)),
+            RunnerMode::Rust,
+            EXIT_AT_ONCE,
+        )
+        .without_child()
+        .with_recovery(driver);
+        supervisor.config.heartbeat_interval = Duration::from_millis(100);
+        let (stop, stopped) = watch::channel(false);
+        let observe = async {
+            let result = async {
+                timeout(Duration::from_secs(5), drain.called.notified())
+                    .await
+                    .context("the no-worker supervisor runs the native drain")?;
+                let first = progress.current();
+                assert!(first.failed.contains(&RecoverySlot::HookInboxDrain));
+                assert!(
+                    !first
+                        .succeeded
+                        .contains(&RecoverySlot::HookBarrierClassification)
+                );
+                if lose_lease {
+                    lease.lock_as("test lose lease").await.loss().publish();
+                } else {
+                    timeout(Duration::from_secs(10), drain.called.notified())
+                        .await
+                        .context("the no-worker supervisor retries the failed native drain")?;
+                    let second = progress.current();
+                    assert_ne!(second.spawn, first.spawn);
+                    assert!(second.succeeded.contains(&RecoverySlot::HookInboxDrain));
+                    assert!(
+                        second
+                            .succeeded
+                            .contains(&RecoverySlot::HookBarrierClassification)
+                    );
+                    let next_fence = lease
+                        .lock_as("test check lease")
+                        .await
+                        .write_fence()
+                        .unwrap();
+                    assert_eq!(next_fence.epoch(), first_fence.epoch());
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if !lose_lease || result.is_err() {
+                stop.send_replace(true);
+            }
+            result
+        };
+        let (exit, observed) = tokio::join!(
+            timeout(Duration::from_secs(20), supervisor.run(stopped)),
+            observe
+        );
+        observed?;
+        if lose_lease {
+            assert!(matches!(exit??, SupervisorExit::LeaseLost));
+            assert_eq!(drain.calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert!(matches!(exit??, SupervisorExit::Stopped));
+            assert_eq!(drain.calls.load(Ordering::SeqCst), 2);
+        }
+        Ok(())
+    }
+
     use super::*;
     use crate::lease::{LeaseMode, LeaseState};
     use crate::startup::gate::tests::hub::{Hub, Session, hub_case};

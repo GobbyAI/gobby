@@ -32,8 +32,8 @@ pub use order::reclassify_fenced_runs;
 pub(crate) use order::has_no_work;
 
 /// The completed slots of one no-worker recovery round, bound to its generation and lease.
-/// An outcome reports progress. A consumer still has to verify current lease and stop state
-/// before using it to admit work.
+/// Before admitting work, compare the generation and epoch with the current held lease and
+/// check for a committed stop. A skipped slot never satisfies an admission prerequisite.
 #[derive(Debug)]
 pub struct NoWorkerRecoveryOutcome {
     generation: u64,
@@ -48,7 +48,8 @@ impl NoWorkerRecoveryOutcome {
         self.generation
     }
 
-    /// The epoch of the held write fence, or `None` for an unfenced node.
+    /// The epoch of the held write fence, or `None` for an unfenced node. `None` cannot admit
+    /// fenced work.
     pub fn lease_epoch(&self) -> Option<i64> {
         self.lease_epoch
     }
@@ -340,6 +341,13 @@ impl RecoveryDriver {
     /// The stored round.
     pub fn round(&self) -> Round {
         *self.round.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Observes the current recovery generation, which lease retirement resets before admission.
+    pub fn progress_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<gobby_core::recovery_step::Reached> {
+        self.progress.subscribe()
     }
 
     /// The slots the stored round's spawn has succeeded so far; empty when the published

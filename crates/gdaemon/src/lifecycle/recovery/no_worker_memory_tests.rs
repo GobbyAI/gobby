@@ -1,7 +1,7 @@
 use super::*;
 
-use std::future::Future;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 use axum::Router;
 use gobby_core::bootstrap::RouteBackend;
@@ -25,8 +25,21 @@ const CRON_OWNER_KEYS: &[OwnerKey] = &[
 ];
 
 impl RecoveryDriver {
-    fn run_without_worker(&self, _row: &dyn RecoveryRow) -> impl Future<Output = OrderReport> {
-        std::future::ready(OrderReport { failed: Vec::new() })
+    async fn run_without_worker(&self, row: &dyn RecoveryRow) -> OrderReport {
+        static GENERATION: AtomicU64 = AtomicU64::new(1);
+        let outcome = self
+            .run_native_round(
+                row,
+                GENERATION.fetch_add(1, Ordering::Relaxed),
+                None,
+                || true,
+            )
+            .await
+            .expect("native round executes")
+            .expect("native round finishes");
+        OrderReport {
+            failed: outcome.failed().to_vec(),
+        }
     }
 }
 
@@ -160,7 +173,9 @@ async fn no_worker_stale_completion_cannot_affect_the_regained_lease() {
     driver.install_epoch_retirement(&mut process.lease);
     let lifetime = process.acquire(None).await;
     process.rebind();
-    let mut old = std::pin::pin!(driver.run_without_worker(&process.row));
+    let first_epoch = process.lease.write_fence().expect("held lease").epoch();
+    let mut old =
+        std::pin::pin!(driver.run_native_round(&process.row, 1, Some(first_epoch), || true));
     tokio::select! {
         _ = &mut old => panic!("the first no-worker pass never reached the registered step"),
         _ = step.entered[0].notified() => {}
@@ -179,7 +194,10 @@ async fn no_worker_stale_completion_cannot_affect_the_regained_lease() {
     assert_eq!(process.context.lease_state(), Some(LeaseState::Active));
     process.rebind();
 
-    let mut fresh = std::pin::pin!(driver.run_without_worker(&process.row));
+    let fresh_epoch = process.lease.write_fence().expect("regained lease").epoch();
+    assert_ne!(fresh_epoch, first_epoch);
+    let mut fresh =
+        std::pin::pin!(driver.run_native_round(&process.row, 2, Some(fresh_epoch), || true));
     tokio::select! {
         _ = &mut fresh => panic!("the regained lease never reached the registered step"),
         _ = step.entered[1].notified() => {}
@@ -189,13 +207,19 @@ async fn no_worker_stale_completion_cannot_affect_the_regained_lease() {
     assert_ne!(old_round, before.spawn);
     assert!(recovery_pending(&process.row));
     step.release[0].notify_one();
-    old.await;
+    assert!(old.await.expect("stale round exits cleanly").is_none());
     assert_eq!(progress.current(), before);
     assert!(recovery_pending(&process.row));
     assert_eq!(callback.0.load(Ordering::SeqCst), 0);
 
     step.release[1].notify_one();
-    assert!(fresh.await.failed.is_empty());
+    let outcome = fresh
+        .await
+        .expect("fresh round executes")
+        .expect("fresh round finishes");
+    assert_eq!(outcome.generation(), before.spawn);
+    assert_eq!(outcome.lease_epoch(), Some(fresh_epoch));
+    assert!(outcome.failed().is_empty());
     assert!(progress.current().succeeded.contains(&SLOT));
     assert!(!recovery_pending(&process.row));
     assert_eq!(callback.0.load(Ordering::SeqCst), 1);
