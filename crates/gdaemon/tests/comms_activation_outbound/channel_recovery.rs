@@ -246,3 +246,168 @@ async fn a_deleted_channel_disconnects_when_the_store_is_back() -> Result<()> {
     })
     .await
 }
+
+/// A leased daemon whose channel waits for its connection retry.
+async fn retrying(name: &str, retry: Duration) -> Result<(ChannelRig, ChannelConfig)> {
+    let rig = ChannelRig::retrying(retry).await?;
+    take_lease(&rig.pool, 1).await?;
+    let channel = rig.stored(name, "slack", json!({})).await?;
+    let down = AdapterError::Transient(PRIVATE.into());
+    rig.platform.fail(name, down);
+    assert!(!rig.runtime.activate_or_retry(&channel).await);
+    assert_eq!(rig.runtime.retry_status(name)["retry_pending"], true);
+    rig.platform.drain();
+    Ok((rig, channel))
+}
+
+/// The channels that connected since the platform was last drained.
+fn connects(rig: &ChannelRig) -> Vec<ChannelConfig> {
+    let connected = |seen| match seen {
+        Seen::Connect(channel) => Some(channel),
+        Seen::Disconnect(_) => None,
+    };
+    rig.platform
+        .drain()
+        .into_iter()
+        .filter_map(connected)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_scheduled_retry_does_nothing_once_its_lease_ended() -> Result<()> {
+    let retry = Duration::from_secs(1);
+    for succeeded in [false, true] {
+        let (rig, channel) = retrying("lease-retry", retry).await?;
+        if succeeded {
+            take_lease(&rig.pool, 2).await?;
+        } else {
+            rig.pool.revoke_fence();
+        }
+        until("the retry never ended", || {
+            rig.runtime.retry_status(&channel.name)["retry_pending"] != true
+        })
+        .await?;
+        assert_eq!(rig.platform.drain(), [], "succeeded: {succeeded}");
+        assert_eq!(rig.adapters(), [], "succeeded: {succeeded}");
+    }
+    Ok(())
+}
+
+/// The lease ends while the old adapter disconnects, so the update may not connect the new one.
+#[tokio::test]
+async fn the_next_lease_connects_a_channel_that_the_last_one_left_disconnected() -> Result<()> {
+    let rig = ChannelRig::retrying(RETRY).await?;
+    take_lease(&rig.pool, 1).await?;
+    let channel = rig.active("lease-between", "slack", json!({})).await?;
+    let (entered, resume) = rig.platform.hold_disconnect(channel.id);
+    let update = async {
+        let (status, body) = rig
+            .put(&channel, json!({"config": {"note": "late"}}))
+            .await?;
+        assert!(status.is_server_error(), "{status} {body}");
+        Ok(())
+    };
+    let successor = async {
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .context("the update never disconnected the channel")?;
+        take_lease(&rig.pool, 2).await?;
+        resume.notify_one();
+        anyhow::Ok(())
+    };
+    tokio::try_join!(update, successor)?;
+    assert_eq!(connects(&rig), []);
+    assert_eq!(rig.adapters(), []);
+    rig.runtime.start().await?;
+    let connected = connects(&rig);
+    assert_eq!(connected.len(), 1);
+    assert_eq!(connected[0].config_json["note"], "late");
+    assert_eq!(rig.adapters(), [(channel.name.clone(), channel.id)]);
+    Ok(())
+}
+
+/// The last lease's retry is still connecting when the next lease starts the channels.
+#[tokio::test]
+async fn the_next_lease_connects_a_channel_whose_retry_is_still_connecting() -> Result<()> {
+    let (rig, channel) = retrying("lease-connecting", RETRY).await?;
+    let (entered, resume) = rig.platform.hold(&channel.name);
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .context("the retry never connected")?;
+    take_lease(&rig.pool, 2).await?;
+    rig.platform.drain();
+    let start = async { rig.runtime.start().await.context("the start failed") };
+    let release = async {
+        tokio::time::sleep(RETRY).await;
+        resume.notify_one();
+        Ok(())
+    };
+    tokio::try_join!(start, release)?;
+    assert_eq!(connects(&rig).len(), 1);
+    assert_eq!(rig.adapters(), [(channel.name.clone(), channel.id)]);
+    Ok(())
+}
+
+/// The last lease could not end the deleted channel's adapter any more.
+#[tokio::test]
+async fn the_next_lease_ends_the_adapter_of_a_deleted_channel() -> Result<()> {
+    let (rig, _) = undeleted("lease-deleted", RETRY).await?;
+    take_lease(&rig.pool, 2).await?;
+    store_returns(&rig).await?;
+    rig.runtime.start().await?;
+    assert_eq!(rig.adapters(), []);
+    Ok(())
+}
+
+/// The teardown of another channel keeps the runtime's lock while the start waits for it.
+#[tokio::test]
+async fn a_start_whose_lease_ends_behind_a_teardown_touches_nothing() -> Result<()> {
+    let rig = ChannelRig::retrying(RETRY).await?;
+    take_lease(&rig.pool, 1).await?;
+    let kept = rig.active("lease-kept", "slack", json!({})).await?;
+    let other = rig.active("lease-other", "slack", json!({})).await?;
+    let (entered, resume) = rig.platform.hold_disconnect(other.id);
+    let teardown = async {
+        rig.runtime.deactivate(&other.name, Some(&other)).await;
+        anyhow::Ok(())
+    };
+    let queued = async {
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .context("the other channel never disconnected")?;
+        rig.platform.drain();
+        let start = async { rig.runtime.start().await.context("the start failed") };
+        let end = async {
+            tokio::time::sleep(RETRY).await;
+            take_lease(&rig.pool, 2).await?;
+            resume.notify_one();
+            Ok(())
+        };
+        tokio::try_join!(start, end)?;
+        Ok(())
+    };
+    tokio::try_join!(teardown, queued)?;
+    assert_eq!(rig.platform.drain(), []);
+    assert_eq!(rig.adapters(), [(kept.name.clone(), kept.id)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_whose_lease_ends_while_it_connects_leaves_nothing_connected() -> Result<()> {
+    let rig = ChannelRig::retrying(RETRY).await?;
+    take_lease(&rig.pool, 1).await?;
+    let channel = rig.stored("lease-start", "slack", json!({})).await?;
+    let (entered, resume) = rig.platform.hold(&channel.name);
+    let start = async { rig.runtime.start().await.context("the start failed") };
+    let end = async {
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .context("the start never connected")?;
+        take_lease(&rig.pool, 2).await?;
+        resume.notify_one();
+        Ok(())
+    };
+    tokio::try_join!(start, end)?;
+    assert_eq!(rig.adapters(), []);
+    Ok(())
+}
