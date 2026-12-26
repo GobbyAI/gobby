@@ -8,6 +8,9 @@ use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, Type};
 use uuid::Uuid;
 
+mod output;
+pub use output::{append_log, list_for_task, mark_applying, save_apply_result};
+
 /// The status stored on an expansion run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

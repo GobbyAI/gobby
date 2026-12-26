@@ -1,5 +1,9 @@
 use super::*;
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
+use gobby_tasks::closure::{
+    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
+};
 use gobby_tasks::mcp::expansion_candidate_fragments;
 
 const TOKEN: &str = "expansion-store-test";
@@ -69,9 +73,31 @@ fn database(test: impl AsyncFnOnce(Client, Arc<Pool>) -> Result<()>) -> Result<(
     })
 }
 
+/// Lets every close pass.
+struct Allowing;
+
+impl ClosureEvaluator for Allowing {
+    fn evaluate<'a>(
+        &'a self,
+        _snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        Box::pin(async {
+            Ok(ClosureDecision {
+                allowed: true,
+                blockers: Vec::new(),
+                policy_revision: "policy".into(),
+                snapshot_revision: "snapshot".into(),
+            })
+        })
+    }
+}
+
 fn expansion_registry(pool: Arc<Pool>) -> Result<ToolRegistry> {
     Ok(ToolRegistry::new(compose(expansion_candidate_fragments(
         pool,
+        Arc::new(Allowing),
     )))?)
 }
 
