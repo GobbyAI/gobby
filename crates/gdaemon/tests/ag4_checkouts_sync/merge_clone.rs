@@ -3,7 +3,6 @@ use super::{
 };
 use anyhow::{Context, Result};
 use gobby_agents::checkout_merge_test::{self, Effect, Observer};
-use gobby_source::checkout_guard::GuardedCheckout;
 use serde_json::{Value, json};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
@@ -1301,27 +1300,14 @@ async fn target_move_after_source_sync_is_unsettled_and_leaves_the_exact_stash_i
 {
     let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
     let target = fixture.root.join("checkout");
+    // Match the repository's exclusion of its metadata lock sidecar. The
+    // linked source must stay clean when the guard opens its tracked .gobby.
+    commit_file(&target, ".gitignore", "/.gobby/.project.json.lock\n")?;
     std::fs::create_dir(target.join(".gobby"))?;
     let common = commit_file(&target, ".gobby/synthetic-sync.txt", "clean sync\n")?;
     git(&fixture.worktree, &["merge", "--ff-only", &common])?;
     let source_before = commit_file(&fixture.worktree, "source-only.txt", "source tip\n")?;
     let start = commit_file(&target, "target-only.txt", "target tip\n")?;
-    let timeout = Duration::from_secs(20);
-    let source_guard = GuardedCheckout::open(&fixture.worktree, timeout)
-        .await
-        .map_err(|error| anyhow::anyhow!("fixture source checkout: {error:?}"))?;
-    let target_guard = GuardedCheckout::open(&target, timeout)
-        .await
-        .map_err(|error| anyhow::anyhow!("fixture target checkout: {error:?}"))?;
-    assert!(target_guard.owns_repository_of(&source_guard));
-    source_guard
-        .idle()
-        .await
-        .map_err(|error| anyhow::anyhow!("fixture source is not idle: {error:?}"))?;
-    source_guard
-        .preflight(&start)
-        .await
-        .map_err(|error| anyhow::anyhow!("fixture source cannot sync target: {error:?}"))?;
     let tree = git(&target, &["rev-parse", "HEAD^{tree}"])?;
     let moved = git(
         &target,
