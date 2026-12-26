@@ -25,13 +25,17 @@ fn standard_reply() -> Value {
 }
 
 async fn fixture(operation: &str, result: &Value) -> super::CodexClient {
+    fixture_for_sandbox(operation, result, "workspace-write").await
+}
+
+async fn fixture_for_sandbox(operation: &str, result: &Value, sandbox: &str) -> super::CodexClient {
     let script = format!(
         r#"IFS= read -r frame
 case "$frame" in
   *'"method":"{operation}"'*) ;;
   *) echo '{{"id":2,"error":{{"code":-32601,"message":"unexpected fixture request"}}}}'; exit 1 ;;
 esac
-for field in '"cwd":"/fixture"' '"approvalPolicy":"on-request"' '"approvalsReviewer":"user"' '"sandbox":"workspace-write"'; do
+for field in '"cwd":"/fixture"' '"approvalPolicy":"on-request"' '"approvalsReviewer":"user"' '"sandbox":"{sandbox}"'; do
   case "$frame" in
     *"$field"*) ;;
     *) echo '{{"id":2,"error":{{"code":-32602,"message":"missing authority field"}}}}'; exit 1 ;;
@@ -122,4 +126,90 @@ async fn checked_resume_refuses_a_different_thread_id() {
     let result = client.resume_thread_with_options(&id, options()).await;
     assert!(matches!(result, Err(ClientError::Refused(_))));
     client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn checked_threads_refuse_absent_null_and_unknown_authority() {
+    for field in ["cwd", "approvalPolicy", "sandbox"] {
+        let mut absent = standard_reply();
+        absent.as_object_mut().unwrap().remove(field);
+        let mut null = standard_reply();
+        null[field] = Value::Null;
+        for (shape, reply) in [("absent", absent), ("null", null)] {
+            assert_refused_by_both(&reply, field, shape).await;
+        }
+    }
+    let mut unknown = standard_reply();
+    unknown["sandbox"]["type"] = json!("unknownPolicy");
+    assert_refused_by_both(&unknown, "sandbox", "unknown type").await;
+    for thread in [json!({}), json!({"id": ""})] {
+        let mut reply = standard_reply();
+        reply["thread"] = thread;
+        assert_refused_by_both(&reply, "thread", "missing or empty id").await;
+    }
+}
+
+async fn assert_refused_by_both(reply: &Value, field: &str, shape: &str) {
+    let start = fixture("thread/start", reply).await;
+    assert!(
+        matches!(
+            start.start_thread(options()).await,
+            Err(ClientError::Refused(_))
+        ),
+        "start {field} {shape}"
+    );
+    start.stop().await.unwrap();
+    let resume = fixture("thread/resume", reply).await;
+    let id = SessionId("thread-a".into());
+    assert!(
+        matches!(
+            resume.resume_thread_with_options(&id, options()).await,
+            Err(ClientError::Refused(_))
+        ),
+        "resume {field} {shape}"
+    );
+    resume.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn checked_threads_match_the_requested_sandbox_mode() {
+    let id = SessionId("thread-a".into());
+    for (mode, policy) in [
+        ("read-only", "readOnly"),
+        ("danger-full-access", "dangerFullAccess"),
+    ] {
+        for (matches_mode, sandbox) in [
+            (true, json!({"type": policy})),
+            (false, standard_reply()["sandbox"].clone()),
+        ] {
+            let mut reply = standard_reply();
+            reply["sandbox"] = sandbox;
+            let requested = || CodexThreadOptions {
+                sandbox: Some(mode.into()),
+                ..options()
+            };
+            let start = fixture_for_sandbox("thread/start", &reply, mode).await;
+            let started = start.start_thread(requested()).await;
+            assert!(
+                if matches_mode {
+                    started.is_ok()
+                } else {
+                    matches!(started, Err(ClientError::Refused(_)))
+                },
+                "start {mode} matching={matches_mode}: {started:?}"
+            );
+            start.stop().await.unwrap();
+            let resume = fixture_for_sandbox("thread/resume", &reply, mode).await;
+            let resumed = resume.resume_thread_with_options(&id, requested()).await;
+            assert!(
+                if matches_mode {
+                    resumed.is_ok()
+                } else {
+                    matches!(resumed, Err(ClientError::Refused(_)))
+                },
+                "resume {mode} matching={matches_mode}: {resumed:?}"
+            );
+            resume.stop().await.unwrap();
+        }
+    }
 }
