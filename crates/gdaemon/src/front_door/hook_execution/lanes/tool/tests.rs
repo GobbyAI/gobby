@@ -41,6 +41,8 @@ use crate::hook_handlers::shell_receipts::{
 };
 use crate::hook_handlers::tool::{BeforeToolAdmission, BeforeToolPorts, BeforeToolTurn};
 
+#[cfg(unix)]
+mod checkout_waits;
 mod owner_failures;
 #[cfg(unix)]
 mod shell_cutoff;
