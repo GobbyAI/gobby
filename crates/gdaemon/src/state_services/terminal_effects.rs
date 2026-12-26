@@ -63,9 +63,9 @@ pub(crate) struct Termination {
 
 impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
     /// The same effects for one caller, refused once the lease `pool` holds for it now was lost.
-    pub(crate) fn under_lease(&self, _pool: &Pool) -> Self {
+    pub(crate) fn under_lease(&self, pool: &Pool) -> Self {
         Self {
-            ops: self.ops.clone(),
+            ops: self.ops.under_lease(pool),
             invoke_budget: self.invoke_budget,
         }
     }
