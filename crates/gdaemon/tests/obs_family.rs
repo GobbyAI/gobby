@@ -38,6 +38,11 @@ use crate::common;
 use crate::cron_browser::http::{Case, MACHINE, Reply};
 use crate::cron_fixture::TestDb;
 
+#[path = "obs_family/metrics_tools.rs"]
+mod metrics_tools;
+#[path = "obs_family/usage_ledger.rs"]
+mod usage_ledger;
+
 const USER: Uuid = uuid!("21000000-0000-4000-8000-000000000001");
 const SESSION: Uuid = uuid!("21000000-0000-4000-8000-000000000003");
 const OWN_SESSION: Uuid = uuid!("0b5e0000-0000-4000-8000-0000000019a1");
@@ -53,6 +58,7 @@ const CLAIMED_GETS: &[&str] = &[
     "/api/admin/stats",
     "/api/admin/tokens/timeseries",
     "/api/admin/usage",
+    "/api/admin/usage/ledger",
 ];
 
 /// The trace a confined caller owns, at the path the owed detail gap case requests.
@@ -130,7 +136,7 @@ async fn answer(door: &FrontDoor, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
 }
 
 #[tokio::test]
-async fn obs_claims_only_the_ten_reads_with_their_browser_scope() {
+async fn obs_claims_only_its_native_reads_with_their_browser_scope() {
     let obs = FAMILIES
         .iter()
         .find(|family| family.name() == "obs")
@@ -373,9 +379,13 @@ impl ObsDoor {
         if let Some(cookie) = cookie {
             request = request.header("cookie", cookie);
         }
+        self.request(request.body(Body::empty())?).await
+    }
+
+    async fn request(&self, request: Request<Body>) -> Result<Reply> {
         let (parts, body) = self
             .door
-            .handle(request.body(Body::empty())?, PEER.parse()?, false)
+            .handle(request, PEER.parse()?, false)
             .await
             .into_parts();
         Ok(Reply {
@@ -408,6 +418,10 @@ async fn seed_operator(db: &TestDb) -> Result<()> {
             &[&MACHINE, &USER],
         )
         .await?;
+    seed_operator_session(db).await
+}
+
+async fn seed_operator_session(db: &TestDb) -> Result<()> {
     db.client
         .execute(
             "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
