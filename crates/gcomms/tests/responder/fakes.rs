@@ -157,6 +157,7 @@ pub struct Backend {
     replies: Mutex<HashMap<String, String>>,
     failing: Mutex<HashSet<String>>,
     held: Mutex<HashSet<String>>,
+    stuck: Mutex<HashSet<String>>,
     gate: Semaphore,
     running: Arc<()>,
 }
@@ -169,6 +170,7 @@ impl Default for Backend {
             replies: Mutex::default(),
             failing: Mutex::default(),
             held: Mutex::default(),
+            stuck: Mutex::default(),
             gate: Semaphore::new(0),
             running: Arc::default(),
         }
@@ -187,6 +189,12 @@ impl Backend {
     /// The turn of `content` waits for `release`.
     pub fn hold(&self, content: &str) {
         lock(&self.held).insert(content.into());
+    }
+
+    /// The turn of `content` blocks its thread until `release`, at most ten seconds, so it
+    /// cannot be cancelled.
+    pub fn stick(&self, content: &str) {
+        lock(&self.stuck).insert(content.into());
     }
 
     pub fn release(&self) {
@@ -232,6 +240,13 @@ impl ResponderBackend for Backend {
             if held {
                 // The gate opens by closing, so every waiter goes on.
                 let _ = self.gate.acquire().await;
+            }
+            let stuck = lock(&self.stuck).contains(&content);
+            for _ in 0..1000 {
+                if !stuck || self.gate.is_closed() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
             if lock(&self.failing).contains(&content) {
                 return Err(BackendError);
@@ -289,6 +304,7 @@ pub struct Comms {
     shown: Mutex<Vec<String>>,
     failures: Failures,
     status_hangs: Mutex<bool>,
+    send_hangs: Mutex<bool>,
 }
 
 impl Comms {
@@ -308,7 +324,13 @@ impl Comms {
             shown: Mutex::default(),
             failures: Failures::default(),
             status_hangs: Mutex::default(),
+            send_hangs: Mutex::default(),
         }
+    }
+
+    /// A message reaches the platform from now on, but its send never returns.
+    pub fn hang_send(&self) {
+        *lock(&self.send_hangs) = true;
     }
 
     pub fn configure(&self, config: Value) {
@@ -363,6 +385,10 @@ impl ResponderComms for Comms {
                 "channel": channel, "conversation": conversation_id, "session": session_id,
                 "content": content,
             }));
+            let hangs = *lock(&self.send_hangs);
+            if hangs {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         })
     }

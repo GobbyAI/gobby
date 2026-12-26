@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use fakes::{Rig, answer, group_message, message};
-use gobby_comms::responder::{BUSY_RESPONSE, MAX_PENDING_TURNS, RETRY_DELAYS, STATUS_GRACE};
+use gobby_comms::responder::{
+    BUSY_RESPONSE, MAX_PENDING_TURNS, RETRY_DELAYS, STATUS_GRACE, STOP_LIMIT,
+};
 use gobby_comms::telegram_decisions::Responder;
 use serde_json::{Value, json};
 
@@ -732,6 +734,56 @@ async fn losing_the_lease_stops_the_running_turns() -> Result<()> {
     rig.bind(3).await;
     assert_eq!(rig.backend.running(), 0);
     assert_eq!(rig.backend.turns(), ["approve", "chat"]);
+    Ok(())
+}
+
+/// The platform may have the reply already, so it is not sent a second time.
+#[tokio::test(start_paused = true)]
+async fn an_answer_whose_reply_was_being_sent_is_in_doubt_after_a_lost_lease() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    let owed = rig.answers.owe(answer("approve", "pending", 1));
+    rig.backend.reply("approve", "done");
+    rig.comms.hang_send();
+    rig.responder.handle_message(owed.clone()).await;
+    rig.pass().await;
+    assert_eq!(rig.comms.sent(), [sent(CHAT, "done")]);
+
+    rig.change_lease(2);
+    rig.responder.lose_lease().await;
+    rig.bind(2).await;
+    rig.wait(Duration::from_secs(120)).await;
+    assert_eq!(rig.answers.outcome(owed.id), "in_doubt");
+    assert_eq!(rig.comms.shown(), ["1:in_doubt"]);
+    assert_eq!(rig.backend.turns(), ["approve"]);
+    assert_eq!(rig.comms.sent().len(), 1);
+    Ok(())
+}
+
+/// In real time, because a turn that blocks its thread also blocks a paused clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_that_does_not_stop_holds_up_the_end_of_its_lease_only_so_long() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    rig.backend.stick("stuck");
+    rig.backend.reply("stuck", "late");
+    rig.responder.handle_message(message("stuck")).await;
+    while rig.backend.running() == 0 {
+        rig.pass().await;
+    }
+
+    rig.change_lease(2);
+    let start = std::time::Instant::now();
+    rig.responder.lose_lease().await;
+    assert!(start.elapsed() < STOP_LIMIT * 2);
+    assert_eq!(rig.backend.running(), 1, "it is still stuck");
+
+    rig.backend.release();
+    while rig.backend.running() > 0 {
+        rig.pass().await;
+    }
+    rig.pass().await;
+    assert!(rig.comms.sent().is_empty());
     Ok(())
 }
 
