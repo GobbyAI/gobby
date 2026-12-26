@@ -19,6 +19,7 @@ use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_i
 use super::session::accepted_directories;
 use super::transport::{
     LineReader, SHUTDOWN_STEPS, ShutdownStep, StderrDrain, Writer, next_shutdown_step,
+    shutdown_steps,
 };
 use super::{
     AcpCallbacks, AcpClient, AcpLaunchOptions, AcpPrompt, ClientError, PreToolCallback,
@@ -578,7 +579,13 @@ impl AcpClient {
             if matches!(process.try_wait(), Ok(None)) {
                 // Each stop step settles the whole tree before the next wait observes the
                 // provider's exit; a cancelled stop resumes its own exchange.
-                let mut steps = SHUTDOWN_STEPS.into_iter();
+                // Checked callers have to reach TERM within their own shutdown budgets.
+                let mut steps = if checked {
+                    shutdown_steps(PROVIDER_GRACE)
+                } else {
+                    SHUTDOWN_STEPS
+                }
+                .into_iter();
                 let mut exited = false;
                 while let Some(step) = next_shutdown_step(&mut steps, exited) {
                     exited = match step {
