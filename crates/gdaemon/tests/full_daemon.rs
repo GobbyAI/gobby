@@ -36,6 +36,10 @@ use tokio_tungstenite::{
 #[cfg(unix)]
 use super::common::rust_serve;
 
+#[cfg(unix)]
+#[path = "full_daemon/codex_window.rs"]
+mod codex_window;
+
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";

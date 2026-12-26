@@ -160,6 +160,7 @@ impl HookExecution {
             evaluated: true,
             credential: None,
             hold: None,
+            notice: None,
         };
         Ok((outcome, staged))
     }

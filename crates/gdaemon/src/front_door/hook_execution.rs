@@ -64,13 +64,14 @@ mod replay_evidence;
 mod run_session;
 mod session_claim;
 mod steps;
+mod window_notice;
 
 use crate::hook_inbox_drain::ReplayBinding;
 use answer::{LaneHold, broadcast};
 use binding_reads::{bound_session, proven_session};
 pub use failures::project_error;
 use failures::{failed, failed_pass, registration_error, unavailable};
-use lanes::{LaneHandles, Lanes, SweepMode};
+use lanes::{ClearScan, LaneHandles, Lanes, SweepMode};
 pub use ports::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsFactory, CodexObservationsPort,
     CwdMarkerCheckouts, DroidSessionsRoot, GrokSessionsRoot, ReceiptStore, RulePass,
@@ -257,6 +258,10 @@ impl HookExecution {
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
         let rows = HookRows::new(&pool, &sink, None, hub)
             .with_ghost_wait(&self.context.config_epoch().active_values);
+        let live = mode == SweepMode::Live && !replayed && scope == EpochScope::Local;
+        if live {
+            self.note_codex_hook(&rows, hub, &envelope).await;
+        }
         let caller = HookCaller {
             scope,
             key_machine: key_machine.as_deref(),
@@ -270,6 +275,7 @@ impl HookExecution {
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
         let mut seat = None;
+        let scan = ClearScan::default();
         let Attribution {
             session: platform_session_id,
             proven: proven_session_id,
@@ -291,7 +297,7 @@ impl HookExecution {
                     .carry_compaction(&moved.from, &moved.to, moved.project);
             }
             let lane = self.door().map(|door| door.lanes.session_start());
-            (*proven, seat) = claim(&pool, &rows, lane, &caller, &mut envelope).await?;
+            (*proven, seat) = claim(&pool, &rows, lane, &caller, &scan, &mut envelope).await?;
             attributed_session(
                 &pool,
                 &rows,
@@ -400,7 +406,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
-            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat),
+            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat, scan),
             telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {
@@ -408,6 +414,7 @@ impl HookExecution {
             evaluated: false,
             credential: None,
             hold: None,
+            notice: None,
         };
         let Some(event) = adapter
             .translate(overflow_permit.or(transcript_permit))
@@ -491,9 +498,7 @@ impl HookExecution {
         let carrier = receipt_owner
             .filter(|_| !replayed && !skipped_begin && delivery_id.is_some() && store.is_some());
         let recipient = carrier.zip(row.as_ref()).filter(|(session, row)| {
-            mode == SweepMode::Live
-                && scope == EpochScope::Local
-                && *session == row.id
+            live && *session == row.id
                 && (verified_agent.as_ref().is_some_and(|agent| {
                     Uuid::parse_str(&agent.machine_id).ok() == Some(row.machine_id)
                         && Uuid::parse_str(&agent.project_id).ok() == Some(row.project_id)
@@ -616,6 +621,11 @@ impl HookExecution {
                 }),
             );
         }
+        let notice = if live {
+            self.window_notice(&pool, &adapter, row.as_ref()).await
+        } else {
+            None
+        };
         let hold = self
             .hold(
                 scope,
@@ -632,6 +642,7 @@ impl HookExecution {
             evaluated: tool_decision && verdict.is_some(),
             credential: None,
             hold,
+            notice,
         })
     }
 
