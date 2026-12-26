@@ -10549,6 +10549,14 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   - Before activation, exec output (gobby#23409 and gobby#23418 on #27442): set and enforce bounds on the exec adapter's output capture before either stream is wired. The dormant adapter captures both streams uncapped.
   - Before activation, webhooks (lead request through gobby#23415 on #27442): composition must keep the shared webhook transport, which follows no redirects and rejects private targets. It must not substitute another client.
 
+- **Dormant pipeline execution tools (#27445).** The 13 execution tools, and one tool per exposed pipeline. As in Python, the exposed tools are listed once at the start, and a call uses the current definition. Differences from Python:
+  - Exposed names (gobby#23332 `bfbad61e`, gobby#23322): a pipeline whose tool name has a control character, or more than 128 characters with its `pipeline:` prefix, is left out of the tool list with one warning. It stays in the pipeline list and runs by its name. Python lists it. An exposed input whose `type` JSON Schema does not know is published as given and has no type check, as in Python.
+  - Sessions (gobby#23332 `d6fe1d71`): `get_step_status` answers for another project's session as for an unknown one. Python shows its variables.
+  - Execution ids: a malformed id gets a fixed text. Python shows PostgreSQL's error or raises.
+  - `pipeline_eval` (gobby#23332 `69015e01`): an integer beyond 64 bits stays exact text, because `serde_json::Value` cannot hold it. Python returns the number.
+  - Before activation, tool list scope: the list shows the exposed pipelines of every project to every caller, as in Python. A call still runs only in the caller's project.
+  - Before activation, WebSocket route: Python converts text arguments on this route only, so its port must convert them. MCP and both REST routes refuse `"7"` for a number in both.
+
 - **Pipeline completion webhook timestamp (#27442).** The Python oracle in
   `tests/contracts/pipeline_execution/webhooks.json` records zero requests and one
   error when an execution has a populated completion timestamp. Python passes the

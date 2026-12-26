@@ -14,6 +14,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 gobby-core = { path = "../gcore", default-features = false, features = ["route-family"] }
 gobby-runtime = { path = "../gruntime" }
+gobby-sessions = { path = "../gsessions" }
 gobby-templates = { path = "../gtpl" }
 gobby-workflows = { path = "../gworkflows" }
 rand = "0.8"

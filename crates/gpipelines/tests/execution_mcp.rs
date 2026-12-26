@@ -23,7 +23,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
 
 use executor_support::{
-    CALLER, Delivery, Fixture, Log, MACHINE, ORIGIN, PROJECT, Runner, Sessions, USER, exit,
+    CALLER, CHILD, Delivery, Fixture, Log, MACHINE, ORIGIN, PROJECT, Runner, Sessions, USER, exit,
 };
 
 const SERVER: &str = "gobby-workflows";
@@ -1188,6 +1188,46 @@ fn another_projects_session_answers_like_an_unknown_one() {
     }
 }
 
+/// Python shows the installed steps and variable defaults while the instance is enabled, and the
+/// snapshot it started with afterwards.
+#[test]
+fn step_status_shows_the_agents_current_steps() {
+    let Some(rig) = Rig::new(&[]) else { return };
+    rig.fx.sql(&format!(
+        r#"INSERT INTO agent_step_instances
+             (id, session_id, agent_name, current_step, variables, snapshot_json)
+           VALUES (gen_random_uuid(), '{CALLER}', 'synthetic-seat', 'wait', '{{"kept": 7}}',
+             '{{"steps": [{{"name": "wait"}}], "exit_condition": "synthetic-old"}}');
+           INSERT INTO agent_definitions (id, name, definition_json)
+           VALUES (gen_random_uuid(), 'synthetic-seat',
+             '{{"prompts": {{"agent": "synthetic"}}, "workflows": {{"rule_selectors": {{}}}}}}');
+           INSERT INTO agent_step_workflows
+             (id, agent_definition_id, steps_json, variables_json, exit_condition)
+           SELECT gen_random_uuid(), id, '[{{"name": "wait"}}, {{"name": "finish"}}]',
+             '{{"kept": 1, "added": 2}}', 'synthetic-done'
+           FROM agent_definitions WHERE name = 'synthetic-seat'"#
+    ));
+    let mut expected = json!({
+        "success": true,
+        "has_workflow": true,
+        "session_id": CALLER,
+        "agent_name": "synthetic-seat",
+        "current_step": "wait",
+        "steps": ["wait", "finish"],
+        "exit_condition": "synthetic-done",
+        "variables": {"kept": 7, "added": 2},
+        "session_variables": {},
+    });
+    assert_eq!(rig.call("get_step_status", json!({})), expected);
+
+    rig.fx
+        .sql("UPDATE agent_step_instances SET enabled = false");
+    expected["steps"] = json!(["wait"]);
+    expected["exit_condition"] = json!("synthetic-old");
+    expected["variables"] = json!({"kept": 7});
+    assert_eq!(rig.call("get_step_status", json!({})), expected);
+}
+
 #[test]
 fn a_run_belongs_to_the_calling_session() {
     let Some(rig) = Rig::new(&[success(), exposed("synthetic-owned")]) else {
@@ -1211,9 +1251,14 @@ fn a_run_belongs_to_the_calling_session() {
     ] {
         let run = rig.call(tool, arguments);
         let row = rig.execution(rig.finish(&run)).expect("run");
-        assert_eq!(row.session_id, Some(CALLER), "{tool}");
         assert_eq!(row.project_id, PROJECT, "{tool}");
+        // The run is recorded under its own child session, registered below the caller.
+        assert_eq!(row.session_id, Some(CHILD), "{tool}");
+        let child = rig.sessions.registered().pop().expect("child session");
+        assert_eq!(child.parent_session_id, CALLER, "{tool}");
+        assert_eq!(child.project_id, PROJECT, "{tool}");
     }
+    assert_eq!(rig.sessions.registered().len(), 2);
 }
 
 #[test]
