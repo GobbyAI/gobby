@@ -113,9 +113,9 @@ impl GuardedCheckout {
         self.0.index().await
     }
 
-    /// Exact index entries, without the index file's volatile stat cache.
+    /// Staged entries with assume-unchanged and skip-worktree tags, excluding stat cache data.
     pub async fn index_entries(&self) -> Result<String, GitVerificationError> {
-        self.0.text(&["ls-files", "--stage", "-z"]).await
+        self.0.text(&["ls-files", "-v", "--stage", "-z"]).await
     }
 
     /// Read the NUL-separated records of Git porcelain v1 status.
