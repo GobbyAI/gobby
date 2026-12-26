@@ -333,7 +333,10 @@ mod tests {
             let (backend, before) = progress_rows_read(&pool).await?;
             record_event(&pool, SESSION, Some("new-call"), tool_call(now)).await?;
             let (after_backend, after) = progress_rows_read(&pool).await?;
-            assert_eq!(backend, after_backend, "read sample changed PostgreSQL backends");
+            assert_eq!(
+                backend, after_backend,
+                "read sample changed PostgreSQL backends"
+            );
             let rows_read = after - before;
             let replay = record_event(&pool, SESSION, Some("old-call"), tool_call(now)).await?;
 
