@@ -7,8 +7,10 @@ use futures_util::stream::BoxStream;
 use gobby_core::route_family::BoxFut;
 
 use crate::crane::{CraneEngine, CraneSettings};
+use crate::stt::artifact::PinnedArtifact;
 
 mod local;
+mod model_pins;
 mod runtime;
 
 pub use runtime::SpeechRuntime;
@@ -67,15 +69,21 @@ pub struct LocalSpeechPaths {
     /// Directory of model files used by the executable.
     pub model_dir: PathBuf,
     watchdog: Option<PathBuf>,
+    pins: &'static [PinnedArtifact],
 }
 
 impl LocalSpeechPaths {
     /// Accepts explicit paths so callers can supply an isolated engine fixture.
     pub fn new(executable: PathBuf, model_dir: PathBuf) -> Self {
+        Self::from_pins(executable, model_dir, model_pins::MODEL_PINS)
+    }
+
+    fn from_pins(executable: PathBuf, model_dir: PathBuf, pins: &'static [PinnedArtifact]) -> Self {
         Self {
             executable,
             model_dir,
             watchdog: None,
+            pins,
         }
     }
 
@@ -119,7 +127,11 @@ impl LocalSpeechPaths {
                 return false;
             }
         }
-        executable.is_file() && self.model_dir.join("model.safetensors").is_file()
+        executable.is_file()
+            && self
+                .pins
+                .first()
+                .is_some_and(|pin| self.model_dir.join(pin.filename).is_file())
     }
 }
 
