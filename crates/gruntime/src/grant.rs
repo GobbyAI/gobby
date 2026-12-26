@@ -2,7 +2,6 @@
 //! here, and the machine's effective settings are served on success.
 
 use std::error::Error;
-use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -141,17 +140,27 @@ pub(crate) fn malformed_grant() -> Response<Body> {
 pub(crate) fn hub_failed(error: impl Into<Box<dyn Error + Send + Sync>>) -> Response<Body> {
     let error = error.into();
     if is_pool_unavailable(&*error) {
-        tracing::warn!(target: "gobby.runtime", "gdaemon runtime: hub temporarily unavailable");
+        tracing::warn!(
+            target: "gobby.runtime",
+            class = %gobby_core::postgres::error_class(error.as_ref()),
+            "gdaemon runtime: hub temporarily unavailable"
+        );
         let (status, body) = hub_unavailable();
         return json_response(status, body);
     }
     internal(error)
 }
 
-pub(crate) fn internal(error: impl Debug) -> Response<Body> {
+pub(crate) fn internal(error: impl Into<Box<dyn Error + Send + Sync>>) -> Response<Body> {
+    let error = error.into();
+    internal_with_class(gobby_core::postgres::error_class(error.as_ref()))
+}
+
+pub(crate) fn internal_with_class(class: impl std::fmt::Display) -> Response<Body> {
     tracing::error!(
         target: "gobby.runtime",
-        "gdaemon runtime: grant presentation failed: {error:?}"
+        %class,
+        "gdaemon runtime: grant presentation failed"
     );
     json_response(
         StatusCode::INTERNAL_SERVER_ERROR,

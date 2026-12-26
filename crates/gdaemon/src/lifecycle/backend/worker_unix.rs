@@ -205,7 +205,7 @@ impl BackendSupervisor {
                     }
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
-                            tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                            tracing::warn!(target: "gobby.lifecycle", class = %crate::lease::failure_class(&error), "backend lease lost");
                             if self.mode == RunnerMode::Rust {
                                 return self.drain_after_lease_loss(&mut backend, None, pulse).await;
                             }

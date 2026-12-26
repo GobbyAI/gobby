@@ -21,6 +21,7 @@ use gobby_core::local_api_key::{AdoptionError, AdoptionOutcome, adopt_local_api_
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres::{
     InvalidDatabaseUrl, TlsConnectorUnavailable, connect_readwrite_without_grant,
+    driver_error_class,
 };
 use gobby_core::schema::{SchemaError, SchemaIdentityContract, SchemaRunner, VerificationReport};
 use uuid::Uuid;
@@ -433,34 +434,6 @@ fn driver_error_text(error: &anyhow::Error) -> Option<String> {
         parts.push(layer.to_string());
     }
     None
-}
-
-/// A driver error's safe class: `SQLSTATE <code>` when the server reported a well-formed code,
-/// otherwise a fixed text for the error kind: `closed connection` when the connection closed,
-/// `timeout` for an I/O cause of kind `TimedOut`, `I/O error` for any other I/O cause, and
-/// `other driver error` when the driver error has no I/O cause.
-fn driver_error_class(driver: &postgres::Error) -> String {
-    let code = driver.code().map(SqlState::code).filter(|code| {
-        code.len() == 5
-            && code
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-    });
-    if let Some(code) = code {
-        return format!("SQLSTATE {code}");
-    }
-    let io = std::error::Error::source(driver)
-        .and_then(|source| source.downcast_ref::<std::io::Error>());
-    let kind = if driver.is_closed() {
-        "closed connection"
-    } else {
-        match io.map(std::io::Error::kind) {
-            Some(std::io::ErrorKind::TimedOut) => "timeout",
-            Some(_) => "I/O error",
-            None => "other driver error",
-        }
-    };
-    kind.to_owned()
 }
 
 /// An error whose chain holds a driver error, for output: it reads as [`render_error`]'s text,

@@ -497,7 +497,10 @@ fn store_error(error: anyhow::Error) -> DispatchError {
         return DispatchError::CallerScopeRefused;
     }
     DispatchError::Handler(HandlerError::Handler {
-        message: format!("hook receipt store: {error:#}"),
+        message: format!(
+            "hook receipt store: {}",
+            gobby_core::postgres::error_class(error.as_ref())
+        ),
     })
 }
 
@@ -519,6 +522,7 @@ mod tests {
             panic!("expected a handler error for a receipt transaction failure");
         };
         assert!(message.starts_with("hook receipt store"));
+        assert!(message.contains("I/O Other"));
         assert!(
             !message.contains(marker),
             "handler error exposed its source"

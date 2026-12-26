@@ -602,6 +602,39 @@ async fn lock_check(pool: Arc<Pool>, pid: i32, keys: (i32, i32), deadline: Insta
     }
 }
 
+#[derive(Debug)]
+enum HeartbeatFailure {
+    Deadline {
+        kind: &'static str,
+        elapsed_ms: u128,
+    },
+    LockAbsent(u128),
+}
+
+impl std::fmt::Display for HeartbeatFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline { kind, elapsed_ms } => write!(
+                formatter,
+                "lease heartbeat unanswered at its {kind} deadline ({elapsed_ms} ms)"
+            ),
+            Self::LockAbsent(elapsed_ms) => write!(
+                formatter,
+                "lease heartbeat unanswered after {elapsed_ms} ms; the lease session no longer holds the lock"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HeartbeatFailure {}
+
+pub(crate) fn failure_class(error: &anyhow::Error) -> String {
+    error.downcast_ref::<HeartbeatFailure>().map_or_else(
+        || gobby_core::postgres::error_class(error.as_ref()),
+        ToString::to_string,
+    )
+}
+
 /// Waits for a supervised heartbeat's one reply. The query is never reissued. Each expired round
 /// of `round` starts a lock check, bounded by one round and by the deadline: a session that still
 /// holds the lock keeps waiting, a verified absence is a loss, and an inconclusive check keeps
@@ -627,11 +660,12 @@ where
     let mut next_round = started + round;
     let mut pending: Option<std::pin::Pin<Box<F>>> = None;
     tokio::pin!(reply);
-    let deadline = |which: &str| {
-        anyhow::anyhow!(
-            "lease heartbeat unanswered at its {which} deadline ({} ms)",
-            started.elapsed().as_millis()
-        )
+    let deadline = |kind| {
+        HeartbeatFailure::Deadline {
+            kind,
+            elapsed_ms: started.elapsed().as_millis(),
+        }
+        .into()
     };
     loop {
         tokio::select! {
@@ -668,8 +702,7 @@ where
                          the lease session still holds the lock"
                     ),
                     LockCheck::Absent => {
-                        bail!("lease heartbeat unanswered after {waited} ms; \
-                               the lease session no longer holds the lock")
+                        return Err(HeartbeatFailure::LockAbsent(waited).into());
                     }
                     LockCheck::Inconclusive(kind) => tracing::warn!(
                         target: "gobby.lease",

@@ -1404,41 +1404,7 @@ where
     let pid = Arc::new(AtomicI32::new(0));
     let task = tokio::spawn(start(pool.clone(), key, pid.clone()));
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let blocked = loop {
-        let candidate = pid.load(Ordering::SeqCst);
-        if candidate != 0
-            && held
-                .client
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE pid = $1 AND wait_event_type = 'Lock')",
-                    &[&candidate],
-                )
-                .await?
-                .try_get::<_, bool>(0)?
-        {
-            break candidate;
-        }
-        anyhow::ensure!(
-            !task.is_finished(),
-            "{form}: the form settled before it reached its lock wait"
-        );
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "{form}: the blocked statement never reached its lock wait"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-
-    task.abort();
-    let joined = task.await;
-    anyhow::ensure!(
-        joined
-            .as_ref()
-            .is_err_and(tokio::task::JoinError::is_cancelled),
-        "{form}: the task was not cancelled"
-    );
+    let blocked = abort_blocked(&held.client, &pid, task, form).await?;
 
     // Both slots at once: the busy backend, if it went back, is one of them.
     let (first, second) = tokio::time::timeout(REUSE_BOUND, async {
@@ -1471,6 +1437,47 @@ where
     drop((first, second));
     drop(held);
     Ok(())
+}
+
+async fn abort_blocked(
+    observer: &tokio_postgres::Client,
+    pid: &AtomicI32,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    form: &str,
+) -> anyhow::Result<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let blocked = loop {
+        let candidate = pid.load(Ordering::SeqCst);
+        if candidate != 0
+            && observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE pid = $1 AND wait_event_type = 'Lock')",
+                    &[&candidate],
+                )
+                .await?
+                .try_get::<_, bool>(0)?
+        {
+            break candidate;
+        }
+        anyhow::ensure!(
+            !task.is_finished(),
+            "{form}: the statement settled before its lock wait"
+        );
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "{form}: the blocked statement never reached its lock wait"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    task.abort();
+    anyhow::ensure!(
+        task.await
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "{form}: the task was not cancelled"
+    );
+    Ok(blocked)
 }
 
 #[tokio::test]
@@ -1633,39 +1640,7 @@ async fn configured_recycle_timeout_bounds_the_checkout() -> anyhow::Result<()> 
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let blocked = loop {
-        let candidate = pid.load(Ordering::SeqCst);
-        if candidate != 0
-            && held
-                .client
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE pid = $1 AND wait_event_type = 'Lock')",
-                    &[&candidate],
-                )
-                .await?
-                .try_get::<_, bool>(0)?
-        {
-            break candidate;
-        }
-        anyhow::ensure!(
-            !task.is_finished(),
-            "the statement settled before its lock wait"
-        );
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the blocked statement never reached its lock wait"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    task.abort();
-    anyhow::ensure!(
-        task.await
-            .as_ref()
-            .is_err_and(tokio::task::JoinError::is_cancelled),
-        "the task was not cancelled"
-    );
+    let blocked = abort_blocked(&held.client, &pid, task, "recycle timeout").await?;
 
     let started = Instant::now();
     let replacement = pool.get().await?;

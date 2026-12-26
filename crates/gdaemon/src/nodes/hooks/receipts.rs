@@ -1,8 +1,11 @@
 //! Forward node-local delivery receipts to the hub.
 use super::ledger::Ledger;
 use crate::state::NodeServices;
-use anyhow::{Context, Result, bail};
-use axum::{body::Body, http::Request};
+use anyhow::{Context, Result};
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -40,7 +43,8 @@ pub async fn sweep_receipts(node: &NodeServices, ledger: &Ledger) -> Result<()> 
             Err(error) => {
                 tracing::warn!(
                     target: "gobby.hooks",
-                    "node receipt forwarding failed; retaining acknowledgment: {error:#}"
+                    class = %receipt_failure_class(&error),
+                    "node receipt forwarding failed; retaining acknowledgment"
                 );
                 claim.restore().await
             }
@@ -53,6 +57,30 @@ pub async fn sweep_receipts(node: &NodeServices, ledger: &Ledger) -> Result<()> 
 struct Acknowledgment {
     acknowledged: bool,
     carrying_envelope_ids: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ReceiptHubStatus(StatusCode);
+
+impl std::fmt::Display for ReceiptHubStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "receipt hub returned {}", self.0)
+    }
+}
+
+impl std::error::Error for ReceiptHubStatus {}
+
+fn receipt_failure_class(error: &anyhow::Error) -> String {
+    if let Some(status) = error.downcast_ref::<ReceiptHubStatus>() {
+        return format!("HTTP {}", status.0.as_u16());
+    }
+    if let Some(error) = error.downcast_ref::<serde_json::Error>() {
+        return format!("JSON {:?}", error.classify());
+    }
+    if error.is::<tokio::time::error::Elapsed>() {
+        return "timeout".to_owned();
+    }
+    gobby_core::postgres::error_class(error.as_ref())
 }
 
 async fn acknowledge(
@@ -111,7 +139,7 @@ async fn post(node: &NodeServices, receipt: &Value, op: &str) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let response = node.relay.forward(request).await;
         if !response.status().is_success() {
-            bail!("receipt hub returned {}", response.status());
+            return Err(ReceiptHubStatus(response.status()).into());
         }
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
         Ok(serde_json::from_slice(&bytes)?)

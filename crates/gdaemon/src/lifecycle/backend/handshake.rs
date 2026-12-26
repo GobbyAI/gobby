@@ -145,7 +145,7 @@ impl BackendSupervisor {
                 _ = shutdown_signal(shutdown) => break Some(StartInterrupt::Signal),
                 beaten = pulse.next() => {
                     if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                        tracing::warn!(target: "gobby.lifecycle", class = %crate::lease::failure_class(&error), "backend lease lost");
                         break Some(StartInterrupt::LeaseLost);
                     }
                 }
@@ -435,7 +435,7 @@ impl BackendSupervisor {
                 () = async { drop(started.wait_for(|started| !*started).await) } => return Ok(None),
                 beaten = pulse.next() => {
                     if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                        tracing::warn!(target: "gobby.lifecycle", class = %crate::lease::failure_class(&error), "backend lease lost");
                         return Err(());
                     }
                 }

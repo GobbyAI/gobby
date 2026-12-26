@@ -157,7 +157,8 @@ pub async fn forward_claimed(
         .unwrap_or_else(|error| {
             tracing::warn!(
                 target: "gobby.hooks",
-                "node hook {envelope_id} forwarding failed: {error:#}"
+                class = %gobby_core::postgres::error_class(error.as_ref()),
+                "node hook forwarding failed"
             );
             json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"status":"retry"}))
         });
