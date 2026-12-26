@@ -29,7 +29,7 @@ fn checks_the_recorded_birth_and_generation() -> anyhow::Result<()> {
 }
 
 #[test]
-fn stale_and_missing_births_cannot_authorize_stop() -> anyhow::Result<()> {
+fn unproven_births_cannot_authorize_stop() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let pid_file = home.path().join("gobby.pid");
     let mut claim = claim_pid_file(&pid_file, Role::Daemon)?.context("fixture claim refused")?;
@@ -46,6 +46,14 @@ fn stale_and_missing_births_cannot_authorize_stop() -> anyhow::Result<()> {
         "stale birth admitted"
     );
 
+    record.insert("birth_time_bits".into(), to_raw_value("unreadable")?);
+    write_record(file, &record)?;
+    assert_eq!(
+        read_checked_daemon(&pid_file)?,
+        None,
+        "malformed birth admitted"
+    );
+
     record.remove("birth_time_bits");
     write_record(file, &record)?;
     assert_eq!(
@@ -54,6 +62,42 @@ fn stale_and_missing_births_cannot_authorize_stop() -> anyhow::Result<()> {
         "missing birth admitted"
     );
     assert_eq!(probe_daemon_lock(&pid_file)?, ProbeState::Daemon);
+    Ok(())
+}
+
+#[test]
+fn another_boot_cannot_authorize_stop() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let pid_file = home.path().join("gobby.pid");
+    let mut claim = claim_pid_file(&pid_file, Role::Daemon)?.context("fixture claim refused")?;
+    read_checked_daemon(&pid_file)?.context("initial daemon identity not proven")?;
+    let file = claim.file.as_mut().context("fixture lock missing")?;
+    let mut record = read_record(file)?.context("fixture record missing")?;
+    record.insert("boot_id".into(), to_raw_value("another-boot")?);
+    write_record(file, &record)?;
+
+    assert_eq!(read_checked_daemon(&pid_file)?, None);
+    Ok(())
+}
+
+#[test]
+fn maintenance_lock_cannot_authorize_stop() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let pid_file = home.path().join("gobby.pid");
+    let mut claim =
+        claim_pid_file(&pid_file, Role::Maintenance)?.context("fixture claim refused")?;
+    let file = claim.file.as_mut().context("fixture lock missing")?;
+    let mut record = read_record(file)?.context("fixture record missing")?;
+    let birth = process_birth_identity(std::process::id()).context("fixture birth unavailable")?;
+    record.insert(
+        "birth_time_bits".into(),
+        to_raw_value(&birth.created_at.to_bits())?,
+    );
+    write_record(file, &record)?;
+    fs::write(&pid_file, std::process::id().to_string())?;
+    assert_eq!(probe_daemon_lock(&pid_file)?, ProbeState::Maintenance);
+
+    assert_eq!(read_checked_daemon(&pid_file)?, None);
     Ok(())
 }
 
