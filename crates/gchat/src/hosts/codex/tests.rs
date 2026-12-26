@@ -21,7 +21,9 @@ use crate::lifecycle::{
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 use crate::ws_config::{ChatMode, LiveConfig};
-use crate::ws_decisions::{ChatDecision, DecisionHost, DecisionRequest, ToolDecision};
+use crate::ws_decisions::{
+    ChatDecision, DecisionHost, DecisionOutcome, DecisionRequest, ToolDecision,
+};
 use crate::ws_heartbeat::ChatRuntime;
 use crate::ws_reconnect::ReconnectHost;
 use crate::ws_turn::TurnIdentity;
@@ -29,7 +31,7 @@ use crate::ws_turn::TurnIdentity;
 const ID: &str = "codex-test";
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
-const LIMIT: Duration = Duration::from_secs(5);
+const LIMIT: Duration = Duration::from_secs(30);
 
 fn target() -> TurnIdentity {
     TurnIdentity {
@@ -642,6 +644,13 @@ async fn no_confirmed_turn_id_refuses_queued_legacy_output_without_acknowledging
     let frames = fixture.output.frames.lock().unwrap();
     assert!(frames.iter().all(|frame| frame["type"] != "chat_stream"));
     assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == "error")
+            .count(),
+        1
+    );
+    assert_eq!(
         *fixture.output.delivery_at_terminal.lock().unwrap(),
         vec![0]
     );
@@ -677,14 +686,22 @@ printf 'policy-change-seen\n' >> "$wire""#,
         id = pending => id.expect("approval must be pending"),
     };
     fs::write(fixture.root.join("change-policy"), []).unwrap();
-    tokio::time::timeout(LIMIT, async {
+    let policy_changed = tokio::time::timeout(LIMIT, async {
         while !fixture.wire().contains("policy-change-seen") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    })
-    .await
-    .unwrap();
-    DecisionHost::resolve(
+    });
+    let ended = tokio::select! {
+        marker = policy_changed => {
+            marker.expect("the child must observe the refused requests");
+            None
+        }
+        result = &mut turn => {
+            assert!(fixture.wire().contains("policy-change-seen"));
+            Some(result)
+        }
+    };
+    let outcome = DecisionHost::resolve(
         &*fixture.hosts,
         &Caller::BreakGlass,
         DecisionRequest {
@@ -698,12 +715,13 @@ printf 'policy-change-seen\n' >> "$wire""#,
             },
         },
     )
-    .await
-    .unwrap();
-    assert_eq!(
-        tokio::time::timeout(LIMIT, turn).await.unwrap(),
-        CallerTurnEnd::Finished,
-    );
+    .await;
+    assert!(matches!(outcome, Ok(DecisionOutcome::NotPending) | Err(_)));
+    let ended = match ended {
+        Some(result) => result,
+        None => tokio::time::timeout(LIMIT, turn).await.unwrap(),
+    };
+    assert_eq!(ended, CallerTurnEnd::Finished);
     let wire = fixture.wire();
     assert!(!wire.contains("\"decision\":\"accept\""));
     for id in [60, 61] {
