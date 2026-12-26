@@ -4,6 +4,7 @@ use gobby_sessions::mutate::{SessionLock, StatusSink};
 
 use super::*;
 
+mod recovery;
 mod removal;
 
 async fn register(fixture: &Fixture, external_id: &str, workspace: &Path) -> Result<Uuid> {
@@ -236,5 +237,47 @@ async fn busy_live_hook_registration_keeps_its_session_and_rebinds_after_release
         workspace_for(&fixture, session).await?.as_deref(),
         Some(path(&checkout)?)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revoked_lease_does_not_bind_or_revive_a_managed_hook_session() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "revoked-registration")?;
+    fixture
+        .register_expired(Kind::Worktree, "revoked-registration", &checkout)
+        .await?;
+    let existing = fixture
+        .session_in(fixture.machine, &checkout, "expired", 1)
+        .await?;
+    let capture = fixture.pool.capture_fence();
+    fixture.pool.revoke_fence();
+
+    let registration = capture
+        .scope(register(&fixture, "revoked-hook", &checkout))
+        .await;
+    assert!(registration.is_err());
+    let sink: StatusSink = Arc::new(|_| {});
+    let hooks = HookRows::new(&fixture.pool, &sink, None, fixture.machine);
+    let revived = capture
+        .scope(hooks.revive_expired_terminal_session_reporting(existing, None, true))
+        .await;
+    assert!(revived.is_err());
+    assert!(capture.refused());
+    let conn = fixture.pool.get().await?;
+    let status: String = conn
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&existing])
+        .await?
+        .try_get(0)?;
+    assert_eq!(status, "expired");
+    let new_session = conn
+        .query_opt(
+            "SELECT id FROM sessions WHERE external_id = 'revoked-hook'",
+            &[],
+        )
+        .await?;
+    assert!(new_session.is_none());
+    assert!(checkout.is_dir());
     Ok(())
 }

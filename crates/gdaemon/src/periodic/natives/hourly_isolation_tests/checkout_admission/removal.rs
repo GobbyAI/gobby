@@ -43,6 +43,16 @@ async fn at_removal<T>(
     result.context("ordered checkout contender must remain bounded")?
 }
 
+async fn status(fixture: &Fixture, id: Uuid) -> Result<String> {
+    Ok(fixture
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM worktrees WHERE id = $1", &[&id])
+        .await?
+        .try_get(0)?)
+}
+
 #[tokio::test]
 async fn expiry_reserved_first_does_not_bind_a_concurrent_registration() -> Result<()> {
     let (fixture, gate, checkout, id) = setup("expiry-first").await?;
@@ -79,6 +89,7 @@ async fn expiry_refuses_a_replacement_at_the_same_canonical_path() -> Result<()>
         "expiry removed a replacement checkout"
     );
     assert!(fixture.rows(Kind::Worktree).await?.contains(&id));
+    assert_eq!(status(&fixture, id).await?, "deleting");
     Ok(())
 }
 
@@ -97,6 +108,10 @@ async fn expiry_preserves_the_checkout_after_the_admitted_base_moves() -> Result
         "expiry used a different base for removal"
     );
     assert!(fixture.rows(Kind::Worktree).await?.contains(&id));
+    gate.resume.notify_one();
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(!checkout.exists());
+    assert!(!fixture.rows(Kind::Worktree).await?.contains(&id));
     Ok(())
 }
 
@@ -113,6 +128,10 @@ async fn expiry_preserves_the_checkout_after_the_admitted_config_changes() -> Re
         "expiry used a different configuration for removal"
     );
     assert!(fixture.rows(Kind::Worktree).await?.contains(&id));
+    gate.resume.notify_one();
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(!checkout.exists());
+    assert!(!fixture.rows(Kind::Worktree).await?.contains(&id));
     Ok(())
 }
 
@@ -132,6 +151,77 @@ async fn lost_lease_after_reservation_refuses_the_filesystem_effect() -> Result<
         "lease loss must fail the maintenance step"
     );
     assert!(checkout.join("tracked.txt").is_file());
+    assert_eq!(status(&fixture, id).await?, "deleting");
+    Ok(())
+}
+
+#[tokio::test]
+async fn successor_recovers_the_reservation_after_the_old_lease_loses_its_effect() -> Result<()> {
+    let (fixture, gate, checkout, id) = setup("successor-recovery").await?;
+    let mut replacement_armed = false;
+    let old = at_removal(&fixture, &gate, async || {
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                &[&DEPLOYMENT],
+            )
+            .await?;
+        fixture.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+        replacement_armed = true;
+        Ok(())
+    })
+    .await;
+    assert!(replacement_armed);
+    assert!(old.is_err());
+    assert!(checkout.join("tracked.txt").is_file());
+    assert_eq!(status(&fixture, id).await?, "deleting");
+
+    let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
+    assert_eq!(report.completed, 1);
+    assert!(!checkout.exists());
+    assert!(!fixture.rows(Kind::Worktree).await?.contains(&id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ref_changed_after_tree_removal_keeps_the_retirement_and_new_ref() -> Result<()> {
+    let (fixture, gate, checkout, id) = setup("changed-after-remove").await?;
+    at_removal(&fixture, &gate, async || {
+        git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
+        git(
+            &fixture.source,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "new ref after tree removal",
+            ],
+        )?;
+        git(
+            &fixture.source,
+            &["branch", "--force", "changed-after-remove", "main"],
+        )
+    })
+    .await?;
+    assert!(!checkout.exists());
+    assert_eq!(
+        status(&fixture, id).await?,
+        "deleting",
+        "a started retirement must remain durable"
+    );
+    gobby_agents::recovery::recover_deleting(&fixture.family).await;
+    git(
+        &fixture.source,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/changed-after-remove",
+        ],
+    )?;
     assert!(fixture.rows(Kind::Worktree).await?.contains(&id));
     Ok(())
 }

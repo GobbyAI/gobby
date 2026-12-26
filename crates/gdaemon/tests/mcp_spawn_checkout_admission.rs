@@ -167,6 +167,7 @@ fn expiry_reserved_first_refuses_a_path_only_resume_before_dispatch() -> Result<
         let removed = tokio::time::timeout(Duration::from_secs(10), expiry).await??;
         let answer = answer.context("the launch must refuse while expiry holds the checkout")??;
         assert_eq!(answer["success"], false);
+        assert_eq!(answer["error_code"], "checkout_stale");
         assert_eq!(launch_rows(pool).await?, before);
         assert_eq!(io.hub.load(Ordering::SeqCst), 0);
         assert_eq!(removed, 1);
@@ -283,4 +284,51 @@ fn git(path: &Path, args: &[&str]) -> Result<()> {
         "prepare Git fixture"
     );
     Ok(())
+}
+
+#[test]
+fn native_checkout_admission_inventory_reports_unwired_paths() {
+    let sites = [
+        (
+            "session registration/revival",
+            include_str!("../../gsessions/src/register.rs"),
+        ),
+        (
+            "fresh/resumed launch preparation",
+            include_str!("../../gagents/src/spawn_prepare.rs"),
+        ),
+        ("launch admission", include_str!("../src/agent_spawn.rs")),
+        (
+            "launch isolation binding/compensation",
+            include_str!("../src/agent_spawn/isolation.rs"),
+        ),
+        (
+            "ordinary and startup deletion",
+            include_str!("../../gagents/src/deletion.rs"),
+        ),
+        (
+            "hourly expiry and missing records",
+            include_str!("../../gagents/src/hourly_isolation.rs"),
+        ),
+        (
+            "registry reconciliation",
+            include_str!("../../gagents/src/hourly_isolation/reconciliation.rs"),
+        ),
+        (
+            "worktree hook replacement",
+            include_str!("../src/front_door/hook_execution/lanes/worktree/registry.rs"),
+        ),
+        (
+            "node removal and retry",
+            include_str!("../src/nodes/agents/workspace.rs"),
+        ),
+    ];
+    let unwired: Vec<_> = sites
+        .iter()
+        .filter_map(|(label, source)| (!source.contains("checkout_admission::")).then_some(label))
+        .collect();
+    assert!(
+        unwired.is_empty(),
+        "native paths missing checkout admission: {unwired:?}"
+    );
 }

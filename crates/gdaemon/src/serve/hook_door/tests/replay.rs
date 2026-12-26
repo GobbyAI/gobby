@@ -529,6 +529,78 @@ fn worktree_create(repository: &Path) -> Value {
 }
 
 #[cfg(unix)]
+#[test]
+fn busy_checkout_session_start_remains_in_the_inbox_until_admission() -> Result<()> {
+    use std::process::Command;
+
+    with_hook_database_on(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+        async |pool| {
+            let (fixture, repository, door) = native_worktree_fixture(pool).await?;
+            let checkout = fixture
+                .home
+                .path()
+                .canonicalize()?
+                .join("worktrees/repo/busy-start");
+            fs::create_dir_all(checkout.parent().context("fixture checkout parent")?)?;
+            let path = checkout.to_str().context("fixture checkout path")?;
+            assert!(
+                Command::new("git")
+                    .current_dir(&repository)
+                    .args(["worktree", "add", "--quiet", "-b", "busy-start", path])
+                    .status()?
+                    .success()
+            );
+            let mut blocker = fixture.pool.get().await?;
+            blocker.execute(
+                "INSERT INTO worktrees (id, machine_id, project_id, worktree_path, branch_name, status)
+                 VALUES (gen_random_uuid(), $1, $2, $3, 'busy-start', 'active')",
+                &[&HUB, &PROJECT, &path],
+            ).await?;
+            blocker
+                .execute(
+                    "UPDATE sessions SET status = 'expired', workspace_path = $2 WHERE id = $1",
+                    &[&SESSION, &path],
+                )
+                .await?;
+            let barrier = blocker.transaction().await?;
+            let key = format!("checkout-admission:{HUB}:{path}");
+            barrier
+                .query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    &[&key],
+                )
+                .await?;
+
+            let mut body = envelope();
+            body["input_data"]["cwd"] = json!(path);
+            body["input_data"]["hook_event_name"] = json!("SessionStart");
+            let spool = fixture.spool(&body)?;
+            let drain = door.inbox_drain().context("Native inbox drain")?;
+            let ledger = Ledger::new(fixture.inbox.clone());
+            let first =
+                tokio::time::timeout(Duration::from_secs(5), drain.drain_once(HORIZON)).await;
+            barrier.rollback().await?;
+            let first = first
+                .context("Busy inbox replay must return within its bound")?
+                .map_err(|error| anyhow::anyhow!("first native inbox pass: {error:?}"))?;
+            assert_eq!(first.replayed, 0);
+            assert!(spool.exists());
+            assert!(!ledger.is_processed(ENVELOPE).await?);
+
+            let retry = tokio::time::timeout(Duration::from_secs(5), drain.drain_once(HORIZON))
+                .await?
+                .map_err(|error| anyhow::anyhow!("retry native inbox pass: {error:?}"))?;
+            assert_eq!(retry.replayed, 1);
+            assert!(!spool.exists());
+            assert!(ledger.is_processed(ENVELOPE).await?);
+            door.shutdown(Duration::from_secs(1)).await;
+            Ok(())
+        },
+    )
+}
+
+#[cfg(unix)]
 async fn registered_projects(pool: &Pool) -> Result<Vec<Uuid>, TransactionError> {
     pool.transaction::<_, TransactionError, _>(None, async |tx| {
         Ok(tx
