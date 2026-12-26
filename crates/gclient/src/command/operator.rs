@@ -181,6 +181,42 @@ impl OperatorClient {
             .await
     }
 
+    pub(super) async fn checked_shutdown(
+        &self,
+        identity: HeaderValue,
+        force: bool,
+        terminals: bool,
+    ) -> Result<OperatorReply, CommandError> {
+        let query = [
+            ("force", if force { "true" } else { "false" }),
+            ("terminals", if terminals { "true" } else { "false" }),
+        ];
+        let response = self
+            .request_builder(
+                Method::POST,
+                &["api", "admin", "shutdown", "checked"],
+                &query,
+                None,
+                None,
+                DEADLINE,
+            )?
+            .header("x-gobby-stop-identity", identity)
+            .send()
+            .await
+            .map_err(|error| unanswered(&error))?;
+        let status = response.status();
+        let bytes = if status.is_server_error() {
+            Vec::new()
+        } else {
+            Self::read_body(response, MAX_ERROR_BODY).await?
+        };
+        Ok(OperatorReply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
     /// Set the total timeout for one request, including its response body.
     pub(crate) async fn request_with_deadline(
         &self,
