@@ -369,6 +369,7 @@ fn metrics_tools_keep_the_recorded_schema_and_default_route() -> anyhow::Result<
         "session_tools_missing_session",
         "rule_metrics_unknown_argument",
         "skill_metrics_unknown_argument",
+        "timeseries_bad_argument",
     ] {
         let fixture: Value = serde_json::from_slice(&std::fs::read(
             corpus.join(format!("obs_mcp_metrics_{suffix}.json")),
@@ -384,6 +385,36 @@ fn metrics_tools_keep_the_recorded_schema_and_default_route() -> anyhow::Result<
         for field in ["type", "properties", "required"] {
             assert_eq!(actual[field], expected[field], "{name} schema {field}");
         }
+        assert_eq!(routing.backend("gobby-metrics", name), Backend::Proxy);
+    }
+    // No validation response was captured for these four tools. Their Python
+    // descriptors derive these properties from the handlers in tools/metrics.py.
+    let optional_string = json!({"type": "string"});
+    let filters = json!({"server_name": optional_string, "tool_name": optional_string});
+    for (name, properties) in [
+        ("reset_metrics", filters.clone()),
+        ("reset_tool_metrics", filters),
+        (
+            "cleanup_old_metrics",
+            json!({"retention_days": {"type": "integer", "default": 7}}),
+        ),
+        (
+            "get_usage_ledger",
+            json!({
+                "session_id": optional_string,
+                "task_id": optional_string,
+                "cursor": optional_string,
+                "limit": {"type": "integer", "default": 200}
+            }),
+        ),
+    ] {
+        let tool = registry
+            .tool("gobby-metrics", name)
+            .unwrap_or_else(|| panic!("metrics tool {name} is missing"));
+        let schema = tool.input_schema();
+        assert_eq!(schema["type"], "object", "{name}");
+        assert_eq!(schema["properties"], properties, "{name}");
+        assert_eq!(schema["required"], json!([]), "{name}");
         assert_eq!(routing.backend("gobby-metrics", name), Backend::Proxy);
     }
     Ok(())
