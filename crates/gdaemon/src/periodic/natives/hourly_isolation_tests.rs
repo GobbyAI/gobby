@@ -12,6 +12,7 @@ use gobby_agents::effects::{
     WorkspaceMerge, WorkspaceRemove,
 };
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
@@ -26,7 +27,10 @@ use super::{
     CohortPolicy, FamilyContext, NativeContext, NativeEntry, NativeStop, Pool, registered,
 };
 use crate::agent_effects::AgentEffects;
-use crate::periodic::{registry::SegmentSpec, steps};
+use crate::lifecycle::worker_handshake::RunnerMode;
+use crate::periodic::{
+    AdmissionDeps, GroupOrigin, Registry, StepOutcome, registry::SegmentSpec, start, steps,
+};
 
 const GROUP: &str = "expired-isolation-cleanup";
 const EXPIRED_WORKTREES: &str = "expired-worktrees";
@@ -367,6 +371,11 @@ fn path(path: &Path) -> Result<&str> {
 fn git(root: &Path, args: &[&str]) -> Result<()> {
     let output = Command::new("git")
         .current_dir(root)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
             "-c",
             "user.name=Fixture",
@@ -456,7 +465,7 @@ async fn keeps_unproven_work_and_removes_the_safe_checkout(kind: Kind, step: &st
     fs::write(unmerged.join("tracked.txt"), "only in this checkout")?;
     git(&unmerged, &["commit", "-am", "unmerged fixture commit"])?;
     fixture.register_expired(kind, "safe", &safe).await?;
-    let keep = [
+    let mut keep = BTreeSet::from([
         fixture.register_expired(kind, "dirty", &dirty).await?,
         fixture
             .register_expired(kind, "untracked", &untracked)
@@ -470,18 +479,61 @@ async fn keeps_unproven_work_and_removes_the_safe_checkout(kind: Kind, step: &st
         fixture
             .register_expired(kind, "main", &fixture.source)
             .await?,
-    ];
+    ]);
+    let mut additional = Vec::new();
+    match kind {
+        Kind::Worktree => {
+            let detached = fixture.checkout(kind, "detached-head")?;
+            git(&detached, &["switch", "--detach"])?;
+            fs::write(detached.join("tracked.txt"), "only in the detached HEAD")?;
+            git(&detached, &["commit", "-am", "detached fixture commit"])?;
+            keep.insert(
+                fixture
+                    .register_expired(kind, "detached-head", &detached)
+                    .await?,
+            );
+            additional.push(detached);
+        }
+        Kind::Clone => {
+            let stashed = fixture.checkout(kind, "stashed")?;
+            fs::write(stashed.join("tracked.txt"), "only in the stash")?;
+            git(&stashed, &["stash", "push", "-m", "fixture stash"])?;
+            keep.insert(fixture.register_expired(kind, "stashed", &stashed).await?);
+            additional.push(stashed);
+
+            let other_branch = fixture.checkout(kind, "clean-current-branch")?;
+            git(&other_branch, &["switch", "-c", "clone-only-branch"])?;
+            fs::write(
+                other_branch.join("tracked.txt"),
+                "only on the second local branch",
+            )?;
+            git(
+                &other_branch,
+                &["commit", "-am", "clone-only fixture commit"],
+            )?;
+            git(&other_branch, &["switch", "clean-current-branch"])?;
+            keep.insert(
+                fixture
+                    .register_expired(kind, "clean-current-branch", &other_branch)
+                    .await?,
+            );
+            additional.push(other_branch);
+        }
+    }
 
     fixture.run(step).await?;
 
     assert!(!safe.exists());
-    for checkout in [&dirty, &untracked, &unmerged, &unreadable, &fixture.source] {
+    for checkout in [&dirty, &untracked, &unmerged, &unreadable, &fixture.source]
+        .into_iter()
+        .chain(&additional)
+    {
         assert!(
             checkout.is_dir(),
             "unproven checkout was deleted: {checkout:?}"
         );
     }
-    assert_eq!(fixture.rows(kind).await?, BTreeSet::from(keep));
+    assert_eq!(fixture.rows(kind).await?, keep);
     Ok(())
 }
 
@@ -825,6 +877,7 @@ enum LateGuard {
     RunningAgent,
     ClaimedTask,
     UnreadableStopHold,
+    LeaseLost,
 }
 
 async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<()> {
@@ -832,7 +885,7 @@ async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<(
     fixture.source_checkout().await?;
     let safe = fixture.checkout(Kind::Worktree, "unclaimed")?;
     let protected = fixture.checkout(Kind::Worktree, "late-claim")?;
-    fixture
+    let safe_id = fixture
         .register_expired(Kind::Worktree, "unclaimed", &safe)
         .await?;
     let protected_id = fixture
@@ -885,6 +938,14 @@ async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<(
         result = waiting => result.context("wait for deletion to reach its row recheck")??,
     }
     match change {
+        LateGuard::LeaseLost => {
+            barrier
+                .execute(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                    &[&DEPLOYMENT],
+                )
+                .await?;
+        }
         LateGuard::ClaimedTask => {
             let session = fixture
                 .session_in(fixture.machine, &fixture.source, "active", 1)
@@ -917,14 +978,24 @@ async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<(
         }
     }
     barrier.commit().await?;
-    attempt.await?;
+    let result = attempt.await;
 
     assert!(protected.join("tracked.txt").is_file());
-    assert!(!safe.exists());
-    assert_eq!(
-        fixture.rows(Kind::Worktree).await?,
-        BTreeSet::from([protected_id])
-    );
+    if matches!(change, LateGuard::LeaseLost) {
+        assert!(result.is_err());
+        assert!(safe.join("tracked.txt").is_file());
+        assert_eq!(
+            fixture.rows(Kind::Worktree).await?,
+            BTreeSet::from([safe_id, protected_id])
+        );
+    } else {
+        result?;
+        assert!(!safe.exists());
+        assert_eq!(
+            fixture.rows(Kind::Worktree).await?,
+            BTreeSet::from([protected_id])
+        );
+    }
     Ok(())
 }
 
@@ -941,4 +1012,111 @@ async fn a_task_claimed_after_candidate_listing_keeps_its_checkout() -> Result<(
 #[tokio::test]
 async fn an_unreadable_hold_after_candidate_listing_keeps_its_checkout() -> Result<()> {
     expiry_rechecks_after_the_candidate_list(LateGuard::UnreadableStopHold).await
+}
+
+#[tokio::test]
+async fn a_lease_lost_after_candidate_listing_keeps_checkouts_and_fails_the_step() -> Result<()> {
+    expiry_rechecks_after_the_candidate_list(LateGuard::LeaseLost).await
+}
+
+#[tokio::test]
+async fn a_candidate_query_error_ends_the_pass_without_removing_any_checkout() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let worktree = fixture.checkout(Kind::Worktree, "query-error-worktree")?;
+    let clone = fixture.checkout(Kind::Clone, "query-error-clone")?;
+    let worktree_id = fixture
+        .register_expired(Kind::Worktree, "query-error-worktree", &worktree)
+        .await?;
+    let clone_id = fixture
+        .register_expired(Kind::Clone, "query-error-clone", &clone)
+        .await?;
+    let mut group = steps::groups()
+        .into_iter()
+        .find(|group| group.group == GROUP)
+        .context("missing worker row")?;
+    group.origin = GroupOrigin::LeaseNative;
+    group.cadence.first_run = Duration::ZERO;
+    group.segments = STEPS
+        .into_iter()
+        .map(|step| {
+            let (skip_rest_on_error, error_scope) = steps::python_rule(GROUP, step);
+            SegmentSpec::Native {
+                step: step.into(),
+                skip_rest_on_error,
+                error_scope: error_scope.into(),
+            }
+        })
+        .collect();
+    let registry = Arc::new(Registry::new(vec![group]));
+    for step in STEPS {
+        registry
+            .bind_native(step, fixture.bind(step)?)
+            .map_err(|error| anyhow::anyhow!("bind {step}: {error:?}"))?;
+    }
+    let url = fixture.database.url().to_owned();
+    let admin = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut admin = connect_readwrite_without_grant(&url)?;
+        admin.batch_execute("ALTER TABLE worktrees RENAME TO fixture_unavailable_worktrees")?;
+        Ok(admin)
+    })
+    .await??;
+
+    let driver = start(
+        RunnerMode::Rust,
+        registry.clone(),
+        AdmissionDeps { hub: true },
+    )
+    .context("start native test iteration")?;
+    let completed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let statuses = registry.statuses();
+            if statuses
+                .group(GROUP)
+                .is_some_and(|status| status.last_result.is_some())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    driver.drain().await;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut admin = admin;
+        admin.batch_execute("ALTER TABLE fixture_unavailable_worktrees RENAME TO worktrees")?;
+        Ok(())
+    })
+    .await??;
+    completed.context("wait for the failed isolation pass")?;
+
+    let statuses = registry.statuses();
+    let status = statuses.group(GROUP).context("missing isolation status")?;
+    assert!(
+        !status
+            .last_result
+            .as_ref()
+            .context("missing pass result")?
+            .ok
+    );
+    assert_eq!(
+        status
+            .native_results
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [EXPIRED_WORKTREES]
+    );
+    assert_eq!(
+        status.native_results[EXPIRED_WORKTREES].outcome,
+        StepOutcome::Failed
+    );
+    assert_eq!(
+        fixture.rows(Kind::Worktree).await?,
+        BTreeSet::from([worktree_id])
+    );
+    assert_eq!(fixture.rows(Kind::Clone).await?, BTreeSet::from([clone_id]));
+    assert!(worktree.join("tracked.txt").is_file());
+    assert!(clone.join("tracked.txt").is_file());
+    Ok(())
 }
