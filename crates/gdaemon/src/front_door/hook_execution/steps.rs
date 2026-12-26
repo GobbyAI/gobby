@@ -632,6 +632,7 @@ impl Native for AgyStep<'_, '_> {
 /// Whether a rendered AGY answer forces another turn.
 pub(super) fn forces_continue(rendered: &Map<String, Value>) -> bool {
     rendered.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
+        || rendered.get("decision").and_then(Value::as_str) == Some("continue")
 }
 
 /// Help routing until HOOK-2 supplies the installed policy: every prompt stays as sent.

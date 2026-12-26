@@ -22,7 +22,7 @@ use gobby_ingress::adapter_execution::{
     PendingHold,
 };
 use gobby_ingress::adapters::agy::{
-    self, AgyDispatches, execution_num, merge_start, strip_unbudgeted_force_continue,
+    self, AgyDispatches, explicit_invocation_zero, merge_start, strip_unbudgeted_force_continue,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
@@ -33,7 +33,9 @@ use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
 use gobby_ingress::pipeline::ordering::HookManager;
-use gobby_ingress::pipeline::receipt::{ReceiptPreparation, UnboundReceiptPreparation};
+use gobby_ingress::pipeline::receipt::{
+    AgyTurnBudget, ReceiptPreparation, UnboundReceiptPreparation,
+};
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::transcript_service::TranscriptHost;
@@ -525,15 +527,32 @@ impl HookExecution {
         };
         staged_effects = rendered.carried(staged_effects);
         let mut response = rendered.response;
-        // hooks.py:282-284: only a forced continuation spends its execution's budget.
-        let execution_num = forces_continue(&response)
-            .then(|| execution_num(&adapter.envelope.input_data))
-            .flatten();
+        let agy_turn_budget = if kind == AdapterKind::Agy
+            && scope == EpochScope::Local
+            && mode == SweepMode::Live
+            && !replayed
+        {
+            if adapter.envelope.hook_type == "PreInvocation"
+                && adapter
+                    .envelope
+                    .input_data
+                    .as_object()
+                    .is_some_and(explicit_invocation_zero)
+            {
+                Some(AgyTurnBudget::Start)
+            } else if forces_continue(&response) {
+                Some(AgyTurnBudget::Continue)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let receipt_session = receipt_owner.map(|id| id.to_string());
         let request = replay_evidence::receipt_request(
             scope,
             receipt_session.as_deref().zip(delivery_id.as_deref()),
-            execution_num,
+            agy_turn_budget,
             &staged_effects,
             tool_decision,
             skipped_begin,
@@ -573,7 +592,9 @@ impl HookExecution {
         let count = receipt
             .as_ref()
             .and_then(|receipt| receipt.force_continue_count);
-        response = strip_unbudgeted_force_continue(response, count);
+        if kind == AdapterKind::Agy {
+            response = strip_unbudgeted_force_continue(response, count);
+        }
         // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
         if let Some(receipt) = receipt {
             if let Some(mail) = &mut mail {

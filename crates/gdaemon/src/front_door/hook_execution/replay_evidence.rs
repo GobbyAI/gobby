@@ -9,7 +9,10 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::{
     adapters::{agy::start_clears_help_deferral, parse_enqueued_at},
     envelope::EnvelopeKey,
-    pipeline::{DispatchError, receipt::ReceiptRequest},
+    pipeline::{
+        DispatchError,
+        receipt::{AgyTurnBudget, ReceiptRequest},
+    },
     sessions::cli_claim::ProvenCli,
 };
 use gobby_sessions::hook_rows::HookMutationScope;
@@ -179,7 +182,7 @@ pub(super) fn carry_paired_start(
 pub(super) fn receipt_request<'a>(
     scope: EpochScope,
     ids: Option<(&'a str, &'a str)>,
-    execution_num: Option<i64>,
+    agy_turn_budget: Option<AgyTurnBudget>,
     staged_effects: &'a StagedEffects,
     tool_decision: bool,
     skipped_begin: bool,
@@ -192,7 +195,7 @@ pub(super) fn receipt_request<'a>(
         scope,
         session_id,
         envelope_id,
-        execution_num,
+        agy_turn_budget,
         staged_effects,
         skip_empty_receipt: tool_decision,
     })
