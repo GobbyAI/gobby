@@ -713,6 +713,22 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         code_index::maintenance_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+    NativeEntry::existing(
+        pipeline_maintenance::APPROVAL_EXPIRY,
+        pipeline_maintenance::APPROVAL_EXPIRY,
+        Some("pipelines"),
+        true,
+        pipeline_maintenance::expiry_step,
+    )
+    .cut(PIPELINES_CUT, pipelines_cut_active),
+    NativeEntry::existing(
+        "system-automation",
+        pipeline_maintenance::PIPELINE_MAINTENANCE,
+        Some("pipelines"),
+        true,
+        pipeline_maintenance::heartbeat_step,
+    )
+    .cut(PIPELINES_CUT, pipelines_cut_active),
 ];
 
 /// Every native step whose group no row of the loop inventory holds: each entry declares its
@@ -955,3 +971,6 @@ mod capability_refresh_tests {
         assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE1-CUT"));
     }
 }
+
+#[cfg(test)]
+mod pipeline_maintenance_tests;
