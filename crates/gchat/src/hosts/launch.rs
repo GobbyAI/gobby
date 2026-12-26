@@ -8,6 +8,10 @@ use crate::wire::HistoryMessage;
 use crate::ws_config::ChatMode;
 use crate::ws_turn::TurnIdentity;
 
+#[path = "launch/agy_digest.rs"]
+mod agy_digest;
+pub use agy_digest::{hook_environment_hash, hook_registration_hash, sandbox_policy_hash};
+
 pub struct ProviderLaunch {
     pub cwd: PathBuf,
     pub workspace_generation: u64,
