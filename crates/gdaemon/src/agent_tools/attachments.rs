@@ -384,7 +384,7 @@ pub(super) async fn send_result(
             [id] => match mailbox.get(*id).await {
                 Ok(Some(message)) => match message_payload(&message) {
                     Ok(payload) => payload,
-                    Err(problem) => return error(&problem.to_string()),
+                    Err(_) => return error("Could not encode message metadata."),
                 },
                 Ok(None) => Value::Null,
                 Err(problem) => return error(problem.message()),

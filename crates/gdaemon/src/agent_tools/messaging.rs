@@ -355,7 +355,7 @@ async fn get_message(pool: &Pool, mailbox: &Mailbox, context: &ToolContext, id: 
     }
     let mut payload = match message_payload(&message) {
         Ok(payload) => payload,
-        Err(problem) => return error(&problem.to_string()),
+        Err(_) => return error("Could not encode message metadata."),
     };
     let mut has_signoff = false;
     if let Some(Value::Object(metadata)) = message.metadata.filter(truthy) {
