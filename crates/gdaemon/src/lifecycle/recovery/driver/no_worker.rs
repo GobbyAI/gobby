@@ -1,6 +1,20 @@
-use super::*;
-use crate::lifecycle::recovery::driver::{HorizonRule, NoWorkerRecoveryOutcome};
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::lifecycle::{SpawnKind, StartFailure, run_recovery_complete};
+use gobby_core::recovery_step::{RecoverySlot, StepOutput};
+
+use super::{
+    BARRIER_DEGRADED, Carry, MISSING_NATIVE_OWNER, OrderState, WRONG_OUTPUT, arm_restart_policy,
+    delivers_wakes,
+};
+use crate::lifecycle::ownership::OwnerSelection;
+use crate::lifecycle::recovery::driver::{
+    HorizonRule, NoWorkerRecoveryOutcome, RecoveryDriver, RecoveryRow, Round,
+};
+use crate::wake_host::NativeAttentionHost;
 
 impl RecoveryDriver {
     /// Runs the native slots for a generation allocated by the supervisor.
@@ -49,6 +63,7 @@ impl RecoveryDriver {
             carry: None,
         };
         let mut retryable = false;
+        let mut remembered = Vec::new();
         let wake_host = self.ctx.extension::<NativeAttentionHost>();
         if let Some(host) = &wake_host {
             host.restart_policy().begin_round(generation).await;
@@ -80,7 +95,7 @@ impl RecoveryDriver {
                             self.record_bound_cron(&order, report);
                             self.progress.succeed(generation, slot);
                         }
-                        Err(error) => self.fail(&mut order, slot, &error.to_string()),
+                        Err(_) => self.fail(&mut order, slot, "native cron recovery failed"),
                     }
                     continue;
                 }
@@ -91,13 +106,18 @@ impl RecoveryDriver {
                 continue;
             }
             let Some(registration) = registration.filter(|_| {
-                !self.already_done(slot)
-                    && (slot != RecoverySlot::HookBarrierClassification || order.drain.is_some())
+                (slot != RecoverySlot::HookBarrierClassification || order.drain.is_some())
                     && (!delivers_wakes(slot) || order.barrier_complete())
             }) else {
                 self.progress.publish(generation, slot);
                 continue;
             };
+            if self.already_done(slot) {
+                // Lease retirement clears this prior success before another lease becomes active.
+                self.progress.succeed(generation, slot);
+                remembered.push(slot);
+                continue;
+            }
             let result = registration.step.run(&self.ctx, order.input()).await;
             if !current() {
                 return Ok(None);
@@ -105,13 +125,13 @@ impl RecoveryDriver {
             let output = match result {
                 Ok(output) => output,
                 Err(error) => match error.into_ordinary(registration.family) {
-                    Ok(message) => {
+                    Ok(_) => {
                         if hook_barrier_slot(slot) {
                             retryable = true;
                         } else {
                             self.ctx.degraded().mark(registration.family);
                         }
-                        self.fail(&mut order, slot, &message);
+                        self.fail(&mut order, slot, "native recovery step failed");
                         continue;
                     }
                     Err(failure) => return Err(failure),
@@ -166,7 +186,9 @@ impl RecoveryDriver {
             row.ready();
         }
         self.progress.complete(generation);
-        let reached = self.progress.current();
+        let mut reached = self.progress.current();
+        // Progress serves admission within this lease. The outcome names work this round ran.
+        reached.succeeded.retain(|slot| !remembered.contains(slot));
         Ok(
             (reached.spawn == generation && reached.complete && lease_and_stop_current())
                 .then_some(NoWorkerRecoveryOutcome {

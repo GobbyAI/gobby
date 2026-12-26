@@ -85,7 +85,7 @@ impl BackendSupervisor {
                         }
                         Ok(None) => {}
                         Err(failure) => {
-                            tracing::error!(target: "gobby.lifecycle", family = failure.family, "native recovery failed: {}", failure.message);
+                            tracing::error!(target: "gobby.lifecycle", family = failure.family, "native recovery failed");
                             if failure.relaunch_could_clear {
                                 bail!("native recovery failed for {}", failure.family);
                             }
@@ -135,8 +135,8 @@ impl BackendSupervisor {
             if !outcome.retryable() {
                 return Ok(Some(outcome));
             }
-            retries = retries.saturating_add(1);
             let delay = crash_delay(retries);
+            retries = retries.saturating_add(1);
             tracing::warn!(target: "gobby.lifecycle", ?outcome, ?delay, "retrying native hook recovery");
             tokio::select! { biased;
                 _ = leave_active(lease.clone()) => return Ok(None),

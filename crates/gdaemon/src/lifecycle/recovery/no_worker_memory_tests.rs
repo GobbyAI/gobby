@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
 use crate::lifecycle::recovery::RECOVERY_ORDER;
-use crate::lifecycle::recovery::driver::{OrderReport, RecoveryRow};
+use crate::lifecycle::recovery::driver::{NoWorkerRecoveryOutcome, OrderReport, RecoveryRow};
 
 const CRON_OWNER_KEYS: &[OwnerKey] = &[
     OwnerKey::PeriodicStep("check-due-jobs"),
@@ -95,6 +95,237 @@ async fn no_worker_memory_recovers_again_under_a_fresh_lease() {
     assert!(result.failed.is_empty(), "{result:?}");
     assert_eq!(process.admissions().await, open);
     assert!(!recovery_pending(&process.row));
+}
+
+struct RetryMemoryDrain {
+    calls: AtomicUsize,
+    inner: OrderProbe,
+}
+
+impl NativeRecoveryStep for RetryMemoryDrain {
+    fn run<'a>(
+        &'a self,
+        ctx: &'a FamilyContext,
+        input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(async {
+                Err(HookError::Ordinary {
+                    message: "the first hook drain failed".into(),
+                })
+            });
+        }
+        self.inner.run(ctx, input)
+    }
+}
+
+async fn memory_retry_process(db: &RunDatabase) -> Process {
+    Process::prepare_with_recovery(db, RECOVERY_ORDER, |registry| {
+        use RecoverySlot::{HookBarrierClassification, HookInboxDrain};
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let drain = RetryMemoryDrain {
+            calls: AtomicUsize::new(0),
+            inner: OrderProbe {
+                slot: HookInboxDrain,
+                calls: Arc::clone(&calls),
+            },
+        };
+        registry
+            .register(
+                "fixture-barrier",
+                HookInboxDrain,
+                StepTiming::EveryStart,
+                Arc::new(drain),
+            )
+            .expect("register the retrying drain");
+        let classification =
+            probe_registration("fixture-barrier", HookBarrierClassification, &calls);
+        registry
+            .register(
+                classification.family,
+                classification.slot,
+                classification.timing,
+                classification.step,
+            )
+            .expect("register classification");
+    })
+    .await
+}
+
+async fn memory_retry_round(process: &Process, generation: u64) -> NoWorkerRecoveryOutcome {
+    let epoch = process.lease.write_fence().expect("held lease").epoch();
+    process
+        .driver
+        .run_native_round(&process.row, generation, Some(epoch), || true)
+        .await
+        .expect("run the recovery round")
+        .expect("finish the recovery round")
+}
+
+#[tokio::test]
+async fn barrier_retry_preserves_dream_admission_on_the_same_lease() {
+    use RecoverySlot::{HookInboxDrain, MemoryDreamReconcile};
+
+    let db = database().await;
+    let mut process = memory_retry_process(&db).await;
+    let lease = process.acquire(None).await;
+    process.rebind();
+
+    let first = memory_retry_round(&process, 1).await;
+    assert!(first.retryable());
+    assert_eq!(first.failed(), [HookInboxDrain]);
+    assert!(first.succeeded().contains(&MemoryDreamReconcile));
+    assert_eq!(process.status(ORPHAN).await, "interrupted");
+    let live = process.admit().await;
+
+    let retry = memory_retry_round(&process, 2).await;
+    assert_eq!(retry.lease_epoch(), first.lease_epoch());
+    assert!(retry.failed().is_empty());
+    assert!(!retry.succeeded().contains(&MemoryDreamReconcile));
+    assert!(process.claims_dreams());
+    assert_eq!(process.status(live).await, "running");
+
+    lease.lose();
+    process
+        .driver
+        .after_lifetime(&Ok(SupervisorExit::LeaseLost), &process.row);
+    process.pool.revoke_fence();
+    let _regained = process.acquire(Some(lease)).await;
+    process.rebind();
+    assert!(!process.claims_dreams());
+
+    let fresh = memory_retry_round(&process, 3).await;
+    assert_ne!(fresh.lease_epoch(), retry.lease_epoch());
+    assert!(fresh.succeeded().contains(&MemoryDreamReconcile));
+    assert!(process.claims_dreams());
+    assert_eq!(process.status(live).await, "interrupted");
+}
+
+#[tokio::test]
+async fn barrier_retry_reruns_dream_reconciliation_after_its_failure() {
+    use RecoverySlot::MemoryDreamReconcile;
+
+    let db = database().await;
+    let mut process = memory_retry_process(&db).await;
+    let _lease = process.acquire(None).await;
+    process.rebind();
+    alter(
+        &db,
+        "ALTER TABLE memory_dream_runs RENAME TO hidden_dream_runs",
+    )
+    .await;
+
+    let first = memory_retry_round(&process, 1).await;
+    assert!(first.retryable());
+    assert!(first.failed().contains(&MemoryDreamReconcile));
+    assert!(!process.claims_dreams());
+    alter(
+        &db,
+        "ALTER TABLE hidden_dream_runs RENAME TO memory_dream_runs",
+    )
+    .await;
+
+    let retry = memory_retry_round(&process, 2).await;
+    assert_eq!(retry.lease_epoch(), first.lease_epoch());
+    assert!(retry.failed().is_empty());
+    assert!(retry.succeeded().contains(&MemoryDreamReconcile));
+    assert!(process.claims_dreams());
+    assert_eq!(process.status(ORPHAN).await, "interrupted");
+}
+
+#[tokio::test]
+async fn no_worker_bound_cron_failure_omits_the_underlying_error() {
+    use super::super::tests::capturing;
+    use crate::cron_runtime::{CronBinding, CronLease, CronRuntime, CronSettings};
+    use crate::lifecycle::worker_handshake::RunnerMode;
+    use crate::periodic::AdmissionDeps;
+    use RecoverySlot::{
+        AgentRunReconciliation, CronScheduler, HookBarrierClassification, HookInboxDrain,
+    };
+    use gobby_cron::family::CRON;
+    use gobby_cron::scheduler::{RECONCILIATION_PENDING, SchedulerConfig};
+
+    let db = database().await;
+    let mut process = Process::prepare(&db).await;
+    let _lease = process.acquire(None).await;
+    process.rebind();
+    let fence = process.lease.write_fence().expect("held lease");
+    let entries = vec![ActivationEntry {
+        family: &CRON,
+        backend: RouteBackend::Native,
+    }];
+    let rows = [OwnerRow {
+        keys: CRON_OWNER_KEYS,
+        family: RouteFamily::<()>::name(&CRON),
+        cut: |_| true,
+    }];
+    let owners = OwnerSnapshot::resolve(&rows, &entries, &process.context)
+        .expect("select the native cron owner");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let native = [
+        HookInboxDrain,
+        HookBarrierClassification,
+        AgentRunReconciliation,
+    ]
+    .into_iter()
+    .map(|slot| probe_registration("fixture-prerequisite", slot, &calls))
+    .collect();
+    let driver = RecoveryDriver::new(
+        RECOVERY_ORDER,
+        native,
+        entries,
+        process.context.clone(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        0,
+    );
+    driver.install_owners(Arc::new(owners));
+    let binding = Arc::new(CronBinding::new(
+        Arc::clone(&process.pool),
+        || {
+            Ok(CronSettings {
+                scheduler: SchedulerConfig::default(),
+                running_timeout: Duration::from_secs(60),
+                check_interval_seconds: 1,
+                cleanup_after_days: 7,
+            })
+        },
+        |_, _, _| async { None },
+        |_| async {},
+    ));
+    let runtime = CronRuntime::prepare(
+        RunnerMode::Rust,
+        AdmissionDeps { hub: true },
+        true,
+        RouteBackend::Native,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )
+    .expect("prepare native cron");
+    let cron = CronLease::new(binding, runtime, false, &fence).expect("bind cron to the lease");
+    cron.stop(Duration::from_secs(1)).await;
+    let source = cron
+        .recover()
+        .await
+        .expect_err("the stopped lease refuses cron recovery");
+    assert_eq!(source.to_string(), RECONCILIATION_PENDING);
+    driver.set_cron_lease(Some(cron));
+
+    let (outcome, warnings) =
+        capturing(driver.run_native_round(&process.row, 1, Some(fence.epoch()), || true)).await;
+    let outcome = outcome.expect("run recovery").expect("finish recovery");
+    assert!(outcome.succeeded().contains(&AgentRunReconciliation));
+    assert_eq!(outcome.failed(), [CronScheduler]);
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains(CronScheduler.name()))
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|line| !line.contains(RECONCILIATION_PENDING))
+    );
 }
 
 struct CompletionProbe(AtomicUsize);
@@ -176,11 +407,14 @@ async fn no_worker_stale_completion_cannot_affect_the_regained_lease() {
     let first_epoch = process.lease.write_fence().expect("held lease").epoch();
     let mut old =
         std::pin::pin!(driver.run_native_round(&process.row, 1, Some(first_epoch), || true));
-    tokio::select! {
-        _ = &mut old => panic!("the first no-worker pass never reached the registered step"),
-        _ = step.entered[0].notified() => {}
-        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("the first pass stalled"),
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = &mut old => panic!("the first no-worker pass never reached the registered step"),
+            _ = step.entered[0].notified() => {}
+        }
+    })
+    .await
+    .expect("the first pass reaches the step");
     let old_round = progress.current().spawn;
     lifetime.lose();
     driver.after_lifetime(&Ok(SupervisorExit::LeaseLost), &process.row);
@@ -198,11 +432,14 @@ async fn no_worker_stale_completion_cannot_affect_the_regained_lease() {
     assert_ne!(fresh_epoch, first_epoch);
     let mut fresh =
         std::pin::pin!(driver.run_native_round(&process.row, 2, Some(fresh_epoch), || true));
-    tokio::select! {
-        _ = &mut fresh => panic!("the regained lease never reached the registered step"),
-        _ = step.entered[1].notified() => {}
-        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("the fresh pass stalled"),
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = &mut fresh => panic!("the regained lease never reached the registered step"),
+            _ = step.entered[1].notified() => {}
+        }
+    })
+    .await
+    .expect("the fresh pass reaches the step");
     let before = progress.current();
     assert_ne!(old_round, before.spawn);
     assert!(recovery_pending(&process.row));
@@ -289,15 +526,15 @@ impl NativeRecoveryStep for OrderProbe {
 
 #[tokio::test]
 async fn no_worker_standalone_visits_only_applicable_native_steps() {
-    check_no_worker_order(RunMode::Standalone).await;
+    assert_eq!(check_no_worker_order(RunMode::Standalone).await, 1);
 }
 
 #[tokio::test]
 async fn no_worker_node_visits_only_applicable_native_steps() {
-    check_no_worker_order(RunMode::Node).await;
+    assert_eq!(check_no_worker_order(RunMode::Node).await, 1);
 }
 
-async fn check_no_worker_order(mode: RunMode) {
+async fn check_no_worker_order(mode: RunMode) -> usize {
     use RecoverySlot::*;
 
     let db = database().await;
@@ -408,7 +645,7 @@ async fn check_no_worker_order(mode: RunMode) {
     assert!(result.failed.is_empty(), "{result:?}");
     assert!(reached.complete);
     assert!(!recovery_pending(&process.row));
-    assert_eq!(callback.0.load(Ordering::SeqCst), 1);
+    callback.0.load(Ordering::SeqCst)
 }
 
 #[tokio::test]
