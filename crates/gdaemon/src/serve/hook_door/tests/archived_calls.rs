@@ -405,15 +405,12 @@ fn the_last_write_of_a_close_is_refused_once_the_lease_is_superseded() -> Result
             async {
                 let released = blocks_another(&held, &drained).await?;
                 // The gate waits for the release, which waits for the row.
-                let (taken, let_go) = tokio::join!(
-                    successor
-                        .batch_execute(&format!("BEGIN; SELECT pg_advisory_xact_lock({gate})")),
-                    async {
-                        let queued = blocks_successor(&held, &drained, gate).await?;
-                        held.batch_execute("COMMIT").await?;
-                        anyhow::Ok(queued)
-                    }
-                );
+                let take = format!("BEGIN; SELECT pg_advisory_xact_lock({gate})");
+                let (taken, let_go) = tokio::join!(successor.batch_execute(&take), async {
+                    let queued = blocks_successor(&held, &drained, gate).await?;
+                    held.batch_execute("COMMIT").await?;
+                    anyhow::Ok(queued)
+                });
                 taken?;
                 let queued = let_go?;
                 let last = blocks_another(&successor, &drained).await?;
