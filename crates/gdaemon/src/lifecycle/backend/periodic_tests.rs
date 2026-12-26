@@ -2973,7 +2973,7 @@ async fn skills_retention_replaces_one_worker_slot_only_on_database_owner() {
             );
         };
         assert!(row.hub_only);
-        assert_eq!(row.cadence.first_run, Duration::ZERO);
+        assert_eq!(row.cadence.first_run, Duration::from_secs(71));
         assert_eq!(row.cadence.next, Duration::from_secs(86_400));
         assert_eq!(
             registry
