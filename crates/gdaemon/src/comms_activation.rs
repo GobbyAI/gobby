@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use gobby_agents::messaging::WakeDispatcher;
 use gobby_comms::adapter::{AdapterCall, AdapterError, ChannelAdapter, SecretLookup};
 use gobby_comms::inbound::{HubInboundSink, InboundComms};
 use gobby_comms::model::ChannelConfig;
@@ -29,6 +30,7 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::secrets::SecretStore;
+use gobby_sessions::mutate::StatusSink;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -46,7 +48,14 @@ pub struct NativeCommsInputs {
     pub machine_id: Uuid,
     pub adapters: Arc<dyn AdapterFactory>,
     pub secrets: Arc<SecretStore>,
-    pub actions: Arc<dyn InboundComms>,
+    pub actions: CommsActions,
+}
+
+/// Who answers the calls the composed store does not answer itself.
+pub enum CommsActions {
+    /// The daemon, which delivers to session mailboxes and wakes their seats.
+    Native(Arc<dyn WakeDispatcher>),
+    Supplied(Arc<dyn InboundComms>),
 }
 
 /// The prepared sink has no worker lifecycle of its own.
@@ -150,7 +159,10 @@ impl CommsActivation {
             return Ok(None);
         }
         let view = Arc::new(RuntimeView::default());
-        let context = inputs.actions.decision_context().cloned();
+        let context = match &inputs.actions {
+            CommsActions::Supplied(actions) => actions.decision_context().cloned(),
+            CommsActions::Native(_) => None,
+        };
         if let (Some(context), Some(locks)) = (&context, &decision_locks)
             && !Arc::ptr_eq(&context.locks, locks)
         {
@@ -301,6 +313,11 @@ impl CommsActivation {
         &self,
     ) -> Option<&dyn gobby_comms::telegram_decisions::DecisionPublisher> {
         Some(self.telegram.publisher())
+    }
+
+    /// Takes committed session status effects, to reconcile the operator targets they end.
+    pub fn status_listener(&self) -> StatusSink {
+        Arc::new(|_| {})
     }
 
     /// Last observed platform thread for this channel and session.

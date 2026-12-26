@@ -38,7 +38,7 @@ use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::telegram::{TelegramChatInputs, TelegramChatPolicy};
-use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs};
+use gobby_daemon::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
@@ -116,7 +116,7 @@ impl Rig {
         let inputs = NativeCommsInputs {
             pool: pool.clone(),
             machine_id: machine,
-            actions: actions.clone(),
+            actions: CommsActions::Supplied(actions.clone()),
             adapters: Arc::new(QueueFactory(Mutex::new(adapters.into_iter().collect()))),
             secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
         };

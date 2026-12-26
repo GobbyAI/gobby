@@ -57,7 +57,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::attachment_delivery::{
     AttachmentDelivery, DeliveryError, DeliveryParts, DeliverySend, Destination,
 };
-use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs};
+use gobby_daemon::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
@@ -633,7 +633,7 @@ impl Rig {
         let inputs = NativeCommsInputs {
             pool: pool.clone(),
             machine_id: machine,
-            actions: Arc::new(Actions),
+            actions: CommsActions::Supplied(Arc::new(Actions)),
             adapters: Arc::new(OneAdapter(adapter.clone())),
             secrets: Arc::new(SecretStore::new(pool.clone(), home.clone())),
         };
