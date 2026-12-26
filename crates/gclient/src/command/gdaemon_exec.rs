@@ -25,12 +25,13 @@ pub struct GdaemonReply {
 }
 
 impl Gdaemon {
-    /// The managed binary of `gobby_home`, or else the first one on `search_path`.
+    /// The managed binary in `bin_dir`, the directory that promotions replace, or else the first
+    /// one on `search_path`.
     ///
     /// A relative `PATH` entry is skipped: it would run whatever the working directory holds.
-    pub fn find(gobby_home: &Path, search_path: Option<&OsStr>) -> Result<Self, CommandError> {
+    pub fn find(bin_dir: &Path, search_path: Option<&OsStr>) -> Result<Self, CommandError> {
         let name = format!("gdaemon{}", std::env::consts::EXE_SUFFIX);
-        std::iter::once(gobby_home.join("bin"))
+        std::iter::once(bin_dir.to_path_buf())
             .chain(
                 search_path
                     .map(std::env::split_paths)
@@ -43,8 +44,8 @@ impl Gdaemon {
             .map(|path| Self { path })
             .ok_or_else(|| {
                 CommandError::connection(
-                    "Error: gdaemon is not installed: it is neither in the Gobby home's bin \
-                     directory nor on PATH. Run `gobby install`.",
+                    "Error: gdaemon is not installed: it is neither in Gobby's binary directory \
+                     nor on PATH. Run `gobby install`.",
                 )
             })
     }

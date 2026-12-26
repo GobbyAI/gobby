@@ -26,9 +26,9 @@ Missing: `rollback restore` and `rollback hold clear` (both answer "not ported")
 - **D2 One new library crate.** `crates/gmaint` (`gobby-maintenance`, workspace-private, linked by gdaemon only) holds managed services, PostgreSQL backup, hub backup, pack and datastore changes, about 7K lines of Python in scope. It follows D36's library-crate rule and keeps parallel seats out of gdaemon's own files. Rejected: the same code inside gdaemon, because every leaf would rebuild and share that crate; gobby-core, because it is published and must not gain these dependencies. gmaint reuses gobby-core's promotion and release-identity code and holds no second copy of any policy. The lead approved this crate on 2026-12-25.
 - **D3 Slots first.** Leaf 1.1 registers every module, subcommand and crate dependency once. Later leaves fill their own files and touch no shared registry, so they can run in parallel.
 - **D4 Dormancy.** gclient reads the operator verbs only when it runs under the program name `gobby`. No install writes that name before S3-NAME and CP-PREDELETE-CUT. Under the name `gclient` its behavior does not change, and the workspace verbs keep their names. The new gdaemon subcommands have no other caller. The program name selects a presentation and keeps the deployment dormant; it is never an authority. A person or a seat can start a gdaemon subcommand directly, so each one enforces its own admission (D11). The lead approved this on 2026-12-25.
-- **D5 Existing HTTP helper.** The verbs use `OperatorClient` in `crates/gclient/src/command/operator.rs`, which landed after the brief was written. No second helper `api.rs` is built. Its error output already escapes terminal text and hides 5xx bodies.
+- **D5 Existing HTTP helper.** The verbs use `OperatorClient` in `crates/gclient/src/command/operator.rs`, which landed after the brief was written. No second helper `api.rs` is built. Leaf 1.1 adds `OperatorClient::probe` in `operator/probe.rs` for the verbs that ask about the daemon's own state: it tells a refused connection from every other failure, and keeps the bounded JSON of a 503. Its error output already escapes terminal text and hides 5xx bodies.
 - **D6 hub-backup is ported as it is.** The map rejects plan #20997's `gbackup` (`docs/port/map-v2.md`, line 3038). Restore covers PostgreSQL and files_home only, and the rehearsal profile target stays.
-- **D7 Protected runs.** The check refuses on every answer from a running daemon except a 200 that lists no run, as the brief says. A connection refused by the operating system means that no daemon runs.
+- **D7 Protected runs.** The check refuses on every answer from a running daemon except a 200 that lists no run, as the brief says. A connection refused by the operating system means that no daemon runs. Ruling of the lead on 2026-12-26: `--force` interrupts the runs of a valid list and passes no unknown answer; passing one needs an explicit operator decision. Python's readable 503 (state `unbound` or `sealed`, `opened_worker_live` exactly false) also refuses, with and without `--force`, and says that the daemon was not stopped and why. The source audit of 1.3 found that this answer does not attest the absence of native protected runs; the lead and the security reader confirmed the refusal. The admin-stop fallback of 3.2 is separate and keeps its own handoff guard.
 - **D8 Archives.** `tar` is exact-pinned in `crates/gmaint` only (D125), at the newest release that is two weeks old when leaf 1.1 starts. `crates/gcore/src/tar.rs` only reads and stays as it is.
 - **D9 Accepted differences.** A difference from a REC-CLI golden is replayed against a fixture copy that names its reason (D84). The parity entries go into the activation commit, never into a leaf. D11's wider admission is one such difference, and a deliberate one.
 - **D10 Test safety.** No leaf touches the real `~/.gobby`, a real launchd or systemd unit, production containers or the live hub. Tests use a temporary home, a fake `docker`, `launchctl`, `systemctl` or `tailscale` on PATH, and the isolated test hub.
@@ -129,6 +129,16 @@ Targets:
 - `crates/gclient/src/command/pack.rs`
 - `crates/gclient/src/command/config.rs`
 - `crates/gclient/src/command/lease.rs`
+- `crates/gclient/src/command/operator.rs::*` — scope-reason: the transport split that the probe needs
+- `crates/gclient/src/command/operator/probe.rs`
+- `crates/gclient/src/command/rollback.rs::*` — scope-reason: the visibility of one function that the dispatcher shares
+- `crates/gcore/Cargo.toml::*` — scope-reason: `num-bigint`, for the PID record of 1.2
+- `crates/gclient/tests/suite.rs::*` — scope-reason: registers the test files of all leaves
+- `crates/gdaemon/tests/suite.rs::*` — scope-reason: registers the test files of all leaves
+- `crates/gcore/tests/suite.rs::*` — scope-reason: registers the test files of all leaves
+- `crates/gmaint/tests/suite.rs`
+
+Every later leaf's own test file is created here with one comment line and registered in its suite. That leaf still owns the file.
 
 **Granularity:** every slot file holds only its module comment and, where a dispatcher calls it, one function that refuses. They land together because each belongs to one of four registries, and one owner for the registries is what lets the later leaves run in parallel.
 
@@ -136,7 +146,7 @@ Targets:
 
 - `crates/gclient/src/command.rs::dispatch` sends every first argument without a leading dash to the workspace verbs. `rollback`, `rules`, `cron` and the other ported operator verbs are declared as modules and have no caller outside tests. Record entry at `docs/port/record.md` line 9390 says that V1A's dispatcher has yet to land; this leaf lands it.
 - New `operator_dispatch.rs`: a table from the first word to a verb function that returns `OperatorOutput`. It holds this chunk's verbs and also the operator verbs already in the tree, and prints Click's unknown-command error for any other word. It runs only when the program's file name is `gobby` (D4). An unfilled slot answers exit 1 with "not ported", as `rollback.rs::not_ported` does.
-- New `gdaemon_exec.rs`: resolves gdaemon from `<gobby_home>/bin` and then PATH (`src/gobby/utils/native_bin.py`, lines 54 to 60), runs it with inherited stdio, and maps a missing binary to exit 3. The child gets no secret in its arguments.
+- New `gdaemon_exec.rs`: resolves gdaemon from the managed binary directory of the promotions (`GOBBY_NATIVE_BIN_DIR`, else `~/.gobby/bin`) and then PATH, whose relative entries it skips (`src/gobby/utils/native_bin.py`, lines 54 to 60), runs it with inherited stdio, and maps a missing binary to exit 3. The child gets no secret in its arguments.
 - gdaemon subcommands registered here, hidden from help: `handoff-guard`, `start-proof`, `status-read`, `postgres-admin`, `managed-services`, `postgres-backup`, `datastores`, `hub-backup`, `pack`, `unpack`. `main` strips `INHERITED_IDENTITY` before any subcommand runs; keep that order. That list holds the agent API token, which is one of the four spawn markers, so `main` records first whether the token was present, as a boolean and never as its value, and passes it to the subcommand's admission (D11).
 - `crates/gmaint` is workspace-private like `crates/gprojects/Cargo.toml` (`publish = false`, inherited version). Add `tar` here at its exact pin (D8).
 - Checks: `cargo nextest run -p gobby-client operator_dispatch`, `cargo nextest run -p gobby-daemon --test oneshot_contract`, Clippy, formatting, the Windows compile legs.
@@ -145,7 +155,7 @@ Targets:
 
 - 1.1.1 - Under the name `gclient`, every word behaves as before, `status` included. test: `crates/gclient/tests/operator_dispatch.rs::the_client_name_keeps_the_workspace_verbs`.
 - 1.1.2 - Under the name `gobby`, a ported verb runs and an unknown word prints Click's usage error with exit 2. test: `crates/gclient/tests/operator_dispatch.rs::the_gobby_name_reads_operator_verbs`.
-- 1.1.3 - gdaemon resolves from the home first and then PATH, and a missing one exits 3. test: `crates/gclient/tests/operator_dispatch.rs::a_missing_gdaemon_exits_three`.
+- 1.1.3 - gdaemon resolves from the managed binary directory first and then PATH, and a missing one exits 3. test: `crates/gclient/tests/operator_dispatch.rs::a_missing_gdaemon_exits_three`.
 - 1.1.4 - Each new subcommand is absent from help, opens no database while unfilled, and exits nonzero. test: `crates/gdaemon/tests/oneshot_contract.rs::unfilled_subcommands_refuse_without_a_hub`.
 - 1.1.5 - A caller that carries only the agent token still reaches a subcommand as a spawned caller, and the token's value is in no output and no child. test: `crates/gdaemon/tests/oneshot_contract.rs::the_agent_token_marks_a_spawned_caller`.
 
@@ -192,7 +202,7 @@ Targets:
 **Research context:**
 
 - `src/gobby/releases/activation.py`: `agent_activation_refusal` refuses stop, start, restart, cutover, hold clear and restore for a spawned seat, and for an unmarked caller with no readable operator credential. `spawned_restart_refusal` lets the daemon route decide a seat's restart. No native counterpart exists. The credential path comes from the account's passwd home, not from HOME; `crates/gcore/src/files_home.rs::named_account_home` shows that read.
-- `src/gobby/cli/_daemon_protected_runs.py`: `clear_protected_runs` with `--force` and `--wait` (600 seconds at most), `describe_protected_run`, the 3 second request limit, and the one readable 503 of a generation that never opened. D7 changes only the refusal on other answers.
+- `src/gobby/cli/_daemon_protected_runs.py`: `clear_protected_runs` with `--force` and `--wait` (600 seconds at most), `describe_protected_run`, the 3 second request limit, and the one readable 503 of a generation that never opened. D7 is stricter than Python on that 503 and on `--force` with an unknown answer.
 - `src/gobby/cli/utils_shutdown.py::stop_daemon` never asks the activation refusal, so with a service installed a seat could stop the daemon through `hub-backup`, `pack` or `unpack` (open debt at `docs/port/record.md`, line 7529). Every native caller that stops the daemon calls this admission first.
 - Python tests to replay: `tests/releases/test_activation_guard.py`, `tests/releases/test_activation_cleared_environment.py`, `tests/cli/test_daemon_protected_runs.py`. Security read required.
 
@@ -200,7 +210,7 @@ Targets:
 
 - 1.3.1 - Each operation gives Python's refusal text for a marked seat, and for an unmarked caller without the credential. test: `crates/gcore/src/activation/tests.rs::refusals_match_python`.
 - 1.3.2 - A cleared environment does not pass a seat as the operator. test: `crates/gcore/src/activation/tests.rs::a_cleared_environment_still_refuses`.
-- 1.3.3 - A 401, a 500, a malformed 200 and a timeout from a running daemon refuse the stop; no listener passes. test: `crates/gclient/src/command/protected_runs/tests.rs::only_an_empty_list_admits_a_running_daemon`.
+- 1.3.3 - A 401, a 500, a malformed 200, a 503 and a timeout from a running daemon refuse the stop, with and without `--force`; no listener passes. test: `crates/gclient/src/command/protected_runs/tests.rs::only_an_empty_list_admits_a_running_daemon`.
 - 1.3.4 - `--wait` admits when the run ends and refuses at its limit, and `--force` names the interrupted runs. test: `crates/gclient/src/command/protected_runs/tests.rs::wait_and_force_match_python`.
 
 ### 1.4 Dependency contracts and the distribution read (depends: 1.1)
@@ -221,6 +231,7 @@ Targets:
 - Port `src/gobby/utils/dependency_requirements.py`: `collect_dependency_report`, `required_dependency_errors`, git, Node.js, docker compose, SRT, OCR and Impeccable. The Impeccable inspection is in `src/gobby/cli/install_setup_impeccable.py`, lines 385 to 398. V1B's install preflight and provisioning reuse this module.
 - The pins already sit in `crates/gcore/src/version_pins.rs` (`IMPECCABLE_RELEASE`, `IMPECCABLE_NODE_MIN_VERSION`, `OCR_PACKAGE`, `OCR_VERSION`, the OCR digests).
 - `include_ocr` is set by status only, and start passes `include_srt` false. The OCR check compares package, version and file digests and never runs the tool.
+- SRT: the only verifier stays in gdaemon (`crates/gdaemon/src/nodes/agents/sandbox/verify.rs`). The report takes its result from the caller as an optional typed status; none leaves the row out. `status-read` (2.3) supplies it and status renders it.
 - Python's own runtime row and refusal are not ported. Native Windows keeps the unsupported text.
 - `is_homebrew_distribution` (`src/gobby/install/distribution.py`, line 44) goes into `crates/gcore/src/distribution.rs`.
 - Python tests to replay: `tests/utils/test_dependency_requirements.py`, `tests/utils/test_ocr_dependency_status.py`.
@@ -325,6 +336,7 @@ Targets:
 **Research context:**
 
 - Read-only. It prints one JSON object with a section per read, and each section carries its own error, so that one failure does not hide the rest: schema heads, git hook drift (`src/gobby/utils/deps.py::get_git_hook_drift`), configured embedding provider and configuration mismatches (`get_configured_embedding_provider`, `check_config_mismatches`), PostgreSQL status (`src/gobby/cli/installers/postgres.py::_postgres_status_from_database`), Qdrant and FalkorDB status (`src/gobby/cli/services.py`), and the recorded UI and MCP exposures for start.
+- One more section holds the SRT status, from `verify_srt_installation`, as the typed dependency status of 1.4. It holds no credential and is filled without a hub.
 - It prints no DSN, password or key. The PostgreSQL section carries host and database only. A section's error is a fixed class (D13). Security read required.
 - Callers: status, `postgres status`, `qdrant status`, start's exposure step.
 - Python tests to replay: `tests/cli/test_services.py`, `tests/cli/test_falkordb_services.py`, `tests/cli/test_postgres_cli.py`.
@@ -336,6 +348,7 @@ Targets:
 - 2.3.3 - The output holds no credential from the bootstrap or the secret store. test: `crates/gdaemon/tests/oneshot_status_read.rs::no_credential_is_printed`.
 - 2.3.4 - The run writes nothing to the hub. test: `crates/gdaemon/tests/oneshot_status_read.rs::the_read_changes_no_row`.
 - 2.3.5 - A failed pool and a PostgreSQL error with a DETAIL line each print their class only. test: `crates/gdaemon/tests/oneshot_status_read.rs::errors_are_fixed_classes`.
+- 2.3.6 - With an unreachable hub, the SRT section is still filled. test: `crates/gdaemon/tests/oneshot_status_read.rs::srt_needs_no_hub`.
 
 ### 2.4 PostgreSQL administration: repair, scoped roles, force-revoke and schema apply (depends: 1.3)
 `kind: deliverable`
