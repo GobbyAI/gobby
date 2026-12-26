@@ -11,18 +11,15 @@
 //! error text, a prompt or a tool argument.
 
 mod completions;
+pub mod events;
+pub mod exec;
 mod reads;
 mod tools;
 mod wait;
+pub mod webhooks;
 
 #[cfg(test)]
 mod adapter_tests;
-#[cfg(test)]
-mod events;
-#[cfg(test)]
-mod exec;
-#[cfg(test)]
-mod webhooks;
 
 pub use completions::ExecutionCompletions;
 pub use reads::CompletionReads;
