@@ -1,6 +1,6 @@
-use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
+use std::{env, fs, time::Duration};
 
 use serde_json::{Value, json};
 
@@ -119,4 +119,59 @@ async fn symlink_target_inside_the_workspace_can_receive_proceed_once() {
         Some("proceed_once")
     );
     assert_eq!(fixture.gates().len(), 1, "inside target must reach policy");
+}
+
+#[tokio::test]
+async fn default_chat_hosts_refuses_before_starting_a_droid_child() {
+    const ISOLATED: &str = "GOBBY_TEST_DROID_DORMANCY_CHILD";
+    const FAKE_CHILD: &str = "GOBBY_TEST_FAKE_CHILD";
+    if env::var_os(ISOLATED).is_some() {
+        let fixture = Fixture::new("launch 1\nexit 88\n", ChatMode::Bypass);
+        let prepared = fixture.prepare_default("droid-dormant").await;
+        assert!(
+            prepared.is_err(),
+            "default Droid transport must refuse prepare"
+        );
+        assert!(
+            fixture.record(1).is_none(),
+            "default Droid host spawned a child"
+        );
+        return;
+    }
+
+    // The normal host factory must never find the installed provider in this test.
+    let isolated = tempfile::tempdir().expect("isolated executable directory");
+    let droid = isolated.path().join("droid");
+    fs::copy(
+        env::var_os(FAKE_CHILD).expect("fake-child harness binary"),
+        &droid,
+    )
+    .expect("stage fake Droid executable");
+    let (_, test_name) = concat!(
+        module_path!(),
+        "::default_chat_hosts_refuses_before_starting_a_droid_child"
+    )
+    .split_once("::")
+    .expect("libtest name without crate prefix");
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(env::current_exe().expect("libtest executable"))
+            .args(["--exact", test_name])
+            .env_clear()
+            .env("PATH", isolated.path())
+            .env("HOME", isolated.path())
+            .env(ISOLATED, "1")
+            .env(FAKE_CHILD, &droid)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("isolated dormancy check must finish")
+    .expect("run isolated libtest check");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "isolated dormancy check did not pass: {stdout}\n{stderr}"
+    );
 }

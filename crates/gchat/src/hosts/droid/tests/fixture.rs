@@ -208,6 +208,21 @@ impl Fixture {
     }
 
     pub(super) async fn prepare(&self, request_id: &str) -> Result<(TurnSession, bool), String> {
+        Self::prepare_on(&self.hosts, request_id).await
+    }
+
+    pub(super) async fn prepare_default(
+        &self,
+        request_id: &str,
+    ) -> Result<(TurnSession, bool), String> {
+        let hosts = ChatHosts::new(self.ports.clone());
+        Self::prepare_on(&hosts, request_id).await
+    }
+
+    async fn prepare_on(
+        hosts: &ChatHosts,
+        request_id: &str,
+    ) -> Result<(TurnSession, bool), String> {
         let request = TurnRequest {
             target: target(),
             request_id: request_id.into(),
@@ -220,7 +235,7 @@ impl Fixture {
             live_config: None,
             injected_context: None,
         };
-        tokio::time::timeout(WAIT, self.hosts.prepare_with_host_status(&request))
+        tokio::time::timeout(WAIT, hosts.prepare_with_host_status(&request))
             .await
             .expect("Droid prepare must finish")
     }
