@@ -15,12 +15,17 @@ use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
+
+#[path = "mcp_spawn_lifecycle.rs"]
+mod lifecycle;
+
+use lifecycle::{Pause, TestSpawnBinding};
 
 const CALLER: &str = "92000000-0000-4000-8000-000000000001";
 const PARENT: &str = "92000000-0000-4000-8000-000000000002";
@@ -30,6 +35,7 @@ const NODE: &str = "95000000-0000-4000-8000-000000000002";
 const USER: &str = "94000000-0000-4000-8000-000000000001";
 const TASK: &str = "93000000-0000-4000-8000-000000000001";
 const DEPLOYMENT: &str = "9700000000000001";
+const FIXTURE_PROMPT: &str = "Synthetic prompt.";
 const REFUSAL: &str =
     include_str!("../../../tests/contracts/v3/agents_mcp_ag1_spawn_agent_refused.json");
 const LOCAL: &str =
@@ -39,31 +45,60 @@ const LOCAL: &str =
 struct FakeIo {
     hub: AtomicUsize,
     node: AtomicUsize,
+    hub_refuses: bool,
+    node_offline: bool,
     lose_node_reply: bool,
     dead_after_launch: bool,
+    uncertain_after_launch: bool,
     health_checks: AtomicUsize,
+    absent_run: Option<Uuid>,
+    absence_checks: AtomicUsize,
+    launch_pause: Option<Arc<Pause>>,
+    health_pause: Option<Arc<Pause>>,
+    inserted_user_content_in_argv: AtomicBool,
 }
 
 impl SpawnIo for FakeIo {
     fn node_connected(&self, machine: Uuid) -> bool {
-        machine.to_string() == NODE
+        machine.to_string() == NODE && !self.node_offline
     }
 
     fn launch<'a>(&'a self, launch: AdmittedLaunch<'a>, _: Instant) -> BoxFut<'a, LaunchReceipt> {
         Box::pin(async move {
             let identity = launch.identity;
+            if let Some(pause) = &self.launch_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
             let outcome = match launch.route {
-                LaunchRoute::Hub(_) => {
+                LaunchRoute::Hub(request) => {
+                    let carries_user_content = request.argv.iter().any(|arg| {
+                        arg.contains(FIXTURE_PROMPT)
+                            || request.env.iter().any(|(key, value)| {
+                                (key.ends_with("_TOKEN") || key.ends_with("_API_KEY"))
+                                    && !value.is_empty()
+                                    && arg.contains(value)
+                            })
+                    });
+                    self.inserted_user_content_in_argv
+                        .fetch_or(carries_user_content, Ordering::SeqCst);
                     self.hub.fetch_add(1, Ordering::SeqCst);
                     LaunchOutcome::HubReply(Box::new(HubLaunchReply {
-                        success: true,
-                        status: "running".into(),
+                        success: !self.hub_refuses,
+                        status: if self.hub_refuses {
+                            "failed"
+                        } else {
+                            "running"
+                        }
+                        .into(),
                         run_id: identity.run_id.to_string(),
                         child_session_id: Some(identity.child_session_id.to_string()),
                         terminal_id: identity.terminal_id.map(|id| id.to_string()),
-                        pid: Some(12345),
+                        pid: (!self.hub_refuses).then_some(12345),
                         backend: Some("native".into()),
-                        error: None,
+                        error: self
+                            .hub_refuses
+                            .then(|| format!("Synthetic refusal: {FIXTURE_PROMPT}")),
                         error_detail: None,
                         message: None,
                         codex_session_id: None,
@@ -81,14 +116,31 @@ impl SpawnIo for FakeIo {
                     }
                 }
             };
+            if let Some(pause) = &self.launch_pause {
+                pause.returned.notify_one();
+            }
             LaunchReceipt { identity, outcome }
         })
     }
 
-    fn health(&self, _: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
+    fn health(&self, run: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
         Box::pin(async move {
+            if self.absent_run == Some(run) {
+                self.absence_checks.fetch_add(1, Ordering::SeqCst);
+                return TerminalHealth::Dead { snapshot: None };
+            }
             let check = self.health_checks.fetch_add(1, Ordering::SeqCst);
-            if self.dead_after_launch && check > 0 {
+            if check == 0 {
+                return TerminalHealth::Live;
+            }
+            if let Some(pause) = &self.health_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+                pause.returned.notify_one();
+            }
+            if self.uncertain_after_launch {
+                TerminalHealth::Uncertain
+            } else if self.dead_after_launch {
                 TerminalHealth::Dead {
                     snapshot: Some(format!(
                         "{}\npassword=spawn-fixture-secret\nprovider exited",
@@ -218,6 +270,24 @@ fn spawn_agent_does_not_redispatch_or_compensate_a_remote_launch_in_doubt() -> R
             args["task_id"] = json!(TASK);
             let first = call(registry, PARENT, args.clone()).await?;
             let run = read_id(&first, "run_id");
+            let terminal = read_id(&first, "terminal_id");
+            assert_eq!(
+                first,
+                json!({
+                    "success": false,
+                    "error_code": "spawn_in_doubt",
+                    "error": "node_reply_lost",
+                    "stage": null,
+                    "run_id": run,
+                    "terminal_id": terminal
+                })
+            );
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while io.node.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
             assert_eq!(call(registry, PARENT, args).await?["success"], false);
             let row = pool
                 .get()
@@ -231,7 +301,7 @@ fn spawn_agent_does_not_redispatch_or_compensate_a_remote_launch_in_doubt() -> R
                 .await?;
             assert_eq!(row.get::<_, Uuid>(0).to_string(), NODE);
             assert_eq!(row.get::<_, String>(1), "pending");
-            assert!(!row.get::<_, Uuid>(2).is_nil());
+            assert_eq!(row.get::<_, Uuid>(2), terminal);
             assert_ne!(row.get::<_, String>(3), "exited");
             assert_eq!(row.get::<_, Uuid>(4), run);
             assert_eq!(io.node.load(Ordering::SeqCst), 1);
@@ -252,7 +322,7 @@ fn spawn_agent_health_fails_a_dead_attempt_with_a_bounded_redacted_tail() -> Res
             let answer = call(registry, PARENT, spawn_arguments()).await?;
             assert_eq!(answer["success"], true);
             let run = read_id(&answer, "run_id");
-            wait_for_status(pool, run, "failed").await?;
+            wait_for_status(pool, run, "error").await?;
             let row = pool
                 .get()
                 .await?
@@ -327,6 +397,15 @@ fn fixture(
     io: FakeIo,
     test: impl AsyncFnOnce(&Pool, &ToolRegistry, &FakeIo) -> Result<()>,
 ) -> Result<()> {
+    fixture_with_binding(io, async |pool, registry, io, _| {
+        test(pool, registry, io).await
+    })
+}
+
+fn fixture_with_binding(
+    io: FakeIo,
+    test: impl AsyncFnOnce(&Arc<Pool>, &ToolRegistry, &FakeIo, &TestSpawnBinding) -> Result<()>,
+) -> Result<()> {
     let url = database_url_for_tests().expect("isolated hub URL");
     let guard =
         check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None).expect("isolated hub");
@@ -352,19 +431,25 @@ fn fixture(
             store_epoch(&pool, 1).await?;
             pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
             let io = Arc::new(io);
+            let (binding, receiver) = tokio::sync::watch::channel(Some(test_host(&pool, &io)?));
             let mut services = Extensions::new();
-            services.insert(SpawnHost::new(
-                Arc::clone(&pool),
-                MACHINE.parse()?,
-                io.clone(),
-                Duration::from_millis(50),
-            )?);
+            services.insert(receiver);
             let registry = registry(&pool, &mut services)?;
-            test(&pool, &registry, &io).await
+            test(&pool, &registry, &io, &binding).await
         });
     drop(pool);
     database.teardown().expect("drop spawn fixture");
     result
+}
+
+fn test_host(pool: &Arc<Pool>, io: &Arc<FakeIo>) -> Result<Arc<SpawnHost>> {
+    let host = SpawnHost::new(
+        Arc::clone(pool),
+        MACHINE.parse()?,
+        io.clone(),
+        Duration::from_millis(50),
+    )?;
+    Ok(Arc::new(host))
 }
 
 fn registry(pool: &Arc<Pool>, services: &mut Extensions) -> Result<ToolRegistry> {
@@ -396,7 +481,7 @@ fn context(session: &str) -> ToolContext {
 fn spawn_arguments() -> Value {
     json!({
         "agent": "synthetic-open-recipient",
-        "prompt": "Synthetic prompt.",
+        "prompt": FIXTURE_PROMPT,
         "parent_session_id": PARENT,
         "provider": "claude"
     })
@@ -408,7 +493,8 @@ async fn seed(pool: &Pool, path: &str) -> Result<()> {
         "name": "synthetic-open-recipient",
         "surfaces": ["spawn"],
         "prompts": {"agent": "Synthetic caller."},
-        "spawnable_agents": ["synthetic-allowed-child"]
+        "spawnable_agents": ["synthetic-allowed-child"],
+        "workflows": {"rule_selectors": {}}
     });
     client.execute(
         "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)

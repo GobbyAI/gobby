@@ -1,0 +1,626 @@
+//! Spawn fences, cancellation, and definitive cleanup.
+
+use std::sync::atomic::Ordering;
+
+use tokio::sync::{Notify, watch};
+
+use super::*;
+
+const OTHER_USER: &str = "94000000-0000-4000-8000-000000000002";
+
+#[derive(Default)]
+pub(super) struct Pause {
+    pub(super) entered: Notify,
+    pub(super) release: Notify,
+    pub(super) returned: Notify,
+}
+
+async fn notified(notify: &Notify) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), notify.notified()).await?;
+    Ok(())
+}
+
+async fn refused(capture: &gobby_core::postgres_pool::FenceCapture) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !capture.refused() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn a_stale_host_does_not_dispatch_an_admitted_background_launch() -> Result<()> {
+    fixture_with_binding(FakeIo::default(), async |pool, registry, io, binding| {
+        let mut args = spawn_arguments();
+        args["task_id"] = json!(TASK);
+        let capture = pool.capture_fence();
+        let answer = capture
+            .clone()
+            .scope(call(registry, PARENT, args.clone()))
+            .await?;
+        assert_eq!(answer["status"], "starting");
+        let run = read_id(&answer, "run_id");
+        let old_child = read_id(&answer, "child_session_id");
+        // The fixture runs on one thread. The starting reply follows enqueueing
+        // without yielding, so the fence can be revoked before dispatch is polled.
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        binding.send_replace(None);
+        pool.revoke_fence();
+        store_epoch(pool, 2).await?;
+        pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+        refused(&capture).await?;
+        assert_eq!(run_status(pool, run).await?, "pending");
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        assert_eq!(receipt_count(pool, run).await?, 0);
+        assert_eq!(task_owner(pool).await?.to_string(), PARENT);
+
+        // The successor lease owns settlement after authoritative host absence.
+        let new_io = Arc::new(FakeIo {
+            absent_run: Some(run),
+            ..FakeIo::default()
+        });
+        binding.send_replace(Some(test_host(pool, &new_io)?));
+        let retry = call(registry, PARENT, args).await?;
+        assert_eq!(retry["success"], true);
+        let new_run = read_id(&retry, "run_id");
+        assert_ne!(new_run, run);
+        wait_for_status(pool, new_run, "running").await?;
+        assert_eq!(new_io.absence_checks.load(Ordering::SeqCst), 1);
+        assert_eq!(new_io.hub.load(Ordering::SeqCst), 1);
+        assert_eq!(run_status(pool, run).await?, "cancelled");
+        let old_mutex = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM task_dispatch_mutex WHERE run_id = $1)",
+                &[&run],
+            )
+            .await?;
+        assert!(!old_mutex.get::<_, bool>(0));
+        assert_eq!(task_owner(pool).await?, read_id(&retry, "child_session_id"));
+        assert_ne!(task_owner(pool).await?, old_child);
+        assert_eq!(receipt_count(pool, run).await?, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn removing_and_replacing_the_spawn_host_cannot_reauthorize_old_health_work() -> Result<()> {
+    let health = Arc::new(Pause::default());
+    fixture_with_binding(
+        FakeIo {
+            dead_after_launch: true,
+            health_pause: Some(Arc::clone(&health)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, io, binding| {
+            let capture = pool.capture_fence();
+            let answer = capture
+                .clone()
+                .scope(call(registry, PARENT, spawn_arguments()))
+                .await?;
+            assert_eq!(answer["success"], true);
+            let run = read_id(&answer, "run_id");
+            notified(&health.entered).await?;
+            assert_eq!(run_status(pool, run).await?, "running");
+
+            binding.send_replace(None);
+            pool.revoke_fence();
+            let answer = registry
+                .call(
+                    "gobby-agents",
+                    "spawn_agent",
+                    context(PARENT),
+                    spawn_arguments(),
+                )
+                .await;
+            assert!(
+                matches!(answer, Err(ToolError::Failed { code, .. }) if code == "native_spawn_unavailable")
+            );
+            store_epoch(pool, 2).await?;
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            let new_io = Arc::new(FakeIo::default());
+            binding.send_replace(Some(test_host(pool, &new_io)?));
+            let new_answer = call(registry, PARENT, spawn_arguments()).await?;
+            assert_eq!(new_answer["success"], true);
+            let new_run = read_id(&new_answer, "run_id");
+            wait_for_status(pool, new_run, "running").await?;
+
+            health.release.notify_one();
+            notified(&health.returned).await?;
+            refused(&capture).await?;
+            assert_eq!(run_status(pool, run).await?, "running");
+            assert_eq!(io.health_checks.load(Ordering::SeqCst), 2);
+            assert_eq!(new_io.hub.load(Ordering::SeqCst), 1);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn accepted_remote_launch_replays_the_recorded_pending_result() -> Result<()> {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/agents_launch/cases/remote_spawn.json"
+    ))?;
+    let expected = recorded["cases"]
+        .as_array()
+        .expect("remote spawn cases")
+        .iter()
+        .find(|case| case["id"] == "remote-spawn-routes-one-frame")
+        .expect("remote accepted case")["expect"]["result"]
+        .clone();
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let mut args = spawn_arguments();
+        args["machine"] = json!(NODE);
+        let answer = call(registry, PARENT, args).await?;
+        let mut expected = expected;
+        for field in ["run_id", "child_session_id", "terminal_id"] {
+            expected[field] = json!(read_id(&answer, field));
+        }
+        assert_eq!(answer, expected);
+        let run = read_id(&answer, "run_id");
+        assert_eq!(run_status(pool, run).await?, "pending");
+        assert_eq!(io.node.load(Ordering::SeqCst), 1);
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn expired_local_resume_reuses_the_recorded_child_session() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let client = pool.get().await?;
+        client
+            .execute(
+                "UPDATE sessions SET status = 'expired', workspace_path = p.root_path
+             FROM project_checkouts p WHERE sessions.id = $1::text::uuid
+             AND p.machine_id = sessions.machine_id AND p.project_id = sessions.project_id",
+                &[&CALLER],
+            )
+            .await?;
+        client.execute(
+            "UPDATE agent_runs SET status = 'cancelled' WHERE child_session_id = $1::text::uuid",
+            &[&CALLER],
+        ).await?;
+        drop(client);
+
+        let mut args = spawn_arguments();
+        args["resume_session_id"] = json!(CALLER);
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], true);
+        assert_eq!(answer["child_session_id"], CALLER);
+        let run = read_id(&answer, "run_id");
+        wait_for_status(pool, run, "running").await?;
+        let row = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT agent_run_id, external_id FROM sessions WHERE id = $1::text::uuid",
+                &[&CALLER],
+            )
+            .await?;
+        assert_eq!(row.get::<_, Uuid>(0), run);
+        assert_eq!(row.get::<_, String>(1), "spawn-caller");
+        assert_eq!(io.hub.load(Ordering::SeqCst), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn external_write_grant_requires_absolute_paths_and_records_the_asserting_root() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let before = launch_rows(pool).await?;
+        let mut args = spawn_arguments();
+        args["write_paths_reason"] = json!("Synthetic fixture output");
+        args["extra_write_paths"] = json!(["relative/outside"]);
+        let refusal = call(registry, PARENT, args.clone()).await?;
+        assert_eq!(refusal["success"], false);
+        assert!(
+            refusal["error"]
+                .as_str()
+                .expect("path refusal")
+                .contains("absolute")
+        );
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+
+        let output = tempfile::tempdir()?;
+        let root = output.path().canonicalize()?;
+        let root = root.to_str().expect("fixture path");
+        args["extra_write_paths"] = json!([root]);
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], true);
+        let grant = &answer["external_write_grant"];
+        assert_eq!(grant["asserting_session_id"], PARENT);
+        assert_eq!(grant["canonical_roots"], json!([root]));
+        assert_eq!(grant["reason"], "Synthetic fixture output");
+        let run = read_id(&answer, "run_id");
+        wait_for_status(pool, run, "running").await?;
+        let row = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT resume_metadata_json->'external_write_grant' FROM agent_runs WHERE id = $1",
+                &[&run],
+            )
+            .await?;
+        assert_eq!(row.get::<_, Value>(0), *grant);
+        Ok(())
+    })
+}
+
+#[test]
+fn hub_refusal_settles_the_attempt_and_keeps_the_parent_claim() -> Result<()> {
+    fixture(
+        FakeIo {
+            hub_refuses: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["task_id"] = json!(TASK);
+            let answer = call(registry, PARENT, args).await?;
+            let run = read_id(&answer, "run_id");
+            wait_for_status(pool, run, "error").await?;
+            let row = pool.get().await?.query_one(
+                "SELECT r.error, t.claimed_by_session_id,
+                        EXISTS(SELECT 1 FROM task_dispatch_mutex WHERE run_id = r.id),
+                        EXISTS(SELECT 1 FROM terminals WHERE agent_run_id = r.id AND state <> 'exited')
+                 FROM agent_runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1",
+                &[&run],
+            ).await?;
+            let error: String = row.get(0);
+            assert!(!error.contains("Synthetic prompt."));
+            assert_eq!(row.get::<_, Uuid>(1).to_string(), PARENT);
+            assert!(!row.get::<_, bool>(2));
+            assert!(!row.get::<_, bool>(3));
+            assert_eq!(receipt_count(pool, run).await?, 0);
+            assert_eq!(io.hub.load(Ordering::SeqCst), 1);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn dropping_the_caller_after_admission_still_settles_the_remote_attempt() -> Result<()> {
+    let launch = Arc::new(Pause::default());
+    fixture(
+        FakeIo {
+            launch_pause: Some(Arc::clone(&launch)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["machine"] = json!(NODE);
+            args["task_id"] = json!(TASK);
+            {
+                let mut pending = Box::pin(call(registry, PARENT, args));
+                tokio::select! {
+                    reached = notified(&launch.entered) => reached?,
+                    _ = &mut pending => anyhow::bail!("response before host admission"),
+                }
+            }
+
+            launch.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let row = pool.get().await?.query_one(
+                        "SELECT r.status,
+                                EXISTS(SELECT 1 FROM terminals WHERE agent_run_id = r.id AND state <> 'exited'),
+                                EXISTS(SELECT 1 FROM task_dispatch_mutex WHERE run_id = r.id)
+                         FROM agent_runs r WHERE r.task_id = $1::text::uuid AND r.machine_id = $2::text::uuid",
+                        &[&TASK, &NODE],
+                    ).await?;
+                    let status: String = row.get(0);
+                    let terminal_held: bool = row.get(1);
+                    let lease_held: bool = row.get(2);
+                    match (status.as_str(), io.node.load(Ordering::SeqCst)) {
+                        ("pending", 1) => {
+                            assert!(terminal_held && lease_held);
+                            break;
+                        }
+                        ("cancelled" | "error", 0) => {
+                            assert!(!terminal_held && !lease_held);
+                            break;
+                        }
+                        _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await??;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn offline_node_and_depth_refusals_leave_rows_intact() -> Result<()> {
+    fixture(
+        FakeIo {
+            node_offline: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let before = launch_rows(pool).await?;
+            let mut args = spawn_arguments();
+            args["machine"] = json!(NODE);
+            let answer = call(registry, PARENT, args).await?;
+            assert_eq!(answer["success"], false);
+            assert_eq!(answer["error_code"], "node_offline");
+            assert_eq!(launch_rows(pool).await?, before);
+
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE sessions SET agent_depth = 5 WHERE id = $1::text::uuid",
+                    &[&CALLER],
+                )
+                .await?;
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE agent_definitions SET definition_json = jsonb_set(
+                     definition_json, '{spawnable_agents}', '[\"synthetic-open-recipient\"]'::jsonb
+                 ) WHERE name = 'synthetic-open-recipient'",
+                    &[],
+                )
+                .await?;
+            let mut args = spawn_arguments();
+            args["parent_session_id"] = json!(CALLER);
+            let answer = call(registry, PARENT, args).await?;
+            assert_eq!(answer["success"], false);
+            let error = answer["error"].as_str().expect("depth refusal");
+            assert!(error.contains("depth") && error.contains('5'));
+            assert_eq!(launch_rows(pool).await?, before);
+            let mut shallow_parent = spawn_arguments();
+            shallow_parent["parent_session_id"] = json!(PARENT);
+            let answer = call(registry, CALLER, shallow_parent).await?;
+            assert_eq!(answer["success"], false);
+            let error = answer["error"]
+                .as_str()
+                .expect("depth refusal for the authenticated caller");
+            assert!(error.contains("depth") && error.contains('5'));
+            assert_eq!(launch_rows(pool).await?, before);
+            assert_eq!(
+                io.hub.load(Ordering::SeqCst) + io.node.load(Ordering::SeqCst),
+                0
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn missing_verified_caller_and_foreign_node_cannot_prepare_a_spawn() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let before = launch_rows(pool).await?;
+        let mut unverified = context(PARENT);
+        unverified.caller = None;
+        let answer = registry
+            .call("gobby-agents", "spawn_agent", unverified, spawn_arguments())
+            .await;
+        assert_authority_refusal(answer, &["caller", "identity", "auth"])?;
+        assert_eq!(launch_rows(pool).await?, before);
+
+        seed_foreign_machine_owner(pool).await?;
+        let mut args = spawn_arguments();
+        args["machine"] = json!(NODE);
+        let answer = registry
+            .call("gobby-agents", "spawn_agent", context(PARENT), args)
+            .await;
+        assert_authority_refusal(answer, &["machine", "node", "owner", "access"])?;
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(
+            io.hub.load(Ordering::SeqCst) + io.node.load(Ordering::SeqCst),
+            0
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn foreign_reporting_parent_is_refused_even_when_the_definition_allows_spawn() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        seed_foreign_machine_owner(pool).await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET machine_id = $1::text::uuid WHERE id = $2::text::uuid",
+                &[&NODE, &CALLER],
+            )
+            .await?;
+        let before = launch_rows(pool).await?;
+        let mut args = spawn_arguments();
+        args["parent_session_id"] = json!(CALLER);
+        let answer = registry
+            .call("gobby-agents", "spawn_agent", context(PARENT), args.clone())
+            .await;
+        assert_authority_refusal(answer, &["parent", "owner", "access"])?;
+        assert_eq!(launch_rows(pool).await?, before);
+
+        let api_key = ToolCaller::ApiKey {
+            user_id: USER.into(),
+        };
+        let mut key_context = context(PARENT);
+        key_context.caller = Some(api_key.clone());
+        let answer = registry
+            .call("gobby-agents", "spawn_agent", key_context.clone(), args)
+            .await;
+        assert_authority_refusal(answer, &["parent", "owner", "access"])?;
+        let mut foreign_context = context(CALLER);
+        foreign_context.caller = Some(api_key);
+        let answer = registry
+            .call(
+                "gobby-agents",
+                "spawn_agent",
+                foreign_context,
+                spawn_arguments(),
+            )
+            .await;
+        assert_authority_refusal(answer, &["session", "owner", "access"])?;
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(
+            io.hub.load(Ordering::SeqCst) + io.node.load(Ordering::SeqCst),
+            0
+        );
+
+        let answer = registry
+            .call(
+                "gobby-agents",
+                "spawn_agent",
+                key_context,
+                spawn_arguments(),
+            )
+            .await?;
+        assert_eq!(answer["success"], true);
+        wait_for_status(pool, read_id(&answer, "run_id"), "running").await?;
+        assert_eq!(io.hub.load(Ordering::SeqCst), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_same_owner_reporting_parent_is_distinct_from_the_verified_caller() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let mut args = spawn_arguments();
+        args["parent_session_id"] = json!(CALLER);
+        let before = launch_rows(pool).await?;
+        set_reporting_parent_status(pool, "expired").await?;
+        let answer = registry
+            .call("gobby-agents", "spawn_agent", context(PARENT), args.clone())
+            .await;
+        assert_authority_refusal(answer, &["not live", "expired"])?;
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        assert_eq!(io.node.load(Ordering::SeqCst), 0);
+
+        set_reporting_parent_status(pool, "active").await?;
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], true);
+        let run = read_id(&answer, "run_id");
+        wait_for_status(pool, run, "running").await?;
+        let row = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT parent_session_id, resume_metadata_json->>'caller_session_id'
+             FROM agent_runs WHERE id = $1",
+                &[&run],
+            )
+            .await?;
+        assert_eq!(row.get::<_, Uuid>(0).to_string(), CALLER);
+        assert_eq!(row.get::<_, String>(1), PARENT);
+        assert_eq!(io.hub.load(Ordering::SeqCst), 1);
+        assert!(!io.inserted_user_content_in_argv.load(Ordering::SeqCst));
+        Ok(())
+    })
+}
+
+async fn set_reporting_parent_status(pool: &Pool, status: &str) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET status = $1 WHERE id = $2::text::uuid",
+            &[&status, &CALLER],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn seed_foreign_machine_owner(pool: &Pool) -> Result<()> {
+    pool.get().await?.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash)
+           VALUES ('{OTHER_USER}', 'unrelated@example.test', 'Synthetic foreign owner', 'synthetic');
+         UPDATE machines SET owner_user_id = '{OTHER_USER}' WHERE id = '{NODE}';"
+    )).await?;
+    Ok(())
+}
+
+fn assert_authority_refusal(answer: Result<Value, ToolError>, words: &[&str]) -> Result<()> {
+    let reason = match answer {
+        Ok(answer) => {
+            assert_eq!(answer["success"], false);
+            answer["error"]
+                .as_str()
+                .expect("authority refusal")
+                .to_owned()
+        }
+        Err(ToolError::Failed { code, message }) if code != "native_spawn_unavailable" => message,
+        Err(error) => return Err(error.into()),
+    };
+    let reason = reason.to_lowercase();
+    assert!(
+        words.iter().any(|word| reason.contains(word)),
+        "the refusal must identify the authority boundary"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_uncertain_health_probe_leaves_the_run_running() -> Result<()> {
+    let health = Arc::new(Pause::default());
+    fixture(
+        FakeIo {
+            uncertain_after_launch: true,
+            health_pause: Some(Arc::clone(&health)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let answer = call(registry, PARENT, spawn_arguments()).await?;
+            let run = read_id(&answer, "run_id");
+            notified(&health.entered).await?;
+            health.release.notify_one();
+            notified(&health.returned).await?;
+            assert_eq!(io.health_checks.load(Ordering::SeqCst), 2);
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    wait_for_status(pool, run, "error"),
+                )
+                .await
+                .is_err(),
+                "an uncertain probe must leave the run unsettled"
+            );
+            assert_eq!(run_status(pool, run).await?, "running");
+            Ok(())
+        },
+    )
+}
+
+async fn run_status(pool: &Pool, run: Uuid) -> Result<String> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM agent_runs WHERE id = $1", &[&run])
+        .await?
+        .get(0))
+}
+
+async fn task_owner(pool: &Pool) -> Result<Uuid> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT claimed_by_session_id FROM tasks WHERE id = $1::text::uuid",
+            &[&TASK],
+        )
+        .await?
+        .get(0))
+}
+
+async fn receipt_count(pool: &Pool, run: Uuid) -> Result<i64> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM inter_session_messages
+         WHERE message_type = 'agent_started' AND metadata_json->>'run_id' = $1",
+            &[&run.to_string()],
+        )
+        .await?
+        .get(0))
+}
+
+pub(super) type TestSpawnBinding = watch::Sender<Option<Arc<SpawnHost>>>;
