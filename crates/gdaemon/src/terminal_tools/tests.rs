@@ -31,6 +31,8 @@ use crate::mcp::intercept::CallerSessions;
 mod bound_pane;
 #[path = "capture_scope.rs"]
 mod capture_scope;
+#[path = "tests/recipient_admission.rs"]
+mod recipient_admission;
 #[cfg(unix)]
 #[path = "replay.rs"]
 mod replay;
