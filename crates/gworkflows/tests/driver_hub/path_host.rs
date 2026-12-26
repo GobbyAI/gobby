@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
-use gobby_workflows::condition::helpers::paths::PathHost;
+use gobby_workflows::condition::helpers::paths::{PathHost, PlanConversation};
 use gobby_workflows::condition::helpers::read_path_patterns::HostEnvironment;
 use gobby_workflows::definitions::StoredRule;
 use gobby_workflows::engine::driver::{
@@ -13,7 +13,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::native_driver::CheckoutRoots;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -646,6 +646,180 @@ async fn plan_write_paths_allowed_denies_a_write_outside_the_plan_artifacts() {
         ],
     )
     .await;
+}
+
+// --- The note of an admitted plan write ---------------------------------------------------
+
+const WORKSPACE: &str = "/fixture/workspace";
+const PLAN_CHECK: &str = "plan_write_paths_allowed(tool_input, source, \
+     plan_files={'claude': ['~/.claude/plans/*.md', '~/.claude/own/{conversation}/*.md']})";
+
+fn plan_host() -> PathHost {
+    PathHost {
+        plan_provider_dirs: vec![("claude".into(), ".claude".into())],
+        plan_conversation: PlanConversation::Unchecked,
+        ..credential_host()
+    }
+}
+
+/// A rule that lets a plan write or a workspace write through and blocks every other one.
+fn plan_writes(check: &str) -> StoredRule {
+    denial(&format!(
+        "not {check} and not write_paths_within(event.data, tool_input, ['{WORKSPACE}'])"
+    ))
+}
+
+fn other(id: u128, when: &str, effect: Value) -> StoredRule {
+    rule(
+        id,
+        "fixture-other",
+        json!({"event": "before_tool", "mandatory": true, "when": when, "effects": [effect]}),
+    )
+}
+
+/// One Claude write of a terminal, or of a web chat.
+async fn plan_delivery(rules: Vec<StoredRule>, file_path: &str, web_chat: bool) -> HookResponse {
+    let reads = fixture_fact_reads(None, false);
+    let probe = Arc::new(Probe::default());
+    let driver = subject_with_store(
+        rules,
+        probe.clone(),
+        Arc::new(lifecycle(Seams::default())),
+        CheckoutStore(ProbeStore(probe)),
+    );
+    let mut hook = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data = Map::from_iter([
+        ("tool_name".to_owned(), json!("Write")),
+        (
+            "tool_input".to_owned(),
+            json!({"file_path": file_path, "content": "x", "plan_write": [file_path]}),
+        ),
+        ("plan_write".to_owned(), json!([file_path])),
+    ]);
+    if web_chat {
+        hook.metadata
+            .insert("session_type".into(), json!("web_chat"));
+    }
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut admission = Admission::default();
+    let input = DriverInput {
+        project: PassProject::Project(PROJECT),
+        ownership: Some(DeliveryOwnership {
+            reads: &reads,
+            project_path: CHECKOUT.to_owned(),
+        }),
+        ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+    };
+    driver
+        .evaluate_with_path_host(input, &plan_host(), None)
+        .await
+        .expect("complete the admitted fixture delivery")
+        .response
+}
+
+#[tokio::test]
+async fn an_admitted_plan_write_is_noted_with_its_resolved_target() {
+    let project_plan = format!("{CHECKOUT}/.gobby/plans/a.md");
+    let provider_plan = format!("{USER_HOME}/.claude/plans/a.md");
+    let workspace = format!("{WORKSPACE}/a.txt");
+    for (written, target) in [
+        (project_plan.as_str(), project_plan.as_str()),
+        (".gobby/plans/a.md", &project_plan),
+        ("~/.claude/plans/a.md", &provider_plan),
+        // The whole condition counts, so a write its other part admits is noted too.
+        (&workspace, &workspace),
+    ] {
+        let response = plan_delivery(vec![plan_writes(PLAN_CHECK)], written, true).await;
+        assert_eq!(response.decision, HookDecision::Allow, "{written}");
+        assert_eq!(
+            response.plan_write,
+            Some(vec![PathBuf::from(target)]),
+            "{written}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_clean_pass_of_a_blocking_plan_write_rule_leaves_a_note() {
+    let plan = format!("{CHECKOUT}/.gobby/plans/a.md");
+    let source = format!("{CHECKOUT}/src/main.rs");
+    let set = json!({"type": "set_variable", "variable": "plan_write", "value": [plan]});
+    let block = json!({"type": "block", "reason": "Fixture refusal"});
+    let checks = || plan_writes(PLAN_CHECK);
+    let off = |check: &str| denial(&format!("1 == 2 and not {check}"));
+    let (allow, blocked) = (HookDecision::Allow, HookDecision::Block);
+    for (case, rules, path, decision) in [
+        ("no rule", vec![], &plan, allow),
+        (
+            "another rule",
+            vec![other(921, "1 == 1", set.clone())],
+            &plan,
+            allow,
+        ),
+        ("the check never ran", vec![off(PLAN_CHECK)], &plan, allow),
+        (
+            "a rule that does not block",
+            vec![other(922, &format!("not {PLAN_CHECK}"), set.clone())],
+            &plan,
+            allow,
+        ),
+        (
+            "no list",
+            vec![plan_writes("plan_write_paths_allowed(tool_input, source)")],
+            &plan,
+            allow,
+        ),
+        (
+            "a broken list",
+            vec![plan_writes(
+                "plan_write_paths_allowed(tool_input, source, \
+                 plan_files={'claude': ['~/.claude/*']})",
+            )],
+            &plan,
+            blocked,
+        ),
+        ("a refused path", vec![checks()], &source, blocked),
+        (
+            "another rule blocks",
+            vec![checks(), other(923, "1 == 1", block.clone())],
+            &plan,
+            blocked,
+        ),
+        (
+            "another rule fails",
+            vec![
+                checks(),
+                other(924, "no_such_helper(tool_input)", set.clone()),
+            ],
+            &plan,
+            allow,
+        ),
+        (
+            "another rule failed before it",
+            vec![
+                other(925, "no_such_helper(tool_input)", set.clone()),
+                checks(),
+            ],
+            &plan,
+            allow,
+        ),
+    ] {
+        let response = plan_delivery(rules, path, true).await;
+        assert_eq!(response.decision, decision, "{case}: {:?}", response.reason);
+        assert_eq!(response.plan_write, None, "{case}");
+    }
+}
+
+/// A chat does not pass its provider's conversation id yet, so no file kept by conversation
+/// counts there. A terminal's hook never carries one.
+#[tokio::test]
+async fn a_plan_file_kept_by_conversation_counts_for_a_terminal_and_not_for_a_chat() {
+    let path = "~/.claude/own/any-conversation/plan.md";
+    for (web_chat, expected) in [(false, HookDecision::Allow), (true, HookDecision::Block)] {
+        let response = plan_delivery(vec![plan_writes(PLAN_CHECK)], path, web_chat).await;
+        assert_eq!(response.decision, expected, "web chat: {web_chat}");
+    }
 }
 
 /// A tool path naming a hub environment variable expands for the policy check only; the

@@ -62,6 +62,20 @@ pub struct PathHost {
     pub plan_provider_dirs: Vec<(String, String)>,
     /// The hub's configured OS temp root for plan-mode scratch writes.
     pub plan_temp_root: Option<PathBuf>,
+    /// Whose plan files a `{conversation}` in the rule's list names.
+    pub plan_conversation: PlanConversation,
+}
+
+/// The provider conversation that writes, from the trusted hook context.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PlanConversation {
+    /// A terminal, whose hook context does not carry the id: every conversation counts.
+    Unchecked,
+    /// The provider's own id of this conversation.
+    Own(String),
+    /// A chat that does not know its id yet: no conversation counts.
+    #[default]
+    Unknown,
 }
 
 /// Python `str.casefold`: Unicode full case folding.

@@ -639,6 +639,7 @@ def plan_write_paths_allowed(
     *,
     project_path: str | None = None,
     event_data: dict[str, Any] | None = None,
+    plan_files: object = None,
 ) -> bool:
     """Return whether every structured write target is plan-mode approved."""
     paths = get_write_file_paths(tool_input, event_data)

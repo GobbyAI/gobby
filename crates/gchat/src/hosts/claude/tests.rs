@@ -219,6 +219,9 @@ struct State {
     hold_transcript: bool,
     /// What the BeforeTool rules answer. `Null` stands for rules that failed.
     judgement: Option<Value>,
+    /// Files below the root whose write the plan write rule admits. It blocks every other
+    /// write. `None` stands for a pass without that rule.
+    admitted: Option<Vec<&'static str>>,
     /// The pinned policy, when it is enabled.
     sandbox: Option<Value>,
     sandbox_prepare: Option<SandboxPrepare>,
@@ -447,14 +450,36 @@ impl LifecyclePort for Fake {
         &'a self,
         session: &'a LifecycleSession,
         event: LifecycleEvent,
-        _data: Map<String, Value>,
+        data: Map<String, Value>,
         _deadline: Instant,
     ) -> LifecycleFuture<'a, LifecyclePass> {
         Box::pin(async move {
+            let judged = event == LifecycleEvent::BeforeTool;
+            let mut plan_write = None;
+            let admitted = self.state().admitted.clone().filter(|_| judged);
+            let written = data
+                .get("tool_input")
+                .and_then(|input| input["file_path"].as_str());
+            if let (Some(path), Some(admitted)) = (written, admitted) {
+                let named = admitted.iter().find(|name| Path::new(path).ends_with(name));
+                let Some(name) = named else {
+                    return LifecyclePass {
+                        decision: LifecycleDecision::Response(Map::from_iter([
+                            ("decision".into(), "block".into()),
+                            ("reason".into(), "not a plan file".into()),
+                        ])),
+                        prompt_delivery: None,
+                        plan_write: None,
+                    };
+                };
+                plan_write = Some(vec![self.root.canonicalize().unwrap().join(name)]);
+            }
             let (context, judgement, hold) = {
                 let mut state = self.state();
                 state.evaluated.push(event);
-                let judged = event == LifecycleEvent::BeforeTool;
+                if plan_write.is_some() && state.judgement.is_none() {
+                    state.judgement = Some(json!({"decision": "allow"}));
+                }
                 let context = state
                     .contexts
                     .iter()
@@ -482,6 +507,7 @@ impl LifecyclePort for Fake {
                 prompt_delivery: (event == LifecycleEvent::BeforeAgent).then(|| {
                     PromptDelivery::new(session.session_id, Map::new(), vec!["message".into()])
                 }),
+                plan_write,
             }
         })
     }
@@ -612,6 +638,7 @@ impl Rig {
                 hold_tools: false,
                 hold_transcript: false,
                 judgement: None,
+                admitted: None,
                 sandbox: None,
                 sandbox_prepare: None,
                 settings: None,

@@ -5,6 +5,7 @@
 //! the adapter deadline and late finalization, so a binding never reports a timeout.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -221,6 +222,24 @@ impl PartialEq for PendingHold {
     }
 }
 
+/// What the in-process chat runtime alone vouches for in one lifecycle delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleIdentity {
+    pub session: Uuid,
+    /// The chat's mode when the event fired.
+    pub chat_mode: Option<String>,
+}
+
+/// What one web-chat lifecycle run returns.
+pub struct LifecycleRun {
+    pub outcome: AdapterOutcome,
+    /// The pass's staged effects, handed back once.
+    pub staged: Option<StagedEffects>,
+    /// The rule pass's `HookResponse::plan_write`. It stays apart from the answer, so nothing
+    /// stores it or sends it out.
+    pub plan_write: Option<Vec<PathBuf>>,
+}
+
 /// Runs one admitted delivery through its CLI adapter and returns its outcome.
 pub trait AdapterExecution: Send + Sync {
     fn execute(
@@ -228,17 +247,23 @@ pub trait AdapterExecution: Send + Sync {
         delivery: AdmittedDelivery,
     ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>>;
 
-    /// Runs one web-chat lifecycle delivery for `trusted_session`, the session the in-process
+    /// Runs one web-chat lifecycle delivery for `trusted`, the session and mode the in-process
     /// chat runtime owns, and hands back the pass's staged effects once. Only the daemon's own
     /// lifecycle port calls it: no route, header or payload field reaches it. A binding without
     /// a lifecycle route runs the delivery as any other and stages nothing.
     fn execute_lifecycle(
         &self,
         delivery: AdmittedDelivery,
-        _trusted_session: Uuid,
-    ) -> BoxFut<'_, Result<(AdapterOutcome, Option<StagedEffects>), AdapterExecutionError>> {
+        _trusted: LifecycleIdentity,
+    ) -> BoxFut<'_, Result<LifecycleRun, AdapterExecutionError>> {
         let run = self.execute(delivery);
-        Box::pin(async move { run.await.map(|outcome| (outcome, None)) })
+        Box::pin(async move {
+            run.await.map(|outcome| LifecycleRun {
+                outcome,
+                staged: None,
+                plan_write: None,
+            })
+        })
     }
 }
 

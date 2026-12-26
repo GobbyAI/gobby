@@ -5,7 +5,8 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_workflows::condition::helpers::{call_path_helper, paths::PathHost};
+use gobby_workflows::condition::helpers::call_path_helper;
+use gobby_workflows::condition::helpers::paths::{PathHost, PlanConversation};
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::value::Value;
 use gobby_workflows::condition::{Args, HelperError};
@@ -32,8 +33,20 @@ fn args(items: &[Json]) -> Args {
     }
 }
 
+/// A call with the plan files that [`dirs`] needs.
 fn write(tool: Json, provider: &str, current_only: bool) -> Args {
-    args(&[tool, json!(provider), json!(CURRENT), json!(current_only)])
+    let mut call = args(&[tool, json!(provider), json!(CURRENT), json!(current_only)]);
+    let plan_files = json!({"claude": ["~/.active/plans/*.md"]});
+    call.keywords
+        .push(("plan_files".into(), value(&plan_files)));
+    call
+}
+
+/// A call as a rule makes it, with the rule's own list.
+fn listed(tool: Json, provider: &str, plan_files: &Json) -> Args {
+    let mut call = args(&[tool, json!(provider)]);
+    call.keywords.push(("plan_files".into(), value(plan_files)));
+    call
 }
 
 fn input(path: impl AsRef<Path>) -> Json {
@@ -773,6 +786,28 @@ const PLAN_PLACES: [(&str, &str, Option<&str>); 5] = [
     ("agy", ".gemini", Some("antigravity-cli/brain/own/draft.md")),
 ];
 
+/// The list a rule gives for [`PLAN_PLACES`].
+const PLAN_FILES: [(&str, &str); 4] = [
+    ("claude", "~/.claude/plans/*.md"),
+    ("droid", "~/.factory/specs/*.md"),
+    ("grok", "~/.grok/sessions/*/{conversation}/plan.md"),
+    ("agy", "~/.gemini/antigravity-cli/brain/{conversation}/*.md"),
+];
+
+fn plan_files() -> Json {
+    PLAN_FILES
+        .iter()
+        .map(|(provider, pattern)| ((*provider).to_owned(), json!([pattern])))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+fn all_dirs() -> Vec<(String, String)> {
+    PLAN_PLACES
+        .map(|(provider, directory, _)| (provider.into(), directory.into()))
+        .into()
+}
+
 /// Paths tried in every provider's directory: each plan place, one level above and below it,
 /// its neighbors, and files that configure a provider.
 const TRIED: [&str; 21] = [
@@ -803,18 +838,18 @@ const TRIED: [&str; 21] = [
 /// An unknown provider may write none.
 fn check_plan_places(home: &Path, judge: impl Fn(&PathHost, &Args) -> Reply, host: PathHost) {
     let host = PathHost {
-        plan_provider_dirs: PLAN_PLACES
-            .map(|(provider, directory, _)| (provider.into(), directory.into()))
-            .into(),
+        plan_provider_dirs: all_dirs(),
+        plan_conversation: PlanConversation::Unchecked,
         ..host
     };
+    let plan_files = plan_files();
     let mut wrong = Vec::new();
     for (provider, own, place) in PLAN_PLACES.into_iter().chain([("unknown", "", None)]) {
         for (_, directory, _) in PLAN_PLACES {
             for path in TRIED {
                 let target = home.join(directory).join(path);
                 let expected = directory == own && Some(path) == place;
-                let reply = judge(&host, &write(input(&target), provider, false));
+                let reply = judge(&host, &listed(input(&target), provider, &plan_files));
                 if !matches!(reply, Some(Ok(Value::Bool(actual))) if actual == expected) {
                     wrong.push(format!("{provider}, {directory}/{path}: {reply:?}"));
                 }
@@ -843,6 +878,131 @@ fn node_admits_each_providers_own_plan_place_only() {
     check_plan_places(Path::new("/node/home"), on_node, host);
 }
 
+/// Judges `call` on the hub and on a node, whose home folders hold the same names.
+fn both(host: &PathHost, call: impl Fn(&Path) -> Args) -> [Reply; 2] {
+    let hub = Hub::new();
+    let on_hub = PathHost {
+        plan_provider_dirs: host.plan_provider_dirs.clone(),
+        plan_conversation: host.plan_conversation.clone(),
+        ..hub.host()
+    };
+    let node = PathHost {
+        plan_project_path: Some("/node/work".into()),
+        ..host.clone()
+    };
+    [
+        local(&on_hub, PLAN_WRITE, &call(&hub.home)),
+        on_node(&node, &call(Path::new("/node/home"))),
+    ]
+}
+
+fn assert_both(label: &str, replies: [Reply; 2], expected: bool) {
+    for (place, reply) in ["hub", "node"].into_iter().zip(replies) {
+        assert!(
+            matches!(reply, Some(Ok(Value::Bool(actual))) if actual == expected),
+            "{label}, {place}: expected {expected}, got {reply:?}"
+        );
+    }
+}
+
+/// The cases that the Python check shares.
+fn list_table() -> Json {
+    serde_json::from_str(include_str!(
+        "../../../tests/fixtures/plan_write_lists.json"
+    ))
+    .expect("shared list cases")
+}
+
+fn list_host() -> PathHost {
+    PathHost {
+        plan_provider_dirs: all_dirs(),
+        plan_conversation: PlanConversation::Unchecked,
+        ..PathHost::default()
+    }
+}
+
+/// The user changes the places in the rule. Only that list counts.
+#[test]
+fn the_rules_own_list_decides_which_plan_files_count() {
+    let host = list_host();
+    let table = list_table();
+    for row in table["lists"].as_array().expect("list rows") {
+        let list = &row["plan_files"];
+        let file = row["file"].as_str().expect("file");
+        let replies = both(&host, |home| listed(input(home.join(file)), "claude", list));
+        let allowed = row["allowed"].as_bool().expect("allowed");
+        assert_both(&format!("{list}, {file}"), replies, allowed);
+    }
+    let missing = both(&host, |home| {
+        let file = input(home.join(".claude/plans/draft.md"));
+        args(&[file, json!("claude")])
+    });
+    assert_both("no list", missing, false);
+}
+
+/// One bad entry refuses the call, a project plan included, so a typing error is noticed.
+#[test]
+fn a_list_with_one_bad_entry_refuses_every_write() {
+    let table = list_table();
+    let good = &table["good_entry"];
+    let bad_entries = table["bad_entries"].as_array().expect("bad entries");
+    let bad_lists = table["bad_lists"].as_array().expect("bad lists");
+    // The first list is good, so both files count without the bad entry.
+    let lists = [json!({"claude": [good]})]
+        .into_iter()
+        .chain(bad_entries.iter().flat_map(|bad| {
+            [
+                json!({"claude": [good, bad]}),
+                json!({"claude": [good], "codex": [bad]}),
+            ]
+        }))
+        .chain(bad_lists.iter().cloned());
+    for (index, list) in lists.enumerate() {
+        let plan = both(&list_host(), |home| {
+            listed(input(home.join(".claude/plans/draft.md")), "claude", &list)
+        });
+        assert_both(&format!("{list}, provider plan"), plan, index == 0);
+        let project_plan = both(&list_host(), |_| listed(input(CURRENT), "claude", &list));
+        assert_both(&format!("{list}, project plan"), project_plan, index == 0);
+    }
+}
+
+/// Grok and AGY keep plan files per conversation. A chat gets only its own, and none before
+/// its id is known. A terminal's hook context has no id, so every conversation counts there.
+#[test]
+fn a_plan_file_of_another_conversation_counts_only_where_the_id_is_unchecked() {
+    let own = |id: &str| PlanConversation::Own(id.into());
+    let conversations = [
+        (PlanConversation::Unchecked, true),
+        (own("own"), true),
+        (own("other"), false),
+        (own("cwd"), false),
+        (own(""), false),
+        (own(".."), false),
+        (own("cwd/own"), false),
+        (own("*"), false),
+        (own("{conversation}"), false),
+        (PlanConversation::Unknown, false),
+    ];
+    for (conversation, expected) in conversations {
+        let host = PathHost {
+            plan_provider_dirs: all_dirs(),
+            plan_conversation: conversation.clone(),
+            ..PathHost::default()
+        };
+        for (provider, directory, place) in PLAN_PLACES {
+            let Some(place) = place else { continue };
+            let per_conversation = matches!(provider, "grok" | "agy");
+            let replies = both(&host, |home| {
+                let file = input(home.join(directory).join(place));
+                listed(file, provider, &plan_files())
+            });
+            let label = format!("{provider}, {conversation:?}");
+            assert_both(&label, replies, expected || !per_conversation);
+        }
+    }
+}
+
 #[test]
 fn hub_refuses_a_link_in_place_of_a_plan_file_or_its_folders() {
     let mut wrong = Vec::new();
@@ -850,7 +1010,8 @@ fn hub_refuses_a_link_in_place_of_a_plan_file_or_its_folders() {
         let Some(place) = place else { continue };
         let hub = Hub::new();
         let host = PathHost {
-            plan_provider_dirs: vec![(provider.into(), directory.into())],
+            plan_provider_dirs: all_dirs(),
+            plan_conversation: PlanConversation::Unchecked,
             ..hub.host()
         };
         let own = hub.home.join(directory);
@@ -858,7 +1019,13 @@ fn hub_refuses_a_link_in_place_of_a_plan_file_or_its_folders() {
         fs::create_dir_all(own.join("commands")).expect("commands directory");
         fs::create_dir_all(file.parent().expect("plan folder")).expect("plan folder");
         fs::write(own.join("settings.json"), "{}").expect("settings file");
-        let judge = || local(&host, PLAN_WRITE, &write(input(&file), provider, false));
+        let judge = || {
+            let call = listed(input(&file), provider, &plan_files());
+            local(&host, PLAN_WRITE, &call)
+        };
+        if !matches!(judge(), Some(Ok(Value::Bool(true)))) {
+            wrong.push(format!("{provider}: refused without a link"));
+        }
 
         symlink(own.join("settings.json"), &file).expect("linked plan file");
         let linked_file = judge();

@@ -26,6 +26,7 @@ def result(tool_use_id):
 
 const WRITE: &str = "WRITE = {'file_path': inside('notes'), 'content': 'text'}\n";
 const APPROVE: ToolDecision = ToolDecision::Approve;
+const PLAN_FILE: &str = ".gobby/plans/plan.md";
 
 fn rig(mode: ChatMode, body: &str) -> Rig {
     let rig = Rig::new(&format!("{CALLS}{WRITE}{body}"));
@@ -172,11 +173,30 @@ async fn a_plan_file_that_links_out_of_the_project_is_refused_in_plan_mode() {
          call('Write', dict(WRITE, file_path=inside('.gobby/plans/plan.md')), 't1')\n\
          call('Write', dict(WRITE, file_path=inside('.gobby/plans/link.md')), 't2')",
     );
+    rig.fake.state().admitted = Some(vec![PLAN_FILE, ".gobby/plans/link.md"]);
     rig.turn("first").await;
     for name in ["PreToolUse", "permission"] {
         let refused: Vec<bool> = rig.answers(name).iter().map(denied).collect();
         assert_eq!(refused, [false, true], "{name}");
     }
+}
+
+/// Without the plan write rule a person decides about each edit in plan mode.
+#[tokio::test]
+async fn with_the_rule_off_a_plan_mode_write_runs_only_on_a_persons_yes_to_it() {
+    let calls =
+        "call('Write', WRITE, 't1')\ncall('Write', WRITE, 't2')\ncall('Write', WRITE, 't3')";
+    let rig = one_turn(ChatMode::Plan, calls);
+    rig.fake.state().judgement = Some(json!({"decision": "allow"}));
+    rig.send("chat_message", "first").await;
+    // A yes for always covers this call alone.
+    assert!(rig.decide_tool("t1", ToolDecision::ApproveAlways).await);
+    assert!(rig.decide_tool("t2", ToolDecision::Reject).await);
+    assert!(eventually(|| rig.prompts().len() == 3).await);
+    pass(Duration::from_secs(601)).await;
+    assert!(eventually(|| rig.answers("permission").len() == 3).await);
+    let answers: Vec<bool> = rig.answers("permission").iter().map(denied).collect();
+    assert_eq!(answers, [false, true, true]);
 }
 
 #[tokio::test]
@@ -691,11 +711,17 @@ const WROTE: &str = r#"
 os.makedirs(inside('.gobby/plans'), exist_ok=True)
 PLAN = inside('.gobby/plans/plan.md')
 
+writes = 0
+
 def wrote(path, text):
+    global writes
+    writes += 1
+    use = dict(tool_name="Write", tool_input={"file_path": path, "content": text},
+               tool_use_id="w%d" % writes)
+    answer(hook("PreToolUse", **use))
     with open(path, 'w') as file:
         file.write(text)
-    answer(hook("PostToolUse", tool_name="Write", tool_input={"file_path": path, "content": text},
-                tool_response="text", tool_use_id="w1"))
+    answer(hook("PostToolUse", tool_response="text", **use))
 
 "#;
 
@@ -708,6 +734,7 @@ async fn a_plan_the_chat_wrote_to_a_file_is_shown_and_can_be_approved() {
              opening()\nrequest()\ncall('ExitPlanMode', {{}}, 'p1')\ndone()\nidle()\n"
         ),
     );
+    rig.fake.state().admitted = Some(vec![PLAN_FILE]);
     rig.turn("first").await;
     rig.send("chat_message", "second").await;
     let approve = PlanDecision::Approve { option_id: None };
@@ -746,6 +773,7 @@ async fn only_a_plan_file_the_chat_wrote_itself_is_read() {
             ChatMode::Plan,
             &format!("{WROTE}{body}call('ExitPlanMode', {{}}, 'p1')"),
         );
+        rig.fake.state().admitted = Some(vec![PLAN_FILE]);
         rig.send("chat_message", "first").await;
         let asked = || rig.count(LifecycleEvent::PlanPermissionRequest) > 0;
         assert!(
@@ -770,6 +798,7 @@ async fn a_plan_file_changed_while_the_user_decides_is_shown_again() {
              call('ExitPlanMode', {{}}, 'p2')"
         ),
     );
+    rig.fake.state().admitted = Some(vec![PLAN_FILE]);
     let shown = || {
         let mut frames = rig.frames();
         frames.retain(|frame| frame["type"] == "plan_pending_approval");

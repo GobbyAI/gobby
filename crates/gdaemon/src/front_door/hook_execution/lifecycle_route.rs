@@ -12,17 +12,16 @@ use std::sync::OnceLock;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{
-    AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
+    AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery, LifecycleIdentity,
+    LifecycleRun,
 };
 use gobby_ingress::pipeline::DispatchError;
 use gobby_sessions::hook_rows::HookRows;
-use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{
     HookDecision, HookEvent, HookEventType, HookLifecycle, HookResponse, SessionSource,
 };
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
-use uuid::Uuid;
 
 use super::answer::broadcast;
 use super::binding_reads::trusted_row;
@@ -41,9 +40,9 @@ impl AdapterExecution for HookExecution {
     fn execute_lifecycle(
         &self,
         delivery: AdmittedDelivery,
-        trusted_session: Uuid,
-    ) -> BoxFut<'_, Result<(AdapterOutcome, Option<StagedEffects>), AdapterExecutionError>> {
-        Box::pin(self.lifecycle(delivery, trusted_session))
+        trusted: LifecycleIdentity,
+    ) -> BoxFut<'_, Result<LifecycleRun, AdapterExecutionError>> {
+        Box::pin(self.lifecycle(delivery, trusted))
     }
 }
 
@@ -54,8 +53,8 @@ impl HookExecution {
     async fn lifecycle(
         &self,
         delivery: AdmittedDelivery,
-        trusted: Uuid,
-    ) -> Result<(AdapterOutcome, Option<StagedEffects>), AdapterExecutionError> {
+        trusted: LifecycleIdentity,
+    ) -> Result<LifecycleRun, AdapterExecutionError> {
         let (hub, machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
             envelope,
@@ -86,7 +85,7 @@ impl HookExecution {
         let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
         let rows = HookRows::new(&pool, &sink, None, hub);
-        let row = trusted_row(&rows, scope, trusted, machine, source)
+        let row = trusted_row(&rows, scope, trusted.session, machine, source)
             .await
             .ok_or_else(|| unavailable("the lifecycle session is not bound on this hub"))?;
         let door = self
@@ -158,7 +157,11 @@ impl HookExecution {
             credential: None,
             hold: None,
         };
-        Ok((outcome, staged))
+        Ok(LifecycleRun {
+            outcome,
+            staged,
+            plan_write: None,
+        })
     }
 }
 

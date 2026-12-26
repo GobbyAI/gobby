@@ -67,13 +67,14 @@ pub(in crate::condition::helpers) fn allowed<B: NodeCheckoutBackend>(
     host: &PathHost,
     args: &Args,
 ) -> Result<Value, HelperError> {
-    let [tool, provider, artifact, require_current] = bind_with(
+    let [tool, provider, artifact, require_current, _plan_files] = bind_with(
         args,
         &[
             "tool_input",
             "provider",
             "artifact_path",
             "require_current_artifact",
+            "plan_files",
         ],
         2,
     )?;
