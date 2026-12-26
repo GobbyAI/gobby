@@ -65,7 +65,10 @@ struct FakeIo {
     launch_budget: Mutex<Option<Duration>>,
     compensated_run: Mutex<Option<(Uuid, bool)>>,
     stopped_terminal: Mutex<Option<Uuid>>,
+    confirmed_stop: Mutex<Option<Uuid>>,
+    stop_seen_at_compensation: Mutex<Option<Uuid>>,
     stop_unconfirmed: bool,
+    refuse_next_stop: AtomicBool,
     cleanup_count: AtomicUsize,
     revoke_unavailable: bool,
     revoke_needs_retry: AtomicBool,
@@ -167,6 +170,7 @@ impl SpawnIo for FakeIo {
 
     fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
         Box::pin(async move {
+            *self.stop_seen_at_compensation.lock().unwrap() = *self.confirmed_stop.lock().unwrap();
             if self.revoke_unavailable {
                 self.revoke_needs_retry.store(true, Ordering::SeqCst);
                 self.compensation_finished.notify_one();
@@ -195,7 +199,11 @@ impl SpawnIo for FakeIo {
     fn stop_unsettled_launch(&self, _: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
         Box::pin(async move {
             *self.stopped_terminal.lock().unwrap() = Some(terminal.terminal_id);
-            !self.stop_unconfirmed
+            if self.stop_unconfirmed || self.refuse_next_stop.swap(false, Ordering::SeqCst) {
+                return false;
+            }
+            *self.confirmed_stop.lock().unwrap() = Some(terminal.terminal_id);
+            true
         })
     }
 
@@ -243,19 +251,24 @@ impl SpawnIo for FakeIo {
 struct PausedPreparation {
     effects: Arc<FakeIo>,
     pause: Arc<Pause>,
+    succeeds: bool,
 }
 
 impl SpawnIo for PausedPreparation {
     fn prepare_hub<'a>(
         &'a self,
-        _: &'a gobby_daemon::node_commands::SpawnPayload,
-        _: &'a str,
+        payload: &'a gobby_daemon::node_commands::SpawnPayload,
+        cwd: &'a str,
     ) -> BoxFut<'a, Option<gobby_daemon::agent_spawn::LaunchPlan>> {
         Box::pin(async move {
             self.pause.entered.notify_one();
             self.pause.release.notified().await;
             self.pause.returned.notify_one();
-            None
+            if self.succeeds {
+                self.effects.prepare_hub(payload, cwd).await
+            } else {
+                None
+            }
         })
     }
 

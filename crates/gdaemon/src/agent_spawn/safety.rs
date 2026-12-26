@@ -192,6 +192,7 @@ impl SpawnHost {
             self.release_settled_placement(&prior).await;
             let clean = row.try_get(6).map_err(|_| SpawnError::Failed)?;
             self.finish_retirement(run_id, clean).await;
+            self.deliver_failed_completion(run_id).await;
         }
         Ok(())
     }

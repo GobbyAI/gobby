@@ -1038,45 +1038,52 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
 
 #[test]
 fn same_lease_cancelled_prepare_retires_after_preparation_finishes() -> Result<()> {
+    cancelled_prepare_retires(false)
+}
+
+#[test]
+fn successful_preparation_after_same_lease_cancel_retires_without_dispatch() -> Result<()> {
+    cancelled_prepare_retires(true)
+}
+
+fn cancelled_prepare_retires(succeeds: bool) -> Result<()> {
     let prepare = Arc::new(Pause::default());
-    fixture_with_binding(
-        FakeIo::default(),
-        async |pool, registry, _, binding, _| {
-            let io = Arc::new(FakeIo::default());
-            let host = SpawnHost::new(
-                Arc::clone(pool),
-                MACHINE.parse()?,
-                Arc::new(PausedPreparation {
-                    effects: Arc::clone(&io),
-                    pause: Arc::clone(&prepare),
-                }),
-                Duration::from_millis(10),
-            )?;
-            binding.send_replace(Some(Arc::new(host)));
-            let mut args = spawn_arguments();
-            args["cleanup_isolation_on_failure"] = json!(true);
-            let run = read_id(&call(registry, PARENT, args).await?, "run_id");
-            notified(&prepare.entered).await?;
-            end_prepared_run(pool, run).await?;
-            let mut control = spawn_arguments();
-            control["machine"] = json!(NODE);
-            let answer = call(registry, PARENT, control).await?;
-            assert_eq!(answer["status"], "pending");
-            assert_eq!(native_phase(pool, run).await?.as_deref(), Some("prepare"));
-            assert!(io.compensated_run.lock().unwrap().is_none());
-            assert!(io.stopped_terminal.lock().unwrap().is_none());
-            prepare.release.notify_one();
-            notified(&prepare.returned).await?;
-            notified(&io.compensation_finished)
-                .await
-                .context("same lease did not retire the cancelled preparation")?;
-            assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
-            assert!(io.stopped_terminal.lock().unwrap().is_none());
-            assert_eq!(io.hub.load(Ordering::SeqCst), 0);
-            assert_eq!(io.node.load(Ordering::SeqCst), 1);
-            Ok(())
-        },
-    )
+    fixture_with_binding(FakeIo::default(), async |pool, registry, _, binding, _| {
+        let io = Arc::new(FakeIo::default());
+        let host = SpawnHost::new(
+            Arc::clone(pool),
+            MACHINE.parse()?,
+            Arc::new(PausedPreparation {
+                effects: Arc::clone(&io),
+                pause: Arc::clone(&prepare),
+                succeeds,
+            }),
+            Duration::from_millis(10),
+        )?;
+        binding.send_replace(Some(Arc::new(host)));
+        let mut args = spawn_arguments();
+        args["cleanup_isolation_on_failure"] = json!(true);
+        let run = read_id(&call(registry, PARENT, args).await?, "run_id");
+        notified(&prepare.entered).await?;
+        end_prepared_run(pool, run).await?;
+        let mut control = spawn_arguments();
+        control["machine"] = json!(NODE);
+        let answer = call(registry, PARENT, control).await?;
+        assert_eq!(answer["status"], "pending");
+        assert_eq!(native_phase(pool, run).await?.as_deref(), Some("prepare"));
+        assert!(io.compensated_run.lock().unwrap().is_none());
+        assert!(io.stopped_terminal.lock().unwrap().is_none());
+        prepare.release.notify_one();
+        notified(&prepare.returned).await?;
+        notified(&io.compensation_finished)
+            .await
+            .context("same lease did not retire the cancelled preparation")?;
+        assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
+        assert!(io.stopped_terminal.lock().unwrap().is_none());
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        assert_eq!(io.node.load(Ordering::SeqCst), 1);
+        Ok(())
+    })
 }
 
 #[test]
@@ -1097,6 +1104,10 @@ fn same_lease_cancelled_in_doubt_launch_stops_then_retires() -> Result<()> {
                 .await
                 .context("same lease did not finish retirement after an in-doubt launch")?;
             assert_eq!(*io.stopped_terminal.lock().unwrap(), Some(terminal));
+            assert_eq!(
+                *io.stop_seen_at_compensation.lock().unwrap(),
+                Some(terminal)
+            );
             assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
             assert_eq!(io.cleanup_count.load(Ordering::SeqCst), 1);
             assert_eq!(receipt_count(pool, run).await?, 0);
@@ -1106,8 +1117,72 @@ fn same_lease_cancelled_in_doubt_launch_stops_then_retires() -> Result<()> {
 }
 
 #[test]
+fn same_lease_unconfirmed_stop_keeps_isolation_until_the_next_confirmed_stop() -> Result<()> {
+    fixture(
+        FakeIo {
+            lost_hub_replies: 1,
+            refuse_next_stop: AtomicBool::new(true),
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["cleanup_isolation_on_failure"] = json!(true);
+            let run = read_id(&call(registry, PARENT, args).await?, "run_id");
+            wait_for_phase(pool, run, "uncertain").await?;
+            let terminal = end_prepared_run(pool, run).await?;
+            let _ = call(registry, PARENT, spawn_arguments()).await?;
+            wait_for_phase(pool, run, "stop_retry").await?;
+            assert_eq!(*io.stopped_terminal.lock().unwrap(), Some(terminal));
+            assert!(io.compensated_run.lock().unwrap().is_none());
+            assert_eq!(io.cleanup_count.load(Ordering::SeqCst), 0);
+            let _ = call(registry, PARENT, spawn_arguments()).await?;
+            notified(&io.compensation_finished).await?;
+            assert_eq!(
+                *io.stop_seen_at_compensation.lock().unwrap(),
+                Some(terminal)
+            );
+            assert_eq!(io.cleanup_count.load(Ordering::SeqCst), 1);
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn recovered_live_spawn_transfers_the_requested_claim() -> Result<()> {
     recovered_live_spawn_claim(true, false)
+}
+
+#[test]
+fn recovery_stops_a_live_process_when_its_terminal_cannot_be_finalized() -> Result<()> {
+    fixture(
+        FakeIo {
+            lost_hub_replies: 1,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["cleanup_isolation_on_failure"] = json!(true);
+            let run = read_id(&call(registry, PARENT, args).await?, "run_id");
+            wait_for_phase(pool, run, "uncertain").await?;
+            let terminal: Uuid = pool
+                .get()
+                .await?
+                .query_one("SELECT terminal_id FROM agent_runs WHERE id = $1", &[&run])
+                .await?
+                .get(0);
+            let mut control = spawn_arguments();
+            control["machine"] = json!(NODE);
+            assert_eq!(call(registry, PARENT, control).await?["status"], "pending");
+            notified(&io.compensation_finished).await?;
+            assert_eq!(run_status(pool, run).await?, "error");
+            assert_eq!(
+                *io.stop_seen_at_compensation.lock().unwrap(),
+                Some(terminal)
+            );
+            assert_eq!(receipt_count(pool, run).await?, 0);
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -1173,6 +1248,18 @@ fn recovered_live_spawn_claim(claim: bool, moved_claim: bool) -> Result<()> {
                 PARENT.parse()?
             };
             assert_eq!(task_owner(pool).await?, expected_owner);
+            if moved_claim {
+                let claimed: Option<Uuid> = pool
+                    .get()
+                    .await?
+                    .query_one(
+                        "SELECT claimed_session_id FROM agent_runs WHERE id = $1",
+                        &[&run],
+                    )
+                    .await?
+                    .get(0);
+                assert!(claimed.is_none());
+            }
             assert_eq!(receipt_count(pool, run).await?, 1);
             let receipt_claim: bool = pool
                 .get()

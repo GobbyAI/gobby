@@ -74,6 +74,15 @@ impl CompletionDelivery for WaitingParent {
 
 #[test]
 fn a_recovered_spawn_end_hands_completion_to_its_waiting_parent_once() -> Result<()> {
+    recover_completion(false)
+}
+
+#[test]
+fn a_retired_lease_cannot_settle_or_deliver_an_uncertain_spawn() -> Result<()> {
+    recover_completion(true)
+}
+
+fn recover_completion(replace_lease: bool) -> Result<()> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
@@ -135,6 +144,25 @@ fn a_recovered_spawn_end_hands_completion_to_its_waiting_parent_once() -> Result
                  UPDATE sessions SET agent_run_id = '{RUN}', parent_session_id = '{PARENT}' WHERE id = '{CHILD}';"
             )).await?;
 
+            let host = if replace_lease {
+                pool.revoke_fence();
+                client.execute(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                    &[&DEPLOYMENT],
+                ).await?;
+                pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+                host.fence.clone().scope(host.recover_unsettled(false)).await;
+                let unchanged: String = client
+                    .query_one("SELECT status FROM agent_runs WHERE id = $1", &[&RUN])
+                    .await?.get(0);
+                assert_eq!(unchanged, "pending");
+                assert!(parent.0.lock().unwrap().is_empty());
+                SpawnHost::new(Arc::clone(&pool), MACHINE, Arc::new(DeadTerminal), Duration::ZERO)
+                    .map_err(|error| anyhow::anyhow!(error))?
+                    .with_completion(Some(parent.clone()))
+            } else {
+                host
+            };
             host.fence.clone().scope(async {
                 host.recover_unsettled(false).await;
                 host.recover_unsettled(false).await;

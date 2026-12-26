@@ -280,6 +280,7 @@ pub(super) async fn prepare(
     if selection.machine == local {
         metadata["native_spawn_phase"] = json!("prepare");
         metadata["native_spawn_cleanup"] = json!(args.cleanup_isolation_on_failure);
+        metadata["native_spawn_claim_requested"] = json!(args.claim);
     }
     let seat = match &selection.resume {
         Some(resume) => {

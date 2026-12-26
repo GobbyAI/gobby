@@ -787,6 +787,7 @@ impl ManagedCredentials {
             .collect()
     }
 
+    /// `heartbeat` (:123-128): `heartbeat_daemon(machine, 2 minutes)`.
     pub(super) async fn heartbeat(&self) -> Result<(), CredentialError> {
         let auth = self.auth_schema().await.map_err(Failure::into_issuance)?;
         self.write(

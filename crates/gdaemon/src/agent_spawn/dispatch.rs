@@ -213,10 +213,18 @@ pub(super) async fn run(
             .path
             .as_deref()
             .unwrap_or(&payload.source_root);
-        plan = match tokio::time::timeout_at(deadline, host.io.prepare_hub(&payload, cwd)).await {
+        let mut preparation = host.io.prepare_hub(&payload, cwd);
+        plan = match tokio::time::timeout_at(deadline, &mut preparation).await {
             Ok(Some(plan)) => plan,
-            Ok(None) | Err(_) => {
+            Ok(None) => {
                 tracing::warn!(run_id = %attempt.identity.run_id, stage = "prepare", "Agent launch preparation unavailable");
+                return LaunchOutcome::NotDispatched;
+            }
+            Err(_) => {
+                tracing::warn!(run_id = %attempt.identity.run_id, stage = "prepare", "Agent launch preparation timed out");
+                // Preparation may still be issuing credentials. Keep dispatch closed and wait
+                // for preparation to finish before allowing same-lease retirement.
+                let _ = preparation.await;
                 return LaunchOutcome::NotDispatched;
             }
         };

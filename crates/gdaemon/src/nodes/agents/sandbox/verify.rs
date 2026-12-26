@@ -25,6 +25,8 @@ use std::{
 /// Upper bound on the `node --version` probe. The probe runs under the shared install lock.
 const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_VERSION_OUTPUT_LIMIT: usize = 4096;
+const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+const INSTALL_LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// `SRT_RELEASE` in `src/gobby/utils/dependency_requirements.py`, the integrity pin.
 pub(super) struct SrtRelease {
@@ -114,9 +116,20 @@ fn with_install_lock<T>(
         .open(&lock_path)
         .or_else(|_| OpenOptions::new().read(true).open(&lock_path))
         .map_err(|error| lockout(format!("managed SRT lock: {error}")))?;
-    // SAFETY: `file` owns a valid descriptor for the whole call; flock only reads it.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(lockout("managed SRT install lock could not be acquired"));
+    let deadline = Instant::now() + INSTALL_LOCK_TIMEOUT;
+    loop {
+        // SAFETY: `file` owns a valid descriptor for the whole call; flock only reads it.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let kind = io::Error::last_os_error().kind();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || !matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+        {
+            return Err(lockout("managed SRT install lock could not be acquired"));
+        }
+        thread::sleep(remaining.min(INSTALL_LOCK_POLL));
     }
     let result = body();
     // SAFETY: same descriptor; releasing the lock held above.

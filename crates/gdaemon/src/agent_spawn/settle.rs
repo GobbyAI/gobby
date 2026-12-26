@@ -1,3 +1,4 @@
+use gobby_agents::capture::TerminalIncarnation;
 use gobby_core::degradation::redact_terminal_output;
 use gobby_core::postgres_pool::Transaction;
 use gobby_core::session_variables::SessionVariableTransfer;
@@ -20,6 +21,7 @@ pub(super) async fn started(
     attempt: &Attempt,
     claim: bool,
     pid: Option<i64>,
+    recovered_terminal: Option<&TerminalIncarnation>,
 ) -> anyhow::Result<bool> {
     let id = &attempt.identity;
     let child = id.child_session_id;
@@ -56,7 +58,8 @@ pub(super) async fn started(
         .execute(
             "UPDATE agent_runs SET status = 'running', started_at = COALESCE(started_at, now()),
          updated_at = now(), pid = COALESCE($4, pid),
-         resume_metadata_json = resume_metadata_json - 'native_spawn_phase'
+         resume_metadata_json = resume_metadata_json
+             - 'native_spawn_phase' - 'native_spawn_claim_requested' - 'native_spawn_last_probe'
          WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
          AND status IN ('pending', 'running')",
             &[&run, &child, &id.machine_id, &pid],
@@ -65,6 +68,17 @@ pub(super) async fn started(
         != 1
     {
         return Ok(false);
+    }
+    if let Some(recovered) = recovered_terminal {
+        let current = repository::get_for_update(tx, recovered.terminal_id).await?;
+        anyhow::ensure!(
+            current.is_some_and(|row| row.state == repository::State::Live
+                && row.agent_run_id == Some(run)
+                && row.session_id == Some(child)
+                && row.machine_id == id.machine_id
+                && row.attempt_generation == recovered.attempt_generation),
+            "recovered launch no longer has the observed live terminal"
+        );
     }
     if let Some(placement) = attempt.placement {
         let terminal = repository::get(tx, placement.terminal_id)
@@ -173,6 +187,20 @@ pub(super) async fn failed(
             rollback_owned(tx, placement, &terminal).await?;
         }
     }
+    release_failed_seat(tx, attempt, started).await?;
+    if !retire_grant {
+        clear_dispatch_mutex_by_run_in(tx, run).await?;
+    }
+    Ok(true)
+}
+
+pub(super) async fn release_failed_seat(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    started: bool,
+) -> anyhow::Result<()> {
+    let child = attempt.identity.child_session_id;
+    let run = attempt.identity.run_id;
     if let Seat::Resumed { previous_run } = &attempt.seat
         && !started
     {
@@ -190,10 +218,7 @@ pub(super) async fn failed(
         )
         .await?;
     }
-    if !retire_grant {
-        clear_dispatch_mutex_by_run_in(tx, run).await?;
-    }
-    Ok(true)
+    Ok(())
 }
 
 pub(super) async fn release_retired_run_claim(

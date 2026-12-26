@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_agents::capture::TerminalIncarnation;
+use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_terminals::repository;
 use gobby_terminals::workspace_placement::{PlacementAttempt, rollback_owned};
 use serde_json::Value;
@@ -174,24 +175,37 @@ impl SpawnHost {
     ) {
         let never_dispatched = stopped_generation.is_none();
         let committed = self.pool.transaction(None, async |tx| {
-            let changed = tx.execute(
+            let changed = tx.query_opt(
                 "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json
                    || '{\"native_spawn_phase\":\"retire\"}'::jsonb, updated_at = now()
                  WHERE id = $1 AND machine_id = $2 AND terminal_id = $3
                    AND status IN ('cancelled', 'error', 'timeout', 'success')
                    AND (CASE WHEN $4 THEN resume_metadata_json ->> 'native_spawn_phase' = 'prepare'
-                         AND resume_metadata_json ->> 'spawn_host_generation' <> $5
-                         ELSE resume_metadata_json ->> 'native_spawn_phase' IN ('stop', 'stop_retry') END)",
+                         OR (resume_metadata_json ->> 'native_spawn_phase' = 'requested'
+                            AND resume_metadata_json ->> 'spawn_host_generation' = $5)
+                         ELSE resume_metadata_json ->> 'native_spawn_phase' IN ('stop', 'stop_retry') END)
+                 RETURNING COALESCE(resume_metadata_json -> 'native_spawn_stop_completion' = 'true'::jsonb, false)",
                 &[&run, &self.machine, &terminal, &never_dispatched, &self.generation.to_string()],
             ).await?;
-            anyhow::ensure!(changed == 1, "stopped run lost its retirement reservation");
+            let Some(changed) = changed else {
+                return Ok(None);
+            };
+            let notify: bool = changed.try_get(0)?;
             let row = repository::get_for_update(tx, terminal).await?
                 .ok_or_else(|| anyhow::anyhow!("retiring terminal disappeared"))?;
             anyhow::ensure!(row.agent_run_id == Some(run) && row.machine_id == self.machine,
                 "stopped terminal changed owner");
             anyhow::ensure!(stopped_generation.is_none_or(|generation| row.attempt_generation == generation),
                 "stopped terminal changed incarnation");
-            repository::exit_run_terminal_in(tx, terminal, &[]).await?;
+            match row.state {
+                repository::State::Orphaned => {
+                    repository::mark_exited_in(tx, terminal).await?;
+                }
+                repository::State::Pending | repository::State::Live => {
+                    repository::exit_run_terminal_in(tx, terminal, &[]).await?;
+                }
+                repository::State::Exited => {}
+            }
             let placement = row.spawn_key.as_deref()
                 .and_then(|key| PlacementAttempt::from_key(terminal, key).ok());
             if let Some(placement) = placement
@@ -199,21 +213,34 @@ impl SpawnHost {
             {
                 rollback_owned(tx, placement, &exited).await?;
             }
-            Ok::<_, anyhow::Error>(placement)
+            Ok::<_, anyhow::Error>(Some((placement, notify)))
         }).await;
-        if let Ok(placement) = committed {
-            if let Some(placement) = placement {
-                self.release_placement(placement);
+        match committed {
+            Ok(Some((placement, notify))) => {
+                if let Some(placement) = placement {
+                    self.release_placement(placement);
+                }
+                self.retire(run, clean).await;
+                if notify {
+                    self.deliver_failed_completion(run).await;
+                }
             }
-            self.retire(run, clean).await;
-        } else {
-            tracing::warn!(run_id = %run, stage = "stop", "Agent stop settlement was not committed");
+            Ok(None) => {}
+            Err(_) => {
+                tracing::warn!(run_id = %run, stage = "stop", "Agent stop settlement was not committed");
+            }
         }
     }
 
     pub(super) async fn finish_retirement(&self, run: Uuid, clean: bool) {
         let _guard = self.retirement_lock.lock().await;
         self.retire(run, clean).await;
+    }
+
+    /// The owner reached a definite no-launch result after a different operation ended the run.
+    pub(super) async fn retire_finished_preparation(&self, run: Uuid, terminal: Uuid, clean: bool) {
+        let _guard = self.retirement_lock.lock().await;
+        self.retire_terminal(run, terminal, clean, None).await;
     }
 
     async fn retire(&self, run: Uuid, clean: bool) {
@@ -252,7 +279,9 @@ impl SpawnHost {
         let completed = self.pool.transaction(None, async |tx| {
             settle::release_retired_run_claim(tx, run, self.machine).await?;
             let changed = tx.execute(
-                "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json - 'native_spawn_phase',
+                "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json
+                        - 'native_spawn_phase' - 'native_spawn_stop_completion' - 'native_spawn_claim_requested'
+                        - 'native_spawn_last_probe',
                         updated_at = now()
                  WHERE id = $1 AND machine_id = $2 AND resume_metadata_json ->> 'native_spawn_phase' = 'retire'",
                 &[&run, &self.machine],
@@ -278,8 +307,8 @@ impl SpawnHost {
                         COALESCE(resume_metadata_json -> 'native_spawn_cleanup' = 'true'::jsonb, false)
                  FROM agent_runs WHERE machine_id = $1
                    AND status IN ('cancelled', 'error', 'timeout', 'success')
-                   AND (resume_metadata_json ->> 'native_spawn_phase' IN ('retire', 'stop', 'stop_retry')
-                     OR (resume_metadata_json ->> 'native_spawn_phase' IN ('prepare', 'requested', 'uncertain')
+                   AND (resume_metadata_json ->> 'native_spawn_phase' IN ('retire', 'stop', 'stop_retry', 'uncertain')
+                     OR (resume_metadata_json ->> 'native_spawn_phase' IN ('prepare', 'requested')
                        AND resume_metadata_json ->> 'spawn_host_generation' <> $2))
                  ORDER BY updated_at, id LIMIT 8",
                 &[&self.machine, &self.generation.to_string()],
@@ -315,7 +344,7 @@ impl SpawnHost {
         self.recover_unsettled(true).await;
     }
 
-    async fn recover_unsettled(&self, stopping: bool) {
+    pub(super) async fn recover_unsettled(&self, stopping: bool) {
         let Ok(_guard) = self.retirement_lock.try_lock() else {
             return;
         };
@@ -325,7 +354,8 @@ impl SpawnHost {
         let Ok(rows) = self.pool.read_snapshot(async |tx| {
             tx.query(
                 "SELECT r.id, r.child_session_id, r.parent_session_id, s.project_id,
-                        r.terminal_id, t.spawn_key, r.resume_metadata_json, r.task_id, r.status
+                        r.terminal_id, t.spawn_key, r.resume_metadata_json, r.task_id, r.status,
+                        r.claimed_session_id
                  FROM agent_runs r JOIN sessions s ON s.id = r.child_session_id
                  LEFT JOIN terminals t ON t.id = r.terminal_id
                  WHERE r.machine_id = $1 AND r.status IN ('pending', 'running') AND (
@@ -335,7 +365,11 @@ impl SpawnHost {
                         r.resume_metadata_json ->> 'native_spawn_phase' = 'uncertain'
                         OR (r.resume_metadata_json ->> 'native_spawn_phase' IN ('prepare', 'requested')
                             AND r.resume_metadata_json ->> 'spawn_host_generation' <> $3))))
-                 ORDER BY r.updated_at, r.id LIMIT 8",
+                 ORDER BY CASE
+                     WHEN jsonb_typeof(r.resume_metadata_json -> 'native_spawn_last_probe') = 'number'
+                     THEN (r.resume_metadata_json ->> 'native_spawn_last_probe')::numeric
+                     ELSE EXTRACT(EPOCH FROM r.updated_at)
+                 END, r.id LIMIT 8",
                 &[&self.machine, &stopping, &self.generation.to_string()],
             ).await
         }).await else { return };
@@ -344,15 +378,67 @@ impl SpawnHost {
                 continue;
             };
             let run = attempt.identity.run_id;
-            if metadata["native_spawn_phase"] != "prepare" {
+            let Some(phase) = metadata["native_spawn_phase"].as_str() else {
+                continue;
+            };
+            if phase != "prepare" {
                 let Some(terminal) = attempt.identity.terminal_id else {
+                    self.rotate_recovery(run, phase).await;
                     continue;
                 };
-                if !matches!(
-                    timeout(RETIREMENT_INTERVAL, self.io.health(run, terminal)).await,
-                    Ok(TerminalHealth::Dead { .. })
-                ) {
+                let observed = self
+                    .pool
+                    .read_snapshot(async |tx| repository::get(tx, terminal).await)
+                    .await;
+                let Ok(Some(observed)) = observed else {
+                    self.rotate_recovery(run, phase).await;
                     continue;
+                };
+                if observed.agent_run_id != Some(run)
+                    || observed.machine_id != self.machine
+                    || observed.session_id != Some(attempt.identity.child_session_id)
+                {
+                    self.rotate_recovery(run, phase).await;
+                    continue;
+                }
+                match timeout(RETIREMENT_INTERVAL, self.io.health(run, terminal)).await {
+                    Ok(TerminalHealth::Dead { .. }) => {}
+                    Ok(TerminalHealth::Live) => {
+                        let bound = TerminalIncarnation::from(&observed);
+                        if observed.state == repository::State::Live {
+                            let claim_requested = metadata["native_spawn_claim_requested"]
+                                .as_bool()
+                                .unwrap_or(attempt.claimed_task.is_some());
+                            let started = self
+                                .pool
+                                .transaction(None, async |tx| {
+                                    settle::started(
+                                        tx,
+                                        &attempt,
+                                        claim_requested,
+                                        None,
+                                        Some(&bound),
+                                    )
+                                    .await
+                                })
+                                .await;
+                            if started.is_ok_and(|started| started) {
+                                self.release_settled_placement(&attempt).await;
+                                continue;
+                            }
+                        }
+                        let clean = metadata["native_spawn_cleanup"].as_bool().unwrap_or(false);
+                        if self.reserve_failed_recovery(&attempt, &bound).await {
+                            self.stop_and_retire(run, terminal, clean).await;
+                        } else {
+                            self.rotate_recovery(run, phase).await;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        self.rotate_recovery(run, phase).await;
+                        continue;
+                    }
                 }
             }
             let ended = if status == "pending" {
@@ -382,16 +468,70 @@ impl SpawnHost {
                 } else {
                     self.retire(run, clean).await;
                 }
+                self.deliver_failed_completion(run).await;
+            } else if !stopping {
+                self.rotate_recovery(run, phase).await;
             }
         }
+    }
+
+    // A committed start clears its phase in the same transaction as its receipt. A
+    // successful reservation therefore proves that a start with an uncertain result did not commit.
+    async fn reserve_failed_recovery(
+        &self,
+        attempt: &Attempt,
+        bound: &TerminalIncarnation,
+    ) -> bool {
+        let id = &attempt.identity;
+        self.pool.transaction(None, async |tx| {
+            tx.acquire_lock(&SessionVariableTransfer::new([id.child_session_id])).await?;
+            tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id.child_session_id]).await?;
+            let changed = tx.query_opt(
+                "UPDATE agent_runs SET status = 'error', completed_at = now(), updated_at = now(),
+                       error = 'Live agent launch could not be finalized',
+                       resume_metadata_json = resume_metadata_json
+                         || '{\"native_spawn_phase\":\"stop\",\"native_spawn_stop_completion\":true}'::jsonb
+                 WHERE id = $1 AND machine_id = $2 AND child_session_id = $3 AND terminal_id = $4
+                   AND status IN ('pending', 'running')
+                   AND resume_metadata_json ->> 'native_spawn_phase' IN ('requested', 'uncertain')
+                 RETURNING started_at IS NOT NULL",
+                &[&id.run_id, &id.machine_id, &id.child_session_id, &bound.terminal_id],
+            ).await?;
+            let Some(changed) = changed else {
+                return Ok(false);
+            };
+            let row = repository::get_for_update(tx, bound.terminal_id).await?;
+            anyhow::ensure!(row.is_some_and(|row| row.agent_run_id == Some(id.run_id)
+                && row.machine_id == id.machine_id && row.session_id == Some(id.child_session_id)
+                && row.attempt_generation == bound.attempt_generation),
+                "unfinalized launch no longer has the observed terminal");
+            settle::release_failed_seat(tx, attempt, changed.try_get(0)?).await?;
+            Ok::<_, anyhow::Error>(true)
+        }).await.is_ok_and(|reserved| reserved)
+    }
+
+    async fn rotate_recovery(&self, run: Uuid, phase: &str) {
+        let _ = self.pool.transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json
+                   || jsonb_build_object('native_spawn_last_probe', EXTRACT(EPOCH FROM clock_timestamp()))
+                 WHERE id = $1 AND machine_id = $2
+                   AND status IN ('pending', 'running')
+                   AND resume_metadata_json ->> 'native_spawn_phase' = $3",
+                &[&run, &self.machine, &phase],
+            ).await
+        }).await;
     }
 }
 
 fn decode_attempt(machine: Uuid, row: &Row) -> anyhow::Result<(Attempt, Value, String)> {
     let run: Uuid = row.try_get(0)?;
+    let child: Uuid = row.try_get(1)?;
     let parent: Uuid = row.try_get(2)?;
     let terminal: Option<Uuid> = row.try_get(4)?;
     let metadata: Value = row.try_get(6)?;
+    let retained_claim: Option<Uuid> = row.try_get(9)?;
+    let task: Option<Uuid> = row.try_get(7)?;
     let placement = terminal
         .zip(row.try_get::<_, Option<String>>(5)?)
         .and_then(|(terminal, key)| PlacementAttempt::from_key(terminal, &key).ok());
@@ -410,11 +550,11 @@ fn decode_attempt(machine: Uuid, row: &Row) -> anyhow::Result<(Attempt, Value, S
             machine_id: machine,
             project_id: row.try_get(3)?,
             run_id: run,
-            child_session_id: row.try_get(1)?,
+            child_session_id: child,
             parent_session_id: parent,
             terminal_id: terminal,
         },
-        claimed_task: row.try_get(7)?,
+        claimed_task: task.filter(|_| retained_claim == Some(child)),
         actor: metadata["caller_session_id"]
             .as_str()
             .and_then(|id| id.parse().ok())

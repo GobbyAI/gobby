@@ -234,6 +234,7 @@ impl SpawnHost {
             .ok_or(SpawnError::Failed)?;
         self.retry_retirements().await;
         self.recover_before_retry(&selection, &args).await?;
+        self.recover_unsettled(false).await;
         let reservation = match Reservation::new(&selection, &args) {
             Ok(reservation) => reservation,
             Err(error) => return Ok(error),
@@ -523,7 +524,7 @@ impl SpawnHost {
                 let started = self
                     .pool
                     .transaction(None, async |tx| {
-                        settle::started(tx, &attempt, args.claim, reply.pid).await
+                        settle::started(tx, &attempt, args.claim, reply.pid, None).await
                     })
                     .await;
                 if started.is_ok_and(|started| started) {
@@ -601,18 +602,37 @@ impl SpawnHost {
                 .await
             })
             .await;
-        if !committed.is_ok_and(|committed| committed) {
-            return;
+        match committed {
+            Ok(true) => {}
+            Ok(false) if attempt.identity.machine_id == self.machine => {
+                if let Some(terminal) = attempt.identity.terminal_id {
+                    self.retire_finished_preparation(
+                        attempt.identity.run_id,
+                        terminal,
+                        clean_isolation,
+                    )
+                    .await;
+                }
+                return;
+            }
+            _ => return,
         }
         self.release_settled_placement(attempt).await;
         if attempt.identity.machine_id == self.machine {
             self.finish_retirement(attempt.identity.run_id, clean_isolation)
                 .await;
         }
-        if let Some(completion) = &self.completion {
+        self.deliver_failed_completion(attempt.identity.run_id)
+            .await;
+    }
+
+    async fn deliver_failed_completion(&self, run_id: Uuid) {
+        if let Some(completion) = &self.completion
+            && self.holds_lease().await
+        {
             let _ = completion
                 .deliver_completion(CompletionHandoff::Existing {
-                    run_id: attempt.identity.run_id,
+                    run_id,
                     message: None,
                 })
                 .await;

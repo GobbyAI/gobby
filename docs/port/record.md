@@ -9049,6 +9049,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Native spawn activation conditions (#27399, #26054).** The node launch path in `crates/gdaemon/src/nodes/agents/launch.rs` owns consuming `SpawnPayload.code_index_preflight` and sharing Python's best-effort preflight with hub-local launches for non-doc worktrees and clones. Before either launch path activates, `crates/gdaemon/src/nodes/agents/repair.rs` owns the non-Droid `.mcp.json` check for readable JSON, a `mcpServers.gobby` entry with the managed `gmcp` command and empty arguments, and the Claude configuration check for readable JSON and a `gobby` registration under the checkout path or its canonical path. Droid retains its separate configuration path.
 
+- **Additional native spawn activation checks (#27399, #26054).** `crates/gdaemon/src/agent_spawn/isolation.rs` owns reconciling an owned directory or branch left after Git creation began and before its durable creation proof, including failure, deadline and daemon loss. `crates/gdaemon/src/agent_spawn/dispatch.rs` enforces the stricter native policy of refusing a disabled or non-SRT agent sandbox. `crates/gdaemon/src/agent_spawn/production.rs` starts the host once per lease, so an activation failure such as an exceeded SRT lock wait leaves it unavailable for that lease. The `agent_started` receipt's `claim` field records the request. The task owner and the run's `claimed_session_id` record the outcome. Activation requires a passing Linux CI build of the landed code. The local cross-check stopped at `openssl-sys` and `whisper-rs-sys`. Windows compile legs remain with release CI.
+
 <!-- gport:end found:AG-1 -->
 
 ### AG-2
