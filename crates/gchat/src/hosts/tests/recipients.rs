@@ -3,6 +3,71 @@ use gobby_core::admission::Confinement;
 use super::*;
 
 #[tokio::test]
+async fn caller_reset_preserves_peer_binding_and_requires_a_fresh_heartbeat_for_turn_output() {
+    let rig = Rig::new();
+    rig.send("chat_message", "reset-binding-warmup").await;
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut Vec::new(), |frame| frame["done"] == true)
+        .await
+        .expect("warmup turn finishes");
+    let peer = rig.bind_peer().await;
+    let connection = WsConnection {
+        id: WsConnectionId::new(2),
+        caller: Caller::BreakGlass,
+        sender: peer.clone(),
+    };
+
+    assert!(
+        rig.runtime
+            .reset_caller_conversation(&Caller::BreakGlass, ID)
+            .await
+            .expect("caller reset succeeds")
+    );
+    assert_eq!(
+        rig.runtime
+            .connection_conversation_id(connection.id)
+            .as_deref(),
+        Some(ID),
+        "reset must keep the peer bound to its conversation"
+    );
+    {
+        let state = rig.runtime.state();
+        let binding = state
+            .connections
+            .get(&connection.id)
+            .expect("peer remains bound");
+        assert!(
+            binding.delivery.is_none(),
+            "reset must revoke turn delivery"
+        );
+    }
+
+    rig.send("chat_message", lifecycle::ORPHAN_CANCEL).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["content"] == "ready to stop")
+        .await
+        .expect("owner receives the first post-reset chunk");
+    assert!(
+        peer.0.lock().unwrap().is_empty(),
+        "peer received turn output before its heartbeat"
+    );
+
+    rig.runtime
+        .handle(&connection, "heartbeat", json!({"conversation_id": ID}))
+        .await
+        .unwrap();
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("post-reset turn finishes");
+    assert!(
+        peer.0.lock().unwrap().iter().any(|frame| {
+            frame["request_id"] == lifecycle::ORPHAN_CANCEL && frame["done"] == true
+        })
+    );
+}
+
+#[tokio::test]
 async fn launch_preserves_peer_binding_and_requires_a_fresh_heartbeat_for_turn_output() {
     let rig = Rig::new();
     rig.send("chat_message", "binding-warmup").await;
