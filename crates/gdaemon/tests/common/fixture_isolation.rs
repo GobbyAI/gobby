@@ -178,7 +178,12 @@ impl FixtureRoot {
             "front_door": {"enabled": true, "routes": {"startup_progress": "native"}},
             "datastore_mode": "local",
         });
-        std::fs::write(self.bootstrap_path(), bootstrap.to_string()).expect("write the bootstrap");
+        gobby_core::durable_file::durable_replace(
+            &self.bootstrap_path(),
+            bootstrap.to_string().as_bytes(),
+            0o600,
+        )
+        .expect("write the bootstrap");
     }
 }
 

@@ -308,7 +308,8 @@ mod serving_owner {
 fn disabled_front_door_refuses_with_typed_message() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("bootstrap.yaml");
-    std::fs::write(&path, "front_door:\n  enabled: false\n").expect("write bootstrap");
+    gobby_core::durable_file::durable_replace(&path, b"front_door:\n  enabled: false\n", 0o600)
+        .expect("write bootstrap");
 
     let error = load_enabled_bootstrap(&path).expect_err("disabled front door must refuse");
 

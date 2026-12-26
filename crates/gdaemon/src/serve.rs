@@ -1,5 +1,7 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
+#[cfg(unix)]
+pub mod bootstrap_mode;
 mod embedding_generation;
 pub(crate) use embedding_generation::ServingRegistration;
 pub use embedding_generation::{ServingConsumer, ServingSource};
@@ -9,12 +11,16 @@ use std::future::Future;
 use std::sync::Arc;
 use std::{net::SocketAddr, path::Path};
 
+#[cfg(unix)]
+use self::bootstrap_mode::read_bootstrap_file as read_hub_database_bootstrap_file;
 use anyhow::{Context, Result};
 #[cfg(all(test, unix))]
 use gobby_core::bootstrap::RunMode;
+#[cfg(not(unix))]
+use gobby_core::bootstrap::read_hub_database_bootstrap_file;
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
-    HubDatabaseBootstrap, RouteBackend, TlsMode, read_hub_database_bootstrap_file,
+    HubDatabaseBootstrap, RouteBackend, TlsMode,
 };
 use gobby_core::family::FamilyContext;
 #[cfg(any(unix, windows))]

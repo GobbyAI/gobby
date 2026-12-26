@@ -116,13 +116,15 @@ async fn node_adopts_terminal_host() -> Result<()> {
     let first = TcpListener::bind("127.0.0.1:0")?;
     let second = TcpListener::bind("127.0.0.1:0")?;
     let port = first.local_addr()?.port();
-    fs::write(
-        home.path().join("bootstrap.yaml"),
+    gobby_core::durable_file::durable_replace(
+        &home.path().join("bootstrap.yaml"),
         format!(
             "datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:1\napi_key: node-test-key\n\
          daemon_port: {port}\nwebsocket_port: {}\nbind_host: 127.0.0.1\n",
             second.local_addr()?.port()
-        ),
+        )
+        .as_bytes(),
+        0o600,
     )?;
     fs::write(
         home.path().join("machine_id"),
