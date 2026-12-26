@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::{AdmissionHandle, Door, LOG, Lease, RESPONSE_CAPABILITY, Taken, claim_detached};
 use crate::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
-use crate::adapters::capabilities::provider_capabilities;
+use crate::adapters::capabilities::logged_event_type;
 use crate::envelope::Envelope;
 use crate::hook_responses as answer;
 
@@ -53,12 +53,9 @@ pub enum ReplayOutcome {
 pub const REPLAYED_HOLD_REASON: &str =
     "Approval was not asked: this hook was replayed from the inbox.";
 
-/// Logs a replay cut at its time limit. The event type comes from the source's own table, so
-/// nothing of the envelope reaches the line.
+/// Logs a replay cut at its time limit.
 fn log_cut(stage: &str, source: &str, hook_type: &str, waited: Duration, elapsed: Duration) {
-    let event_type = provider_capabilities(source)
-        .and_then(|provider| provider.get_hook(hook_type))
-        .map_or("unlisted", |hook| hook.event_type);
+    let event_type = logged_event_type(source, hook_type);
     let waited_ms = waited.as_millis();
     let elapsed_ms = elapsed.as_millis();
     tracing::warn!(target: LOG, stage, event_type, waited_ms, elapsed_ms, "replayed hook cut at its time limit");

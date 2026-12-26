@@ -40,7 +40,10 @@ use gobby_core::{
     recovery_step::{DrainFields, NativeRecoveryStep, StepInput, StepOutput},
     route_family::BoxFut,
 };
-use gobby_ingress::replay_decision::{ReplayRequest, decide_admitted_replay};
+use gobby_ingress::{
+    adapters::capabilities::logged_event_type,
+    replay_decision::{ReplayRequest, decide_admitted_replay},
+};
 use gobby_sessions::hook_rows::HookMutationScope;
 use serde_json::{Map, Value};
 use std::{
@@ -534,7 +537,13 @@ impl Core {
                         .await
                         .disposition;
                 if disposition != "execute" {
-                    return self.apply(id, path, disposition, &identity, attempt).await;
+                    let settled = self
+                        .apply(id, path, disposition, &identity, attempt)
+                        .await?;
+                    if disposition == "archived" && settled > 0 {
+                        log_archived(map, age);
+                    }
+                    return Ok(settled);
                 }
                 if hub.admits(text(
                     map.get("input_data")
@@ -868,6 +877,14 @@ pub(crate) fn provider_session_id(input_data: Option<&Value>) -> Option<&str> {
     PROVIDER_SESSION_KEYS
         .iter()
         .find_map(|key| nonempty(data.get(*key)))
+}
+
+/// Logs a hook that moved to quarantine unrun, because its session has gone past it.
+fn log_archived(envelope: &Map<String, Value>, age: f64) {
+    let field = |key| text(envelope.get(key)).unwrap_or_default();
+    let event_type = logged_event_type(field("source"), field("hook_type"));
+    let age_s = age as u64;
+    tracing::warn!(target: "gobby.hooks", event_type, age_s, "queued hook archived as superseded");
 }
 
 fn text(value: Option<&Value>) -> Option<&str> {
