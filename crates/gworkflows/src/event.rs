@@ -226,9 +226,9 @@ pub struct HookResponse {
     pub trigger_action: Option<String>,
     pub metadata: Map<String, Value>,
     pub context_parts: Vec<ContextPart>,
-    /// The resolved targets of this call that a blocking rule's plan write check let through,
-    /// when no rule of the pass failed or blocked. The rule pass alone sets it. It is never
-    /// read from an event, a variable or a rule, and never stored or sent out.
+    /// The write of this call that a blocking rule's plan write check or workspace check let
+    /// through, when no rule of the pass failed or blocked. The rule pass alone sets it. It is
+    /// never read from an event, a variable or a rule, and never stored or sent out.
     pub plan_write: Option<AdmittedWrite>,
 }
 

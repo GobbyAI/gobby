@@ -64,8 +64,9 @@ pub enum LifecycleDecision {
 pub struct LifecyclePass {
     pub decision: LifecycleDecision,
     pub prompt_delivery: Option<PromptDelivery>,
-    /// The resolved targets a blocking rule's plan write check let through for this call. Only
-    /// the rule engine sets it: no payload, tool input, variable or reply field reaches it.
+    /// The write a blocking rule's plan write check or workspace check let through for this
+    /// call. Only the rule engine sets it: no payload, tool input, variable or reply field
+    /// reaches it.
     pub plan_write: Option<AdmittedWrite>,
 }
 

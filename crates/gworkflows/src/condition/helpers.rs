@@ -421,12 +421,14 @@ pub fn is_path_helper(name: &str) -> bool {
 pub(crate) const PLAN_WRITE_CHECK: &str = "plan_write_paths_allowed";
 pub(crate) const WRITE_PATHS_WITHIN: &str = "write_paths_within";
 
+pub(crate) use paths::plan_write::PlanWriteCheck;
+
 /// `plan_write_paths_allowed` with the targets it resolved.
 pub(crate) fn check_plan_write<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     host: &PathHost,
     args: &Args,
-) -> Result<paths::plan_write::PlanWriteCheck, HelperError> {
+) -> Result<PlanWriteCheck, HelperError> {
     paths::plan_write::check(reads, host, args)
 }
 

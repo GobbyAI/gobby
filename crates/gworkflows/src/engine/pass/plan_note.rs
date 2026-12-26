@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use gobby_sessions::approval_policy::AdmittedWrite;
 
 use super::{PassError, PassMode, PassScope, Run, is_block};
-use crate::condition::helpers::{self, PLAN_WRITE_CHECK, WRITE_PATHS_WITHIN};
+use crate::condition::helpers::{self, PLAN_WRITE_CHECK, PlanWriteCheck, WRITE_PATHS_WITHIN};
 use crate::condition::value::{Value, py_eq, truthy};
 use crate::condition::{Args, HelperError, HelperFuture, Scope};
 use crate::engine::compiled::CompiledRule;
@@ -18,6 +18,8 @@ use crate::seams::NodeCheckoutBackend;
 #[derive(Default)]
 pub(in crate::engine) struct PlanNote {
     admitted: Option<Vec<PathBuf>>,
+    /// A plan write check said no in a blocking rule for this event, applied or not.
+    refused: bool,
     spoiled: bool,
 }
 
@@ -38,7 +40,7 @@ impl PlanNote {
         let targets = self.admitted.filter(|_| !self.spoiled)?;
         Some(AdmittedWrite {
             targets,
-            is_plan: true,
+            is_plan: !self.refused,
         })
     }
 }
@@ -75,8 +77,8 @@ impl Call {
 struct Recorded<'r, 's, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     scope: PassScope<'s, 'q, 't, 'i, 'c, B>,
     calls: &'r mut Vec<Call>,
-    /// The targets of each plan write check that ran.
-    checks: &'r mut Vec<Option<Vec<PathBuf>>>,
+    /// Each plan write check that ran.
+    checks: &'r mut Vec<PlanWriteCheck>,
 }
 
 impl<B: NodeCheckoutBackend + Send> Scope for Recorded<'_, '_, '_, '_, '_, '_, B> {
@@ -95,8 +97,9 @@ impl<B: NodeCheckoutBackend + Send> Scope for Recorded<'_, '_, '_, '_, '_, '_, B
             Some(host) if name == PLAN_WRITE_CHECK => {
                 let checked = helpers::check_plan_write(self.scope.reads, host, &args);
                 let answer = checked.map(|check| {
-                    self.checks.push(check.targets);
-                    Value::Bool(check.allowed)
+                    let allowed = check.allowed;
+                    self.checks.push(check);
+                    Value::Bool(allowed)
                 });
                 Box::pin(async move { answer })
             }
@@ -143,11 +146,11 @@ impl<B: NodeCheckoutBackend + Send> Scope for Refusing<'_, '_, '_, '_, '_, '_, B
 }
 
 /// The targets every check of the condition resolved alike.
-fn agreed(mut checks: Vec<Option<Vec<PathBuf>>>) -> Option<Vec<PathBuf>> {
-    let last = checks.pop()??;
+fn agreed(mut checks: Vec<PlanWriteCheck>) -> Option<Vec<PathBuf>> {
+    let last = checks.pop()?.targets?;
     checks
         .iter()
-        .all(|check| check.as_ref() == Some(&last))
+        .all(|check| check.targets.as_ref() == Some(&last))
         .then_some(last)
 }
 
@@ -181,6 +184,7 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             .await;
         let passed = matches!(&value, Ok(value) if !truthy(value));
         let holds = self.judged(value, fail_closed)?;
+        self.plan.refused |= checks.iter().any(|check| !check.allowed);
         if passed && let Some(targets) = agreed(checks) {
             let refused = condition
                 .evaluate(&mut Refusing {

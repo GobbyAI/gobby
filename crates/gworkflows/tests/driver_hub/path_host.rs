@@ -750,6 +750,7 @@ async fn a_write_is_a_plan_only_when_every_check_that_ran_said_yes() {
     let block = json!({"type": "block", "reason": "Fixture refusal"});
     let narrow = "plan_write_paths_allowed(tool_input, source, \
                   plan_files={'claude': ['~/.claude/own/*.md']})";
+    let unlisted = "plan_write_paths_allowed(tool_input, source, plan_files={'claude': ['*']})";
     let within = format!("write_paths_within(event.data, tool_input, ['{USER_HOME}/.claude'])");
     let blocks = |id: u128, check: &str| {
         let when = format!("not {check} and not {within}");
@@ -762,6 +763,20 @@ async fn a_write_is_a_plan_only_when_every_check_that_ran_said_yes() {
         ("no alone", vec![no()], false),
         ("yes, then no", vec![yes(), no()], false),
         ("no, then yes", vec![no(), yes()], false),
+        (
+            "yes, then no in a rule that does not apply",
+            vec![
+                yes(),
+                other(934, &format!("not {narrow} and False"), block.clone()),
+            ],
+            false,
+        ),
+        // A check without a valid list resolves nothing, so only the first rule leaves targets.
+        (
+            "yes, then no valid list",
+            vec![yes(), blocks(933, unlisted)],
+            false,
+        ),
         (
             "both answers in one rule",
             vec![denial(&format!("not {narrow} and not {PLAN_CHECK}"))],

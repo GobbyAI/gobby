@@ -27,6 +27,7 @@ impl Chat {
         let (Ok((ChatMode::Plan, _)), "Write" | "Edit") = (mode, tool) else {
             return;
         };
+        let admitted = admitted.filter(|write| write.is_plan);
         let (Some(fields), Some(admitted)) = (input.as_object(), admitted) else {
             return;
         };
