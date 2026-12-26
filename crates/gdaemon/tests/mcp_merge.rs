@@ -566,8 +566,7 @@ fn merge_verification_runs_only_the_configured_command_in_the_checkout() -> Resu
     };
 
     let admitted = run("/bin/pwd");
-    assert_eq!(admitted["success"], true, "{admitted}");
-    assert_eq!(admitted["exit_code"], 0);
+    assert_eq!(admitted["exit_code"], 0, "{admitted}");
     assert_eq!(admitted["stdout"], format!("{}\n", gateway.root.display()));
     assert_eq!(admitted["stderr"], "");
     let altered = run("/bin/pwd -P");
@@ -644,7 +643,7 @@ fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result
     };
     assert!(std::env::var_os("DATABASE_URL").is_some());
     let environment = run(env_names, 5);
-    assert_eq!(environment["success"], true, "{environment}");
+    assert_eq!(environment["exit_code"], 0, "{environment}");
     let names = environment["stdout"]
         .as_str()
         .context("environment names")?;
@@ -657,14 +656,14 @@ fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result
         "{names}"
     );
     let output = run("make -f Verify.mk output", 5);
-    assert_eq!(output["success"], true, "{output}");
+    assert_eq!(output["exit_code"], 0, "{output}");
     for (stream, expected_byte) in [("stdout", b'x'), ("stderr", b'y')] {
         let captured = output[stream].as_str().context("captured stream")?;
         assert_eq!(captured.len(), 64 * 1024, "{stream}");
         assert!(captured.bytes().all(|byte| byte == expected_byte));
     }
     let control = run("make -f Verify.mk timeout", 10);
-    assert_eq!(control["success"], true, "{control}");
+    assert_eq!(control["exit_code"], 0, "{control}");
     fs::remove_file(gateway.root.join("verification-started"))?;
     fs::remove_file(gateway.root.join("verification-finished"))?;
 
@@ -776,7 +775,7 @@ fn merge_apply_refuses_a_conflict_changed_after_model_resolution() -> Result<()>
         "merge_resolve",
         &json!({"conflict_id": status["conflicts"][0]["id"], "use_ai": true}),
     ));
-    assert_eq!(resolved["success"], true, "{resolved}");
+    assert_eq!(resolved["conflict"]["status"], "resolved", "{resolved}");
     assert_eq!(resolved["conflict"]["resolved_content"], answer);
     assert_eq!(fs::read_to_string(&file)?, original);
 
@@ -790,8 +789,8 @@ fn merge_apply_refuses_a_conflict_changed_after_model_resolution() -> Result<()>
     let before = snapshot(&mut db)?;
     fs::write(&file, &changed)?;
     let refused = runtime.block_on(gateway.call("merge_apply", &id));
-    assert_eq!(refused["success"], false, "{refused}");
     assert!(refused["error_code"].is_string(), "{refused}");
+    assert!(refused.get("commit_sha").is_none(), "{refused}");
     assert_eq!(fs::read_to_string(&file)?, changed);
     assert_eq!(fs::read(root.join(".git/index"))?, index);
     assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
@@ -800,7 +799,9 @@ fn merge_apply_refuses_a_conflict_changed_after_model_resolution() -> Result<()>
 
     fs::write(&file, original)?;
     let applied = runtime.block_on(gateway.call("merge_apply", &id));
-    assert_eq!(applied["success"], true, "{applied}");
+    let commit = git(root, &["rev-parse", "HEAD"])?;
+    assert_ne!(commit, head);
+    assert_eq!(applied["commit_sha"], commit, "{applied}");
     assert_eq!(fs::read_to_string(&file)?, answer);
     Ok(())
 }
@@ -842,7 +843,7 @@ fn merge_resolve_falls_back_to_the_whole_file_after_an_invalid_hunk_reply() -> R
     ]);
 
     let result = runtime.block_on(gateway.call("merge_resolve", &resolve_args));
-    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["conflict"]["status"], "resolved", "{result}");
     assert_eq!(result["tier"], "full_file_ai");
     assert_eq!(result["conflict"]["resolved_content"], combined);
     let prompts = model.prompts.lock().unwrap();
