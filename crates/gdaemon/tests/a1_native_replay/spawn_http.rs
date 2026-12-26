@@ -771,15 +771,15 @@ fn spawn_http_losing_the_lease_while_claim_waits_leaves_task_and_frames_untouche
         let (answer, crossing) = tokio::join!(exchange(&door, &request, &headers), lose);
         let (reached, committed_sessions) = crossing?;
         assert_eq!(answer.status, 503);
-        assert_eq!(
-            answer.json(),
-            json!({"detail": "Active daemon lease required"})
-        );
         assert_eq!(reached?, 1);
         assert_eq!(
             committed_sessions.len(),
             1,
             "registration preceded the claim"
+        );
+        assert_eq!(
+            answer.json(),
+            json!({"detail": "Active daemon lease required", "conversation_id": committed_sessions[0]})
         );
         assert_eq!(web_chat_sessions(run.db).await?, committed_sessions);
         let after: Value = run

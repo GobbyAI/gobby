@@ -1,7 +1,170 @@
 use super::*;
+use uuid::Uuid;
 
 const AGENT: &str = "synthetic-managed-http";
 const PERSONA: &str = "synthetic-persona-http";
+
+async fn install_start_state_fixture(db: &Client, state: &str) -> Result<(), String> {
+    let trigger = match state {
+        "success" => {
+            "CREATE TRIGGER fixture_start_state BEFORE UPDATE OF status ON agent_runs
+            FOR EACH ROW EXECUTE FUNCTION fixture_start_state('success')"
+        }
+        "queued" => {
+            "CREATE TRIGGER fixture_start_state BEFORE UPDATE OF status ON agent_runs
+            FOR EACH ROW EXECUTE FUNCTION fixture_start_state('queued')"
+        }
+        "blocked" => {
+            "CREATE TRIGGER fixture_start_state BEFORE UPDATE OF status ON agent_runs
+            FOR EACH ROW EXECUTE FUNCTION fixture_start_state('blocked')"
+        }
+        _ => unreachable!("unsupported start state fixture"),
+    };
+    db.batch_execute(
+        "CREATE FUNCTION fixture_start_state() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.status = 'running' AND NEW.pid = 12345 THEN
+                 IF TG_ARGV[0] = 'blocked' THEN
+                     PERFORM pg_advisory_xact_lock(27401);
+                 ELSE
+                     NEW.status := TG_ARGV[0];
+                     NEW.pid := NULL;
+                 END IF;
+             END IF;
+             RETURN NEW;
+         END;
+         $$",
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    db.batch_execute(trigger)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn spawn_http_retains_run_ids_when_lease_is_lost_after_dispatch() {
+    in_fresh_run(None, async |run| {
+        let (request, _) = seed_managed(run).await?;
+        install_start_state_fixture(run.db, "blocked").await?;
+        let family = Box::leak(Box::new(AgentsFamily::new()));
+        let (lease, receiver) = watch::channel(LeaseState::Active);
+        let io = Arc::new(FakeIo::for_http(false));
+        let (door, frames, _) =
+            spawn_door_with_host(run, family, receiver, Some(Arc::clone(&io))).await?;
+        let headers = [bearer(run.operator)];
+        run.db
+            .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(27401)")
+            .await
+            .map_err(|error| error.to_string())?;
+        let lose = async {
+            let blocked = wait_for_blocked(run.db, 1).await;
+            lease.send_replace(LeaseState::Lost);
+            run.db
+                .batch_execute("ROLLBACK")
+                .await
+                .map_err(|error| error.to_string())?;
+            blocked
+        };
+        let (answer, blocked) = tokio::join!(exchange(&door, &request, &headers), lose);
+        assert_eq!(blocked?, 1);
+        assert_eq!(io.dispatches(), 1);
+        assert!(frames.0.lock().expect("frame log").is_empty());
+        let launch = io.last_launch().expect("host launch envelope");
+        assert_eq!(answer.status, 503);
+        let body = answer.json();
+        assert_eq!(body["run_id"], launch.run_id.to_string());
+        assert_eq!(
+            body["child_session_id"],
+            launch.child_session_id.to_string()
+        );
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("check the run before retrying")
+        );
+        Ok(())
+    });
+}
+
+#[test]
+fn spawn_http_treats_a_run_that_already_succeeded_as_started() {
+    in_fresh_run(None, async |run| {
+        let (request, _) = seed_managed(run).await?;
+        install_start_state_fixture(run.db, "success").await?;
+        let family = Box::leak(Box::new(AgentsFamily::new()));
+        let (_lease, receiver) = watch::channel(LeaseState::Active);
+        let io = Arc::new(FakeIo::for_http(false));
+        let (door, frames, _) =
+            spawn_door_with_host(run, family, receiver, Some(Arc::clone(&io))).await?;
+        let answer = exchange(&door, &request, &[bearer(run.operator)]).await;
+        let launch = io.last_launch().expect("host launch envelope");
+        assert_eq!(io.dispatches(), 1);
+        assert_eq!(answer.status, 200);
+        let body = answer.json();
+        assert_eq!(body["run_id"], launch.run_id.to_string());
+        assert_eq!(
+            body["child_session_id"],
+            launch.child_session_id.to_string()
+        );
+        assert!(body.get("pid").is_none());
+        assert_eq!(frames.0.lock().expect("frame log").len(), 1);
+        Ok(())
+    });
+}
+
+#[test]
+fn spawn_http_waits_for_a_queued_run_to_start() {
+    in_fresh_run(None, async |run| {
+        let (request, _) = seed_managed(run).await?;
+        install_start_state_fixture(run.db, "queued").await?;
+        let family = Box::leak(Box::new(AgentsFamily::new()));
+        let (_lease, receiver) = watch::channel(LeaseState::Active);
+        let io = Arc::new(FakeIo::for_http(false));
+        let (door, _, _) =
+            spawn_door_with_host(run, family, receiver, Some(Arc::clone(&io))).await?;
+        let headers = [bearer(run.operator)];
+        let request = exchange(&door, &request, &headers);
+        tokio::pin!(request);
+        let queue_visible = async {
+            loop {
+                let queued = run
+                    .db
+                    .query_opt("SELECT id FROM agent_runs WHERE status = 'queued'", &[])
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(row) = queued {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    return Ok::<Uuid, String>(row.get(0));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let id = tokio::select! {
+            answer = &mut request => panic!("spawn replied while still queued: {}", answer.status),
+            result = tokio::time::timeout(Duration::from_secs(5), queue_visible) => {
+                result.map_err(|error| error.to_string())??
+            }
+        };
+        assert_eq!(
+            run.db
+                .execute(
+                    "UPDATE agent_runs SET status = 'running', pid = 23456 WHERE id = $1",
+                    &[&id]
+                )
+                .await
+                .map_err(|error| error.to_string())?,
+            1
+        );
+        let answer = request.await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.json()["run_id"], id.to_string());
+        assert_eq!(answer.json()["pid"], 23456);
+        assert_eq!(io.dispatches(), 1);
+        Ok(())
+    });
+}
 
 async fn seed_managed(run: &RunContext<'_>) -> Result<(Value, Seeded), String> {
     let case = spawn_case("agents_http_spawn_web_chat");
