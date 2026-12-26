@@ -560,6 +560,21 @@ fn plans_registry_archive_commit_failure_leaves_the_source_available_for_retry()
     assert!(!destination.exists());
 
     db.batch_execute("DROP TRIGGER refuse_archive_for_test ON plans")?;
+    fs::create_dir_all(destination.parent().context("archive parent")?)?;
+    let occupied = b"A different file already lives here.\n";
+    fs::write(&destination, occupied)?;
+    let collision = call()?;
+    assert_refused(&collision, "different file at archive destination");
+    assert!(
+        collision["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("archive destination already exists:"))
+    );
+    assert_eq!(fixture.rows(&hub.harness), before);
+    assert_eq!(fs::read(&source)?, original);
+    assert_eq!(fs::read(&destination)?, occupied);
+    fs::remove_file(&destination)?;
+
     let answer = call()?;
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(fixture.rows(&hub.harness)[0]["state"], "archived");
