@@ -261,6 +261,43 @@ async fn matching_execution_consumes_approval_once_and_duplicate_is_ignored() {
 }
 
 #[tokio::test]
+async fn only_a_result_for_an_execution_in_this_turn_reaches_output() {
+    let call = called(&read("read-1"));
+    let result = |id: &str| {
+        notification(json!({
+            "type": "tool_result",
+            "messageId": "msg-1",
+            "toolUseId": id,
+            "content": {"success": true},
+            "isError": false
+        }))
+    };
+    let script = format!(
+        "{}stdout {call}\nstdout {}\nstdout {}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        result("foreign-execution"),
+        result("read-1"),
+        idle(),
+    );
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    assert_eq!(
+        fixture.turn("results", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+
+    let frames = fixture.frames();
+    let results: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "tool_status" && frame["status"] == "completed")
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["tool_call_id"], "read-1");
+    assert_eq!(results[0]["result"], json!({"success": true}));
+    assert_eq!(completed(&frames, "results"), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn reused_execution_id_with_changed_input_interrupts_the_turn() {
     let changed = called(&tool(
         "read-1",

@@ -135,6 +135,45 @@ async fn absent_launch_refuses_before_start_and_valid_launch_starts_one_child() 
 }
 
 #[tokio::test]
+async fn uncorrelated_initialization_never_delivers_a_prompt() {
+    for id in [None, Some("different-initialization")] {
+        let mut reply = json!({
+            "jsonrpc": "2.0",
+            "type": "response",
+            "factoryApiVersion": "1.0.0",
+            "factoryProtocolVersion": "1.25.0",
+            "fixtureCorrelation": "$request_id",
+            "result": {"sessionId": "foreign-session"}
+        });
+        if let Some(id) = id {
+            reply["id"] = json!(id);
+        }
+        let script = format!("{START}reply-json-rpc {reply}\nexit 0\n");
+        let fixture = Fixture::new(&script, ChatMode::Bypass);
+        assert_eq!(
+            fixture.turn("uncorrelated-init", PROMPT).await,
+            CallerTurnEnd::Finished
+        );
+
+        assert!(fixture.record(1).is_some());
+        let frames = fixture.frames();
+        assert!(frames.iter().any(|frame| frame["type"] == "error"));
+        assert_eq!(completed(&frames, "uncorrelated-init"), 0);
+        assert!(!fixture.trace().contains(&"prompt delivered"));
+        fixture.stop().await;
+    }
+
+    let fixture = Fixture::new(&success_script(), ChatMode::Bypass);
+    assert_eq!(
+        fixture.turn("correlated-init", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert!(fixture.trace().contains(&"prompt delivered"));
+    assert_eq!(completed(&fixture.frames(), "correlated-init"), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn connected_turn_delivers_text_and_one_terminal_frame() {
     let script = format!(
         "{}stdout {}\nstdout {}\nstdout {}\nhang\n",
@@ -158,6 +197,77 @@ async fn connected_turn_delivers_text_and_one_terminal_frame() {
     assert_eq!(completed(&frames, "stream"), 1);
     assert!(frames.iter().all(|frame| frame["type"] != "error"));
     assert_eq!(fixture.trace(), ["prompt delivered", "answer", "done"]);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn thinking_delta_is_visible_while_unknown_notification_is_ignored() {
+    let thinking = notification(json!({
+        "type": "thinking_text_delta",
+        "messageId": "msg-1",
+        "blockIndex": 0,
+        "textDelta": "Planning"
+    }));
+    let unknown = notification(json!({
+        "type": "fixture_unknown_notification",
+        "textDelta": PRIVATE_DIAGNOSTIC
+    }));
+    let script = format!(
+        "{}stdout {unknown}\nstdout {thinking}\nstdout {}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        text(),
+        idle()
+    );
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    assert_eq!(
+        fixture.turn("thinking", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+
+    let frames = fixture.frames();
+    assert!(
+        frames
+            .iter()
+            .any(|frame| { frame["type"] == "chat_thinking" && frame["content"] == "Planning" })
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["content"] == "fixture answer")
+    );
+    assert!(frames.iter().all(|frame| frame["type"] != "error"));
+    assert!(
+        frames
+            .iter()
+            .all(|frame| !frame.to_string().contains(PRIVATE_DIAGNOSTIC))
+    );
+    assert_eq!(completed(&frames, "thinking"), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn model_switch_reattaches_with_the_same_sdk_session_and_the_new_model() {
+    const NEW_MODEL: &str = "fixture-model-2";
+    let fixture = Fixture::new("", ChatMode::Bypass);
+    let mut resume = fixture.expected_resume();
+    resume["params"]["modelId"] = json!(NEW_MODEL);
+    let mut reply = initialized();
+    reply["id"] = resume["id"].clone();
+    reply["result"]["settings"]["modelId"] = json!(NEW_MODEL);
+    fixture.set_script(&format!(
+        "{}launch 2\nexpect-stdin-json {resume}\nstdout {reply}\nhang\n",
+        success_script()
+    ));
+    assert_eq!(
+        fixture.turn("initial-model", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(completed(&fixture.frames(), "initial-model"), 1);
+    assert!(fixture.record(2).is_none());
+
+    fixture.switch_model(NEW_MODEL).await.unwrap();
+    assert!(fixture.record(2).is_some());
+    assert!(fixture.record(3).is_none());
     fixture.stop().await;
 }
 

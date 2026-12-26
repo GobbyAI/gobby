@@ -128,6 +128,12 @@ impl Fixture {
         })
     }
 
+    pub(super) async fn switch_model(&self, model: &str) -> Result<(), String> {
+        tokio::time::timeout(WAIT, self.hosts.switch_model(&target(), model))
+            .await
+            .expect("Droid model switch must finish")
+    }
+
     pub(super) fn frames(&self) -> Vec<Value> {
         self.output.frames.lock().unwrap().clone()
     }
