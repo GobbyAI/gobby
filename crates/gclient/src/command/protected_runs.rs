@@ -66,6 +66,9 @@ fn format_duration(duration: Duration) -> String {
 /// Checks the protected runs after caller admission and before issuing a stop.
 ///
 /// Returns whether the stop may proceed. `step` receives a message and whether it is an error.
+/// The caller must bind the stop to the daemon generation it checked. If that generation is
+/// replaced, repeat admission and the run check before stopping the replacement. If no daemon
+/// was present, the stop is already complete.
 pub async fn clear_protected_runs(
     client: &OperatorClient,
     force: bool,
