@@ -1,8 +1,5 @@
 //! Behavioral OAuth contract against a loopback authorization server and an isolated hub.
 
-mod fixture_database;
-#[path = "mcp_oauth/unavailable.rs"]
-mod oauth;
 #[path = "mcp_oauth/remote.rs"]
 mod remote;
 
@@ -14,23 +11,28 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
+use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
+use gobby_daemon::mcp::oauth::{OAuthError, OAuthService, OAuthTarget};
 use gobby_runtime::secrets::SecretStore;
-use gobby_test_support::database::RunDatabase;
-use oauth::{OAuthError, OAuthService, OAuthTarget};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use remote::{
-    BACKOFF, DENIAL, ECHO, HOLD_REFRESH, MALFORMED, PLAIN_ONLY, Remote, browser, returned_callback,
+    BACKOFF, BACKOFF_REGISTRATION, DENIAL, ECHO, HOLD_REFRESH, MALFORMED, PLAIN_ONLY, Remote,
+    browser, returned_callback,
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Method, Request, StatusCode, Url};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(4);
 const WAIT_BOUND: Duration = Duration::from_secs(8);
+const PYTHON_BOUND: Duration = Duration::from_secs(25);
 const DEPLOYMENT: &str = "mcp-oauth-test-deployment";
 const EPOCH: i64 = 14;
 
@@ -41,6 +43,7 @@ struct Local {
     project_id: Uuid,
     secrets: SecretStore,
     service: OAuthService,
+    pool: Arc<Pool>,
     admin: Client,
     database: RunDatabase,
     home: tempfile::TempDir,
@@ -48,10 +51,9 @@ struct Local {
 
 impl Local {
     async fn new() -> Self {
-        let database = tokio::task::spawn_blocking(fixture_database::ready_database)
+        let database = tokio::task::spawn_blocking(isolated_database)
             .await
-            .expect("start the isolated database fixture")
-            .expect("OAuth behavioral tests require an isolated test hub");
+            .expect("start the isolated database fixture");
         let remote = Remote::start()
             .await
             .expect("start a loopback-only fixture");
@@ -85,7 +87,7 @@ impl Local {
         let server_id = Uuid::new_v4();
         let target = OAuthTarget::new(project_id, server_id, remote.fixture.url("/mcp"));
         let secrets = SecretStore::new(Arc::clone(&pool), home.path().to_owned());
-        let service = OAuthService::new(pool, home.path().to_owned(), fence);
+        let service = OAuthService::new(Arc::clone(&pool), home.path().to_owned(), fence);
         Self {
             remote,
             target,
@@ -93,6 +95,7 @@ impl Local {
             project_id,
             secrets,
             service,
+            pool,
             admin,
             database,
             home,
@@ -160,6 +163,46 @@ impl Local {
             .await
             .expect("replace the isolated lease");
     }
+
+    fn python_fixture(&self, operation: &str) -> tokio::process::Command {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/mcp_oauth/check_python_record.py");
+        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut child = tokio::process::Command::new("uv");
+        child
+            .args(["run", "--no-sync", "python", "-I"])
+            .arg(script)
+            .arg(self.home.path())
+            .arg(self.project_id.to_string())
+            .arg(self.server_id.to_string())
+            .arg(self.remote.fixture.url("/mcp").as_str())
+            .arg(operation)
+            .current_dir(project)
+            .env("DATABASE_URL", self.database.url())
+            .env("GOBBY_HOME", self.home.path())
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env_remove("GOBBY_SECRET_KEK_PASSPHRASE")
+            .kill_on_drop(true);
+        child
+    }
+}
+
+fn isolated_database() -> RunDatabase {
+    let url = database_url_for_tests().expect("OAuth tests require an isolated test hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("OAuth tests require an isolated test hub");
+    let identity = schema_identity();
+    start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = gobby_core::postgres::connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )
+    .expect("migrate the isolated OAuth fixture database")
 }
 
 async fn complete_callback(url: Url) -> io::Result<()> {
@@ -314,6 +357,13 @@ async fn oauth_rejects_a_stored_redirect_outside_the_callback_path_before_networ
 async fn oauth_native_encrypted_record_is_readable_through_python_oauth_storage() {
     let local = Local::new().await;
     local.require_login().await;
+    assert!(matches!(
+        local
+            .service
+            .refresh_due(&local.target, after_expiry())
+            .await,
+        Ok(true)
+    ));
     let fixture = &local.remote.fixture;
     let ciphertext = local
         .admin
@@ -324,25 +374,9 @@ async fn oauth_native_encrypted_record_is_readable_through_python_oauth_storage(
         .await
         .expect("read the isolated encrypted OAuth row");
     fixture.assert_hidden(&ciphertext.get::<_, String>(0));
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/mcp_oauth/check_python_record.py");
-    let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut child = tokio::process::Command::new("uv");
-    child
-        .args(["run", "--no-sync", "python", "-I"])
-        .arg(script)
-        .arg(local.home.path())
-        .arg(local.project_id.to_string())
-        .arg(local.server_id.to_string())
-        .arg(fixture.url("/mcp").as_str())
-        .current_dir(project)
-        .env("DATABASE_URL", local.database.url())
-        .env("GOBBY_HOME", local.home.path())
-        .env("GOBBY_TEST_PROTECT", "1")
-        .env_remove("GOBBY_SECRET_KEK_PASSPHRASE")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let result = timeout(WAIT_BOUND, child.output()).await;
+    let mut child = local.python_fixture("read");
+    child.stdin(std::process::Stdio::null());
+    let result = timeout(PYTHON_BOUND, child.output()).await;
     let Ok(Ok(result)) = result else {
         panic!("the isolated Python record reader did not run")
     };
@@ -505,44 +539,105 @@ async fn oauth_reload_uses_the_token_written_while_python_holds_the_lock() {
     let local = Local::new().await;
     local.require_login().await;
     let digest = Sha256::digest(local.record_name().as_bytes());
-    let key = i64::from_be_bytes(digest[..8].try_into().expect("lock key width"));
-    local
-        .admin
-        .query_one("SELECT pg_advisory_lock($1)", &[&key])
-        .await
-        .expect("take Python's advisory lock from a distinct connection");
-    let now = after_expiry();
-    let refresh = local.service.refresh_due(&local.target, now);
+    let high = i64::from(u32::from_be_bytes(
+        digest[..4].try_into().expect("first key word"),
+    ));
+    let low = i64::from(u32::from_be_bytes(
+        digest[4..8].try_into().expect("second key word"),
+    ));
+    let mut python = local
+        .python_fixture("rotate")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the isolated Python writer");
+    let mut input = python.stdin.take().expect("Python fixture input");
+    let mut output = BufReader::new(python.stdout.take().expect("Python fixture output"));
+    let mut locked = String::new();
+    let ready = timeout(PYTHON_BOUND, output.read_line(&mut locked)).await;
+    assert!(
+        matches!(ready, Ok(Ok(_))) && locked == "locked\n",
+        "Python did not take its OAuth lock"
+    );
+    let refresh = local.service.refresh_due(&local.target, after_expiry());
     let release = async {
         timeout(WAIT_BOUND, async {
             loop {
                 let row = local.admin.query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
-                    &[],
+                    "SELECT EXISTS (
+                        SELECT 1 FROM pg_locks
+                        WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+                          AND classid::bigint = $1 AND objid::bigint = $2
+                          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                    )",
+                    &[&high, &low],
                 ).await.expect("read pending advisory locks");
                 if row.get::<_, bool>(0) { break; }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.expect("native refresh waits on the Python-compatible lock");
-        assert_eq!(local.remote.fixture.refresh_calls.load(Ordering::SeqCst), 0);
-        let mut record = local
-            .record()
+        let fixture = &local.remote.fixture;
+        assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 0);
+        let replacement = fixture.rotated_token_response().to_string();
+        input
+            .write_all(replacement.as_bytes())
             .await
-            .expect("read the current fixture record");
-        record["expires_at"] = serde_json::json!(now + 3_600.0);
-        local.persist_like_python(&record).await;
-        local
-            .admin
-            .query_one("SELECT pg_advisory_unlock($1)", &[&key])
+            .expect("pass the synthetic replacement privately");
+        input
+            .write_all(b"\n")
             .await
-            .expect("release the Python-compatible lock");
+            .expect("complete the fixture input");
+        input.shutdown().await.expect("close the fixture input");
+        let exit = timeout(PYTHON_BOUND, python.wait_with_output()).await;
+        let Ok(Ok(exit)) = exit else {
+            panic!("the isolated Python writer did not finish")
+        };
+        assert!(
+            exit.status.success(),
+            "Python did not save the rotated OAuth state"
+        );
+        fixture.assert_hidden(&String::from_utf8_lossy(&exit.stderr));
+        assert!(exit.stderr.is_empty(), "unexpected Python writer output");
     };
     let (result, ()) = tokio::join!(refresh, release);
     assert!(
         matches!(result, Ok(false)),
         "the already-fresh record was not reused"
     );
-    assert_eq!(local.remote.fixture.refresh_calls.load(Ordering::SeqCst), 0);
+    let fixture = &local.remote.fixture;
+    assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 0);
+    let request = Request::new(Method::GET, fixture.url("/mcp"));
+    let response = local.service.send(&local.target, request).await;
+    assert!(response.is_ok_and(|reply| reply.status() == StatusCode::NO_CONTENT));
+    assert_eq!(fixture.rotated_bearer_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn oauth_registration_backoff_is_persisted_without_a_client_or_tokens() {
+    let local = Local::new().await;
+    local.remote.fixture.mode(BACKOFF_REGISTRATION);
+    let before = after_expiry() - 25.0;
+    assert!(matches!(local.login().await, Err(OAuthError::RateLimited)));
+    let record = local
+        .record()
+        .await
+        .expect("load persisted registration backoff");
+    assert!(record["client"].is_null() && record["tokens"].is_null());
+    assert!(
+        record["retry_not_before"]
+            .as_f64()
+            .is_some_and(|retry| retry >= before + 17.0)
+    );
+    assert!(matches!(local.login().await, Err(OAuthError::RateLimited)));
+    assert_eq!(
+        local
+            .remote
+            .fixture
+            .registration_calls
+            .load(Ordering::SeqCst),
+        1
+    );
 }
 
 #[tokio::test]
@@ -590,6 +685,12 @@ async fn oauth_refresh_rejects_changed_metadata_without_contacting_a_token_endpo
         initial_calls
     );
     assert_eq!(other.fixture.token_calls.load(Ordering::SeqCst), 0);
+    // An isolated request without credentials proves that accepting the changed endpoint
+    // would be visible to the zero-contact assertion above.
+    let client = browser().expect("create the isolated control client");
+    let reached = client.post(other.fixture.url("/token")).send().await;
+    assert!(reached.is_ok());
+    assert_eq!(other.fixture.token_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -614,10 +715,26 @@ async fn oauth_refresh_does_not_follow_a_token_endpoint_redirect() {
         initial_calls + 1
     );
     assert_eq!(other.fixture.token_calls.load(Ordering::SeqCst), 0);
+    // A one-hop control carries no credentials and proves the fixture emits a real redirect.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::limited(1))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("create the isolated redirect control client");
+    let reached = client.post(local.remote.fixture.url("/token")).send().await;
+    assert!(reached.is_ok());
+    assert_eq!(other.fixture.token_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn oauth_lease_replacement_while_refresh_is_in_flight_refuses_the_write() {
+async fn oauth_lease_loss_or_replacement_while_refresh_is_in_flight_refuses_the_write() {
+    for replaced in [false, true] {
+        assert_stale_refresh(replaced).await;
+    }
+}
+
+async fn assert_stale_refresh(replaced: bool) {
     let local = Local::new().await;
     local.require_login().await;
     let original = local
@@ -629,7 +746,11 @@ async fn oauth_lease_replacement_while_refresh_is_in_flight_refuses_the_write() 
         timeout(WAIT_BOUND, local.remote.fixture.refresh_arrived.notified())
             .await
             .expect("a refresh reaches the isolated token endpoint");
-        local.replace_lease().await;
+        if replaced {
+            local.replace_lease().await;
+        } else {
+            local.pool.revoke_fence();
+        }
         local.remote.fixture.release_refresh.notify_one();
     };
     let (result, ()) = tokio::join!(
@@ -646,6 +767,44 @@ async fn oauth_lease_replacement_while_refresh_is_in_flight_refuses_the_write() 
     );
 }
 
+#[tokio::test]
+async fn oauth_keepalive_refreshes_a_due_registration_and_obeys_stop() {
+    let local = Local::new().await;
+    local.require_login().await;
+    let mut expired = local
+        .record()
+        .await
+        .expect("read the registered fixture state");
+    expired["expires_at"] = serde_json::json!(after_expiry() - 26.0);
+    local.persist_like_python(&expired).await;
+    let targets = [OAuthTarget::new(
+        local.project_id,
+        local.server_id,
+        local.remote.fixture.url("/mcp"),
+    )];
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let verify = async {
+        timeout(WAIT_BOUND, async {
+            loop {
+                let state = local.record().await.expect("read the keepalive state");
+                if local
+                    .remote
+                    .fixture
+                    .is_rotated_access(token(&state, "access_token"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first keepalive tick persisted the due refresh");
+        stop.send(true).expect("stop the keepalive");
+    };
+    let ((), ()) = tokio::join!(local.service.keepalive(&targets, stopping), verify);
+    assert_eq!(local.remote.fixture.refresh_calls.load(Ordering::SeqCst), 1);
+}
+
 #[derive(Clone, Default)]
 struct Trace(Arc<Mutex<Vec<u8>>>);
 
@@ -659,7 +818,11 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Trace {
 
 impl Write for Trace {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().expect("fixture trace mutex").write(bytes)
+        self.0
+            .lock()
+            .expect("fixture trace mutex")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -818,4 +981,21 @@ fn oauth_discovery_blocks_nonpublic_resolutions_for_nonlocal_servers() {
         target.validate_discovered_endpoint(&insecure, &[address]),
         Err(OAuthError::DisallowedEndpoint)
     ));
+}
+
+#[test]
+fn oauth_discovery_blocks_link_local_resolutions_even_for_loopback_resources() {
+    let target = OAuthTarget::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Url::parse("http://127.0.0.1/mcp").expect("a loopback origin"),
+    );
+    let endpoint = Url::parse("https://auth.example.invalid/token").expect("a synthetic endpoint");
+    for address in ["169.254.169.254", "fe80::1", "::ffff:169.254.169.254"] {
+        let address = address.parse().expect("a fixture link-local address");
+        assert!(matches!(
+            target.validate_discovered_endpoint(&endpoint, &[address]),
+            Err(OAuthError::DisallowedEndpoint)
+        ));
+    }
 }

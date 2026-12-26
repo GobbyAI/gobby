@@ -18,8 +18,8 @@ pub(super) struct SystemDns;
 impl Resolve for SystemDns {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
-            let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?;
-            Ok(Box::new(addresses) as Addrs)
+            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }
 }
@@ -39,6 +39,10 @@ impl OAuthTarget {
                 let address = address.to_canonical();
                 address.is_unspecified()
                     || address.is_multicast()
+                    || match address {
+                        IpAddr::V4(address) => address.is_link_local(),
+                        IpAddr::V6(address) => address.is_unicast_link_local(),
+                    }
                     || (endpoint_host.is_loopback() && !address.is_loopback())
                     || (!local && !public_address(address))
             })

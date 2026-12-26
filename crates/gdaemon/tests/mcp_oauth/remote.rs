@@ -27,6 +27,7 @@ pub const ECHO: u8 = 3;
 pub const HOLD_REFRESH: u8 = 4;
 pub const MALFORMED: u8 = 5;
 pub const PLAIN_ONLY: u8 = 6;
+pub const BACKOFF_REGISTRATION: u8 = 7;
 
 pub struct Remote {
     pub fixture: Arc<Fixture>,
@@ -56,6 +57,7 @@ pub struct Fixture {
     pub token_calls: AtomicUsize,
     pub refresh_calls: AtomicUsize,
     pub resource_calls: AtomicUsize,
+    pub rotated_bearer_calls: AtomicUsize,
     pub refresh_arrived: Notify,
     pub release_refresh: Notify,
 }
@@ -88,6 +90,7 @@ impl Remote {
             token_calls: AtomicUsize::new(0),
             refresh_calls: AtomicUsize::new(0),
             resource_calls: AtomicUsize::new(0),
+            rotated_bearer_calls: AtomicUsize::new(0),
             refresh_arrived: Notify::new(),
             release_refresh: Notify::new(),
         });
@@ -208,6 +211,15 @@ impl Fixture {
     pub fn is_rotated_refresh(&self, value: &str) -> bool {
         value == self.rotated_refresh
     }
+
+    pub fn rotated_token_response(&self) -> Value {
+        json!({
+            "access_token": self.rotated_access,
+            "refresh_token": self.rotated_refresh,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        })
+    }
 }
 
 fn marker() -> String {
@@ -255,6 +267,9 @@ async fn register(
     Json(mut registration): Json<Value>,
 ) -> Response {
     fixture.registration_calls.fetch_add(1, Ordering::SeqCst);
+    if fixture.mode.load(Ordering::SeqCst) == BACKOFF_REGISTRATION {
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "17")]).into_response();
+    }
     let Some(redirect) = registration["redirect_uris"][0].as_str() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -407,13 +422,7 @@ async fn token(State(fixture): State<Arc<Fixture>>, headers: HeaderMap, body: By
                         fixture.refresh_arrived.notify_one();
                         fixture.release_refresh.notified().await;
                     }
-                    Json(json!({
-                        "access_token": fixture.rotated_access,
-                        "refresh_token": fixture.rotated_refresh,
-                        "token_type": "Bearer",
-                        "expires_in": 3600,
-                    }))
-                    .into_response()
+                    Json(fixture.rotated_token_response()).into_response()
                 }
             }
         }
@@ -424,9 +433,15 @@ async fn token(State(fixture): State<Arc<Fixture>>, headers: HeaderMap, body: By
 async fn resource(State(fixture): State<Arc<Fixture>>, headers: HeaderMap) -> Response {
     fixture.resource_calls.fetch_add(1, Ordering::SeqCst);
     if headers.get(header::AUTHORIZATION).is_some_and(|value| {
-        value.as_bytes() == format!("Bearer {}", fixture.access).as_bytes()
-            || value.as_bytes() == format!("Bearer {}", fixture.rotated_access).as_bytes()
+        value.as_bytes() == format!("Bearer {}", fixture.rotated_access).as_bytes()
     }) {
+        fixture.rotated_bearer_calls.fetch_add(1, Ordering::SeqCst);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if headers
+        .get(header::AUTHORIZATION)
+        .is_some_and(|value| value.as_bytes() == format!("Bearer {}", fixture.access).as_bytes())
+    {
         StatusCode::NO_CONTENT.into_response()
     } else {
         let resource = fixture.url("/.well-known/oauth-protected-resource/mcp");

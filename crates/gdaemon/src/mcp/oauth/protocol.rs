@@ -12,7 +12,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::net::{json_body, url};
-use super::store::{Metadata, Registration, Resource, Token};
+use super::store::{Metadata, Registration, Resource, Token, retry_delay};
 use super::{OAuthError, OAuthTarget};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
@@ -39,6 +39,7 @@ pub(super) async fn discover(target: &OAuthTarget) -> Result<Discovery, OAuthErr
         .client(&target.resource)
         .await?
         .get(target.resource.clone())
+        .headers(target.probe_headers.clone())
         .header(header::ACCEPT, "application/json, text/event-stream")
         .timeout(HTTP_TIMEOUT)
         .send()
@@ -173,7 +174,8 @@ pub(super) async fn register(
     target: &OAuthTarget,
     metadata: &Metadata,
     redirect: &Url,
-) -> Result<Registration, OAuthError> {
+    now: f64,
+) -> Result<RegistrationReply, OAuthError> {
     let endpoint = metadata
         .registration_endpoint
         .as_deref()
@@ -204,7 +206,18 @@ pub(super) async fn register(
         .send()
         .await
         .map_err(|_| OAuthError::Network)?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return Ok(RegistrationReply::Backoff {
+            kind: if status == StatusCode::TOO_MANY_REQUESTS {
+                OAuthError::RateLimited
+            } else {
+                OAuthError::Protocol
+            },
+            retry_after: retry_hint(&response, now),
+        });
+    }
+    if !status.is_success() {
         return Err(OAuthError::Protocol);
     }
     let mut client: Registration = json_body(response).await?;
@@ -217,7 +230,15 @@ pub(super) async fn register(
         .token_endpoint_auth_method
         .get_or_insert_with(|| method.to_owned());
     client_auth(&client)?;
-    Ok(client)
+    Ok(RegistrationReply::Registered(client))
+}
+
+pub(super) enum RegistrationReply {
+    Registered(Registration),
+    Backoff {
+        kind: OAuthError,
+        retry_after: Option<f64>,
+    },
 }
 
 pub(super) fn authorization_url(
@@ -277,7 +298,7 @@ pub(super) enum TokenReply {
     Denied,
     Failure {
         kind: OAuthError,
-        retry_after: Option<String>,
+        retry_after: Option<f64>,
     },
 }
 
@@ -315,6 +336,7 @@ pub(super) async fn token(
     endpoint: &Url,
     client: &Registration,
     grant: Grant<'_>,
+    now: f64,
 ) -> Result<TokenReply, OAuthError> {
     let auth = client_auth(client)?;
     let body = {
@@ -367,13 +389,7 @@ pub(super) async fn token(
         }
         return Ok(TokenReply::Granted(token));
     }
-    let retry_after = response
-        .headers()
-        .get(header::RETRY_AFTER)
-        .or_else(|| response.headers().get("x-retry-after"))
-        .and_then(|header| header.to_str().ok())
-        .filter(|value| value.len() <= 64)
-        .map(str::to_owned);
+    let retry_after = retry_hint(&response, now);
     if status == StatusCode::TOO_MANY_REQUESTS {
         return Ok(TokenReply::Failure {
             kind: OAuthError::RateLimited,
@@ -400,6 +416,16 @@ pub(super) async fn token(
         kind: OAuthError::Protocol,
         retry_after,
     })
+}
+
+fn retry_hint(response: &reqwest::Response, now: f64) -> Option<f64> {
+    response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .or_else(|| response.headers().get("x-retry-after"))
+        .and_then(|header| header.to_str().ok())
+        .filter(|value| value.len() <= 64)
+        .and_then(|value| retry_delay(value, now))
 }
 
 #[derive(Deserialize)]

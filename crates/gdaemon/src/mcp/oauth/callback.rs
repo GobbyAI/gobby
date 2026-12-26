@@ -120,7 +120,10 @@ async fn handle(
                     "This request could not complete OAuth authorization.",
                 ),
             };
-            respond(stream, status, body).await?;
+            let written = respond(stream, status, body).await;
+            if result.is_none() {
+                written?;
+            }
             return Ok(result);
         }
     }
