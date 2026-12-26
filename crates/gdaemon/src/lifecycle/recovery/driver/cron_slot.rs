@@ -170,6 +170,10 @@ impl RecoveryDriver {
             }
             return Ok(());
         }
+        if native_cron {
+            self.fail(order, slot, "native_cron_binding_unavailable");
+            return Ok(());
+        }
         let entry = SlotSpec {
             python_op: Some(CRON_RECONCILE_OP),
             ..*entry

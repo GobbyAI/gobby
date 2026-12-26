@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
+use gobby_core::family::LeaseState;
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::model::{CronJob, RunStatus};
 use gobby_cron::runs::Runs;
@@ -162,6 +163,148 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn stopped_owner_refuses_due_and_manual_after_takeover() -> Result<()> {
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated hub required")?;
+    let machine = machine(&fixture).await?;
+    let job = Uuid::new_v4();
+    cron_fixture::seed_job(
+        &fixture.client,
+        job,
+        fixture.project,
+        "stopped",
+        false,
+        Utc::now(),
+    )
+    .await?;
+    let (old, settings) = native_lease(&fixture, machine, watch::channel(None).1).await?;
+    old.stop(LEASE_LOSS_BOUND).await;
+    let (successor, _) = native_lease(&fixture, machine, watch::channel(None).1).await?;
+    assert!(old.tick(settings).await.is_err());
+    assert!(old.manual(fixture.project, job).await.is_err());
+    let count: i64 = fixture
+        .client
+        .query_one(
+            "SELECT count(*) FROM cron_runs WHERE cron_job_id = $1",
+            &[&job],
+        )
+        .await?
+        .get(0);
+    assert_eq!(count, 0);
+    successor.stop(LEASE_LOSS_BOUND).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_but_unowned_handler_reaches_only_python() -> Result<()> {
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated hub required")?;
+    let machine = machine(&fixture).await?;
+    let job = Uuid::new_v4();
+    let project = fixture.project;
+    let db = &fixture.client;
+    cron_fixture::seed_job(db, job, project, "worker-only", false, Utc::now()).await?;
+    db.execute(
+        "UPDATE cron_jobs SET action_type = 'handler', action_config = $2, is_system = true
+         WHERE id = $1",
+        &[&job, &json!({"handler": "agent.workspaces"})],
+    )
+    .await?;
+    let (retire, _retiring) = mpsc::unbounded_channel();
+    let (driver, exchange, mut peer) = worker_link(1, retire)?;
+    let (_publish, worker) = watch::channel(Some(exchange));
+    let mut handlers = crate::cron_runtime::NativeCronHandlers::default();
+    handlers.register("agent.workspaces", |_, _, _| async {
+        panic!("unowned handler ran natively")
+    })?;
+    let (lease, _) = handler_lease(&fixture, machine, worker, Some(Arc::new(handlers))).await?;
+    let ManualAdmission::Admitted(claim) = lease.manual(project, job).await? else {
+        anyhow::bail!("expected worker claim");
+    };
+    let call = request(&mut peer, "cron.agent_workspaces").await?;
+    assert_eq!(call["body"]["params"]["claim"]["run_id"], claim.run.id);
+    reply(&mut peer, &call, Value::Null).await?;
+    let poll = request(&mut peer, "cron.action_poll").await?;
+    reply(
+        &mut peer,
+        &poll,
+        json!({"status":"completed", "output":"worker-only"}),
+    )
+    .await?;
+    let release = request(&mut peer, "cron.action_release").await?;
+    reply(&mut peer, &release, Value::Null).await?;
+    let id = claim.run.id.parse()?;
+    let run = Runs::get(db, project, id).await?.context("worker run")?;
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.output.as_deref(), Some("worker-only"));
+    lease.stop(LEASE_LOSS_BOUND).await;
+    driver.drain().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrecognized_handlers_cannot_reach_either_executor() -> Result<()> {
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated hub required")?;
+    let machine = machine(&fixture).await?;
+    let (retire, _retiring) = mpsc::unbounded_channel();
+    let (driver, exchange, peer) = worker_link(1, retire)?;
+    let (_publish, worker) = watch::channel(Some(exchange));
+    let (lease, _) = native_lease(&fixture, machine, worker).await?;
+    for handler in ["", "unknown-probe"] {
+        let job = Uuid::new_v4();
+        cron_fixture::seed_job(
+            &fixture.client,
+            job,
+            fixture.project,
+            &job.to_string(),
+            false,
+            Utc::now(),
+        )
+        .await?;
+        fixture
+            .client
+            .execute(
+                "UPDATE cron_jobs SET action_type = 'handler', action_config = $2 WHERE id = $1",
+                &[&job, &json!({"handler": handler})],
+            )
+            .await?;
+        let ManualAdmission::Admitted(claim) = lease.manual(fixture.project, job).await? else {
+            anyhow::bail!("expected an admitted run");
+        };
+        let id = claim.run.id.parse()?;
+        let run = timeout(Duration::from_secs(5), async {
+            loop {
+                let run = Runs::get(&fixture.client, fixture.project, id)
+                    .await?
+                    .context("run")?;
+                if !matches!(run.status, RunStatus::Pending | RunStatus::Running) {
+                    return Ok::<_, anyhow::Error>(run);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        assert_eq!(run.status, RunStatus::Failed);
+        let expected = if handler.is_empty() {
+            "handler action requires 'handler' in action_config"
+        } else {
+            "No handler registered: 'unknown-probe'"
+        };
+        assert_eq!(run.error.as_deref(), Some(expected));
+    }
+    assert!(
+        matches!(peer.try_read(&mut [0; 1]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    lease.stop(LEASE_LOSS_BOUND).await;
+    driver.lease_lost().await;
+    Ok(())
+}
+
 pub(super) async fn machine(fixture: &cron_fixture::TestDb) -> Result<Uuid> {
     let db = &fixture.client;
     let machine = Uuid::new_v4();
@@ -201,6 +344,23 @@ async fn native_lease(
     machine: Uuid,
     worker: watch::Receiver<Option<ExchangeClient>>,
 ) -> Result<(Arc<CronLease>, Arc<CronSettings>)> {
+    handler_lease(fixture, machine, worker, None).await
+}
+
+async fn handler_lease(
+    fixture: &cron_fixture::TestDb,
+    machine: Uuid,
+    worker: watch::Receiver<Option<ExchangeClient>>,
+    handlers: Option<Arc<crate::cron_runtime::NativeCronHandlers>>,
+) -> Result<(Arc<CronLease>, Arc<CronSettings>)> {
+    let binding = worker_binding(fixture, worker).with_native_handlers(Vec::new(), handlers);
+    recovered_lease(machine, binding).await
+}
+
+fn worker_binding(
+    fixture: &cron_fixture::TestDb,
+    worker: watch::Receiver<Option<ExchangeClient>>,
+) -> CronBinding {
     let pool = Arc::clone(&fixture.pool);
     let settings = || CronSettings {
         scheduler: SchedulerConfig::default(),
@@ -208,13 +368,20 @@ async fn native_lease(
         check_interval_seconds: 1,
         cleanup_after_days: 7,
     };
-    let binding = CronBinding::new(
+    CronBinding::new(
         pool,
         move || Ok(settings()),
         |_, _, _| async { panic!("action bypassed the domain worker") },
         |_| async {},
     )
-    .with_domain_worker(worker);
+    .with_domain_worker(worker)
+}
+
+async fn recovered_lease(
+    machine: Uuid,
+    binding: CronBinding,
+) -> Result<(Arc<CronLease>, Arc<CronSettings>)> {
+    let settings = Arc::new((binding.capture)()?);
     let runtime = CronRuntime {
         scheduler: Scheduler::new(machine, Uuid::new_v4()),
     };
@@ -225,7 +392,7 @@ async fn native_lease(
         &super::WriteFence::new("cron-job-fence", 1),
     )?;
     lease.recover().await?;
-    Ok((lease, Arc::new(settings())))
+    Ok((lease, settings))
 }
 
 async fn request(peer: &mut tokio::net::UnixStream, op: &str) -> Result<Value> {
@@ -343,8 +510,23 @@ async fn agent_reply_loss_reconciles_before_the_next_firing() -> Result<()> {
 
 #[tokio::test]
 async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()> {
+    if let Some(status) = pipeline_timeout_case(false).await? {
+        assert_eq!(status, RunStatus::Failed);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_pipeline_failure_cannot_change_a_run_after_lease_loss() -> Result<()> {
+    if let Some(status) = pipeline_timeout_case(true).await? {
+        assert_eq!(status, RunStatus::Dispatched);
+    }
+    Ok(())
+}
+
+async fn pipeline_timeout_case(lose_lease: bool) -> Result<Option<RunStatus>> {
     let Some(fixture) = cron_fixture::TestDb::open().await? else {
-        return Ok(());
+        return Ok(None);
     };
     let db = &fixture.client;
     let project = fixture.project;
@@ -368,7 +550,9 @@ async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()>
     let (retire, _retiring) = mpsc::unbounded_channel();
     let (driver, exchange, mut peer) = worker_link(1, retire)?;
     let (_publish, worker) = watch::channel(Some(exchange));
-    let (lease, settings) = native_lease(&fixture, machine, worker).await?;
+    let (authority, state) = watch::channel(LeaseState::Active);
+    let binding = worker_binding(&fixture, worker).with_authority(state);
+    let (lease, settings) = recovered_lease(machine, binding).await?;
     lease.tick(settings).await?;
 
     let start = request(&mut peer, "cron.pipeline_dispatch").await?;
@@ -425,14 +609,24 @@ async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()>
             "error": error,
         })
     );
+    if lose_lease {
+        authority.send_replace(LeaseState::Lost);
+    }
     reply(&mut peer, &failure, Value::Null).await?;
     let release = request(&mut peer, "cron.action_release").await?;
     reply(&mut peer, &release, Value::Null).await?;
 
-    let failed = Runs::get(db, project, run).await?.context("failed run")?;
-    assert_eq!(failed.status, RunStatus::Failed);
-    assert_eq!(failed.error.as_deref(), Some(error));
+    let final_run = Runs::get(db, project, run).await?.context("pipeline run")?;
+    if lose_lease {
+        assert_eq!(final_run.error, dispatched.error);
+        assert_eq!(
+            final_run.pipeline_execution_id,
+            dispatched.pipeline_execution_id
+        );
+    } else {
+        assert_eq!(final_run.error.as_deref(), Some(error));
+    }
     lease.stop(LEASE_LOSS_BOUND).await;
     driver.drain().await;
-    Ok(())
+    Ok(Some(final_run.status))
 }
