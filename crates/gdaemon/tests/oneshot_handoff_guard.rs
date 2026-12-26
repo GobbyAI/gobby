@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -42,7 +42,7 @@ fn machine(root: &FixtureRoot) -> Result<Uuid> {
         .parse()?)
 }
 
-async fn seed_marker(client: &Client, machine: Uuid) -> Result<Uuid> {
+async fn seed_marker(client: &Client, machine: Uuid, attempt: &str) -> Result<Uuid> {
     let owner = Uuid::new_v4();
     let project = Uuid::new_v4();
     let session = Uuid::new_v4();
@@ -79,7 +79,7 @@ async fn seed_marker(client: &Client, machine: Uuid) -> Result<Uuid> {
             &[
                 &session,
                 &json!({"set_handoff_pending": {
-                    "attempt_id": "fixture-attempt",
+                    "attempt_id": attempt,
                     "clear_session": false,
                     "created_at": OffsetDateTime::now_utc().format(&Rfc3339)?,
                 }})
@@ -117,13 +117,27 @@ async fn markers_decide_the_exit() -> Result<()> {
     );
     assert!(lock_is_free(&client, machine).await?);
 
-    let session = seed_marker(&client, machine).await?;
+    let session = seed_marker(&client, machine, "fixture-attempt").await?;
     let blocked = run(&root).await?;
     assert!(!blocked.status.success());
     let stderr = String::from_utf8(blocked.stderr)?;
     assert!(
         stderr.contains("Unresolved set_handoff in session(s) handoff-fixture#7 (fixture-attempt)")
     );
+    assert!(lock_is_free(&client, machine).await?);
+
+    client
+        .execute(
+            "UPDATE session_variables SET variables = jsonb_set(variables, \
+             '{set_handoff_pending,attempt_id}', to_jsonb($2::text)) WHERE session_id = $1",
+            &[&session, &"fixture\x1b[2J"],
+        )
+        .await?;
+    let blocked = run(&root).await?;
+    assert!(!blocked.status.success());
+    let stderr = String::from_utf8(blocked.stderr)?;
+    assert!(stderr.contains(r"handoff-fixture#7 (fixture\u{1b}[2J)"));
+    assert!(!stderr.contains('\x1b'));
     assert!(lock_is_free(&client, machine).await?);
 
     let expired = (OffsetDateTime::now_utc() - time::Duration::minutes(31)).format(&Rfc3339)?;
@@ -150,7 +164,7 @@ async fn wait_returns_when_the_marker_clears() -> Result<()> {
     let root = FixtureRoot::new(database.url());
     let machine = machine(&root)?;
     let client = client(database.url()).await?;
-    let session = seed_marker(&client, machine).await?;
+    let session = seed_marker(&client, machine, "fixture\x1b[2J").await?;
 
     let mut child = command(&root)
         .arg("--wait")
@@ -158,7 +172,10 @@ async fn wait_returns_when_the_marker_clears() -> Result<()> {
         .spawn()?;
     let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
     let line = timeout(Duration::from_secs(20), stderr.next_line()).await??;
-    assert!(line.is_some_and(|line| line.starts_with("Waiting for handoff completion:")));
+    let line = line.context("missing wait notice")?;
+    assert!(line.starts_with("Waiting for handoff completion:"));
+    assert!(line.contains(r"handoff-fixture#7 (fixture\u{1b}[2J)"));
+    assert!(!line.contains('\x1b'));
     assert!(
         lock_is_free(&client, machine).await?,
         "a waiting command releases the lock between attempts"

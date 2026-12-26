@@ -36,7 +36,7 @@ pub fn run(options: Options, _caller: Caller) -> i32 {
         Err(refusal) => {
             match refusal {
                 GuardRefusal::Unavailable => raw_stderr("Unable to check for pending handoffs"),
-                GuardRefusal::Blocked(message) => raw_stderr(&message),
+                GuardRefusal::Blocked(message) => report_blocked("", &message),
             }
             1
         }
@@ -85,7 +85,7 @@ async fn wait_for_clear(
             }
             Ok(Err(GuardRefusal::Blocked(message))) if wait => {
                 if last_blocked.is_none() {
-                    raw_stderr(&format!("Waiting for handoff completion: {message}"));
+                    report_blocked("Waiting for handoff completion: ", &message);
                 }
                 last_blocked = Some(message);
                 // A blocked attempt has rolled back before the next wait begins.
@@ -99,6 +99,19 @@ async fn wait_for_clear(
         }
     }
     Err(last_blocked.map_or(GuardRefusal::Unavailable, GuardRefusal::Blocked))
+}
+
+fn report_blocked(prefix: &str, message: &str) {
+    let mut line = String::with_capacity(prefix.len() + message.len());
+    line.push_str(prefix);
+    for character in message.chars() {
+        if character.is_control() {
+            line.extend(character.escape_unicode());
+        } else {
+            line.push(character);
+        }
+    }
+    raw_stderr(&line);
 }
 
 #[cfg(test)]
