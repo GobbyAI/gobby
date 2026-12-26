@@ -11,6 +11,7 @@ use super::ports::{HostPorts, StoredChat};
 use super::{ProviderHost, Registry};
 use crate::lifecycle::LifecycleError;
 use crate::turn_hooks::{ToolRefusal, TurnHooks};
+use crate::ws_config::ChatMode;
 use crate::ws_turn::{TurnIdentity, TurnSession};
 
 pub(super) const INTERRUPT_LIMIT: Duration = Duration::from_secs(5);
@@ -48,6 +49,15 @@ struct ActiveTurn {
 }
 
 impl State {
+    fn clear_active_turn(&mut self) -> bool {
+        self.pending.clear();
+        let Some(active) = self.active.take() else {
+            return false;
+        };
+        active.hooks.notifications().close_pending_without_call();
+        true
+    }
+
     pub fn is_live(&self, token: &Arc<()>) -> bool {
         !self.ending
             && !self.must_stop
@@ -63,6 +73,13 @@ impl State {
                 .active
                 .as_ref()
                 .is_some_and(|turn| turn.request_id == request_id)
+    }
+
+    pub fn current_hooks(&self, token: &Arc<()>) -> Option<&TurnHooks> {
+        self.active
+            .as_ref()
+            .filter(|_| self.is_live(token))
+            .map(|turn| &turn.hooks)
     }
 
     pub fn active_token(&self) -> Option<Arc<()>> {
@@ -122,14 +139,24 @@ impl Session {
         if state.active.is_some() || state.ending || state.must_stop {
             return Err(ToolRefusal::Stopped);
         }
-        let mode = state
+        let stored_mode = state
             .started
             .as_ref()
             .ok_or(ToolRefusal::Stopped)?
             .config
             .mode;
-        let context = state.plan.context(mode);
-        let feedback = context.as_ref().and_then(|_| state.plan.feedback.clone());
+        // When nested, take the host session lock before chat state, then notifications.
+        let mode = hooks.event_mode().unwrap_or(stored_mode);
+        let approved = state.plan.approved;
+        let feedback = state
+            .plan
+            .feedback
+            .as_ref()
+            .filter(|_| mode == ChatMode::Plan && !approved);
+        let context = self
+            .provider
+            .mode_context(mode, approved, feedback.map(AsRef::as_ref));
+        let feedback = context.as_ref().and(feedback).cloned();
         let token = Arc::new(());
         state.active = Some(ActiveTurn {
             token: token.clone(),
@@ -151,9 +178,12 @@ impl Session {
         ))
     }
 
-    pub fn record_approval(&self, turn: &Arc<()>, key: &str) -> bool {
+    pub fn record_approval(&self, turn: &Arc<()>, token: &Arc<()>, key: &str) -> bool {
         let mut state = self.state();
         let allowed = state.is_live(turn);
+        if let Some(hooks) = state.current_hooks(turn) {
+            hooks.notifications().allow(token);
+        }
         if allowed && !state.approved.iter().any(|tool| tool == key) {
             state.approved.push(key.into());
         }
@@ -215,8 +245,7 @@ impl Session {
             return false;
         }
         state.ending = ending;
-        state.pending.clear();
-        if state.active.take().is_some() {
+        if state.clear_active_turn() {
             self.interrupt(&mut state);
         }
         true
@@ -228,8 +257,7 @@ impl Session {
             if !state.is_live(turn) {
                 return;
             }
-            state.active = None;
-            state.pending.clear();
+            state.clear_active_turn();
             self.interrupt(&mut state);
         }
         self.join_interrupt().await;
@@ -282,8 +310,7 @@ impl Drop for TurnGuard<'_> {
             .as_ref()
             .is_some_and(|turn| Arc::ptr_eq(&turn.token, &self.token))
         {
-            state.active = None;
-            state.pending.clear();
+            state.clear_active_turn();
             if !self.finished {
                 self.session.interrupt(&mut state);
             }
@@ -320,6 +347,25 @@ impl Callbacks {
             state.plan.clear_feedback();
         }
         Ok(())
+    }
+
+    pub(crate) fn provider_mode(
+        &self,
+        request_id: &str,
+        mode: ChatMode,
+        provider_mode_id: &str,
+    ) -> bool {
+        let Some(session) = self.session.upgrade() else {
+            return false;
+        };
+        let state = session.state();
+        if !state.matches_callback(&self.token, request_id) {
+            return false;
+        }
+        let Some(hooks) = state.current_hooks(&self.token) else {
+            return false;
+        };
+        hooks.provider_mode(mode, provider_mode_id)
     }
 
     pub fn hooks(&self, request_id: &str) -> Result<TurnHooks, ToolRefusal> {

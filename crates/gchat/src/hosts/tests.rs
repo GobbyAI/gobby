@@ -13,6 +13,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use super::launch::{LaunchHistory, SandboxPolicy, SandboxSnapshot};
 use super::ports::StoredChat;
 use super::*;
 use crate::caller_turn::CallerTurn;
@@ -21,9 +22,12 @@ use crate::ws_config::{ChatMode, LiveConfig};
 use crate::ws_decisions::{ChatDecision, PlanDecision, ToolDecision};
 use crate::ws_heartbeat::ChatRuntime;
 use crate::ws_reconnect::ReconnectPlan;
+use crate::ws_turn::TurnChunk;
 
 mod interactions;
 mod lifecycle;
+#[path = "tests/provider_mode.rs"]
+mod provider_mode;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
@@ -31,6 +35,7 @@ const ID: &str = "shared";
 const TURN: &str = "first";
 const SECRET: &str = "private-fixture-text";
 const WAIT: Duration = Duration::from_secs(2);
+const APPROVAL_SPLIT: &str = "approval-split";
 
 fn target() -> TurnIdentity {
     TurnIdentity {
@@ -60,15 +65,13 @@ struct Output(Mutex<Vec<Value>>);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_str(&text).unwrap());
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&text).unwrap());
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -78,6 +81,11 @@ impl WsSender for Output {
 
 #[derive(Default)]
 struct Fake {
+    normal_mode: AtomicBool,
+    provider_mode_context: AtomicBool,
+    mode_gate_results: Mutex<Vec<provider_mode::ObservedGate>>,
+    provider_mode_ready: Notify,
+    resume_mode_probe: Notify,
     calls: Mutex<Vec<String>>,
     rules: Mutex<Option<Value>>,
     row: Mutex<Option<TurnIdentity>>,
@@ -121,7 +129,9 @@ struct Fake {
 
 impl Fake {
     fn mode(&self) -> ChatMode {
-        if self.plan_mode.load(Ordering::SeqCst) {
+        if self.normal_mode.load(Ordering::SeqCst) {
+            ChatMode::Normal
+        } else if self.plan_mode.load(Ordering::SeqCst) {
             ChatMode::Plan
         } else {
             ChatMode::Bypass
@@ -138,6 +148,35 @@ impl Fake {
 }
 
 impl HostPorts for Fake {
+    fn launch<'a>(
+        &'a self,
+        _provider: &'a str,
+        _request: &'a TurnRequest,
+        row: &'a StoredChat,
+    ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
+        Box::pin(async move {
+            Ok(ProviderLaunch {
+                cwd: row.project_root.clone().unwrap_or_else(std::env::temp_dir),
+                workspace_generation: row.config.workspace_generation,
+                model: row.model.clone(),
+                reasoning_effort: None,
+                permission_mode: row.config.mode,
+                sandbox: SandboxSnapshot {
+                    policy_hash: "fixture-policy".into(),
+                    policy: SandboxPolicy::Disabled,
+                },
+                daemon_port: 1,
+                websocket_port: 2,
+                provider_resume_id: None,
+                session_ref: None,
+                source_session_id: None,
+                history: LaunchHistory::None,
+                system_prompt_override: None,
+                agy_hook_proof: None,
+            })
+        })
+    }
+
     fn read<'a>(
         &'a self,
         conversation: &'a str,
@@ -239,7 +278,28 @@ impl HostPorts for Fake {
 struct Provider(&'static str, Arc<Fake>);
 
 impl ProviderHost for Provider {
-    fn start<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        let custom = self.1.provider_mode_context.load(Ordering::SeqCst);
+        if custom && mode == ChatMode::Normal {
+            return Some("Provider mode instructions".into());
+        }
+        let mut context = super::interactions::managed_mode_context(mode, approved, feedback)?;
+        if custom {
+            context.push_str(provider_mode::PLAN_CONTEXT_MARKER);
+        }
+        Some(context)
+    }
+
+    fn start<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        _launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.1.record(&format!("start {}", self.0));
             if self.1.hold_start.load(Ordering::SeqCst) {
@@ -272,36 +332,80 @@ impl ProviderHost for Provider {
     fn stream<'a>(
         &'a self,
         request: &'a TurnRequest,
-        _: &'a mut TurnOutput<'_>,
+        output: &'a mut TurnOutput<'_>,
         callbacks: Callbacks,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             self.1.record(&format!("stream {}", request.request_id));
             assert!(callbacks.hooks(&request.request_id).is_ok());
-            let plan_mode = self.1.plan_mode.load(Ordering::SeqCst);
-            if plan_mode {
-                self.1
-                    .prompts
-                    .lock()
-                    .unwrap()
-                    .push(request.injected_context.clone().unwrap_or_default());
-            }
+            let track_prompt = self.1.plan_mode.load(Ordering::SeqCst)
+                || self.1.provider_mode_context.load(Ordering::SeqCst);
+            self.1
+                .prompts
+                .lock()
+                .unwrap()
+                .push(request.injected_context.clone().unwrap_or_default());
             *self.1.stream_callbacks.lock().unwrap() = Some(callbacks.clone());
             self.1.started.notify_one();
+            if request.request_id == APPROVAL_SPLIT {
+                output
+                    .chunk(TurnChunk {
+                        content: "before decision".into(),
+                        content_blocks: Vec::new(),
+                    })
+                    .await
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
+                callbacks
+                    .plan(APPROVAL_SPLIT, "split-plan", interactions::plan())
+                    .await
+                    .map_err(|_| TurnStreamError::Internal)?;
+                output
+                    .chunk(TurnChunk {
+                        content: String::new(),
+                        content_blocks: vec![json!({"type": "text", "content": "after decision"})],
+                    })
+                    .await
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
+                output
+                    .chunk(TurnChunk {
+                        content: "continued after decision".into(),
+                        content_blocks: Vec::new(),
+                    })
+                    .await
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
+            }
+            if let Some(probe) = provider_mode::Probe::from_request(&request.request_id) {
+                provider_mode::drive(probe, &self.1, output, &callbacks, &request.request_id)
+                    .await?;
+            }
+            if request.request_id == interactions::APPROVAL_ORDER {
+                interactions::drive_approval_order(output, &callbacks).await?;
+            }
+            if request.request_id == interactions::UNDECIDED_APPROVAL {
+                interactions::drive_undecided_approval(output, &callbacks).await?;
+            }
+            if request.request_id == interactions::FLAGGED_APPROVAL {
+                interactions::drive_flagged_approval(output, &callbacks).await?;
+            }
+            if request.request_id == lifecycle::ORPHAN_CANCEL {
+                lifecycle::emit_orphan_before_stop(output).await?;
+            }
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
-                return Err(SECRET.into());
+                return Err(TurnStreamError::Internal);
             }
-            if plan_mode {
+            if track_prompt {
                 callbacks
                     .prompt_delivered(&request.request_id)
                     .await
-                    .map_err(|_| "delivery failed".to_owned())?;
+                    .map_err(|_| TurnStreamError::Internal)?;
             }
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
@@ -375,6 +479,10 @@ impl Rig {
             })
             .collect();
         let hosts = Arc::new(ChatHosts::with_providers(fake.clone(), providers));
+        Self::with_hosts(fake, hosts)
+    }
+
+    fn with_hosts(fake: Arc<Fake>, hosts: Arc<ChatHosts>) -> Self {
         let runtime = ChatRuntime::with_config_host(fake.clone())
             .with_turn_host(hosts.clone())
             .with_decision_host(hosts.clone())
@@ -414,6 +522,23 @@ impl Rig {
 
     fn frames(&self) -> Vec<Value> {
         std::mem::take(&mut *self.output.0.lock().unwrap())
+    }
+
+    async fn receive_frames(
+        &self,
+        frames: &mut Vec<Value>,
+        until: impl Fn(&Value) -> bool,
+    ) -> Result<(), tokio::time::error::Elapsed> {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                frames.extend(self.frames());
+                if frames.iter().any(&until) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
     }
 
     async fn decide(&self, target: &TurnIdentity, decision: ChatDecision<'_>) -> DecisionOutcome {
