@@ -18,6 +18,17 @@ pub fn refusal(operation: &str, inherited_agent_token: bool) -> Option<&'static 
     refusal_with(operation, spawned, account_home)
 }
 
+/// Checks admission for an unmarked test caller against a fixture-owned account home.
+#[cfg(feature = "activation-test-support")]
+pub fn refusal_for_test(
+    operation: &str,
+    fixture_account_home: &std::path::Path,
+) -> Option<&'static str> {
+    refusal_with(operation, false, || {
+        Some(fixture_account_home.to_path_buf())
+    })
+}
+
 fn is_spawned(inherited_agent_token: bool, read: impl Fn(&str) -> Option<OsString>) -> bool {
     inherited_agent_token
         || SPAWN_MARKERS
