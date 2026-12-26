@@ -69,7 +69,7 @@ impl OperatorDirectory for Directory {
     }
 
     fn active_channel<'a>(&'a self, name: &'a str) -> DirectoryCall<'a, Option<ChannelConfig>> {
-        Box::pin(async {
+        Box::pin(async move {
             Ok(self
                 .channels
                 .iter()
