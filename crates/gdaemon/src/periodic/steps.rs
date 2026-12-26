@@ -1,11 +1,11 @@
 //! The static group and segment table: every recurring Python job, as the loop list names it.
 //!
-//! Each row is one Python loop iteration. A group whose first run is a deterministic offset
-//! carries a zero first run here: the worker's `periodic.schedule` reply supplies the offset,
-//! and the driver times only native-only groups from this table.
+//! Each row is one Python loop iteration. Fixed first-run offsets are recorded in the table
+//! for native scheduling. Worker admission takes its first runs from `periodic.schedule`.
 
 use std::time::Duration;
 
+use gobby_core::family::ConfigEpoch;
 use gobby_core::recovery_step::RecoverySlot as S;
 
 use crate::periodic::natives::DEFINITION_PURGE;
@@ -37,18 +37,63 @@ const DAY: u64 = 86_400_000;
 const HOUR: u64 = 3_600_000;
 const MINUTE: u64 = 60_000;
 
+/// The configuration consumed by a group's native schedule.
+#[derive(Default)]
+pub(super) struct NativeScheduleRule {
+    pub(super) enabled_key: Option<&'static str>,
+    pub(super) first_run_from_interval: bool,
+    interval: Option<(&'static str, u64)>,
+}
+
+impl NativeScheduleRule {
+    pub(super) fn interval(&self, epoch: &ConfigEpoch) -> Option<Duration> {
+        let (key, unit_ms) = self.interval?;
+        let count = epoch
+            .active_values
+            .get(key)?
+            .as_u64()
+            .filter(|count| *count > 0)?;
+        count.checked_mul(unit_ms).map(Duration::from_millis)
+    }
+}
+
+pub(super) fn native_schedule_rule(group: &str) -> NativeScheduleRule {
+    let mut rule = NativeScheduleRule::default();
+    match group {
+        "session-expire" => {
+            rule.interval = Some(("session_lifecycle.expire_check_interval_minutes", MINUTE));
+        }
+        "session-kg" => {
+            rule.interval = Some(("knowledge_graph_queue.interval_minutes", MINUTE));
+        }
+        "system-automation" => {
+            rule.interval = Some(("system_loops.automation.interval_seconds", 1_000));
+        }
+        "code-index-maintenance" => {
+            rule.interval = Some(("code_index.maintenance_interval_seconds", 1_000));
+            rule.enabled_key = Some("code_index.enabled");
+            rule.first_run_from_interval = true;
+        }
+        "provider-capability-refresh" => {
+            rule.enabled_key = Some("provider_capabilities.refresh_enabled");
+        }
+        _ => {}
+    }
+    rule
+}
+
 /// Every op group after the native test-schema sweep, in loop-list order.
 #[rustfmt::skip]
 static ROWS: &[Row] = &[
-    Row("metrics-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["tool-metrics-cleanup"])]),
-    Row("tool-result-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["tool-result-cleanup"])]),
+    Row("metrics-cleanup", 24_000, DAY, None, &[], None, true, &[Seg::Python(&["tool-metrics-cleanup"])]),
+    Row("tool-result-cleanup", 18_000, DAY, None, &[], None, true, &[Seg::Python(&["tool-result-cleanup"])]),
     Row("workflow-audit-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["workflow-audit-retention"])]),
-    Row("metrics-archive", 0, DAY, None, &[], None, true, &[Seg::Python(&["metrics-archive"])]),
+    Row("metrics-archive", 165_000, DAY, None, &[], None, true, &[Seg::Python(&["metrics-archive"])]),
     Row("span-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["span-cleanup"])]),
     Row("unmodeled-observation-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["unmodeled-observation-cleanup"])]),
     Row("loop-progress-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&["loop-progress-cleanup"])]),
     Row("memory-reconcile", 221_000, DAY, None, &[], None, true, &[Seg::Python(&["memory-reconcile"])]),
-    Row("skill-retention-purge", 0, DAY, None, &[], None, true, &[Seg::Python(&["skill-retention-purge"])]),
+    Row("skill-retention-purge", 71_000, DAY, None, &[], None, true, &[Seg::Python(&["skill-retention-purge"])]),
     Row("chat-attachment-cleanup", 0, HOUR, None, &[], None, true, &[Seg::Python(&["chat-attachment-sweep"])]),
     Row("metric-snapshot", 0, MINUTE, None, &[], None, true, &[Seg::Python(&["metric-snapshot"])]),
     Row("resource-monitor", 0, 5 * MINUTE, None, &[], None, false, &[Seg::Python(&["resource-monitor"])]),
@@ -57,7 +102,7 @@ static ROWS: &[Row] = &[
     Row("hook-quarantine-retention", 0, HOUR, None, &[], None, false, &[Seg::Python(&["hook-quarantine-retention"])]),
     Row("hook-receipt-retention", 0, HOUR, None, &[], None, true, &[Seg::Python(&["hook-receipt-retention"])]),
     Row("zombie-message-cleanup", 0, 6 * HOUR, None, &[], None, true, &[Seg::Python(&["zombie-message-cleanup"])]),
-    Row("comms-message-cleanup", 0, DAY, None, &[], None, true, &[Seg::Python(&[
+    Row("comms-message-cleanup", 194_000, DAY, None, &[], None, true, &[Seg::Python(&[
         "comms-messages", "comms-message-attachment-files", "delivered-mailbox-retention",
         "comms-old-attachments",
     ])]),

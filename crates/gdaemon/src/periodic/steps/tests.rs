@@ -315,6 +315,30 @@ async fn group_intervals_follow_the_captured_configuration() {
     );
 }
 
+#[test]
+fn nonpositive_intervals_keep_the_fixed_cadence() {
+    for (name, key) in [
+        (
+            "session-expire",
+            "session_lifecycle.expire_check_interval_minutes",
+        ),
+        (
+            "system-automation",
+            "system_loops.automation.interval_seconds",
+        ),
+    ] {
+        let spec = group(name);
+        for value in [0, -1] {
+            let epoch = config_epoch(1, &[(key, Value::from(value))]);
+            assert_eq!(
+                spec.native_interval(&epoch),
+                spec.cadence.next,
+                "{name} with interval {value}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_disabled_group_is_not_built() {
     for (name, key) in [
