@@ -107,3 +107,84 @@ fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+
+    use super::super::{build_srt_content_manifest, walk};
+    use super::*;
+
+    struct Fixture {
+        home: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for directory in std::iter::once(self.root.clone()).chain(walk(&self.root)) {
+                if directory.is_dir() {
+                    let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restages_only_runner_drift_in_private_tree() -> anyhow::Result<()> {
+        let Some(assets) = std::env::var_os("GOBBY_TEST_SRT_ASSETS") else {
+            return Ok(());
+        };
+        let assets = PathBuf::from(assets);
+        let home = tempfile::tempdir()?;
+        let root = install_root(home.path());
+        let fixture = Fixture { home, root };
+        let root = &fixture.root;
+        for relative in PROXY_PATCHES.iter().map(|(path, _)| *path).chain([
+            "package-lock.json",
+            "node_modules/@anthropic-ai/sandbox-runtime/package.json",
+        ]) {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, fs::read(assets.join(relative))?)?;
+        }
+        let runner = root.join("runner.mjs");
+        fs::write(&runner, b"// earlier runner\n")?;
+        let receipt: serde_json::Map<String, Value> = receipt_fields()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
+            .collect();
+        fs::write(root.join("receipt.json"), serde_json::to_vec(&receipt)?)?;
+        let manifest = build_srt_content_manifest(root);
+        fs::write(
+            root.join(CONTENT_MANIFEST_NAME),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        for path in std::iter::once(root.clone()).chain(walk(root)) {
+            let mode = if path.is_dir() { 0o555 } else { 0o444 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+
+        let proxy = root.join(PROXY_PATCHES[0].0);
+        let proxy_inode = fs::metadata(&proxy)?.ino();
+        let runner_inode = fs::metadata(&runner)?.ino();
+        restage_srt_installation(fixture.home.path())?;
+        assert_eq!(fs::read(&runner)?, BUNDLED_RUNNER);
+        assert_ne!(fs::metadata(&runner)?.ino(), runner_inode);
+        assert_eq!(fs::metadata(&proxy)?.ino(), proxy_inode);
+        assert_eq!(fs::metadata(root)?.mode() & 0o777, 0o555);
+
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o644))?;
+        let runner_inode = fs::metadata(&runner)?.ino();
+        let refusal = restage_srt_installation(fixture.home.path()).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("managed SRT content is writable")
+        );
+        assert_eq!(fs::metadata(&runner)?.ino(), runner_inode);
+        assert_eq!(fs::metadata(&proxy)?.mode() & 0o777, 0o644);
+        Ok(())
+    }
+}

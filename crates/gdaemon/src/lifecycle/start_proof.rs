@@ -26,6 +26,7 @@ const DATABASE_URL_ENV: &str = "GOBBY_DATABASE_URL";
 const EXPECTED_IDENTITY_ENV: &str = "GOBBY_EXPECTED_SCHEMA_IDENTITY";
 /// `EX_TEMPFAIL`: gdaemon's answer for a hub it cannot reach now.
 const TEMPORARY_EXIT: i32 = 75;
+const ONESHOT_SCHEMA_TIMEOUT: Duration = Duration::from_secs(300);
 
 const NODE_REFUSAL: &str = "datastore_mode: remote is a node; a node runs no Python daemon and \
      never takes the hub lease. See docs/guides/shared-stack.md (Client setup).";
@@ -140,9 +141,28 @@ pub(crate) async fn prove_oneshot(
     candidate_binary: Option<PathBuf>,
     expected_identity: Option<String>,
 ) -> Result<(), String> {
+    prove_oneshot_at(
+        bootstrap_path(),
+        installed_set::native_bin_dir(),
+        checkout,
+        candidate_binary,
+        expected_identity,
+    )
+    .await
+}
+
+async fn prove_oneshot_at(
+    bootstrap_path: Option<PathBuf>,
+    bin_dir: Option<PathBuf>,
+    checkout: Option<PathBuf>,
+    candidate_binary: Option<PathBuf>,
+    expected_identity: Option<String>,
+) -> Result<(), String> {
     let candidate_mode = candidate_binary.is_some();
     let (binary, url) = blocking(move || {
         prepare_oneshot(
+            bootstrap_path.as_deref(),
+            bin_dir.as_deref(),
             checkout.as_deref(),
             candidate_binary,
             expected_identity.as_deref(),
@@ -150,7 +170,7 @@ pub(crate) async fn prove_oneshot(
     })
     .await??;
     for command in ["plan", "preflight"] {
-        run_schema(&binary, command, &url, true).await?;
+        run_oneshot_schema(&binary, command, &url, ONESHOT_SCHEMA_TIMEOUT).await?;
     }
     if candidate_mode {
         blocking(move || config::verify_catalog_cluster(&url)).await??;
@@ -158,7 +178,26 @@ pub(crate) async fn prove_oneshot(
     Ok(())
 }
 
+async fn run_oneshot_schema(
+    binary: &Path,
+    command: &str,
+    url: &str,
+    deadline: Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(deadline, run_schema(binary, command, url, true))
+        .await
+        .map_err(|_| {
+            format!(
+                "gdaemon schema {command} timed out after {} seconds; check PostgreSQL availability \
+                 and retry",
+                deadline.as_secs_f64()
+            )
+        })?
+}
+
 fn prepare_oneshot(
+    bootstrap_path: Option<&Path>,
+    bin_dir: Option<&Path>,
     checkout: Option<&Path>,
     candidate_binary: Option<PathBuf>,
     expected_identity: Option<&str>,
@@ -168,8 +207,8 @@ fn prepare_oneshot(
     } else {
         NO_HUB_URL
     };
-    let bootstrap_path = bootstrap_path().ok_or(no_url)?;
-    let bootstrap = read_hub_database_bootstrap_file(&bootstrap_path).unwrap_or_default();
+    let bootstrap_path = bootstrap_path.ok_or(no_url)?;
+    let bootstrap = read_hub_database_bootstrap_file(bootstrap_path).unwrap_or_default();
     if bootstrap
         .as_ref()
         .is_some_and(|bootstrap| bootstrap.mode == RunMode::Node)
@@ -186,9 +225,9 @@ fn prepare_oneshot(
             (binary, Some(identity))
         }
         None => {
-            let bin_dir = installed_set::native_bin_dir()
-                .ok_or("the native binary installation directory is unavailable")?;
-            let installed = installed_set::collect(&bin_dir);
+            let bin_dir =
+                bin_dir.ok_or("the native binary installation directory is unavailable")?;
+            let installed = installed_set::collect(bin_dir);
             if let Some(refusal) = installed.refusal() {
                 return Err(refusal);
             }
@@ -316,4 +355,125 @@ pub fn child_env(
         .filter(|(name, _)| name != DATABASE_URL_ENV && name != EXPECTED_IDENTITY_ENV)
         .chain([(DATABASE_URL_ENV.into(), database_url.into())])
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::fs::{self, Permissions};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::time::Duration;
+
+    use anyhow::Result;
+    use gobby_core::postgres::connect_readwrite_without_grant;
+    use gobby_core::schema::{SchemaRunner, schema_identity};
+    use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+    use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+
+    #[cfg(unix)]
+    use super::{installed_set, native_bin_name, prove_oneshot_at, run_oneshot_schema};
+
+    pub(super) fn migrated_proof_database() -> Result<RunDatabase> {
+        let url = database_url_for_tests()?;
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+        let identity = schema_identity();
+        Ok(start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )?)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oneshot_schema_times_out() {
+        let fixture = tempfile::tempdir().unwrap();
+        let binary = fixture.path().join("slow-schema");
+        fs::write(&binary, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+        fs::set_permissions(&binary, Permissions::from_mode(0o700)).unwrap();
+
+        let refusal = run_oneshot_schema(&binary, "plan", "unused", Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            "gdaemon schema plan timed out after 0.05 seconds; check PostgreSQL availability and retry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refusals_match_python() -> Result<()> {
+        let Some(binary) = std::env::var_os("GOBBY_TEST_START_PROOF_BINARY") else {
+            return Ok(());
+        };
+        let binary = PathBuf::from(binary);
+        let database = tokio::task::spawn_blocking(migrated_proof_database).await??;
+        let url = database.url().to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut client = connect_readwrite_without_grant(&url)?;
+            for key in ["agent_sandbox.enabled", "web_chat_sandbox.enabled"] {
+                client.execute(
+                    "INSERT INTO config_store (key, value) VALUES ($1, 'false') \
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[&key],
+                )?;
+            }
+            Ok(())
+        })
+        .await??;
+
+        let fixture = tempfile::tempdir()?;
+        let bin_dir = fixture.path().join("bin");
+        fs::create_dir(&bin_dir)?;
+        let identity =
+            installed_set::probe_member(&binary, "gdaemon").map_err(anyhow::Error::msg)?;
+        let identity = serde_json::to_string(&identity)?;
+        fs::write(bin_dir.join(installed_set::IDENTITY_STAMP_NAME), &identity)?;
+        for member in installed_set::SET_MEMBERS {
+            let destination = bin_dir.join(native_bin_name(member));
+            if member == "gdaemon" {
+                std::os::unix::fs::symlink(&binary, destination)?;
+            } else {
+                fs::write(
+                    &destination,
+                    format!("#!/bin/sh\nprintf '%s' '{identity}'\n"),
+                )?;
+                fs::set_permissions(&destination, Permissions::from_mode(0o700))?;
+            }
+        }
+        let bootstrap = fixture.path().join("bootstrap.yaml");
+        fs::write(
+            &bootstrap,
+            format!("database_url: {}\n", serde_json::to_string(database.url())?),
+        )?;
+        let proof = || {
+            prove_oneshot_at(
+                Some(bootstrap.clone()),
+                Some(bin_dir.clone()),
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(proof().await, Ok(()));
+
+        fs::write(
+            &bootstrap,
+            "datastore_mode: remote\nhub_daemon_url: http://hub.example.test:60887\n",
+        )?;
+        assert_eq!(proof().await.err().as_deref(), Some(super::NODE_REFUSAL));
+        fs::write(&bootstrap, "{}\n")?;
+        assert_eq!(proof().await.err().as_deref(), Some(super::NO_HUB_URL));
+        Ok(())
+    }
 }
