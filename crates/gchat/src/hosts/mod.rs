@@ -34,6 +34,11 @@ pub enum StopOutcome {
 }
 
 pub trait ProviderHost: Send + Sync {
+    /// Report whether the next turn needs fresh launch inputs for this session.
+    fn needs_new_launch(&self, _target: &TurnIdentity) -> bool {
+        false
+    }
+
     /// Render mode context while the chat state is locked. Implementations must
     /// be pure and include supplied feedback whenever they return context.
     fn mode_context(

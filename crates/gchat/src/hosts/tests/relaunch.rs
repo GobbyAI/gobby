@@ -1,0 +1,467 @@
+use super::*;
+
+#[derive(Default)]
+struct Relaunch {
+    fake: Arc<Fake>,
+    needed: AtomicBool,
+    fail_launch: AtomicBool,
+    fail_start: AtomicBool,
+    fail_cleanup: AtomicBool,
+    launches: Mutex<Vec<(Option<String>, ChatMode)>>,
+}
+
+impl Relaunch {
+    fn provider(&self) -> Provider {
+        Provider("agy", self.fake.clone())
+    }
+
+    fn launch_count(&self) -> usize {
+        self.launches.lock().unwrap().len()
+    }
+
+    fn calls_to(&self, name: &str) -> usize {
+        self.fake
+            .calls()
+            .iter()
+            .filter(|call| *call == name)
+            .count()
+    }
+}
+
+impl HostPorts for Relaunch {
+    fn read<'a>(
+        &'a self,
+        conversation: &'a str,
+        hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<StoredChat>, String>> {
+        Box::pin(async move {
+            Ok(self.fake.read(ID, hint).await?.map(|mut row| {
+                row.target.conversation_id = conversation.into();
+                row
+            }))
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        provider: &'a str,
+        request: &'a TurnRequest,
+        row: &'a StoredChat,
+    ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
+        Box::pin(async move {
+            let mut launch = self.fake.launch(provider, request, row).await?;
+            launch.provider_resume_id = Some("fixture-resume".into());
+            self.fake.record("launch");
+            self.launches
+                .lock()
+                .unwrap()
+                .push((launch.model.clone(), launch.permission_mode));
+            if self.fail_launch.load(Ordering::SeqCst) {
+                return Err(SECRET.into());
+            }
+            Ok(launch)
+        })
+    }
+
+    fn activate<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        self.fake.activate(target)
+    }
+
+    fn persist_approval<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        key: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.fake.persist_approval(target, key)
+    }
+
+    fn global_rules(&self) -> Option<Value> {
+        self.fake.global_rules()
+    }
+
+    fn set_context_route(&self, target: &TurnIdentity, model: &str) {
+        self.fake.set_context_route(target, model);
+    }
+
+    fn plan_timed_out<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        self.fake.plan_timed_out(target)
+    }
+}
+
+impl ProviderHost for Relaunch {
+    fn needs_new_launch(&self, _: &TurnIdentity) -> bool {
+        self.needed.load(Ordering::SeqCst)
+    }
+
+    fn start<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            assert_eq!(launch.provider_resume_id.as_deref(), Some("fixture-resume"));
+            let result = self.provider().start(request, launch).await?;
+            if self.fail_start.load(Ordering::SeqCst) {
+                if self.fail_cleanup.load(Ordering::SeqCst) {
+                    self.fake.stop_failed.store(true, Ordering::SeqCst);
+                }
+                return Err(SECRET.into());
+            }
+            self.needed.store(false, Ordering::SeqCst);
+            Ok(result)
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+        callbacks: Callbacks,
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async move { self.provider().stream(request, output, callbacks).await })
+    }
+
+    fn interrupt<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.needed.store(true, Ordering::SeqCst);
+            self.provider().interrupt(target).await
+        })
+    }
+
+    fn switch_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.provider().switch_model(target, model).await?;
+            self.needed.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(async move { self.provider().stop(target).await })
+    }
+}
+
+fn rig() -> (Arc<Relaunch>, Rig) {
+    let provider = Arc::new(Relaunch::default());
+    let hosts = Arc::new(ChatHosts::with_providers(
+        provider.clone(),
+        HashMap::from([
+            ("agy", provider.clone() as Arc<dyn ProviderHost>),
+            (
+                "claude",
+                Arc::new(Provider("claude", provider.fake.clone())) as Arc<dyn ProviderHost>,
+            ),
+        ]),
+    ));
+    let rig = Rig::with_hosts(provider.fake.clone(), hosts);
+    (provider, rig)
+}
+
+async fn prepare(rig: &Rig, provider: &str) -> Arc<Session> {
+    let request = request(provider);
+    rig.hosts.prepare(&request).await.unwrap();
+    rig.hosts.session(&request.target).unwrap()
+}
+
+async fn prepare_with_feedback(rig: &Rig) -> Arc<Session> {
+    let session = prepare(rig, "agy").await;
+    session.state().plan.feedback = Some("pending fixture feedback".into());
+    session
+}
+
+async fn assert_refused(rig: &Rig) {
+    assert_eq!(
+        rig.hosts
+            .prepare(&request("agy"))
+            .await
+            .err()
+            .expect("prepare must refuse before a provider can stream"),
+        UNAVAILABLE
+    );
+}
+
+async fn begin_stream(rig: &Rig, id: &str) {
+    let frame = json!({"type":"chat_message", "conversation_id":ID, "request_id":id,
+        "content":"hello", "provider":"agy"});
+    rig.runtime
+        .handle(&rig.connection, "chat_message", frame)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, rig.fake.started.notified())
+        .await
+        .expect("prepared session reaches the provider stream");
+}
+
+async fn stream(rig: &Rig, id: &str) {
+    begin_stream(rig, id).await;
+    rig.fake.finish.notify_one();
+}
+
+fn assert_retained(rig: &Rig, previous: &Arc<Session>) {
+    let current = rig
+        .hosts
+        .session(&target())
+        .expect("same session stays registered");
+    assert!(
+        Arc::ptr_eq(previous, &current),
+        "relaunch replaced the session"
+    );
+    assert!(current.state().approved.iter().any(|key| key == "stored"));
+}
+
+#[tokio::test]
+async fn lost_child_gets_one_fresh_launch_and_keeps_the_session() {
+    let (provider, rig) = rig();
+    let original = prepare_with_feedback(&rig).await;
+    provider.needed.store(true, Ordering::SeqCst);
+    prepare(&rig, "agy").await;
+    assert_eq!(provider.launch_count(), 2);
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["stop".into(), "launch".into(), "start agy".into()])
+    );
+    assert_retained(&rig, &original);
+    assert_eq!(
+        original.state().plan.feedback.as_deref(),
+        Some("pending fixture feedback")
+    );
+    stream(&rig, "after-loss").await;
+}
+
+#[tokio::test]
+async fn unconfirmed_stop_blocks_launch_until_stop_succeeds() {
+    let (provider, rig) = rig();
+    let original = prepare(&rig, "agy").await;
+    provider.needed.store(true, Ordering::SeqCst);
+    rig.fake.stop_failed.store(true, Ordering::SeqCst);
+    assert_refused(&rig).await;
+    assert_eq!(provider.launch_count(), 1);
+    assert_retained(&rig, &original);
+    rig.fake.stop_failed.store(false, Ordering::SeqCst);
+    prepare(&rig, "agy").await;
+    assert_eq!(provider.launch_count(), 2);
+    assert_retained(&rig, &original);
+    stream(&rig, "after-confirmed-stop").await;
+}
+
+#[tokio::test]
+async fn launch_failure_has_no_start_and_a_good_retry_still_streams() {
+    let (provider, rig) = rig();
+    let original = prepare_with_feedback(&rig).await;
+    provider.needed.store(true, Ordering::SeqCst);
+    provider.fail_launch.store(true, Ordering::SeqCst);
+    assert_refused(&rig).await;
+    assert_eq!(provider.calls_to("start agy"), 1);
+    assert_eq!(provider.launch_count(), 2);
+    assert_retained(&rig, &original);
+    assert_eq!(
+        rig.hosts
+            .switch_model(&target(), "unavailable")
+            .await
+            .unwrap_err(),
+        UNAVAILABLE
+    );
+    assert_eq!(provider.calls_to("switch unavailable"), 0);
+    provider.fail_launch.store(false, Ordering::SeqCst);
+    prepare(&rig, "agy").await;
+    assert_eq!(provider.launch_count(), 3);
+    assert_eq!(provider.calls_to("stop"), 1);
+    assert_retained(&rig, &original);
+    assert_eq!(
+        original.state().plan.feedback.as_deref(),
+        Some("pending fixture feedback")
+    );
+    stream(&rig, "after-good-retry").await;
+}
+
+#[tokio::test]
+async fn failed_start_is_cleaned_up_before_a_fresh_retry() {
+    for mismatch in [false, true] {
+        let (provider, rig) = rig();
+        let original = prepare_with_feedback(&rig).await;
+        provider.needed.store(true, Ordering::SeqCst);
+        provider.fail_start.store(!mismatch, Ordering::SeqCst);
+        rig.fake.wrong_provider.store(mismatch, Ordering::SeqCst);
+        assert_refused(&rig).await;
+        assert!(
+            rig.fake
+                .calls()
+                .ends_with(&["start agy".into(), "stop".into()])
+        );
+        assert_retained(&rig, &original);
+        provider.fail_start.store(false, Ordering::SeqCst);
+        rig.fake.wrong_provider.store(false, Ordering::SeqCst);
+        prepare(&rig, "agy").await;
+        assert_eq!(provider.launch_count(), 3);
+        assert_retained(&rig, &original);
+        assert_eq!(
+            original.state().plan.feedback.as_deref(),
+            Some("pending fixture feedback")
+        );
+        stream(&rig, "after-cleanup").await;
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_cleanup_prevents_another_launch() {
+    let (provider, rig) = rig();
+    let original = prepare(&rig, "agy").await;
+    provider.needed.store(true, Ordering::SeqCst);
+    provider.fail_start.store(true, Ordering::SeqCst);
+    provider.fail_cleanup.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_refused(&rig).await;
+        assert_eq!(provider.launch_count(), 2);
+        assert_retained(&rig, &original);
+    }
+    provider.fail_start.store(false, Ordering::SeqCst);
+    rig.fake.stop_failed.store(false, Ordering::SeqCst);
+    prepare(&rig, "agy").await;
+    assert_eq!(provider.launch_count(), 3);
+    assert_retained(&rig, &original);
+    stream(&rig, "after-cleanup-confirmed").await;
+}
+
+#[tokio::test]
+async fn switch_model_relaunch_uses_the_new_live_model() {
+    let (provider, rig) = rig();
+    let original = prepare(&rig, "agy").await;
+    rig.hosts
+        .switch_model(&target(), "new-model")
+        .await
+        .unwrap();
+    prepare(&rig, "agy").await;
+    let launches = provider.launches.lock().unwrap();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].0.as_deref(), Some("new-model"));
+    assert_retained(&rig, &original);
+}
+
+#[tokio::test]
+async fn fresh_launch_uses_the_stricter_current_mode() {
+    let (provider, rig) = rig();
+    prepare(&rig, "agy").await;
+    provider.needed.store(true, Ordering::SeqCst);
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    prepare(&rig, "agy").await;
+    let launches = provider.launches.lock().unwrap();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0].1, ChatMode::Bypass);
+    assert_eq!(launches[1].1, ChatMode::Plan);
+}
+
+#[tokio::test]
+async fn default_provider_reuses_the_prepared_host() {
+    let (provider, rig) = rig();
+    let original = prepare(&rig, "claude").await;
+    prepare(&rig, "claude").await;
+    assert_eq!(provider.launch_count(), 1);
+    assert_retained(&rig, &original);
+}
+
+#[tokio::test]
+async fn slow_relaunch_does_not_block_a_different_chat() {
+    let (provider, rig) = rig();
+    prepare(&rig, "agy").await;
+    provider.needed.store(true, Ordering::SeqCst);
+    rig.fake.hold_stop.store(true, Ordering::SeqCst);
+    let hosts = rig.hosts.clone();
+    let relaunch = tokio::spawn(async move { hosts.prepare(&request("agy")).await });
+    tokio::time::timeout(WAIT, rig.fake.stopped.notified())
+        .await
+        .expect("slow relaunch reached Stop");
+
+    let mut other = request("claude");
+    other.target.conversation_id = "different-chat".into();
+    tokio::time::timeout(WAIT, rig.hosts.prepare(&other))
+        .await
+        .expect("different chat has its own gate")
+        .expect("different chat prepares while AGY is stopping");
+    rig.fake.resume_stop.notify_one();
+    relaunch.await.unwrap().unwrap();
+    assert_eq!(provider.launch_count(), 3);
+}
+
+#[tokio::test]
+async fn concurrent_prepares_share_one_relaunch() {
+    let (provider, rig) = rig();
+    let original = prepare(&rig, "agy").await;
+    provider.needed.store(true, Ordering::SeqCst);
+    let request = request("agy");
+    let (first, second) = tokio::join!(rig.hosts.prepare(&request), rig.hosts.prepare(&request));
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(provider.launch_count(), 2);
+    assert_retained(&rig, &original);
+}
+
+#[tokio::test]
+async fn active_turn_refuses_relaunch_without_stopping_its_host() {
+    let (provider, rig) = rig();
+    begin_stream(&rig, "keep-current").await;
+    provider.needed.store(true, Ordering::SeqCst);
+    assert_refused(&rig).await;
+    assert_eq!(provider.launch_count(), 1);
+    assert!(!rig.fake.calls().iter().any(|call| call == "stop"));
+    rig.fake.finish.notify_one();
+}
+
+#[tokio::test]
+async fn interrupted_turn_relaunches_and_drops_stale_callbacks() {
+    for interrupt_fails in [false, true] {
+        let (provider, rig) = rig();
+        begin_stream(&rig, "old-turn").await;
+        let original = rig.hosts.session(&target()).unwrap();
+        let old = rig.hosts.callbacks(&target()).unwrap();
+        rig.fake
+            .interrupt_failed
+            .store(interrupt_fails, Ordering::SeqCst);
+        let end = async {
+            interactions::wait_for_prompt(&rig).await.unwrap();
+            rig.hosts.end(&target(), TurnEnd::Stop).await.unwrap();
+        };
+        let (approval, ()) = tokio::join!(old.approval("old-turn", "pending", "Write"), end);
+        assert!(approval.is_err());
+        assert!(rig.pending().await.is_none());
+        rig.fake.finish.notify_one();
+        prepare(&rig, "agy").await;
+        assert_eq!(provider.launch_count(), 2);
+        assert_retained(&rig, &original);
+        begin_stream(&rig, "new-turn").await;
+        assert!(old.hooks("old-turn").is_err());
+        assert!(old.hooks("new-turn").is_err());
+        rig.fake.finish.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn dropped_relaunch_cleans_up_and_keeps_the_same_session() {
+    let (provider, rig) = rig();
+    let original = prepare(&rig, "agy").await;
+    provider.needed.store(true, Ordering::SeqCst);
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    let hosts = rig.hosts.clone();
+    let preparing = tokio::spawn(async move { hosts.prepare(&request("agy")).await });
+    tokio::time::timeout(WAIT, rig.fake.starting.notified())
+        .await
+        .expect("relaunch reached Start");
+    preparing.abort();
+    assert!(
+        preparing
+            .await
+            .err()
+            .expect("prepare task cancelled")
+            .is_cancelled()
+    );
+    rig.fake.hold_start.store(false, Ordering::SeqCst);
+    prepare(&rig, "agy").await;
+    assert_eq!(provider.launch_count(), 3);
+    assert_eq!(provider.calls_to("stop"), 2);
+    assert_retained(&rig, &original);
+    stream(&rig, "after-dropped-start").await;
+}
