@@ -11,6 +11,7 @@ use gobby_sessions::hook_rows::HookMutationScope;
 const PROJECT: &str = "27453000-0000-4000-8000-0000000000b1";
 const OWNER: &str = "27453000-0000-4000-8000-0000000000b2";
 const TASK: &str = "27453000-0000-4000-8000-0000000000c1";
+const OTHER_MACHINE: &str = "27453000-0000-4000-8000-0000000000e1";
 const SESSION: Uuid = Uuid::from_u128(0x27453000_0000_4000_8000_000000000001);
 /// Another session of the same project and machine.
 const PEER: Uuid = Uuid::from_u128(0x27453000_0000_4000_8000_000000000002);
@@ -20,6 +21,8 @@ const POLL: &str = "poll-9";
 const FILE: &str = "n-1799999999998-archived-call";
 const LATER_FILE: &str = "n-1799999999999-archived-call";
 const HORIZON: i64 = 1_800_000_000_000;
+/// The file that changes in the checkout while the call runs.
+const CHANGED: &str = "changed.txt";
 /// When the hook was queued, ten minutes after its call started and before the newer turn.
 const QUEUED: &str = "2026-12-25T00:00:00Z";
 const NEW_TURN: &str = "2026-12-25T01:00:00Z";
@@ -35,12 +38,22 @@ const CALL_KEYS: [&str; 4] = [
 ];
 
 /// Control: the same hook closes its call when it runs. It shows that the envelope is read as the
-/// end of the call, by the call's own id and by the alias its binding recorded.
+/// end of the call, by the call's own id and by the alias its binding recorded. A shell call that
+/// waits for no separate receipt also credits the session with the file that changed.
 #[test]
 fn a_replayed_result_ends_its_call() -> Result<()> {
-    for hook in [own_result as fn(&Seat) -> Value, polled_result] {
+    for (hook, stored, credits) in [
+        (
+            own_result as fn(&Seat) -> Value,
+            background_call as fn(&str) -> Value,
+            false,
+        ),
+        (polled_result, background_call, false),
+        (own_result, call_without_receipt, true),
+    ] {
         with_inbox(async |seat| {
-            seat.store(SESSION, &background_call(&seat.root)).await?;
+            seat.store(SESSION, &stored(&seat.root)).await?;
+            fs::write(Path::new(&seat.root).join(CHANGED), "changed")?;
             seat.queue(FILE, &hook(seat))?;
             seat.drain().await?;
             assert!(seat.ran(FILE).await?, "the hook ran");
@@ -49,6 +62,7 @@ fn a_replayed_result_ends_its_call() -> Result<()> {
                 !open(&after["task_tool_bindings"][binding(CALL)]),
                 "{after}"
             );
+            assert_eq!(credited(&after), credits, "{after}");
             Ok(())
         })?;
     }
@@ -59,18 +73,26 @@ fn a_replayed_result_ends_its_call() -> Result<()> {
 /// the alias that its binding recorded. A file changed meanwhile, and nobody is credited with it.
 #[test]
 fn an_archived_result_closes_its_shell_call_without_credit() -> Result<()> {
-    for hook in [own_result as fn(&Seat) -> Value, polled_result] {
+    for (hook, stored) in [
+        (
+            own_result as fn(&Seat) -> Value,
+            background_call as fn(&str) -> Value,
+        ),
+        (polled_result, background_call),
+        (own_result, call_without_receipt),
+    ] {
         with_inbox(async |seat| {
-            let before = background_call(&seat.root);
+            let before = stored(&seat.root);
             seat.store(SESSION, &before).await?;
             seat.new_turn(SESSION).await?;
-            fs::write(Path::new(&seat.root).join("changed.txt"), "changed")?;
+            fs::write(Path::new(&seat.root).join(CHANGED), "changed")?;
             seat.queue(FILE, &hook(seat))?;
             seat.drain().await?;
             assert_eq!(seat.archived()?, 1);
             assert!(!seat.ran(FILE).await?, "an archived hook does not run");
             let after = seat.variables(SESSION).await?;
             assert_closed(&after, CALL, &seat.root);
+            assert!(!credited(&after), "{after}");
             assert_eq!(
                 uncalled(&after),
                 uncalled(&before),
@@ -155,6 +177,7 @@ fn an_archived_hook_that_ends_no_known_call_changes_nothing() -> Result<()> {
         "unknown call",
         "id reused by a newer call",
         "alias reused by a newer call",
+        "session of another machine",
     ] {
         with_inbox(async |seat| {
             let mut before = background_call(&seat.root);
@@ -179,6 +202,10 @@ fn an_archived_hook_that_ends_no_known_call_changes_nothing() -> Result<()> {
                 "unknown call" => hook["input_data"]["tool_input"]["session_id"] = json!(8),
                 "id reused by a newer call" => {
                     call["started_at"] = json!(AFTER_QUEUED);
+                    hook = own_result(seat);
+                }
+                "session of another machine" => {
+                    seat.move_to_another_machine(SESSION).await?;
                     hook = own_result(seat);
                 }
                 _ => call["started_at"] = json!(AFTER_QUEUED),
@@ -439,6 +466,19 @@ impl Seat {
         Ok(row.try_get(0)?)
     }
 
+    async fn move_to_another_machine(&self, session: Uuid) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 VALUES ('{OTHER_MACHINE}', 'other', '{OWNER}');
+                 UPDATE sessions SET machine_id = '{OTHER_MACHINE}' WHERE id = '{session}'"
+            ))
+            .await?;
+        Ok(())
+    }
+
     /// Starts a turn after [`QUEUED`], so that a hook queued then is archived.
     async fn new_turn(&self, session: Uuid) -> Result<()> {
         self.pool
@@ -623,6 +663,21 @@ fn background_call(root: &str) -> Value {
         "git_operation_ownership": {root: {"call_id": CALL, "pending": true}},
         "worktree_shell_overlaps": {root: ["peer.txt"]},
     })
+}
+
+/// The same call, whose shell entry waits for no separate receipt: its own result settles it.
+fn call_without_receipt(root: &str) -> Value {
+    let mut variables = background_call(root);
+    variables["worktree_shell_calls"][CALL]["pending_receipt"] = json!(false);
+    variables
+}
+
+/// Whether the session is credited with [`CHANGED`]. Every credit is listed here, with or without
+/// a task.
+fn credited(variables: &Value) -> bool {
+    variables["session_edited_files"]
+        .as_array()
+        .is_some_and(|files| files.contains(&json!(CHANGED)))
 }
 
 /// A stored call that still waits for its result.
