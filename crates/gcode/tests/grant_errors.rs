@@ -94,34 +94,50 @@ fn isolated_gcode_with_env(
 }
 
 #[test]
-fn nightly_commands_refuse_partial_or_invalid_write_fence_environment() {
+fn nightly_fence_environment_repair() {
+    assert_malformed_fence_refused(&["repair"]);
+}
+
+#[test]
+fn nightly_fence_environment_full_index() {
+    assert_malformed_fence_refused(&["index", "--full"]);
+}
+
+#[test]
+fn nightly_fence_environment_vector_rebuild() {
+    assert_malformed_fence_refused(&["vector", "rebuild"]);
+}
+
+#[test]
+fn nightly_fence_environment_full_vector_rebuild() {
+    assert_malformed_fence_refused(&["vector", "rebuild", "--full"]);
+}
+
+#[test]
+fn nightly_fence_environment_vector_reconcile() {
+    assert_malformed_fence_refused(&["vector", "reconcile"]);
+}
+
+fn assert_malformed_fence_refused(command: &[&str]) {
     let home = tempfile::tempdir().expect("temporary home");
     let project = tempfile::tempdir().expect("temporary project");
-    let commands: &[&[&str]] = &[
-        &["repair"],
-        &["index", "--full"],
-        &["vector", "rebuild", "--full"],
-        &["vector", "reconcile"],
-    ];
     let invalid: &[&[(&str, &str)]] = &[
         &[(EPOCH_ENV, "1")],
         &[(TOKEN_ENV, "fixture")],
         &[(TOKEN_ENV, "fixture"), (EPOCH_ENV, "invalid")],
     ];
 
-    for command in commands {
-        for environment in invalid {
-            let output = isolated_gcode_with_env(home.path(), project.path(), command, environment);
-            let diagnostic = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                !output.status.success(),
-                "{command:?} accepted a malformed fence"
-            );
-            assert!(
-                diagnostic.contains("invalid write fence environment"),
-                "{command:?} reached unrelated dispatch: {diagnostic}"
-            );
-        }
+    for environment in invalid {
+        let output = isolated_gcode_with_env(home.path(), project.path(), command, environment);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{command:?} accepted a malformed fence"
+        );
+        assert!(
+            diagnostic.contains("invalid write fence environment"),
+            "{command:?} reached unrelated dispatch: {diagnostic}"
+        );
     }
 }
 
