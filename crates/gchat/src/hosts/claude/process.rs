@@ -218,12 +218,26 @@ fn confines(sandbox: &Value, lists: &SandboxLists) -> bool {
     let files = &sandbox["filesystem"];
     !lists.deny_read.is_empty()
         && !lists.deny_write.is_empty()
-        && !lists.allow_write.iter().any(|path| path == "/")
+        && !lists.allow_write.iter().any(|path| opens_root(path))
         && !lists.allowed_domains.iter().any(|domain| domain == "*")
         && files["denyRead"] == json!(lists.deny_read)
         && files["denyWrite"] == json!(lists.deny_write)
         && files["allowWrite"] == json!(lists.allow_write)
         && sandbox["network"]["allowedDomains"] == json!(lists.allowed_domains)
+}
+
+/// Whether an absolute path or pattern names no directory below the root.
+fn opens_root(path: &str) -> bool {
+    let mut depth = 0_usize;
+    for part in path.split('/') {
+        match part {
+            ".." => depth = depth.saturating_sub(1),
+            "." => {}
+            part if part.chars().all(|c| c == '*') => {}
+            _ => depth += 1,
+        }
+    }
+    path.starts_with('/') && depth == 0
 }
 
 /// The system prompt in a directory only this user can open, removed on drop.
