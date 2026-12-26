@@ -475,7 +475,7 @@ async fn shell_write_failures_log_one_fixed_line_without_the_error() {
 }
 
 #[tokio::test]
-async fn failed_edit_call_release_ends_the_body() {
+async fn failed_edit_call_release_fails_the_hook_after_closing_the_call() {
     let ports = Recorder::default().failing("release");
     let response = after_tool(&mut after_tool_event("Edit", json!({})), &ports).await;
 
@@ -485,7 +485,11 @@ async fn failed_edit_call_release_ends_the_body() {
             message: "release failed".into(),
         }),
     );
-    assert_eq!(ports.calls().last().map(String::as_str), Some("release"));
+    let calls = ports.calls();
+    assert!(
+        calls.ends_with(&["release".to_owned(), format!("bindings {SESSION}")]),
+        "{calls:?}"
+    );
 }
 
 #[tokio::test]

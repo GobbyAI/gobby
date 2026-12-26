@@ -530,9 +530,15 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         event: &HookEvent,
         session: &str,
     ) -> Result<(), HandlerError> {
-        let owner = self.after_owner(session).await?;
+        // Ends at the work cutoff, so the reserve stays for closing the call.
+        let cutoff = self.receipts.cutoff(self.deadline);
+        let owner = self.shell_owner(session, cutoff).await?;
+        let scope = HookEditScope {
+            deadline: cutoff,
+            ..self.edit_scope(owner)
+        };
         self.edits
-            .release_worktree_edit_calls(self.edit_scope(owner), &self.correlated(event))
+            .release_worktree_edit_calls(scope, &self.correlated(event))
             .await
             .map_err(failed)
     }

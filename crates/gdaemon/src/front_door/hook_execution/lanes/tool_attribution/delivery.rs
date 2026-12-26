@@ -101,10 +101,12 @@ impl Lanes {
         };
         let reads = fact_reads(pool, handles.hub, delivery);
         let git = git_host(pool, &reads, handles.hub, delivery);
-        let cutoff = (event.event_type == HookEventType::AfterTool).then(|| {
+        let cutoff = if event.event_type == HookEventType::AfterTool {
             shell_settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
-        });
-        let receipts = receipts.with_cutoff(cutoff);
+        } else {
+            delivery.deadline
+        };
+        let receipts = receipts.with_cutoff(Some(cutoff));
         let tools = NativeTools {
             pool,
             turns: self.turns(),
