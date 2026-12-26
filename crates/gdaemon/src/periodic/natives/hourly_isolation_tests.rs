@@ -820,6 +820,114 @@ async fn lost_lease_keeps_checkouts_and_a_current_lease_can_remove_them() -> Res
 }
 
 #[tokio::test]
+async fn expiry_pages_past_fifty_refused_worktrees() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let eligible = fixture.checkout(Kind::Worktree, "eligible")?;
+    let eligible_id = fixture
+        .register_expired(Kind::Worktree, "eligible", &eligible)
+        .await?;
+    let parent = eligible.parent().context("managed worktree parent")?;
+    let mut kept = BTreeSet::new();
+    for index in 0..50 {
+        let branch = format!("refused-{index}");
+        let checkout = parent.join(&branch);
+        fs::create_dir(&checkout)?;
+        fs::write(checkout.join("keep.txt"), "keep this unproven directory")?;
+        kept.insert(
+            fixture
+                .register_expired(Kind::Worktree, &branch, &checkout)
+                .await?,
+        );
+    }
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET cleanup_after = '2021-01-01T00:00:00+00:00' WHERE id = $1",
+            &[&eligible_id],
+        )
+        .await?;
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+
+    assert!(
+        !eligible.exists(),
+        "the second page's eligible checkout survived"
+    );
+    assert_eq!(fixture.rows(Kind::Worktree).await?, kept);
+    for index in 0..50 {
+        assert!(parent.join(format!("refused-{index}/keep.txt")).is_file());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_cleanup_continues_after_a_database_error_for_one_row() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let blocked = fixture.home.join("blocked-absent");
+    let eligible = fixture.home.join("eligible-absent");
+    let blocked_id = fixture
+        .register_expired(Kind::Worktree, "blocked-absent", &blocked)
+        .await?;
+    let eligible_id = fixture
+        .register_expired(Kind::Worktree, "eligible-absent", &eligible)
+        .await?;
+    let conn = fixture.pool.get().await?;
+    conn.batch_execute("CREATE TABLE isolation_delete_block (id uuid REFERENCES worktrees(id))")
+        .await?;
+    conn.execute(
+        "INSERT INTO isolation_delete_block (id) VALUES ($1)",
+        &[&blocked_id],
+    )
+    .await?;
+    conn.execute(
+        "UPDATE worktrees SET created_at = '2020-01-01T00:00:00+00:00' WHERE id = $1",
+        &[&eligible_id],
+    )
+    .await?;
+    drop(conn);
+
+    fixture.run(MISSING_RECORDS).await?;
+
+    assert_eq!(
+        fixture.rows(Kind::Worktree).await?,
+        BTreeSet::from([blocked_id])
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconciliation_continues_after_a_database_error_for_one_checkout() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let blocked = fixture.checkout(Kind::Worktree, "a-blocked")?;
+    let eligible = fixture.checkout(Kind::Worktree, "b-eligible")?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .batch_execute("ALTER TABLE worktrees ADD CHECK (branch_name <> 'a-blocked')")
+        .await?;
+
+    fixture.run(RECONCILE).await?;
+
+    let conn = fixture.pool.get().await?;
+    let registered: String = conn
+        .query_one(
+            "SELECT worktree_path FROM worktrees WHERE project_id = $1",
+            &[&fixture.project],
+        )
+        .await?
+        .get(0);
+    assert_eq!(registered, path(&eligible)?);
+    assert!(blocked.join("tracked.txt").is_file());
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_local_removal_finishes_only_the_missing_checkout_record() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
