@@ -215,10 +215,7 @@ impl Call<'_> {
                 self.call_tool(&id, call_tool::read_wrapper(&parameters)?, false)
                     .await
             }
-            name if matches!(name, "get_variable" | "set_variable")
-                || self.tools.registry().tool("gobby", name).is_some()
-                    && self.tools.table().backend("gobby", name) == Backend::Native =>
-            {
+            "get_variable" | "set_variable" => {
                 let read = WrapperRead {
                     server: "gobby".into(),
                     tool: name.into(),
