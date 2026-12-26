@@ -1,0 +1,423 @@
+//! Hub rows for a terminal session's question: what admits its row, what is sent for it, and what
+//! settles it. Python: `ask_terminal_question` in `hook_hold_open.py` and
+//! `TelegramQuestionController`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::Utc;
+use gobby_comms::adapter::AdapterError;
+use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
+use gobby_comms::store::StoreError;
+use gobby_comms::telegram_questions::{QuestionComms, TelegramQuestionController};
+use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
+use gobby_ingress::adapter_execution::InteractionAuthority;
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use super::binding_tests::{pending_id, stored};
+use super::db_tests::{Fixture, SESSION};
+use super::tests::{Bindings, Connections, TurnCall};
+use super::{IngressAuthority, NativeInteractions, PendingToolFrames};
+use crate::front_door::hook_execution::lanes::{HoldAdmission, Interactions};
+use crate::front_door::hook_runtime::hold_open::Hook;
+
+const BOUND: Duration = Duration::from_secs(5);
+const CHANNEL: Uuid = Uuid::from_u128(0x4444_4444_4444_4444_8444_4444_4444_4444);
+const CALL: &str = "call-1";
+
+/// One attached private chat that records what is sent and edited.
+#[derive(Default)]
+struct Chat {
+    sent: Mutex<Vec<Map<String, Value>>>,
+    edits: Mutex<Vec<(String, Option<Value>)>>,
+    asked: Notify,
+    refuse: AtomicBool,
+}
+
+fn channel() -> ChannelConfig {
+    ChannelConfig {
+        id: CHANNEL,
+        name: "questions".into(),
+        channel_type: "telegram".into(),
+        enabled: true,
+        config_json: Map::new(),
+        webhook_secret: None,
+    }
+}
+
+fn message(direction: Direction, content_type: &str, metadata: Value) -> CommsMessage {
+    CommsMessage {
+        id: Uuid::new_v4(),
+        channel_id: CHANNEL,
+        direction,
+        content: String::new(),
+        content_type: content_type.into(),
+        created_at: Utc::now(),
+        identity_id: None,
+        platform_message_id: Some("5001".into()),
+        platform_thread_id: None,
+        session_id: Some(SESSION),
+        status: "sent".into(),
+        error: None,
+        metadata_json: metadata,
+    }
+}
+
+impl QuestionComms for Chat {
+    fn list_channels(&self) -> BoxFut<'_, Result<Vec<ChannelConfig>, StoreError>> {
+        Box::pin(async { Ok(vec![channel()]) })
+    }
+
+    fn channel_by_name<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFut<'a, Result<Option<ChannelConfig>, StoreError>> {
+        Box::pin(async move { Ok(Some(channel()).filter(|channel| channel.name == name)) })
+    }
+
+    fn attached_destination(
+        &self,
+        _: Uuid,
+        session: Uuid,
+    ) -> BoxFut<'_, Result<Option<String>, StoreError>> {
+        Box::pin(async move { Ok((session == SESSION).then(|| "dm:4200".into())) })
+    }
+
+    fn attached_session<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<Uuid>, StoreError>> {
+        Box::pin(async { Ok(Some(SESSION)) })
+    }
+
+    fn message_by_platform_id<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<CommsMessage>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Option<Uuid>,
+        metadata: Map<String, Value>,
+    ) -> BoxFut<'a, Result<CommsMessage, AdapterError>> {
+        Box::pin(async move {
+            self.sent.lock().unwrap().push(metadata);
+            self.asked.notify_one();
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(AdapterError::Platform("synthetic refusal".into()));
+            }
+            Ok(message(Direction::Outbound, "text", json!({})))
+        })
+    }
+
+    fn send_question_feedback<'a>(
+        &'a self,
+        _: &'a str,
+        _: Uuid,
+        _: &'a str,
+        _: Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn edit_keyboard_message<'a>(
+        &'a self,
+        _: &'a str,
+        _: Uuid,
+        content: &'a str,
+        _: &'a str,
+        keyboard: Option<Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            self.edits.lock().unwrap().push((content.into(), keyboard));
+            Ok(())
+        })
+    }
+}
+
+/// The store's schema with a lease the pool is bound to, and the controller over [`Chat`].
+struct Rig {
+    db: Fixture,
+    chat: Arc<Chat>,
+    controller: Arc<TelegramQuestionController>,
+    interactions: NativeInteractions,
+    fence: WriteFence,
+}
+
+fn input() -> Map<String, Value> {
+    let input = json!({"questions": [{
+        "question": "Which path?",
+        "options": [{"label": "Left"}, {"label": "Right"}],
+    }]});
+    input.as_object().cloned().unwrap_or_default()
+}
+
+impl Rig {
+    async fn new() -> Result<Self> {
+        let db = Fixture::new().await?;
+        let deployment = format!("question-{}", Uuid::new_v4().simple());
+        db.admin
+            .batch_execute(&format!(
+                "CREATE TABLE deployment_runtime \
+                   (deployment_token text PRIMARY KEY, fencing_epoch bigint NOT NULL); \
+                 GRANT SELECT ON deployment_runtime TO gobby_daemon_runtime; \
+                 INSERT INTO deployment_runtime VALUES ('{deployment}', 1)"
+            ))
+            .await?;
+        let fence = WriteFence::new(&deployment, 1);
+        db.pool.rebind_fence(fence.clone());
+        let chat = Arc::new(Chat::default());
+        let controller = Arc::new(TelegramQuestionController::new(chat.clone()));
+        let interactions = NativeInteractions::new(
+            Arc::clone(&db.store),
+            PendingToolFrames::new(Connections::new(false), Some(Bindings::new())),
+        )
+        .with_questions(controller.clone());
+        Ok(Self {
+            db,
+            chat,
+            controller,
+            interactions,
+            fence,
+        })
+    }
+
+    /// The proof that a delivery admitted now would carry.
+    fn proof(&self) -> InteractionAuthority {
+        InteractionAuthority::new(IngressAuthority::Native(self.db.pool.capture_fence()))
+    }
+
+    async fn question(
+        &self,
+        session: Uuid,
+        hook: Hook,
+        call: &str,
+        authority: Option<&InteractionAuthority>,
+    ) -> Result<Option<Value>> {
+        let admission = HoldAdmission {
+            authority,
+            deadline: tokio::time::Instant::now() + BOUND,
+            write_timeout: BOUND,
+        };
+        let input = input();
+        let asked = self
+            .interactions
+            .terminal_question(session, hook, call, &input, admission);
+        timeout(BOUND + BOUND, asked)
+            .await
+            .context("the question still waits")?
+    }
+
+    async fn ask(&self, authority: Option<&InteractionAuthority>) -> Result<Option<Value>> {
+        self.question(SESSION, Hook::Permission, CALL, authority)
+            .await
+    }
+
+    fn sent(&self) -> usize {
+        self.chat.sent.lock().unwrap().len()
+    }
+
+    /// How many rows were ever stored.
+    async fn rows(&self) -> Result<i64> {
+        let count = "SELECT count(*) FROM pending_interactions";
+        Ok(self.db.admin.query_one(count, &[]).await?.try_get(0)?)
+    }
+
+    /// The operator pressing the button of option `index`.
+    async fn press(&self, index: usize) -> Result<bool> {
+        let value = {
+            let sent = self.chat.sent.lock().unwrap();
+            let keyboard = &sent.last().context("a question")?["inline_keyboard"];
+            keyboard[0][index]["value"].clone()
+        };
+        let press = message(
+            Direction::Inbound,
+            "callback",
+            json!({
+                "callback_action": "ask_user_question",
+                "callback_status": "ok",
+                "callback_value": value,
+                "chat_id": "4200",
+            }),
+        );
+        Ok(self.controller.handle("questions", &press).await?)
+    }
+}
+
+/// Runs `then` while `ask` waits for the sent question's answer, and gives what `ask` returned.
+async fn while_asked<T>(
+    rig: &Rig,
+    ask: impl Future<Output = Result<Option<Value>>>,
+    then: impl Future<Output = Result<T>>,
+) -> Result<(Result<Option<Value>>, T)> {
+    tokio::pin!(ask);
+    tokio::select! {
+        answer = &mut ask => bail!("the question was not asked: {answer:?}"),
+        () = rig.chat.asked.notified() => {}
+    }
+    tokio::pin!(then);
+    let then = tokio::select! {
+        biased;
+        then = &mut then => then?,
+        answer = &mut ask => bail!("the question ended early: {answer:?}"),
+    };
+    Ok((ask.await, then))
+}
+
+/// N4 ends here: with the proof of its delivery the question is stored, sent once and answered.
+#[tokio::test]
+async fn serial_db_an_admitted_question_is_asked_once_and_answered() -> Result<()> {
+    let rig = Rig::new().await?;
+    let proof = rig.proof();
+    let (answer, id) = while_asked(&rig, rig.ask(Some(&proof)), async {
+        let id = pending_id(&rig.db).await?;
+        assert_eq!(
+            stored(&rig.db, id).await?,
+            (
+                "ask_user".into(),
+                "claude".into(),
+                Some("AskUserQuestion".into()),
+                Value::Object(input()),
+                110
+            )
+        );
+        assert!(rig.press(1).await?);
+        Ok(id)
+    })
+    .await?;
+    let answers = json!({"Which path?": "Right"});
+    let mut updated = input();
+    updated.insert("answers".into(), answers.clone());
+    let decision = json!({"behavior": "allow", "updatedInput": updated});
+    assert_eq!(
+        answer?,
+        Some(json!({"hookSpecificOutput": {
+            "hookEventName": "PermissionRequest", "decision": decision,
+        }}))
+    );
+    let response = json!({"source": "telegram", "answers": answers});
+    assert_eq!(
+        rig.db.row(id).await?,
+        (
+            "resolved".into(),
+            Some("answer".into()),
+            Some(response),
+            true
+        )
+    );
+    assert_eq!(rig.sent(), 1);
+    Ok(())
+}
+
+/// Gate 2: a delivery without a proof asks nobody, and the terminal keeps its own prompt.
+#[tokio::test]
+async fn serial_db_a_question_without_a_proof_is_not_asked() -> Result<()> {
+    let rig = Rig::new().await?;
+    assert_eq!(rig.ask(None).await?, None);
+    let foreign = InteractionAuthority::new("not a proof");
+    assert_eq!(rig.ask(Some(&foreign)).await?, None);
+    assert_eq!((rig.rows().await?, rig.sent()), (0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_db_a_lease_replaced_before_the_question_asks_nobody() -> Result<()> {
+    let rig = Rig::new().await?;
+    let proof = rig.proof();
+    rig.db.pool.rebind_fence(rig.fence.clone());
+    let answer = rig.ask(Some(&proof)).await;
+    assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
+    assert_eq!((rig.rows().await?, rig.sent()), (0, 0));
+    Ok(())
+}
+
+/// The turn wait is entered after the row's commit, so the lease changes hands between the row
+/// and its message.
+#[tokio::test]
+async fn serial_db_a_lease_replaced_after_the_row_expires_it_unsent() -> Result<()> {
+    let rig = Rig::new().await?;
+    let proof = rig.proof();
+    let (pool, fence) = (Arc::clone(&rig.db.pool), rig.fence.clone());
+    rig.db.turns.observe(move |call| {
+        if matches!(call, TurnCall::Enter { .. }) {
+            pool.rebind_fence(fence.clone());
+        }
+    });
+    let answer = rig.ask(Some(&proof)).await;
+    assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
+    assert_eq!(rig.sent(), 0);
+    assert_eq!(rig.rows().await?, 1, "the row was stored first");
+    let open = rig.db.store.count_pending(SESSION).await?;
+    assert_eq!(open, 0, "the row is expired");
+    Ok(())
+}
+
+/// The tool ran, so the question was answered in the terminal. That needs no proof: it can only
+/// end a wait.
+#[tokio::test]
+async fn serial_db_the_finished_tool_settles_only_its_own_question() -> Result<()> {
+    let rig = Rig::new().await?;
+    let proof = rig.proof();
+    let other = Uuid::new_v4();
+    let (answer, id) = while_asked(&rig, rig.ask(Some(&proof)), async {
+        let id = pending_id(&rig.db).await?;
+        for (session, call) in [(SESSION, "call-2"), (other, CALL)] {
+            let settled = rig.question(session, Hook::AfterTool, call, None).await?;
+            assert_eq!(settled, None);
+            assert_eq!(rig.db.row(id).await?.0, "pending", "{session} {call}");
+        }
+        let settled = rig.question(SESSION, Hook::AfterTool, CALL, None).await?;
+        assert_eq!(settled, None);
+        Ok(id)
+    })
+    .await?;
+    assert_eq!(answer?, None);
+    let response = Some(json!({"source": "terminal"}));
+    assert_eq!(
+        rig.db.row(id).await?,
+        ("resolved".into(), Some("answer".into()), response, true)
+    );
+    let edits = rig.chat.edits.lock().unwrap().clone();
+    let (text, keyboard) = edits.last().context("the question is retired")?;
+    assert!(text.contains("resolved in the terminal"), "{text}");
+    assert_eq!(*keyboard, None);
+    Ok(())
+}
+
+/// A failure leaves the terminal's own prompt, and its text names no cause.
+#[tokio::test]
+async fn serial_db_a_failed_question_never_approves() -> Result<()> {
+    let rig = Rig::new().await?;
+    let proof = rig.proof();
+    rig.chat.refuse.store(true, Ordering::SeqCst);
+    let answer = rig.ask(Some(&proof)).await;
+    assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
+    assert_eq!((rig.rows().await?, rig.sent()), (1, 1));
+    assert_eq!(rig.db.store.count_pending(SESSION).await?, 0);
+
+    rig.db
+        .admin
+        .batch_execute("DROP TABLE pending_interactions CASCADE")
+        .await?;
+    let answer = rig.ask(Some(&proof)).await;
+    ensure!(!matches!(answer, Ok(Some(_))), "{answer:?}");
+    if let Err(error) = answer {
+        let text = format!("{error:#}");
+        assert!(!text.contains("relation"), "{text}");
+    }
+    assert_eq!(rig.sent(), 1);
+    Ok(())
+}

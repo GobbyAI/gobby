@@ -12,6 +12,7 @@ use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_actions::{
     ActionSession, OperatorConversation, TelegramActionController,
 };
+use gobby_comms::telegram_questions::TelegramQuestionController;
 use gobby_comms::threads::ThreadMap;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -30,16 +31,18 @@ pub(super) enum Answers {
     Native {
         actions: Arc<NativeActions>,
         controller: TelegramActionController,
+        questions: Arc<TelegramQuestionController>,
     },
 }
 
 impl Answers {
-    pub(super) fn native(actions: NativeActions) -> Self {
+    pub(super) fn native(actions: NativeActions, telegram: Arc<TelegramComms>) -> Self {
         let actions = Arc::new(actions);
         let controller = TelegramActionController::new(actions.clone(), actions.sender());
         Self::Native {
             actions,
             controller,
+            questions: Arc::new(TelegramQuestionController::new(telegram)),
         }
     }
 }
@@ -78,6 +81,14 @@ impl HubInboundStore {
         match &self.answers {
             Answers::Supplied(actions) => Some(actions.as_ref()),
             Answers::Native { .. } => None,
+        }
+    }
+
+    /// The controller of the native owner's questions; `None` for supplied actions.
+    pub(super) fn questions(&self) -> Option<Arc<TelegramQuestionController>> {
+        match &self.answers {
+            Answers::Supplied(_) => None,
+            Answers::Native { questions, .. } => Some(Arc::clone(questions)),
         }
     }
 

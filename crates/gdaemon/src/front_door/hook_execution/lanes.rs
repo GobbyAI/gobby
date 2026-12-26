@@ -260,6 +260,14 @@ pub trait HookBroadcast: Send + Sync {
     ) -> BoxFut<'a, ()>;
 }
 
+/// What admits a terminal question's row, and the bounds of that write.
+#[derive(Clone, Copy)]
+pub struct HoldAdmission<'a> {
+    pub authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    pub deadline: tokio::time::Instant,
+    pub write_timeout: std::time::Duration,
+}
+
 /// The pending interactions a held answer resolves through.
 pub trait Interactions: Send + Sync {
     fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>>;
@@ -278,6 +286,7 @@ pub trait Interactions: Send + Sync {
         hook: Hook,
         call_id: &'a str,
         arguments: &'a Map<String, Value>,
+        admission: HoldAdmission<'a>,
     ) -> BoxFut<'a, anyhow::Result<Option<Value>>>;
 }
 

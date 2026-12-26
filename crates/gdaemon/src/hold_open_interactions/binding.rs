@@ -15,12 +15,13 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use gobby_agents::turn::TurnReducer;
+use gobby_comms::telegram_questions::TelegramQuestionController;
 
 use super::{
     ConnectionFrames, ConversationLookup, Held, NewInteraction, PendingContext,
     PendingInteractionStore, PendingToolFrames, pending_tool_frame,
 };
-use crate::front_door::hook_execution::lanes::Interactions;
+use crate::front_door::hook_execution::lanes::{HoldAdmission, Interactions};
 use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 
 /// Python's default `timeout_seconds`; the hook route passes no other.
@@ -38,11 +39,24 @@ const TIMEOUT_SECONDS: u32 = 300;
 pub struct NativeInteractions {
     pub(super) store: Arc<PendingInteractionStore>,
     frames: PendingToolFrames,
+    questions: Option<Arc<TelegramQuestionController>>,
 }
 
 impl NativeInteractions {
     pub fn new(store: Arc<PendingInteractionStore>, frames: PendingToolFrames) -> Self {
-        Self { store, frames }
+        Self {
+            store,
+            frames,
+            questions: None,
+        }
+    }
+
+    /// Asks a terminal session's questions through `questions`. [`bind`] leaves it out.
+    pub fn with_questions(self, questions: Arc<TelegramQuestionController>) -> Self {
+        Self {
+            questions: Some(questions),
+            ..self
+        }
     }
 
     async fn create(
@@ -155,15 +169,21 @@ impl Interactions for NativeInteractions {
         })
     }
 
-    /// N4: no Telegram question is asked until COMMS-2 activates.
+    /// N4: no Telegram question is asked until COMMS-2 activates and binds the controller.
     fn terminal_question<'a>(
         &'a self,
         _session: Uuid,
         _hook: Hook,
         _call_id: &'a str,
         _arguments: &'a Map<String, Value>,
+        _admission: HoldAdmission<'a>,
     ) -> BoxFut<'a, anyhow::Result<Option<Value>>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            let Some(_questions) = &self.questions else {
+                return Ok(None);
+            };
+            Ok(None)
+        })
     }
 }
 

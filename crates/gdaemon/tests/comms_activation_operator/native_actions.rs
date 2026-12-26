@@ -16,7 +16,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::comms_activation::OperatorIoInputs;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{CHAT, Rig, TelegramLoopback, WAIT, sink_failure, telegram_channel};
@@ -67,12 +67,18 @@ pub(super) struct Native {
 
 impl Native {
     pub(super) async fn new() -> Result<Self> {
+        Self::configured(Map::new()).await
+    }
+
+    /// With `config` added to the rig's active values.
+    pub(super) async fn configured(mut config: Map<String, Value>) -> Result<Self> {
         let loopback = TelegramLoopback::new().await?;
+        config.extend(loopback.config());
         let root = loopback.root.clone();
         let wakes = Arc::new(Wakes::default());
         let rig = Rig::composed(
             [],
-            loopback.config(),
+            config,
             OperatorIoInputs {
                 telegram_adapter: Some(Arc::new(move |writer| {
                     TelegramAdapter::with_api_root(&root, writer)
@@ -215,7 +221,7 @@ impl Native {
             .map_err(sink_failure)
     }
 
-    async fn empty_poll(&self, channel: &ChannelConfig) -> Result<()> {
+    pub(super) async fn empty_poll(&self, channel: &ChannelConfig) -> Result<()> {
         self.rig
             .activation
             .sink()
@@ -273,7 +279,7 @@ impl Native {
     }
 
     /// How many chat messages containing `text` Telegram received.
-    fn sent(&self, text: &str) -> usize {
+    pub(super) fn sent(&self, text: &str) -> usize {
         self.loopback
             .calls("sendMessage")
             .iter()

@@ -3,6 +3,7 @@
 mod agent_menu;
 mod answer_mailbox;
 mod native_actions;
+mod questions;
 mod recorded_sends;
 
 use std::collections::{HashMap, VecDeque};

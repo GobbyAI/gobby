@@ -67,6 +67,8 @@ pub use store::{Held, NewInteraction, PendingContext, PendingInteractionStore, w
 mod binding_tests;
 #[cfg(test)]
 mod db_tests;
+#[cfg(test)]
+mod question_tests;
 #[cfg(all(test, unix))]
 mod startup_tests;
 #[cfg(test)]

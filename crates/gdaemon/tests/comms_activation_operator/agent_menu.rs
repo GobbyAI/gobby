@@ -15,9 +15,9 @@ use super::{
 const NOT_AUTHORIZED: &str = "Agent controls require an authorized private chat.";
 
 /// A keyboard as its rows of (text, callback data).
-type Keyboard = Vec<Vec<(String, String)>>;
+pub(super) type Keyboard = Vec<Vec<(String, String)>>;
 
-fn keyboard(body: &Value) -> Keyboard {
+pub(super) fn keyboard(body: &Value) -> Keyboard {
     let rows = body["reply_markup"]["inline_keyboard"].as_array();
     rows.into_iter()
         .flatten()
@@ -38,13 +38,13 @@ fn texts(keyboard: &Keyboard) -> Vec<Vec<&str>> {
         .collect()
 }
 
-fn says(body: &Value, text: &str) -> bool {
+pub(super) fn says(body: &Value, text: &str) -> bool {
     body["text"]
         .as_str()
         .is_some_and(|sent| sent.contains(text))
 }
 
-fn typed_update(chat: &Value, id: i64, text: &str) -> Value {
+pub(super) fn typed_update(chat: &Value, id: i64, text: &str) -> Value {
     json!({
         "update_id": id,
         "message": {"message_id": id, "chat": chat, "from": {"id": 4200}, "text": text},
@@ -147,11 +147,11 @@ impl Native {
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
 
-    fn sends(&self) -> Vec<Value> {
+    pub(super) fn sends(&self) -> Vec<Value> {
         self.loopback.calls("sendMessage")
     }
 
-    fn edits(&self) -> Vec<Value> {
+    pub(super) fn edits(&self) -> Vec<Value> {
         self.loopback.calls("editMessageText")
     }
 

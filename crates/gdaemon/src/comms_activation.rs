@@ -198,14 +198,17 @@ impl CommsActivation {
             NativeOperator::new(&inputs, view.clone(), sender, operator, files_home, &config);
         let answers = match inputs.actions {
             CommsActions::Supplied(actions) => Answers::Supplied(actions),
-            CommsActions::Native(wakes) => Answers::native(NativeActions::new(
-                Arc::clone(&inputs.pool),
-                inputs.machine_id,
-                view.clone(),
+            CommsActions::Native(wakes) => Answers::native(
+                NativeActions::new(
+                    Arc::clone(&inputs.pool),
+                    inputs.machine_id,
+                    view.clone(),
+                    Arc::clone(&telegram),
+                    operator.clone(),
+                    wakes,
+                ),
                 Arc::clone(&telegram),
-                operator.clone(),
-                wakes,
-            )),
+            ),
         };
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
@@ -319,6 +322,13 @@ impl CommsActivation {
     /// The question port that GREEN 5293 binds to the native owner.
     pub fn question_comms(&self) -> Option<&dyn gobby_comms::telegram_questions::QuestionComms> {
         Some(self.telegram.as_ref())
+    }
+
+    /// The controller that asks a terminal session's questions; `None` for supplied actions.
+    pub fn telegram_questions(
+        &self,
+    ) -> Option<Arc<gobby_comms::telegram_questions::TelegramQuestionController>> {
+        self.store.questions()
     }
 
     /// The decision port that GREEN 5293 binds to the native owner.
