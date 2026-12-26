@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::fixture_database::{empty_database as run_database, ready_database};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gobby_core::bootstrap::read_hub_database_bootstrap_file;
 use gobby_core::capability_signing_key::{
     capability_signing_key_path, read_capability_signing_key,
@@ -482,9 +482,9 @@ fn assert_admitted_without_a_worker(
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let Some(row) = row else {
-        panic!("the native row answers 200 within {BOOT_WAIT:?}; it answered: {answers:?}");
-    };
+    let row = row.with_context(|| {
+        format!("the native row answers 200 within {BOOT_WAIT:?}; it answered: {answers:?}")
+    })?;
     assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
 
     let poll = run_poll(&poll_python(), root)?;
@@ -665,15 +665,20 @@ fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Resul
     assert_no_authority(&root, &run)
 }
 
-fn wait_for_embedded_publication(boot: &mut Boot, root: &FixtureRoot, name: &str) -> Result<()> {
-    let completed = root.path().join("embedded-publication-complete");
+fn wait_for_content_marker(
+    boot: &mut Boot,
+    root: &FixtureRoot,
+    name: &str,
+    marker: &str,
+) -> Result<()> {
+    let completed = root.path().join(marker);
     let started = Instant::now();
     while !completed.exists() {
         let elapsed = started.elapsed();
         let exit = boot.exited();
         assert!(
             elapsed < BOOT_WAIT && exit.is_none(),
-            "isolated boot {name} did not finish embedded publication after {elapsed:?} \
+            "isolated boot {name} did not write {marker} after {elapsed:?} \
              (wait limit {BOOT_WAIT:?}, child exit {exit:?}):\n{}",
             boot.stderr()
         );
@@ -715,8 +720,9 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
         let mut boot = boot_with(&root, name, &fixture_path(), |command| {
             command.arg("--publish-embedded-templates");
         });
-        assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
-        wait_for_embedded_publication(&mut boot, &root, name)?;
+        assert_admitted_without_a_worker(&root, root.ports.http, &run)
+            .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
+        wait_for_content_marker(&mut boot, &root, name, "embedded-publication-complete")?;
         Ok(boot)
     };
     let mut first = start("templates-first")?;
@@ -754,8 +760,9 @@ fn no_worker_start_keeps_the_landed_import_off_by_default() -> Result<()> {
     seed(&mut client(run.url())?, true)?;
     let root = FixtureRoot::new(run.url());
     write_startup_pipeline(&root)?;
-    let _boot = boot(&root, "landed-default-off");
-    assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+    let boot = boot(&root, "landed-default-off");
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+        .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
     assert_eq!(
         count(
             &run,
@@ -785,14 +792,22 @@ fn no_worker_start_imports_landed_definitions_after_template_publication() -> Re
     seed(&mut database, true)?;
     let root = FixtureRoot::new(run.url());
     write_startup_pipeline(&root)?;
+    assert_eq!(count(&run, "SELECT count(*) FROM pipeline_definitions")?, 0);
     let mut boot = boot_with(&root, "landed-start", &fixture_path(), |command| {
-        command.arg("--publish-embedded-templates");
+        command.args(["--publish-embedded-templates", "--import-landed"]);
     });
-    assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
-    wait_for_embedded_publication(&mut boot, &root, "landed-start")?;
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+        .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
+    wait_for_content_marker(&mut boot, &root, "landed-start", "landed-import-complete")?;
+    assert!(root.path().join("embedded-publication-complete").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("landed-import-invocations"))?,
+        "completed\n",
+        "one native import completed in this boot"
+    );
     let rows = database.query(
         "SELECT imported.created_at = imported.updated_at,
-                COALESCE((SELECT max(published.created_at) <= imported.created_at
+                COALESCE((SELECT max(published.created_at) < imported.created_at
                           FROM pipeline_definitions AS published
                           WHERE published.name <> imported.name), false)
          FROM pipeline_definitions AS imported

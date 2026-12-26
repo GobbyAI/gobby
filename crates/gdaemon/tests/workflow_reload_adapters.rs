@@ -149,6 +149,10 @@ impl Fixture {
         );
         let mut extensions = Extensions::new();
         extensions.insert(self.service.clone());
+        extensions.insert(gobby_daemon::serve::native_reload::pipeline_definitions(
+            Arc::clone(&self.pool),
+            Default::default(),
+        ));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         state.context = Arc::new(FamilyContext::new(ContextParts {
             publisher: state.context.publisher(),
@@ -272,13 +276,23 @@ async fn native_definition_http_dispatches_with_project_scope() {
         .await
         .expect_err("native family did not dispatch definition list");
     assert_eq!(response.status(), StatusCode::OK);
-    let value: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    // The reload also published bundled global definitions, visible in this scope.
+    let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
     let rows = value["definitions"].as_array().expect("definition list");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["name"], "registered-pipeline");
-    assert_eq!(rows[0]["project_id"], PROJECT.to_string());
-    let id = rows[0]["id"].as_str().expect("definition id");
+    let project = PROJECT.to_string();
+    assert!(
+        rows.iter()
+            .all(|row| row["project_id"].is_null() || row["project_id"] == project)
+    );
+    let registered = rows
+        .iter()
+        .find(|row| row["name"] == "registered-pipeline")
+        .expect("registered project pipeline");
+    assert_eq!(registered["project_id"], project);
+    let id = registered["id"].as_str().expect("definition id");
     let foreign = Request::builder()
         .uri(format!("{DEFINITIONS}/{id}"))
         .extension(scope(Uuid::from_u128(
