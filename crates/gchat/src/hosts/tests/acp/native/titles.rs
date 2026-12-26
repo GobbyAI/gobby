@@ -101,7 +101,7 @@ async fn grok_search_replace_title_keeps_the_edit_admission() {
     let input = json!({"file_path":"target.txt","old_string":"old","new_string":"new"});
     let result = exchange_tool_shapes(
         json!({"name":"Edit","kind":"edit","rawInput":input}),
-        json!({"title":"search_replace","rawInput":input}),
+        json!({"name":"search_replace","title":"search_replace","rawInput":input}),
         json!({"content":{"type":"content","content":{"type":"text","text":"updated"}}}),
         false,
         false,
@@ -121,7 +121,7 @@ async fn grok_terminal_title_keeps_the_scoped_bash_admission() {
     let input = json!({"command":"printf fixture"});
     let result = exchange_tool_shapes(
         json!({"name":"Bash","kind":"execute","rawInput":input}),
-        json!({"title":"run_terminal_command","rawInput":input}),
+        json!({"name":"run_terminal_command","title":"run_terminal_command","rawInput":input}),
         json!({"content":{"type":"content","content":{"type":"text","text":"fixture"}}}),
         false,
         false,
@@ -141,7 +141,7 @@ async fn grok_use_tool_title_keeps_the_nested_proxy_admission() {
     let input = json!({"server_name":"test-server","tool_name":"inspect","arguments":{}});
     let result = exchange_tool_shapes(
         json!({"name":"mcp__gobby__call_tool","kind":"other","rawInput":input}),
-        json!({"title":"use_tool","rawInput":{"tool_name":"call_tool","tool_input":input}}),
+        json!({"name":"use_tool","title":"use_tool","rawInput":{"tool_name":"call_tool","tool_input":input}}),
         json!({"content":{"type":"content","content":{"type":"text","text":"fixture"}}}),
         false,
         false,
@@ -176,17 +176,22 @@ async fn grok_descriptive_read_title_preserves_the_turn() {
 
 #[tokio::test]
 async fn grok_unknown_reported_name_is_refused_with_read_title() {
-    assert_unknown_report_refused("Read").await;
+    assert_report_refused(json!("fixture_unknown_tool"), "Read").await;
 }
 
 #[tokio::test]
 async fn grok_unknown_reported_name_is_refused_with_grep_title() {
-    assert_unknown_report_refused("Grep").await;
+    assert_report_refused(json!("fixture_unknown_tool"), "Grep").await;
 }
 
-async fn assert_unknown_report_refused(title: &str) {
+#[tokio::test]
+async fn grok_malformed_reported_name_is_refused_with_read_title() {
+    assert_report_refused(json!(7), "Read").await;
+}
+
+async fn assert_report_refused(name: Value, title: &str) {
     let call = json!({
-        "name": "fixture_unknown_tool",
+        "name": name,
         "title": title,
         "rawInput": {"file_path": "target.txt"}
     });
@@ -212,6 +217,47 @@ async fn grok_unknown_terminal_name_cannot_reuse_an_admitted_read() {
         update["title"] = "Read".into();
         let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
         assert!(frames.iter().any(|frame| frame["type"] == "error"));
+        let hooks = port.tools.lock().unwrap();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+    }
+}
+
+#[tokio::test]
+async fn grok_unknown_terminal_name_cannot_reuse_an_admitted_edit() {
+    let input = json!({"file_path":"target.txt"});
+    for content in [None, result_text()] {
+        let mut update = json!({"name":"fixture_unknown_tool","title":"Edit"});
+        if let Some(content) = content {
+            update["content"] = content;
+        }
+        let result = exchange_tool_shapes(
+            json!({"name":"Edit","kind":"edit","rawInput":input}),
+            json!({"title":"Edit","kind":"edit","rawInput":input}),
+            update,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
+        assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+        assert_eq!(result.hooks.len(), 1);
+        assert_eq!(result.hooks[0].0, LifecycleEvent::BeforeTool);
+    }
+}
+
+#[tokio::test]
+async fn grok_unknown_terminal_name_cannot_reuse_a_suppressed_read() {
+    for content in [None, result_text()] {
+        let call = json!({"name":"Read","kind":"read","rawInput":{"file_path":"target.txt"}});
+        let mut update = tool_update(Some("completed"), content);
+        update["name"] = "fixture_unknown_tool".into();
+        update["title"] = "Read".into();
+        let (frames, port) =
+            play_tool_notifications_with_read_policy(Some(call), [update.clone(), update], true)
+                .await;
+        assert!(frames.iter().any(|frame| frame["type"] == "error"));
+        assert!(frames.iter().all(|frame| frame["type"] != "tool_status"));
         let hooks = port.tools.lock().unwrap();
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
