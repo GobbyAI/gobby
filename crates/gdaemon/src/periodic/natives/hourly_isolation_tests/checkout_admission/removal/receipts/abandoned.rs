@@ -38,6 +38,18 @@ async fn cleanup(fixture: &Fixture, caller: &Caller) -> Result<()> {
     Ok(())
 }
 
+async fn status_after_recovery(fixture: &Fixture, id: Uuid) -> Result<Option<String>> {
+    fixture
+        .pool
+        .get()
+        .await?
+        .query_opt("SELECT status FROM worktrees WHERE id = $1", &[&id])
+        .await?
+        .map(|row| row.try_get(0))
+        .transpose()
+        .context("read the recovered worktree row")
+}
+
 #[tokio::test]
 async fn abandoned_cleanup_refusal_restores_the_reserved_row() -> Result<()> {
     let (fixture, gate, checkout, id) = setup("abandoned-refusal").await?;
@@ -98,7 +110,11 @@ async fn interrupted_abandoned_cleanup_recovers_before_tree_removal() -> Result<
     assert_eq!(status(&fixture, id).await?, "deleting");
     let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
     assert_eq!(report.completed, 1, "{report:?}");
-    assert_eq!(status(&fixture, id).await?, "abandoned");
+    assert_eq!(
+        status_after_recovery(&fixture, id).await?.as_deref(),
+        Some("abandoned"),
+        "recovery must preserve the admitted row"
+    );
     assert!(!checkout.exists());
     git(
         &fixture.source,
@@ -123,7 +139,11 @@ async fn interrupted_abandoned_cleanup_recovers_after_tree_removal() -> Result<(
     )?;
     let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
     assert_eq!(report.completed, 1, "{report:?}");
-    assert_eq!(status(&fixture, id).await?, "abandoned");
+    assert_eq!(
+        status_after_recovery(&fixture, id).await?.as_deref(),
+        Some("abandoned"),
+        "recovery must preserve the admitted row"
+    );
     git(
         &fixture.source,
         &["show-ref", "--verify", "refs/heads/abandoned-after-tree"],
