@@ -2564,10 +2564,15 @@ fn tasks_http_close_preflight_replays_without_a_database_delta() {
     let before = database_contents(run.url());
     runtime().block_on(async {
         let harness = Harness::new(&run).await;
+        let exchange = Exchange::recorded(case);
+        harness.python.answer_exchange(&exchange);
+        let proxy = harness
+            .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+            .await;
+        proxy_leg(&harness, &proxy, &exchange, &[]).await;
         let door = harness
             .door(Some(RouteBackend::Native), GatewayMount::Proxy)
             .await;
-        let exchange = Exchange::recorded(case);
         refused_leg(&harness, &door, &exchange, &[])
             .await
             .unwrap_or_else(|error| panic!("{case}: {error}"));
