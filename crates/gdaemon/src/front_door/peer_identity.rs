@@ -113,6 +113,10 @@ pub(crate) trait ProcessTable: Send + Sync {
     fn real_uid(&self, pid: u32) -> Option<u32>;
     /// This daemon's real user id.
     fn own_uid(&self) -> u32;
+    /// The process's effective user id, which the OS also gives for another user's process.
+    fn effective_uid(&self, pid: u32) -> Option<u32>;
+    /// This daemon's effective user id.
+    fn own_euid(&self) -> u32;
 }
 
 /// The host's process table.
@@ -137,6 +141,14 @@ impl ProcessTable for SystemTable {
 
     fn own_uid(&self) -> u32 {
         os::own_uid()
+    }
+
+    fn effective_uid(&self, pid: u32) -> Option<u32> {
+        os::effective_uid(pid)
+    }
+
+    fn own_euid(&self) -> u32 {
+        os::own_euid()
     }
 }
 

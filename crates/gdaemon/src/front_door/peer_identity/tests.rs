@@ -48,6 +48,10 @@ struct Scripted {
     info_reads: Mutex<Vec<u32>>,
     uids: HashMap<u32, u32>,
     own_uid: u32,
+    euids: HashMap<u32, u32>,
+    own_euid: u32,
+    /// Every pid whose effective user was read, in order.
+    euid_reads: Mutex<Vec<u32>>,
 }
 
 impl Scripted {
@@ -124,6 +128,15 @@ impl ProcessTable for Scripted {
 
     fn own_uid(&self) -> u32 {
         self.own_uid
+    }
+
+    fn effective_uid(&self, pid: u32) -> Option<u32> {
+        self.euid_reads.lock().unwrap().push(pid);
+        self.euids.get(&pid).copied()
+    }
+
+    fn own_euid(&self) -> u32 {
+        self.own_euid
     }
 }
 
@@ -1101,6 +1114,52 @@ fn a_claimant_that_stays_unread_proves_no_cli_and_logs_its_class() {
     for private in ["hook-client", "a-cli", "resume"] {
         assert!(!log.contains(private), "{log}");
     }
+}
+
+/// A hook under a droid whose own parent, 3000, runs as `euid` and cannot be read. The
+/// daemon's real user is 0 and its effective user 501, so a mix-up of the two shows.
+fn droid_below_unread(euid: Option<u32>) -> Scripted {
+    let mut table = seat("droid");
+    table.infos.remove(&3000);
+    table.own_euid = OWN_EUID;
+    table.euids.extend(euid.map(|euid| (3000, euid)));
+    table
+}
+
+#[test]
+fn a_droid_below_another_users_unread_process_is_its_own_cli() {
+    let table = droid_below_unread(Some(0));
+    assert_eq!(claimant_of(&table), cli(CLI, CLI));
+    assert_eq!(table.reads_of(3000), 3, "one read and two repeats");
+    assert_eq!(*table.euid_reads.lock().unwrap(), [3000], "asked once");
+    assert_eq!(logged(&droid_below_unread(Some(0))), "");
+}
+
+#[test]
+fn a_droid_below_an_unread_process_of_this_or_an_unknown_user_proves_no_cli() {
+    for (label, euid) in [("this user", Some(OWN_EUID)), ("an unknown user", None)] {
+        assert_eq!(claimant_of(&droid_below_unread(euid)), None, "{label}");
+        let log = logged(&droid_below_unread(euid));
+        assert_eq!(log.lines().count(), 1, "{label}: {log}");
+        assert!(log.contains("class=\"claimant_unread\""), "{label}: {log}");
+    }
+}
+
+#[test]
+fn another_users_process_settles_only_the_walk_above_a_droid() {
+    // One that is read on a repeat is judged as before, without its user.
+    let table = droid_below_unread(Some(0))
+        .process(3000, Some(1), "droid", &["droid"])
+        .start(3000, &[Some(900)])
+        .first(3000, &[None]);
+    assert_eq!(claimant_of(&table), cli(CLI, 3000), "read on a repeat");
+    assert!(table.euid_reads.lock().unwrap().is_empty());
+
+    // The hook's own parent stays unread, whoever runs it.
+    let mut table = droid_below_unread(None);
+    table.infos.remove(&CLI);
+    table.euids.insert(CLI, 0);
+    assert_eq!(claimant_of(&table), None, "the hook's own parent");
 }
 
 #[test]
