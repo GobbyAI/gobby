@@ -3464,6 +3464,7 @@ dependencies = [
  "gobby-memory",
  "gobby-obs",
  "gobby-pipelines",
+ "gobby-plans",
  "gobby-projects",
  "gobby-runtime",
  "gobby-sessions",

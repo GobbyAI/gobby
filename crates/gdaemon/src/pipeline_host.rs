@@ -13,6 +13,7 @@
 mod completions;
 pub mod events;
 pub mod exec;
+mod expansion;
 mod reads;
 mod tools;
 mod wait;
@@ -22,6 +23,7 @@ pub mod webhooks;
 mod adapter_tests;
 
 pub use completions::ExecutionCompletions;
+pub use expansion::ExpansionCleanup;
 pub use reads::CompletionReads;
 pub use tools::{LauncherUnread, PipelineToolHost, RunLaunchers};
 pub use wait::PipelineWaitHost;
