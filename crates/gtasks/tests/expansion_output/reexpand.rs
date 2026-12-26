@@ -416,6 +416,41 @@ fn a_change_committed_first_is_not_rewritten() -> Result<()> {
     })
 }
 
+/// Leaves are locked by id, whatever the order of the spec. Python locks them in spec order.
+#[test]
+fn existing_leaves_are_locked_by_id() -> Result<()> {
+    database(async |fx| {
+        let parent = fx.parent().await?;
+        let sections = |prefix: &str, order: [&str; 2]| {
+            let leaf = |section| section_leaf(&format!("{prefix}-{section}"), section, P1, section);
+            spec(&order.map(leaf), &[])
+        };
+        let first = fx.expand(parent, &sections("leaf", ["1.1", "1.2"])).await?;
+        let (one, two) = (leaf_id(&first, "leaf-1.1")?, leaf_id(&first, "leaf-1.2")?);
+        // The amended spec names the leaf with the higher id first.
+        let (low, high, order) = if one < two {
+            (one, two, ["1.2", "1.1"])
+        } else {
+            (two, one, ["1.1", "1.2"])
+        };
+        let amended = fx.run(parent, &sections("again", order)).await?;
+        let holder = fx.connect().await?;
+        hold_task(&holder, low).await?;
+        while_waiting(&fx, 1, fx.apply(amended), async || {
+            holder
+                .execute(
+                    "SELECT id FROM tasks WHERE id = $1 FOR UPDATE NOWAIT",
+                    &[&high],
+                )
+                .await
+                .context("the apply holds a leaf out of order")?;
+            Ok(holder.batch_execute("COMMIT").await?)
+        })
+        .await??;
+        Ok(())
+    })
+}
+
 /// R:515 and R:787: a claim or a commit link waits for the leaf that apply rewrites.
 #[test]
 fn a_change_that_comes_second_waits_for_the_apply() -> Result<()> {

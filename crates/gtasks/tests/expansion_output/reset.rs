@@ -103,6 +103,24 @@ fn reset_deletes_only_the_output_of_the_run() -> Result<()> {
     })
 }
 
+/// A phase under a declared root goes, and the root stays though nothing else is in it. Python also
+/// deletes the root, because `_ancestor_ids_between` (`_reset.py:167`) returns the ancestors of a
+/// chain that never meets the parent.
+#[test]
+fn reset_keeps_a_declared_root() -> Result<()> {
+    database(async |fx| {
+        let parent = fx.parent().await?;
+        let (root, _) = fx.epic("Declared root", None).await?;
+        let (phase, _) = fx.epic("Phase", Some(root)).await?;
+        let (leaf, _) = fx.task_in(PROJECT, "Leaf", Some(phase), "task").await?;
+        let run = applied(&fx, parent, &[phase, leaf]).await?;
+        let result = fx.reset(parent, Some(run)).await?;
+        assert_eq!(result.deleted_task_ids, [leaf, phase]);
+        assert!(exists(&fx, root).await?);
+        Ok(())
+    })
+}
+
 /// `_reset.py:77,99-101`: without a run id the latest run that still has output is reset, and the
 /// parent keeps an artifact that names another run.
 #[test]

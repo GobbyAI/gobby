@@ -31,6 +31,8 @@ macro_rules! expansion_case {
 
 #[path = "expansion_output.rs"]
 mod output;
+#[path = "expansion_qa.rs"]
+mod qa;
 
 const CASES: [(&str, &str, &str); 12] = [
     expansion_case!("catalog_plans_mcp_get_expansion_run_completed"),
