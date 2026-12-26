@@ -17,7 +17,7 @@ use crate::ws_turn::{
 mod acp;
 mod agy;
 pub use agy::{Host as AgyHost, LaunchConfig as AgyHostConfig};
-mod claude;
+pub mod claude;
 pub mod codex;
 mod droid;
 pub mod interactions;
@@ -241,7 +241,10 @@ impl ChatHosts {
         Self::with_providers(
             ports,
             HashMap::from([
-                ("claude", Arc::new(claude::Host) as Arc<dyn ProviderHost>),
+                (
+                    "claude",
+                    Arc::new(claude::Unavailable) as Arc<dyn ProviderHost>,
+                ),
                 ("codex", Arc::new(codex::Unavailable)),
                 ("grok", Arc::new(acp::Host)),
                 ("droid", Arc::new(droid::Host::default())),
