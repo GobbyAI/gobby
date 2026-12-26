@@ -1,7 +1,7 @@
 //! One Claude process: the checks before it starts, its private prompt file and its options.
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gobby_core::acp::claude::{
     ClaudeCallbacks, ClaudeClient, ClaudeControlCallback, ClaudeLaunchOptions,
@@ -218,7 +218,7 @@ fn confines(sandbox: &Value, lists: &SandboxLists) -> bool {
     let files = &sandbox["filesystem"];
     !lists.deny_read.is_empty()
         && !lists.deny_write.is_empty()
-        && !lists.allow_write.iter().any(|path| opens_root(path))
+        && lists.allow_write.iter().all(|path| is_below_root(path))
         && !lists.allowed_domains.iter().any(|domain| domain == "*")
         && files["denyRead"] == json!(lists.deny_read)
         && files["denyWrite"] == json!(lists.deny_write)
@@ -226,8 +226,8 @@ fn confines(sandbox: &Value, lists: &SandboxLists) -> bool {
         && sandbox["network"]["allowedDomains"] == json!(lists.allowed_domains)
 }
 
-/// Whether an absolute path or pattern names no directory below the root.
-fn opens_root(path: &str) -> bool {
+/// Whether the path or pattern is absolute and names something below the root.
+fn is_below_root(path: &str) -> bool {
     let mut depth = 0_usize;
     for part in path.split('/') {
         match part {
@@ -237,7 +237,7 @@ fn opens_root(path: &str) -> bool {
             _ => depth += 1,
         }
     }
-    path.starts_with('/') && depth == 0
+    Path::new(path).is_absolute() && depth > 0
 }
 
 /// The system prompt in a directory only this user can open, removed on drop.

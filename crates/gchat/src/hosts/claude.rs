@@ -1,5 +1,6 @@
 //! Runs Claude Code as the provider of a web chat.
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -92,6 +93,19 @@ impl Host {
     fn chat(&self, target: &TurnIdentity) -> Option<Arc<Chat>> {
         self.chats().get(target).cloned()
     }
+
+    /// Stop the chat and forget it, but never another chat that took its place.
+    async fn end(&self, chat: &Arc<Chat>) -> Result<bool, String> {
+        let ended = chat.stop().await.map_err(|_| UNAVAILABLE)?;
+        let mut chats = self.chats();
+        if chats
+            .get(&chat.target)
+            .is_some_and(|current| Arc::ptr_eq(current, chat))
+        {
+            chats.remove(&chat.target);
+        }
+        Ok(ended)
+    }
 }
 
 /// Ends the authority of a turn's callbacks, also when its stream is dropped.
@@ -131,9 +145,21 @@ impl Chat {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The running process, or a new one that resumes the session. The old process has
-    /// ended before the new one starts.
+    /// The running process, or a new one that resumes the session. A caller that goes away
+    /// leaves the start running, so its process always reaches the state or is gone. Only the
+    /// end of the runtime cuts a start short, and then the client's own drop ends the process.
     async fn ready(
+        self: &Arc<Self>,
+        mode: Option<ChatMode>,
+    ) -> Result<Arc<Process>, TurnStreamError> {
+        let chat = self.clone();
+        tokio::spawn(async move { chat.connect(mode).await })
+            .await
+            .unwrap_or(Err(TurnStreamError::Internal))
+    }
+
+    /// The old process has ended before the new one starts.
+    async fn connect(
         self: &Arc<Self>,
         mode: Option<ChatMode>,
     ) -> Result<Arc<Process>, TurnStreamError> {
@@ -162,13 +188,17 @@ impl Chat {
         let control = hooks::control(Arc::downgrade(self));
         let process = Process::start(&*self.port, &self.target, &launch, control).await?;
         let process = Arc::new(process);
-        let mut state = self.state();
-        state.process = Some(process.clone());
-        // The model can have changed while the process started.
-        state.stale = state.model != launch.model;
-        state.busy = false;
-        if state.stopped {
-            // The stop waits for `launch` and ends this process.
+        let stopped = {
+            let mut state = self.state();
+            state.process = Some(process.clone());
+            // The model can have changed while the process started.
+            state.stale = state.model != launch.model;
+            state.busy = false;
+            state.stopped
+        };
+        if stopped {
+            // The stop may have given up waiting for `launch`.
+            self.end_process().await.map_err(|error| failure(&error))?;
             return Err(TurnStreamError::Internal);
         }
         Ok(process)
@@ -461,8 +491,17 @@ impl ProviderHost for Host {
             };
             let session_ref = launch.session_ref.clone().unwrap_or_default();
             let chat = Arc::new(Chat::new(request.target.clone(), self.port.clone(), launch));
-            let process = chat.ready(None).await.map_err(|_| UNAVAILABLE)?;
-            self.chats().insert(request.target.clone(), chat);
+            // It is here before its process exists, so a stop finds a start that was dropped.
+            match self.chats().entry(request.target.clone()) {
+                Entry::Vacant(place) => {
+                    place.insert(chat.clone());
+                }
+                Entry::Occupied(_) => return Err(UNAVAILABLE.into()),
+            }
+            let Ok(process) = chat.ready(None).await else {
+                self.end(&chat).await?;
+                return Err(UNAVAILABLE.into());
+            };
             Ok(TurnSession {
                 config,
                 message_id: request
@@ -520,9 +559,7 @@ impl ProviderHost for Host {
             let Some(chat) = self.chat(target) else {
                 return Ok(StopOutcome::AlreadyGone);
             };
-            let ended = chat.stop().await.map_err(|_| UNAVAILABLE)?;
-            self.chats().remove(target);
-            Ok(if ended {
+            Ok(if self.end(&chat).await? {
                 StopOutcome::Stopped
             } else {
                 StopOutcome::AlreadyGone
