@@ -85,7 +85,7 @@ struct Fixture {
     pool: Arc<Pool>,
     lease: RunLease,
     at: DateTime<Utc>,
-    _database: RunDatabase,
+    database: RunDatabase,
 }
 
 impl Fixture {
@@ -122,7 +122,7 @@ impl Fixture {
             pool,
             lease,
             at,
-            _database: database,
+            database,
         })
     }
 
@@ -190,7 +190,7 @@ impl Fixture {
 async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure() -> Result<()> {
     let fixture = Fixture::open().await?;
     fixture
-        ._database
+        .database
         .name()
         .context("expiry fault injection requires an owned database clone")?;
     {
@@ -269,8 +269,48 @@ async fn approval_and_expiry_cannot_both_win() -> Result<()> {
 async fn superseded_lease_cannot_write_even_after_rebind() -> Result<()> {
     let fixture = Fixture::open().await?;
     let expired = fixture.seed_expiry("fenced-expiry", 61).await?;
+    fixture.seed_claim_owners().await?;
+    let pending = Uuid::new_v4();
+    let updated_at = fixture.at - TimeDelta::seconds(121);
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, updated_at)
+             VALUES ($1, 'fenced-heartbeat', $2, 'pending', $3)",
+            &[&pending, &PROJECT, &updated_at],
+        )
+        .await?;
+    let check_stale = async || -> Result<[bool; 3]> {
+        let expiry = run_expiry(&fixture.lease, fixture.at).await;
+        let heartbeat = run_heartbeat(&fixture.lease, fixture.at).await;
+        let recovery =
+            recover_stale_claim(&fixture.lease, STOPPED_CLAIM, STOPPED_OWNER, fixture.at).await;
+        assert_eq!(
+            fixture.expiry_row(expired).await?["execution"],
+            "waiting_approval"
+        );
+        let client = fixture.pool.get().await?;
+        let execution = client
+            .query_one(
+                "SELECT status, updated_at FROM pipeline_executions WHERE id = $1",
+                &[&pending],
+            )
+            .await?;
+        assert_eq!(execution.get::<_, String>(0), "pending");
+        assert_eq!(execution.get::<_, DateTime<Utc>>(1), updated_at);
+        let claim = client
+            .query_one(
+                "SELECT claimed_by_session_id FROM tasks WHERE id = $1",
+                &[&STOPPED_CLAIM],
+            )
+            .await?;
+        assert_eq!(claim.get::<_, Option<Uuid>>(0), Some(STOPPED_OWNER));
+        Ok([expiry.is_err(), heartbeat.is_err(), recovery.is_err()])
+    };
     fixture.pool.revoke_fence();
-    assert!(run_expiry(&fixture.lease, fixture.at).await.is_err());
+    let revoked = check_stale().await?;
     fixture
         .pool
         .get()
@@ -282,10 +322,11 @@ async fn superseded_lease_cannot_write_even_after_rebind() -> Result<()> {
         .await?;
     let new_fence = WriteFence::new(DEPLOYMENT, 2);
     fixture.pool.rebind_fence(new_fence.clone());
-    assert!(run_expiry(&fixture.lease, fixture.at).await.is_err());
+    let superseded = check_stale().await?;
     assert_eq!(
-        fixture.expiry_row(expired).await?["execution"],
-        "waiting_approval"
+        [revoked, superseded],
+        [[true; 3]; 2],
+        "revoked and superseded leases must reject expiry, heartbeat, and claim recovery"
     );
     let new_lease = RunLease::new(Arc::clone(&fixture.pool), &new_fence).context("new lease")?;
     run_expiry(&new_lease, fixture.at).await?;
