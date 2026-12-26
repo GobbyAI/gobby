@@ -427,6 +427,31 @@ pub async fn delete_session_in(
         .map_err(DomainError::internal)
 }
 
+/// The result of deleting a session for provider lifecycle cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDeleteOutcome {
+    Deleted,
+    Missing,
+    Referenced,
+}
+
+/// Delete a session while keeping a retained session available for expiry.
+pub async fn delete_session_for_lifecycle_in(
+    transaction: &mut Transaction<'_>,
+    session_id: Uuid,
+    sink: StatusSink,
+) -> Result<SessionDeleteOutcome, DomainError> {
+    delete_session_in(transaction, session_id, sink)
+        .await
+        .map(|deleted| {
+            if deleted {
+                SessionDeleteOutcome::Deleted
+            } else {
+                SessionDeleteOutcome::Missing
+            }
+        })
+}
+
 pub(crate) async fn delete_row_in(
     transaction: &Transaction<'_>,
     row: &SessionRow,
