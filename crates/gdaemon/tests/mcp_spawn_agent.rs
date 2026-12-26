@@ -409,6 +409,24 @@ fn spawn_agent_replays_hub_launch_and_records_the_transferred_claim() -> Result<
 }
 
 #[test]
+fn spawn_agent_refuses_a_remote_interactive_prompt_without_a_composer_ledger() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let before = launch_rows(pool).await?;
+        let mut args = spawn_arguments();
+        args["machine"] = json!(NODE);
+        args["execution_mode"] = json!("interactive");
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["error_code"], "remote_composer_ledger_unavailable");
+        assert!(!serde_json::to_string(&answer)?.contains(FIXTURE_PROMPT));
+        assert_eq!(io.node.load(Ordering::SeqCst), 0);
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        assert_eq!(launch_rows(pool).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
 fn spawn_agent_does_not_redispatch_or_compensate_a_remote_launch_in_doubt() -> Result<()> {
     fixture(
         FakeIo {

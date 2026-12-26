@@ -198,14 +198,13 @@ fn provider_env_layers() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn provider_launch_environment_does_not_embed_the_prompt() -> Result<()> {
-    const MARKER: &str = "native-launch-envelope-fixture-marker";
     let corpus = corpus()?;
     let cases = corpus["cases"].as_array().context("corpus cases")?;
     assert!(!cases.is_empty(), "the launch corpus has test cases");
     for entry in cases {
         let name = entry["name"].as_str().context("case name")?;
         let mut case = CommandCase::new(name)?;
-        case.payload.prompt = format!("{MARKER}\nsecond line");
+        case.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
         let actual = case.environment()?;
         assert!(
             actual
@@ -213,11 +212,22 @@ fn provider_launch_environment_does_not_embed_the_prompt() -> Result<()> {
                 .keys()
                 .chain(actual.env.values())
                 .chain(actual.argv_prefix.iter())
-                .all(|entry| !entry.contains(MARKER)),
+                .all(|entry| !contains_private_prompt(entry)),
             "{name}: launch environment or argument prefix exposed the prompt"
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+const PRIVATE_PROMPT_LINES: [&str; 2] = [
+    "native-launch-envelope-first-marker",
+    "native-launch-envelope-second-marker",
+];
+
+#[cfg(unix)]
+fn contains_private_prompt(text: &str) -> bool {
+    PRIVATE_PROMPT_LINES.iter().any(|line| text.contains(line))
 }
 
 /// Agent Cargo builds are plain incremental builds (#25825). The native host hands every
@@ -613,8 +623,14 @@ impl LaunchFixture {
 
     /// `block_policy` holds the sandbox policy compile at its entry until a test releases it.
     async fn build(block_policy: bool) -> Result<Self> {
+        Self::build_case(block_policy, "claude-fresh").await
+    }
+
+    async fn build_case(block_policy: bool, case: &str) -> Result<Self> {
+        let mut payload = CommandCase::new(case)?.payload;
         let root = tempfile::tempdir()?;
-        let (mut tree, inputs) = chokepoint_fixture(&root.path().join("case"), "claude", |_| {})?;
+        let (mut tree, inputs) =
+            chokepoint_fixture(&root.path().join("case"), &payload.provider, |_| {})?;
         // The nextest TMPDIR is already long on macOS; keep the control socket <104 bytes.
         let gobby_home = fs::canonicalize(root.path())?.join("g");
         fs::create_dir_all(&gobby_home)?;
@@ -659,7 +675,6 @@ impl LaunchFixture {
         };
         let node = monitor_node(&tree, &body)?;
         let installation = srt_installation(&tree, node);
-        let mut payload = CommandCase::new("claude-fresh")?.payload;
         // The payload's build root must be this fixture's cache: the node refuses a missing one,
         // and the case's own temporary home was already dropped when its payload was taken.
         let cache = tree.path("gobby_home").join("cache");
@@ -787,6 +802,123 @@ async fn launch_spawns_and_commits() -> Result<()> {
         assert!(!fs::read_to_string(path)?.contains(token));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_keeps_the_prompt_out_of_spawn_requests_and_durable_state() -> Result<()> {
+    let mut fixture = LaunchFixture::new().await?;
+    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.launch().await?;
+
+    let requests = fixture.host.requests();
+    let spawn = requests
+        .iter()
+        .find(|request| request["method"] == "spawn")
+        .context("spawn request")?;
+    let state_path = fixture.agents.home.join("node/agents.json");
+    let state = fs::read_to_string(state_path)?;
+    assert!(
+        !contains_private_prompt(&state),
+        "the node persisted prompt bytes in the run record"
+    );
+    assert!(
+        !contains_private_prompt(&serde_json::to_string(spawn)?),
+        "the node included prompt bytes in the terminal spawn request"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_agent_launch_supplies_a_private_prompt_file() -> Result<()> {
+    let resume = grok_private_prompt_launch("grok-agent").await?;
+    assert!(resume.is_none(), "a fresh launch has no resume selector");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_resume_supplies_a_private_prompt_file_and_keeps_resume_identity() -> Result<()> {
+    let expected = CommandCase::new("grok-resume")?
+        .payload
+        .resume_session_id
+        .context("fixture resume identity")?;
+    let resume = grok_private_prompt_launch("grok-resume").await?;
+    assert_eq!(resume.as_deref(), Some(expected.as_str()));
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn grok_private_prompt_launch(case: &str) -> Result<Option<String>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = LaunchFixture::build_case(false, case).await?;
+    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.host.hold_next_reply("spawn");
+    let observe = async {
+        let held = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            fixture.host.wait_for_held_reply("spawn"),
+        )
+        .await;
+        let observed = (|| {
+            held.context("waiting for the terminal spawn request")?;
+            let requests = fixture.host.requests();
+            let spawn = requests
+                .iter()
+                .find(|request| request["method"] == "spawn")
+                .context("spawn request")?;
+            let argv = spawn["argv"].as_array().context("spawn arguments")?;
+            let file = argv
+                .windows(2)
+                .find(|pair| pair[0] == "--prompt-file")
+                .and_then(|pair| pair[1].as_str())
+                .context("Grok must receive a private prompt-file path")?;
+            let path = Path::new(file).to_path_buf();
+            let directory = path.parent().context("prompt directory")?;
+            let modes = (
+                fs::metadata(&path)?.permissions().mode() & 0o777,
+                fs::metadata(directory)?.permissions().mode() & 0o777,
+            );
+            let exact_bytes = fs::read(&path)? == fixture.payload.prompt.as_bytes();
+            let exposed = contains_private_prompt(&serde_json::to_string(spawn)?);
+            let resume = argv
+                .windows(2)
+                .find(|pair| pair[0] == "--resume")
+                .and_then(|pair| pair[1].as_str())
+                .map(str::to_owned);
+            Ok::<_, anyhow::Error>((path, modes, exact_bytes, exposed, resume))
+        })();
+        fixture.host.release_held_reply("spawn");
+        observed
+    };
+    let (launched, observed) = tokio::join!(fixture.launch(), observe);
+    launched?;
+    let (path, modes, exact_bytes, exposed, resume) = observed?;
+    assert_eq!(modes, (0o600, 0o700));
+    assert!(
+        exact_bytes,
+        "the prompt file must contain both lines exactly"
+    );
+    assert!(
+        !exposed,
+        "spawn arguments and environment must omit prompt bytes"
+    );
+    assert!(path.is_absolute() && !path.starts_with(fixture.tree.path("workspace")));
+    assert_ne!(
+        path,
+        fixture
+            .agents
+            .home
+            .join(format!("node/prompts/{SRT_RUN_ID}.md")),
+        "the provider file must be separate from the sandbox input file"
+    );
+    assert!(
+        !path.exists(),
+        "successful launch must remove the provider file"
+    );
+    Ok(resume)
 }
 
 #[cfg(unix)]
