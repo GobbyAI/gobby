@@ -393,7 +393,8 @@ async fn a_replay_cut_at_its_timeout_logs_its_stage_event_type_and_time() {
     ] {
         let gate = Gate::new(false);
         let shared = Shared::new([Step::Gated(Arc::clone(&gate))], 5.0);
-        let body = envelope(HUB_MACHINE_ID, json!(hook_type));
+        let mut body = envelope(HUB_MACHINE_ID, json!(hook_type));
+        body["input_data"]["cwd"] = json!("/synthetic/private-path");
 
         let outcome = ended(shared.scripted(body, limit)).await;
 
