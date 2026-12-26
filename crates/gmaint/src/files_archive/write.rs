@@ -117,7 +117,7 @@ pub fn archive_files_home(
 
     let files = FilesHome::hold(files_home)?;
     // The walked directory must be the held one.
-    if identity(&open_root(files_home)?)? != root_identity {
+    if files.root_identity() != root_identity {
         return Err(FilesArchiveError::Changed);
     }
     let mut staged = StagedArchive::create(&output)?;

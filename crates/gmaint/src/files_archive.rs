@@ -12,7 +12,7 @@ use std::{
 };
 
 use gobby_core::{
-    files_home::{FilesHomeError, RelPath},
+    files_home::{FilesHomeError, Identity, RelPath},
     pid_file::{
         MaintenanceAdmission, MaintenanceClaimError, PidFileClaim, require_maintenance_claim,
     },
@@ -194,14 +194,17 @@ fn open_directory(path: &Path) -> io::Result<OwnedFd> {
 }
 
 /// The device and inode of an open object.
-fn identity(object: &OwnedFd) -> io::Result<(u64, u64)> {
+fn identity(object: &OwnedFd) -> io::Result<Identity> {
     let metadata = std::fs::File::from(object.try_clone()?).metadata()?;
-    Ok((metadata.dev(), metadata.ino()))
+    Ok(Identity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
 }
 
 /// Whether `directory` is `root` or below it. This compares opened directories, so another path
 /// text for the same directory changes nothing.
-fn is_within(mut directory: OwnedFd, root: (u64, u64)) -> io::Result<bool> {
+fn is_within(mut directory: OwnedFd, root: Identity) -> io::Result<bool> {
     loop {
         let current = identity(&directory)?;
         if current == root {

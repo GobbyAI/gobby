@@ -1,19 +1,21 @@
 //! Restores an archived files home through directory handles that stay held.
 
 use std::{
+    collections::HashMap,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
 
-use gobby_core::files_home::{Cancel, FilesHome, FilesHomeError, RelPath};
+use gobby_core::files_home::{Cancel, FilesHome, FilesHomeError, Identity, RelPath};
 use rustix::fs::fstatvfs;
+use sha2::{Digest, Sha256};
 use tar::EntryType;
 
 use super::{
     Exact, FilesArchiveError, HomeClaim, MemberGraph, identity, is_within, normalized,
     open_directory, open_root,
 };
-use crate::hub_backup::integrity::digest_reader;
+use crate::hub_backup::integrity::{digest_reader, hex_digest};
 
 /// Which members to restore, and the hash that the archive must have.
 #[derive(Clone, Copy, Debug, Default)]
@@ -29,10 +31,15 @@ struct Member {
     is_dir: bool,
     position: u64,
     size: u64,
+    /// SHA-256 of the bytes that the check read. Empty for a directory.
+    digest: String,
 }
 
 /// Restores `archive` into the `files_home` of the claimed Gobby home. Every member is checked
-/// before the first write; files become 0600 and directories 0700.
+/// before the first write; files become 0600 and directories 0700. A file is published only when
+/// its bytes are the checked ones, so an archive that changes meanwhile stops the restore.
+/// Two members that the destination takes for one entry, such as names that differ only in letter
+/// case, stop it too, before the second replaces the first.
 pub fn restore_files_home(
     mut archive: impl Read + Seek,
     files_home: &Path,
@@ -43,13 +50,13 @@ pub fn restore_files_home(
     if is_within(open_directory(claim.gobby_home())?, identity(&root)?)? {
         return Err(FilesArchiveError::GobbyHomeInside);
     }
-    if let Some(expected) = options.expected_sha256 {
-        archive.rewind()?;
-        if digest_reader(&mut archive)?.0 != expected {
-            return Err(FilesArchiveError::Hash);
-        }
+    let (members, sha256) = checked_members(&mut archive, options.prefix)?;
+    if options
+        .expected_sha256
+        .is_some_and(|expected| expected != sha256)
+    {
+        return Err(FilesArchiveError::Hash);
     }
-    let members = checked_members(&mut archive, options.prefix)?;
     let needed: u64 = members.iter().map(|member| member.size).sum();
     let space = fstatvfs(&root).map_err(io::Error::from)?;
     if space.f_bavail.saturating_mul(space.f_frsize) < needed {
@@ -58,33 +65,101 @@ pub fn restore_files_home(
 
     let files = FilesHome::hold(files_home)?;
     // The checked directory must be the held one.
-    if identity(&open_root(files_home)?)? != identity(&root)? {
+    if files.root_identity() != identity(&root)? {
         return Err(FilesHomeError::IdentityChanged.into());
     }
     for member in &members {
         refuse_link(&files, member)?;
     }
     let cancel = Cancel::new();
+    let mut placed = Placed::default();
     for member in &members {
         if member.is_dir {
-            files.ensure_dir(&member.rel)?;
+            placed.directory(&files, &member.rel)?;
             continue;
         }
         if let Some((parent, _)) = member.rel.as_str().rsplit_once('/') {
-            files.ensure_dir(&RelPath::new(parent)?)?;
+            placed.directory(&files, &RelPath::new(parent)?)?;
+        }
+        // The names differ, so an entry of this restore at this path is an alias.
+        if let Ok(existing) = files.open_read(&member.rel)
+            && placed.0.contains_key(&existing.identity())
+        {
+            return Err(FilesArchiveError::Duplicate);
         }
         archive.seek(SeekFrom::Start(member.position))?;
-        let source = Exact::new(&mut archive, member.size);
-        files
+        let source = Checked {
+            source: Exact::new(&mut archive, member.size),
+            digest: Sha256::new(),
+            expected: &member.digest,
+        };
+        let published = files
             .write_stream(&member.rel, source, member.size, &cancel)
             .map_err(|error| match error {
                 FilesHomeError::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     FilesArchiveError::Size
                 }
+                FilesHomeError::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    FilesArchiveError::Hash
+                }
                 error => error.into(),
             })?;
+        placed
+            .0
+            .insert(published.identity, member.rel.as_str().to_owned());
     }
     Ok(())
+}
+
+/// What this restore put in place, and the name it used.
+#[derive(Default)]
+struct Placed(HashMap<Identity, String>);
+
+impl Placed {
+    /// Creates or finds the directory `rel`, which no other name may already have reached.
+    fn directory(&mut self, files: &FilesHome, rel: &RelPath) -> Result<(), FilesArchiveError> {
+        files.ensure_dir(rel)?;
+        let name = rel.as_str().to_owned();
+        match self.0.insert(files.dir_identity(rel)?, name) {
+            Some(earlier) if earlier != rel.as_str() => Err(FilesArchiveError::Duplicate),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Fails on a member's last byte when the bytes are not the checked ones.
+struct Checked<'a, R> {
+    source: Exact<R>,
+    digest: Sha256,
+    expected: &'a str,
+}
+
+impl<R: Read> Read for Checked<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.source.read(buffer)?;
+        self.digest.update(&buffer[..read]);
+        if read > 0
+            && self.source.left == 0
+            && hex_digest(&self.digest.finalize_reset()) != self.expected
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(read)
+    }
+}
+
+/// Hashes everything that is read through it.
+struct Hashing<R> {
+    source: R,
+    digest: Sha256,
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.source.read(buffer)?;
+        self.digest.update(&buffer[..read]);
+        Ok(read)
+    }
 }
 
 /// Refuses a link or another kind of entry that already is where `member` goes. The write would
@@ -103,11 +178,12 @@ fn refuse_link(files: &FilesHome, member: &Member) -> Result<(), FilesArchiveErr
     }
 }
 
-/// Every member below `prefix`, once all of them are known to be safe.
+/// Every member below `prefix`, once all of them are known to be safe, and the SHA-256 of the whole
+/// archive. Both come from one pass, so they describe the same bytes.
 fn checked_members(
     archive: &mut (impl Read + Seek),
     prefix: &str,
-) -> Result<Vec<Member>, FilesArchiveError> {
+) -> Result<(Vec<Member>, String), FilesArchiveError> {
     let length = archive.seek(SeekFrom::End(0))?;
     if length == 0 {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -116,7 +192,11 @@ fn checked_members(
     let prefix = prefix.trim_matches('/');
     let mut graph = MemberGraph::default();
     let mut members = Vec::new();
-    for entry in tar::Archive::new(archive).entries_with_seek()? {
+    let mut archive = tar::Archive::new(Hashing {
+        source: archive,
+        digest: Sha256::new(),
+    });
+    for entry in archive.entries()? {
         let mut entry = entry?;
         // The effective name: a long name before the member replaces the one in its header.
         let name = std::str::from_utf8(&entry.path_bytes())
@@ -146,15 +226,24 @@ fn checked_members(
         if position.checked_add(size).is_none_or(|end| end > length) {
             return Err(FilesArchiveError::Size);
         }
+        let digest = if is_dir {
+            String::new()
+        } else {
+            digest_reader(&mut entry)?.0
+        };
         members.push(Member {
             rel,
             is_dir,
             position,
             size,
+            digest,
         });
     }
     graph.finish()?;
-    Ok(members)
+    // The hash also covers what follows the last member.
+    let mut archive = archive.into_inner();
+    io::copy(&mut archive, &mut io::sink())?;
+    Ok((members, hex_digest(&archive.digest.finalize())))
 }
 
 /// Whether PAX records describe a sparse file, whose stored bytes are not its contents.

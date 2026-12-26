@@ -622,6 +622,19 @@ impl FilesHome {
         }
     }
 
+    /// The identity of the held root itself, whatever its path names by now.
+    #[cfg(any(unix, windows))]
+    pub fn root_identity(&self) -> Identity {
+        #[cfg(unix)]
+        {
+            self.held.root_anchor.identity
+        }
+        #[cfg(windows)]
+        {
+            self.held.root_identity
+        }
+    }
+
     /// Opens the held root itself for enumeration, through an independent descriptor; pages
     /// come from [`Self::next_directory_page`].
     pub fn scan_root(&self) -> Result<DirectoryScan, FilesHomeError> {

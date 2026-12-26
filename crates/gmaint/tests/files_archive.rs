@@ -23,6 +23,7 @@ use gobby_maintenance::files_archive::{
     write::{StagedArchive, archive_files_home},
 };
 use serde_yaml::Mapping;
+use sha2::{Digest, Sha256};
 use tar::EntryType;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -484,6 +485,34 @@ fn archives_are_created_private() -> TestResult {
 }
 
 #[test]
+fn an_existing_output_keeps_its_bytes() -> TestResult {
+    let homes = Homes::new()?;
+    homes.put("USER.md", b"profile")?;
+    let output = homes.output()?;
+    let refused_as_existing = |error: Option<FilesArchiveError>| {
+        assert!(
+            matches!(
+                error,
+                Some(FilesArchiveError::Io(io::ErrorKind::AlreadyExists))
+            ),
+            "{error:?}"
+        );
+    };
+    // This output appears only after the first check.
+    let mut staged = StagedArchive::create(&output)?;
+    staged.file().write_all(b"new")?;
+    fs::write(&output, b"earlier backup")?;
+    refused_as_existing(staged.publish().err());
+    assert_eq!(fs::read(&output)?, b"earlier backup");
+
+    refused_as_existing(archive_files_home(&homes.files, &homes.gobby, &output).err());
+    assert_eq!(fs::read(&output)?, b"earlier backup");
+    let parent = output.parent().ok_or("no parent")?;
+    assert_eq!(fs::read_dir(parent)?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn key_files_refuse_the_archive() -> TestResult {
     for name in KEY_FILE_NAMES.into_iter().chain([".Secret_KEK"]) {
         for path in [name.to_owned(), format!("wiki/deep/{name}")] {
@@ -516,7 +545,13 @@ fn key_files_refuse_the_archive() -> TestResult {
 
 #[test]
 fn key_files_refuse_a_restore() -> TestResult {
-    for name in KEY_FILE_NAMES.into_iter().chain([".Secret_KEK"]) {
+    // A file system that ignores case also takes the long s for `s` and the Kelvin sign for `k`.
+    let spellings = [".SECRET_SALT", ".\u{17f}ecret_salt", ".secret_\u{212a}ek"];
+    for name in KEY_FILE_NAMES
+        .into_iter()
+        .chain([".Secret_KEK"])
+        .chain(spellings)
+    {
         for path in [
             name.to_owned(),
             format!("wiki/deep/{name}"),
@@ -760,6 +795,104 @@ fn the_recorded_hash_must_match() -> TestResult {
     };
     homes.restore_with(fs::File::open(output)?, options)??;
     assert_eq!(fs::read(homes.files.join("USER.md"))?, b"profile");
+    Ok(())
+}
+
+/// Gives other bytes once it was read to its end.
+struct ChangingArchive {
+    archive: Cursor<Vec<u8>>,
+    later: Option<Vec<u8>>,
+}
+
+impl Read for ChangingArchive {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.archive.read(buffer)?;
+        if read == 0
+            && let Some(later) = self.later.take()
+        {
+            *self.archive.get_mut() = later;
+        }
+        Ok(read)
+    }
+}
+
+impl Seek for ChangingArchive {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.archive.seek(position)
+    }
+}
+
+#[test]
+fn only_the_checked_bytes_are_published() -> TestResult {
+    let homes = Homes::new()?;
+    let checked = archive_of(&[file("USER.md", b"checked")]);
+    let sha256: String = Sha256::digest(&checked)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let options = RestoreOptions {
+        expected_sha256: Some(&sha256),
+        ..RestoreOptions::default()
+    };
+    // Control: the hash is the right one.
+    homes.restore_with(Cursor::new(checked.clone()), options)??;
+    fs::remove_file(homes.files.join("USER.md"))?;
+
+    let archive = ChangingArchive {
+        archive: Cursor::new(checked),
+        later: Some(archive_of(&[file("USER.md", b"altered")])),
+    };
+    let refused = homes.restore_with(archive, options)?;
+    assert!(
+        matches!(refused, Err(FilesArchiveError::Hash)),
+        "{refused:?}"
+    );
+    assert!(tree(&homes.files)?.is_empty());
+    Ok(())
+}
+
+/// Names that differ only in letter case are one entry on some file systems and two on others.
+#[test]
+fn an_alias_does_not_replace_an_earlier_member() -> TestResult {
+    let homes = Homes::new()?;
+    fs::write(homes.root.path().join("probe"), b"")?;
+    let ignores_case = homes.root.path().join("PROBE").exists();
+    for (first, second) in [
+        ("wiki/a.md", "wiki/A.md"),
+        ("wiki/a.md", "WIKI/a.md"),
+        ("wiki/a.md", "WIKI/b.md"),
+    ] {
+        let homes = Homes::new()?;
+        let archive = archive_of(&[file(first, b"first"), file(second, b"second")]);
+        let result = homes.restore(Cursor::new(archive))?;
+        if ignores_case {
+            assert!(
+                matches!(result, Err(FilesArchiveError::Duplicate)),
+                "{second}: {result:?}"
+            );
+        } else {
+            result?;
+            assert_eq!(fs::read(homes.files.join(second))?, b"second");
+        }
+        assert_eq!(fs::read(homes.files.join(first))?, b"first");
+    }
+
+    // One name is a file and the other a directory.
+    let directory = || member(EntryType::Directory, "WIKI/", 0o755, "", b"");
+    for (members, first) in [
+        ([file("wiki", b"first"), file("WIKI/a.md", b"a")], "wiki"),
+        ([file("wiki", b"first"), directory()], "wiki"),
+        ([directory(), file("wiki", b"second")], "WIKI"),
+    ] {
+        let homes = Homes::new()?;
+        let result = homes.restore(Cursor::new(archive_of(&members)))?;
+        assert_eq!(result.is_err(), ignores_case, "{first}: {result:?}");
+        if first == "wiki" {
+            assert_eq!(fs::read(homes.files.join(first))?, b"first");
+        } else {
+            assert!(homes.files.join(first).is_dir());
+        }
+    }
     Ok(())
 }
 
