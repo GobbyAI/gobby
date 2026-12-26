@@ -96,6 +96,7 @@ impl PlanState {
         self.clear_feedback();
     }
 
+    #[cfg(test)]
     pub fn context(&self, mode: ChatMode) -> Option<String> {
         managed_mode_context(mode, self.approved, self.feedback.as_deref())
     }
