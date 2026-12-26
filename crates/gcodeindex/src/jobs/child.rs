@@ -35,7 +35,7 @@ pub(super) fn run_child(binary: &Path, spec: RunSpec<'_>, timeout: Duration) -> 
     run_blocking_cancellable(spec, deadline(timeout), super::run::worker_stop(), watchdog)
 }
 
-fn deadline(timeout: Duration) -> Instant {
+pub(super) fn deadline(timeout: Duration) -> Instant {
     let now = Instant::now();
     let mut budget = timeout;
     loop {
