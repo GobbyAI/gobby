@@ -1395,9 +1395,20 @@ mod gateway {
                     assert_eq!(request.method, Method::POST, "{name}");
                     assert_eq!(request.target, "/mcp", "{name}");
                     assert_eq!(request.body.as_ref(), payload.as_bytes(), "{name}");
-                    // The HTTP client adds these two. Every other header is the caller's own,
-                    // so the relay carries no credential the caller did not send.
-                    for transport in [header::HOST, header::CONTENT_LENGTH] {
+                    // The HTTP client adds Host and frames the body as chunked. Every other
+                    // header is the caller's own, so the relay carries no credential the
+                    // caller did not send.
+                    let framing: Vec<_> = request
+                        .headers
+                        .get_all(header::TRANSFER_ENCODING)
+                        .iter()
+                        .collect();
+                    assert_eq!(framing, ["chunked"], "{name}");
+                    assert!(
+                        !request.headers.contains_key(header::CONTENT_LENGTH),
+                        "{name}: one body framing"
+                    );
+                    for transport in [header::HOST, header::TRANSFER_ENCODING] {
                         request.headers.remove(transport);
                     }
                     assert_eq!(request.headers, sent, "{name}: no header is added");
