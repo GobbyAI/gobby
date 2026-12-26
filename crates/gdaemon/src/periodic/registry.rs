@@ -79,6 +79,11 @@ pub struct GroupSpec {
 }
 
 impl GroupSpec {
+    #[cfg(test)]
+    pub(crate) fn native_first_run(&self, _epoch: &ConfigEpoch) -> Option<Duration> {
+        Some(self.cadence.first_run)
+    }
+
     /// The `skip_rest_on_error` and `error_scope` of this group's native segment for `step`.
     pub(crate) fn native_error_rule(&self, step: &str) -> Option<(bool, &str)> {
         self.segments.iter().find_map(|segment| match segment {
