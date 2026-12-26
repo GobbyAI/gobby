@@ -29,6 +29,9 @@ jobs:
       - name: Start isolated graph store
         uses: ./.github/actions/test-falkordb
 
+      - name: Start isolated vector store
+        uses: ./.github/actions/test-qdrant
+
       - name: Install uv for Python interoperability tests
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
         with:

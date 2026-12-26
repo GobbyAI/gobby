@@ -29,7 +29,8 @@ cargo fmt -p <package> -- --check         # drop --check to auto-format
 # `cargo test` bypasses that and flakes). Scope with -p or a filter —
 # workspace-wide runs are slow and mostly irrelevant to your change.
 # A test that needs a store fails when its setting is missing: DATABASE_URL for the
-# isolated test hub, GOBBY_TEST_FALKOR_PASSWORD for the isolated graph store. Without the
+# isolated test hub, GOBBY_TEST_FALKOR_PASSWORD for the isolated graph store and, for three
+# gcode tests, GCODE_RETIRE_TEST_QDRANT_URL for the isolated vector store. Without the
 # stores, select tests that need none with a filter, as here:
 cargo nextest run -p gobby-core -E 'test(grant)'
 cargo test --doc -p <package>             # nextest does not run doctests
@@ -37,7 +38,7 @@ cargo test --doc -p <package>             # nextest does not run doctests
 # PostgreSQL-backed gcore schema tests need the postgres feature and the test hub:
 DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-core --features postgres
 
-# gcode DB tests compile when DATABASE_URL is set at build time (GOBBY_POSTGRES_TEST_*
+# gcode DB tests always compile and fail without DATABASE_URL (GOBBY_POSTGRES_TEST_*
 # are ignored). The fixture applies the schema and seeds this machine's row itself, so
 # it works only in the `gobby_gcode_test` namespace on the hub DATABASE_URL names, never
 # gobby_test's pytest-managed schema. The fixture selects `gobby_gcode_test_v<compiled schema>_<root hash prefix>`

@@ -40,7 +40,7 @@ fn query_reads_every_label() {
     );
 }
 
-/// Live check against the isolated store only (`gobby_test_support::falkor_store`); skipped when
+/// Live check against the isolated store only (`gobby_test_support::falkor_store`); fails when
 /// `GOBBY_TEST_FALKOR_PASSWORD` is unset. The test uses a uniquely named graph it deletes.
 mod falkor_store {
     use super::*;

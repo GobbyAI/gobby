@@ -2196,7 +2196,7 @@ mod serial_db {
 
 /// Live checks against the isolated graph store only (`gobby_test_support::falkor_store`); they
 /// take a real snapshot hold, which changes the store's save schedule, so they run in the
-/// `falkor-store` nextest group rather than `serial-db`. Skipped when
+/// `falkor-store` nextest group rather than `serial-db`. They fail when
 /// `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 mod falkor_store {
     use super::serial_db::{

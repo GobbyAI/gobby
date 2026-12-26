@@ -424,7 +424,7 @@ fn bgsave_wait_at_the_deadline_defers_the_batches() {
     );
 }
 
-/// Live checks against the isolated store only (`gobby_test_support::falkor_store`); skipped when
+/// Live checks against the isolated store only (`gobby_test_support::falkor_store`); they fail when
 /// `GOBBY_TEST_FALKOR_PASSWORD` is unset. Each test uses a uniquely named graph it deletes.
 mod falkor_store {
     use std::time::{Duration, Instant};
