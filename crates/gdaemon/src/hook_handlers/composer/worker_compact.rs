@@ -56,7 +56,7 @@ impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
         };
         let result = self
             .worker
-            .invoke(
+            .invoke_bounded(
                 "consume_and_schedule_handoff_compact_continuation",
                 json!({
                     "session_id": session,

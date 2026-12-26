@@ -258,6 +258,7 @@ async fn a_refused_composed_completion_keeps_its_durable_result_and_subscriber()
     let ops = attached(&worker);
     let ports = HubPorts {
         pending: Arc::clone(&pending),
+        pool: Some(Arc::clone(&hub.pool)),
         ..Rereads::default().read()
     };
     let (delivery, stop) = completion_delivery(ops.clone(), ports, recovered());

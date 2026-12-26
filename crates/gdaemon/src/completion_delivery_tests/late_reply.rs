@@ -20,6 +20,7 @@ use crate::lifecycle::worker_ops::tests::{Answer, rig};
 
 #[tokio::test(start_paused = true)]
 async fn a_late_completion_that_delivered_is_not_written_twice() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual exchange time only
     let worker = rig([Answer::Held(json!(true)), Answer::Reply(json!(true))]);
     let pending = Rereads::answering([Ok(1), Ok(0)]);
     let (delivery, stop) = completion_delivery(attached(&worker), pending.read(), recovered());
@@ -41,6 +42,7 @@ async fn a_late_completion_that_delivered_is_not_written_twice() {
 
 #[tokio::test(start_paused = true)]
 async fn a_late_completion_error_with_pending_subscribers_is_written_once_more() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual exchange and retry time only
     let worker = rig([
         Answer::HeldError("op_failed", "initial delivery failed"),
         Answer::Reply(json!(true)),
@@ -66,6 +68,7 @@ async fn a_late_completion_error_with_pending_subscribers_is_written_once_more()
 #[tokio::test]
 async fn a_wedged_completion_retires_at_the_exchange_bound_and_leaves_the_subscriber() -> Result<()>
 {
+    // test-quality: allow SLEEP_IN_TEST -- all sleeps follow the explicit pause of the Tokio clock
     let hub = Hub::new().await?;
     hub.seed_completion(RUN, Uuid::new_v4(), json!({})).await?;
     let durable_pending = hub.pending();
@@ -113,6 +116,7 @@ async fn a_wedged_completion_retires_at_the_exchange_bound_and_leaves_the_subscr
 
 #[tokio::test(start_paused = true)]
 async fn lease_loss_during_a_late_completion_prevents_the_followup_write() -> Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual exchange time only
     let worker = rig([Answer::Held(json!(true)), Answer::Reply(json!(true))]);
     let pending = Rereads::answering([Ok(1), Ok(1), Ok(1)]);
     let lease_pool = pool("postgresql://unused@127.0.0.1/unused")?;
@@ -141,6 +145,7 @@ async fn lease_loss_during_a_late_completion_prevents_the_followup_write() -> Re
 
 #[tokio::test(start_paused = true)]
 async fn another_completion_can_deliver_while_a_late_completion_rereads() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual exchange time only
     let reads = Arc::new(AtomicUsize::new(0));
     let rereading = Arc::new(Notify::new());
     let allow_read = Arc::new(Semaphore::new(0));
@@ -200,6 +205,7 @@ async fn another_completion_can_deliver_while_a_late_completion_rereads() {
 
 #[tokio::test(start_paused = true)]
 async fn a_late_completion_with_a_still_pending_retry_logs_once_and_stops_writing() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual exchange and retry time only
     let (logs, _capture) = Captured::start();
     let worker = rig([Answer::Held(json!(true)), Answer::Reply(json!(true))]);
     let pending = Rereads::answering([Ok(1), Ok(1), Ok(1), Ok(1)]);

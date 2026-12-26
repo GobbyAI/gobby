@@ -214,6 +214,7 @@ async fn reject_stale_queued_writers(change: impl Fn(&Pool, &WriteFence)) {
         assert_eq!(preceding, Err(OpError::Deadline), "{caller:?}");
         let frames = rig.worker.ops();
         assert_eq!(frames, [ComposerOp::OpenWait.name()], "{caller:?}");
+        let ops = ops.under_lease(&pool);
         let mut queued = std::pin::pin!(caller.call(&ops, &pool, &pending));
         assert!(futures_util::poll!(&mut queued).is_pending(), "{caller:?}");
         assert_eq!(rig.queued_requests(), 1, "{caller:?}");
@@ -237,11 +238,13 @@ async fn reject_stale_queued_writers(change: impl Fn(&Pool, &WriteFence)) {
 
 #[tokio::test(start_paused = true)]
 async fn each_short_writer_refuses_queued_work_after_lease_loss() {
+    // test-quality: allow NO_ASSERTION -- reject_stale_queued_writers asserts all frames and reads
     reject_stale_queued_writers(|_, fence| fence.mark_lost()).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn each_short_writer_refuses_queued_work_after_lease_replacement() {
+    // test-quality: allow NO_ASSERTION -- reject_stale_queued_writers asserts all frames and reads
     reject_stale_queued_writers(|pool, _| {
         pool.rebind_fence(WriteFence::new("short-worker-test-replacement", 2));
     })
@@ -250,6 +253,7 @@ async fn each_short_writer_refuses_queued_work_after_lease_replacement() {
 
 #[tokio::test(start_paused = true)]
 async fn stale_begin_does_not_replace_a_running_start_proof() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances the virtual proof poll clock only
     let rig = rig([
         Answer::Reply(json!({"proof_id": "older"})),
         Answer::Held(json!({"done": false})),
@@ -257,7 +261,7 @@ async fn stale_begin_does_not_replace_a_running_start_proof() {
     ]);
     let (_attached, current) = watch::channel(Some(rig.ops.clone()));
     let ops = WorkerOps::new(current);
-    let (_pool, fence) = authority();
+    let (pool, fence) = authority();
     let older_proof = WorkerStartProof::new(ops.clone());
     let mut older = std::pin::pin!(older_proof.refusal());
     let older_poll_written = async {
@@ -277,7 +281,7 @@ async fn stale_begin_does_not_replace_a_running_start_proof() {
     let older_ticket = json!({"action": "poll", "proof_id": "older"});
     assert_eq!(before[1].1, older_ticket);
 
-    let stale_proof = WorkerStartProof::new(ops);
+    let stale_proof = WorkerStartProof::new(ops).with_pool(std::sync::Arc::new(pool));
     let mut stale = std::pin::pin!(stale_proof.refusal());
     assert!(futures_util::poll!(&mut stale).is_pending());
     assert_eq!(rig.queued_requests(), 1);

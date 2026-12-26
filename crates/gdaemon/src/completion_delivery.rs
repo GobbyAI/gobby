@@ -33,13 +33,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use gobby_agents::runs::RunStatus;
 use gobby_agents::runs::completion::{
     CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult,
 };
 use gobby_core::family::Extensions;
 use gobby_core::machine::read_machine_id_from_home;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::managed::ManagedCredentials;
@@ -50,6 +51,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
+use crate::lifecycle::worker_exchange::{ExchangeError, ReplyFuture};
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
@@ -66,8 +68,7 @@ pub const EXISTING_OP: &str = "agents.deliver_existing_terminal_run";
 pub const COMPOSED_OP: &str = "agents.deliver_composed_terminal_run";
 /// How long a kept run waits before its next call.
 pub const RETRY: Duration = Duration::from_secs(5);
-/// How long one delivery call may take. A call whose frame was written and whose deadline
-/// passes retires the worker generation, so the bound is generous.
+/// How long delivery waits for the worker before its first subscriber reread.
 pub const OP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The subscriber reread failed.
@@ -133,6 +134,7 @@ pub type RevokeRun = Arc<dyn Fn(Uuid) -> BoxFut<'static, Result<(), RevokeFailur
 pub struct HubPorts {
     pub pending: PendingRead,
     pub revoke: RevokeRun,
+    pub(crate) pool: Option<Arc<Pool>>,
 }
 
 /// Both ports over the serve pool. When the revoke cannot be built it refuses every run, and
@@ -140,6 +142,7 @@ pub struct HubPorts {
 pub fn hub_ports(pool: &Arc<Pool>, home: &Path, database_url: Option<&str>) -> HubPorts {
     HubPorts {
         pending: hub_pending(Arc::clone(pool)),
+        pool: Some(Arc::clone(pool)),
         revoke: hub_revoke(pool, home, database_url)
             .unwrap_or_else(|| Arc::new(|_| Box::pin(async { Err(RevokeFailure::Unavailable) }))),
     }
@@ -208,7 +211,7 @@ async fn stored_status(pool: &Pool, run_id: Uuid) -> Result<Option<String>, Revo
 
 /// Where an accepted handoff goes: the run to its delivery, its id to the revoke.
 struct Queues {
-    handoffs: mpsc::UnboundedSender<CompletionHandoff>,
+    handoffs: mpsc::UnboundedSender<AdmittedHandoff>,
     revokes: mpsc::UnboundedSender<Uuid>,
 }
 
@@ -253,7 +256,13 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
         task,
         revoking,
     };
-    (Arc::new(Deliverer { admission }), stop)
+    (
+        Arc::new(Deliverer {
+            admission,
+            pool: ports.pool,
+        }),
+        stop,
+    )
 }
 
 /// Builds the deliverer for serve, puts its handle in the families' extensions as
@@ -271,6 +280,7 @@ pub fn serve_completion<C: WorkerChannel + Send + 'static>(
 
 struct Deliverer {
     admission: Admission,
+    pool: Option<Arc<Pool>>,
 }
 
 impl CompletionDelivery for Deliverer {
@@ -285,7 +295,11 @@ impl CompletionDelivery for Deliverer {
         {
             Some(queues) => {
                 let run_id = run_of(&handoff);
-                let accepted = queues.handoffs.send(handoff).is_ok();
+                let capture = self.pool.as_ref().map(|pool| pool.effective_capture());
+                let accepted = queues
+                    .handoffs
+                    .send(AdmittedHandoff { handoff, capture })
+                    .is_ok();
                 if accepted && queues.revokes.send(run_id).is_err() {
                     warn_unrevoked(run_id, &RevokeFailure::Unavailable);
                 }
@@ -332,23 +346,36 @@ async fn revoke_each(
     }
 }
 
-/// A kept run: its latest hand-off, the time of its next call, and the admission number of
-/// that hand-off.
-struct Kept {
+struct AdmittedHandoff {
     handoff: CompletionHandoff,
-    due: Instant,
+    capture: Option<FenceCapture>,
+}
+
+/// A kept run is due again only after its latest call or late reply has been reconciled.
+struct Kept {
+    delivery: AdmittedHandoff,
+    due: Option<Instant>,
     admitted: u64,
+    retry_generation: Option<u64>,
+}
+
+struct LateCompletion {
+    run_id: Uuid,
+    admitted: u64,
+    retry_on: Option<u64>,
+    count: Result<i64, RereadFailed>,
 }
 
 /// Keeps a hand-off, replacing any earlier one for its run; it is due at once.
-fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, handoff: CompletionHandoff) {
+fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, delivery: AdmittedHandoff) {
     *admitted += 1;
     let entry = Kept {
-        due: Instant::now(),
+        due: Some(Instant::now()),
         admitted: *admitted,
-        handoff,
+        delivery,
+        retry_generation: None,
     };
-    kept.insert(run_of(&entry.handoff), entry);
+    kept.insert(run_of(&entry.delivery.handoff), entry);
 }
 
 /// The one task. A later hand-off for a kept run replaces it, also while recovery is pending
@@ -358,13 +385,14 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
     ops: WorkerOps<C>,
     pending: PendingRead,
     progress: RecoveryProgress,
-    mut received: mpsc::UnboundedReceiver<CompletionHandoff>,
+    mut received: mpsc::UnboundedReceiver<AdmittedHandoff>,
     mut halt: watch::Receiver<bool>,
 ) {
     let mut kept: HashMap<Uuid, Kept> = HashMap::new();
     let mut admitted = 0_u64;
+    let mut late = FuturesUnordered::new();
     loop {
-        let next = kept.values().map(|entry| entry.due).min();
+        let next = kept.values().filter_map(|entry| entry.due).min();
         tokio::select! {
             biased;
             () = halted(&mut halt) => return,
@@ -373,40 +401,92 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
                 keep(&mut kept, &mut admitted, handoff);
                 continue;
             }
+            Some(LateCompletion { run_id, admitted, retry_on, count }) = late.next(), if !late.is_empty() => {
+                let Some(entry) = kept.get_mut(&run_id).filter(|entry| entry.admitted == admitted) else {
+                    continue;
+                };
+                if entry.retry_generation.is_some() {
+                    log_pending(run_id, count);
+                    kept.remove(&run_id);
+                } else if let Some(generation) = retry_on {
+                    entry.retry_generation = Some(generation);
+                    entry.due = Some(Instant::now());
+                } else {
+                    kept.remove(&run_id);
+                }
+                continue;
+            }
             () = sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {}
         }
-        // One call per pass, each behind the recovery gate, until no kept run is due.
-        loop {
+        tokio::select! {
+            biased;
+            () = halted(&mut halt) => return,
+            _ = progress.wait_reached(RecoverySlot::CompletionSubscriberRecovery) => {}
+        }
+        while let Ok(handoff) = received.try_recv() {
+            keep(&mut kept, &mut admitted, handoff);
+        }
+        let now = Instant::now();
+        let Some((&run_id, entry)) = kept
+            .iter()
+            .find(|(_, entry)| entry.due.is_some_and(|due| due <= now))
+        else {
+            continue;
+        };
+        let called = entry.admitted;
+        let retry_generation = entry.retry_generation;
+        let worker = entry.delivery.capture.as_ref().map_or_else(
+            || ops.clone(),
+            |capture| ops.with_capture(Some(capture.clone())),
+        );
+        let outcome = if entry
+            .delivery
+            .capture
+            .as_ref()
+            .is_some_and(|capture| !capture.is_current())
+        {
+            Attempt::Dropped
+        } else {
             tokio::select! {
                 biased;
                 () = halted(&mut halt) => return,
-                _ = progress.wait_reached(RecoverySlot::CompletionSubscriberRecovery) => {}
+                outcome = attempt(&worker, &pending, &entry.delivery.handoff, retry_generation) => outcome,
             }
-            while let Ok(handoff) = received.try_recv() {
-                keep(&mut kept, &mut admitted, handoff);
+        };
+        while let Ok(handoff) = received.try_recv() {
+            keep(&mut kept, &mut admitted, handoff);
+        }
+        let Some(entry) = kept
+            .get_mut(&run_id)
+            .filter(|entry| entry.admitted == called)
+        else {
+            continue;
+        };
+        match outcome {
+            Attempt::Settled | Attempt::Dropped => {
+                kept.remove(&run_id);
             }
-            let now = Instant::now();
-            let Some((&run_id, entry)) = kept.iter().find(|(_, entry)| entry.due <= now) else {
-                break;
-            };
-            let called = entry.admitted;
-            let settled = tokio::select! {
-                biased;
-                () = halted(&mut halt) => return,
-                settled = attempt(&ops, &pending, &entry.handoff) => settled,
-            };
-            while let Ok(handoff) = received.try_recv() {
-                keep(&mut kept, &mut admitted, handoff);
+            Attempt::Exhausted(count) => {
+                log_pending(run_id, count);
+                kept.remove(&run_id);
             }
-            if kept
-                .get(&run_id)
-                .is_some_and(|entry| entry.admitted == called)
-            {
-                if settled {
-                    kept.remove(&run_id);
-                } else if let Some(entry) = kept.get_mut(&run_id) {
-                    entry.due = Instant::now() + RETRY;
-                }
+            Attempt::Retry => entry.due = Some(Instant::now() + RETRY),
+            Attempt::Late { generation, reply } => {
+                entry.due = None;
+                let pending = Arc::clone(&pending);
+                late.push(async move {
+                    let replied = matches!(
+                        reply.await,
+                        Ok(_) | Err(ExchangeError::OpFailed(_) | ExchangeError::Refused(_))
+                    );
+                    let count = pending(run_id).await;
+                    LateCompletion {
+                        run_id,
+                        admitted: called,
+                        retry_on: (replied && matches!(count, Ok(1..))).then_some(generation),
+                        count,
+                    }
+                });
             }
         }
     }
@@ -420,12 +500,41 @@ fn run_of(handoff: &CompletionHandoff) -> Uuid {
     }
 }
 
-/// One call and its reread; true when the run leaves the set.
+/// What the delivery task can conclude after one call and its first reread.
+enum Attempt {
+    Settled,
+    Dropped,
+    Exhausted(Result<i64, RereadFailed>),
+    Retry,
+    Late { generation: u64, reply: ReplyFuture },
+}
+
+fn log_pending(run_id: Uuid, count: Result<i64, RereadFailed>) {
+    if let Ok(count @ 1..) = count {
+        tracing::error!(target: "gobby.agents", completion_id = %run_id, pending_subscribers = count,
+            "completion delivery retry left subscribers pending");
+    }
+}
+
 async fn attempt<C: WorkerChannel + Send + 'static>(
     ops: &WorkerOps<C>,
     pending: &PendingRead,
     handoff: &CompletionHandoff,
-) -> bool {
+    retry_generation: Option<u64>,
+) -> Attempt {
+    let Some(client) = ops.current() else {
+        return if retry_generation.is_some() {
+            Attempt::Dropped
+        } else {
+            Attempt::Retry
+        };
+    };
+    let generation = client.generation();
+    if retry_generation
+        .is_some_and(|original| original != generation || client.stop_flag().is_set())
+    {
+        return Attempt::Dropped;
+    }
     let (run_id, op, params) = match handoff {
         CompletionHandoff::Existing { run_id, message } => (
             *run_id,
@@ -446,18 +555,42 @@ async fn attempt<C: WorkerChannel + Send + 'static>(
             }),
         ),
     };
-    match ops.invoke(op, params, Instant::now() + OP_DEADLINE).await {
+    let (result, observed) = client
+        .invoke_completion(op, params, Instant::now() + OP_DEADLINE)
+        .await;
+    if observed.refused {
+        return Attempt::Dropped;
+    }
+    if let Some(reply) = observed.late_reply {
+        // The second read, after the exchange finishes, decides whether another write helps.
+        let _ = pending(run_id).await;
+        return Attempt::Late { generation, reply };
+    }
+    if retry_generation.is_some() {
+        if result == Err(OpError::Unwritten) {
+            return Attempt::Retry;
+        }
+        if observed.dispatched {
+            return Attempt::Exhausted(pending(run_id).await);
+        }
+        return Attempt::Dropped;
+    }
+    match result {
         Ok(Value::Bool(false)) if op == EXISTING_OP => {
             tracing::warn!(
                 target: "gobby.agents",
                 run_id = %run_id,
                 "completion delivery dropped a run the worker found missing or not terminal"
             );
-            return true;
+            return Attempt::Settled;
         }
         // A reply, or a reply that may have been lost: the reread settles it.
-        Ok(_) | Err(OpError::Deadline | OpError::Channel) => {}
-        Err(_) => return false,
+        Ok(_) | Err(OpError::Channel) => {}
+        Err(_) => return Attempt::Retry,
     }
-    matches!(pending(run_id).await, Ok(0))
+    match pending(run_id).await {
+        Ok(0) => Attempt::Settled,
+        _ if observed.dispatched && result == Err(OpError::Channel) => Attempt::Dropped,
+        _ => Attempt::Retry,
+    }
 }

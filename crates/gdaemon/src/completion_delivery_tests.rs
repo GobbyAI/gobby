@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    COMPOSED_OP, EXISTING_OP, HubPorts, PendingRead, RereadFailed, attempt, completion_delivery,
-    hub_pending, serve_completion,
+    Attempt, COMPOSED_OP, EXISTING_OP, HubPorts, PendingRead, RereadFailed, attempt,
+    completion_delivery, hub_pending, serve_completion,
 };
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -105,10 +105,10 @@ pub(crate) async fn attempt_for_worker_test<C: WorkerChannel + Send + 'static>(
     } else {
         existing(run_id)
     };
-    matches!(
-        attempt(ops, pending, &handoff, None).await,
-        Attempt::Settled
-    )
+    match attempt(ops, pending, &handoff, None).await {
+        Attempt::Settled => true,
+        Attempt::Dropped | Attempt::Exhausted(_) | Attempt::Retry | Attempt::Late { .. } => false,
+    }
 }
 
 fn existing_frame(run_id: Uuid) -> (String, Value) {
@@ -166,6 +166,7 @@ async fn a_retained_row_brings_one_more_call_after_five_seconds() {
 
 #[tokio::test(start_paused = true)]
 async fn a_completion_retry_keeps_the_authority_captured_at_admission() -> Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual retry time only
     use gobby_core::write_fence::WriteFence;
 
     let mut crossed_authority = Vec::new();

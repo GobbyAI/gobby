@@ -85,7 +85,8 @@ impl<C: WorkerChannel + Send + 'static> ManagedRunOwner for ManagedResumeOwner<'
             });
             let result = self
                 .worker
-                .invoke(FINALIZE_OP, params, Instant::now() + FINALIZE_WAIT)
+                .under_lease(self.pool)
+                .invoke_bounded(FINALIZE_OP, params, Instant::now() + FINALIZE_WAIT)
                 .await;
             let error_class = match result {
                 Ok(Value::Null) => return Ok(()),
