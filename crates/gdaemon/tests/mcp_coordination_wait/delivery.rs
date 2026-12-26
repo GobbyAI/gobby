@@ -114,10 +114,7 @@ fn shutdown_then_restart_recovers_backlog_once() -> Result<()> {
         wait_for_delivery(&pool, &second).await?;
         wait_for_delivery(&pool, &expired).await?;
         worker.shutdown().await?;
-        assert_eq!(
-            stored(&pool, &first).await?,
-            ("released".into(), true, 1)
-        );
+        assert_eq!(stored(&pool, &first).await?, ("released".into(), true, 1));
         assert_eq!(stored(&pool, &second).await?, ("released".into(), true, 1));
         assert_eq!(stored(&pool, &expired).await?, ("timeout".into(), true, 1));
         assert_eq!(wakes.0.lock().expect("wakes").len(), 3);
@@ -146,7 +143,10 @@ fn lost_lease_stops_worker_before_completion_writes_or_wake() -> Result<()> {
             }
             deliver_message(&pool, OWNER, WAITER, Some("fenced")).await?;
             tokio::time::timeout(LIMIT, worker.join()).await??;
-            assert_eq!(stored(&pool, &pending).await?, ("released".into(), false, 0));
+            assert_eq!(
+                stored(&pool, &pending).await?,
+                ("released".into(), false, 0)
+            );
             assert_eq!(wakes.0.lock().expect("wakes").len(), 1);
             Ok(())
         })?;
