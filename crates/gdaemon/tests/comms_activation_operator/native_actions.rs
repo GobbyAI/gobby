@@ -184,6 +184,27 @@ impl Native {
         Ok(id)
     }
 
+    /// Gives the daemon the deployment's lease at `epoch`; what still runs under another is stale.
+    pub(super) async fn lease(&self, epoch: i64) -> Result<()> {
+        const DEPLOYMENT: &str = "native-operator-fixture";
+        self.rig
+            .pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO deployment_runtime \
+                   (deployment_token, fencing_epoch, grant_signing_secret) \
+                 VALUES ($1, $2, 'synthetic') \
+                 ON CONFLICT (deployment_token) DO UPDATE SET fencing_epoch = $2",
+                &[&DEPLOYMENT, &epoch],
+            )
+            .await?;
+        self.rig
+            .pool
+            .rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
+        Ok(())
+    }
+
     pub(super) async fn start(&self, channel: &ChannelConfig) -> Result<()> {
         self.rig
             .activation
@@ -434,7 +455,6 @@ async fn a_deleted_target_with_no_eligible_seat_is_cleared_with_the_notice() -> 
 /// order: once the second is settled, the first has had its turn.
 #[tokio::test]
 async fn a_transition_from_a_lost_lease_writes_nothing_after_the_lease_returns() -> Result<()> {
-    const DEPLOYMENT: &str = "native-operator-fixture";
     let native = Native::new().await?;
     let stale = native.seat("active").await?;
     let current = native.seat("active").await?;
@@ -445,22 +465,15 @@ async fn a_transition_from_a_lost_lease_writes_nothing_after_the_lease_returns()
         )
         .await?;
     native.start(&channel).await?;
+    native.lease(1).await?;
     let client = native.rig.pool.get().await?;
-    client
-        .execute(
-            "INSERT INTO deployment_runtime \
-               (deployment_token, fencing_epoch, grant_signing_secret) \
-             VALUES ($1, 1, 'synthetic')",
-            &[&DEPLOYMENT],
-        )
-        .await?;
-    native.rig.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
     client
         .execute(
             "DELETE FROM sessions WHERE id = ANY($1)",
             &[&vec![stale, current]],
         )
         .await?;
+    drop(client);
 
     // The first transition's drain waits here until the lease has changed hands.
     let held = native
@@ -470,14 +483,7 @@ async fn a_transition_from_a_lost_lease_writes_nothing_after_the_lease_returns()
         .binding_lock(channel.id)
         .await;
     native.transition(stale, "deleted");
-    client
-        .execute(
-            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
-            &[&DEPLOYMENT],
-        )
-        .await?;
-    drop(client);
-    native.rig.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    native.lease(2).await?;
     drop(held);
     native.transition(current, "deleted");
 

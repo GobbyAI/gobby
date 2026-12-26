@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::native_actions::Native;
-use super::{deliver_telegram_update, telegram_channel};
+use super::{
+    WAIT, agent_menu_press, backend_pid, deliver_telegram_update, telegram_channel,
+    wait_until_blocks,
+};
 
 const NOT_AUTHORIZED: &str = "Agent controls require an authorized private chat.";
 
@@ -41,6 +44,13 @@ fn says(body: &Value, text: &str) -> bool {
         .is_some_and(|sent| sent.contains(text))
 }
 
+fn typed_update(chat: &Value, id: i64, text: &str) -> Value {
+    json!({
+        "update_id": id,
+        "message": {"message_id": id, "chat": chat, "from": {"id": 4200}, "text": text},
+    })
+}
+
 impl Native {
     /// A live top-level seat that runs the definition `name`.
     async fn named_seat(&self, name: &str) -> Result<Uuid> {
@@ -58,15 +68,18 @@ impl Native {
     }
 
     async fn typed(&self, channel: &ChannelConfig, id: i64, text: &str) -> Result<()> {
-        let update = json!({
-            "update_id": id,
-            "message": {
-                "message_id": id,
-                "chat": {"id": 4200, "type": "private"},
-                "from": {"id": 4200},
-                "text": text,
-            },
-        });
+        let chat = json!({"id": 4200, "type": "private"});
+        self.typed_in(channel, &chat, id, text).await
+    }
+
+    async fn typed_in(
+        &self,
+        channel: &ChannelConfig,
+        chat: &Value,
+        id: i64,
+        text: &str,
+    ) -> Result<()> {
+        let update = typed_update(chat, id, text);
         deliver_telegram_update(&self.rig, channel, &update).await?;
         let client = self.rig.pool.get().await?;
         let stored: i64 = client
@@ -83,6 +96,16 @@ impl Native {
 
     /// Presses the button `text` of `keyboard` on the menu that was sent last.
     async fn press(&self, channel: &ChannelConfig, keyboard: &Keyboard, text: &str) -> Result<()> {
+        let update = self.press_update(channel, keyboard, text).await?;
+        deliver_telegram_update(&self.rig, channel, &update).await
+    }
+
+    async fn press_update(
+        &self,
+        channel: &ChannelConfig,
+        keyboard: &Keyboard,
+        text: &str,
+    ) -> Result<Value> {
         let (_, data) = keyboard
             .iter()
             .flatten()
@@ -91,7 +114,7 @@ impl Native {
         let menu = self.menu_ids(channel).await?;
         let menu: i64 = menu.last().context("a stored menu")?.parse()?;
         let id = 20_000 + i64::try_from(self.loopback.requests.lock().unwrap().calls.len())?;
-        let update = json!({
+        Ok(json!({
             "update_id": id,
             "callback_query": {
                 "id": format!("press-{id}"),
@@ -99,8 +122,14 @@ impl Native {
                 "message": {"message_id": menu, "chat": {"id": 4200, "type": "private"}},
                 "data": data,
             },
-        });
-        deliver_telegram_update(&self.rig, channel, &update).await
+        }))
+    }
+
+    /// A page press on a menu that `issuer` sent, undelivered.
+    async fn page_press(&self, issuer: &ChannelConfig, page: Value) -> Result<Value> {
+        let payload = json!({"op": "page", "channel_id": issuer.id, "page": page});
+        let action = Some("agent_target");
+        agent_menu_press(&self.rig, issuer, &self.loopback, action, payload).await
     }
 
     /// The platform ids of the stored menus, oldest first.
@@ -315,6 +344,207 @@ async fn an_agent_attached_to_another_chat_is_not_taken() -> Result<()> {
     );
     let config = native.rig.config(&channel).await?;
     assert_eq!(config["telegram_agent_targets"], targets);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// The work is held at its first read of the sessions while the lease changes hands. The seat
+/// has only a topic target, which no poll reconciles, so nothing else waits for that read.
+#[tokio::test]
+async fn a_command_or_choice_from_a_lost_lease_does_nothing() -> Result<()> {
+    for lost in [false, true] {
+        let native = Native::new().await?;
+        let current = native.named_seat("alpha-seat").await?;
+        let lane = native.named_seat("lane-bravo").await?;
+        let targets = json!({"topic:4200:7": current});
+        let channel = native.saved_targets("menu-fence", targets.clone()).await?;
+        native.lease(1).await?;
+        native.start(&channel).await?;
+        let menu = native.opened(&channel).await?;
+
+        let command = typed_update(&json!({"id": 4200, "type": "private"}), 902, "/agent");
+        let choice = native.press_update(&channel, &menu, "Lane Bravo").await?;
+        for (epoch, update) in (2_i64..).zip([command, choice]) {
+            let mut locker = native.rig.pool.get().await?;
+            let holder = backend_pid(&locker).await?;
+            let tx = locker.transaction().await?;
+            tx.batch_execute("LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
+                .await?;
+            let handover = async {
+                wait_until_blocks(&native.rig, holder).await?;
+                if lost {
+                    native.lease(epoch).await?;
+                }
+                tx.commit().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let held = deliver_telegram_update(&native.rig, &channel, &update);
+            let (delivered, handed_over) =
+                tokio::time::timeout(WAIT, async { tokio::join!(held, handover) }).await?;
+            handed_over?;
+            // A refused batch may fail: Telegram then delivers it again.
+            if !lost {
+                delivered?;
+            }
+        }
+        native.rig.activation.runtime().stop().await;
+
+        let config = native.rig.config(&channel).await?;
+        if lost {
+            assert_eq!(native.sends().len(), 1, "{:?}", native.sends());
+            assert!(native.edits().is_empty(), "{:?}", native.edits());
+            assert_eq!(config["telegram_agent_targets"], targets);
+        } else {
+            assert_eq!(native.sends().len(), 3, "{:?}", native.sends());
+            assert_eq!(config["telegram_agent_targets"]["dm:4200"], json!(lane));
+        }
+        assert!(native.mailbox().await?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_gets_neither_menu_nor_labels() -> Result<()> {
+    let native = Native::new().await?;
+    let current = native.named_seat("alpha-seat").await?;
+    let mut channel = telegram_channel("menu-group", native.project);
+    channel.config_json.extend([
+        ("telegram_agent_targets".into(), json!({"dm:4200": current})),
+        ("groups".into(), json!({"-1004200": {}})),
+    ]);
+    native.rig.seed_channel(&channel).await?;
+    native.start(&channel).await?;
+    let group = json!({"id": -1_004_200, "type": "supergroup"});
+    native
+        .typed_in(&channel, &group, 901, "/agent@fixture_bot")
+        .await?;
+    let sent = native.sends();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(says(&sent[0], NOT_AUTHORIZED), "{}", sent[0]);
+    assert!(!says(&sent[0], "Alpha Seat"));
+    assert!(keyboard(&sent[0]).is_empty());
+    assert!(native.mailbox().await?.is_empty());
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// The sender, the project and the stored menu are checked for a page as for a choice.
+#[tokio::test]
+async fn a_page_press_without_the_menus_authority_lists_nothing() -> Result<()> {
+    let native = Native::new().await?;
+    let current = native.named_seat("alpha-seat").await?;
+    let named = native.saved_channel("menu-page-named", current).await?;
+    native.start(&named).await?;
+    let mut wildcard = telegram_channel("menu-page-wildcard", native.project);
+    wildcard
+        .config_json
+        .insert("allow_from".into(), json!(["*"]));
+    native.rig.seed_channel(&wildcard).await?;
+    native.start(&wildcard).await?;
+    let mut moved = named.clone();
+    let elsewhere = json!(native.rig.project().await?);
+    moved
+        .config_json
+        .insert("operator_project_id".into(), elsewhere);
+
+    for (case, channel, issuer, stored) in [
+        ("an unnamed sender", &wildcard, &wildcard, json!({})),
+        ("another project", &named, &moved, json!({})),
+        (
+            "another chat",
+            &named,
+            &named,
+            json!({"platform_destination": "4999"}),
+        ),
+        (
+            "another channel",
+            &named,
+            &named,
+            json!({"agent_channel_id": wildcard.id}),
+        ),
+    ] {
+        let update = native.page_press(issuer, json!(0)).await?;
+        let menu = update["callback_query"]["message"]["message_id"].to_string();
+        let changed = native
+            .rig
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE comms_messages SET metadata_json = metadata_json || $3 \
+                 WHERE channel_id = $1 AND platform_message_id = $2",
+                &[&channel.id, &menu, &stored],
+            )
+            .await?;
+        assert_eq!(changed, 1, "{case}: one stored menu");
+        let before = native.sends().len();
+        let target = native.target(channel).await?;
+        deliver_telegram_update(&native.rig, channel, &update).await?;
+        assert!(native.edits().is_empty(), "{case}: {:?}", native.edits());
+        for answer in native.sends().split_off(before) {
+            assert!(!says(&answer, "Alpha Seat"), "{case}: {answer}");
+            assert!(keyboard(&answer).is_empty(), "{case}: {answer}");
+        }
+        assert_eq!(native.target(channel).await?, target, "{case}");
+    }
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_odd_page_value_is_bounded_or_refused() -> Result<()> {
+    let native = Native::new().await?;
+    let mut seats = Vec::new();
+    for number in 10..26 {
+        seats.push(native.named_seat(&format!("seat-{number}")).await?);
+    }
+    let channel = native.saved_channel("menu-odd-pages", seats[0]).await?;
+    native.start(&channel).await?;
+    for (page, first) in [
+        (json!(-1), "✓ Seat 10"),
+        (json!(i64::MIN), "✓ Seat 10"),
+        (json!(99), "Seat 24"),
+        (json!(u64::MAX), "Seat 24"),
+    ] {
+        let update = native.page_press(&channel, page.clone()).await?;
+        deliver_telegram_update(&native.rig, &channel, &update).await?;
+        let edit = native.edits().pop().with_context(|| format!("{page}"))?;
+        assert_eq!(texts(&keyboard(&edit))[0][0], first, "{page}");
+    }
+    let edits = native.edits().len();
+    for page in [json!("1"), json!(1.5), json!(null), json!([1])] {
+        let update = native.page_press(&channel, page.clone()).await?;
+        deliver_telegram_update(&native.rig, &channel, &update).await?;
+        assert_eq!(native.edits().len(), edits, "{page}");
+        let sent = native.sends();
+        let answer = sent.last().context("an answer")?;
+        assert!(says(answer, "This agent choice is invalid."), "{answer}");
+    }
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Telegram renders the text as HTML, but a button's label as it is.
+#[tokio::test]
+async fn markup_in_a_name_is_shown_as_it_is() -> Result<()> {
+    let native = Native::new().await?;
+    let current = native.named_seat("<b>&*x*").await?;
+    let lane = native.named_seat("[z](https://e.test) `c` \\").await?;
+    let channel = native.saved_channel("menu-markup", current).await?;
+    native.start(&channel).await?;
+    let menu = native.opened(&channel).await?;
+    let shown = ["✓ <B>&*X*", "[Z](Https://E.Test) `C` \\"];
+    assert_eq!(texts(&menu), [shown]);
+    let sent = native.sends();
+    let text = "Active agent: &lt;B&gt;&amp;*X*\nChoose an agent:";
+    assert!(says(&sent[0], text), "{}", sent[0]);
+
+    native.press(&channel, &menu, shown[1]).await?;
+    assert_eq!(native.target(&channel).await?, json!(lane));
+    let sent = native.sends();
+    let answer = sent.last().context("an answer")?;
+    let text = "Active agent: [Z](Https://E.Test) `C` \\";
+    assert!(says(answer, text), "{answer}");
     native.rig.activation.runtime().stop().await;
     Ok(())
 }
