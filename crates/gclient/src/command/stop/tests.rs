@@ -1,11 +1,11 @@
-use std::io::ErrorKind;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::process::Command;
+use std::{fs, io::ErrorKind};
 
 use serde::Deserialize;
 
-use super::{run, OperatorContext};
+use super::{run, run_with_admission, OperatorContext};
 
 const SEAT_PROBE: &str = "GOBBY_TEST_STOP_SEAT_PROBE";
 
@@ -51,6 +51,38 @@ async fn unknown_option_replays_golden() -> anyhow::Result<()> {
     assert_eq!(actual.exit, golden.response.exit);
     assert_eq!(actual.stdout, golden.response.stdout);
     assert_eq!(actual.stderr, golden.response.stderr);
+    Ok(())
+}
+
+#[tokio::test]
+async fn goldens_replay() -> anyhow::Result<()> {
+    let golden: Golden = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/v3/cli_v1a_stop_not_running.json"
+    )))?;
+    let account_home = tempfile::tempdir()?;
+    let gobby_home = account_home.path().join(".gobby");
+    fs::create_dir(&gobby_home)?;
+    fs::write(gobby_home.join("bootstrap.yaml"), "{}\n")?;
+    let admission = || gobby_core::activation::refusal_for_test("stop", account_home.path());
+    assert_eq!(admission(), None);
+
+    let actual = run_with_admission(
+        &golden.invocation.argv[1..],
+        &context(&gobby_home, "http://127.0.0.1:0".into()),
+        admission,
+    )
+    .await;
+
+    assert_eq!(actual.exit, golden.response.exit);
+    assert_eq!(actual.stdout, golden.response.stdout);
+    // The source golden includes a diagnostic emitted by the Python test harness.
+    let expected_stderr = golden
+        .response
+        .stderr
+        .strip_suffix("stop_ui_server called during test - skipping\n")
+        .ok_or_else(|| anyhow::anyhow!("stop golden is missing its Python test diagnostic"))?;
+    assert_eq!(actual.stderr, expected_stderr);
     Ok(())
 }
 

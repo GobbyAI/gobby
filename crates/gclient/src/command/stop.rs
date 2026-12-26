@@ -7,6 +7,17 @@ use super::operator_dispatch::{not_ported, OperatorContext};
 #[path = "stop/tests.rs"]
 mod tests;
 
-pub async fn run(_arguments: &[String], _context: &OperatorContext) -> OperatorOutput {
+pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+    run_with_admission(arguments, context, || {
+        gobby_core::activation::refusal("stop", false)
+    })
+    .await
+}
+
+async fn run_with_admission(
+    _arguments: &[String],
+    _context: &OperatorContext,
+    _admission: impl FnOnce() -> Option<&'static str>,
+) -> OperatorOutput {
     not_ported("stop")
 }
