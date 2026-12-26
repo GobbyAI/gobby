@@ -48,9 +48,14 @@ impl Action {
     }
 }
 
+/// An interrupted restore can go on inside the container after the daemon's lock is free, so no
+/// production caller gets in yet. The activation commit removes this.
+const HELD: &str = "gdaemon postgres-backup is not active yet. Use Python's \
+                    `gobby postgres backup` or `gobby postgres restore`.";
+
 pub fn run(options: Options, caller: Caller) -> i32 {
     run_admitted(options, |operation| {
-        activation::refusal(operation, caller.agent_token_present())
+        activation::refusal(operation, caller.agent_token_present()).or(Some(HELD))
     })
 }
 

@@ -125,3 +125,69 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// The account's real credential decides which refusal an unmarked caller gets: the hold where it
+/// is readable, as for the operator, and admission's elsewhere.
+///
+/// Without the hold, each call would leave a trace and stop before it reaches a database: the
+/// restore at the failing docker, and the backup at the directory that is in use.
+#[test]
+fn the_production_entry_is_held() -> anyhow::Result<()> {
+    const HELD: &str = "Error: gdaemon postgres-backup is not active yet. Use Python's \
+                        `gobby postgres backup` or `gobby postgres restore`.\n";
+    let root = tempfile::tempdir()?;
+    let called = root.path().join("called");
+    let docker = root.path().join("docker");
+    fs::write(
+        &docker,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", called.display()),
+    )?;
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755))?;
+    let used = root.path().join("used");
+    fs::create_dir(&used)?;
+    fs::write(used.join("gobby.dump"), "a dump")?;
+    let used = used.to_str().expect("a UTF-8 path");
+    let actions: [&[&str]; 2] = [
+        &["backup", "--output", used],
+        &["restore", used, "--clean", "--allow-unverified"],
+    ];
+    let mut seen = Vec::new();
+    for action in actions {
+        let home = root.path().join(action[0]);
+        fs::create_dir(&home)?;
+        let bootstrap = home.join("bootstrap.yaml");
+        fs::write(
+            &bootstrap,
+            "files_home: /srv/files\n\
+             database_url: postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test\n",
+        )?;
+        fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o600))?;
+        let mut command = Command::cargo_bin("gdaemon")?;
+        for name in MARKERS {
+            command.env_remove(name);
+        }
+        let result = command
+            .arg("postgres-backup")
+            .args(action)
+            .env("PATH", root.path())
+            .env("GOBBY_HOME", &home)
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("GOBBY_TEST_ALLOW_DOCKER", "1")
+            .env_remove("GOBBY_HUB_REHEARSAL_PROFILE")
+            .timeout(Duration::from_secs(30))
+            .output()?;
+        let stderr = String::from_utf8(result.stderr)?;
+        assert_eq!(result.status.code(), Some(1), "{action:?}: {stderr}");
+        assert!(result.stdout.is_empty(), "{action:?}");
+        let refused = stderr == HELD || stderr.contains(UNPROVEN);
+        let files = fs::read_dir(&home)?.count();
+        seen.push((action[0], refused, files, called.exists(), stderr));
+    }
+    // Only the bootstrap file is in each home, so nothing claimed the daemon's lock there.
+    assert!(
+        seen.iter()
+            .all(|(_, refused, files, called, _)| *refused && *files == 1 && !called),
+        "action, refused, files in the home, docker called, stderr: {seen:#?}"
+    );
+    Ok(())
+}

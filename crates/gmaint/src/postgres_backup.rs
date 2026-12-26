@@ -253,7 +253,9 @@ impl PostgresBackup {
         }
 
         let incomplete = |text: String| {
-            format!("{text}. The target database is incomplete: run the restore again.")
+            format!(
+                "{text}. The target database is incomplete: run the restore again with --clean."
+            )
         };
         if options.clean {
             database

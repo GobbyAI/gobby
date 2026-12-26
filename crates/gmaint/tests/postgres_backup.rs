@@ -664,7 +664,9 @@ async fn only_plain_backup_files_are_read() {
 
 #[tokio::test]
 async fn a_failed_restore_says_that_the_database_is_incomplete() {
-    const INCOMPLETE: &str = "The target database is incomplete: run the restore again.";
+    // Without --clean, a second restore could add rows twice.
+    const INCOMPLETE: &str =
+        "The target database is incomplete: run the restore again with --clean.";
     // pg_restore prints rows in its errors, so its text stays out.
     let machine = Machine::with_steps(
         "cat > /dev/null",
