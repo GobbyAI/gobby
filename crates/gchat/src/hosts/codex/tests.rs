@@ -509,10 +509,30 @@ async fn cancellation_interrupts_the_accepted_turn_once() {
         tokio::time::timeout(LIMIT, turn).await.unwrap(),
         CallerTurnEnd::Interrupted,
     );
+    let interrupt_method = "\"method\":\"turn/interrupt\"";
+    tokio::time::timeout(LIMIT, async {
+        while !fixture.wire().contains(interrupt_method) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("provider must receive the interrupt");
+    assert!(
+        tokio::time::timeout(
+            LIMIT,
+            fixture
+                .runtime
+                .reset_caller_conversation(&Caller::BreakGlass, ID),
+        )
+        .await
+        .expect("reset must stop the provider")
+        .unwrap()
+    );
     let wire = fixture.wire();
+    assert!(wire.lines().any(|line| line == "stop"));
     let interrupts: Vec<_> = wire
         .lines()
-        .filter(|line| line.contains("\"method\":\"turn/interrupt\""))
+        .filter(|line| line.contains(interrupt_method))
         .collect();
     assert_eq!(interrupts.len(), 1);
     assert!(interrupts[0].contains("\"threadId\":\"thread-a\""));
