@@ -278,7 +278,7 @@ impl TextGenerationService {
         &self,
         request: TextGenerationRequest,
     ) -> Result<TextGenerationResult, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Text, None, Ok)
+        self.generate_with(&request, GenerationFormat::Text, None, None, Ok)
             .await
             .map_err(|failure| failure.error)
     }
@@ -288,6 +288,7 @@ impl TextGenerationService {
         request: &TextGenerationRequest,
         format: GenerationFormat,
         deadlines: Option<GenerationDeadlines>,
+        cancelled: Option<watch::Receiver<bool>>,
         finish: impl Fn(TextGenerationResult) -> Result<T, GenerationFailure>,
     ) -> Result<T, GenerationFailure> {
         if cancelled
@@ -380,9 +381,13 @@ impl TextGenerationService {
         request: TextGenerationRequest,
         deadlines: Option<GenerationDeadlines>,
     ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Json, deadlines, |result| {
-            parse_json_object(&result.text).map_err(Into::into)
-        })
+        self.generate_with(
+            &request,
+            GenerationFormat::Json,
+            deadlines,
+            None,
+            |result| parse_json_object(&result.text).map_err(Into::into),
+        )
         .await
         .map_err(|failure| failure.error)
     }
@@ -394,11 +399,26 @@ impl TextGenerationService {
         request: TextGenerationRequest,
         check: impl Fn(&Map<String, Value>) -> Result<(), String>,
     ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Json, None, |result| {
-            let object = parse_json_object(&result.text)?;
-            check(&object).map_err(|reason| schema_refusal(&reason))?;
-            Ok(object)
-        })
+        self.generate_checked(request, None, check).await
+    }
+
+    async fn generate_checked(
+        &self,
+        request: TextGenerationRequest,
+        cancelled: Option<watch::Receiver<bool>>,
+        check: impl Fn(&Map<String, Value>) -> Result<(), String>,
+    ) -> Result<Map<String, Value>, GenerationError> {
+        self.generate_with(
+            &request,
+            GenerationFormat::Json,
+            None,
+            cancelled,
+            |result| {
+                let object = parse_json_object(&result.text)?;
+                check(&object).map_err(|reason| schema_refusal(&reason))?;
+                Ok(object)
+            },
+        )
         .await
         .map_err(|failure| failure.error)
     }
@@ -420,7 +440,7 @@ impl TextGenerationService {
         request: TextGenerationRequest,
     ) -> Result<JsonGenerationOutcome, GenerationError> {
         match self
-            .generate_with(&request, GenerationFormat::Json, None, |result| {
+            .generate_with(&request, GenerationFormat::Json, None, None, |result| {
                 parse_json_outcome(&result.text)
             })
             .await
