@@ -11,7 +11,7 @@ use super::super::diagnostics::{redact, redacted_repr};
 use super::rpc::Shared;
 use super::{CodexClock, CodexNotification, CodexTurn, wait_for};
 
-const RUN_METHODS: [&str; 8] = [
+const RUN_METHODS: [&str; 11] = [
     "turn/started",
     "turn/completed",
     "turn/failed",
@@ -19,6 +19,9 @@ const RUN_METHODS: [&str; 8] = [
     "item/started",
     "item/completed",
     "item/agentMessage/delta",
+    "agent/messageDelta",
+    "response_item",
+    "event_msg",
     "rawResponse/completed",
 ];
 
