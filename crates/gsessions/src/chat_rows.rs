@@ -23,14 +23,31 @@ pub async fn read(
     tx.query_opt_as(&sql, &[&session, &project]).await
 }
 
-/// Acquire the session authority required for a turn's storage operation.
+/// Lock the current web-chat row for a turn's storage operation.
+/// The caller must also verify that the live session and turn still own the write.
 pub async fn lock_turn_row(
-    _tx: &Transaction<'_>,
-    _session: Uuid,
-    _project: Uuid,
-    _provider: &str,
+    tx: &Transaction<'_>,
+    session: Uuid,
+    project: Uuid,
+    provider: &str,
 ) -> Result<Option<SessionRow>, TransactionError> {
-    Ok(None)
+    tx.acquire_lock(&SessionVariableMutation {
+        session_id: session,
+    })
+    .await?;
+    let sql = format!(
+        "{SELECT_SESSIONS} WHERE s.id = $1 AND s.project_id = $2 \
+         AND s.session_type = 'web_chat' AND s.source = $3 FOR NO KEY UPDATE OF s"
+    );
+    let row: Option<SessionRow> = tx
+        .query_opt_as(&sql, &[&session, &project, &provider])
+        .await?;
+    Ok(row.filter(|row| {
+        matches!(
+            row.status.as_deref(),
+            Some("active" | "idle" | "awaiting_handoff")
+        )
+    }))
 }
 
 async fn locked_status(
