@@ -77,6 +77,8 @@ pub mod nodes;
 pub mod pane_detection;
 pub mod periodic;
 pub mod pipeline_host;
+#[cfg(unix)]
+mod plans_registry;
 pub mod provider_project_hooks;
 mod retention;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

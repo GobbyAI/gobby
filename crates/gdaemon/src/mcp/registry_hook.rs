@@ -224,6 +224,10 @@ fn production_families_with_broker(
     families.push(Box::new(super::in_process::memory::MemoryToolsFamily::new(
         &gobby_memory::MEMORY,
     )));
+    #[cfg(unix)]
+    families.push(Box::new(crate::plans_registry::PlansTools(Arc::clone(
+        &deps.pool,
+    ))));
     families
 }
 
