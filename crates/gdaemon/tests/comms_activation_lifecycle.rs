@@ -725,6 +725,112 @@ async fn verified_poll_keeps_the_selected_channel() {
 }
 
 #[tokio::test]
+async fn a_late_verified_poll_never_stores_under_the_reused_channel_name() -> Result<()> {
+    let database = crate::fixture_database::ready_database().context("isolated A8 hub")?;
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 4,
+            application_name: "gobby-gdaemon-comms-channel-reuse-test".into(),
+            acquire_timeout: Duration::from_secs(10),
+        },
+    )?);
+    let home = tempfile::tempdir()?;
+    let files = home.path().join("files");
+    make_files_home(&files)?;
+    let original = channel(Uuid::new_v4(), CHANNEL);
+    let replacement = channel(Uuid::new_v4(), CHANNEL);
+    let insert = "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json) \
+                  VALUES ($1, $2, $3, true, '{}'::jsonb)";
+    let db = pool.get().await?;
+    db.execute(insert, &[&original.id, &original.channel_type, &CHANNEL])
+        .await?;
+
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let adapter = |id, message_id: &str| {
+        Arc::new(ProbeAdapter::new(
+            id,
+            &events,
+            PollResponse::Delivery {
+                release: Notify::new(),
+                messages: Mutex::new(vec![InboundMessage {
+                    platform_message_id: Some(message_id.into()),
+                    ..envelope()
+                }]),
+            },
+        ))
+    };
+    let old_adapter = adapter(original.id, "late-original");
+    let new_adapter = adapter(replacement.id, "fresh-replacement");
+    let factory = QueueFactory(Mutex::new(VecDeque::from([
+        old_adapter.clone() as Arc<dyn ChannelAdapter>,
+        new_adapter.clone() as Arc<dyn ChannelAdapter>,
+    ])));
+    let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let activation = CommsActivation::compose(
+        true,
+        &files,
+        config,
+        NativeCommsInputs {
+            machine_id: Uuid::new_v4(),
+            secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
+            pool: pool.clone(),
+            adapters: Arc::new(factory),
+            actions: ChannelLookup::new(original.clone()),
+        },
+    )
+    .map_err(|error| anyhow::anyhow!(error))?
+    .context("native communications owner")?;
+    activation.runtime().activate(&original).await?;
+    assert_eq!(next(&mut observed).await, Event::Connect(original.id));
+    assert_eq!(next(&mut observed).await, Event::Poll(original.id));
+
+    let updated = db
+        .execute(
+            "UPDATE comms_channels SET name = $1 WHERE id = $2",
+            &[&"renamed-activation-test", &original.id],
+        )
+        .await?;
+    assert_eq!(updated, 1);
+    db.execute(
+        insert,
+        &[&replacement.id, &replacement.channel_type, &CHANNEL],
+    )
+    .await?;
+    old_adapter.release_delivery();
+    let following = timeout(Duration::from_secs(10), observed.recv())
+        .await?
+        .context("the old poll attempted the verified delivery and retried")?;
+    assert_eq!(
+        following,
+        Event::Poll(original.id),
+        "no stale acknowledgement"
+    );
+
+    activation.runtime().activate(&replacement).await?;
+    assert_eq!(next(&mut observed).await, Event::Connect(replacement.id));
+    assert_eq!(next(&mut observed).await, Event::Disconnect(original.id));
+    assert_eq!(next(&mut observed).await, Event::Poll(replacement.id));
+    new_adapter.release_delivery();
+    assert_eq!(
+        next(&mut observed).await,
+        Event::Acknowledge(replacement.id)
+    );
+    activation.runtime().stop().await;
+
+    let rows = db
+        .query(
+            "SELECT channel_id, platform_message_id FROM comms_messages \
+             WHERE channel_id IN ($1, $2)",
+            &[&original.id, &replacement.id],
+        )
+        .await?;
+    let stored: Vec<(Uuid, String)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+    assert_eq!(stored, vec![(replacement.id, "fresh-replacement".into())]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_owner_requires_the_configured_root() -> Result<(), SinkError> {
     let home = tempfile::tempdir()?;
     let root = home.path().join("configured-attachment-root");

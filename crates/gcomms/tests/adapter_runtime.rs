@@ -456,6 +456,45 @@ async fn late_deactivation_of_a_deleted_channel_preserves_the_replacement_poll()
     Ok(())
 }
 
+#[tokio::test]
+async fn late_deactivation_does_not_cancel_a_replacement_channels_retry() -> Result<()> {
+    let h = Harness::open(
+        slow(),
+        vec![
+            fail(AdapterError::Transient("original offline".into())),
+            fail(AdapterError::Transient("replacement offline".into())),
+        ],
+    )
+    .await?
+    .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let original = h.channel("alerts", FAKE, Some(true)).await?;
+    assert!(!h.runtime.activate_or_retry(&original).await);
+    assert_eq!(h.runtime.retry_status("alerts")["retry_pending"], true);
+
+    let updated =
+        h.db.client
+            .execute(
+                "UPDATE comms_channels SET name = $1 WHERE id = $2",
+                &[&"renamed", &original.id],
+            )
+            .await?;
+    assert_eq!(updated, 1);
+    let replacement = h.channel("alerts", FAKE, Some(true)).await?;
+    assert!(!h.runtime.activate_or_retry(&replacement).await);
+    let connects = h.ledger.connects();
+    h.runtime.deactivate("alerts", Some(&original)).await;
+    let replacement_retry = h.runtime.retry_status("alerts");
+    h.runtime.deactivate("alerts", Some(&replacement)).await;
+    let stopped_retry = h.runtime.retry_status("alerts");
+    h.runtime.stop().await;
+
+    assert_eq!(connects, 2, "the replacement got its own first attempt");
+    assert_eq!(replacement_retry["retry_pending"], true);
+    assert_eq!(replacement_retry["retry_attempts"], 1);
+    assert_eq!(stopped_retry["retry_pending"], false);
+    Ok(())
+}
+
 /// A permanent failure records a redacted init error bounded to 512 characters, shuts the
 /// adapter down, and schedules no retry.
 #[tokio::test]
