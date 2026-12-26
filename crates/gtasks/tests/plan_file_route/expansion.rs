@@ -1,5 +1,6 @@
 use super::*;
 use gobby_core::write_fence::WriteFence;
+use gobby_tasks::mcp::expansion_candidate_fragments;
 
 const TOKEN: &str = "expansion-store-test";
 const TOOLS: [&str; 4] = [
@@ -38,7 +39,7 @@ const CASES: [(&str, &str, &str); 12] = [
     expansion_case!("catalog_plans_mcp_check_expansion_qa_result_missing"),
 ];
 
-fn database(test: impl AsyncFnOnce(Client, Arc<Pool>, String) -> Result<()>) -> Result<()> {
+fn database(test: impl AsyncFnOnce(Client, Arc<Pool>) -> Result<()>) -> Result<()> {
     gobby_test_support::hub_guard::database_url_for_tests()
         .context("isolated DATABASE_URL required")?;
     with_database_url(async move |client, url| {
@@ -60,8 +61,12 @@ fn database(test: impl AsyncFnOnce(Client, Arc<Pool>, String) -> Result<()>) -> 
             )?
             .with_fence(WriteFence::new(TOKEN, 1)),
         );
-        test(client, pool, url).await
+        test(client, pool).await
     })
+}
+
+fn expansion_registry(pool: Arc<Pool>) -> Result<ToolRegistry> {
+    Ok(ToolRegistry::new(compose(expansion_candidate_fragments(pool)))?)
 }
 
 async fn seed_case<'a>(client: &Client, name: &str, sql: &'a str) -> Result<&'a str> {
@@ -96,7 +101,7 @@ fn expansion_tools_are_dormant_and_listed_in_the_candidate() -> Result<()> {
     let mut production = read_fragments(Arc::clone(&pool));
     production.extend(write_fragments(Arc::clone(&pool)));
     let production = ToolRegistry::new(compose(production))?;
-    let candidate = registry(pool, connector(UNREACHABLE))?;
+    let candidate = expansion_registry(pool)?;
     for tool in TOOLS {
         assert!(production.tool(OPS, tool).is_none(), "{tool} is dormant");
         assert!(candidate.tool(OPS, tool).is_some(), "{tool} missing");
@@ -106,8 +111,8 @@ fn expansion_tools_are_dormant_and_listed_in_the_candidate() -> Result<()> {
 
 #[test]
 fn expansion_replays_all_recorded_read_and_qa_cases() -> Result<()> {
-    database(async |client, pool, url| {
-        let registry = registry(pool, connector(&url))?;
+    database(async |client, pool| {
+        let registry = expansion_registry(pool)?;
         let mut missing = Vec::new();
         for (name, recording, sql) in CASES {
             let case = parsed(recording);
@@ -165,14 +170,14 @@ fn expansion_replays_all_recorded_read_and_qa_cases() -> Result<()> {
 
 #[test]
 fn expansion_qa_write_refuses_superseded_and_revoked_leases() -> Result<()> {
-    database(async |client, pool, url| {
+    database(async |client, pool| {
         let (name, recording, sql) = CASES[8];
         let case = parsed(recording);
         let project = seed_case(&client, name, sql).await?;
         let args = case["invocation"]["arguments"].clone();
         let run_id = args["run_id"].as_str().context("QA run id")?;
         let before = stored_qa(&client, run_id).await?.context("seeded run")?;
-        let registry = registry(Arc::clone(&pool), connector(&url))?;
+        let registry = expansion_registry(Arc::clone(&pool))?;
         let tool = "save_expansion_qa_result";
         assert!(
             registry.tool(OPS, tool).is_some(),

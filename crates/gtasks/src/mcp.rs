@@ -484,6 +484,11 @@ pub fn plan_file_candidate_fragments(
     vec![ops_plan::fragment(pool, current_machine, connect, config)]
 }
 
+/// Dormant expansion-run tools for explicit candidate composition.
+pub fn expansion_candidate_fragments(_pool: Arc<Pool>) -> Vec<Fragment> {
+    Vec::new()
+}
+
 /// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production
 /// registry until activation.
 pub fn landing_freeze_candidate_fragments(
