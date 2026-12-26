@@ -227,7 +227,8 @@ async fn no_try_follows_a_successor() -> Result<()> {
 }
 
 /// The daemon learns between two tries that its lease is gone. The database would still accept
-/// the write, so only the check before each try keeps the run open for recovery.
+/// the write, so the check before each try and the stop from `track` keep the run open for
+/// recovery.
 #[tokio::test]
 async fn no_try_follows_an_inactive_lease() -> Result<()> {
     let mut fixture = Fixture::open().await?;
