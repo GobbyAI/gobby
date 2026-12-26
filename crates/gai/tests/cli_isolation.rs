@@ -378,13 +378,14 @@ async fn cli_argv_and_environment_match_python_with_native_claude_hook_guard() {
     );
     // The SDK environment (SubprocessCLITransport.connect): inherited minus CLAUDECODE, plus
     // its entrypoint, the textgen env (claude_sdk.py:50), its version and PWD. Python leaves
-    // the agent token and an inherited endpoint credential in place here; the port removes both
-    // from every child (plan, trust boundaries: scoped credentials never leak to a child).
+    // the agent token, an inherited endpoint credential and the database addresses in place here;
+    // the port removes them from every child (plan, trust boundaries: scoped credentials never
+    // leak to a child).
     // Native Claude also disables Gobby hooks when the headless settings file is absent.
     assert!(
         child_env(&record)
             == with(
-                parent_env(),
+                with(parent_env(), &[], &STRIPPED),
                 &[
                     ("GOBBY_HOOKS_DISABLED", "1"),
                     ("CLAUDE_CODE_ENTRYPOINT", "sdk-py"),
@@ -392,7 +393,7 @@ async fn cli_argv_and_environment_match_python_with_native_claude_hook_guard() {
                     ("CLAUDE_AGENT_SDK_VERSION", SDK_VERSION),
                     ("PWD", claude_cwd.as_str()),
                 ],
-                &["CLAUDECODE", AGENT_TOKEN, ENDPOINT_KEY],
+                &["CLAUDECODE"],
             ),
         "claude environment"
     );

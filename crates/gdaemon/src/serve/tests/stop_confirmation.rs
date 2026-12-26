@@ -14,7 +14,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{
-    ConfigEpoch, ConfigEpochPublisher, ContextParts, Extensions, FamilyContext, config_channel,
+    ConfigEpoch, ConfigEpochPublisher, ConfigEpochSource, ContextParts, Extensions, FamilyContext,
+    config_channel,
 };
 use gobby_core::grant::deployment_token;
 use gobby_core::hook_ledger::EpochScope;
@@ -373,6 +374,8 @@ struct Fixture {
     log: PathBuf,
     /// Connections that the `keyed` and `open` endpoints received.
     connections: Arc<AtomicUsize>,
+    /// Publishes the AI settings. Without it the service refuses every endpoint.
+    _source: Arc<dyn ConfigEpochSource>,
     _door: HookDoor,
     _home: tempfile::TempDir,
 }
@@ -479,6 +482,7 @@ impl Fixture {
             calls,
             log,
             connections,
+            _source: source,
             _door: door,
             _home: directory,
         })
