@@ -8,9 +8,9 @@
 //! instead of the daemon's clock, so a skewed daemon clock cannot shift the cooloff.
 
 use gobby_core::postgres::connect_readwrite_without_grant;
-use postgres::{Client, Row};
+use postgres::{Client, GenericClient, Row, Transaction};
 
-use crate::db::id_param;
+use crate::db::{self, IndexLease, id_param};
 use crate::models::IndexedFile;
 
 /// Python's `SYNC_FAILURE_COOLOFF_SECONDS`: a stamped attempt is pending again after this.
@@ -212,14 +212,14 @@ pub fn get_file(
 }
 
 /// Runs an `UPDATE` keyed by one version id; `true` when it touched a row.
-fn update_version(conn: &mut Client, sql: &str, file_id: &str) -> anyhow::Result<bool> {
+fn update_version(conn: &mut impl GenericClient, sql: &str, file_id: &str) -> anyhow::Result<bool> {
     let id = id_param(file_id)?;
     Ok(conn.execute(sql, &[&id])? > 0)
 }
 
 /// Stamps a vector attempt and clears the synced flag; `false` when no row has the id
 /// (files.py:303-313).
-pub fn mark_vector_attempted(conn: &mut Client, file_id: &str) -> anyhow::Result<bool> {
+pub fn mark_vector_attempted(conn: &mut impl GenericClient, file_id: &str) -> anyhow::Result<bool> {
     update_version(
         conn,
         "UPDATE code_indexed_files
@@ -230,7 +230,7 @@ pub fn mark_vector_attempted(conn: &mut Client, file_id: &str) -> anyhow::Result
 }
 
 /// Stamps a graph attempt and clears the synced flag (files.py:327-337).
-pub fn mark_graph_attempted(conn: &mut Client, file_id: &str) -> anyhow::Result<bool> {
+pub fn mark_graph_attempted(conn: &mut impl GenericClient, file_id: &str) -> anyhow::Result<bool> {
     update_version(
         conn,
         "UPDATE code_indexed_files
@@ -241,7 +241,7 @@ pub fn mark_graph_attempted(conn: &mut Client, file_id: &str) -> anyhow::Result<
 }
 
 /// Clears the vector attempt stamp of a still-unsynced version (files.py:339-348).
-pub fn requeue_vector(conn: &mut Client, file_id: &str) -> anyhow::Result<bool> {
+pub fn requeue_vector(conn: &mut impl GenericClient, file_id: &str) -> anyhow::Result<bool> {
     update_version(
         conn,
         "UPDATE code_indexed_files
@@ -252,7 +252,7 @@ pub fn requeue_vector(conn: &mut Client, file_id: &str) -> anyhow::Result<bool> 
 }
 
 /// Clears the graph attempt stamp of a still-unsynced version (files.py:350-359).
-pub fn requeue_graph(conn: &mut Client, file_id: &str) -> anyhow::Result<bool> {
+pub fn requeue_graph(conn: &mut impl GenericClient, file_id: &str) -> anyhow::Result<bool> {
     update_version(
         conn,
         "UPDATE code_indexed_files
@@ -266,7 +266,11 @@ pub fn requeue_graph(conn: &mut Client, file_id: &str) -> anyhow::Result<bool> {
 /// Python also compares the content hash; the id is `uuid5(project:path:hash)`
 /// (`IndexedFile::make_id`) and the upsert never rewrites the hash under a kept id, so the id
 /// carries that check.
-pub fn mark_graph_synced(conn: &mut Client, file_id: &str, language: &str) -> anyhow::Result<bool> {
+pub fn mark_graph_synced(
+    conn: &mut impl GenericClient,
+    file_id: &str,
+    language: &str,
+) -> anyhow::Result<bool> {
     let id = id_param(file_id)?;
     let updated = conn.execute(
         "UPDATE code_indexed_files
@@ -279,7 +283,11 @@ pub fn mark_graph_synced(conn: &mut Client, file_id: &str, language: &str) -> an
 
 /// Drops the machine's selector for one project whose root is gone, keeping shared content;
 /// returns the rows removed (projects.py:123-144, cleanup.py:33-57).
-pub fn purge_project(conn: &mut Client, machine_id: &str, project_id: &str) -> anyhow::Result<u64> {
+pub fn purge_project(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    project_id: &str,
+) -> anyhow::Result<u64> {
     let (machine, project) = (id_param(machine_id)?, id_param(project_id)?);
     Ok(conn.execute(
         "DELETE FROM code_indexed_project_states WHERE machine_id = $1 AND project_id = $2",
@@ -298,6 +306,7 @@ pub enum HubError {
 /// A failed statement drops the connection, so the next call reconnects. It has no `Debug`
 /// or `Display`, so the database URL, which carries credentials, never reaches a log.
 pub struct SyncHub {
+    lease: Option<IndexLease>,
     database_url: String,
     machine_id: String,
     conn: std::sync::Mutex<Option<Client>>,
@@ -306,6 +315,7 @@ pub struct SyncHub {
 impl SyncHub {
     pub fn new(database_url: impl Into<String>, machine_id: impl Into<String>) -> Self {
         Self {
+            lease: None,
             database_url: database_url.into(),
             machine_id: machine_id.into(),
             conn: std::sync::Mutex::new(None),
@@ -316,9 +326,38 @@ impl SyncHub {
         &self.machine_id
     }
 
+    pub fn with_lease(mut self, lease: IndexLease) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
+    /// A projection can start only after admission. Its I/O runs outside the
+    /// transaction and any subsequent mark gets a fresh fence check.
+    pub fn admit(&self) -> Result<(), HubError> {
+        if let Some(lease) = &self.lease {
+            self.read(|conn, _| lease.admit(conn))?;
+        }
+        Ok(())
+    }
+
+    pub fn with<T>(
+        &self,
+        statement: impl FnOnce(&mut Transaction<'_>, &str) -> anyhow::Result<T>,
+    ) -> Result<T, HubError> {
+        self.read(|conn, machine| {
+            let mut tx = db::transaction(conn, self.lease.as_ref())?;
+            let value = statement(&mut tx, machine)?;
+            if let Some(lease) = &self.lease {
+                lease.check()?;
+            }
+            tx.commit()?;
+            Ok(value)
+        })
+    }
+
     /// Runs `statement` on the shared connection, opening it first when there is none.
     /// Any failed statement drops the connection, so the next call opens a fresh one.
-    pub fn with<T>(
+    pub fn read<T>(
         &self,
         statement: impl FnOnce(&mut Client, &str) -> anyhow::Result<T>,
     ) -> Result<T, HubError> {

@@ -2,6 +2,7 @@
 
 mod fixtures;
 mod keyboard_edit;
+mod recorded_sends;
 mod review_regressions;
 mod session_lookup;
 

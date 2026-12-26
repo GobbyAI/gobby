@@ -239,12 +239,8 @@ async fn schedule(
         match port.request(request).await {
             Ok(delivered) => return Some(delivered.reply),
             Err(PortError::Busy) => tokio::time::sleep(backoff.next_wait()).await,
-            Err(error) => {
-                tracing::warn!(
-                    generation,
-                    ?error,
-                    "periodic.schedule failed; no group starts"
-                );
+            Err(_) => {
+                tracing::warn!(generation, "periodic.schedule failed; no group starts");
                 return None;
             }
         }

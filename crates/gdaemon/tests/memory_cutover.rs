@@ -509,8 +509,11 @@ mod cutover {
     struct LiveCapability;
 
     impl CapabilityLiveness for LiveCapability {
-        fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-            Box::pin(async { true })
+        fn try_is_live<'a>(
+            &'a self,
+            _claims: &'a AgentClaims,
+        ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+            Box::pin(async { Ok(true) })
         }
     }
 

@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::parser::{ParserContext, byte_lines, dump_json, message, read_tail, text};
+use super::parser::{ParserContext, byte_lines, message, read_tail, text};
 use super::protocol::{ParseEvent, ParsedToolEvent, TranscriptRecord};
 
 pub fn read_current_user_prompt(reader: &mut (impl Read + Seek)) -> Option<String> {
@@ -117,14 +117,7 @@ impl Parser {
                         .to_owned()
                 };
                 let label = format!("{}/{}", label(source), label(kind));
-                let session = context
-                    .session_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or("unknown");
-                // The record can hold anything a user typed: log its type name and size only.
-                let size = dump_json(&Value::Object(raw.clone()), gobby_core::json::PYTHON).len();
-                tracing::info!(target: "gobby.parser_error.agy", "[{timestamp}] line:{index} session:{session} — Unknown block type: {label} ({size} bytes)");
+                tracing::info!(target: "gobby.parser_error.agy", "{}", context.unknown_block_diagnostic(index, &label, raw));
                 event.records.push(TranscriptRecord::Message(message(
                     index,
                     "system",

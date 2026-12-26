@@ -8,6 +8,7 @@
 //!
 //! - A pass that cannot read its runs fails the step with a fixed text, so the rest of the
 //!   monitor pass is skipped, as Python's raised sweep skips it. No op is called.
+//! - A pass that lost its lease fails the step and calls no op (#27285).
 //! - A failed or unanswered op is logged by its code only. The pass's own result stands.
 //! - With no worker ops the pass still runs, and the missing op is logged.
 //! - A run whose check failed is logged with its run id and the kind of failure only.
@@ -24,7 +25,7 @@ use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_agents::unhealthy::process::SystemProcesses;
 use gobby_agents::unhealthy::{Sweep, SweepPass, UnhealthyPorts, UnhealthySweep};
 use gobby_core::machine::read_machine_id_from_home;
-use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::{SpawnOwners, Uncertain};
 use serde_json::{Value, json};
@@ -33,6 +34,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::natives::NativeContext;
+use super::run_lease::{self, RunLease};
 use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
@@ -81,8 +83,7 @@ pub(crate) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep
     let pool = family
         .serve_pool()
         .ok_or_else(|| refused("the shared serve pool"))?;
-    let capture = pool
-        .capture_fence_for(fence)
+    let lease = RunLease::new(pool, fence)
         .ok_or_else(|| refused("the serve pool armed with the lease fence"))?;
     let host = family
         .extension::<SweepHost>()
@@ -98,8 +99,7 @@ pub(crate) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep
     )
     .map(Arc::new);
     Ok(Arc::new(SweepStep {
-        pool,
-        capture,
+        lease,
         host,
         machine_id,
         ops,
@@ -111,8 +111,7 @@ pub(crate) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep
 /// The bound step. Its [`UnhealthySweep`] carries what one pass remembers for the next, so a
 /// run is one pass at a time.
 struct SweepStep {
-    pool: Arc<Pool>,
-    capture: FenceCapture,
+    lease: RunLease,
     host: Arc<SweepHost>,
     machine_id: Uuid,
     ops: Option<Arc<WorkerOps<WorkerLink>>>,
@@ -122,21 +121,21 @@ struct SweepStep {
 
 impl NativeStep for SweepStep {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
-        let pool = Arc::clone(&self.pool);
-        let capture = self.capture.clone();
+        let lease = self.lease.clone();
         let host = Arc::clone(&self.host);
         let machine_id = self.machine_id;
         let ops = self.ops.clone();
         let owners = self.owners.clone();
         let sweep = Arc::clone(&self.sweep);
-        Box::pin(capture.scope(async move {
+        Box::pin(self.lease.clone().run(async move {
             let mut sweep = sweep.lock().await;
             let pass = async {
-                let terminals = active_terminals(&pool, machine_id).await?;
+                let pool = lease.pool();
+                let terminals = active_terminals(pool, machine_id).await?;
                 let held = held_terminals(owners.as_deref(), &terminals).await;
-                sweep
+                let swept = sweep
                     .pass(&Sweep {
-                        pool: &pool,
+                        pool,
                         sessions: host.sessions.clone(),
                         machine_id,
                         ports: host.ports.as_ref(),
@@ -144,7 +143,13 @@ impl NativeStep for SweepStep {
                         held_terminals: &held,
                         checked_terminals: &terminals,
                     })
-                    .await
+                    .await?;
+                // The pass ends with this check and awaits nothing after it, so nothing comes
+                // between it and the op `monitor_pass` then calls.
+                match lease.capture() {
+                    Ok(_) => Ok(swept),
+                    Err(stale) => Err(RunReadError::Transaction(TransactionError::Stale(stale))),
+                }
             };
             monitor_pass(pass, ops.as_deref()).await
         }))
@@ -248,14 +253,20 @@ pub(crate) async fn monitor_pass<C>(
 where
     C: WorkerChannel + Send + 'static,
 {
-    let Ok(pass) = pass.await else {
-        tracing::warn!(target: TARGET, "{PASS_FAILED}");
-        return NativeOutcome {
-            ok: false,
-            error: Some(PASS_FAILED.to_owned()),
-            next_delay: None,
-            count: None,
-        };
+    let pass = match pass.await {
+        // The op ends runs of its own, so a pass that lost its lease must not call it.
+        Ok(_) if FenceCapture::current_refused() => return run_lease::lost(),
+        Err(RunReadError::Transaction(TransactionError::Stale(_))) => return run_lease::lost(),
+        Ok(pass) => pass,
+        Err(_) => {
+            tracing::warn!(target: TARGET, "{PASS_FAILED}");
+            return NativeOutcome {
+                ok: false,
+                error: Some(PASS_FAILED.to_owned()),
+                next_delay: None,
+                count: None,
+            };
+        }
     };
     for (run_id, kind) in &pass.failed {
         tracing::warn!(

@@ -298,7 +298,7 @@ fn respond_dialog(prompt_lines: usize, options: &[&str]) -> Dialog {
             .collect::<Vec<_>>()
             .join("\n"),
         options: options.iter().map(|option| option.to_string()).collect(),
-        selected: 0,
+        selected: Some(0),
         text: String::new(),
     }
 }

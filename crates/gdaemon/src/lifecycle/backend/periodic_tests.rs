@@ -15,6 +15,8 @@ mod code_index_registration;
 mod cron_ownership;
 #[path = "periodic_tests/dream_retention.rs"]
 mod dream_retention;
+#[path = "periodic_tests/memory_background.rs"]
+mod memory_background;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]
@@ -1828,6 +1830,9 @@ mod construct;
 
 #[path = "periodic_tests/prune_startup_marks.rs"]
 mod prune_startup_marks;
+
+#[path = "periodic_tests/run_lease.rs"]
+mod run_lease;
 
 // The daemon's own lease, read from the bootstrap file under its home.
 

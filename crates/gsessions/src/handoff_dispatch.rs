@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::{
     domain_error::DomainError,
     postgres_pool::{Pool, Transaction, TransactionError},
-    session_variables::SessionVariableError,
+    session_variables::{SessionVariableError, SessionVariableMutation},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -648,46 +648,53 @@ pub async fn settle_confirmed_compact(
     pool: &Pool,
     claim: &DeliveryClaim,
 ) -> Result<(), DomainError> {
-    pool.transaction(None, async |tx| -> Result<_, SessionVariableError> {
-        let session = tx
-            .query_opt(
-                "SELECT source FROM sessions WHERE id = $1 FOR UPDATE",
-                &[&claim.session_id],
-            )
-            .await?;
-        let Some(session) = session else {
-            return Ok(());
-        };
-        let Some(mut variables) = lock_variables(tx, claim.session_id).await? else {
-            return Ok(());
-        };
-        if !variables
-            .get(PENDING)
-            .is_some_and(|marker| claim.owns(marker))
-        {
-            return Ok(());
-        }
-        let confirmed = tx
-            .query_opt(
-                "SELECT 1 FROM session_handoff_deliveries
+    // Ledger writers take the variable lock and then the row, so this takes both in that order.
+    let variable_lock = SessionVariableMutation {
+        session_id: claim.session_id,
+    };
+    pool.transaction(
+        Some(&variable_lock),
+        async |tx| -> Result<_, SessionVariableError> {
+            let session = tx
+                .query_opt(
+                    "SELECT source FROM sessions WHERE id = $1 FOR UPDATE",
+                    &[&claim.session_id],
+                )
+                .await?;
+            let Some(session) = session else {
+                return Ok(());
+            };
+            let Some(mut variables) = lock_variables(tx, claim.session_id).await? else {
+                return Ok(());
+            };
+            if !variables
+                .get(PENDING)
+                .is_some_and(|marker| claim.owns(marker))
+            {
+                return Ok(());
+            }
+            let confirmed = tx
+                .query_opt(
+                    "SELECT 1 FROM session_handoff_deliveries
              WHERE handoff_id = $1 AND attempt_id = $2 AND boundary_kind = 'compact'",
-                &[&claim.handoff_id, &claim.attempt_id],
-            )
-            .await?;
-        if confirmed.is_none() {
-            return Ok(());
-        }
-        if variables
-            .remove(TURN_END)
-            .is_some_and(|flag| !flag.is_null())
-        {
-            store_variables(tx, claim.session_id, variables).await?;
-        }
-        if session.get::<_, String>(0) == "grok" {
-            clear_queued_context_locked(tx, claim.session_id).await?;
-        }
-        Ok(())
-    })
+                    &[&claim.handoff_id, &claim.attempt_id],
+                )
+                .await?;
+            if confirmed.is_none() {
+                return Ok(());
+            }
+            if variables
+                .remove(TURN_END)
+                .is_some_and(|flag| !flag.is_null())
+            {
+                store_variables(tx, claim.session_id, variables).await?;
+            }
+            if session.get::<_, String>(0) == "grok" {
+                clear_queued_context_locked(tx, claim.session_id).await?;
+            }
+            Ok(())
+        },
+    )
     .await
     .map_err(DomainError::internal)
 }

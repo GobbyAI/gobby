@@ -299,6 +299,7 @@ fn policy(
         "claude" => Ok((
             REMOVE_CLAUDE,
             ProviderEnvironment::from([
+                hooks_off,
                 pair("CLAUDE_CODE_ENTRYPOINT", OsStr::new("sdk-py")),
                 pair("CLAUDE_CODE_DISABLE_AUTO_MEMORY", OsStr::new("1")),
                 pair("CLAUDE_AGENT_SDK_VERSION", OsStr::new(SDK_VERSION)),
@@ -494,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn environments_match_python() {
+    fn environments_match_python_with_native_claude_hook_guard() {
         let snapshot = ProviderEnvironment::from([
             ("GOBBY_AGENT_API_TOKEN".into(), "synthetic".into()),
             ("CLAUDECODE".into(), "1".into()),
@@ -517,6 +518,7 @@ mod tests {
         }
         let claude = ProviderEnvironment::from([
             ("KEEP".into(), "kept".into()),
+            ("GOBBY_HOOKS_DISABLED".into(), "1".into()),
             ("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-py".into()),
             ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()),
             ("CLAUDE_AGENT_SDK_VERSION".into(), "0.2.144".into()),

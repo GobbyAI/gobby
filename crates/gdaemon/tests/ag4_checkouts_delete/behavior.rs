@@ -64,7 +64,7 @@ pub(super) struct Fixture {
     pub source: PathBuf,
     pub checkout: PathBuf,
     _home: TempDir,
-    _database: RunDatabase,
+    pub(super) _database: RunDatabase,
     pub kind: Kind,
 }
 
@@ -314,6 +314,20 @@ impl Fixture {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn stale_lease_refuses_delete_reservation() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let before = fixture.row_status().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    rotate(&owner).await?;
+    let (status, reply) = fixture.http_delete().await?;
+    assert_eq!(fixture.row_status().await?, before, "{reply}");
+    assert!(fixture.checkout.exists());
+    assert!(status >= 400, "{reply}");
+    Ok(())
 }
 
 async fn assert_http_delete(kind: Kind, shard: &str) -> Result<()> {

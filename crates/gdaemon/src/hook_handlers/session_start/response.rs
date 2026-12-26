@@ -216,8 +216,8 @@ pub async fn handle_session_start(
 }
 
 fn log_effect(step: &'static str, result: Result<(), HandlerError>) {
-    if let Err(error) = result {
-        tracing::warn!(step, ?error, "SessionStart effect failed");
+    if result.is_err() {
+        tracing::warn!(step, "SessionStart effect failed");
     }
 }
 

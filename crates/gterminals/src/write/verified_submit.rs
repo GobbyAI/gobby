@@ -1,14 +1,15 @@
 //! Dormant verified text submission through the terminal write coordinator.
 
-use std::{sync::Arc, time::Duration};
+use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 
 use super::{
-    BoxFuture, Coordinator, Delivery, Kind, Origin, Refusal, Runtime, Stage, Step, Terminal,
-    UNRESOLVED_MAX_SERIALIZED_BYTES, WriteFailure, ascii_json_len, fingerprint, repository,
+    AdmittedWrite, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, PromptIdentity,
+    Refusal, RowCheck, Runtime, Stage, Step, Terminal, UNRESOLVED_MAX_SERIALIZED_BYTES,
+    WriteFailure, WriteRequest, ascii_json_len, fingerprint, repository,
 };
 use crate::write_api::ActionHold;
 
@@ -265,7 +266,7 @@ impl VerifiedSubmitLease<'_> {
                 submit: false,
             };
             coordinator
-                .persist(id, key, Origin::Daemon, Some(&digest))
+                .persist(id, key, Origin::Daemon, Some(&digest), None)
                 .await?;
             match self
                 .dispatch(
@@ -390,6 +391,35 @@ impl Coordinator {
 }
 
 impl VerifiedSubmitLease<'_> {
+    /// Store the latch of one write to this terminal under the held lock, only while its row
+    /// is `same`. Nothing is typed until [`Self::deliver`].
+    pub async fn admit(
+        &self,
+        request: WriteRequest,
+        same: RowCheck<'_>,
+    ) -> Result<ControlFlow<Outcome, AdmittedWrite>, Refusal> {
+        let request = WriteRequest {
+            terminal_id: self.terminal_id,
+            ..request
+        };
+        self.coordinator
+            .get()
+            .admit(&self.lock, request, Some(same))
+            .await
+    }
+
+    /// Type an admitted write under the same lock.
+    pub async fn deliver(
+        &self,
+        admitted: AdmittedWrite,
+        prompt: Option<&PromptIdentity>,
+    ) -> Result<Outcome, Refusal> {
+        self.coordinator
+            .get()
+            .deliver(&self.lock, admitted, prompt)
+            .await
+    }
+
     /// Read a bounded fresh composer observation under the existing lease.
     pub async fn probe(&self, probe: &dyn ComposerProbe) -> Result<ComposerState, Refusal> {
         let terminal = self.coordinator.get().require(self.terminal_id).await?;
@@ -457,7 +487,7 @@ impl VerifiedSubmitLease<'_> {
         let runtime = coordinator.runtime_for(&terminal)?;
         if !resuming {
             coordinator
-                .persist(id, &action, Origin::Daemon, Some(&key_digest))
+                .persist(id, &action, Origin::Daemon, Some(&key_digest), None)
                 .await?;
         }
         let step = Step {

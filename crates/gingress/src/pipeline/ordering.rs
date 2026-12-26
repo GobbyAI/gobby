@@ -187,6 +187,13 @@ impl HookManager {
         self
     }
 
+    /// A local session of `project` went on from the conversation `from` to `to` in a compact, so
+    /// what is held for the old one now waits under the new one.
+    pub fn carry_compaction(&self, from: &str, to: &str, project: Uuid) {
+        self.compaction
+            .carry(from, to, project, OffsetDateTime::now_utc());
+    }
+
     /// Dispatch for a caller that prepares the delivery's one receipt itself. With no receipt
     /// route, the effects the delivery would have settled under its receipt are handed to
     /// `startup_out` instead of refusing the delivery; a held replay still hands its effects on

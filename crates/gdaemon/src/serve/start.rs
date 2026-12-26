@@ -346,6 +346,7 @@ where
         }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         extensions.insert_shared(Arc::clone(&state.terminal_route));
+        super::bm25_startup::install(&mut extensions, &bootstrap);
         extensions.insert(broker.clone());
         crate::workspace_effects::composition::WorkspaceRoutes::default().install_reads(
             &mut extensions,
@@ -380,6 +381,7 @@ where
             table,
             Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
         )
+        .with_machine(machine_id.as_deref().ok().map(str::to_owned))
         .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)))
         .with_post_dispatch(Arc::new(
             mcp::completion::Completion::new(policy_worker(), Arc::clone(&pool)).with_native_after(

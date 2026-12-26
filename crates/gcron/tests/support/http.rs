@@ -2,13 +2,11 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use gobby_core::admission::{Admission, Caller};
-use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CronFamily;
 use serde_json::Value;
@@ -40,15 +38,7 @@ impl Reply {
 }
 
 pub fn family(db: &TestDb) -> Result<CronFamily> {
-    let pool = Pool::build(
-        db.url(),
-        PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-cron-test".into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )?;
-    Ok(CronFamily::with_pool(Arc::new(pool)))
+    Ok(CronFamily::with_pool(Arc::clone(&db.pool)))
 }
 
 pub fn request(

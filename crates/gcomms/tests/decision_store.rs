@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use gobby_comms::decision_store::HubDecisionStore;
 use gobby_comms::model::{CommsMessage, Direction};
+use gobby_comms::outbound::{OutboundResult, finish_outbound, insert_outbound};
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_decisions::DecisionStore;
 use hub::Fixture;
@@ -508,6 +509,80 @@ async fn accept_answers_a_pending_decision_for_a_non_comms_asker() -> Result<()>
     assert_eq!(stored_answer["callback_value"], json!("approve"));
     assert_eq!(hub.mailbox_rows_to(OTHER_ASKER).await?, 1);
     assert_eq!(hub.counts().await?, (2, 1));
+    Ok(())
+}
+
+/// The platform shows the buttons before the send stores its result, so a keyboard edit and a
+/// press can come first. The send then knows only the metadata it started with.
+#[tokio::test]
+async fn an_answer_given_before_the_send_is_finished_survives_it() -> Result<()> {
+    let Some(hub) = Hub::open().await? else {
+        return Ok(());
+    };
+    let sent = json!({
+        "platform_destination": DESTINATION,
+        "inline_keyboard": keyboard("Approve"),
+    });
+    let decision = CommsMessage {
+        platform_message_id: None,
+        status: "pending".into(),
+        ..decision_message(DECISION, DECISION_TEXT, sent.clone())
+    };
+    insert_outbound(&hub.db.pool, &decision, None).await?;
+    let edited = keyboard("Reject");
+    assert!(
+        hub.store
+            .stage_callback_edit(DECISION, 0, DECISION_TEXT, Some(&edited))
+            .await?,
+        "control: the keyboard is edited"
+    );
+    let answer = hub
+        .store
+        .accept_callback_decision(DECISION, 1, &callback(ANSWER, DECISION, "cb-1"))
+        .await?;
+    assert!(answer.is_some(), "control: the press is accepted");
+
+    let result = OutboundResult {
+        status: "sent",
+        error: None,
+        platform_message_id: Some("100".into()),
+        metadata: sent.as_object().context("the sent metadata")?.clone(),
+    };
+    assert!(finish_outbound(&hub.db.pool, DECISION, &result).await?);
+
+    let stored = store::get_message(&hub.db.pool, DECISION)
+        .await?
+        .context("the finished decision")?;
+    assert_eq!(
+        (
+            stored.status.as_str(),
+            stored.platform_message_id.as_deref()
+        ),
+        ("sent", Some("100"))
+    );
+    // A row that lost its generation would take the press at 0.
+    let mut second = Vec::new();
+    for generation in [0, 1] {
+        let press = callback(SECOND_ANSWER, DECISION, "cb-2");
+        let answer = hub
+            .store
+            .accept_callback_decision(DECISION, generation, &press)
+            .await?;
+        second.push(answer.is_some());
+    }
+    assert_eq!(
+        (stored.metadata_json, second),
+        (
+            json!({
+                "platform_destination": DESTINATION,
+                "inline_keyboard": edited,
+                "callback_generation": 1,
+                "callback_state": "answered",
+                "callback_answer_id": ANSWER.to_string(),
+            }),
+            vec![false, false]
+        )
+    );
     Ok(())
 }
 

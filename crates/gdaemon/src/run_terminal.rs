@@ -319,6 +319,31 @@ fn grace_ms(deadline: Duration) -> u64 {
     }
 }
 
+/// The slot's text snapshot, asked for again while the host refuses it as transient. The
+/// caller bounds the whole wait.
+pub(crate) async fn settled_snapshot(
+    control: &mut dyn RunHostControl,
+    host_terminal_id: &str,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Result<Snapshot, ControlError> {
+    let mut attempt = 1;
+    loop {
+        match control
+            .snapshot(host_terminal_id, SNAPSHOT_MODE, max_bytes, max_lines)
+            .await
+        {
+            Err(ControlError::Host { error, .. })
+                if attempt < SNAPSHOT_ATTEMPTS && TRANSIENT_CAPTURE.contains(&error.as_str()) =>
+            {
+                attempt += 1;
+                sleep(SNAPSHOT_RETRY).await;
+            }
+            reply => return reply,
+        }
+    }
+}
+
 fn captured(snapshot: Snapshot) -> CapturedOutput {
     CapturedOutput {
         text: snapshot.text,
@@ -433,31 +458,19 @@ impl RunTerminalPort {
         let Some(slot) = record.slot.as_ref() else {
             return Err(failure(CAPTURE_UNAVAILABLE));
         };
-        for attempt in 0..SNAPSHOT_ATTEMPTS {
-            if attempt > 0 {
-                sleep(SNAPSHOT_RETRY).await;
+        let capture = settled_snapshot(
+            control.as_mut(),
+            &slot.slot,
+            SNAPSHOT_MAX_BYTES,
+            SNAPSHOT_MAX_LINES,
+        );
+        match timeout_at(end, capture).await {
+            Ok(Ok(snapshot)) => Ok(Held::Attempt(Some(captured(snapshot)))),
+            Ok(Err(ControlError::Host { error, .. })) if GONE.contains(&error.as_str()) => {
+                Ok(Held::Attempt(None))
             }
-            let reply = timeout_at(
-                end,
-                control.snapshot(
-                    &slot.slot,
-                    SNAPSHOT_MODE,
-                    SNAPSHOT_MAX_BYTES,
-                    SNAPSHOT_MAX_LINES,
-                ),
-            )
-            .await;
-            match reply {
-                Ok(Ok(snapshot)) => return Ok(Held::Attempt(Some(captured(snapshot)))),
-                Ok(Err(ControlError::Host { error, .. }))
-                    if TRANSIENT_CAPTURE.contains(&error.as_str()) => {}
-                Ok(Err(ControlError::Host { error, .. })) if GONE.contains(&error.as_str()) => {
-                    return Ok(Held::Attempt(None));
-                }
-                Ok(Err(_)) | Err(_) => return Err(failure(CAPTURE_UNAVAILABLE)),
-            }
+            Ok(Err(_)) | Err(_) => Err(failure(CAPTURE_UNAVAILABLE)),
         }
-        Err(failure(CAPTURE_UNAVAILABLE))
     }
 
     async fn stop_now(
@@ -575,10 +588,10 @@ impl RunTerminalPort {
         }
     }
 
-    /// Logs a failure by run id and code alone.
+    /// Logs a failure by run id and delivery stage.
     fn logged<T>(&self, result: Result<T, EffectFailure>) -> Result<T, EffectFailure> {
         if let Err(failed) = &result {
-            tracing::warn!(run_id = %self.run_id, code = %failed.code, "run terminal effect not proven");
+            tracing::warn!(run_id = %self.run_id, stage = ?failed.stage, "run terminal effect not proven");
         }
         result
     }

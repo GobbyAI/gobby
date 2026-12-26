@@ -30,6 +30,22 @@ use crate::ai_transport::{
 
 use super::generation_host::SnapshotReceiver;
 
+pub(super) fn absolute_search_path() -> Option<OsString> {
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute())).ok()
+    })
+}
+
+pub(super) fn resolve_ai_program(name: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
+    resolve_executable(
+        OsStr::new(name),
+        Path::new("/"),
+        search_path,
+        LookupMode::AbsolutePathOnly,
+    )
+    .map(PathBuf::from)
+}
+
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const MAX_COMMAND_TIME: Duration = Duration::from_secs(300);
@@ -54,9 +70,7 @@ impl NativeHost {
             config,
             secrets,
             tls,
-            search_path: std::env::var_os("PATH").and_then(|path| {
-                std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute())).ok()
-            }),
+            search_path: absolute_search_path(),
         })
     }
 
@@ -284,13 +298,7 @@ impl AiHost for NativeHost {
         ) {
             return None;
         }
-        resolve_executable(
-            OsStr::new(name),
-            Path::new("/"),
-            self.search_path.as_deref(),
-            LookupMode::AbsolutePathOnly,
-        )
-        .map(PathBuf::from)
+        resolve_ai_program(name, self.search_path.as_deref())
     }
 
     fn jitter(&self, low: f64, high: f64) -> f64 {

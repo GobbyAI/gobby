@@ -23,7 +23,9 @@ use tokio::{
 use uuid::Uuid;
 
 use super::provider_recovery::{RecoveryJobs, WakeBinding, recovery_admitted};
-use super::worker_compact::{CompactContinuation, PostCompactTerminal, StartRuntime};
+use super::worker_compact::{
+    CatalogModels, CompactContinuation, PostCompactTerminal, StartRuntime,
+};
 use crate::hook_handlers::{
     compaction::{
         CompactionEffect, CompactionPorts, CompactionSession, CompactionSessions, CompactionTarget,
@@ -135,7 +137,7 @@ fn confirmed_session_start_worker_failure_completes_without_fallback() -> anyhow
         };
         let runtime = StartRuntime {
             continuation: &continuation,
-            resolve_model: &|_, _| None,
+            models: CatalogModels(&pool),
         };
         let directory = tempfile::tempdir()?;
         let ledger = Ledger::new(directory.path().join("inbox"));

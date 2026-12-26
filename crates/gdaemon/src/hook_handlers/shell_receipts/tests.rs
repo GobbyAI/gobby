@@ -362,10 +362,10 @@ async fn registered_receipts_persist_and_overlap_only_on_the_bound_machine() -> 
             .await?;
     }
     let _ = wrong_scope
-        .register(root, "foreign", &before, binding, 700.0)
+        .register(root, "foreign", &before, binding, 700.0, None)
         .await;
     caller
-        .register(root, "caller", &before, binding, 650.0)
+        .register(root, "caller", &before, binding, 650.0, None)
         .await?;
     let caller_vars = variables(&pool, OWNER).await?;
     // Each registration carries its own token: the one a settlement reads back. The rest of the
@@ -479,7 +479,7 @@ async fn peer_that_moves_while_registration_waits_stays_out_of_scope() -> anyhow
     let register = async {
         ready.await?;
         caller
-            .register(root, "caller", &before, binding, 61.0)
+            .register(root, "caller", &before, binding, 61.0, None)
             .await
     };
     tokio::try_join!(register, move_peer)?;
@@ -536,6 +536,7 @@ async fn session_status_and_receipt_share_the_variable_then_row_lock_order() -> 
                 attributable: true,
             },
             61.0,
+            None,
         )
         .await?;
     let (started, ready) = tokio::sync::oneshot::channel();
@@ -583,7 +584,7 @@ async fn checkout_removed_after_admission_cannot_receive_a_receipt() -> anyhow::
         attributable: true,
     };
     caller
-        .register(root, "prior", &before, binding, 61.0)
+        .register(root, "prior", &before, binding, 61.0, None)
         .await?;
     let initial = variables(&pool, OWNER).await?;
     let (started, ready) = tokio::sync::oneshot::channel();
@@ -603,7 +604,9 @@ async fn checkout_removed_after_admission_cannot_receive_a_receipt() -> anyhow::
     });
     let register = async {
         ready.await?;
-        caller.register(root, "stale", &before, binding, 62.0).await
+        caller
+            .register(root, "stale", &before, binding, 62.0, None)
+            .await
     };
     tokio::try_join!(register, remove_checkout)?;
 
@@ -663,7 +666,7 @@ async fn only_an_active_clone_of_this_project_and_machine_receives_a_receipt() -
         }
         // The write checks the registration again, so it decides on its own.
         caller
-            .register(root, root, &Digests::new(), binding, 61.0)
+            .register(root, root, &Digests::new(), binding, 61.0, None)
             .await?;
     }
     assert_eq!(registered, ["/fixture/active"]);

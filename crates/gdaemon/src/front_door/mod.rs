@@ -48,6 +48,7 @@ use proxy::ProxyClient;
 use routes::RouteTable;
 
 use crate::websocket::broker::BroadcastBroker;
+use crate::websocket::lifetime::changes_credentials;
 use crate::websocket::transport::NativeWs;
 
 /// Shared state for one listener: its backend target and the proxy client.
@@ -360,13 +361,19 @@ impl FrontDoor {
         } else if preflight && !upgrade {
             claims::forward_preflight(backend_state, request).await
         } else {
+            let credentials = changes_credentials(request.method(), &request_path::of(&request));
             // The request keeps the serve pool's write fence as it stands now, so a lease
             // reacquired while it runs never lends it the new epoch.
             let served = serve_backend(backend_state, table, peer, request);
-            match backend_state.context.serve_pool() {
+            let response = match backend_state.context.serve_pool() {
                 Some(pool) => pool.capture_fence().scope(served).await,
                 None => served.await,
+            };
+            // Answered here or by Python, the change is made: open sockets prove theirs now.
+            if credentials && response.status().is_success() {
+                backend_state.native_ws.recheck_credentials();
             }
+            response
         };
         // CORS skips WebSocket upgrades, as Starlette's does.
         if !upgrade && response.extensions().get::<proxy::FromBackend>().is_none() {

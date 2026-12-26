@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::session_ref::{SessionRefError, resolve_reference};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -272,7 +272,9 @@ fn failure(error: String) -> Value {
 /// A store failure as Python's `str(e)` reads the driver error: the server's message.
 fn store_error(error: &StoreError) -> String {
     match error {
-        StoreError::Read(error) => query_error(error),
+        StoreError::Read(error) | StoreError::Transaction(TransactionError::Server(error)) => {
+            query_error(error)
+        }
         other => other.to_string(),
     }
 }
