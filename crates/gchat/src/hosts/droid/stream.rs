@@ -115,15 +115,30 @@ impl Observed {
             }
         }
         if let Some(batch) = permissions::batch(params, cwd) {
+            let Ok(hooks) = callbacks.hooks(turn) else {
+                return reply_permission(connection, "cancel").await;
+            };
             let mut decisions = Vec::with_capacity(batch.len());
+            let mut batch_modes = Vec::new();
             for execution in &batch {
-                decisions.push(execution.gate(callbacks, turn).await);
+                if batch.len() > 1 {
+                    batch_modes.push(hooks.mode());
+                }
+                decisions.push(execution.gate(&hooks).await);
             }
             let Some(decisions) = decisions.into_iter().collect::<Option<Vec<_>>>() else {
                 return reply_permission(connection, "cancel").await;
             };
             for (execution, decision) in batch.iter().zip(decisions) {
                 if !execution.resolve(callbacks, turn, decision).await {
+                    return reply_permission(connection, "cancel").await;
+                }
+            }
+            if !batch_modes.is_empty() {
+                let current = hooks.mode();
+                if !matches!(current, Some((_, false)))
+                    || batch_modes.into_iter().any(|mode| mode != current)
+                {
                     return reply_permission(connection, "cancel").await;
                 }
             }
@@ -198,9 +213,13 @@ impl Observed {
         }
         let allowed = if let Some(approved) = self.approved.remove(&execution.id) {
             approved == execution.call
+        } else if execution.writes {
+            false
         } else {
-            !execution.writes
-                && matches!(execution.gate(callbacks, turn).await, Some(Decision::Allow))
+            let hooks = callbacks
+                .hooks(turn)
+                .map_err(|_| TurnStreamError::Internal)?;
+            matches!(execution.gate(&hooks).await, Some(Decision::Allow))
         };
         if !allowed {
             return Err(TurnStreamError::Internal);

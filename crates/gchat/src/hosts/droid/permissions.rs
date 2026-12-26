@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::super::{Callbacks, interactions::PlanOutcome};
 use super::wire::nonempty;
-use crate::turn_hooks::{PendingAsk, ToolCall, ToolGate, ToolInput};
+use crate::turn_hooks::{PendingAsk, ToolCall, ToolGate, ToolInput, TurnHooks};
 use crate::ws_reconnect::ReconnectPlan;
 
 pub(super) struct Execution {
@@ -76,8 +76,7 @@ impl Execution {
         Some(Self { id, call, writes })
     }
 
-    pub(super) async fn gate(&self, callbacks: &Callbacks, turn: &str) -> Option<Decision> {
-        let hooks = callbacks.hooks(turn).ok()?;
+    pub(super) async fn gate(&self, hooks: &TurnHooks) -> Option<Decision> {
         if self.call.name == "ExitSpecMode" {
             let content = nonempty(&self.call.input["plan"])?;
             hooks.plan_permission(&self.id).await.ok()?;

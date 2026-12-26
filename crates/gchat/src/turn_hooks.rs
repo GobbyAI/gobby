@@ -577,7 +577,7 @@ impl TurnHooks {
 
     /// The conversation's mode, and whether a change of it is unsettled. `None` when the live
     /// conversation is gone or belongs to another identity.
-    fn mode(&self) -> Option<(ChatMode, bool)> {
+    pub(crate) fn mode(&self) -> Option<(ChatMode, bool)> {
         let target = &self.turn.target;
         let state = locked(&self.turn.state);
         let (live, config) = state.conversations.get(&target.conversation_id)?;
