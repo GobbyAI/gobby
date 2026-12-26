@@ -576,11 +576,12 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         session: &str,
     ) -> Result<(), HandlerError> {
         if event.data.get("tool_name").and_then(Value::as_str) == Some("Bash") {
-            let cutoff = self.receipts.cutoff(self.deadline);
-            let owner = self.shell_owner(session, cutoff).await?;
+            // The settlement cutoff keeps its reserve for this step, so the delivery's own
+            // deadline bounds it.
+            let owner = self.shell_owner(session, self.deadline).await?;
             return self
                 .services
-                .complete_shell_binding(owner, &self.correlated(event), cutoff)
+                .complete_shell_binding(owner, &self.correlated(event), self.deadline)
                 .await
                 .map_err(failed);
         }
