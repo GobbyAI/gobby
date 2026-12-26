@@ -143,9 +143,11 @@ shows authenticated read-modify-write.
 Once the native (Rust) channel routes are switched on, a `DELETE`, or a `PUT`
 that disables a channel, can answer a server error after its change was stored,
 because the database went away in between. The channel can then stay connected
-and keep receiving messages. The daemon disconnects it by itself, at most 300
-seconds after the database is back. To stop the channel at once, revoke its
-token or credentials at the platform.
+and keep receiving messages. The daemon retries by itself and waits at most 300
+seconds between attempts. After the database is back, the channel disconnects
+once an attempt has read the stored change, waited for other changes to finish
+and closed the connection, which has no fixed time limit. To stop the channel
+at once, revoke its token or credentials at the platform.
 
 `GET /api/comms/messages` accepts `channel_id`, `session_id`, `direction`
 (`inbound` or `outbound`), `limit` (1–1000, default 50), and `offset`.
