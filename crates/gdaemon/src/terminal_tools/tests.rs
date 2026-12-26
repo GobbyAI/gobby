@@ -24,7 +24,9 @@ use crate::front_door::auth::{AuthState, PostgresKeyResolver};
 use crate::front_door::health::BackendState;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, rig};
+use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::caller_sessions::HubCallerSessions;
+use crate::mcp::in_process::{BoundDispatch, bind_verified_dispatch};
 use crate::mcp::intercept::CallerSessions;
 
 #[path = "bound_pane.rs"]
@@ -163,6 +165,11 @@ fn insert_terminal(client: &mut postgres::Client, machine: &str) -> Result<()> {
 }
 
 async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
+    let (context, _) = verified_dispatch(pool, key).await?;
+    Ok(context)
+}
+
+async fn verified_dispatch(pool: Arc<Pool>, key: &str) -> Result<(ToolContext, BoundDispatch)> {
     let home = tempfile::tempdir()?;
     let auth = AuthState::new(
         "terminal-fixture-proof".into(),
@@ -184,9 +191,10 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
         .resolve(&parts, CALLER, None)
         .await
         .ok_or_else(|| anyhow!("the seeded caller session did not resolve"))?;
-    let caller = verified
+    let authority = verified
         .effect_authority
-        .map(|authority| authority.tool_caller());
+        .ok_or_else(|| anyhow!("the fixture call has no verified authority"))?;
+    let caller = Some(authority.tool_caller());
     assert_eq!(
         caller,
         Some(ToolCaller::ApiKey {
@@ -194,12 +202,23 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
         })
     );
     assert_eq!(verified.session_id, CALLER);
-    Ok(ToolContext {
-        caller,
-        session_id: Some(verified.session_id),
-        project_id: verified.project_id,
-        ..ToolContext::default()
-    })
+    let scope = AuthorizedScope::new(
+        authority,
+        Some(verified.session_id.clone()),
+        verified.project_id.clone(),
+        verified.project_id.clone(),
+    );
+    let dispatch = bind_verified_dispatch(&parts, &scope)
+        .map_err(|error| anyhow!("fixture dispatch admission failed: {error:?}"))?;
+    Ok((
+        ToolContext {
+            caller,
+            session_id: Some(verified.session_id),
+            project_id: verified.project_id,
+            ..ToolContext::default()
+        },
+        dispatch,
+    ))
 }
 
 struct ToolResult {
@@ -289,6 +308,14 @@ where
     F: FnOnce(Arc<Pool>, ToolContext) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    with_bound_terminal_dispatch(|pool, context, _| run_test(pool, context))
+}
+
+fn with_bound_terminal_dispatch<F, Fut>(run_test: F) -> Result<()>
+where
+    F: FnOnce(Arc<Pool>, ToolContext, BoundDispatch) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let key = api_key_format::generate();
     let Some(run) = database(&key, State::LiveTerminal)? else {
         println!("{}", gobby_test_support::full_daemon::SKIP_LINE);
@@ -299,8 +326,8 @@ where
         .build()?;
     runtime.block_on(async {
         let pool = pool_for(&run)?;
-        let caller = verified_context(Arc::clone(&pool), &key).await?;
-        run_test(pool, caller).await
+        let (caller, dispatch) = verified_dispatch(Arc::clone(&pool), &key).await?;
+        run_test(pool, caller, dispatch).await
     })
 }
 

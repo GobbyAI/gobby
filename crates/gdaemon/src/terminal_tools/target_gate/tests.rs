@@ -274,6 +274,7 @@ struct RequestCase {
     no_ledger: bool,
     stale_epoch: bool,
     release_during_clear: bool,
+    cancel_during_clear: bool,
     uncertain_clear: bool,
 }
 
@@ -293,6 +294,7 @@ impl RequestCase {
             no_ledger: false,
             stale_epoch: false,
             release_during_clear: false,
+            cancel_during_clear: false,
             uncertain_clear: false,
         }
     }
@@ -360,7 +362,7 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
         processes,
         drain: input.drain,
         race: input.race,
-        release_during_clear: input.release_during_clear,
+        release_during_clear: input.release_during_clear || input.cancel_during_clear,
         uncertain_clear: input.uncertain_clear,
         clear_started: Notify::new(),
         resume_clear: Notify::new(),
@@ -373,16 +375,16 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
         host.seed_binding_facts().await?;
     }
     let (leases, _events) = Registry::new(8);
-    let coordinator = Coordinator::new(
+    let coordinator = Arc::new(Coordinator::new(
         Arc::clone(pool),
         Arc::new(leases),
         Runtimes {
             native: Some(host.clone()),
         },
-    );
+    ));
     if !input.no_route {
         *routes.write().expect("fixture route") = Some(Arc::new(Route::new(
-            Arc::new(coordinator),
+            Arc::clone(&coordinator),
             TokenSlot::default(),
         )));
     }
@@ -424,7 +426,45 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
     let principal = VerifiedComposerCaller::from_context(&ctx);
     let retry = input.uncertain_clear.then(|| (ctx.clone(), args.clone()));
     let call = registry.call("gobby-sessions", tool, ctx, args);
-    let answer = if input.release_during_clear {
+    let answer = if input.cancel_during_clear {
+        let mut call = Box::pin(call);
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::select! {
+                result = &mut call => anyhow::bail!("call settled before dispatch checkpoint: {result:?}"),
+                _ = host.clear_started.notified() => Ok(()),
+            }
+        })
+        .await??;
+        drop(call);
+
+        let writer = coordinator.lock_verified_submit(Uuid::parse_str(TERMINAL)?);
+        tokio::pin!(writer);
+        let writer_was_held = tokio::select! {
+            biased;
+            _ = &mut writer => false,
+            _ = std::future::ready(()) => true,
+        };
+        let authority = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT id FROM sessions WHERE id = $1::text::uuid FOR UPDATE NOWAIT",
+                &[&CALLER],
+            )
+            .await;
+        host.resume_clear.notify_one();
+        ensure!(
+            writer_was_held,
+            "caller cancellation released the writer before clear settlement"
+        );
+        ensure!(
+            authority.err().and_then(|error| error.code().cloned())
+                == Some(tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+            "caller cancellation released the binding fence before clear settlement"
+        );
+        let _settled = tokio::time::timeout(std::time::Duration::from_secs(12), writer).await?;
+        Value::Null
+    } else if input.release_during_clear {
         let release = async {
             host.clear_started.notified().await;
             let release = gate.release_verified(TARGET, Some(CALLER), principal);

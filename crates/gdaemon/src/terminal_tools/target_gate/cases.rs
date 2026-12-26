@@ -429,6 +429,119 @@ fn native_gate_requires_a_verified_caller_and_bound_subject() -> Result<()> {
 }
 
 #[test]
+fn owner_api_key_requires_live_admitted_caller_ownership() -> Result<()> {
+    with_bound_terminal_dispatch(|pool, mut context, dispatch| async move {
+        assert_api_key_refusal(&pool, "missing-receipt", context.clone()).await?;
+        context.dispatch_authority = Some(dispatch.authority().clone());
+
+        let mut mismatched = context.clone();
+        mismatched.session_id = Some(TARGET.into());
+        assert_api_key_refusal(&pool, "mismatched-admitted-session", mismatched).await?;
+
+        let mut browser = context.clone();
+        browser.caller = Some(ToolCaller::Browser {
+            user_id: USER.into(),
+        });
+        assert_api_key_refusal(&pool, "browser", browser).await?;
+        let mut daemon = context.clone();
+        daemon.caller = Some(ToolCaller::DaemonOwned {
+            launcher: LauncherScope::Unbound { run_fact: None },
+        });
+        assert_api_key_refusal(&pool, "daemon-owned", daemon).await?;
+
+        change(
+            &pool,
+            &format!(
+                "INSERT INTO users (id, email, name, password_hash)
+                 VALUES ('{OTHER_USER}', 'owner-key-other@example.test', 'Other', 'fixture');
+                 INSERT INTO machines (id, hostname, owner_user_id)
+                 VALUES ('{OTHER_MACHINE}', 'owner-key-other', '{OTHER_USER}');
+                 UPDATE sessions SET machine_id = '{OTHER_MACHINE}' WHERE id = '{CALLER}'"
+            ),
+        )
+        .await?;
+        assert_api_key_refusal(&pool, "other-owner-caller-machine", context.clone()).await?;
+
+        change(
+            &pool,
+            &format!(
+                "UPDATE sessions SET machine_id = '{MACHINE}' WHERE id = '{CALLER}';
+                 UPDATE machines SET owner_user_id = '{OTHER_USER}' WHERE id = '{MACHINE}'"
+            ),
+        )
+        .await?;
+        let mut other_user = context.clone();
+        other_user.caller = Some(ToolCaller::ApiKey {
+            user_id: OTHER_USER.into(),
+        });
+        assert_api_key_refusal(&pool, "mismatched-receipt-user", other_user).await?;
+
+        change(
+            &pool,
+            &format!(
+                "UPDATE machines SET owner_user_id = '{USER}' WHERE id = '{MACHINE}';
+                 UPDATE sessions SET status = 'stopped' WHERE id = '{CALLER}'"
+            ),
+        )
+        .await?;
+        assert_api_key_refusal(&pool, "ended-after-admission", context.clone()).await?;
+        change(
+            &pool,
+            &format!("UPDATE sessions SET status = 'active' WHERE id = '{CALLER}'"),
+        )
+        .await?;
+
+        let delivered = run(&pool, context.clone(), RequestCase::new(BASE, false)).await?;
+        delivered.check("admitted-owner-api-key", BASE.expected(false))?;
+
+        change(
+            &pool,
+            &format!(
+                "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other');
+                 UPDATE sessions SET project_id = '{OTHER_PROJECT}' WHERE id = '{TARGET}';
+                 UPDATE terminals SET project_id = '{OTHER_PROJECT}' WHERE id = '{TERMINAL}'"
+            ),
+        )
+        .await?;
+        context.project_id = Some(OTHER_PROJECT.into());
+        assert_api_key_refusal(&pool, "lookup-project-alone", context.clone()).await?;
+        change(
+            &pool,
+            &format!("UPDATE sessions SET parent_session_id = '{CALLER}' WHERE id = '{TARGET}'"),
+        )
+        .await?;
+        let related = run(&pool, context, RequestCase::new(BASE, false)).await?;
+        related.check("related-owner-api-key", BASE.expected(false))?;
+        drop(dispatch);
+        Ok(())
+    })
+}
+
+async fn assert_api_key_refusal(
+    pool: &Arc<Pool>,
+    id: &'static str,
+    caller: ToolContext,
+) -> Result<()> {
+    let mut request = RequestCase::new(composer(id, Composer::Held), false);
+    request.keys = "ctrl_u";
+    request.literal = false;
+    request.drain = true;
+    let result = run(pool, caller, request).await?;
+    result.check(
+        id,
+        Expected {
+            code: UNCONFIRMED,
+            ..Expected::default()
+        },
+    )?;
+    ensure!(
+        matches!(result.composer, ComposerRead::Held { .. }),
+        "{id}: ledger changed"
+    );
+    Ok(())
+}
+
+#[test]
 fn inactive_send_keys_rows_have_no_effects() -> Result<()> {
     with_bound_terminal(|pool, context| async move {
         let mut failures = Vec::new();
@@ -579,6 +692,45 @@ fn gate_held_drain() -> Result<()> {
             }
         }
         ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    })
+}
+
+#[test]
+fn cancelled_owner_clear_holds_writer_and_binding_until_settlement() -> Result<()> {
+    with_bound_terminal(|pool, context| async move {
+        let id = "cancelled-owner-clear";
+        let mut request = RequestCase::new(composer(id, Composer::Held), false);
+        request.keys = "ctrl_u";
+        request.literal = false;
+        request.drain = true;
+        request.cancel_during_clear = true;
+
+        let result = run(&pool, caller(context), request).await?;
+        ensure!(
+            result.ops.is_empty(),
+            "cancelled Owner clear used the worker"
+        );
+        ensure!(
+            result.counts.foreground == 1,
+            "foreground was not checked once"
+        );
+        ensure!(
+            result.counts.frames == 2,
+            "clear did not reach its final readback"
+        );
+        ensure!(
+            result.counts.clears == ["\x7f".repeat(held_payload(id).chars().count())],
+            "cancelled clear dispatched an unexpected number of steps or the wrong payload"
+        );
+        ensure!(
+            result.counts.writes.is_empty(),
+            "cancelled clear wrote extra input"
+        );
+        ensure!(
+            result.composer == ComposerRead::Empty,
+            "clear left the composer held"
+        );
         Ok(())
     })
 }
