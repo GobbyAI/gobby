@@ -53,14 +53,15 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     };
     let spawn_marker = std::env::var("GOBBY_IS_SPAWNED_AGENT");
     let cfg = cfg.with_spawned_agent(spawn_marker.as_deref() == Ok("1"));
+    let spawned_agent = !matches!(
+        spawn_marker.as_deref(),
+        Ok("0") | Err(std::env::VarError::NotPresent)
+    );
     let web_chat_child = !matches!(
         std::env::var("GOBBY_WEB_CHAT_CHILD").as_deref(),
         Ok("0") | Err(std::env::VarError::NotPresent)
     );
-    let tool_fails_closed = !matches!(
-        spawn_marker.as_deref(),
-        Ok("0") | Err(std::env::VarError::NotPresent)
-    ) || web_chat_child;
+    let tool_fails_closed = spawned_agent || web_chat_child;
     let decision = DecisionHook::for_hook(cfg.source, hook_type);
     let chat_tool = web_chat_child && matches!(decision, Some(DecisionHook::Tool));
 
@@ -94,7 +95,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     let mut project_root = gobby_core::project::find_project_root(&cwd);
     let managed_by_environment = has_managed_environment();
 
-    if !chat_tool && project_hooks_disabled(project_root.as_deref()) {
+    if !spawned_agent && !chat_tool && project_hooks_disabled(project_root.as_deref()) {
         if statusline::is_statusline_hook(cli, hook_type) {
             return ExitCode::SUCCESS;
         }
@@ -137,7 +138,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
 
     if project_root.is_none() {
         project_root = project_root_from_workspace_paths(&input_data);
-        if !chat_tool && project_hooks_disabled(project_root.as_deref()) {
+        if !spawned_agent && !chat_tool && project_hooks_disabled(project_root.as_deref()) {
             return emit_exit(continue_action(cfg.source, hook_type));
         }
     }

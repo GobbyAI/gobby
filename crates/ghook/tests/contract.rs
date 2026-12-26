@@ -363,6 +363,224 @@ fn project_hooks_disabled_applies_to_agy_workspace_paths() -> TestResult {
 }
 
 #[test]
+fn spawned_project_switch_preserves_lifecycle_delivery() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    write_disabled_project(project.path())?;
+    let nested = project.path().join("nested");
+    fs::create_dir(&nested)?;
+    for (cli, hook_type) in [
+        ("codex", "SessionStart"),
+        ("codex", "Stop"),
+        ("claude", "session-start"),
+        ("claude", "Stop"),
+        ("agy", "PreInvocation"),
+        ("agy", "Stop"),
+        ("droid", "SessionStart"),
+        ("droid", "Stop"),
+        ("grok", "session_start"),
+        ("grok", "stop"),
+    ] {
+        let gobby_home = tempfile::tempdir()?;
+        let output = run_ghook_with_dirs_and_args(
+            home.path(),
+            gobby_home.path(),
+            Some(cli),
+            Some(hook_type),
+            &closed_local_url()?,
+            VALID_STDIN,
+            RunGhookExtras {
+                env: &[("GOBBY_IS_SPAWNED_AGENT", "1")],
+                args: &["--enqueue-only"],
+                cwd: Some(&nested),
+            },
+        )?;
+        assert!(output.status.success(), "{cli} {hook_type}");
+        let envelope = read_single_inbox_envelope(gobby_home.path())?;
+        assert_eq!(envelope["hook_type"], hook_type, "{cli}");
+        assert_eq!(envelope["headers"]["X-Gobby-Project-Id"], "spawn-fixture");
+    }
+    Ok(())
+}
+
+#[test]
+fn spawned_project_switch_delivers_tool_decisions() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    write_disabled_project(project.path())?;
+    for (cli, hook_type) in [
+        ("codex", "PreToolUse"),
+        ("claude", "PreToolUse"),
+        ("agy", "PreToolUse"),
+        ("droid", "PreToolUse"),
+        ("grok", "pre_tool_use"),
+    ] {
+        let gobby_home = tempfile::tempdir()?;
+        let body = if cli == "agy" {
+            r#"{"decision":"allow","reason":"fixture decision"}"#
+        } else {
+            r#"{"continue":true,"reason":"fixture decision"}"#
+        };
+        let (daemon_url, daemon) = start_daemon(http_ok_json(body))?;
+        let output = run_ghook_with_dirs_and_args(
+            home.path(),
+            gobby_home.path(),
+            Some(cli),
+            Some(hook_type),
+            &daemon_url,
+            VALID_STDIN,
+            RunGhookExtras {
+                env: &[("GOBBY_IS_SPAWNED_AGENT", "1")],
+                args: &[],
+                cwd: Some(project.path()),
+            },
+        )?;
+        assert!(output.status.success(), "{cli} {hook_type}");
+        assert_json_stdout(&output, serde_json::from_str(body)?)?;
+        let request = join_daemon(daemon)?;
+        assert!(request.contains(&format!("\"hook_type\":\"{hook_type}\"")));
+    }
+    Ok(())
+}
+
+#[test]
+fn spawned_project_switch_preserves_tool_refusal_during_outage() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    let daemon_url = closed_local_url()?;
+    fs::create_dir(project.path().join(".gobby"))?;
+    let marker = project.path().join(".gobby/project.json");
+    let run = || {
+        let gobby_home = tempfile::tempdir()?;
+        run_ghook_with_dirs_and_args(
+            home.path(),
+            gobby_home.path(),
+            Some("agy"),
+            Some("PreToolUse"),
+            &daemon_url,
+            VALID_STDIN,
+            RunGhookExtras {
+                env: &[("GOBBY_IS_SPAWNED_AGENT", "1")],
+                args: &[],
+                cwd: Some(project.path()),
+            },
+        )
+    };
+    fs::write(&marker, r#"{"id":"spawn-fixture"}"#)?;
+    let baseline = run()?;
+    assert_json_stdout(&baseline, serde_json::from_str(AGY_DAEMON_UNREACHABLE)?)?;
+    write_disabled_project(project.path())?;
+    let disabled = run()?;
+    assert_eq!(disabled.status.code(), baseline.status.code());
+    assert_eq!(disabled.stdout, baseline.stdout);
+    assert_eq!(disabled.stderr, baseline.stderr);
+    Ok(())
+}
+
+#[test]
+fn spawned_project_switch_is_ignored_for_agy_workspace_paths() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let gobby_home = tempfile::tempdir()?;
+    let cwd = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    write_disabled_project(project.path())?;
+    let stdin = serde_json::json!({"workspacePaths":[project.path()]}).to_string();
+    let output = run_ghook_with_dirs_and_args(
+        home.path(),
+        gobby_home.path(),
+        Some("agy"),
+        Some("PreToolUse"),
+        &closed_local_url()?,
+        &stdin,
+        RunGhookExtras {
+            env: &[("GOBBY_IS_SPAWNED_AGENT", "1")],
+            args: &[],
+            cwd: Some(cwd.path()),
+        },
+    )?;
+    assert_json_stdout(&output, serde_json::from_str(AGY_DAEMON_UNREACHABLE)?)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn spawned_project_switch_treats_unreadable_spawn_marker_as_spawned() -> TestResult {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = tempfile::tempdir()?;
+    let gobby_home = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    write_disabled_project(project.path())?;
+    let stdin = home.path().join("hook-input");
+    fs::write(&stdin, VALID_STDIN)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_ghook"))
+        .args(["--gobby-owned", "--cli", "agy", "--type", "PreToolUse"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("GOBBY_HOME", gobby_home.path())
+        .env("GOBBY_DAEMON_URL", closed_local_url()?)
+        .env("GOBBY_IS_SPAWNED_AGENT", OsStr::from_bytes(&[0xff]))
+        .current_dir(project.path())
+        .stdin(fs::File::open(stdin)?)
+        .output()?;
+    assert_json_stdout(&output, serde_json::from_str(AGY_DAEMON_UNREACHABLE)?)?;
+    Ok(())
+}
+
+#[test]
+fn spawned_project_switch_preserves_unspawned_and_env_disable_controls() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    write_disabled_project(project.path())?;
+    for (env, expected) in [
+        (&[][..], serde_json::json!({"decision":"allow"})),
+        (
+            &[("GOBBY_IS_SPAWNED_AGENT", "0")],
+            serde_json::json!({"decision":"allow"}),
+        ),
+        (
+            &[
+                ("GOBBY_IS_SPAWNED_AGENT", "1"),
+                ("GOBBY_HOOKS_DISABLED", "1"),
+            ],
+            serde_json::json!({}),
+        ),
+    ] {
+        let gobby_home = tempfile::tempdir()?;
+        let output = run_ghook_with_dirs_and_args(
+            home.path(),
+            gobby_home.path(),
+            Some("agy"),
+            Some("PreToolUse"),
+            &closed_local_url()?,
+            VALID_STDIN,
+            RunGhookExtras {
+                env,
+                args: &[],
+                cwd: Some(project.path()),
+            },
+        )?;
+        assert!(output.status.success());
+        assert_json_stdout(&output, expected)?;
+        assert_stderr_empty(&output, "silent hook skip")?;
+        assert!(!gobby_home.path().join("hooks").exists());
+    }
+    Ok(())
+}
+
+const AGY_DAEMON_UNREACHABLE: &str = r#"{"decision":"deny","reason":"Gobby could not authorize the call (daemon unreachable). The tool did not run. Retry the call."}"#;
+
+fn write_disabled_project(root: &Path) -> io::Result<()> {
+    let config_dir = root.join(".gobby");
+    fs::create_dir_all(&config_dir)?;
+    fs::write(
+        config_dir.join("project.json"),
+        r#"{"id":"spawn-fixture","hooks_disabled":true}"#,
+    )
+}
+
+#[test]
 fn codex_interrupt_disabled_unmanaged_and_malformed_paths_emit_no_stdout() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
