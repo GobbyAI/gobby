@@ -333,8 +333,9 @@ impl Templates {
         &self,
         source: &str,
         context: &Map<String, Value>,
-        _untrusted_fields: &[&str],
+        untrusted_fields: &[&str],
     ) -> Result<String, RenderError> {
+        ast::check_untrusted_output(source, untrusted_fields)?;
         self.render(TemplateMode::Prompt, source, context)
     }
 

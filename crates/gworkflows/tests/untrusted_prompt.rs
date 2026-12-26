@@ -1,4 +1,4 @@
-use gobby_workflows::templates::Templates;
+use gobby_workflows::templates::{RenderError, Templates};
 use serde_json::{Map, json};
 
 #[test]
@@ -65,9 +65,9 @@ fn filtered_data_cannot_end_the_untrusted_block_early() {
 #[test]
 fn prompt_cannot_chain_a_filter_that_would_strip_the_delimiter() {
     let values = Map::from_iter([("body".into(), json!("Draft"))]);
-    assert!(
+    assert!(matches!(
         Templates::new()
-            .render_untrusted_prompt("{{ body | untrusted | striptags }}", &values, &["body"])
-            .is_err_and(|error| error.to_string().contains("striptags"))
-    );
+            .render_untrusted_prompt("{{ body | untrusted | striptags }}", &values, &["body"]),
+        Err(RenderError::Security(message)) if message.contains("body")
+    ));
 }
