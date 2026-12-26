@@ -158,6 +158,7 @@ pub struct Backend {
     failing: Mutex<HashSet<String>>,
     held: Mutex<HashSet<String>>,
     stuck: Mutex<HashSet<String>>,
+    panicking: Mutex<HashSet<String>>,
     gate: Semaphore,
     running: Arc<()>,
 }
@@ -171,6 +172,7 @@ impl Default for Backend {
             failing: Mutex::default(),
             held: Mutex::default(),
             stuck: Mutex::default(),
+            panicking: Mutex::default(),
             gate: Semaphore::new(0),
             running: Arc::default(),
         }
@@ -186,7 +188,12 @@ impl Backend {
         lock(&self.failing).insert(content.into());
     }
 
-    /// The turn of `content` waits for `release`.
+    /// The turn of `content`, or the command of that name, panics.
+    pub fn panic(&self, content: &str) {
+        lock(&self.panicking).insert(content.into());
+    }
+
+    /// The turn of `content`, or the command of that name, waits for `release`.
     pub fn hold(&self, content: &str) {
         lock(&self.held).insert(content.into());
     }
@@ -217,13 +224,25 @@ impl Backend {
         lock(&self.commands).clone()
     }
 
-    /// The turns that started and neither ended nor were dropped.
+    /// The turns and commands that started and neither ended nor were dropped.
     pub fn running(&self) -> usize {
         Arc::strong_count(&self.running) - 1
     }
 
-    fn command(&self, name: &'static str) -> BackendReply<'_> {
+    /// `writes` through the pool, under the capture in force on its task.
+    fn command(&self, name: &'static str, writes: bool) -> BackendReply<'_> {
         Box::pin(async move {
+            let _running = Arc::clone(&self.running);
+            let held = lock(&self.held).contains(name);
+            if held {
+                let _ = self.gate.acquire().await;
+            }
+            let panics = lock(&self.panicking).contains(name);
+            assert!(!panics, "the backend broke");
+            let stale = FenceCapture::current().is_some_and(|capture| !capture.is_current());
+            if writes && stale {
+                return Err(BackendError);
+            }
             lock(&self.commands).push(name.into());
             Ok(Some(name.into()))
         })
@@ -248,6 +267,8 @@ impl ResponderBackend for Backend {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            let panics = lock(&self.panicking).contains(&content);
+            assert!(!panics, "the backend broke");
             if lock(&self.failing).contains(&content) {
                 return Err(BackendError);
             }
@@ -256,23 +277,23 @@ impl ResponderBackend for Backend {
     }
 
     fn new_session(&self, _: ResponderContext) -> BackendReply<'_> {
-        self.command("new")
+        self.command("new", true)
     }
 
     fn reset_session(&self, _: ResponderContext) -> BackendReply<'_> {
-        self.command("reset")
+        self.command("reset", true)
     }
 
     fn stop_turn(&self, _: ResponderContext) -> BackendReply<'_> {
-        self.command("stop")
+        self.command("stop", false)
     }
 
     fn status(&self, _: ResponderContext) -> BackendReply<'_> {
-        self.command("status")
+        self.command("status", false)
     }
 
     fn help(&self, _: ResponderContext) -> BackendReply<'_> {
-        self.command("help")
+        self.command("help", false)
     }
 }
 

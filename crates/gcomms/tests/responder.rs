@@ -390,6 +390,7 @@ async fn an_answer_runs_one_turn_however_often_it_is_queued() -> Result<()> {
     rig.responder.drain().await;
 
     assert_eq!(rig.backend.turns(), ["/reset"]);
+    assert_eq!(rig.answers.claims(), [owed.id], "it was queued once");
     assert!(rig.backend.commands().is_empty());
     assert_eq!(rig.answers.outcome(owed.id), "delivered");
     assert!(
@@ -445,6 +446,37 @@ async fn a_failed_answer_is_shown_and_never_run_again() -> Result<()> {
     assert_eq!(rig.backend.turns(), ["approve"]);
     assert_eq!(rig.answers.outcome(owed.id), "failed");
     assert_eq!(rig.comms.shown(), ["1:failed"]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_that_panics_says_nothing_and_lets_the_next_one_run() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.backend.panic("status");
+    rig.responder.handle_message(message("/status")).await;
+    rig.responder.handle_message(message("/help")).await;
+    assert_eq!(rig.backend.commands(), ["help"]);
+    assert_eq!(rig.comms.sent(), [sent(CHAT, "help")]);
+    Ok(())
+}
+
+/// A panic ends one turn, and its conversation goes on.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_panics_is_a_failed_turn() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    let owed = rig.answers.owe(answer("approve", "pending", 1));
+    rig.backend.panic("approve");
+    rig.backend.panic("chat");
+    rig.backend.reply("next", "done");
+    rig.responder.handle_message(owed.clone()).await;
+    rig.responder.handle_message(message("chat")).await;
+    rig.responder.handle_message(message("next")).await;
+    rig.wait(Duration::from_secs(5)).await;
+    assert_eq!(rig.answers.outcome(owed.id), "failed");
+    assert_eq!(rig.comms.shown(), ["1:failed"]);
+    assert_eq!(rig.backend.turns(), ["approve", "chat", "next"]);
+    assert_eq!(rig.comms.sent(), [sent(CHAT, "done")]);
     Ok(())
 }
 
@@ -726,6 +758,8 @@ async fn losing_the_lease_stops_the_running_turns() -> Result<()> {
     rig.bind(2).await;
     rig.responder.drain().await;
     assert_eq!(rig.answers.outcome(owed.id), "in_doubt");
+    let shown = rig.comms.shown();
+    assert_eq!(shown, ["1:in_doubt"], "a stopped turn did not fail");
     rig.responder.handle_message(message("chat")).await;
     rig.pass().await;
     assert_eq!(rig.backend.running(), 1);
@@ -734,6 +768,45 @@ async fn losing_the_lease_stops_the_running_turns() -> Result<()> {
     rig.bind(3).await;
     assert_eq!(rig.backend.running(), 0);
     assert_eq!(rig.backend.turns(), ["approve", "chat"]);
+    Ok(())
+}
+
+/// Nobody reported the loss yet, so the command itself goes on.
+#[tokio::test(start_paused = true)]
+async fn a_command_admitted_before_a_lost_lease_neither_writes_nor_replies_after_it() -> Result<()>
+{
+    for (content, name, ran) in [("/new", "new", 0), ("/status", "status", 1)] {
+        let rig = Rig::new(Rig::open())?;
+        rig.bind(1).await;
+        rig.backend.hold(name);
+        let lost = async {
+            rig.pass().await;
+            assert_eq!(rig.backend.running(), 1);
+            rig.change_lease(2);
+            rig.backend.release();
+        };
+        tokio::join!(rig.responder.handle_message(message(content)), lost);
+        assert_eq!(rig.backend.commands().len(), ran, "{content}");
+        assert!(rig.comms.sent().is_empty(), "{content}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_the_lease_stops_a_running_command() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    rig.backend.hold("status");
+    let lost = async {
+        rig.pass().await;
+        assert_eq!(rig.backend.running(), 1);
+        rig.change_lease(2);
+        rig.responder.lose_lease().await;
+        assert_eq!(rig.backend.running(), 0);
+    };
+    tokio::join!(rig.responder.handle_message(message("/status")), lost);
+    assert!(rig.backend.commands().is_empty());
+    assert!(rig.comms.sent().is_empty());
     Ok(())
 }
 
