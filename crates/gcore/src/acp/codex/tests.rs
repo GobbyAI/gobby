@@ -123,7 +123,7 @@ const PID: &str = r#"read -r frame; echo "{\"id\":2,\"result\":$$}""#;
 
 /// Whether the child is gone. A zombie still counts as present.
 #[cfg(unix)]
-fn reaped(pid: &Value) -> bool {
+pub(super) fn reaped(pid: &Value) -> bool {
     let pid = libc::pid_t::try_from(pid.as_i64().unwrap()).unwrap();
     // SAFETY: signal 0 only checks that the process exists.
     let found = unsafe { libc::kill(pid, 0) } == 0;

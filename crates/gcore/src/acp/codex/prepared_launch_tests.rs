@@ -79,6 +79,62 @@ echo '{"id":1,"error":{"code":-32603,"message":"fixture initialize refused"}}'"#
 }
 
 #[tokio::test]
+async fn empty_prepared_argv_is_refused_and_cleaned_up() {
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let mut options = prepared("exit 99", &cleaned);
+    options.prepared_launch.as_mut().unwrap().argv.clear();
+    let result = CodexClient::connect(options, CodexCallbacks::default()).await;
+    assert!(matches!(result, Err(ClientError::Refused(_))));
+    assert_eq!(cleaned.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn prepared_cleanup_follows_reaping_on_forced_stop_and_drop() {
+    for explicit_stop in [true, false] {
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let pid = Arc::new(Mutex::new(None::<Value>));
+        let mut options = prepared(
+            r#"trap '' TERM
+IFS= read -r initialize
+echo '{"id":1,"result":{}}'
+IFS= read -r initialized
+IFS= read -r status
+printf '{"id":2,"result":%s}\n' "$$"
+while IFS= read -r line; do :; done"#,
+            &cleaned,
+        );
+        options.prepared_launch.as_mut().unwrap().cleanup = Box::new({
+            let cleaned = cleaned.clone();
+            let pid = pid.clone();
+            move || {
+                let pid = pid.lock().unwrap();
+                if pid.as_ref().is_some_and(super::tests::reaped) {
+                    cleaned.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        let client = CodexClient::connect(options, CodexCallbacks::default())
+            .await
+            .expect("the prepared fixture must start");
+        *pid.lock().unwrap() = Some(client.account_status().await.unwrap());
+        if explicit_stop {
+            tokio::time::pause();
+            client.stop().await.unwrap();
+            tokio::time::resume();
+        }
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while cleaned.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cleanup must observe that the child was reaped");
+        assert_eq!(cleaned.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
 async fn prepared_launch_and_attach_are_mutually_exclusive() {
     let cleaned = Arc::new(AtomicUsize::new(0));
     let mut options = prepared("exit 99", &cleaned);
