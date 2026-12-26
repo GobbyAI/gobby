@@ -13,6 +13,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use super::launch::{LaunchHistory, SandboxPolicy, SandboxSnapshot};
 use super::ports::StoredChat;
 use super::*;
 use crate::caller_turn::CallerTurn;
@@ -81,6 +82,7 @@ impl WsSender for Output {
 #[derive(Default)]
 struct Fake {
     normal_mode: AtomicBool,
+    provider_mode_context: AtomicBool,
     mode_gate_results: Mutex<Vec<provider_mode::ObservedGate>>,
     provider_mode_ready: Notify,
     resume_mode_probe: Notify,
@@ -146,6 +148,35 @@ impl Fake {
 }
 
 impl HostPorts for Fake {
+    fn launch<'a>(
+        &'a self,
+        _provider: &'a str,
+        _request: &'a TurnRequest,
+        row: &'a StoredChat,
+    ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
+        Box::pin(async move {
+            Ok(ProviderLaunch {
+                cwd: row.project_root.clone().unwrap_or_else(std::env::temp_dir),
+                workspace_generation: row.config.workspace_generation,
+                model: row.model.clone(),
+                reasoning_effort: None,
+                permission_mode: row.config.mode,
+                sandbox: SandboxSnapshot {
+                    policy_hash: "fixture-policy".into(),
+                    policy: SandboxPolicy::Disabled,
+                },
+                daemon_port: 1,
+                websocket_port: 2,
+                provider_resume_id: None,
+                session_ref: None,
+                source_session_id: None,
+                history: LaunchHistory::None,
+                system_prompt_override: None,
+                agy_hook_proof: None,
+            })
+        })
+    }
+
     fn read<'a>(
         &'a self,
         conversation: &'a str,
@@ -247,7 +278,24 @@ impl HostPorts for Fake {
 struct Provider(&'static str, Arc<Fake>);
 
 impl ProviderHost for Provider {
-    fn start<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        if mode == ChatMode::Normal && self.1.provider_mode_context.load(Ordering::SeqCst) {
+            Some("Provider mode instructions".into())
+        } else {
+            super::interactions::managed_mode_context(mode, approved, feedback)
+        }
+    }
+
+    fn start<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        _launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.1.record(&format!("start {}", self.0));
             if self.1.hold_start.load(Ordering::SeqCst) {
@@ -341,7 +389,7 @@ impl ProviderHost for Provider {
             if self.1.stream_failed.load(Ordering::SeqCst) {
                 return Err(TurnStreamError::Internal);
             }
-            if plan_mode {
+            if track_prompt {
                 callbacks
                     .prompt_delivered(&request.request_id)
                     .await

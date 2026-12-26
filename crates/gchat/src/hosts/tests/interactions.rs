@@ -1207,6 +1207,34 @@ async fn next_prompt(rig: &Rig, turn: &str) -> (Callbacks, String) {
 }
 
 #[tokio::test]
+async fn normal_mode_context_does_not_settle_plan_feedback() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    rig.fake.provider_mode_context.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    let session = rig
+        .hosts
+        .registry
+        .sessions()
+        .get(&target())
+        .unwrap()
+        .clone();
+    session.state().plan.request_changes(Some("revision A"));
+    finish_prompt(&rig, &callbacks, TURN).await;
+
+    rig.send("chat_message", "normal").await;
+    tokio::time::timeout(WAIT, rig.fake.started.notified())
+        .await
+        .unwrap();
+    let callbacks = rig.hosts.callbacks(&target()).unwrap();
+    let prompt = rig.fake.prompts.lock().unwrap().pop().unwrap_or_default();
+    assert!(prompt.contains("Provider mode instructions"));
+    assert!(!prompt.contains("revision A"));
+    finish_prompt(&rig, &callbacks, "normal").await;
+    assert_eq!(session.state().plan.feedback.as_deref(), Some("revision A"));
+}
+
+#[tokio::test]
 async fn feedback_is_settled_only_for_the_delivered_prompt() {
     for (replacement, send) in [
         (Some("revision B"), "success"),
