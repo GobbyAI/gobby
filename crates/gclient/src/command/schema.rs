@@ -169,7 +169,7 @@ mod tests {
             },
         );
         assert_eq!(calls, 2);
-        assert_eq!(output.stdout, b"Schema is at version 5\n");
+        assert_eq!(output.stdout, "Schema is at version 5\n");
         let contender = File::options().read(true).write(true).open(lock)?;
         assert!(try_exclusive_lock(&contender)?);
         Ok(())
