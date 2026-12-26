@@ -193,6 +193,7 @@ async fn seed(pool: &Pool) {
         "model": "claude-sonnet-4-5",
         "surfaces": ["spawn", "persona"],
         "prompts": {"agent": "Synthetic AG-1 model seat.", "persona": "Synthetic AG-1 persona."},
+        "workflows": {"rule_selectors": {"include": ["name:synthetic-agents-mcp-*"], "exclude": []}},
     });
     client
         .execute(
