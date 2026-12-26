@@ -779,6 +779,9 @@ mod compact_workflow_prune_tests {
 }
 
 #[cfg(test)]
+mod hourly_isolation_tests;
+
+#[cfg(test)]
 mod chat_attachment_cleanup_tests {
     use std::sync::Arc;
     use std::time::Duration;
