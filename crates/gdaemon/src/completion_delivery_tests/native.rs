@@ -1,18 +1,26 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome};
 use gobby_agents::runs::completion::{CompletionHandoff, ExitFacts, compose_exit};
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::{Extensions, FamilyContext, lifecycle::SpawnKind};
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::recovery_step::{
+    BarrierOutcome, RecoveryRegistry, RecoverySlot, StepInput, StepOutput, StepTiming,
+};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
 use super::{RUN, subscribers_database};
+use crate::completion_delivery::native::{NativeDelivery, NativePort, install};
 
 #[path = "wake_intent.rs"]
 mod wake_intent;
@@ -24,30 +32,17 @@ const PROJECT: Uuid = Uuid::from_u128(0x5203);
 const FIRST: Uuid = Uuid::from_u128(0x5204);
 const SECOND: Uuid = Uuid::from_u128(0x5205);
 
-// The production entry points are introduced after the tests-first commit.
-struct NativeDelivery;
-
-impl NativeDelivery {
-    fn new(_: Arc<Pool>, _: Arc<Mailbox>, _: Uuid) -> Self {
-        Self
-    }
-
-    async fn deliver(&self, _: &CompletionHandoff) -> Result<(), TransactionError> {
-        Ok(())
-    }
-
-    async fn recover(&self) -> Result<(), TransactionError> {
-        Ok(())
-    }
+struct Wakes {
+    delivered: Mutex<Vec<(Uuid, Uuid)>>,
+    fail_next: AtomicBool,
+    defer_next: AtomicBool,
+    pool: Arc<Pool>,
 }
-
-#[derive(Default)]
-struct Wakes(Mutex<Vec<(Uuid, Uuid)>>);
 
 impl Wakes {
     fn sessions(&self) -> Vec<Uuid> {
         let mut sessions: Vec<_> = self
-            .0
+            .delivered
             .lock()
             .unwrap()
             .iter()
@@ -64,21 +59,68 @@ impl WakeDispatcher for Wakes {
         messages: &'a [Message],
     ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>> {
         Box::pin(async move {
-            let outcomes = messages
-                .iter()
-                .map(|message| {
-                    self.0
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err(DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "fixture dispatcher unavailable",
+                ));
+            }
+            if self.defer_next.swap(false, Ordering::AcqRel) {
+                return Ok(messages
+                    .iter()
+                    .map(|message| WakeOutcome {
+                        message_id: message.id,
+                        session_id: message.to_session,
+                        delivered: false,
+                        details: json!({"decline_reason": "session_active"}),
+                    })
+                    .collect());
+            }
+            let mut outcomes = Vec::with_capacity(messages.len());
+            for message in messages {
+                // Stand in for the shared replay adapter's durable receipt while
+                // recording which notices would reach the host.
+                let delivered = self
+                    .pool
+                    .fenced_transaction(None, async |tx| -> Result<bool, TransactionError> {
+                        let session = message.to_session;
+                        tx.query_one("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&session])
+                            .await?;
+                        let row = tx
+                            .query_opt(
+                                "SELECT (variables->>'live_wake_sent_at')::timestamptz >= $2
+                                 FROM session_variables WHERE session_id = $1",
+                                &[&session, &message.sent_at],
+                            )
+                            .await?;
+                        if row.and_then(|row| row.get(0)) == Some(true) {
+                            return Ok(false);
+                        }
+                        tx.execute(
+                            "INSERT INTO session_variables (session_id, variables)
+                             VALUES ($1, jsonb_build_object('live_wake_sent_at', statement_timestamp()))
+                             ON CONFLICT (session_id) DO UPDATE
+                             SET variables = session_variables.variables || EXCLUDED.variables",
+                            &[&session],
+                        )
+                        .await?;
+                        Ok(true)
+                    })
+                    .await
+                    .map_err(DomainError::internal)?;
+                if delivered {
+                    self.delivered
                         .lock()
                         .unwrap()
                         .push((message.id, message.to_session));
-                    WakeOutcome {
-                        message_id: message.id,
-                        session_id: message.to_session,
-                        delivered: true,
-                        details: json!({}),
-                    }
-                })
-                .collect();
+                }
+                outcomes.push(WakeOutcome {
+                    message_id: message.id,
+                    session_id: message.to_session,
+                    delivered,
+                    details: json!({}),
+                });
+            }
             Ok(outcomes)
         })
     }
@@ -135,7 +177,12 @@ impl Hub {
             .await?;
         drop(client);
         pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
-        let wakes = Arc::new(Wakes::default());
+        let wakes = Arc::new(Wakes {
+            delivered: Mutex::default(),
+            fail_next: AtomicBool::default(),
+            defer_next: AtomicBool::default(),
+            pool: pool.clone(),
+        });
         let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), wakes.clone()));
         Ok(Self {
             database,
@@ -218,6 +265,52 @@ fn oracle(case_id: &str) -> Value {
         .find(|case| case["id"] == case_id)
         .unwrap_or_else(|| panic!("missing recorded completion case {case_id}"))
         .clone()
+}
+
+#[tokio::test]
+async fn native_delivery_registers_each_start_and_holds_queued_sessions() -> Result<()> {
+    let hub = Hub::new().await?;
+    hub.run(RUN, MACHINE, "success", None, &[FIRST, SECOND])
+        .await?;
+    let mut extensions = Extensions::new();
+    let registry = RecoveryRegistry::default();
+    let (port, _retry) = NativePort::new();
+    extensions.insert(registry.clone());
+    extensions.insert(port.clone());
+    let wakes: Arc<dyn WakeDispatcher> = hub.wakes.clone();
+    extensions.insert(wakes);
+    let ctx = FamilyContext::unconfigured();
+    install(&ctx, &extensions, hub.pool.clone(), MACHINE);
+    assert!(port.live().is_none(), "the default serves through Python");
+    let steps = registry.freeze();
+    let [step] = steps.as_slice() else {
+        panic!("expected one completion recovery step");
+    };
+    assert_eq!(step.slot, RecoverySlot::CompletionSubscriberRecovery);
+    assert_eq!(step.timing, StepTiming::EveryStart);
+    let barrier = BarrierOutcome {
+        queued_session_ids: vec![FIRST.to_string()],
+        session_recovery_safe: true,
+        ..BarrierOutcome::fail_closed()
+    };
+    let result = step
+        .step
+        .run(
+            &ctx,
+            StepInput {
+                spawn: SpawnKind::FirstStart,
+                restart_horizon_ms: 0,
+                drain: None,
+                outcome: Some(&barrier),
+                barrier: None,
+                barrier_complete: Some(true),
+            },
+        )
+        .await;
+    assert_eq!(result, Ok(StepOutput::Done));
+    assert_eq!(hub.notices(RUN).await?.len(), 2);
+    assert_eq!(hub.wakes.sessions(), [SECOND]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -346,6 +439,35 @@ async fn native_delivery_retries_a_failed_settlement_without_an_extra_row() -> R
         .await?;
 
     delivery.recover().await?;
+    delivery.recover().await?;
+    assert!(hub.subscribers(RUN).await?.is_empty());
+    assert_eq!(hub.notices(RUN).await?.len(), 1);
+    assert_eq!(hub.wakes.sessions(), [FIRST]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_delivery_recovers_after_a_locked_run_times_out() -> Result<()> {
+    let hub = Hub::new().await?;
+    hub.run(RUN, MACHINE, "success", None, &[FIRST]).await?;
+    let (mut owner, connection) = tokio_postgres::connect(hub.database.url(), NoTls).await?;
+    tokio::spawn(connection);
+    let lock = owner.transaction().await?;
+    lock.query_one(
+        "SELECT id FROM agent_runs WHERE id = $1 FOR UPDATE",
+        &[&RUN],
+    )
+    .await?;
+
+    let delivery = hub.delivery();
+    let deadline = Instant::now() + Duration::from_millis(750);
+    assert!(delivery.recover_before(&[], deadline).await.is_err());
+    assert!(Instant::now() >= deadline);
+    assert_eq!(hub.subscribers(RUN).await?, [FIRST]);
+    assert!(hub.notices(RUN).await?.is_empty());
+    assert!(hub.wakes.sessions().is_empty());
+    lock.rollback().await?;
+
     delivery.recover().await?;
     assert!(hub.subscribers(RUN).await?.is_empty());
     assert_eq!(hub.notices(RUN).await?.len(), 1);
