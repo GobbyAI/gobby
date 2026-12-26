@@ -760,9 +760,8 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
-/// No registered family declares preflight ownership, so every route-table family's
-/// preflights still reach Python. A family that answers its own preflights overrides
-/// `preflight_owned` and changes this list in the same commit.
+/// Pin preflight ownership at the registered route prefixes and the dormant Tasks
+/// candidate. Update this inventory when a family changes `preflight_owned`.
 #[test]
 fn route_table_preflight_inventory_matches_owned_paths() {
     let methods: Vec<Method> = [
@@ -797,6 +796,20 @@ fn route_table_preflight_inventory_matches_owned_paths() {
             ("skills", "POST".to_owned(), "/api/skills"),
         ]
     );
+
+    let tasks: &dyn RouteFamily<FrontDoorState> = &gobby_tasks::family::TASKS;
+    for (method, path, expected) in [
+        (Method::POST, "/api/tasks", true),
+        (Method::POST, "/api/tasks/1/close", true),
+        (Method::PUT, "/api/tasks/1/close", false),
+        (Method::POST, "/api/tasks/1/claim", false),
+    ] {
+        assert_eq!(
+            tasks.preflight_owned(&method, path),
+            expected,
+            "{method} {path}"
+        );
+    }
 }
 
 /// Only the families answering a route Python serves to a caller a class B cookie

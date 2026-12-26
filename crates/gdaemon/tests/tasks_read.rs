@@ -18,7 +18,7 @@
 //!
 //! Compare legs are read from the compare log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -263,6 +263,11 @@ const CASE_PROJECTS: &[(&str, &str, Option<&str>)] = &[
     (
         "tasks_http_dependencies_list_preflight",
         "6c3439b7-ea4a-5441-938b-00b1733fce7f",
+        None,
+    ),
+    (
+        "tasks_http_close_preflight",
+        "08c871fb-2676-526e-8386-1c93a12a21f2",
         None,
     ),
     (
@@ -2549,6 +2554,114 @@ fn tasks_http_refs_and_methods_match_python() {
             "task references and methods answer as Python does, with no handler for 405s",
         );
     });
+    run.teardown().expect("drop the run database");
+}
+
+#[test]
+fn tasks_http_close_preflight_replays_without_a_database_delta() {
+    let case = "tasks_http_close_preflight";
+    let run = seeded(&[case]);
+    let before = database_contents(run.url());
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let exchange = Exchange::recorded(case);
+        harness.python.answer_exchange(&exchange);
+        let proxy = harness
+            .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+            .await;
+        proxy_leg(&harness, &proxy, &exchange, &[]).await;
+        let door = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        refused_leg(&harness, &door, &exchange, &[])
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+    });
+    let changed = changed_entries(&before, &database_contents(run.url()));
+    assert!(changed.is_empty(), "{case} changed tables: {changed:?}");
+    run.teardown().expect("drop the run database");
+}
+
+#[test]
+fn tasks_http_owned_write_preflights_match_python() {
+    let run = run_database();
+    let before = database_contents(run.url());
+    let tasks: &dyn RouteFamily<FrontDoorState> = &gobby_tasks::family::TASKS;
+    let mut cases = Vec::new();
+    let mut methods = BTreeSet::new();
+    for file in std::fs::read_dir(v3_dir()).expect("read the HTTP corpus") {
+        let name = file.expect("corpus entry").file_name();
+        let name = name.to_str().expect("UTF-8 corpus name");
+        let Some(case) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !case.starts_with("tasks_http_") || !case.ends_with("_preflight") {
+            continue;
+        }
+        let recorded = recording(case);
+        let request = &recorded["request"];
+        let method = request["headers"]["Access-Control-Request-Method"]
+            .as_str()
+            .expect("recorded requested method");
+        let parts = Request::builder()
+            .method(method)
+            .uri(request["path"].as_str().expect("recorded path"))
+            .body(())
+            .expect("recorded request")
+            .into_parts()
+            .0;
+        if !matches!(parts.method, Method::GET | Method::HEAD) && tasks.claims(&parts) {
+            methods.insert(method.to_owned());
+            cases.push(Exchange::from_recording(case, &recorded));
+        }
+    }
+    assert_eq!(
+        methods,
+        BTreeSet::from(["DELETE", "PATCH", "POST"].map(str::to_owned))
+    );
+    cases.sort_by(|left, right| left.case.cmp(&right.case));
+
+    // The recorded forbidden-origin response applies before route dispatch.
+    let denied_case = "tasks_http_preflight_disallowed_origin";
+    let denied_origin = recording(denied_case)["request"]["headers"]["Origin"]
+        .as_str()
+        .expect("recorded disallowed origin")
+        .to_owned();
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        let mut failures = Vec::new();
+        for allowed in &cases {
+            check(
+                &mut failures,
+                &allowed.case,
+                refused_leg(&harness, &native, allowed, &[]).await,
+            );
+            let mut denied = Exchange::recorded(denied_case);
+            denied.case = format!("{} with disallowed origin", allowed.case);
+            denied.target.clone_from(&allowed.target);
+            denied.headers.clone_from(&allowed.headers);
+            let (_, origin) = denied
+                .headers
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case("origin"))
+                .expect("recorded Origin header");
+            origin.clone_from(&denied_origin);
+            check(
+                &mut failures,
+                &denied.case,
+                refused_leg(&harness, &native, &denied, &[]).await,
+            );
+        }
+        report(&failures, "owned write preflights match the Python corpus");
+    });
+    let changed = changed_entries(&before, &database_contents(run.url()));
+    assert!(
+        changed.is_empty(),
+        "write preflights changed tables: {changed:?}"
+    );
     run.teardown().expect("drop the run database");
 }
 
