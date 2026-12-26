@@ -8673,6 +8673,10 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Preload settings reader landed (#26874, landing 1248).** Candidate `99f8237228a4ca66609b7ecad4f31f8193702b3e` (GREEN 4918 `f15d5f0678fd3c77dd0614d25c169b89c04b4a2f`, RED 4917 `b783282efcf9f39c5b7999ad4077d432e8dae87d`) landed at `5e836fb5e5c24493294bd69d837ac14c87fc0300`; the preload settings reader row above describes it. Schema identity root `9718798f`, latest migration 511; activation at cutover. Reads: static `6a04e472` and merge `7c0c18ef`; security `sec-23402-4918-4efa5e18` and `sec-23402-4918m-11c7fe0c`. Run 4918 MATCH `d734b813`. Ownership (coordinator `e0adf003`; security `bfbe5287`: no migration 512 needed): migration 511 enforces the reader role's shape (attributes, its single `pg_read_all_settings` membership with ADMIN FALSE, INHERIT TRUE, SET FALSE, and zero members) and the function's ownership in each database. It does not check what else a pre-existing role of that name owns, which narrows the migration header's "owns only this function".
 
+- **Dormant native health body (#27420).** Candidate `7c4f7b22bddac65efe3ae369c7bddaebd7854949` keeps Proxy as the default for `GET /api/health`. Security review `e78df6fa` confirms that native health may return `hook_runtime.stamp_path` and the observed `install_dir` to the same callers as Python. `gobby sync` reads `install_dir`.
+  - Before switching `/api/health` or `/api/admin/status` to Native, move hook stamp filesystem I/O off the request path. Bound the observation by file type, size, and time. Keep the fixed read-error diagnostic and cover oversized or unsuitable stamps in validation. Coordinator `ac372e4f` and static review `76945de6`.
+  - Before #26036 binds `GtermHealthPort`, show that `last_error`, `host_mismatch`, and `failure_reason` contain only text Python exposes today. Verify that a path marker and a credential marker in the underlying error stay out of the public response. Security review `a2d68d20`.
+
 <!-- gport:end found:OBS -->
 
 ### PROJ-2
