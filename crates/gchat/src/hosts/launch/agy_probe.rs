@@ -236,9 +236,8 @@ impl PreparedAgyProbe {
         let runner = canonical_file(runner_path, false)
             .and_then(file_hash)
             .map_err(|_| ProbeError::UnpinnedSandbox)?;
-        let manifest_path = runner_path
-            .parent()
-            .ok_or(ProbeError::UnpinnedSandbox)?
+        let install_root = runner_path.parent().ok_or(ProbeError::UnpinnedSandbox)?;
+        let manifest_path = install_root
             .join("node_modules")
             .join(SRT_PACKAGE)
             .join("package.json");
@@ -246,6 +245,7 @@ impl PreparedAgyProbe {
         verify_write_policy(
             &config,
             &self.chat_environment,
+            install_root,
             &[
                 &self.hook_registration,
                 &self.installed_ghook,
@@ -256,6 +256,7 @@ impl PreparedAgyProbe {
                 &manifest_path,
             ],
         )?;
+        verify_install_tree(install_root).map_err(|_| ProbeError::UnpinnedSandbox)?;
         Ok(ProbeFiles {
             executable,
             registration: hook_registration_hash(&registration),
@@ -412,6 +413,7 @@ fn read_runtime_manifest(path: &Path) -> Result<[u8; 32], ProbeError> {
 fn verify_write_policy(
     bytes: &[u8],
     environment: &ProviderEnvironment,
+    install_root: &Path,
     protected: &[&Path],
 ) -> Result<(), ProbeError> {
     #[derive(Deserialize)]
@@ -419,24 +421,43 @@ fn verify_write_policy(
         filesystem: Filesystem,
     }
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Filesystem {
         allow_write: Vec<String>,
         deny_write: Vec<String>,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(rename = "allowRead")]
+        _allow_read: Option<Vec<serde_json::Value>>,
+        #[serde(rename = "denyRead")]
+        _deny_read: Option<Vec<serde_json::Value>>,
+        #[serde(rename = "allowGitConfig", default)]
+        _allow_git_config: bool,
     }
 
     let Config { filesystem } =
         serde_json::from_slice(bytes).map_err(|_| ProbeError::UnpinnedSandbox)?;
+    if filesystem.disabled {
+        return Err(ProbeError::UnpinnedSandbox);
+    }
     let mut allowed = filesystem
         .allow_write
         .iter()
-        .map(|entry| resolve_write_entry(entry, false))
+        .map(|entry| {
+            let (path, _) = write_entry(entry)?;
+            resolve_write_grant(path).map_err(|_| ProbeError::UnpinnedSandbox)
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let denied = filesystem
-        .deny_write
-        .iter()
-        .map(|entry| resolve_write_entry(entry, true))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut denied = Vec::new();
+    for entry in &filesystem.deny_write {
+        let (path, glob) = write_entry(entry)?;
+        if !glob
+            && let Ok(resolved) = fs::canonicalize(path)
+            && resolved.as_os_str() == path.as_os_str()
+        {
+            denied.push(resolved);
+        }
+    }
 
     let home = environment
         .get(OsStr::new("HOME"))
@@ -452,9 +473,16 @@ fn verify_write_policy(
         home.join(".npm/_logs"),
         home.join(".claude/debug"),
     ] {
-        allowed.push(resolve_default_grant(&path).map_err(|_| ProbeError::UnpinnedSandbox)?);
+        allowed.push(resolve_write_grant(&path).map_err(|_| ProbeError::UnpinnedSandbox)?);
     }
 
+    if allowed
+        .iter()
+        .any(|grant| install_root.starts_with(grant) || grant.starts_with(install_root))
+        && !denied.iter().any(|deny| install_root.starts_with(deny))
+    {
+        return Err(ProbeError::UnpinnedSandbox);
+    }
     for file in protected {
         if allowed.iter().any(|grant| file.starts_with(grant))
             && !denied.iter().any(|deny| file.starts_with(deny))
@@ -466,37 +494,70 @@ fn verify_write_policy(
 }
 
 #[cfg(unix)]
-fn resolve_write_entry(entry: &str, require_canonical: bool) -> Result<PathBuf, ProbeError> {
+fn write_entry(entry: &str) -> Result<(&Path, bool), ProbeError> {
     let path = Path::new(entry);
-    if !path.is_absolute()
-        || entry.contains(['*', '?', '[', ']', '{', '}'])
-        || entry.split('/').any(|part| matches!(part, "." | ".."))
-    {
+    if !path.is_absolute() || entry.split('/').any(|part| matches!(part, "." | "..")) {
         return Err(ProbeError::UnpinnedSandbox);
     }
-    let resolved = fs::canonicalize(path).map_err(|_| ProbeError::UnpinnedSandbox)?;
-    if require_canonical && resolved.as_os_str() != path.as_os_str() {
-        return Err(ProbeError::UnpinnedSandbox);
-    }
-    Ok(resolved)
+    let Some(first_glob) = entry.find(['*', '?', '[', ']']) else {
+        return Ok((path, false));
+    };
+    // A literal grant on the enclosing directory covers every match of the glob.
+    let separator = entry[..first_glob]
+        .rfind('/')
+        .ok_or(ProbeError::UnpinnedSandbox)?;
+    Ok((Path::new(&entry[..separator.max(1)]), true))
 }
 
 #[cfg(unix)]
-fn resolve_default_grant(path: &Path) -> io::Result<PathBuf> {
+fn resolve_write_grant(path: &Path) -> io::Result<PathBuf> {
     match fs::canonicalize(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // Resolve aliases in the existing prefix of a default SRT may create later.
+            // Resolve aliases in the existing prefix of a grant that may be created later.
             match fs::symlink_metadata(path) {
                 Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
                     let parent = path.parent().ok_or(error)?;
                     let name = path.file_name().ok_or(missing)?;
-                    Ok(resolve_default_grant(parent)?.join(name))
+                    Ok(resolve_write_grant(parent)?.join(name))
                 }
                 _ => Err(error),
             }
         }
         resolved => resolved,
     }
+}
+
+#[cfg(unix)]
+fn verify_install_tree(root: &Path) -> io::Result<()> {
+    if fs::canonicalize(root)?.as_os_str() != root.as_os_str() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "noncanonical sandbox installation",
+        ));
+    }
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_symlink() {
+                if !fs::canonicalize(entry.path())?.starts_with(root) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "sandbox installation link leaves its root",
+                    ));
+                }
+            } else if !kind.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unsupported entry in sandbox installation",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

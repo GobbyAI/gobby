@@ -80,6 +80,12 @@ impl Fixture {
         fs::create_dir_all(root.join(RUNTIME_DIST)).expect("fixture package directory");
         fs::write(root.join("srt-install/runner.mjs"), "// fixture runner\n")
             .expect("fixture runner");
+        fs::create_dir(root.join("srt-install/node_modules/.bin")).expect("runtime bin directory");
+        std::os::unix::fs::symlink(
+            "../../runner.mjs",
+            root.join("srt-install/node_modules/.bin/srt"),
+        )
+        .expect("internal runtime symlink");
         fs::write(
             root.join(RUNTIME_PACKAGE),
             r#"{"name":"@anthropic-ai/sandbox-runtime","version":"0.0.79"}"#,
