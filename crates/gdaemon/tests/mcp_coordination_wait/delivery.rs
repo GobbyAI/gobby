@@ -32,6 +32,26 @@ struct Wakes {
     fail_next: AtomicBool,
 }
 
+#[derive(Default)]
+struct PausedWake {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    wakes: Wakes,
+}
+
+impl WakeDispatcher for PausedWake {
+    fn dispatch<'a>(
+        &'a self,
+        messages: &'a [Message],
+    ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            self.wakes.dispatch(messages).await
+        })
+    }
+}
+
 impl Wakes {
     fn count(&self) -> usize {
         self.ids.lock().expect("wakes").len()
@@ -176,14 +196,42 @@ fn shutdown_then_restart_recovers_backlog_once() -> Result<()> {
 }
 
 #[test]
-fn lost_lease_stops_worker_before_completion_writes_or_wake() -> Result<()> {
-    assert_safe_diagnostic(
-        "Coordination wait delivery stopped after lease loss",
-        verify_lease_loss,
-    )
+fn shutdown_drains_a_committed_wake_without_starting_another() -> Result<()> {
+    fixture(async |pool| {
+        let dispatcher = Arc::new(PausedWake::default());
+        let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, dispatcher.clone())?;
+        let first = register(&pool, "in-flight").await?;
+        deliver_message(&pool, OWNER, WAITER, Some("in-flight")).await?;
+        tokio::time::timeout(LIMIT, dispatcher.entered.notified()).await?;
+        assert_eq!(stored(&pool, &first).await?.2, 1);
+
+        let pending = register(&pool, "queued").await?;
+        deliver_message(&pool, OWNER, WAITER, Some("queued")).await?;
+        let mut stop = std::pin::pin!(worker.shutdown());
+        let pending_shutdown = std::future::poll_fn(|cx| {
+            use std::future::Future;
+            std::task::Poll::Ready(stop.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(pending_shutdown, "shutdown must wait for the committed wake");
+        dispatcher.resume.notify_one();
+        tokio::time::timeout(LIMIT, stop).await??;
+
+        assert_eq!(dispatcher.wakes.count(), 1);
+        assert_eq!(stored(&pool, &first).await?, ("released".into(), true, 1));
+        assert_eq!(stored(&pool, &pending).await?, ("released".into(), false, 0));
+        Ok(())
+    })
 }
 
-fn assert_safe_diagnostic(expected: &str, exercise: impl FnOnce() -> Result<()>) -> Result<()> {
+#[test]
+fn lost_lease_stops_worker_before_completion_writes_or_wake() -> Result<()> {
+    let log = capture_log(verify_lease_loss)?;
+    assert!(log.contains("Coordination wait delivery stopped after lease loss"));
+    Ok(())
+}
+
+fn capture_log(exercise: impl FnOnce() -> Result<()>) -> Result<String> {
     let logs = CapturedLog::default();
     let by_writer = logs.clone();
     let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
@@ -195,10 +243,9 @@ fn assert_safe_diagnostic(expected: &str, exercise: impl FnOnce() -> Result<()>)
     tracing::subscriber::with_default(subscriber, exercise)?;
     let logs = logs.0.lock().expect("log buffer");
     let text = std::str::from_utf8(&logs)?;
-    assert!(text.contains(expected), "expected diagnostic was absent");
     assert!(!text.contains(KEY_MARKER));
     assert!(!text.contains(MESSAGE_MARKER));
-    Ok(())
+    Ok(text.to_owned())
 }
 
 fn verify_lease_loss() -> Result<()> {
@@ -276,10 +323,11 @@ fn live_worker_delivers_deadline_and_status_once() -> Result<()> {
 
 #[test]
 fn dispatcher_failure_preserves_durable_receipt_and_keeps_consuming() -> Result<()> {
-    assert_safe_diagnostic(
-        "Live wake failed after the coordination notice was persisted",
-        verify_failed_dispatch,
-    )
+    let log = capture_log(verify_failed_dispatch)?;
+    assert!(
+        log.contains("Live wake failed after the coordination notice was persisted")
+    );
+    Ok(())
 }
 
 fn verify_failed_dispatch() -> Result<()> {
