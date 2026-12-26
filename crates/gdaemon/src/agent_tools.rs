@@ -28,6 +28,7 @@ pub mod coordination_wait;
 pub(crate) mod daemon_notices;
 mod messaging;
 mod spawn_preview;
+mod wait;
 
 pub use assignment::install_assignment_notifier;
 pub(crate) use attachment_facts::MailboxFacts;
@@ -133,6 +134,11 @@ impl ToolFamily for AgentTools {
             self.broker.clone(),
         ));
         tools.extend(spawn_preview::tools(Arc::clone(&self.pool)));
+        tools.push(wait::agent_tool(Arc::clone(&self.pool)));
+        tools.push(wait::output_tool(
+            Arc::clone(&self.pool),
+            self.wait_terminals.clone(),
+        ));
         ToolServer::new(SERVER, DESCRIPTION, tools)
     }
 }

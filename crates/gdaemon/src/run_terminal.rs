@@ -482,7 +482,7 @@ impl RunTerminalPort {
             control.as_mut(),
             &slot.slot,
             SNAPSHOT_MAX_BYTES,
-            SNAPSHOT_MAX_LINES,
+            max_lines.min(SNAPSHOT_MAX_LINES),
         );
         match timeout_at(end, capture).await {
             Ok(Ok(snapshot)) => Ok(Held::Attempt(Some(captured(snapshot)))),
