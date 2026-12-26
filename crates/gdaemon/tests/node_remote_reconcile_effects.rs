@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::runs::RunStatus;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
@@ -1846,6 +1846,93 @@ async fn a_sweep_cannot_settle_a_run_with_an_unproven_remote_stop_hold() -> Resu
     let before = fixture.rows().await?;
     assert!(!apply_sweep_cleanup(&fixture.pool, sink(), NODE, RUN).await?);
     assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hold_after_clean_exit_admission_prevents_completion_and_release() -> Result<()> {
+    let Some(fixture) = provider_fixture("{}").await? else {
+        return Ok(());
+    };
+    fixture.lifecycle(COMPLETED_TURN).await?;
+    let admitted = admit_fixture_exit(&fixture)
+        .await?
+        .context("the clean exit was admitted before the hold")?;
+    assert_eq!(
+        apply_absent_started(
+            &fixture.pool,
+            sink(),
+            absent(NODE, RUN, TERM),
+            fixture.attempt_generation().await?,
+            fixture_provider_inputs(false),
+        )
+        .await?,
+        None
+    );
+    let before = fixture.rows().await?;
+    let owners = CleanExitOwners::default();
+    settle_clean_exit(&fixture.pool, &owners, sink(), &owners, admitted).await?;
+    assert_eq!(fixture.rows().await?, before);
+    assert_eq!(owners.completions(), 0);
+    assert!(owners.releases().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_absent_report_admitted_without_a_current_lease_cannot_write_a_hold() -> Result<()> {
+    for superseded in [false, true] {
+        let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+            return Ok(());
+        };
+        let attempt = fixture.attempt_generation().await?;
+        let admission = fixture.pool.capture_fence();
+        let active = if superseded {
+            fixture
+                .setup("UPDATE deployment_runtime SET fencing_epoch = 2")
+                .await?;
+            let replacement = WriteFence::new(DEPLOYMENT, 2);
+            fixture.pool.rebind_fence(replacement.clone());
+            replacement
+        } else {
+            fixture.pool.revoke_fence();
+            WriteFence::new(DEPLOYMENT, 1)
+        };
+        let row = absent(NODE, RUN, TERM);
+        let before = fixture.rows().await?;
+        let effect = admission
+            .scope(apply_absent_started(
+                &fixture.pool,
+                sink(),
+                row,
+                attempt,
+                died_inputs(),
+            ))
+            .await;
+        assert!(effect.is_err(), "superseded={superseded}");
+        assert_eq!(fixture.rows().await?, before, "superseded={superseded}");
+        let client = fixture.pool.get().await?;
+        let read_marker = "SELECT (resume_metadata_json -> 'remote_stop')::text
+                           FROM agent_runs WHERE id = $1";
+        assert!(
+            client
+                .query_one(read_marker, &[&RUN])
+                .await?
+                .get::<_, Option<String>>(0)
+                .is_none()
+        );
+        fixture.pool.rebind_fence(active);
+        assert_eq!(
+            apply_absent_started(&fixture.pool, sink(), row, attempt, died_inputs()).await?,
+            None,
+        );
+        assert!(
+            client
+                .query_one(read_marker, &[&RUN])
+                .await?
+                .get::<_, Option<String>>(0)
+                .is_some()
+        );
+    }
     Ok(())
 }
 
