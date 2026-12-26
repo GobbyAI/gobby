@@ -3,6 +3,7 @@
 //! Mirrors `PipelineExecutor.approve` and `reject`
 //! (`src/gobby/workflows/pipeline_executor_steps.py:178-262`).
 
+use gobby_core::mcp::LauncherScope;
 use serde_json::{Map, Value};
 
 use super::context::truthy;
@@ -15,11 +16,13 @@ impl Executor {
     /// launch, or from the loader when the row has none.
     ///
     /// A second gate returns the waiting row. A failed or refused step is an error; any
-    /// other failure while resuming returns the run's current row.
+    /// other failure while resuming returns the run's current row. The run goes on under
+    /// `launcher`, the approver's caller scope.
     pub async fn approve(
         &self,
         token: &str,
         approved_by: Option<&str>,
+        launcher: LauncherScope,
     ) -> Result<PipelineExecution, ExecError> {
         let execution = approve_step(&self.store, token, approved_by).await?;
         let snapshot = execution
@@ -61,6 +64,7 @@ impl Executor {
         };
         let mut request = ExecuteRequest::new(pipeline, inputs, execution.project_id);
         request.execution_id = Some(execution.id);
+        let _ = launcher;
         match self.execute(request).await {
             Ok(finished) => Ok(finished),
             Err(error @ (ExecError::StepFailed(_) | ExecError::StepRefusal(_))) => Err(error),

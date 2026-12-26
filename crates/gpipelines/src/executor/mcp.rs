@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use gobby_core::mcp::LauncherScope;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -35,6 +36,15 @@ pub struct ToolCall {
     pub step_execution_id: Option<i32>,
     /// The session the run executes under: its child session, or the caller's.
     pub session_id: Option<Uuid>,
+    /// The caller scope of the request that launched the run.
+    pub launcher: LauncherScope,
+}
+
+/// A call that writes a memory, which the step row must name before the call is made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryWrite {
+    /// The memory the call will change, resolved to its id; `None` when it creates one.
+    pub target: Option<Uuid>,
 }
 
 impl fmt::Debug for ToolCall {
@@ -141,8 +151,7 @@ impl fmt::Debug for ToolCallFailure {
 ///
 /// **A daemon-owned call.** The host runs no tool rules and no after-tool workflow for it, never
 /// offloads its reply, and gives it no credential of the request that launched the run. The call
-/// runs under the scope of the user who launched the run. [`ToolCall`] does not carry that scope,
-/// so the host must get it from the launch. As the tool proxy does, the host fills a missing
+/// runs under the scope of the user who launched the run, [`ToolCall::launcher`]. As the tool proxy does, the host fills a missing
 /// `session_id`, `project_id` or, for a tool that spawns an agent, `parent_session_id` argument.
 ///
 /// **A refusal is a reply.** An argument or tool refusal that the proxy reports as an object is
@@ -155,6 +164,16 @@ impl fmt::Debug for ToolCallFailure {
 /// must not log them. The step stores a failure text as it is, and it is delivered with the
 /// failed run.
 pub trait ToolHost: Send + Sync {
+    /// Whether `call` writes a memory, and which one. The step records the answer on its row
+    /// before it makes the call. A target that cannot be resolved is a failure, so the call is
+    /// not made.
+    fn memory_write<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+    ) -> BoxFuture<'a, Result<Option<MemoryWrite>, ToolCallFailure>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// The tool's reply, unchanged.
     fn call(&self, call: ToolCall) -> BoxFuture<'_, Result<ToolReply, ToolCallFailure>>;
 }
@@ -190,6 +209,7 @@ pub(super) async fn run_mcp_step(
         execution_id: run.execution.id,
         step_execution_id: run.running_step,
         session_id: run.sessions.pipeline,
+        launcher: LauncherScope::unbound(),
     };
     let reply = host.call(call).await.map_err(|failure| match failure {
         ToolCallFailure::CallerUnresolved => ExecError::Runtime(

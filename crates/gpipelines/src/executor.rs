@@ -36,6 +36,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use gobby_core::json::{Json, PYTHON, dumps};
+use gobby_core::mcp::LauncherScope;
 use gobby_runtime::pystr;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -56,7 +57,7 @@ pub use host::{
     ApprovalGate, ApprovalRequired, BoxFuture, CompletionDelivery, ExecError, PipelineEvents,
     PipelineLoader, PipelineSessions, ProjectContext, RegisterSession, SessionRecord,
 };
-pub use mcp::{SdkReply, ToolCall, ToolCallFailure, ToolHost, ToolReply};
+pub use mcp::{MemoryWrite, SdkReply, ToolCall, ToolCallFailure, ToolHost, ToolReply};
 pub use prompt::{PROMPT_STEP_CALLER, PromptFailure, PromptRunner, run_prompt_step};
 pub use wait::{WaitFailure, WaitHost, WaitRequest};
 
@@ -104,6 +105,8 @@ pub struct ExecuteRequest {
     pub pipeline_stack: BTreeSet<String>,
     /// The original caller's session, passed down to nested runs.
     pub parent_session_id: Option<Uuid>,
+    /// The caller scope of the request that launched the run. Nested runs inherit it.
+    pub launcher: LauncherScope,
 }
 
 impl fmt::Debug for ExecuteRequest {
@@ -134,6 +137,7 @@ impl ExecuteRequest {
             depth: 0,
             pipeline_stack: BTreeSet::new(),
             parent_session_id: None,
+            launcher: LauncherScope::unbound(),
         }
     }
 }
@@ -185,6 +189,7 @@ struct Run<'a> {
     project_id: Uuid,
     session_id: Option<Uuid>,
     parent_session_id: Option<Uuid>,
+    launcher: LauncherScope,
     depth: u32,
     stack: BTreeSet<String>,
     execution: PipelineExecution,
@@ -316,6 +321,7 @@ impl Executor {
                 depth,
                 pipeline_stack: mut stack,
                 parent_session_id,
+                launcher,
             } = request;
             let name = pipeline_name(&pipeline);
             if pipeline
@@ -371,6 +377,7 @@ impl Executor {
                 project_id,
                 session_id,
                 parent_session_id,
+                launcher,
                 depth,
                 stack,
                 execution,

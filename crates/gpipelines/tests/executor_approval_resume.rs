@@ -102,7 +102,7 @@ fn approve_runs_the_gated_action_and_later_steps() {
     let executor = executor(&fx, &runner)
         .with_events(events.clone())
         .with_sessions(sessions.clone());
-    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&result, TOKEN), "ok:completed");
     assert_eq!(result.ok().map(|execution| execution.id), Some(run));
     assert_eq!(runner.commands(), vec!["tool alpha replayed", "tool later"]);
@@ -152,7 +152,7 @@ fn approve_uses_the_launch_snapshot_over_the_live_definition() {
     let loader = Loader::with(&[live]);
     let runner = Runner::new();
     let executor = executor(&fx, &runner).with_loader(loader.clone());
-    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&result, TOKEN), "ok:completed");
     assert_eq!(runner.commands(), vec!["tool snapshot"]);
     assert!(loader.requested().is_empty());
@@ -169,7 +169,7 @@ fn approve_without_snapshot_uses_the_loader() {
     let loader = Loader::with(&[gated("tool live")]);
     let runner = Runner::new();
     let executor = executor(&fx, &runner).with_loader(loader.clone());
-    let result = fx.run(executor.approve(TOKEN, None));
+    let result = fx.run(executor.approve(TOKEN, None, gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&result, TOKEN), "ok:completed");
     assert_eq!(loader.requested(), vec![(NAME.to_owned(), PROJECT)]);
     assert_eq!(runner.commands(), vec!["tool live"]);
@@ -185,7 +185,7 @@ fn approve_without_snapshot_or_loader_returns_the_waiting_run() {
     let runner = Runner::new();
     let events = Events::new();
     let executor = executor(&fx, &runner).with_events(events.clone());
-    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&result, TOKEN), "ok:waiting_approval");
     assert_eq!(result.ok().map(|execution| execution.id), Some(run));
     assert_approved_but_not_run(&fx, run);
@@ -203,14 +203,14 @@ fn approve_with_missing_definition_is_refused() {
     let run = waiting(&fx, None);
     let runner = Runner::new();
     let executor = executor(&fx, &runner).with_loader(Loader::with(&[]));
-    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(
         outcome_without(&result, TOKEN),
         "err:Invalid:Pipeline 'synthetic-gate' not found for resume"
     );
     assert_approved_but_not_run(&fx, run);
     assert_eq!(status(&fx, run), "waiting_approval");
-    let again = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let again = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&again, TOKEN), TOKEN_REFUSED);
 }
 
@@ -230,7 +230,7 @@ fn approve_of_a_disabled_definition_cancels_the_run() {
         .with_loader(Loader::with(&[disabled]))
         .with_events(events.clone())
         .with_sessions(sessions.clone());
-    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(
         outcome_without(&result, TOKEN),
         "err:Invalid:Pipeline 'synthetic-gate' is disabled"
@@ -254,7 +254,7 @@ fn approve_with_an_invalid_snapshot_is_refused_and_stays_waiting() {
     let loader = Loader::with(&[gated("tool live")]);
     let runner = Runner::new();
     let executor = executor(&fx, &runner).with_loader(loader.clone());
-    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     let text = outcome_without(&result, TOKEN);
     assert!(text.starts_with("err:"), "{text}");
     assert_ne!(text, TOKEN_REFUSED);
@@ -279,7 +279,7 @@ fn second_gate_returns_a_waiting_run_with_a_new_token() {
     let run = waiting(&fx, Some(&definition));
     let runner = Runner::new();
     let executor = executor(&fx, &runner);
-    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&result, TOKEN), "ok:waiting_approval");
     assert_eq!(runner.commands(), vec!["tool one"]);
     assert_eq!(
@@ -298,7 +298,7 @@ fn second_gate_returns_a_waiting_run_with_a_new_token() {
         returned.as_deref() == Some(next.as_str()),
         "the returned row is stale"
     );
-    let finished = fx.run(executor.approve(&next, Some(REVIEWER)));
+    let finished = fx.run(executor.approve(&next, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&finished, &next), "ok:completed");
     assert_eq!(runner.commands(), vec!["tool one", "tool two"]);
 }
@@ -312,7 +312,7 @@ fn step_failure_and_refusal_propagate_but_other_failures_return_the_failed_run()
     let Some(fx) = Fixture::new() else { return };
     let failing = waiting_under(&fx, Some(&gated("tool bad")), "synthetic-token-failing");
     let runner = Runner::with(&[("tool bad", exit(3, "", "broke"))]);
-    let result = fx.run(executor(&fx, &runner).approve("synthetic-token-failing", Some(REVIEWER)));
+    let result = fx.run(executor(&fx, &runner).approve("synthetic-token-failing", Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     let error = "Step 'gated' failed with exit code 3: broke";
     assert_eq!(
         outcome_without(&result, "synthetic-token-failing"),
@@ -328,7 +328,7 @@ fn step_failure_and_refusal_propagate_but_other_failures_return_the_failed_run()
     }));
     let refused = waiting_under(&fx, Some(&definition), "synthetic-token-refused");
     let guard = fx.executor(Runner::new(), Gate::refusing("guarded"));
-    let result = fx.run(guard.approve("synthetic-token-refused", Some(REVIEWER)));
+    let result = fx.run(guard.approve("synthetic-token-refused", Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(
         outcome_without(&result, "synthetic-token-refused"),
         "err:StepRefusal:guard said no"
@@ -340,7 +340,7 @@ fn step_failure_and_refusal_propagate_but_other_failures_return_the_failed_run()
         "synthetic-token-broken",
     );
     let runner = Runner::new();
-    let result = fx.run(executor(&fx, &runner).approve("synthetic-token-broken", Some(REVIEWER)));
+    let result = fx.run(executor(&fx, &runner).approve("synthetic-token-broken", Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(
         outcome_without(&result, "synthetic-token-broken"),
         "ok:failed"
@@ -374,7 +374,7 @@ fn approve_after_cancel_returns_the_cancelled_run() {
     let runner = Runner::new();
     let events = Events::new();
     let executor = executor(&fx, &runner).with_events(events.clone());
-    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&result, TOKEN), "ok:cancelled");
     assert_eq!(result.ok().map(|execution| execution.id), Some(run));
     assert_approved_but_not_run(&fx, run);
@@ -423,7 +423,7 @@ fn approving_a_nested_gate_resumes_only_the_child() {
     fx.hold(inner, step(&fx, inner, "inner").id, TOKEN);
 
     let runner = Runner::new();
-    let result = fx.run(executor(&fx, &runner).approve(TOKEN, Some(REVIEWER)));
+    let result = fx.run(executor(&fx, &runner).approve(TOKEN, Some(REVIEWER), gobby_core::mcp::LauncherScope::unbound()));
     assert_eq!(outcome_without(&result, TOKEN), "ok:completed");
     assert_eq!(result.ok().map(|execution| execution.id), Some(inner));
     assert_eq!(runner.commands(), vec!["tool inner"]);

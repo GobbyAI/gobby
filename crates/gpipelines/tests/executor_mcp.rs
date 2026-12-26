@@ -1319,7 +1319,7 @@ fn approve_raises_a_tool_failure_and_returns_a_host_failure() {
         let executor = fx
             .executor(Runner::new(), Arc::new(fx.manager()))
             .with_tool_host(host.clone());
-        let result = fx.run(executor.approve(token, Some("synthetic-reviewer")));
+        let result = fx.run(executor.approve(token, Some("synthetic-reviewer"), gobby_core::mcp::LauncherScope::unbound()));
         let stored = fx.execution(run).expect("the approved run");
         (
             json!([

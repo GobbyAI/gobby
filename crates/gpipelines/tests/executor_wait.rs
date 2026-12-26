@@ -1024,7 +1024,7 @@ fn approve_returns_the_failed_run_when_the_wait_fails() {
             .executor(Runner::new(), Arc::new(fx.manager()))
             .with_wait_host(host.clone())
             .with_sessions(Sessions::new());
-        let result = fx.run(executor.approve(token, Some("synthetic-reviewer")));
+        let result = fx.run(executor.approve(token, Some("synthetic-reviewer"), gobby_core::mcp::LauncherScope::unbound()));
         assert_eq!(outcome_without(&result, token), "ok:failed");
         let returned = result.expect("the failed run");
         assert_eq!(
