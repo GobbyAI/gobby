@@ -48,6 +48,10 @@ impl Homes {
                 files.display()
             ),
         )?;
+        fs::set_permissions(
+            gobby.join("bootstrap.yaml"),
+            fs::Permissions::from_mode(0o600),
+        )?;
         Ok(Self { root, gobby, files })
     }
 
@@ -88,8 +92,11 @@ impl Homes {
 
     /// Runs Python with this Gobby home as its own.
     fn python(&self, code: &str, argument: &Path) -> TestResult {
+        // uv needs the real HOME; Python gets an empty one.
         let output = Command::new("uv")
-            .args(["run", "--no-sync", "--offline", "python", "-I", "-c", code])
+            .args(["run", "--no-sync", "--offline", "env"])
+            .arg(format!("HOME={}", self.root.path().display()))
+            .args(["python", "-I", "-c", code])
             .arg(argument)
             .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
             .env("GOBBY_HOME", &self.gobby)
@@ -393,7 +400,7 @@ fn a_swapped_directory_is_not_followed() -> TestResult {
         member(EntryType::Directory, "wiki/", 0o755, "", b""),
         file("wiki/first.md", b"first"),
     ];
-    // The first data byte of the second file: two headers and one data block, then its header.
+    // The first data byte of the second file, behind its own header.
     let marker = before.concat().len() as u64 + 512;
     let [directory, first] = before;
     let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -474,7 +481,13 @@ fn key_files_refuse_the_archive() -> TestResult {
         for path in [name.to_owned(), format!("wiki/deep/{name}")] {
             for directory in [false, true] {
                 let homes = Homes::new()?;
-                homes.put("USER.md", b"profile")?;
+                // Opening this file fails, and it sorts first: the refusal must open nothing.
+                homes.put(".a-first", b"unreadable")?;
+                fs::set_permissions(
+                    homes.files.join(".a-first"),
+                    fs::Permissions::from_mode(0o000),
+                )?;
+                assert!(fs::File::open(homes.files.join(".a-first")).is_err());
                 if directory {
                     fs::create_dir_all(homes.files.join(&path))?;
                 } else {
@@ -548,6 +561,25 @@ fn a_files_home_around_the_gobby_home_is_refused() -> TestResult {
         );
         assert!(!files.join("USER.md").exists());
     }
+    Ok(())
+}
+
+/// The documented place is `files` in the Gobby home, beside the key file.
+#[test]
+fn the_documented_files_home_is_accepted() -> TestResult {
+    let mut homes = Homes::new()?;
+    fs::write(homes.gobby.join(KEY_FILE_NAMES[0]), b"fixture")?;
+    homes.files = homes.gobby.join("files");
+    private_dir(&homes.files)?;
+    homes.put("USER.md", b"profile")?;
+    let archive = homes.archive()??;
+    fs::remove_file(homes.files.join("USER.md"))?;
+    homes.restore(Cursor::new(archive))??;
+    let restored = tree(&homes.files)?;
+    assert_eq!(
+        restored,
+        Tree::from([("USER.md".into(), (0o600, Some(b"profile".to_vec())))])
+    );
     Ok(())
 }
 
