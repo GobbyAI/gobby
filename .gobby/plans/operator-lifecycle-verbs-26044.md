@@ -788,6 +788,7 @@ Category: code. Implementation domain: backend.
 Targets:
 - `crates/gclient/src/command/rollback/restore.rs`
 - `crates/gclient/src/command/rollback/restore_tests.rs`
+- `crates/gclient/src/command/rollback/tests.rs::unported_commands_refuse_until_their_pair_lands`
 - `crates/gcore/src/installed_set/promotion/restore/execute.rs::*` — scope-reason: a failed restore returns the warnings that it collected
 
 **Research context:**
@@ -795,6 +796,7 @@ Targets:
 - `crates/gcore/src/installed_set/promotion/restore/run.rs::run_restore` takes four caller functions: the start refusal, the stop, the target check and the start. Wire them to `gdaemon start-proof` in candidate mode, 3.2's stop and 3.3's start.
 - Python: `src/gobby/cli/rollback.py::_restore` and `_report_outcome`. Options: `--bin`, `--all`, `--hold-token`, `--wait`. The source identities and commits come from the admitted generation manifest.
 - Open conditions of attestation `fb1e8684`: the failure path must return the swap warnings collected before the failure, which `execute.rs` drops today, and stored `task_id` and `expires_at` must be escaped before terminal output.
+- After 5.1, `unported_commands_refuse_until_their_pair_lands` holds only its `restore` assertion. 5.2 removes the test, and `restore_tests.rs` covers both a restore that succeeds and one that is refused.
 - After a gclient restore, print that the `gobby` alias may still name the burned version. S3-NAME settles it.
 - Goldens: `cli_v1a_rollback_restore_absent_generation`, `cli_v1a_rollback_restore_bin_and_all`. Test to replay: `tests/install/test_bin_restore.py`. Security read required.
 
