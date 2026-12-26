@@ -847,7 +847,8 @@ fn zero_or_two_readable_owners_prove_nothing() {
 
 // An inconclusive scan is repeated; an answer never is.
 
-/// The table that answers the resolver's socket-owner scans with `scans`, in order.
+/// The table that answers the resolver's socket-owner scans with `scans`, in order. The
+/// holder is readable and has no parent.
 fn scanned(scans: &[&[(u32, Holding)]]) -> Scripted {
     let owners: Vec<_> = scans
         .iter()
@@ -858,6 +859,7 @@ fn scanned(scans: &[&[(u32, Holding)]]) -> Scripted {
         .owners(&owners)
         .start(4242, &[Some(1_000)])
         .start(4243, &[Some(2_000)])
+        .process(4242, None, "a-hook", &["a-hook"])
 }
 
 /// A process of this user that could not be read completely, beside the holder.
@@ -989,8 +991,7 @@ fn a_refusal_logs_its_class_and_nothing_a_process_was_started_with() {
             assert!(!log.contains(private), "{class}: {log}");
         }
     }
-    let proved = scanned(&[WHOLE, WHOLE]).process(4242, None, "a-hook", &["a-hook"]);
-    assert_eq!(logged(&proved), "", "a proved owner");
+    assert_eq!(logged(&scanned(&[WHOLE, WHOLE])), "", "a proved owner");
 }
 
 // The owner stands, but a read on the way to its CLI failed: that is not a missing parent.
@@ -1112,6 +1113,33 @@ fn the_scans_and_the_claimant_share_the_repeats() {
         .first(CLI, &[None]);
     assert_eq!(claimant_of(&table), None);
     assert_eq!(table.reads_of(CLI), 1);
+}
+
+#[test]
+fn the_second_look_runs_after_the_last_claimant_read() {
+    let other: &[(u32, Holding)] = &[SECOND_HOLDER];
+    let table = scanned(&[WHOLE, other])
+        .start(CLI, &[Some(900)])
+        .process(HOOK, Some(CLI), "hook-client", &["hook-client"])
+        .process(CLI, Some(1), "a-cli", &["a-cli"])
+        .first(CLI, &[None]);
+    assert_eq!(resolve(&table, tuple()), None, "a changed owner");
+    let looks = table.scans.load(Ordering::SeqCst);
+    assert_eq!((table.reads_of(HOOK), looks), (2, 2));
+}
+
+#[test]
+fn a_parent_that_was_read_and_is_no_seat_is_not_read_again() {
+    let host = &["codex", "app-server", "--managed-daemon"];
+    let table = seat("codex")
+        .process(CLI, Some(1), "codex", host)
+        .uid(CLI, 502);
+    assert_eq!(logged(&table), "");
+    assert_eq!(table.reads_of(CLI), 1);
+
+    let table = seat("codex").process(CLI, Some(1), "codex", &[]);
+    assert_eq!(logged(&table), "", "empty arguments");
+    assert_eq!(table.reads_of(CLI), 1, "empty arguments");
 }
 
 #[test]
