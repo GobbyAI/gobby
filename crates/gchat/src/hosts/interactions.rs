@@ -159,12 +159,23 @@ pub(super) fn managed_mode_context(
 }
 
 enum Kind {
-    Tool {
-        key: String,
-        arguments_without_call: Option<serde_json::Map<String, Value>>,
-    },
+    Tool { key: String, input: ApprovalInput },
     Question(Value),
     Plan(ReconnectPlan),
+}
+
+enum ApprovalInput {
+    Paired(Option<serde_json::Map<String, Value>>),
+    WithoutCall(serde_json::Map<String, Value>),
+}
+
+impl ApprovalInput {
+    fn arguments(&self) -> Option<&serde_json::Map<String, Value>> {
+        match self {
+            Self::Paired(arguments) => arguments.as_ref(),
+            Self::WithoutCall(arguments) => Some(arguments),
+        }
+    }
 }
 
 enum Reply {
@@ -225,7 +236,7 @@ impl Session {
         let close_without_call = matches!(
             &kind,
             Kind::Tool {
-                arguments_without_call: Some(_),
+                input: ApprovalInput::WithoutCall(_),
                 ..
             }
         )
@@ -248,14 +259,12 @@ impl Session {
             if let Some(hooks) = state.current_hooks(turn) {
                 let mut notifications = hooks.notifications();
                 match &kind {
-                    Kind::Tool {
-                        key,
-                        arguments_without_call,
-                    } => notifications.pending_approval(
+                    Kind::Tool { key, input } => notifications.pending_approval(
                         id,
                         key,
                         Arc::clone(&token),
-                        arguments_without_call.as_ref(),
+                        input.arguments(),
+                        matches!(input, ApprovalInput::WithoutCall(_)),
                     ),
                     Kind::Plan(plan) => notifications.pending_plan(plan),
                     Kind::Question(_) => {}
@@ -303,17 +312,20 @@ impl Session {
 
 impl Callbacks {
     pub async fn approval(&self, turn: &str, id: &str, key: &str) -> Result<(), ToolRefusal> {
-        self.wait_for_approval(turn, id, key, None).await
+        self.wait_for_approval(turn, id, key, ApprovalInput::Paired(None))
+            .await
     }
 
+    /// Ask approval for the replacement input that the paired provider call will execute.
     pub async fn approval_with_replaced_input(
         &self,
         turn: &str,
         id: &str,
         key: &str,
-        _arguments: serde_json::Map<String, Value>,
+        arguments: serde_json::Map<String, Value>,
     ) -> Result<(), ToolRefusal> {
-        self.approval(turn, id, key).await
+        self.wait_for_approval(turn, id, key, ApprovalInput::Paired(Some(arguments)))
+            .await
     }
 
     async fn wait_for_approval(
@@ -321,7 +333,7 @@ impl Callbacks {
         turn: &str,
         id: &str,
         key: &str,
-        arguments_without_call: Option<serde_json::Map<String, Value>>,
+        input: ApprovalInput,
     ) -> Result<(), ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         match session
@@ -331,7 +343,7 @@ impl Callbacks {
                 id,
                 Kind::Tool {
                     key: key.into(),
-                    arguments_without_call,
+                    input,
                 },
                 APPROVAL_LIMIT,
             )
@@ -352,7 +364,8 @@ impl Callbacks {
         key: &str,
         arguments: serde_json::Map<String, Value>,
     ) -> Result<(), ToolRefusal> {
-        self.wait_for_approval(turn, id, key, Some(arguments)).await
+        self.wait_for_approval(turn, id, key, ApprovalInput::WithoutCall(arguments))
+            .await
     }
 
     pub async fn plan(
@@ -563,13 +576,10 @@ impl ReconnectHost for ChatHosts {
             };
             for (id, entry) in &state.pending {
                 match &entry.kind {
-                    Kind::Tool {
-                        key,
-                        arguments_without_call,
-                    } => {
+                    Kind::Tool { key, input } => {
                         let mut interaction =
                             json!({"interaction_id":id,"kind":"tool","tool_name":key});
-                        if let Some(arguments) = arguments_without_call {
+                        if let Some(arguments) = input.arguments() {
                             interaction["arguments"] = json!(arguments);
                         }
                         snapshot.interactions.push(interaction);

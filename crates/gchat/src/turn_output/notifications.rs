@@ -58,21 +58,22 @@ impl TurnNotifications {
         id: &str,
         tool: &str,
         token: Arc<()>,
-        arguments_without_call: Option<&Map<String, Value>>,
+        arguments: Option<&Map<String, Value>>,
+        without_call: bool,
     ) {
         self.approvals.retain(|notice| notice.id != id);
         self.approvals.push(ApprovalNotice {
             id: id.into(),
             token,
             allowed: false,
-            tool_without_call: arguments_without_call.map(|_| tool.to_owned()),
+            tool_without_call: without_call.then(|| tool.to_owned()),
         });
         let empty = Map::new();
         self.notify(self.frame(
             "tool_status",
             json!({
                 "tool_call_id": id, "status": "pending_approval", "tool_name": tool,
-                "arguments": arguments_without_call.unwrap_or(&empty),
+                "arguments": arguments.unwrap_or(&empty),
             }),
         ));
     }
