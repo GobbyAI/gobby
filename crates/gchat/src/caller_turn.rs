@@ -240,6 +240,7 @@ impl ChatRuntime {
         host.end(target, TurnEnd::Reset).await?;
         let mut state = self.state();
         state.conversations.remove(conversation_id);
+        state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);
         Ok(())
     }
