@@ -10789,6 +10789,10 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   - Report a configured FalkorDB as installed and unhealthy when its connection fails. Keep the error class and message fixed. Exercise an unreachable configured endpoint.
   - Bound reads of checkout hook files and exercise an oversized hook file. These checkout files are distinct from the persisted hook-runtime stamps covered by #27420.
 
+- **Home resolution parity (#27389).** Before promoting the affected binaries, compare managed launches with blank and current-user tilde `GOBBY_HOME` against Python. Verify the configured home from a different working directory and record the installed binary promotion evidence.
+
+- **Dormant start proof (#27359).** Before a lifecycle verb uses the native proof, exercise interruption during private runner restaging and verify that proof fails closed. Verify that recovery restores the original mode and privacy. Hold the SRT install lock from a competing process and verify that runner replacement is refused. Verify that both schema subprocesses execute the same identity-checked binary generation, and demonstrate the successful candidate-catalog check on separate isolated clusters.
+
 <!-- gport:end found:V1A -->
 
 ### V1B
