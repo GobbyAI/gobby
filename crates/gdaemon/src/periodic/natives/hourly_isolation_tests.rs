@@ -891,29 +891,35 @@ async fn expiry_continues_after_one_candidate_statement_is_cancelled() -> Result
             &[&blocked_id],
         )
         .await?;
+    let blocker: i32 = barrier
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let observer = fixture.pool.get().await?;
 
     // A PostgreSQL statement timeout uses the same SQLSTATE as an explicit cancellation.
     // Cancel the fixture's blocked admission query without waiting for a wall-clock timeout.
+    // Observe it outside the locking transaction so each poll sees current activity.
     let cancel_blocked_query = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            if let Some(waiter) = barrier
+            if let Some(waiter) = observer
                 .query_opt(
                     "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
                      AND application_name = 'gobby-gdaemon-hourly-isolation-test'
-                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
-                    &[],
+                     AND $1 = ANY(pg_blocking_pids(pid))",
+                    &[&blocker],
                 )
                 .await?
             {
                 let pid = waiter.get::<_, i32>(0);
-                let cancelled = barrier
+                let cancelled = observer
                     .query_one("SELECT pg_cancel_backend($1)", &[&pid])
                     .await?
                     .get::<_, bool>(0);
                 ensure!(cancelled, "cancel the fixture's candidate recheck");
                 return Ok::<_, anyhow::Error>(());
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
     let expiry = fixture.run(EXPIRED_WORKTREES);
