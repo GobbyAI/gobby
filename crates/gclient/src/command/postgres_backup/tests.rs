@@ -86,6 +86,82 @@ async fn goldens_replay() {
     }
 }
 
+/// The errors that Click 8.4.2 prints for these lines, in its order when a line has two.
+#[tokio::test]
+async fn usage_errors_match_click() {
+    let (root, context) = machine(0);
+    fs::write(root.path().join("file"), "").expect("file");
+    let lines: [(&[&str], bool, &str); 11] = [
+        (
+            &["backup", "--output"],
+            false,
+            "Option '--output' requires an argument.",
+        ),
+        (
+            &["backup", "--help", "--output"],
+            false,
+            "Option '--output' requires an argument.",
+        ),
+        (
+            &["backup", "--output=file", "x"],
+            true,
+            "Invalid value for '--output': Directory 'file' is a file.",
+        ),
+        (
+            &["backup", "x", "y"],
+            true,
+            "Got unexpected extra arguments (x y)",
+        ),
+        (&["restore"], true, "Missing argument 'DUMP_OR_DIR'."),
+        (
+            &["restore", "--clean=1", "bin"],
+            false,
+            "Option '--clean' does not take a value.",
+        ),
+        (
+            &["restore", "bin", "x"],
+            true,
+            "Got unexpected extra argument (x)",
+        ),
+        (
+            &["restore", "nope", "x"],
+            true,
+            "Invalid value for 'DUMP_OR_DIR': Path 'nope' does not exist.",
+        ),
+        (
+            &["restore", ""],
+            true,
+            "Invalid value for 'DUMP_OR_DIR': Path '' does not exist.",
+        ),
+        (
+            &["restore", "--yess", "bin"],
+            true,
+            "No such option '--yess'. Did you mean '--yes'?",
+        ),
+        (&["restore", "--help", "-qx"], true, "No such option '-q'."),
+    ];
+    for (line, usage, error) in lines {
+        let words: Vec<String> = line.iter().map(|word| (*word).to_owned()).collect();
+        let output = run_with(&words, &context, &mut Console::scripted("y\n")).await;
+        assert_eq!((output.exit, output.stdout.as_str()), (2, ""), "{line:?}");
+        let shown = output.stderr.strip_suffix(&format!("Error: {error}\n"));
+        let shown = shown.unwrap_or_else(|| panic!("{line:?}: {}", output.stderr));
+        assert_eq!(
+            shown.starts_with("Usage: gobby postgres "),
+            usage,
+            "{line:?}"
+        );
+        assert_eq!(shown.is_empty(), !usage, "{line:?}");
+    }
+    let help = ["restore", "nope", "--help"].map(str::to_owned);
+    let output = run_with(&help, &context, &mut Console::scripted("")).await;
+    assert_eq!((output.exit, output.stderr.as_str()), (0, ""));
+    assert!(output
+        .stdout
+        .starts_with("Usage: gobby postgres restore [OPTIONS] DUMP_OR_DIR\n\n  Restore a"));
+    assert!(arguments(root.path()).is_empty());
+}
+
 #[tokio::test]
 async fn a_restore_without_a_yes_changes_nothing() {
     const QUESTION: &str = "Restore PostgreSQL backup into the configured target database? [y/N]: ";

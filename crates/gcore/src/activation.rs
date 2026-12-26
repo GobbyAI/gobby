@@ -72,22 +72,26 @@ fn refusal_with(
     })
 }
 
+/// The account's home from the system's records. The environment, which any process can set, is
+/// not asked.
 #[cfg(unix)]
-fn account_home() -> Option<PathBuf> {
+pub fn account_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt as _;
 
     crate::files_home::export_unix::account_home(None)
         .map(|home| PathBuf::from(OsString::from_vec(home)))
 }
 
+/// The account's home from the system's records.
 #[cfg(windows)]
-fn account_home() -> Option<PathBuf> {
+pub fn account_home() -> Option<PathBuf> {
     // On Windows dirs uses the known-folder API for the account's profile.
     dirs::home_dir()
 }
 
+/// No system record is known here.
 #[cfg(not(any(unix, windows)))]
-fn account_home() -> Option<PathBuf> {
+pub fn account_home() -> Option<PathBuf> {
     None
 }
 

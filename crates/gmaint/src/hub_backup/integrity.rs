@@ -87,7 +87,7 @@ pub fn file_digest(path: &Path) -> io::Result<(String, u64)> {
     digest_reader(open_regular_binary(path)?)
 }
 
-pub(super) fn digest_reader(mut source: impl Read) -> io::Result<(String, u64)> {
+pub(crate) fn digest_reader(mut source: impl Read) -> io::Result<(String, u64)> {
     let mut digest = Sha256::new();
     let mut size = 0_u64;
     let mut buffer = [0; 8192];

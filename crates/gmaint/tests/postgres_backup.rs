@@ -405,17 +405,21 @@ async fn a_changed_dump_resets_nothing() {
     assert!(database.events().is_empty());
     assert_eq!(machine.calls(), [LIST]);
 
-    // The bytes that were checked are the bytes that are restored, whatever happens to the path.
-    let machine = Machine::with_steps(
-        "cat > /dev/null; echo swapped > other; mv other backup/gobby.dump",
-        "",
-    );
-    let database = Recorder::new(&machine);
-    let backup = machine.sound_backup();
-    assert_eq!(machine.restore(&database, &backup).await, Ok(true));
-    assert_eq!(machine.read("restored"), DUMP);
-    assert_eq!(machine.calls(), [LIST, RESTORE]);
-    assert_eq!(database.events(), ["reset", "release", "inspect"]);
+    // The bytes that were checked are the bytes that are restored, whatever happens to the path
+    // or, in place, to the file itself.
+    for change in [
+        "echo swapped > other; mv other backup/gobby.dump",
+        "printf 'other bytes' > backup/gobby.dump",
+    ] {
+        let machine = Machine::with_steps(&format!("cat > /dev/null; {change}"), "");
+        let database = Recorder::new(&machine);
+        let backup = machine.sound_backup();
+        assert_eq!(machine.restore(&database, &backup).await, Ok(true));
+        assert_ne!(machine.read("backup/gobby.dump"), DUMP, "{change}");
+        assert_eq!(machine.read("restored"), DUMP, "{change}");
+        assert_eq!(machine.calls(), [LIST, RESTORE]);
+        assert_eq!(database.events(), ["reset", "release", "inspect"]);
+    }
 }
 
 #[tokio::test]
