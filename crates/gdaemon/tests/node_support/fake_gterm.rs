@@ -461,6 +461,18 @@ impl FakeGterm {
         Ok(())
     }
 
+    pub fn terminal_exited_for(&self, terminal_id: &str, host_terminal_id: &str) -> Result<()> {
+        let seq = {
+            let mut script = self.script.lock().expect("fixture inventory");
+            script.seq += 1;
+            script.seq
+        };
+        self.events
+            .send(json!({"event":"terminal_exited","epoch":EPOCH,"seq":seq,
+            "terminal_id":terminal_id,"host_terminal_id":host_terminal_id,"exit_code":0}))?;
+        Ok(())
+    }
+
     /// Hold the commit reply until the test observes the exit watcher's reconnect.
     pub fn exit_before_next_commit_reply(&self) {
         self.exit_before_commit.store(true, Ordering::SeqCst);

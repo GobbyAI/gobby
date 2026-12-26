@@ -832,8 +832,9 @@ async fn launch_keeps_the_prompt_out_of_spawn_requests_and_durable_state() -> Re
 #[cfg(unix)]
 #[tokio::test]
 async fn grok_agent_launch_supplies_a_private_prompt_file() -> Result<()> {
-    let resume = grok_private_prompt_launch("grok-agent").await?;
+    let (removed, resume) = grok_private_prompt_launch("grok-agent", GrokEnd::Exit).await?;
     assert!(resume.is_none(), "a fresh launch has no resume selector");
+    assert!(removed, "terminal exit must remove the prompt file");
     Ok(())
 }
 
@@ -844,21 +845,71 @@ async fn grok_resume_supplies_a_private_prompt_file_and_keeps_resume_identity() 
         .payload
         .resume_session_id
         .context("fixture resume identity")?;
-    let resume = grok_private_prompt_launch("grok-resume").await?;
+    let (removed, resume) = grok_private_prompt_launch("grok-resume", GrokEnd::Exit).await?;
     assert_eq!(resume.as_deref(), Some(expected.as_str()));
+    assert!(removed, "terminal exit must remove the prompt file");
     Ok(())
 }
 
 #[cfg(unix)]
-async fn grok_private_prompt_launch(case: &str) -> Result<Option<String>> {
+#[tokio::test]
+async fn grok_prompt_file_is_removed_on_failed_launch() -> Result<()> {
+    let (removed, _) = grok_private_prompt_launch("grok-agent", GrokEnd::CommitRefused).await?;
+    assert!(removed, "a refused commit must remove the prompt file");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_file_is_removed_on_restart_after_the_child_disappears() -> Result<()> {
+    let (removed, _) = grok_private_prompt_launch("grok-agent", GrokEnd::Restart).await?;
+    assert!(removed, "restart must remove the orphan prompt file");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_file_is_removed_even_when_the_run_root_is_kept() -> Result<()> {
+    let (removed, _) = grok_private_prompt_launch("grok-agent", GrokEnd::DiagnosticsKept).await?;
+    assert!(removed, "retained diagnostics must omit the prompt");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_file_survives_an_uncertain_commit_until_reconciliation() -> Result<()> {
+    let (removed, _) = grok_private_prompt_launch("grok-agent", GrokEnd::CommitUncertain).await?;
+    assert!(
+        removed,
+        "reconciliation must remove the prompt after the missing child is confirmed"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+enum GrokEnd {
+    Exit,
+    CommitRefused,
+    CommitUncertain,
+    DiagnosticsKept,
+    Restart,
+}
+
+#[cfg(unix)]
+async fn grok_private_prompt_launch(case: &str, end: GrokEnd) -> Result<(bool, Option<String>)> {
     use std::os::unix::fs::PermissionsExt;
 
     let mut fixture = LaunchFixture::build_case(false, case).await?;
     fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    match end {
+        GrokEnd::CommitRefused => fixture.host.reject_next_commit(),
+        GrokEnd::CommitUncertain => fixture.host.lose_next_commit_reply(),
+        _ => {}
+    }
     fixture.host.hold_next_reply("spawn");
     let observe = async {
         let held = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            Duration::from_secs(45),
             fixture.host.wait_for_held_reply("spawn"),
         )
         .await;
@@ -894,7 +945,6 @@ async fn grok_private_prompt_launch(case: &str) -> Result<Option<String>> {
         observed
     };
     let (launched, observed) = tokio::join!(fixture.launch(), observe);
-    launched?;
     let (path, modes, exact_bytes, exposed, resume) = observed?;
     assert_eq!(modes, (0o600, 0o700));
     assert!(
@@ -914,11 +964,103 @@ async fn grok_private_prompt_launch(case: &str) -> Result<Option<String>> {
             .join(format!("node/prompts/{SRT_RUN_ID}.md")),
         "the provider file must be separate from the sandbox input file"
     );
+    if matches!(end, GrokEnd::CommitRefused) {
+        assert!(launched.is_err(), "the test host refused the commit");
+        assert!(
+            fixture
+                .host
+                .requests()
+                .iter()
+                .any(|r| r["method"] == "kill")
+        );
+        return Ok((!path.try_exists()?, resume));
+    }
+
+    if matches!(end, GrokEnd::CommitUncertain) {
+        assert!(launched.is_err(), "the commit result was lost");
+        assert_eq!(
+            fixture
+                .host
+                .requests()
+                .iter()
+                .filter(|r| r["method"] == "spawn_commit")
+                .count(),
+            2,
+            "the host did not accept the retry"
+        );
+    } else {
+        launched?;
+    }
+    // A spawn acknowledgement can arrive before the provider opens its prompt file.
+    // Model that late open through the exact path handed to the terminal host.
     assert!(
-        !path.exists(),
-        "successful launch must remove the provider file"
+        fs::read(&path)? == fixture.payload.prompt.as_bytes(),
+        "the prompt remains readable with exact bytes after launch returns"
     );
-    Ok(resume)
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    match end {
+        GrokEnd::Exit => record_grok_terminal_exit(&fixture).await?,
+        GrokEnd::DiagnosticsKept => {
+            record_grok_terminal_exit(&fixture).await?;
+            assert_grok_diagnostics_kept(&fixture)?;
+        }
+        GrokEnd::Restart | GrokEnd::CommitUncertain => {
+            fixture.host.clear_inventory();
+            let reopened = NodeAgents::open(&fixture.agents.home)?;
+            reconcile(&reopened).await?;
+        }
+        GrokEnd::CommitRefused => unreachable!("refused commits return before reading the file"),
+    }
+    let state = persisted_state(&fixture.agents.home)?;
+    assert_eq!(state.runs[&fixture.payload.run_id].phase, RunPhase::Exited);
+    Ok((!path.try_exists()?, resume))
+}
+
+#[cfg(unix)]
+fn assert_grok_diagnostics_kept(fixture: &LaunchFixture) -> Result<()> {
+    use gobby_daemon::nodes::agents::sandbox::reaper::SandboxReaper;
+
+    let violations = fixture.tree.path("run_root").join("logs/violations.jsonl");
+    fs::write(&violations, "{}\n")?;
+    let log_root = fixture.agents.home.join("logs");
+    fs::create_dir_all(&log_root)?;
+    // A file at the retention directory makes the reaper preserve the run root.
+    fs::write(log_root.join("sandbox-violations"), "fixture blocker")?;
+    let reaper = SandboxReaper::new(fixture.agents.home.clone(), &BTreeMap::new());
+    let result = reaper.reap_roots(&fixture.payload.run_id)?;
+    assert_eq!(result.skipped_roots, 1);
+    assert!(violations.exists(), "the diagnostics root was retained");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn record_grok_terminal_exit(fixture: &LaunchFixture) -> Result<()> {
+    let observe = async {
+        fixture.host.wait_for_requests("list", 1).await;
+        let host_terminal_id = fixture.agents.state.lock().await.runs[&fixture.payload.run_id]
+            .host_terminal_id
+            .clone()
+            .context("the launch recorded its host terminal")?;
+        fixture
+            .host
+            .terminal_exited_for(&fixture.payload.terminal_id, &host_terminal_id)?;
+        loop {
+            let changed = fixture.agents.changed.notified();
+            let exited = fixture.agents.state.lock().await.runs[&fixture.payload.run_id].phase
+                == RunPhase::Exited;
+            if exited {
+                return Ok(());
+            }
+            changed.await;
+        }
+    };
+    tokio::select! {
+        result = watch_exits(&fixture.agents) => {
+            result?;
+            anyhow::bail!("exit watcher stopped before settling the terminal");
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), observe) => result?,
+    }
 }
 
 #[cfg(unix)]
