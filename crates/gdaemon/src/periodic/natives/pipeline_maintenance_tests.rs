@@ -190,14 +190,22 @@ impl Fixture {
 async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure() -> Result<()> {
     let fixture = Fixture::open().await?;
     fixture
-        .pool
-        .get()
-        .await?
-        .batch_execute(
-            "ALTER TABLE step_executions ADD CONSTRAINT fixture_declines_one_expiry
-             CHECK (step_id <> 'oldest-failed-write' OR status <> 'failed')",
-        )
-        .await?;
+        ._database
+        .name()
+        .context("expiry fault injection requires an owned database clone")?;
+    {
+        let mut client = fixture.pool.get().await?;
+        let transaction = client.transaction().await?;
+        // Only the clone's fixture DDL uses the login role.
+        transaction.batch_execute("SET LOCAL ROLE NONE").await?;
+        transaction
+            .batch_execute(
+                "ALTER TABLE step_executions ADD CONSTRAINT fixture_declines_one_expiry
+                 CHECK (step_id <> 'oldest-failed-write' OR status <> 'failed')",
+            )
+            .await?;
+        transaction.commit().await?;
+    }
     let mut cases = Vec::new();
     for (name, age) in [
         ("oldest-failed-write", 62),
@@ -292,12 +300,12 @@ async fn heartbeat_replays_the_python_execution_claim_and_count_results() -> Res
     let client = fixture.pool.get().await?;
     client
         .execute(
-            "INSERT INTO pipeline_executions (pipeline_name, project_id, status, updated_at, session_id)
-             VALUES ('at-cutoff', $1, 'running', $2, 'd0274470-0000-4000-8000-000000000005'),
-                    ('newer-running', $1, 'running', $3, 'd0274470-0000-4000-8000-000000000005'),
-                    ('older-pending', $1, 'pending', $4, NULL),
-                    ('older-running-dead', $1, 'running', $4, 'd0274470-0000-4000-8000-000000000005'),
-                    ('older-running-live', $1, 'running', $4, 'd0274470-0000-4000-8000-000000000004')",
+            "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, updated_at, session_id)
+             VALUES (gen_random_uuid(), 'at-cutoff', $1, 'running', $2, 'd0274470-0000-4000-8000-000000000005'),
+                    (gen_random_uuid(), 'newer-running', $1, 'running', $3, 'd0274470-0000-4000-8000-000000000005'),
+                    (gen_random_uuid(), 'older-pending', $1, 'pending', $4, NULL),
+                    (gen_random_uuid(), 'older-running-dead', $1, 'running', $4, 'd0274470-0000-4000-8000-000000000005'),
+                    (gen_random_uuid(), 'older-running-live', $1, 'running', $4, 'd0274470-0000-4000-8000-000000000004')",
             &[
                 &PROJECT,
                 &(fixture.at - TimeDelta::seconds(120)),
