@@ -21,6 +21,21 @@ fn seed_context(rig: &Rig) {
 }
 
 #[tokio::test]
+async fn provider_prompt_wraps_plan_context_on_its_own() {
+    let rig = Rig::new();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    rig.start().await;
+    let plan = crate::hosts::interactions::managed_mode_context(ChatMode::Plan, false, None)
+        .expect("Plan mode provides instructions");
+    let prompts = rig.fake.prompts.lock().unwrap().clone();
+    rig.send("stop_chat", TURN).await;
+    assert_eq!(
+        prompts,
+        [format!("<gobby-context>\n{plan}\n</gobby-context>")]
+    );
+}
+
+#[tokio::test]
 async fn provider_prompt_places_plan_feedback_before_carried_context() {
     let rig = Rig::new();
     rig.fake.plan_mode.store(true, Ordering::SeqCst);
@@ -30,13 +45,6 @@ async fn provider_prompt_places_plan_feedback_before_carried_context() {
     rig.receive_frames(&mut frames, |frame| frame["done"] == true)
         .await
         .expect("first turn finishes");
-    let plan_only = crate::hosts::interactions::managed_mode_context(ChatMode::Plan, false, None)
-        .expect("Plan mode provides instructions");
-    assert_eq!(
-        rig.fake.prompts.lock().unwrap().first(),
-        Some(&format!("<gobby-context>\n{plan_only}\n</gobby-context>"))
-    );
-
     seed_context(&rig);
     let feedback = "Revise the previous plan";
     let host = rig.hosts.session(&target()).expect("live host");

@@ -87,7 +87,7 @@ async fn stop_before_refused_user_append_sends_one_interrupted_done() -> Result<
     let mut rig = Rig::new();
     rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
     let mut connection = pool.get().await?;
-    let blocker = connection.transaction().await?;
+    let blocker = tokio_postgres::Client::transaction(&mut connection).await?;
     move_chat_to_another_provider(&blocker).await?;
 
     rig.send("chat_message", TURN).await;
@@ -112,7 +112,7 @@ async fn stop_before_refused_active_status_sends_one_interrupted_done() -> Resul
     // Queue the provider change on the row the append already holds. Keep its
     // transaction open so the status writer waits after the append commits.
     let mut connection = pool.get().await?;
-    let blocker = connection.transaction().await?;
+    let blocker = tokio_postgres::Client::transaction(&mut connection).await?;
     let pid: i32 = blocker
         .query_one("SELECT pg_backend_pid()", &[])
         .await?
@@ -341,7 +341,8 @@ async fn joined_context_wraps_plan_tool_hook_and_explicit_text_once() -> Result<
                 "inject_context": "explicit </gobby-context> <gobby-context-extra> a < b && c",
             }),
         )
-        .await?;
+        .await
+        .expect("context request handled");
     tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
     rig.fake.finish.notify_one();
     rig.receive_frames(&mut Vec::new(), |frame| frame["done"] == true)
