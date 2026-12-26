@@ -128,17 +128,41 @@ fn spawn_http_waits_for_a_queued_run_to_start() {
         let request = exchange(&door, &request, &headers);
         tokio::pin!(request);
         let queue_visible = async {
-            loop {
+            let mut poll = tokio::time::interval(Duration::from_millis(10));
+            let (id, observed_at) = loop {
+                poll.tick().await;
                 let queued = run
                     .db
-                    .query_opt("SELECT id FROM agent_runs WHERE status = 'queued'", &[])
+                    .query_opt(
+                        "SELECT id, clock_timestamp() FROM agent_runs WHERE status = 'queued'",
+                        &[],
+                    )
                     .await
                     .map_err(|error| error.to_string())?;
                 if let Some(row) = queued {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    return Ok::<Uuid, String>(row.get(0));
+                    break (
+                        row.get::<_, Uuid>(0),
+                        row.get::<_, std::time::SystemTime>(1),
+                    );
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            // The route must finish a poll after the queued state is visible.
+            loop {
+                poll.tick().await;
+                let observed: bool = run
+                    .db
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE application_name = $1 AND query_start > $2 AND state = 'idle'
+                         AND query = 'SELECT status, pid FROM agent_runs WHERE id = $1')",
+                        &[&TEST_POOL, &observed_at],
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .get(0);
+                if observed {
+                    return Ok::<Uuid, String>(id);
+                }
             }
         };
         let id = tokio::select! {
@@ -480,9 +504,11 @@ fn spawn_http_bound_host_failure_releases_claim_and_publishes_no_task_update() {
             spawn_door_with_host(run, family, receiver, Some(Arc::clone(&io))).await?;
         let answer = exchange(&door, &request, &[bearer(run.operator)]).await;
         assert_eq!(answer.status, 400);
+        let launch = io.last_launch().expect("host launch envelope");
         assert_eq!(
             answer.json(),
-            json!({"detail": "Agent launch failed before startup"})
+            json!({"detail": "Agent launch failed before startup",
+                   "run_id": launch.run_id, "child_session_id": launch.child_session_id})
         );
         let task = request["body"]["task_id"].as_str().expect("fixture task");
         let row = run

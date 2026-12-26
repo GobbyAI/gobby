@@ -75,11 +75,19 @@ impl Failure {
         (self.status, Json(self.body)).into_response()
     }
 
-    fn batch_item(self) -> Value {
+    fn batch_item(mut self) -> Value {
         if self.body.get("error_code").is_some() {
             self.body
         } else {
-            json!({"success": false, "error": self.body["detail"]})
+            let body = self
+                .body
+                .as_object_mut()
+                .expect("failure body is an object");
+            if let Some(detail) = body.remove("detail") {
+                body.insert("error".into(), detail);
+            }
+            body.insert("success".into(), json!(false));
+            self.body
         }
     }
 }
@@ -139,10 +147,13 @@ impl RouteContext<'_> {
             .await
     }
 
-    async fn task_updated(&self, task_ref: &str) -> Result<(), Failure> {
-        let capture = FenceCapture::current_for(self.pool).ok_or_else(Failure::lease)?;
+    async fn task_updated(&self, task_ref: &str) {
+        let Some(capture) = FenceCapture::current_for(self.pool) else {
+            return;
+        };
         let frame = json!({"type": "task_updated", "task_id": task_ref});
-        self.pool
+        let _ = self
+            .pool
             .fenced_transaction(None, async |_| {
                 capture.with_current_binding(self.pool, || {
                     if self.family.lease_state() != Some(LeaseState::Active) {
@@ -155,7 +166,7 @@ impl RouteContext<'_> {
                     Ok(())
                 })?
             })
-            .await
+            .await;
     }
 }
 

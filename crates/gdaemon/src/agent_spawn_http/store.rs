@@ -236,12 +236,16 @@ pub(super) async fn web_chat(
             Ok::<_, Failure>(session)
         })
         .await?;
-    if input.args.claim
-        && !task.state.is_closed
-        && !task.state.is_escalated
-        && claim_web_chat(ctx, task, session).await?
-    {
-        ctx.task_updated(&input.task_ref).await?;
+    if input.args.claim && !task.state.is_closed && !task.state.is_escalated {
+        let claimed = claim_web_chat(ctx, task, session)
+            .await
+            .map_err(|mut failure| {
+                failure.body["conversation_id"] = json!(session);
+                failure
+            })?;
+        if claimed {
+            ctx.task_updated(&input.task_ref).await;
+        }
     }
     Ok(
         json!({"success": true, "claim": input.args.claim, "conversation_id": session, "prompt": input.args.prompt}),

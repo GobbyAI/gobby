@@ -11,6 +11,9 @@ use crate::agent_spawn::{SpawnError, SpawnSlot};
 
 use super::{Failure, Input, RouteContext, store};
 
+const STARTUP_UNCONFIRMED: &str =
+    "Agent startup could not be confirmed. Please check the run before retrying.";
+
 pub(super) async fn spawn(
     ctx: &RouteContext<'_>,
     task: &store::Task,
@@ -57,6 +60,13 @@ pub(super) async fn spawn(
             SpawnError::Failed => Failure::internal(),
         })?;
     if reply["success"] != true {
+        if reply["error_code"] == "spawn_in_doubt" {
+            let mut failure = Failure::routed(STARTUP_UNCONFIRMED, "spawn_in_doubt");
+            failure.status = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            failure.body["run_id"] = reply["run_id"].clone();
+            failure.body["terminal_id"] = reply["terminal_id"].clone();
+            return Err(failure);
+        }
         let error = reply["error"].as_str().unwrap_or("Unknown spawn error");
         return match reply["error_code"].as_str() {
             Some(code) => {
@@ -84,7 +94,17 @@ pub(super) async fn spawn(
             .as_str()
             .and_then(|id| id.parse().ok())
             .ok_or_else(Failure::internal)?;
-        if let Some(pid) = wait_for_start(ctx, run).await? {
+        let pid = wait_for_start(ctx, run).await.map_err(|failure| {
+            let mut failure = if failure.status == axum::http::StatusCode::BAD_REQUEST {
+                failure
+            } else {
+                startup_unconfirmed()
+            };
+            failure.body["run_id"] = reply["run_id"].clone();
+            failure.body["child_session_id"] = reply["child_session_id"].clone();
+            failure
+        })?;
+        if let Some(pid) = pid {
             projected.insert("pid".into(), json!(pid));
         }
         for key in [
@@ -99,7 +119,7 @@ pub(super) async fn spawn(
             }
         }
     }
-    ctx.task_updated(&input.task_ref).await?;
+    ctx.task_updated(&input.task_ref).await;
     Ok(Value::Object(projected))
 }
 
@@ -222,17 +242,22 @@ async fn wait_for_start(ctx: &RouteContext<'_>, run: Uuid) -> Result<Option<i32>
             }
             .ok_or_else(Failure::internal)?;
             match row.try_get::<_, &str>(0)? {
-                "running" => return Ok(row.try_get(1)?),
-                "pending" | "starting" => sleep(Duration::from_millis(25)).await,
-                _ => return Err(Failure::bad("Agent launch failed before startup")),
+                "running" | "success" => return Ok(row.try_get(1)?),
+                "pending" | "starting" | "queued" => sleep(Duration::from_millis(25)).await,
+                "error" | "timeout" | "cancelled" => {
+                    return Err(Failure::bad("Agent launch failed before startup"));
+                }
+                _ => return Err(Failure::internal()),
             }
         }
     })
     .await
-    .map_err(|_| {
-        Failure::detail(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "Agent startup could not be confirmed",
-        )
-    })?
+    .map_err(|_| startup_unconfirmed())?
+}
+
+fn startup_unconfirmed() -> Failure {
+    Failure::detail(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        STARTUP_UNCONFIRMED,
+    )
 }
