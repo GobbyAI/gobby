@@ -3,6 +3,7 @@
 pub mod attachment_delivery;
 mod inbound_store;
 pub mod ingress;
+mod native_actions;
 mod operator_io;
 pub mod outbound;
 pub mod providers;
@@ -14,6 +15,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use gobby_agents::messaging::WakeDispatcher;
 use gobby_comms::adapter::{AdapterCall, AdapterError, ChannelAdapter, SecretLookup};
 use gobby_comms::inbound::{HubInboundSink, InboundComms};
 use gobby_comms::model::ChannelConfig;
@@ -29,10 +31,12 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::secrets::SecretStore;
+use gobby_sessions::mutate::StatusSink;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use self::inbound_store::HubInboundStore;
+use self::inbound_store::{Answers, HubInboundStore};
+use self::native_actions::NativeActions;
 use self::operator_io::NativeOperator;
 use self::outbound::{NativeSend, NativeSendParts, NoEvents};
 
@@ -46,7 +50,14 @@ pub struct NativeCommsInputs {
     pub machine_id: Uuid,
     pub adapters: Arc<dyn AdapterFactory>,
     pub secrets: Arc<SecretStore>,
-    pub actions: Arc<dyn InboundComms>,
+    pub actions: CommsActions,
+}
+
+/// Who answers the calls the composed store does not answer itself.
+pub enum CommsActions {
+    /// The daemon, which delivers to session mailboxes and wakes their seats.
+    Native(Arc<dyn WakeDispatcher>),
+    Supplied(Arc<dyn InboundComms>),
 }
 
 /// The prepared sink has no worker lifecycle of its own.
@@ -151,7 +162,10 @@ impl CommsActivation {
             return Ok(None);
         }
         let view = Arc::new(RuntimeView::default());
-        let context = inputs.actions.decision_context().cloned();
+        let context = match &inputs.actions {
+            CommsActions::Supplied(actions) => actions.decision_context().cloned(),
+            CommsActions::Native(_) => None,
+        };
         if let (Some(context), Some(locks)) = (&context, &decision_locks)
             && !Arc::ptr_eq(&context.locks, locks)
         {
@@ -190,10 +204,21 @@ impl CommsActivation {
             files_home,
             &config,
         );
+        let answers = match inputs.actions {
+            CommsActions::Supplied(actions) => Answers::Supplied(actions),
+            CommsActions::Native(wakes) => Answers::native(NativeActions::new(
+                Arc::clone(&inputs.pool),
+                inputs.machine_id,
+                view.clone(),
+                Arc::clone(&telegram),
+                operator.clone(),
+                wakes,
+            )),
+        };
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
-            inputs.actions,
+            answers,
             Arc::clone(&telegram),
             operator.clone(),
             threads,
@@ -316,6 +341,12 @@ impl CommsActivation {
         &self,
     ) -> Option<&dyn gobby_comms::telegram_decisions::DecisionPublisher> {
         Some(self.telegram.publisher())
+    }
+
+    /// Takes committed session status effects, to deliver what waits for a resumed session and
+    /// to reconcile the operator targets an ended one held. Call it on the daemon's runtime.
+    pub fn status_listener(&self) -> StatusSink {
+        self.operator.status_listener()
     }
 
     /// Last observed platform thread for this channel and session.

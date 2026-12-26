@@ -24,7 +24,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::ingress::compose_ingress;
 use gobby_daemon::comms_activation::providers::{LoopbackEndpoints, ProviderAdapters};
-use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs, OperatorIoInputs};
+use gobby_daemon::comms_activation::{
+    CommsActions, CommsActivation, NativeCommsInputs, OperatorIoInputs,
+};
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
@@ -96,7 +98,7 @@ impl Rig {
         let inputs = NativeCommsInputs {
             pool: pool.clone(),
             machine_id: Uuid::new_v4(),
-            actions: Arc::new(Actions),
+            actions: CommsActions::Supplied(Arc::new(Actions)),
             adapters: providers.clone(),
             secrets: secrets.clone(),
         };

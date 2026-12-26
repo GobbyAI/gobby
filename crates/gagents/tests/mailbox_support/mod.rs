@@ -19,7 +19,7 @@ use super::{Message, WakeDispatcher, WakeOutcome};
 pub(super) struct Fixture {
     pub(super) client: Client,
     pub(super) pool: Pool,
-    _database: RunDatabase,
+    pub(super) _database: RunDatabase,
 }
 
 impl Fixture {

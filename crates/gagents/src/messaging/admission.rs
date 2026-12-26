@@ -114,7 +114,7 @@ const NO_RECIPIENTS_ERROR: &str = "No recipients matched the target selector.";
 
 /// Serializes the system session bootstrap (Python `SystemSessionBootstrap`), with the key
 /// `hub_identity::ensure_system_session` locks.
-struct SystemSessionBootstrap;
+pub(super) struct SystemSessionBootstrap;
 
 impl LockTarget for SystemSessionBootstrap {
     /// Python's `SystemSessionBootstrap.PRIORITY`.
@@ -472,7 +472,7 @@ fn refused(code: &'static str, error: &str) -> SendResult {
 }
 
 /// Why the system session bootstrap did not commit.
-enum BootstrapError {
+pub(super) enum BootstrapError {
     Transaction(TransactionError),
     Identity(String),
 }
@@ -484,7 +484,7 @@ impl From<TransactionError> for BootstrapError {
 }
 
 impl BootstrapError {
-    fn into_domain(self) -> DomainError {
+    pub(super) fn into_domain(self) -> DomainError {
         match self {
             Self::Transaction(error) => DomainError::internal(error),
             Self::Identity(message) => DomainError::new(DomainErrorClass::Internal, message),
@@ -495,7 +495,7 @@ impl BootstrapError {
 /// Python `ensure_system_session` (`storage/sessions/_constants.py`) under
 /// [`SystemSessionBootstrap`]: create the machine's system session in the personal project
 /// when it is missing, then refuse a row another machine or identity owns.
-async fn ensure_system_session_in(
+pub(super) async fn ensure_system_session_in(
     tx: &Transaction<'_>,
     machine_id: Uuid,
 ) -> Result<(), BootstrapError> {

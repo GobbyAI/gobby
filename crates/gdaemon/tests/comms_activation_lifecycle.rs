@@ -28,7 +28,7 @@ use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolError, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs};
+use gobby_daemon::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 use gobby_runtime::secrets::SecretStore;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -810,7 +810,7 @@ async fn native_owner_requires_the_configured_root() -> Result<(), SinkError> {
                 secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
                 pool,
                 adapters: Arc::new(QueueFactory(Mutex::default())),
-                actions: store.clone(),
+                actions: CommsActions::Supplied(store.clone()),
             },
         )
     };
