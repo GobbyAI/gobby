@@ -214,6 +214,36 @@ fn spawn_http_bound_managed_host_refuses_guarded_inputs_before_effects() {
 }
 
 #[test]
+fn spawn_http_refuses_an_existing_external_write_root_without_a_grant() {
+    in_fresh_run(None, async |run| {
+        let (mut request, _) = seed_managed(run).await?;
+        let external = tempfile::tempdir_in(run.home).map_err(|error| error.to_string())?;
+        let path = external.path().to_str().expect("UTF-8 external directory");
+        request["body"]["extra_write_paths"] = json!([path]);
+        request["body"]["write_paths_reason"] = json!("Synthetic audit reason");
+
+        let family = Box::leak(Box::new(AgentsFamily::new()));
+        let (_lease, receiver) = watch::channel(LeaseState::Active);
+        let io = Arc::new(FakeIo::for_http(false));
+        let (door, frames, _) =
+            spawn_door_with_host(run, family, receiver, Some(Arc::clone(&io))).await?;
+        let before = write_state(run.db).await?;
+
+        // The operator API key has no session-bound external write grant.
+        let answer = exchange(&door, &request, &[bearer(run.operator)]).await;
+        assert_eq!(answer.status, 400);
+        assert_eq!(
+            answer.json(),
+            json!({"detail": "External write paths require an authorized grant"})
+        );
+        assert_eq!(write_state(run.db).await?, before);
+        assert_eq!(io.dispatches(), 0);
+        assert!(frames.0.lock().expect("frame log").is_empty());
+        Ok(())
+    });
+}
+
+#[test]
 fn spawn_http_bound_host_failure_releases_claim_and_publishes_no_task_update() {
     in_fresh_run(None, async |run| {
         let (request, _) = seed_managed(run).await?;
