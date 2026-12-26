@@ -29,7 +29,8 @@ pub struct ClaudeProcess {
     pub worktree_path: Option<String>,
 }
 
-/// What Gobby resolved for the sandbox of one launch.
+/// What Gobby resolved for the sandbox of one launch, as its renderer writes it to the
+/// settings file. The host refuses empty deny lists, so they always name the protected paths.
 #[derive(Clone)]
 pub struct SandboxLists {
     pub deny_read: Vec<String>,

@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use super::ports::ClaudePort;
+use super::ports::{ClaudePort, SandboxLists};
 use crate::hosts::launch::{ProviderLaunch, SandboxPolicy};
 use crate::turn_output::TurnStreamError;
 use crate::ws_config::ChatMode;
@@ -54,7 +54,13 @@ impl Process {
                     return Err(internal);
                 }
                 // The check permits this key only with the sandbox switched on.
-                sandboxed_by_settings = checked.get("sandbox").is_some();
+                if let Some(sandbox) = checked.get("sandbox") {
+                    let lists = inputs.sandbox_lists.as_ref().ok_or(internal)?;
+                    if !confines(sandbox, lists) {
+                        return Err(internal);
+                    }
+                    sandboxed_by_settings = true;
+                }
                 // The CLI also takes JSON here. It gets the checked value, never the file,
                 // which could change before the CLI reads it.
                 Some(PathBuf::from(checked.to_string()))
@@ -205,6 +211,19 @@ fn allows_nothing(settings: &Value) -> bool {
         "sandbox" => required.iter().all(|key| value.get(key).is_some()) && all(value, sandbox),
         _ => false,
     })
+}
+
+/// Whether the sandbox holds exactly the lists Gobby resolved, and those protect something.
+fn confines(sandbox: &Value, lists: &SandboxLists) -> bool {
+    let files = &sandbox["filesystem"];
+    !lists.deny_read.is_empty()
+        && !lists.deny_write.is_empty()
+        && !lists.allow_write.iter().any(|path| path == "/")
+        && !lists.allowed_domains.iter().any(|domain| domain == "*")
+        && files["denyRead"] == json!(lists.deny_read)
+        && files["denyWrite"] == json!(lists.deny_write)
+        && files["allowWrite"] == json!(lists.allow_write)
+        && sandbox["network"]["allowedDomains"] == json!(lists.allowed_domains)
 }
 
 /// The system prompt in a directory only this user can open, removed on drop.

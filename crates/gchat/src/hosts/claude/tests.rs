@@ -1552,9 +1552,10 @@ async fn sandbox_settings_must_hold_the_lists_that_gobby_resolved() {
 
 #[tokio::test]
 async fn resolved_lists_that_protect_nothing_start_nothing() {
-    let changes: [fn(&mut SandboxLists); 3] = [
+    let changes: [fn(&mut SandboxLists); 4] = [
         |lists| lists.deny_read.clear(),
         |lists| lists.deny_write.clear(),
+        |lists| lists.allow_write = vec!["/".into()],
         |lists| lists.allowed_domains = vec!["*".into()],
     ];
     for change in changes {
@@ -1564,6 +1565,7 @@ async fn resolved_lists_that_protect_nothing_start_nothing() {
         let mut settings = rendered_settings();
         settings["sandbox"]["filesystem"]["denyRead"] = json!(lists.deny_read);
         settings["sandbox"]["filesystem"]["denyWrite"] = json!(lists.deny_write);
+        settings["sandbox"]["filesystem"]["allowWrite"] = json!(lists.allow_write);
         settings["sandbox"]["network"]["allowedDomains"] = json!(lists.allowed_domains);
         rig.fake.state().sandbox_lists = Some(lists);
         assert!(!rig.starts_with(&settings).await, "{settings}");
