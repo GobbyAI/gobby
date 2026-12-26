@@ -158,35 +158,49 @@ pub async fn operator_destination(
         return refuse(NOT_PERMITTED_ON_CHANNEL);
     }
 
-    let channels = directory.channels().await.map_err(unavailable)?;
-    let mut permitted = channels.iter().filter(|configured| {
+    let permitted = operator_channel(directory, &project, channel).await?;
+    Ok(operator_conversation(directory, &permitted.name)
+        .await?
+        .chat_id)
+}
+
+/// Find the one enabled Telegram channel configured for the project after checking the grant.
+pub async fn operator_channel(
+    directory: &dyn OperatorDirectory,
+    project: &str,
+    channel: &str,
+) -> Result<ChannelConfig, String> {
+    let channels = directory
+        .channels()
+        .await
+        .map_err(|_| DIRECTORY_UNAVAILABLE.to_owned())?;
+    let mut permitted = channels.into_iter().filter(|configured| {
         configured.enabled
             && configured.channel_type == "telegram"
             && configured
                 .config_json
                 .get("operator_project_id")
                 .and_then(Value::as_str)
-                == Some(project.as_str())
+                == Some(project)
     });
     let (Some(permitted), None) = (permitted.next(), permitted.next()) else {
-        return refuse(ONE_PROJECT_CHANNEL_REQUIRED);
+        return Err(ONE_PROJECT_CHANNEL_REQUIRED.to_owned());
     };
     if channel != permitted.name {
-        return refuse(NOT_PERMITTED_ON_CHANNEL);
+        return Err(NOT_PERMITTED_ON_CHANNEL.to_owned());
     }
-
-    Ok(operator_conversation(directory, &permitted.name)
-        .await?
-        .chat_id)
+    Ok(permitted)
 }
 
-pub(crate) struct OperatorConversation {
+/// The recorded DM of an active Telegram channel's enrolled operator.
+pub struct OperatorConversation {
     pub channel: ChannelConfig,
     pub identity_id: Uuid,
     pub chat_id: String,
 }
 
-pub(crate) async fn operator_conversation(
+/// Discover the enrolled operator's DM. Sending callers check their grant first.
+pub async fn operator_conversation(
     directory: &dyn OperatorDirectory,
     channel: &str,
 ) -> Result<OperatorConversation, String> {

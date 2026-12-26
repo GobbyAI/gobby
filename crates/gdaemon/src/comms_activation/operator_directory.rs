@@ -10,6 +10,7 @@ use gobby_comms::model::ChannelConfig;
 use gobby_comms::runtime::ActiveChannels;
 use gobby_comms::store;
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::variables::stored_variables;
 use gobby_templates::read_effective_agent_definition;
 use serde_json::Value;
 use uuid::Uuid;
@@ -63,19 +64,12 @@ impl OperatorDirectory for NativeOperatorDirectory {
             let Ok(session_id) = session_id.parse::<Uuid>() else {
                 return Ok(None);
             };
-            let client = self.pool.get().await.map_err(|_| DirectoryError)?;
-            let row = client
-                .query_opt(
-                    "SELECT variables -> '_agent_type' FROM session_variables WHERE session_id = $1",
-                    &[&session_id],
-                )
+            let mut variables = self
+                .pool
+                .read_snapshot(async |transaction| stored_variables(transaction, session_id).await)
                 .await
                 .map_err(|_| DirectoryError)?;
-            Ok(row
-                .map(|row| row.try_get(0))
-                .transpose()
-                .map_err(|_| DirectoryError)?
-                .flatten())
+            Ok(variables.remove("_agent_type"))
         })
     }
 
