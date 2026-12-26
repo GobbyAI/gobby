@@ -23,6 +23,7 @@ pub type StatusSink = Arc<dyn Fn(StatusEffects) + Send + Sync>;
 
 /// The worker op that tells Python communications about a committed transition.
 pub const STATUS_TRANSITION_OP: &str = "communications.session_status_transition";
+const DELETE_SESSION_SQL: &str = "DELETE FROM sessions WHERE id = $1";
 
 /// The variable Python writes when an expiry was only a guess about terminal ownership.
 pub(crate) const CONTESTED_TERMINAL_EXPIRY: &str = "contested_terminal_expiry";
