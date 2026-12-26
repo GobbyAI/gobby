@@ -159,7 +159,7 @@ async fn mailbox_rows(pool: &Pool) -> Result<Vec<(String, bool)>> {
         .collect())
 }
 
-async fn replay_mailbox(state: LeaseState) -> Result<()> {
+async fn replay_mailbox(state: LeaseState, batch_boundary: bool) -> Result<()> {
     let zombie = native_entry(ZOMBIES, ZOMBIES);
     let retention = native_entry(COMMS, MAILBOX);
     let database = tokio::task::spawn_blocking(migrated_database).await??;
@@ -243,8 +243,25 @@ async fn replay_mailbox(state: LeaseState) -> Result<()> {
     ];
     for (group, step, expected) in cases {
         seed_mailbox(&pool, group, home.path()).await?;
+        let check_batch = group == COMMS && batch_boundary;
+        if check_batch {
+            pool.get()
+                .await?
+                .batch_execute(&format!(
+                    "INSERT INTO inter_session_messages
+                         (id, from_session, to_session, content, sent_at, delivered_at)
+                     SELECT ('50000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid,
+                            '{LIVE}', '{EXPIRED}', 'batch-' || n, '2021-01-01', '2021-01-01'
+                     FROM generate_series(1, 500) AS n ORDER BY n DESC;
+                     INSERT INTO inter_session_messages
+                         (id, from_session, to_session, content, sent_at, delivered_at)
+                     VALUES (gen_random_uuid(), '{LIVE}', '{EXPIRED}', 'at-cutoff',
+                             '2021-01-01', to_timestamp(1800000000) - interval '30 days');"
+                ))
+                .await?;
+        }
         let before = mailbox_rows(&pool).await?;
-        assert_eq!(before.len(), 3, "{group}");
+        assert_eq!(before.len(), if check_batch { 504 } else { 3 }, "{group}");
         let (_running, stop) = watch::channel(false);
         let outcome = step.run_attempt(NativeStop(stop), Some(&attempt)).await;
         let after = mailbox_rows(&pool).await?;
@@ -254,7 +271,19 @@ async fn replay_mailbox(state: LeaseState) -> Result<()> {
                 .iter()
                 .map(|(name, flag)| (name.as_str(), *flag))
                 .collect();
-            assert_eq!(actual, expected, "{group}");
+            if check_batch {
+                assert_eq!(
+                    actual,
+                    [
+                        ("aged-undelivered", false),
+                        ("at-cutoff", true),
+                        ("batch-500", true),
+                        ("fresh-delivered", true),
+                    ]
+                );
+            } else {
+                assert_eq!(actual, expected, "{group}");
+            }
         } else {
             assert!(!outcome.ok, "{group} accepted a lost lease");
             assert_eq!(after, before, "{group}");
@@ -269,15 +298,65 @@ async fn replay_mailbox(state: LeaseState) -> Result<()> {
 
 #[tokio::test]
 async fn agent_cleanup_replays_recorded_mailbox_effects() -> Result<()> {
-    replay_mailbox(LeaseState::Admitted).await
+    replay_mailbox(LeaseState::Admitted, false).await
 }
 
 #[tokio::test]
 async fn agent_cleanup_refuses_writes_after_local_revocation() -> Result<()> {
-    replay_mailbox(LeaseState::Revoked).await
+    replay_mailbox(LeaseState::Revoked, false).await
 }
 
 #[tokio::test]
 async fn agent_cleanup_refuses_writes_after_durable_replacement() -> Result<()> {
-    replay_mailbox(LeaseState::Replaced).await
+    replay_mailbox(LeaseState::Replaced, false).await
+}
+
+#[tokio::test]
+async fn agent_cleanup_retention_caps_the_batch_and_keeps_the_exact_cutoff() -> Result<()> {
+    replay_mailbox(LeaseState::Admitted, true).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_cleanup_stopped_prompt_sweep_leaves_stale_file() -> Result<()> {
+    const CHILD: &str = "GOBBY_AGENT_CLEANUP_PROMPT_TEST_ROOT";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = std::path::PathBuf::from(root);
+        assert_eq!(std::env::temp_dir(), root);
+        let prompts = root.join("gobby-prompts");
+        std::fs::create_dir(&prompts)?;
+        let prompt = prompts.join("stale.txt");
+        std::fs::write(&prompt, "fixture")?;
+        let step = native_entry(SESSIONS, PROMPTS);
+        let context = NativeContext {
+            database_url: "",
+            home: &root,
+            fence: None,
+            family: None,
+            native_families: None,
+            clock: None,
+        };
+        let attempt = AttemptContext {
+            epoch: ConfigEpoch::unpublished(),
+            utc_anchor: std::time::SystemTime::now() + Duration::from_secs(7200),
+        };
+        let (_stopping, stopped) = watch::channel(true);
+        (step.construct)(&context)?
+            .run_attempt(NativeStop(stopped), Some(&attempt))
+            .await;
+        assert!(prompt.is_file());
+    } else {
+        // Isolate the step's real temp-directory lookup in a child process.
+        let root = tempfile::tempdir()?;
+        let module = module_path!().split_once("::").unwrap().1;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(format!("{module}::agent_cleanup_stopped_prompt_sweep_leaves_stale_file"))
+            .env("TMPDIR", root.path())
+            .env(CHILD, root.path())
+            .status()?;
+        assert!(status.success());
+        assert!(root.path().join("gobby-prompts/stale.txt").is_file());
+    }
+    Ok(())
 }
