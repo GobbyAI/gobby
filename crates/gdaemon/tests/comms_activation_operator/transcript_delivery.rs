@@ -7,8 +7,10 @@ use serde_json::{Map, json};
 use uuid::Uuid;
 
 use super::{
-    BuilderAdmission, CHAT, OperatorIoInputs, Rig, TelegramAdapter, TelegramLoopback, bind_session,
-    binding_context, binding_registry, fixture_schema_change, sink_failure, telegram_channel,
+    Adapters, BuilderAdmission, CHAT, CommsActivation, ConfigEpoch, NativeCommsInputs,
+    OperatorIoInputs, Rig, SecretStore, TelegramAdapter, TelegramLoopback, backend_pid,
+    bind_session, binding_context, binding_registry, config_channel, fixture_schema_change,
+    sink_failure, telegram_channel, wait_until_blocks,
 };
 
 #[tokio::test]
@@ -184,7 +186,7 @@ async fn a_rejected_managed_detach_preserves_the_target_and_transcript_queue() -
 }
 
 #[tokio::test]
-async fn an_unknown_detach_commit_refuses_admission_and_keeps_the_queue() -> Result<()> {
+async fn an_unknown_detach_commit_unpublishes_the_binding_and_keeps_the_queue() -> Result<()> {
     let (rig, telegram, session) = rig_with_channel(true).await?;
     let channel = store::channel_by_name(&rig.pool, "native-transcript")
         .await?
@@ -246,6 +248,119 @@ async fn an_unknown_detach_commit_refuses_admission_and_keeps_the_queue() -> Res
     assert!(telegram.calls("sendMessage").is_empty());
     rig.activation.runtime().stop().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn a_restarted_owner_never_sees_a_new_target_with_the_old_queue() -> Result<()> {
+    let (rig, telegram, session) = rig_with_channel(false).await?;
+    let channel = store::channel_by_name(&rig.pool, "native-transcript")
+        .await?
+        .context("stored transcript channel")?;
+    let project = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
+    let operator = rig.activation.operator_io().context("native operator")?;
+    let tools = binding_registry(operator)?;
+    let conversation = format!("dm:{CHAT}");
+    let queued = seed_transcript_queue(&rig, channel.id, session).await?;
+    let mut connection = rig.pool.get().await?;
+    let locker = backend_pid(&connection).await?;
+    let transaction = connection.transaction().await?;
+    transaction
+        .query_one(
+            "SELECT id FROM comms_messages WHERE id = $1 FOR UPDATE",
+            &[&queued[0].0],
+        )
+        .await?;
+
+    let attach = bind_session(
+        &tools,
+        binding_context(&rig, project, session),
+        &channel,
+        session,
+    );
+    tokio::pin!(attach);
+    tokio::select! {
+        blocked = wait_until_blocks(&rig, locker) => blocked?,
+        finished = &mut attach => anyhow::bail!("attach finished before retiring its queue: {finished:?}"),
+    }
+    let during = rig.config(&channel).await?;
+    transaction.commit().await?;
+    drop(connection);
+    attach.await?;
+    assert_eq!(
+        during["telegram_agent_targets"],
+        json!({}),
+        "a target is not durable while its queue cancellation is blocked"
+    );
+
+    rig.activation.runtime().stop().await;
+    let restarted = restart_transcript_owner(&rig, &telegram)?;
+    let stored = store::channel_by_name(&rig.pool, &channel.name)
+        .await?
+        .context("committed transcript channel")?;
+    assert_eq!(
+        stored.config_json["telegram_agent_targets"][&conversation],
+        json!(session)
+    );
+    let operator = restarted
+        .operator_io()
+        .context("restarted native operator")?;
+    operator
+        .start_channel(&stored)
+        .await
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+    let attachments = tools
+        .call(
+            "gobby-communications",
+            "list_conversation_attachments",
+            binding_context(&rig, project, session),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(attachments["attachments"][0]["session_id"], json!(session));
+    for (id, _) in queued {
+        let row = store::get_message(&rig.pool, id)
+            .await?
+            .context("retired transcript row")?;
+        assert_eq!(row.status, "cancelled");
+    }
+    assert!(telegram.calls("sendMessage").is_empty());
+    restarted.runtime().stop().await;
+    Ok(())
+}
+
+fn restart_transcript_owner(rig: &Rig, telegram: &TelegramLoopback) -> Result<CommsActivation> {
+    let root = rig.home.path().canonicalize()?;
+    let api_root = telegram.root.clone();
+    let mut active_values =
+        Map::from_iter([("communications.auto_create_sessions".into(), json!(false))]);
+    active_values.extend(telegram.config());
+    let (_, receiver) = config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(active_values),
+    });
+    CommsActivation::compose_with_operator_io(
+        true,
+        &root,
+        receiver,
+        NativeCommsInputs {
+            pool: rig.pool.clone(),
+            machine_id: rig.machine,
+            actions: rig.actions.clone(),
+            adapters: Arc::new(Adapters(Default::default())),
+            secrets: Arc::new(SecretStore::new(rig.pool.clone(), root.clone())),
+        },
+        OperatorIoInputs {
+            stt_engine: None,
+            transcript_roots: vec![root.clone()],
+            telegram_adapter: Some(Arc::new(move |writer| {
+                TelegramAdapter::with_api_root(&api_root, writer)
+                    .with_callback_admission(Arc::new(BuilderAdmission))
+            })),
+        },
+    )
+    .map_err(|error| anyhow::anyhow!("recompose operator owner: {error}"))?
+    .context("restarted operator owner")
 }
 
 async fn seed_transcript_queue(
