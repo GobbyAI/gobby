@@ -222,11 +222,16 @@ fn usage(value: &Value) -> TurnUsage {
     let cache = value["cache_read_input_tokens"]
         .as_u64()
         .or_else(|| value["cache_read_tokens"].as_u64());
+    let total_input = (input.is_some() || cache.is_some()).then(|| {
+        input
+            .unwrap_or_default()
+            .saturating_add(cache.unwrap_or_default())
+    });
     TurnUsage {
         cache_creation_input_tokens: value["cache_creation_input_tokens"].as_u64(),
         cache_read_input_tokens: cache,
         input_tokens: input,
         output_tokens: value["output_tokens"].as_u64(),
-        total_input_tokens: input.map(|input| input.saturating_add(cache.unwrap_or_default())),
+        total_input_tokens: total_input,
     }
 }

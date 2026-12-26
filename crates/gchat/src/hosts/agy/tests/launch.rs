@@ -697,7 +697,7 @@ async fn agy_streams_one_turn_and_acknowledges_before_output() -> Result<()> {
         "stdout {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"provider-id\",\"num_turns\":1,\"response\":\"first delta\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3,\"cache_read_tokens\":5}}}\n",
         "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"Second question\"}}\n",
         "stdout {\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"provider-id\",\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"second delta\"}}\n",
-        "stdout {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"provider-id\",\"num_turns\":2,\"response\":\"second delta\"}}\n",
+        "stdout {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"provider-id\",\"num_turns\":2,\"response\":\"second delta\",\"usage\":{\"cache_read_input_tokens\":7}}}\n",
         "sleep 60000\nexit 0\n",
     ))?;
     let mut first = request();
@@ -735,6 +735,9 @@ async fn agy_streams_one_turn_and_acknowledges_before_output() -> Result<()> {
         assert_eq!(streamed[2]["content"], "second delta");
         assert_eq!(streamed[3]["sdk_session_id"], "provider-id");
         assert_eq!(streamed[3]["request_id"], "second");
+        assert!(streamed[3]["usage"]["input_tokens"].is_null());
+        assert_eq!(streamed[3]["usage"]["cache_read_input_tokens"], 7);
+        assert_eq!(streamed[3]["usage"]["total_input_tokens"], 7);
     }
     fixture.record().await?;
     assert!(Record::read(&fixture.records, 2).is_none());
