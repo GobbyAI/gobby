@@ -145,6 +145,19 @@ impl Repository {
         self.identity.owns_common_directory_of(&other.identity)
     }
 
+    pub(super) async fn common_directory(&self) -> Result<File, Error> {
+        let directory = self
+            .text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .await?;
+        let held =
+            held_directory::open(Path::new(&directory)).map_err(|_| Error::RefusedCheckout)?;
+        let meta = held.metadata().map_err(|_| Error::RefusedCheckout)?;
+        if self.identity.directory_ids()[3] != (meta.dev(), meta.ino()) {
+            return refused();
+        }
+        Ok(held)
+    }
+
     pub(super) fn reserve_recovery(&self, timeout: Duration) {
         let mut deadline = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
         *deadline = (*deadline).max(Instant::now() + timeout);

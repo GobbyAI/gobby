@@ -876,12 +876,35 @@ async fn push_keeps_the_configured_destination_captured_before_the_authority_wai
     owner.batch_execute("ROLLBACK").await?;
     let reply = pending.await?;
     changed.with_context(|| format!("waiting to retarget push: {reply}"))??;
-    assert_eq!(reply["result"]["error"], Value::Null, "{reply}");
+    assert_unsettled(&reply);
     assert_eq!(
         git(&expected, &["rev-parse", "refs/heads/published"])?,
         git(&fixture.worktree, &["rev-parse", "HEAD"])?
     );
     assert_eq!(git(&alternate, &["for-each-ref", "refs/heads"])?, "");
+    assert_eq!(
+        git(&target, &["for-each-ref", "refs/remotes/origin/published"])?,
+        ""
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_does_not_follow_a_symbolic_tracking_ref() -> Result<()> {
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let target = fixture.checkout();
+    let tracking = "refs/remotes/origin/published";
+    let protected = "refs/heads/main";
+    git(&target, &["symbolic-ref", tracking, protected])?;
+    let before = fixture.git_state()?;
+
+    let reply = fixture
+        .push(json!({"worktree_id": WORKTREE, "target_branch": "published"}))
+        .await;
+
+    assert_eq!(reply["result"]["success"], false, "{reply}");
+    assert_eq!(git(&target, &["symbolic-ref", tracking])?.trim(), protected);
+    assert_eq!(fixture.git_state()?, before);
     Ok(())
 }
 

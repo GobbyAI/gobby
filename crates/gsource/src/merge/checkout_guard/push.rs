@@ -1,6 +1,7 @@
 //! A push uses a private Git directory and the captured destination and source tip.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
@@ -8,6 +9,7 @@ use gobby_core::{
     git_child::{GitExit, GitOutput},
     held_directory,
 };
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, statat, unlinkat};
 
 use super::{
     ChangeError, CheckoutAuthority, GitVerificationError, GuardedCheckout, PushError, checked_oid,
@@ -16,6 +18,39 @@ use crate::merge::repository::{Repository, stdout};
 
 const SSH: &str = "ssh -F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes -oForwardAgent=no";
 const RECEIVE: &str = "--receive-pack=git -c core.bare=true -c core.hooksPath=/dev/null -c core.fsmonitor=false receive-pack";
+const CONFIG_LOCK: &str = "config.lock";
+
+// Hold Git's config lock while verifying the mapping and publishing its tracking ref.
+struct ConfigLock {
+    directory: File,
+    marker: OwnedFd,
+}
+
+impl ConfigLock {
+    async fn take(repository: &Repository) -> Result<Self, GitVerificationError> {
+        let directory = repository.common_directory().await?;
+        let marker = openat(
+            &directory,
+            CONFIG_LOCK,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| GitVerificationError::RefusedCheckout)?;
+        Ok(Self { directory, marker })
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        if let (Ok(owned), Ok(named)) = (
+            fstat(&self.marker),
+            statat(&self.directory, CONFIG_LOCK, AtFlags::SYMLINK_NOFOLLOW),
+        ) && (owned.st_dev, owned.st_ino) == (named.st_dev, named.st_ino)
+        {
+            let _ = unlinkat(&self.directory, CONFIG_LOCK, AtFlags::empty());
+        }
+    }
+}
 
 enum Destination<'a> {
     File {
@@ -174,7 +209,8 @@ impl GuardedCheckout {
         }
         let source_oid = repository.oid(&source).await.map_err(refused)?;
         let config = repository.config_snapshot().await.map_err(refused)?;
-        let urls: Vec<_> = config_values(&config, &format!("remote.{remote}.url")).collect();
+        let url_key = format!("remote.{remote}.url");
+        let urls: Vec<_> = config_values(&config, &url_key).collect();
         let url = match urls.as_slice() {
             [] => return Err(PushError::MissingRemote),
             [url] => url,
@@ -235,11 +271,32 @@ impl GuardedCheckout {
             return Err(unsettled());
         }
         if let Some(tracking) = tracking {
+            let _lock = ConfigLock::take(repository)
+                .await
+                .map_err(|_| unsettled())?;
+            let live = repository
+                .config_snapshot()
+                .await
+                .map_err(|_| unsettled())?;
+            if !config_values(&config, &url_key).eq(config_values(&live, &url_key))
+                || !config_values(&config, &fetch_key).eq(config_values(&live, &fetch_key))
+                || !is_direct(repository, &tracking.reference)
+                    .await
+                    .map_err(|_| unsettled())?
+            {
+                return Err(unsettled());
+            }
             let zero = "0".repeat(source_oid.len());
             let expected = tracking.previous.as_deref().unwrap_or(&zero);
             authority.check().await.map_err(|_| unsettled())?;
             let updated = repository
-                .run(&["update-ref", &tracking.reference, &source_oid, expected])
+                .run(&[
+                    "update-ref",
+                    "--no-deref",
+                    &tracking.reference,
+                    &source_oid,
+                    expected,
+                ])
                 .await;
             authority.check().await.map_err(|_| unsettled())?;
             if !updated.is_ok_and(|updated| updated.status == GitExit::Code(0)) {
@@ -256,6 +313,18 @@ fn refused<E>(error: GitVerificationError) -> PushError<E> {
 
 fn unsettled<E>() -> PushError<E> {
     PushError::Change(ChangeError::Unsettled)
+}
+
+async fn is_direct(repository: &Repository, reference: &str) -> Result<bool, GitVerificationError> {
+    match repository
+        .run(&["symbolic-ref", "--quiet", "--no-recurse", reference])
+        .await?
+        .status
+    {
+        GitExit::Code(0) => Ok(false),
+        GitExit::Code(1) => Ok(true),
+        _ => Err(GitVerificationError::ExecutionUnavailable),
+    }
 }
 
 async fn prepare_push<'a>(
@@ -338,6 +407,11 @@ async fn tracking<'a>(
         return Err(GitVerificationError::RefusedSetting("remote.fetch".into()));
     }
     repository.text(&["check-ref-format", &reference]).await?;
+    if !is_direct(repository, &reference).await? {
+        return Err(GitVerificationError::RefusedSetting(
+            "remote.fetch symbolic ref".into(),
+        ));
+    }
     let state = repository
         .run(&[
             "rev-parse",
