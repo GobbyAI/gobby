@@ -248,6 +248,11 @@ enum Shape<'a> {
 }
 
 impl HubInboxDrain {
+    #[cfg(test)]
+    pub(crate) fn dispatch_port(&self) -> Arc<dyn ReplayDispatch> {
+        Arc::clone(&self.core.dispatch)
+    }
+
     pub fn new(
         pool: Arc<Pool>,
         gobby_home: PathBuf,

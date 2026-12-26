@@ -648,6 +648,38 @@ fn checkout_session_ended_during_replay_records_a_refusal() -> Result<()> {
 }
 
 #[cfg(unix)]
+struct EndBeforeReplay {
+    pool: Arc<Pool>,
+    inner: Arc<dyn ReplayDispatch>,
+}
+
+#[cfg(unix)]
+impl ReplayDispatch for EndBeforeReplay {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome> {
+        Box::pin(async move {
+            let changed = self
+                .pool
+                .get()
+                .await
+                .expect("session writer")
+                .execute(
+                    "UPDATE sessions SET status = 'expired' WHERE id = $1",
+                    &[&SESSION],
+                )
+                .await
+                .expect("end the session between the freshness fence and native dispatch");
+            assert_eq!(changed, 1);
+            self.inner.dispatch(envelope_id, envelope, binding).await
+        })
+    }
+}
+
+#[cfg(unix)]
 fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
     use std::process::Command;
 
@@ -670,7 +702,7 @@ fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
                     .status()?
                     .success()
             );
-            let mut writer = fixture.pool.get().await?;
+            let writer = fixture.pool.get().await?;
             writer.execute(
                 "INSERT INTO worktrees (id, machine_id, project_id, worktree_path, branch_name, status)
                  VALUES (gen_random_uuid(), $1, $2, $3, 'stale', 'active')",
@@ -683,40 +715,22 @@ fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
                     &[&SESSION, &workspace],
                 )
                 .await?;
+            drop(writer);
             let mut body = envelope();
             body["input_data"]["cwd"] = json!(path);
             body["input_data"]["hook_event_name"] = json!("SessionStart");
             let spool = fixture.spool(&body)?;
             let drain = door.inbox_drain().context("Native inbox drain")?;
             let pass = if ended {
-                let settled = writer.transaction().await?;
-                settled.execute("UPDATE sessions SET status = 'expired' WHERE id = $1", &[&SESSION]).await?;
-                let (pass, committed) = tokio::join!(
-                    tokio::time::timeout(Duration::from_secs(10), drain.drain_once(HORIZON)),
-                    async move {
-                        tokio::time::timeout(Duration::from_secs(5), async {
-                            loop {
-                                let waiting: bool = settled.query_one(
-                                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                                     WHERE datname = current_database()
-                                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                                    &[],
-                                ).await?.get(0);
-                                if waiting {
-                                    return Ok::<_, anyhow::Error>(());
-                                }
-                                tokio::task::yield_now().await;
-                            }
-                        }).await.context("replay must recheck the session after the freshness fence")??;
-                        settled.commit().await?;
-                        Ok::<_, anyhow::Error>(())
-                    },
-                );
-                committed?;
-                pass?
+                let ending = fixture.drain(Arc::new(EndBeforeReplay {
+                    pool: Arc::clone(&fixture.pool),
+                    inner: drain.dispatch_port(),
+                }));
+                tokio::time::timeout(Duration::from_secs(5), ending.drain_once(HORIZON)).await?
             } else {
                 tokio::time::timeout(Duration::from_secs(5), drain.drain_once(HORIZON)).await?
-            }.map_err(|error| anyhow::anyhow!("stale checkout inbox pass: {error:?}"))?;
+            }
+            .map_err(|error| anyhow::anyhow!("stale checkout inbox pass: {error:?}"))?;
             assert_eq!(pass.replayed, 1);
             assert!(!spool.exists());
             let ledger = Ledger::new(fixture.inbox.clone());
@@ -744,7 +758,10 @@ fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
                 })
                 .await?;
             assert!(!occupied, "the refused start adds no occupancy");
-            writer
+            fixture
+                .pool
+                .get()
+                .await?
                 .execute(
                     "UPDATE sessions SET status = 'active', workspace_path = $2 WHERE id = $1",
                     &[&SESSION, &path],
