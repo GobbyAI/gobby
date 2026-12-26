@@ -110,3 +110,44 @@ fn contract_manifest_compiles_one_leaf_with_the_recorded_spec_shape() -> Result<
     assert_eq!(validate_compiled_spec(&compiled)["valid"], true);
     Ok(())
 }
+
+#[test]
+fn tdd_manifest_leaf_uses_the_supplied_skills_and_registry_assignment() -> Result<()> {
+    let markdown = PLAN
+        .replace("category: docs", "category: code")
+        .replace("tdd: false", "implementation_domain: backend\n  tdd: true");
+    let skills = vec![
+        "synthetic-red-check".to_owned(),
+        "synthetic-green-check".to_owned(),
+    ];
+    let spec = compile_contract_spec(
+        ContractCompileInput {
+            markdown: &markdown,
+            plan_path: Path::new(".gobby/plans/task-1-synthetic.md"),
+            parent_task_id: "synthetic-parent",
+            parent_title: "Fallback title",
+            parent_description: "Fallback description",
+            tdd_skills: &skills,
+        },
+        |entry| {
+            assert_eq!(entry.category, "code");
+            assert_eq!(entry.implementation_domain.as_deref(), Some("backend"));
+            Some("synthetic-assignee".to_owned())
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    let leaf = &spec["tasks"][0];
+    assert_eq!(leaf["assigned_agent"], "synthetic-assignee");
+    assert_eq!(leaf["tdd_required"], true);
+    assert_eq!(leaf["additional_skills"], json!(skills));
+    assert_eq!(
+        leaf["labels"],
+        json!(["covers:task-1-synthetic:1.1:1.1.1", "tdd:required"])
+    );
+    assert!(
+        leaf["validation"]
+            .as_str()
+            .is_some_and(|value| value.contains("TDD evidence required:"))
+    );
+    Ok(())
+}
