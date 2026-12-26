@@ -94,27 +94,31 @@ fn normalized_member_path(path: &str) -> Option<String> {
 
 /// Hash Qdrant JSON points with signed or unsigned 64-bit integers and binary64 floats.
 pub fn qdrant_points_digest(points: &[Value]) -> io::Result<String> {
-    let mut records = Vec::with_capacity(points.len());
-    for point in points {
-        let id = point
-            .get("id")
-            .ok_or_else(|| invalid("Qdrant point content inventory requires a point id"))?;
-        let record = Json::Object(vec![
-            ("id".into(), Json::from(id)),
-            ("payload".into(), Json::from(&point["payload"])),
-            ("vector".into(), Json::from(&point["vector"])),
-        ]);
-        let encoded = canonical_json(&record)?;
-        records.push(<[u8; 32]>::from(Sha256::digest(encoded.as_bytes())));
-    }
+    let mut records = points
+        .iter()
+        .map(qdrant_point_digest)
+        .collect::<io::Result<Vec<_>>>()?;
     Ok(aggregate_digest(&mut records))
+}
+
+pub(super) fn qdrant_point_digest(point: &Value) -> io::Result<[u8; 32]> {
+    let id = point
+        .get("id")
+        .ok_or_else(|| invalid("Qdrant point content inventory requires a point id"))?;
+    let record = Json::Object(vec![
+        ("id".into(), Json::from(id)),
+        ("payload".into(), Json::from(&point["payload"])),
+        ("vector".into(), Json::from(&point["vector"])),
+    ]);
+    let encoded = canonical_json(&record)?;
+    Ok(Sha256::digest(encoded.as_bytes()).into())
 }
 
 fn canonical_json(value: &Json) -> io::Result<String> {
     dumps(value, CANONICAL).map_err(|error| invalid(format!("cannot encode inventory: {error:?}")))
 }
 
-fn aggregate_digest<Record: AsRef<[u8]> + Ord>(records: &mut [Record]) -> String {
+pub(super) fn aggregate_digest<Record: AsRef<[u8]> + Ord>(records: &mut [Record]) -> String {
     records.sort_unstable();
     let mut aggregate = Sha256::new();
     for record in records {
