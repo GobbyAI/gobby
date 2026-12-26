@@ -233,3 +233,21 @@ async fn before_agent(
     }
     Ok(hooks.carry(agent_context, reserved).await)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_does_not_notify_again_or_yield_to_interruption() {
+        let (signal, mut state) = watch::channel(None);
+        signal_cancellation(&signal, Cancellation::Shutdown);
+        assert!(*state.borrow_and_update() == Some(Cancellation::Shutdown));
+
+        for reason in [Cancellation::Interrupted, Cancellation::Shutdown] {
+            signal_cancellation(&signal, reason);
+            assert!(!state.has_changed().expect("cancellation sender is live"));
+            assert!(*state.borrow() == Some(Cancellation::Shutdown));
+        }
+    }
+}

@@ -266,7 +266,10 @@ async fn successor_cancels_a_stalled_stop_after_speech_and_done() -> Result<()> 
 }
 
 fn done_frames(rig: &Rig) -> usize {
-    rig.frames()
+    rig.output
+        .0
+        .lock()
+        .unwrap()
         .iter()
         .filter(|frame| frame["done"] == true && frame["request_id"] == lifecycle::ORPHAN_CANCEL)
         .count()
