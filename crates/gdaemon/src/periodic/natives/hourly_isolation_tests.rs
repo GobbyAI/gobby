@@ -446,7 +446,7 @@ async fn two_iterations_replay_the_recorded_isolation_case() -> Result<()> {
     Ok(())
 }
 
-async fn keeps_unproven_work_and_removes_the_safe_checkout(kind: Kind, step: &str) -> Result<()> {
+async fn removed_unproven_checkouts(kind: Kind, step: &str) -> Result<Vec<PathBuf>> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
     let safe = fixture.checkout(kind, "safe")?;
@@ -524,27 +524,34 @@ async fn keeps_unproven_work_and_removes_the_safe_checkout(kind: Kind, step: &st
     fixture.run(step).await?;
 
     assert!(!safe.exists());
-    for checkout in [&dirty, &untracked, &unmerged, &unreadable, &fixture.source]
+    let removed = [&dirty, &untracked, &unmerged, &unreadable, &fixture.source]
         .into_iter()
         .chain(&additional)
-    {
-        assert!(
-            checkout.is_dir(),
-            "unproven checkout was deleted: {checkout:?}"
-        );
-    }
+        .filter(|checkout| !checkout.is_dir())
+        .cloned()
+        .collect();
     assert_eq!(fixture.rows(kind).await?, keep);
-    Ok(())
+    Ok(removed)
 }
 
 #[tokio::test]
 async fn expired_worktrees_keep_unproven_work_and_remove_the_safe_checkout() -> Result<()> {
-    keeps_unproven_work_and_removes_the_safe_checkout(Kind::Worktree, EXPIRED_WORKTREES).await
+    let removed = removed_unproven_checkouts(Kind::Worktree, EXPIRED_WORKTREES).await?;
+    assert!(
+        removed.is_empty(),
+        "unproven worktrees were deleted: {removed:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn expired_clones_keep_unproven_work_and_remove_the_safe_checkout() -> Result<()> {
-    keeps_unproven_work_and_removes_the_safe_checkout(Kind::Clone, EXPIRED_CLONES).await
+    let removed = removed_unproven_checkouts(Kind::Clone, EXPIRED_CLONES).await?;
+    assert!(
+        removed.is_empty(),
+        "unproven clones were deleted: {removed:?}"
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -880,7 +887,7 @@ enum LateGuard {
     LeaseLost,
 }
 
-async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<()> {
+async fn expiry_keeps_files_after_the_candidate_list(change: LateGuard) -> Result<bool> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
     let safe = fixture.checkout(Kind::Worktree, "unclaimed")?;
@@ -980,7 +987,6 @@ async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<(
     barrier.commit().await?;
     let result = attempt.await;
 
-    assert!(protected.join("tracked.txt").is_file());
     if matches!(change, LateGuard::LeaseLost) {
         assert!(result.is_err());
         assert!(safe.join("tracked.txt").is_file());
@@ -996,27 +1002,31 @@ async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<(
             BTreeSet::from([protected_id])
         );
     }
-    Ok(())
+    Ok(protected.join("tracked.txt").is_file())
 }
 
 #[tokio::test]
 async fn a_run_started_after_candidate_listing_keeps_its_checkout() -> Result<()> {
-    expiry_rechecks_after_the_candidate_list(LateGuard::RunningAgent).await
+    assert!(expiry_keeps_files_after_the_candidate_list(LateGuard::RunningAgent).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_task_claimed_after_candidate_listing_keeps_its_checkout() -> Result<()> {
-    expiry_rechecks_after_the_candidate_list(LateGuard::ClaimedTask).await
+    assert!(expiry_keeps_files_after_the_candidate_list(LateGuard::ClaimedTask).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn an_unreadable_hold_after_candidate_listing_keeps_its_checkout() -> Result<()> {
-    expiry_rechecks_after_the_candidate_list(LateGuard::UnreadableStopHold).await
+    assert!(expiry_keeps_files_after_the_candidate_list(LateGuard::UnreadableStopHold).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_lease_lost_after_candidate_listing_keeps_checkouts_and_fails_the_step() -> Result<()> {
-    expiry_rechecks_after_the_candidate_list(LateGuard::LeaseLost).await
+    assert!(expiry_keeps_files_after_the_candidate_list(LateGuard::LeaseLost).await?);
+    Ok(())
 }
 
 #[tokio::test]
