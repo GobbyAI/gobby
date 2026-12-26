@@ -94,6 +94,28 @@ pub(super) enum ServeFixture {
     MemoryRecords,
 }
 
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
+fn memory_recovery_fixture_owners() -> Vec<crate::lifecycle::ownership::OwnerRow> {
+    use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey, OwnerRow};
+    use gobby_core::recovery_step::RecoverySlot;
+
+    OWNER_TABLE
+        .iter()
+        .map(|row| OwnerRow {
+            keys: row.keys,
+            family: row.family,
+            cut: if row
+                .keys
+                .contains(&OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile))
+            {
+                |_| true
+            } else {
+                row.cut
+            },
+        })
+        .collect()
+}
+
 /// The serve body. `inherited` is the handoff tuple `main` captured; it is adopted before any
 /// startup effect, and a refusal ends the start before anything is written. `native_tools`
 /// are compiled Native.
@@ -614,7 +636,16 @@ where
         let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
-            supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
+            #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+            let fixture_owners = matches!(fixture, Some(ServeFixture::MemoryRecords))
+                .then(memory_recovery_fixture_owners);
+            #[cfg(not(all(unix, feature = "memory-recovery-fixture")))]
+            let fixture_owners: Option<Vec<crate::lifecycle::ownership::OwnerRow>> = None;
+            supervisor = if let Some(rows) = fixture_owners.as_deref() {
+                supervisor.with_owner_table(rows, &started.activation, &started.ctx)?
+            } else {
+                supervisor.with_worker_owners(&started.ctx, &started.activation)?
+            };
             if let Some(consumer) = started.ctx.extension::<ServingConsumer>() {
                 let daemon_id = machine_id
                     .as_deref()
