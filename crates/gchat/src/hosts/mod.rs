@@ -16,6 +16,7 @@ use crate::ws_turn::{
 
 mod acp;
 mod agy;
+pub use agy::{Host as AgyHost, LaunchConfig as AgyHostConfig};
 mod claude;
 mod codex;
 mod droid;
@@ -244,7 +245,7 @@ impl ChatHosts {
                 ("codex", Arc::new(codex::Host)),
                 ("grok", Arc::new(acp::Host)),
                 ("droid", Arc::new(droid::Host)),
-                ("agy", Arc::new(agy::Host)),
+                ("agy", Arc::new(agy::Unavailable)),
             ]),
         )
     }

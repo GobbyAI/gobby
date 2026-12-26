@@ -1,31 +1,212 @@
-//! agy is unavailable until its provider host is installed.
-pub(super) struct Host;
-impl super::ProviderHost for Host {}
+//! Dormant native AGY turn host.
+//!
+//! AGY stream-json has no per-prompt correlation ID. A duplicate terminal frame
+//! emitted after the next write starts can look like that turn's result. Only
+//! turns that read a terminal may reuse the child, and unread stdout is checked
+//! at prepare and again before writing.
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use gobby_core::child::ProviderEnvironment;
+use gobby_core::route_family::BoxFut;
+use uuid::Uuid;
+
+use super::launch::ProviderLaunch;
+use super::state::Callbacks;
+use super::{ProviderHost, StopOutcome};
+use crate::turn_output::{STREAM_UNAVAILABLE, TurnStreamError};
+use crate::ws_turn::{TurnCompletion, TurnIdentity, TurnOutput, TurnRequest, TurnSession};
+
+mod launch;
+mod process;
+mod stream;
+
+pub use launch::LaunchConfig;
+use process::{Process, Slot};
+
+pub(super) struct Unavailable;
+impl ProviderHost for Unavailable {}
+
+/// The native host is supplied explicitly by the chat launch owner.
+pub struct Host {
+    config: LaunchConfig,
+    slots: Mutex<HashMap<TurnIdentity, Arc<Slot>>>,
+}
+
+impl Host {
+    pub fn new(config: LaunchConfig) -> Self {
+        Self {
+            config,
+            slots: Mutex::default(),
+        }
+    }
+
+    fn slots(&self) -> MutexGuard<'_, HashMap<TurnIdentity, Arc<Slot>>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn slot(&self, target: &TurnIdentity) -> Option<Arc<Slot>> {
+        self.slots().get(target).cloned()
+    }
+
+    async fn retire(&self, target: &TurnIdentity) -> Result<StopOutcome, String> {
+        let Some(slot) = self.slot(target) else {
+            return Ok(StopOutcome::AlreadyGone);
+        };
+        slot.stop().await.map_err(|_| STREAM_UNAVAILABLE)?;
+        let mut slots = self.slots();
+        if slots
+            .get(target)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            slots.remove(target);
+        }
+        Ok(StopOutcome::Stopped)
+    }
+}
+
+impl ProviderHost for Host {
+    fn needs_new_launch(&self, target: &TurnIdentity) -> bool {
+        self.slot(target).is_none_or(|slot| slot.needs_launch())
+    }
+
+    fn start<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        mut launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            let target = &request.target;
+            if launch.agy_hook_proof.is_none() {
+                return Err(STREAM_UNAVAILABLE.into());
+            }
+            self.retire(target).await?;
+            let resume = launch.provider_resume_id.take();
+            let prepared = self
+                .config
+                .prepare(target, &mut launch, resume.as_deref())
+                .await
+                .ok_or(STREAM_UNAVAILABLE)?;
+            let process = Process::spawn(
+                prepared,
+                &self.config.watchdog_executable,
+                resume,
+                launch.system_prompt_override,
+            )
+            .await
+            .ok_or(STREAM_UNAVAILABLE)?;
+            let has_prompt_pipes = process.has_prompt_pipes();
+            self.slots()
+                .insert(target.clone(), Arc::new(Slot::new(process)));
+            if !has_prompt_pipes {
+                self.retire(target).await?;
+                return Err(STREAM_UNAVAILABLE.into());
+            }
+            let mut config = request.live_config.clone().unwrap_or_default();
+            config.provider = Some("agy".into());
+            config.mode = launch.permission_mode;
+            config.workspace_generation = launch.workspace_generation;
+            Ok(TurnSession {
+                config,
+                message_id: request
+                    .message_id
+                    .clone()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                session_ref: launch
+                    .session_ref
+                    .unwrap_or_else(|| target.session_id.clone()),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+        callbacks: Callbacks,
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async move {
+            let slot = self
+                .slot(&request.target)
+                .ok_or(TurnStreamError::Connection)?;
+            let (mut active, mut cancel) = slot.begin().await.ok_or(TurnStreamError::Connection)?;
+            let timeout = prompt_idle_timeout(None, &self.config.environment);
+            let result = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|cancelled| *cancelled) => Err(TurnStreamError::Connection),
+                result = stream::turn(active.process(), request, output, &callbacks, timeout) => result,
+            };
+            if result.is_ok() {
+                active.keep();
+            }
+            result
+        })
+    }
+
+    fn interrupt<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move { self.retire(target).await.map(|_| ()) })
+    }
+
+    fn switch_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            if !launch::valid_value(model) {
+                return Err(STREAM_UNAVAILABLE.into());
+            }
+            self.retire(target).await.map(|_| ())
+        })
+    }
+
+    fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(self.retire(target))
+    }
+}
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 impl Host {
     fn for_test(
-        _executable: std::path::PathBuf,
-        _environment: gobby_core::acp::ChildEnvironment,
-        _sandbox: Option<gobby_core::acp::SandboxPrepare>,
+        executable: std::path::PathBuf,
+        environment: ProviderEnvironment,
+        sandbox: Option<gobby_core::acp::SandboxPrepare>,
     ) -> Self {
-        Self
+        let watchdog_executable = std::env::var_os("GOBBY_TEST_FAKE_CHILD")
+            .map(std::path::PathBuf::from)
+            .expect("nextest fake-child watchdog executable");
+        Self::new(LaunchConfig {
+            executable,
+            environment,
+            sandbox,
+            watchdog_executable,
+        })
     }
 }
 
-#[cfg(test)]
-fn prompt_idle_timeout(
-    _explicit: Option<f64>,
-    _environment: &gobby_core::acp::ChildEnvironment,
-) -> std::time::Duration {
-    std::time::Duration::from_secs(120)
-}
+fn prompt_idle_timeout(explicit: Option<f64>, environment: &ProviderEnvironment) -> Duration {
+    use gobby_core::acp::prompt_idle_timeout as timeout;
 
-#[cfg(test)]
-fn hook_environment_hash<'a>(
-    _entries: impl IntoIterator<Item = (&'a std::ffi::OsStr, &'a std::ffi::OsStr)>,
-) -> [u8; 32] {
-    [0; 32]
+    let environment = environment
+        .get(OsStr::new("GOBBY_AGY_ACP_PROMPT_TIMEOUT_SECONDS"))
+        .map(|value| value.as_os_str());
+    let now = std::time::Instant::now();
+    let usable = |duration| now.checked_add(duration).is_some() && !duration.is_zero();
+    let preferred = timeout(explicit, environment);
+    if usable(preferred) {
+        return preferred;
+    }
+    let configured = timeout(None, environment);
+    if usable(configured) {
+        return configured;
+    }
+    timeout(None, None)
 }
 
 #[cfg(test)]

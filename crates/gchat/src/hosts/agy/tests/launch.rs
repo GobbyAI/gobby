@@ -178,19 +178,23 @@ impl Fixture {
     }
 
     fn hosts(&self, target: &TurnIdentity, launch: ProviderLaunch) -> Arc<dyn TurnHost> {
-        self.hosts_with_launches(target, [launch])
+        self.registry(self.ports(target, [launch]))
     }
 
-    fn hosts_with_launches(
+    fn ports(
         &self,
         target: &TurnIdentity,
         launches: impl IntoIterator<Item = ProviderLaunch>,
-    ) -> Arc<ChatHosts> {
-        let ports = Arc::new(FixturePorts {
+    ) -> Arc<FixturePorts> {
+        Arc::new(FixturePorts {
             target: target.clone(),
             cwd: self.cwd.clone(),
             launches: Mutex::new(launches.into_iter().collect()),
-        });
+            confirmed: Mutex::default(),
+        })
+    }
+
+    fn registry(&self, ports: Arc<FixturePorts>) -> Arc<ChatHosts> {
         let provider: Arc<dyn ProviderHost> = self.host.clone();
         Arc::new(ChatHosts::with_providers(
             ports,
@@ -216,6 +220,7 @@ struct FixturePorts {
     target: TurnIdentity,
     cwd: PathBuf,
     launches: Mutex<VecDeque<ProviderLaunch>>,
+    confirmed: Mutex<Option<String>>,
 }
 
 impl HostPorts for FixturePorts {
@@ -260,6 +265,11 @@ impl HostPorts for FixturePorts {
                 .ok_or_else(|| "fixture launches already consumed".to_owned())?;
             if let Some(model) = &request.model {
                 launch.model = Some(model.clone());
+            }
+            if launch.provider_resume_id.is_none() {
+                launch
+                    .provider_resume_id
+                    .clone_from(&self.confirmed.lock().unwrap());
             }
             Ok(launch)
         })
@@ -414,6 +424,96 @@ fn request() -> TurnRequest {
         live_config: None,
         injected_context: None,
     }
+}
+
+#[tokio::test]
+async fn agy_default_registry_refuses_even_when_a_fake_is_first_on_path() -> Result<()> {
+    const PROBE: &str = "GOBBY_TEST_AGY_DORMANT_PATH";
+    const TEST: &str = concat!(
+        module_path!(),
+        "::agy_default_registry_refuses_even_when_a_fake_is_first_on_path"
+    );
+    let fixture = Fixture::new("launch *\nexit 0\n")?;
+    if let Some(path) = std::env::var_os(PROBE) {
+        let records = PathBuf::from(path);
+        let request = request();
+        let mut launch = fixture.launch();
+        launch.agy_hook_proof = Some(fixture.proof(&request.target)?);
+        let hosts = ChatHosts::new(fixture.ports(&request.target, [launch]));
+        assert!(hosts.prepare(&request).await.is_err());
+        assert!(Record::read(&records, 1).is_none());
+
+        let control = tokio::process::Command::new("agy")
+            .current_dir(&records)
+            .status()
+            .await?;
+        assert!(control.success());
+        assert!(Record::read(&records, 1).is_some());
+        return Ok(());
+    }
+
+    // Set PATH in a separate test process so parallel tests retain their environment.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fixture.records.clone()).chain(std::env::split_paths(&path)),
+    )?;
+    let (_, test) = TEST.split_once("::").context("qualified AGY test name")?;
+    let result = tokio::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test])
+        .env("PATH", path)
+        .env(PROBE, &fixture.records)
+        .output()
+        .await?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(
+        Record::read(&fixture.records, 1).is_some(),
+        "the forced PATH control ran"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn agy_failed_stop_keeps_the_same_child_for_retry() -> Result<()> {
+    let fixture = Fixture::new("launch *\nsleep 60000\nexit 0\n")?;
+    let request = request();
+    let target = &request.target;
+    let mut first = fixture.launch();
+    first.agy_hook_proof = Some(fixture.proof(target)?);
+    let mut replacement = fixture.launch();
+    replacement.agy_hook_proof = Some(fixture.proof(target)?);
+    let ports = fixture.ports(target, [first, replacement]);
+    let hosts = fixture.registry(ports.clone());
+    hosts.prepare(&request).await.map_err(anyhow::Error::msg)?;
+    fixture.record().await?;
+    let original = fixture.host.slot(target).context("AGY child slot")?;
+    original.fail_next_stop().await;
+
+    assert!(fixture.host.stop(target).await.is_err());
+    let retained = fixture
+        .host
+        .slot(target)
+        .context("failed stop removed the slot")?;
+    assert!(Arc::ptr_eq(&retained, &original));
+    assert!(
+        retained.owns_child().await,
+        "failed stop released the child before a retry"
+    );
+    retained.fail_next_stop().await;
+    let mut next = request.clone();
+    next.request_id = "before-stop-confirmed".into();
+    assert!(hosts.prepare(&next).await.is_err());
+    assert_eq!(ports.launches.lock().unwrap().len(), 1);
+    assert!(retained.owns_child().await);
+    assert!(Record::read(&fixture.records, 2).is_none());
+
+    assert!(fixture.host.stop(target).await.is_ok());
+    assert!(fixture.host.slot(target).is_none());
+    assert!(Record::read(&fixture.records, 2).is_none());
+    Ok(())
 }
 
 #[tokio::test]
@@ -696,14 +796,18 @@ async fn agy_retries_persona_on_a_fresh_launch_before_conversation_confirmation(
     ))?;
     let request = request();
     let target = request.target.clone();
-    for attempt in 1..=2 {
-        let mut request = request.clone();
-        request.request_id = format!("attempt-{attempt}");
+    let mut launches = Vec::new();
+    for _ in 1..=2 {
         let mut launch = fixture.launch();
         launch.system_prompt_override = Some("selected persona".into());
         launch.agy_hook_proof = Some(fixture.proof(&target)?);
-        let hosts = fixture.hosts(&target, launch);
-        let runtime = ChatRuntime::default().with_turn_host(hosts.clone());
+        launches.push(launch);
+    }
+    let hosts: Arc<dyn TurnHost> = fixture.registry(fixture.ports(&target, launches));
+    let runtime = ChatRuntime::default().with_turn_host(hosts.clone());
+    for attempt in 1..=2 {
+        let mut request = request.clone();
+        request.request_id = format!("attempt-{attempt}");
         let output = Arc::new(Frames::default());
 
         run_turn(&runtime, &hosts, request, output.clone()).await?;
@@ -715,13 +819,19 @@ async fn agy_retries_persona_on_a_fresh_launch_before_conversation_confirmation(
         });
         assert_eq!(confirmed, attempt == 2);
         assert_eq!(fs::read(fixture.cwd.join("first-prompt-seen"))?, b"yes");
-        assert!(Record::read(&fixture.records, attempt).is_some());
+        let child = record(&fixture.records, attempt).await?;
+        assert!(
+            child
+                .argv
+                .iter()
+                .all(|argument| argument != "--conversation")
+        );
         assert!(Record::read(&fixture.records, attempt + 1).is_none());
-        hosts
-            .end(&target, TurnEnd::Stop)
-            .await
-            .map_err(anyhow::Error::msg)?;
     }
+    hosts
+        .end(&target, TurnEnd::Stop)
+        .await
+        .map_err(anyhow::Error::msg)?;
     Ok(())
 }
 

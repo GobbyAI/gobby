@@ -1,9 +1,9 @@
-use std::ffi::OsStr;
 use std::time::Duration;
 
 use gobby_core::acp::ChildEnvironment;
 
-use super::{hook_environment_hash, prompt_idle_timeout};
+use super::prompt_idle_timeout;
+use crate::hosts::launch::hook_environment_hash;
 
 #[test]
 fn agy_progress_timeout_uses_the_agy_override_and_finite_default() {
@@ -28,7 +28,7 @@ fn agy_progress_timeout_uses_the_agy_override_and_finite_default() {
         prompt_idle_timeout(None, &ChildEnvironment::new()),
         Duration::from_secs(120)
     );
-    for invalid in ["0", "-1", "NaN", "inf", "1e300", "invalid"] {
+    for invalid in ["0", "-1", "NaN", "inf", "1e19", "1e300", "invalid"] {
         assert_eq!(
             prompt_idle_timeout(None, &environment(invalid)),
             Duration::from_secs(120),
@@ -40,7 +40,9 @@ fn agy_progress_timeout_uses_the_agy_override_and_finite_default() {
 #[test]
 fn agy_hook_environment_encoding_binds_field_boundaries_and_ignores_entry_order() {
     let hash = |entries: [(&str, &str); 2]| {
-        hook_environment_hash(entries.map(|(key, value)| (OsStr::new(key), OsStr::new(value))))
+        hook_environment_hash(&ChildEnvironment::from(
+            entries.map(|(key, value)| (key.into(), value.into())),
+        ))
     };
     let ordered = hash([("ab", "c"), ("name", "value")]);
     let reversed = hash([("name", "value"), ("ab", "c")]);
