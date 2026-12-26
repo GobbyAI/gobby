@@ -16,6 +16,9 @@ use tokio_postgres::{Client, NoTls};
 
 use crate::fixture_database::ready_database;
 
+#[path = "obs_periodic/binding.rs"]
+mod binding;
+
 fn writer(url: &str) -> Pool {
     Pool::build(
         url,
