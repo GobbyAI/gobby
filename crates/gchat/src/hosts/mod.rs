@@ -19,9 +19,11 @@ mod claude;
 mod codex;
 mod droid;
 pub mod interactions;
+pub mod launch;
 pub mod ports;
 pub mod state;
 
+use launch::ProviderLaunch;
 use ports::{HostPorts, StoredChat};
 use state::{Callbacks, STOP_LIMIT, Session};
 
@@ -33,7 +35,11 @@ pub enum StopOutcome {
 pub trait ProviderHost: Send + Sync {
     /// A failed start must leave no provider process behind. A cancelled start
     /// may be partial, so the router calls stop on the provider it selected.
-    fn start<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+    fn start<'a>(
+        &'a self,
+        _request: &'a TurnRequest,
+        _launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async { Err(UNAVAILABLE.into()) })
     }
 
@@ -281,6 +287,11 @@ impl TurnHost for ChatHosts {
                 state.started = Some(started.clone());
                 return Ok(started);
             }
+            let launch = self
+                .ports
+                .launch(name, request, &row)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
             let session = Arc::new(Session::new(
                 provider.clone(),
                 self.ports.clone(),
@@ -295,7 +306,7 @@ impl TurnHost for ChatHosts {
                 session: session.clone(),
                 gate: Some(gate),
             };
-            let result = provider.start(request).await;
+            let result = provider.start(request, launch).await;
             let Ok(started) = result else {
                 self.registry.sessions().remove(target);
                 starting.gate.take();
