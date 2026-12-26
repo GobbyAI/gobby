@@ -288,6 +288,14 @@ impl Fixture {
             .expect("fixture chat sink must accept the mode response");
     }
 
+    pub(super) fn configured_mode(&self) -> Option<ChatMode> {
+        self.runtime
+            .state()
+            .conversations
+            .get(CONVERSATION)
+            .map(|(_, config)| config.mode)
+    }
+
     fn connection(&self) -> WsConnection {
         WsConnection {
             id: WsConnectionId::new(1),

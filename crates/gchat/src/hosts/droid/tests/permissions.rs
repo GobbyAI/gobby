@@ -429,11 +429,7 @@ async fn in_flight_mode_change(refuse_persist: bool, expected_edit_reply: &str) 
     if refuse_persist {
         assert!(frames.iter().any(|frame| frame["code"] == "FIXTURE_CONFIG"));
     } else {
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame["type"] == "mode_changed" && frame["mode"] == "bypass")
-        );
+        assert_eq!(fixture.configured_mode(), Some(ChatMode::Bypass));
     }
     assert_eq!(
         fixture
