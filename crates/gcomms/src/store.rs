@@ -362,7 +362,7 @@ pub async fn list_messages(
     rows.iter().map(message).collect()
 }
 
-fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
+pub(crate) fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
     let direction = match row.try_get::<_, &str>("direction")? {
         "inbound" => Direction::Inbound,
         "outbound" => Direction::Outbound,
