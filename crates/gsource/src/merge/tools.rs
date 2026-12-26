@@ -238,7 +238,13 @@ impl MergeFamily {
                     .dispatch(name, &context, &args)
                     .await
                     .unwrap_or_else(|e| e.reply("Merge operation unavailable"));
-                if let Some(code) = value["error_code"].as_str() {
+                // Git has already started this merge. Keep the structured recovery reply.
+                let started_recovery = name == "merge_start"
+                    && value["resolution_id"].is_string()
+                    && value["next_step"] == "merge_status";
+                if let Some(code) = value["error_code"].as_str()
+                    && !started_recovery
+                {
                     return Err(ToolError::Failed {
                         code: code.into(),
                         message: text(&value, "error").into(),

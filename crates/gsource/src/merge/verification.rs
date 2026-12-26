@@ -467,13 +467,20 @@ async fn run_configured(
         .iter()
         .filter_map(|name| std::env::var_os(name).map(|value| ((*name).into(), value)))
         .collect();
-    let path = environment
-        .entry("PATH".into())
-        .or_insert_with(|| "/usr/bin:/bin".into());
-    let program = match verification_program(&argv[0], root, path) {
+    let absolute_entries = environment
+        .get(OsStr::new("PATH"))
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|entry| entry.is_absolute());
+    let path = std::env::join_paths(absolute_entries)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/usr/bin:/bin".into());
+    let program = match verification_program(&argv[0], root, &path) {
         Ok(program) => program,
         Err(refusal) => return refusal,
     };
+    environment.insert("PATH".into(), path);
     let directory = File::from(directory);
     if !held_directory::still_names(root, &directory) {
         return environment_failure("verification checkout directory changed");

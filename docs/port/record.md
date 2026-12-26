@@ -11010,10 +11010,11 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   cleanup. Python returns whole output. Native caps each configured-command stream
   at 64 KiB and adds `stdout_truncated` or `stderr_truncated` only for a cut stream.
 - Native verification requires a test target or filter. Values of runner options
-  such as pytest `--maxfail` do not count as targets. Bare executable lookup uses
-  absolute entries from the allowed `PATH`. A declared checkout-relative path
-  must have no `..` component and its canonical destination must stay in the
-  checkout. A `.venv/bin/python` link to an external interpreter is refused,
+  such as pytest `--maxfail` do not count as targets. Bare executable lookup and
+  the child environment use the same absolute entries from the allowed `PATH`,
+  with `/usr/bin:/bin` as the default when no absolute entries remain. A declared
+  checkout-relative path must have no `..` component and its canonical destination
+  must stay in the checkout. A `.venv/bin/python` link to an external interpreter is refused,
   unlike Python verification. A checkout-local `.venv/bin/pytest` script can run.
   The path check and launch are separate operations, so a concurrent checkout
   writer can change a file between them.

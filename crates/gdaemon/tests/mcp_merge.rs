@@ -1085,7 +1085,11 @@ fn merge_loses_model_authority(tool: &str) -> Result<Value> {
     assert_eq!(row.get::<_, String>(0), "pending");
     assert_eq!(row.get::<_, Option<String>>(1), None);
     if tool == "merge_start" {
-        assert_eq!(reply["resolution_id"], row.get::<_, Uuid>(2).to_string());
+        assert_eq!(
+            reply["resolution_id"],
+            row.get::<_, Uuid>(2).to_string(),
+            "{reply}"
+        );
     }
     Ok(reply)
 }
@@ -1095,6 +1099,13 @@ fn merge_start_does_not_store_a_model_answer_after_lease_rotation() -> Result<()
     let reply = merge_loses_model_authority("merge_start")?;
     assert_eq!(reply["next_step"], "merge_status", "{reply}");
     assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(reply["error_code"], "checkout_refused", "{reply}");
+    assert_eq!(reply["error"], "Checkout authority refused", "{reply}");
+    assert_eq!(
+        reply["message"],
+        "The merge started. Inspect it with merge_status or end it with merge_abort.",
+        "{reply}"
+    );
     Ok(())
 }
 
@@ -1590,6 +1601,8 @@ fn rotated_lease_before_git_cannot_adopt_the_new_epoch() -> Result<()> {
     *gateway.policy.next_epoch.lock().unwrap() = Some(2);
     let refused = runtime.block_on(gateway.call("merge_start", &start_args()?));
     assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
+    assert!(refused.get("resolution_id").is_none(), "{refused}");
+    assert!(refused.get("next_step").is_none(), "{refused}");
     assert_eq!(fs::read(root.join(".git/index"))?, index);
     assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
     assert!(!root.join(".git/MERGE_HEAD").exists());
