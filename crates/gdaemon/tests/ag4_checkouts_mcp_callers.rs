@@ -1,7 +1,7 @@
 //! A verified MCP caller reaches the gobby-worktrees and gobby-clones handlers with the
 //! admission Python gives it (agents-family 9.2 and 9.3).
 //!
-//! Each of the 26 tools with a native handler is called through the registry under every
+//! Each of the 28 tools on Unix (26 elsewhere) is called through the registry under every
 //! caller context below, and must answer exactly as `gobby_agents::mcp` answers the route
 //! caller Python's binding makes of it:
 //! - an API key, browser, session or agent caller, or daemon-owned work bound to a user,
@@ -64,7 +64,9 @@ const MISSING: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7aff";
 
 /// The recorded tools Python serves that have no native handler yet.
 const UNHANDLED: &[&str] = &[
+    #[cfg(not(unix))]
     "merge_worktree",
+    #[cfg(not(unix))]
     "push_branch",
     #[cfg(not(unix))]
     "create_clone",
@@ -284,6 +286,9 @@ impl Fixture {
                 }
             }
         }
+        #[cfg(unix)]
+        assert_eq!(tools.len(), 28, "handled tool count");
+        #[cfg(not(unix))]
         assert_eq!(tools.len(), 26, "handled tool count");
         tools
     }
