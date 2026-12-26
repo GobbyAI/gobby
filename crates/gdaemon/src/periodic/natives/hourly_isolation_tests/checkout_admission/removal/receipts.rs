@@ -5,6 +5,9 @@ use tracing::instrument::WithSubscriber;
 
 use super::*;
 
+mod abandoned;
+mod startup;
+
 fn receipts(fixture: &Fixture) -> PathBuf {
     fixture.home.join("state/checkout-removal")
 }
