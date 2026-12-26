@@ -72,6 +72,33 @@ fn budget(admin: &mut postgres::Client, session: &str) -> Result<i64> {
     Ok(row.get(0))
 }
 
+fn assert_receipt_unchanged(admin: &mut postgres::Client, call: u32) -> Result<()> {
+    let row = admin.query_one(
+        "SELECT original_envelope_id, current_envelope_id, delivery_generation, state
+         FROM hook_receipt_effects WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    assert_eq!(row.get::<_, String>(0), envelope(call));
+    assert_eq!(row.get::<_, String>(1), envelope(call));
+    assert_eq!(row.get::<_, i32>(2), 1);
+    assert_eq!(row.get::<_, String>(3), "prepared");
+    Ok(())
+}
+
+fn assert_continuation_unavailable(
+    hub: &Hub,
+    store: &Arc<dyn ReceiptPreparation>,
+    call: u32,
+) -> Result<()> {
+    let delivery = agy(hub, "PostInvocation", json!({"executionNum": 7})).envelope(&envelope(call));
+    let (answer, _, _) = run_passes(hub, &delivery, (allow, deny), Some(Arc::clone(store)))?;
+    assert!(
+        matches!(answer, Err(AdapterExecutionError::Unavailable { .. })),
+        "the continuation needs the fenced receipt store: {answer:?}",
+    );
+    Ok(())
+}
+
 fn forces(response: &Value) -> bool {
     response["terminationBehavior"] == "force_continue"
 }
@@ -361,6 +388,8 @@ fn a_lost_receipt_lease_cannot_charge_or_carry_a_continuation() -> Result<()> {
     hub.pool.rebind_fence(WriteFence::new(deployment, 1));
     let store = receipt_store(&hub)?;
     assert!(forces(&post_invocation(&hub, &store, 1, 7)?));
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+    assert_receipt_unchanged(&mut admin, 1)?;
     age_receipt(&mut admin, 1)?;
     assert_eq!(
         admin.execute(
@@ -370,18 +399,9 @@ fn a_lost_receipt_lease_cannot_charge_or_carry_a_continuation() -> Result<()> {
         1,
     );
 
-    let blocked = post_invocation(&hub, &store, 2, 7)?;
-    assert!(!forces(&blocked));
-    assert!(blocked.get("_gobby_delivery_receipt").is_none());
+    assert_continuation_unavailable(&hub, &store, 2)?;
     assert_eq!(budget(&mut admin, SESSION)?, 1);
-    let row = admin.query_one(
-        "SELECT current_envelope_id, delivery_generation, state
-         FROM hook_receipt_effects WHERE original_envelope_id = $1",
-        &[&envelope(1)],
-    )?;
-    assert_eq!(row.get::<_, String>(0), envelope(1));
-    assert_eq!(row.get::<_, i32>(1), 1);
-    assert_eq!(row.get::<_, String>(2), "prepared");
+    assert_receipt_unchanged(&mut admin, 1)?;
     Ok(())
 }
 
@@ -398,20 +418,21 @@ fn a_revoked_receipt_lease_can_neither_reset_nor_charge() -> Result<()> {
     hub.pool.rebind_fence(WriteFence::new(deployment, 1));
     let store = receipt_store(&hub)?;
     assert!(forces(&post_invocation(&hub, &store, 1, 7)?));
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+    assert_receipt_unchanged(&mut admin, 1)?;
     hub.pool.revoke_fence();
 
-    let reset = invoke(
-        &hub,
-        &store,
-        2,
-        "PreInvocation",
-        invocation_fields(0),
-        allow,
-    )?;
-    let blocked = post_invocation(&hub, &store, 3, 7)?;
-    assert!(!forces(&blocked));
-    assert!(reset.get("_gobby_delivery_receipt").is_none());
-    assert!(blocked.get("_gobby_delivery_receipt").is_none());
+    let start = agy(&hub, "PreInvocation", invocation_fields(0)).envelope(&envelope(2));
+    let (reset, _, _) = run_passes(&hub, &start, (allow, allow), Some(Arc::clone(&store)))?;
+    match reset {
+        Err(AdapterExecutionError::Unavailable { .. }) => {}
+        Ok((response, _)) => assert!(response.get("_gobby_delivery_receipt").is_none()),
+        Err(error) => {
+            anyhow::bail!("unexpected turn-start result under a revoked lease: {error:?}")
+        }
+    }
+    assert_continuation_unavailable(&hub, &store, 3)?;
     assert_eq!(budget(&mut admin, SESSION)?, 1);
+    assert_receipt_unchanged(&mut admin, 1)?;
     Ok(())
 }
