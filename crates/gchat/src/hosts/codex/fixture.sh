@@ -4,6 +4,8 @@ wire="$0.wire"
 root="${0%/*}"
 printf 'start\n' >> "$wire"
 if [ "${PATH+x}" = x ]; then printf 'fixture-env PATH\n' >> "$wire"; fi
+if [ "${HOME:-}" = /fixture-home ]; then printf 'fixture-env HOME\n' >> "$wire"; fi
+if [ "${CODEX_HOME:-}" = /fixture-codex-home ]; then printf 'fixture-env CODEX_HOME\n' >> "$wire"; fi
 if [ "${FIXTURE_PARENT_ONLY+x}" = x ]; then printf 'fixture-env FIXTURE_PARENT_ONLY\n' >> "$wire"; fi
 if [ "${GOBBY_AGENT_API_TOKEN+x}" = x ]; then printf 'fixture-env GOBBY_AGENT_API_TOKEN\n' >> "$wire"; fi
 trap 'printf "stop\n" >> "$wire"' EXIT

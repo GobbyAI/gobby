@@ -169,9 +169,10 @@ impl LifecyclePort for Ports {
                     };
                 } else {
                     decision = match data.get("tool_use_id").and_then(Value::as_str) {
-                        Some("pending" | "pending-again") => LifecycleDecision::Response(
-                            Map::from_iter([("decision".into(), json!("ask"))]),
-                        ),
+                        Some("pending") => LifecycleDecision::Response(Map::from_iter([(
+                            "decision".into(),
+                            json!("ask"),
+                        )])),
                         Some("gate-failed") => LifecycleDecision::Blocked {
                             reason: "fixture gate failed",
                         },
@@ -521,10 +522,11 @@ async fn cancellation_interrupts_the_accepted_turn_once() {
 #[tokio::test]
 async fn approvals_use_external_mcp_identity_and_refuse_outside_writes() {
     let fixture = Fixture::new(
-        r#"approval 40 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"cmd","command":"date"}'
-approval 41 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","elicitationId":"ask","serverName":"external","message":"Allow Codex to run tool \"lookup\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":{"server_name":"gobby","tool_name":"call_tool"}}}'
-approval 42 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"write","changes":[{"path":"allowed.txt"},{"path":"/outside-the-fixture.txt"}]}'
-approval 43 'item/commandExecution/requestApproval' '{"threadId":"other","turnId":"turn-a","itemId":"foreign","command":"date"}'
+        r#"approval 40 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"cmd","startedAtMs":0,"command":"date"}'
+approval 41 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","serverName":"external","mode":"form","requestedSchema":{"type":"object","properties":{}},"message":"Allow Codex to run tool \"lookup\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":{"server_name":"gobby","tool_name":"call_tool"}}}'
+event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"write","type":"fileChange","status":"inProgress","changes":[{"path":"allowed.txt","kind":{"type":"add"},"diff":""},{"path":"/outside-the-fixture.txt","kind":{"type":"add"},"diff":""}]}}'
+approval 42 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"write","startedAtMs":0}'
+approval 43 'item/commandExecution/requestApproval' '{"threadId":"other","turnId":"turn-a","itemId":"foreign","startedAtMs":0,"command":"date"}'
 event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
         None,
     );
@@ -627,7 +629,7 @@ async fn policy_change_before_turn_reply_refuses_approval_and_interrupts() {
     ] {
         let before = format!(
             r#"event 'thread/settings/updated' '{notice}'
-approval 50 'item/commandExecution/requestApproval' '{{"threadId":"thread-a","turnId":"turn-a","itemId":"cmd","command":"date"}}'"#,
+approval 50 'item/commandExecution/requestApproval' '{{"threadId":"thread-a","turnId":"turn-a","itemId":"cmd","startedAtMs":0,"command":"date"}}'"#,
         );
         let fixture = Fixture::scripted(":", None, Some("user"), "", &before, "turn-a");
         assert_eq!(
@@ -737,10 +739,10 @@ async fn no_confirmed_turn_id_refuses_queued_legacy_output_without_acknowledging
 #[tokio::test]
 async fn policy_change_revokes_a_pending_approval_before_user_confirmation() {
     let fixture = Fixture::new(
-        r#"printf '%s\n' '{"jsonrpc":"2.0","id":60,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-a","turnId":"turn-a","itemId":"pending","command":"date"}}'
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":60,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-a","turnId":"turn-a","itemId":"pending","startedAtMs":0,"command":"date"}}'
 while [ ! -f "$root/change-policy" ]; do sleep 0.01; done
 event 'thread/settings/updated' '{"threadId":"thread-a","threadSettings":{"approvalPolicy":"never"}}'
-approval 61 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"after-change","command":"date"}'
+approval 61 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"after-change","startedAtMs":0,"command":"date"}'
 read_response
 printf 'policy-change-seen\n' >> "$wire""#,
         None,

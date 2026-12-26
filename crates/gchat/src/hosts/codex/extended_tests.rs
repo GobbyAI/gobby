@@ -69,10 +69,10 @@ async fn consecutive_live_turns_reuse_one_child_and_one_thread() {
 #[tokio::test]
 async fn attributed_duplicate_tool_events_emit_one_ordered_call_and_result() {
     let fixture = Fixture::new(
-        r#"approval 40 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"cmd","command":"date"}'
-event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"cmd","type":"commandExecution","command":"date","cwd":".","status":"inProgress"}}'
+        r#"approval 40 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"cmd","startedAtMs":0,"command":"date"}'
+event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"cmd","type":"commandExecution","command":"date","commandActions":[],"cwd":".","status":"inProgress"}}'
 event 'response_item' '{"threadId":"thread-a","turnId":"turn-a","type":"function_call","call_id":"cmd","name":"Bash","arguments":"{\"command\":\"date\"}"}'
-event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"cmd","type":"commandExecution","command":"date","cwd":".","status":"completed","aggregatedOutput":"fixture-result","exitCode":0}}'
+event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"cmd","type":"commandExecution","command":"date","commandActions":[],"cwd":".","status":"completed","aggregatedOutput":"fixture-result","exitCode":0}}'
 event 'response_item' '{"threadId":"thread-a","turnId":"turn-a","type":"function_call_output","call_id":"cmd","output":"fixture-result"}'
 event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
         None,
@@ -96,8 +96,9 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
 #[tokio::test]
 async fn scoped_approvals_accept_mcp_and_workspace_changes() {
     let fixture = Fixture::new(
-        r#"approval 40 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","elicitationId":"proxy","serverName":"gobby","message":"Allow Codex to run tool \"call_tool\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":{"server_name":"fixture-server","tool_name":"fixture-inner"}}}'
-approval 41 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"write","changes":[{"path":"work.txt"}]}'
+        r#"approval 40 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","serverName":"gobby","mode":"form","requestedSchema":{"type":"object","properties":{}},"message":"Allow Codex to run tool \"call_tool\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":{"server_name":"fixture-server","tool_name":"fixture-inner"}}}'
+event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"write","type":"fileChange","status":"inProgress","changes":[{"path":"work.txt","kind":{"type":"add"},"diff":""}]}}'
+approval 41 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"write","startedAtMs":0}'
 event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
         None,
     );
@@ -112,10 +113,10 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
 }
 
 #[tokio::test]
-async fn interactive_decisions_apply_to_each_request_and_do_not_persist() {
+async fn distinct_command_approvals_for_one_item_are_decided_without_persistence() {
     let fixture = Fixture::new(
-        r#"approval 40 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"pending","command":"date"}'
-approval 41 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"pending-again","command":"date"}'
+        r#"approval 40 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"pending","approvalId":"approval-a","startedAtMs":0,"command":"date"}'
+approval 41 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"pending","approvalId":"approval-b","startedAtMs":0,"command":"date"}'
 event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
         None,
     );
@@ -170,22 +171,30 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
 async fn invalid_or_refused_approval_requests_never_gain_authority() {
     let fixture = Fixture::new(
         r#"approval 40 'item/commandExecution/requestApproval' '{}'
-approval 41 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"malformed","command":123}'
-approval 42 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"missing-path"}'
-approval 43 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"bad-path","changes":[{"path":null}]}'
-approval 44 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"hidden-exec","description":"date","commandActions":[{"type":"unknown"}]}'
-approval 45 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"old-turn","itemId":"wrong-turn","command":"date"}'
-approval 46 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"gate-failed","command":"date"}'
-approval 47 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"replaced","command":"date"}'
-approval 48 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","elicitationId":"malformed-mcp","serverName":"external","message":"Allow Codex to run tool \"lookup\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":17}}'
-approval 49 'item/permissions/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"permissions","permissions":{"network":{"enabled":true}}}'
+approval 41 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"malformed","startedAtMs":0,"command":123}'
+approval 42 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"missing-path","startedAtMs":0}'
+event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"bad-path","type":"fileChange","status":"inProgress","changes":[{"path":null,"kind":{"type":"add"},"diff":""}]}}'
+approval 43 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"bad-path","startedAtMs":0}'
+approval 44 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"hidden-exec","startedAtMs":0,"command":null,"commandActions":[{"type":"unknown","command":"date"}]}'
+approval 45 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"old-turn","itemId":"wrong-turn","startedAtMs":0,"command":"date"}'
+approval 46 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"gate-failed","startedAtMs":0,"command":"date"}'
+approval 47 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"replaced","startedAtMs":0,"command":"date"}'
+approval 48 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","serverName":"external","mode":"form","requestedSchema":{"type":"object","properties":{}},"message":"Allow Codex to run tool \"lookup\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":17}}'
+approval 49 'item/permissions/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"permissions","startedAtMs":0,"cwd":".","permissions":{"network":{"enabled":true}}}'
 approval 50 'fixture/unknownApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"unknown"}'
+event 'item/started' '{"threadId":"thread-a","turnId":"old-turn","item":{"id":"old-write","type":"fileChange","status":"inProgress","changes":[{"path":"work.txt","kind":{"type":"add"},"diff":""}]}}'
+approval 51 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"old-write","startedAtMs":0}'
+event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"grant-root","type":"fileChange","status":"inProgress","changes":[{"path":"work.txt","kind":{"type":"add"},"diff":""}]}}'
+approval 52 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"grant-root","startedAtMs":0,"grantRoot":"."}'
+approval 53 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"network","startedAtMs":0,"command":"date","networkApprovalContext":{"host":"fixture.invalid","protocol":"https"}}'
+approval 54 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"early-write","startedAtMs":0}'
+event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"early-write","type":"fileChange","status":"inProgress","changes":[{"path":"work.txt","kind":{"type":"add"},"diff":""}]}}'
 event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
         None,
     );
     finished(fixture.turn()).await;
     let wire = fixture.wire();
-    for id in 40..=47 {
+    for id in (40..=47).chain(51..=54) {
         assert_eq!(
             response(&wire, id)["result"]["decision"],
             "decline",
@@ -206,8 +215,8 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
 #[tokio::test]
 async fn a_refused_reported_start_interrupts_and_never_succeeds() {
     let fixture = Fixture::new(
-        r#"event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"gate-failed","type":"commandExecution","command":"date","cwd":".","status":"inProgress"}}'
-event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"gate-failed","type":"commandExecution","command":"date","status":"completed","exitCode":0}}'"#,
+        r#"event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"gate-failed","type":"commandExecution","command":"date","commandActions":[],"cwd":".","status":"inProgress"}}'
+event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"gate-failed","type":"commandExecution","command":"date","commandActions":[],"cwd":".","status":"completed","exitCode":0}}'"#,
         None,
     );
     finished(fixture.turn()).await;
@@ -258,19 +267,26 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
 
 #[tokio::test]
 async fn idle_settings_drift_resumes_the_same_thread_before_the_next_prompt() {
-    for (field, value) in [
-        ("approvalsReviewer", json!("auto_review")),
-        ("approvalPolicy", json!("never")),
-        ("sandboxPolicy", json!({"type":"dangerFullAccess"})),
-        ("cwd", json!("/wrong-fixture-folder")),
+    for (field, change) in [
+        ("approvalsReviewer", Some(json!("auto_review"))),
+        ("approvalPolicy", Some(json!("never"))),
+        ("sandboxPolicy", Some(json!({"type":"dangerFullAccess"}))),
+        ("cwd", Some(json!("/wrong-fixture-folder"))),
+        ("unchanged", None),
     ] {
+        let expected_starts = if change.is_some() { 2 } else { 1 };
         let mut settings = json!({
             "approvalsReviewer":"user",
             "approvalPolicy":"on-request",
-            "sandboxPolicy":{"type":"workspaceWrite"},
+            "sandboxPolicy":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[]},
             "cwd":"FIXTURE_CWD",
+            "model":"fixture-model",
+            "modelProvider":"fixture",
+            "collaborationMode":{"mode":"default","settings":{"model":"fixture-model"}},
         });
-        settings[field] = value;
+        if let Some(value) = change {
+            settings[field] = value;
+        }
         let notice = json!({"threadId":"thread-a", "threadSettings":settings})
             .to_string()
             .replace("FIXTURE_CWD", "$root");
@@ -306,7 +322,7 @@ fi"#,
         let wire = fixture.wire();
         assert_eq!(
             wire.lines().filter(|line| *line == "start").count(),
-            2,
+            expected_starts,
             "{field}"
         );
         assert_eq!(
@@ -314,7 +330,7 @@ fi"#,
                 .filter(|frame| frame["method"] == "thread/resume"
                     && frame["params"]["threadId"] == "thread-a")
                 .count(),
-            2,
+            expected_starts,
             "{field}"
         );
     }
@@ -515,6 +531,8 @@ async fn child_receives_only_intentionally_selected_parent_variables() {
             parent_env: Some(
                 [
                     ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("HOME".into(), "/fixture-home".into()),
+                    ("CODEX_HOME".into(), "/fixture-codex-home".into()),
                     ("FIXTURE_PARENT_ONLY".into(), "present".into()),
                     ("GOBBY_AGENT_API_TOKEN".into(), "fixture-agent-token".into()),
                 ]
@@ -527,6 +545,8 @@ async fn child_receives_only_intentionally_selected_parent_variables() {
     finished(fixture.turn()).await;
     let wire = fixture.wire();
     assert!(wire.lines().any(|line| line == "fixture-env PATH"));
+    assert!(wire.lines().any(|line| line == "fixture-env HOME"));
+    assert!(wire.lines().any(|line| line == "fixture-env CODEX_HOME"));
     assert!(
         !wire
             .lines()
