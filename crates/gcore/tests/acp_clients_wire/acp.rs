@@ -1147,6 +1147,129 @@ async fn scoped_permission_cancels_invalid_requests_before_calling_the_gate() {
 }
 
 #[tokio::test]
+async fn scoped_permission_routes_recorded_nameless_execute_as_shell() {
+    let params = recorded_execute_permission();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |request| {
+            calls.lock().unwrap().push(request);
+            Box::pin(async {
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let outcomes = scoped_permission_dialogue(vec![params.clone()], callback).await;
+    assert_eq!(outcomes, [json!({"outcome":"selected","optionId":"allow"})]);
+    let calls = calls.lock().unwrap();
+    let [request] = calls.as_slice() else {
+        panic!("expected one shell gate call, got {}", calls.len());
+    };
+    assert_eq!(request.tool_name, "Bash");
+    assert_eq!(request.tool_use_id.as_deref(), Some("call-1"));
+    assert_eq!(request.tool_input, params["toolCall"]["rawInput"]);
+    assert_eq!(
+        request
+            .permission
+            .as_ref()
+            .expect("original envelope")
+            .tool_call,
+        params["toolCall"]
+    );
+}
+
+fn recorded_execute_permission() -> Value {
+    let dialogue = document(repo().join("tests/contracts/agent_wire/grok_request_permission.json"));
+    dialogue["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["json"]["method"] == "session/request_permission")
+        .expect("recorded Grok permission frame")["json"]["params"]
+        .clone()
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_recorded_nameless_execute_when_gate_refuses() {
+    let outcomes = scoped_permission_dialogue(vec![recorded_execute_permission()], deny()).await;
+    assert_eq!(outcomes, [json!({"outcome":"cancelled"})]);
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_invalid_and_contradictory_execute_frames() {
+    let params = recorded_execute_permission();
+    let mut missing_kind = params.clone();
+    missing_kind["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("kind");
+    let mut unknown_kind = params.clone();
+    unknown_kind["toolCall"]["kind"] = json!("other");
+    let mut title_only = unknown_kind.clone();
+    title_only["toolCall"]["title"] = json!("Bash");
+    let mut edit_kind = params.clone();
+    edit_kind["toolCall"]["kind"] = json!("edit");
+    let mut missing_input = params.clone();
+    missing_input["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rawInput");
+    let mut non_object_input = params.clone();
+    non_object_input["toolCall"]["rawInput"] = json!("pytest");
+    let mut missing_command = params.clone();
+    missing_command["toolCall"]["rawInput"] = json!({});
+    let mut blank_command = params.clone();
+    blank_command["toolCall"]["rawInput"]["command"] = json!(" ");
+    let mut non_string_command = params.clone();
+    non_string_command["toolCall"]["rawInput"]["command"] = json!(["pytest"]);
+    let mut blank_name = params.clone();
+    blank_name["toolCall"]["name"] = json!(" ");
+    let mut non_string_name = params.clone();
+    non_string_name["toolCall"]["name"] = json!(false);
+    let mut non_shell_execute = params.clone();
+    non_shell_execute["toolCall"]["name"] = json!("write_file");
+    let mut command_as_read = params;
+    command_as_read["toolCall"]["kind"] = json!("read");
+    command_as_read["toolCall"]["name"] = json!("Read");
+    let requests = vec![
+        missing_kind,
+        unknown_kind,
+        title_only,
+        edit_kind,
+        missing_input,
+        non_object_input,
+        missing_command,
+        blank_command,
+        non_string_command,
+        blank_name,
+        non_string_name,
+        non_shell_execute,
+        command_as_read,
+    ];
+    let request_count = requests.len();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let outcomes = scoped_permission_dialogue(requests, callback).await;
+    assert_eq!(
+        outcomes,
+        vec![json!({"outcome":"cancelled"}); request_count]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn unknown_or_absent_pre_tool_decision_denies_without_side_effects() {
     let fixture = Fixture::new("grok_handshake_pre_tool_bypass");
     let callback = Arc::new(
