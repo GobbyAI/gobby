@@ -116,6 +116,55 @@ async fn answers_are_retried_as_in_python() {
     }
 }
 
+#[test]
+fn telegram_json_retry_after_is_capped_at_120_seconds() {
+    let error = read_reply(
+        "sendMessage",
+        TOKEN,
+        429,
+        None,
+        br#"{"parameters":{"retry_after":18446744073709551615}}"#,
+    )
+    .expect_err("a rate-limited reply");
+    let TelegramHttpError::Status { retry_after, .. } = error else {
+        panic!("expected a status error, got {error:?}");
+    };
+    assert_eq!(retry_after, Some(Duration::from_secs(120)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn telegram_invalid_json_retry_after_uses_the_header_or_retry_backoff() {
+    for body in [
+        br#"{"parameters":{"retry_after":-1}}"#.as_slice(),
+        br#"{"parameters":{"retry_after":"unreadable"}}"#.as_slice(),
+    ] {
+        for (header, expected) in [(Some("7"), 7), (None, 1)] {
+            let attempts = Cell::new(0);
+            let waits = Mutex::new(Vec::new());
+            let started = Instant::now();
+            with_retries(
+                None,
+                &|wait| waits.lock().expect("waits").push(wait),
+                || {
+                    let result = if attempts.get() == 0 {
+                        read_reply("sendMessage", TOKEN, 429, header, body)
+                    } else {
+                        read_reply("sendMessage", TOKEN, 200, None, b"{}")
+                    };
+                    attempts.set(attempts.get() + 1);
+                    std::future::ready(result)
+                },
+            )
+            .await
+            .expect("the retry succeeds");
+            let expected = Duration::from_secs(expected);
+            assert_eq!(attempts.get(), 2);
+            assert_eq!(*waits.lock().expect("waits"), [expected]);
+            assert_eq!(started.elapsed(), expected);
+        }
+    }
+}
+
 /// What the loopback server does with one connection.
 enum Answer {
     /// Reads the request, sends these bytes and closes.
