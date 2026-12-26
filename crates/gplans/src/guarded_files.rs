@@ -134,10 +134,7 @@ impl PlanFolder {
     }
 
     pub fn read(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
-        self.verify_folder()?;
-        let file = Target::below(&self.plans, relative)
-            .and_then(Target::open_file)
-            .map_err(|error| path_error(error, &self.absolute(relative)))?;
+        let file = self.open_plan(relative)?;
         let mut bytes = Vec::new();
         file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_PLAN_BYTES {
@@ -163,6 +160,21 @@ impl PlanFolder {
             return Err(FileError::Limit);
         }
         Ok(bytes)
+    }
+
+    /// Verify that a plan can be opened through the guard without reading its contents.
+    pub fn check_readable(&self, relative: &Path) -> Result<(), FileError> {
+        if self.open_plan(relative)?.metadata()?.len() > MAX_PLAN_BYTES {
+            return Err(FileError::Limit);
+        }
+        Ok(())
+    }
+
+    fn open_plan(&self, relative: &Path) -> Result<File, FileError> {
+        self.verify_folder()?;
+        Target::below(&self.plans, relative)
+            .and_then(Target::open_file)
+            .map_err(|error| path_error(error, &self.absolute(relative)))
     }
 
     pub(crate) fn optional(&self, path: &Path) -> Result<Option<Vec<u8>>, FileError> {
