@@ -170,7 +170,7 @@ async fn replay_mailbox(state: LeaseState, batch_boundary: bool) -> Result<Vec<b
         database.url(),
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-agent-cleanup-test".into(),
+            application_name: "gobby-gdaemon-agent-cleanup-test".into(),
             acquire_timeout: Duration::from_secs(10),
         },
     )?);
