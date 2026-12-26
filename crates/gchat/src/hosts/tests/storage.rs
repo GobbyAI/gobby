@@ -9,6 +9,7 @@ use super::*;
 use crate::hosts::state::StorageRole;
 use crate::store;
 
+mod completion;
 mod runtime_barriers;
 
 async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {

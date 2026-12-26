@@ -104,6 +104,7 @@ struct Fake {
     switch_failed: AtomicBool,
     report_failed: AtomicBool,
     stream_failed: AtomicBool,
+    completion: Mutex<Option<TurnCompletion>>,
     hold_stop: AtomicBool,
     hold_interrupt: AtomicBool,
     hold_persist: AtomicBool,
@@ -404,13 +405,19 @@ impl ProviderHost for Provider {
                     .await
                     .map_err(|_| TurnStreamError::Internal)?;
             }
-            Ok(TurnCompletion {
-                sdk_session_id: "fixture-sdk".into(),
-                tool_calls_count: 0,
-                usage: None,
-                context_window: None,
-                duration_ms: None,
-            })
+            Ok(self
+                .1
+                .completion
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(TurnCompletion {
+                    sdk_session_id: "fixture-sdk".into(),
+                    tool_calls_count: 0,
+                    usage: None,
+                    context_window: None,
+                    duration_ms: None,
+                }))
         })
     }
 
