@@ -136,7 +136,7 @@ fn control_pool(fixture: &Fixture) -> Result<Pool> {
     Ok(Pool::build(
         fixture._database.url(),
         PoolSettings {
-            application_name: "gobby-expansion-test-control".into(),
+            application_name: "gobby-gdaemon-expansion-test-control".into(),
             max_size: 3,
             acquire_timeout: Duration::from_secs(5),
         },
