@@ -57,6 +57,19 @@ pub(crate) fn unavailable_with_admission(
     wait: Option<&str>,
     admission: Option<super::worker_admission::Admission>,
 ) -> Response<Body> {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        unavailable_body(target, state, wait, admission),
+        true,
+    )
+}
+
+pub(crate) fn unavailable_body(
+    target: impl std::fmt::Display,
+    state: BackendState,
+    wait: Option<&str>,
+    admission: Option<super::worker_admission::Admission>,
+) -> serde_json::Value {
     let mut backend = json!({"state": state.as_str(), "target": target.to_string()});
     if let Some(wait) = wait {
         backend["wait"] = json!(wait);
@@ -64,8 +77,7 @@ pub(crate) fn unavailable_with_admission(
     if let Some(admission) = admission {
         backend["admission"] = admission.report();
     }
-    let body = json!({"status": "unavailable", "backend": backend});
-    json_response(StatusCode::SERVICE_UNAVAILABLE, body, true)
+    json!({"status": "unavailable", "backend": backend})
 }
 
 /// The 502 returned when the backend accepted the connection but answered malformed.
