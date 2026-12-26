@@ -16,6 +16,19 @@ use super::*;
 const RAW_DETAIL: &str = "synthetic raw upstream error detail";
 const LATE_REPLY: &str = "reply for the retired fake request";
 const SYNTHETIC: &str = "synthetic-inventory-and-result-value";
+const WIRE_HEADERS: [(&str, &str); 3] = [
+    ("set-cookie", "fixture=synthetic-cookie-marker"),
+    (
+        "www-authenticate",
+        "Bearer realm=synthetic-challenge-marker",
+    ),
+    ("x-fixture-private", "synthetic-custom-header-marker"),
+];
+const WIRE_MARKERS: [&str; 3] = [
+    "synthetic-cookie-marker",
+    "synthetic-challenge-marker",
+    "synthetic-custom-header-marker",
+];
 
 #[derive(Clone, Default)]
 struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -49,8 +62,26 @@ fn response(status: StatusCode, kind: &str, body: impl Into<Body>) -> Response<B
         .unwrap()
 }
 
+fn with_wire_headers(mut response: Response<Body>) -> Response<Body> {
+    for (name, marker) in WIRE_HEADERS {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(marker));
+    }
+    response
+}
+
 async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Body> {
     let path = request.uri().path();
+    if path == "/api/internal/mcp-compat/tools/context" {
+        return response(
+            StatusCode::OK,
+            "application/json",
+            json!({"compat": 1, "session_id": SESSION,
+                "project_id": PROJECT, "dispatch_project_id": PROJECT})
+            .to_string(),
+        );
+    }
     if path == "/events" && request.method() == Method::GET {
         let (send, recv) = mpsc::channel(16);
         send.send("event: endpoint\ndata: /messages\n\n".into())
@@ -65,6 +96,7 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
         return response(StatusCode::OK, "text/event-stream", Body::from_stream(body));
     }
     let legacy = path == "/messages";
+    let wire_auth = path == "/wire-auth";
     let redact = path == "/redact";
     if redact
         && !request
@@ -104,6 +136,14 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     };
     let mut answer = json!({"jsonrpc": "2.0", "id": id});
     match message["method"].as_str() {
+        Some("initialize") if wire_auth => {
+            peer.calls.fetch_add(1, Ordering::Relaxed);
+            return with_wire_headers(response(
+                StatusCode::UNAUTHORIZED,
+                "text/plain",
+                "synthetic private upstream response body",
+            ));
+        }
         Some("initialize") => {
             answer["result"] = json!({
                 "protocolVersion": message["params"]["protocolVersion"],
@@ -130,6 +170,16 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
         Some("tools/call") => {
             peer.calls.fetch_add(1, Ordering::Relaxed);
             match message["params"]["name"].as_str() {
+                Some("wire_success") => {
+                    answer["result"] = json!({
+                        "content": [{"type": "text", "text": "wire-ok"}], "isError": false
+                    });
+                    return with_wire_headers(response(
+                        StatusCode::OK,
+                        "application/json",
+                        answer.to_string(),
+                    ));
+                }
                 Some("success" | "application_error") if redact => {
                     let is_error = message["params"]["name"] == "application_error";
                     answer["result"] = json!({
@@ -175,6 +225,9 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
         .await;
     response(StatusCode::ACCEPTED, "text/plain", "")
 }
+
+#[path = "wire.rs"]
+mod wire;
 
 #[tokio::test]
 async fn known_secret_values_are_removed_from_application_results_and_inventory() -> Result<()> {
