@@ -2,7 +2,6 @@
 //!
 //! Mirrors `_execute_nested_pipeline` (`pipeline_executor_steps.py:264-345`).
 
-use gobby_core::mcp::LauncherScope;
 use serde_json::{Map, Value, json};
 
 use super::context::{python_str, python_type};
@@ -81,7 +80,7 @@ impl Executor {
             depth: run.depth + 1,
             pipeline_stack: run.stack.clone(),
             parent_session_id: run.sessions.parent,
-            launcher: LauncherScope::unbound(),
+            launcher: run.launcher.clone(),
         };
         let child = self.run(request, run.epoch).await?;
         if child.status != ExecutionStatus::Completed {

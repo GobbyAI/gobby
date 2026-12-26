@@ -239,7 +239,7 @@ fn until(fx: &Fixture, what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
         assert!(Instant::now() < deadline, "timed out: {what}");
-        fx.run(tokio::time::sleep(Duration::from_millis(5)));
+        fx.run(async { tokio::time::sleep(Duration::from_millis(5)).await });
     }
 }
 
@@ -298,9 +298,9 @@ fn a_run_answers_at_once_and_goes_on_in_the_background() {
 #[test]
 fn a_launch_is_refused_before_any_row() {
     let Some(fx) = Fixture::new() else { return };
-    let mut disabled = steps("synthetic-off", json!([]));
+    let mut disabled = steps("synthetic-off", json!([tool_step("only", "echo")]));
     disabled["enabled"] = json!(false);
-    let mut strict = steps("synthetic-strict", json!([]));
+    let mut strict = steps("synthetic-strict", json!([tool_step("only", "echo")]));
     strict["strict_inputs"] = json!(true);
     let rig = rig_with(
         &fx,
@@ -641,7 +641,8 @@ fn a_step_that_cancels_its_own_run_finishes_its_call() {
 #[test]
 fn a_run_without_a_task_is_cancelled_on_its_row() {
     let Some(fx) = Fixture::new() else { return };
-    let rig = rig(&fx, steps(NAME, json!([])), Runner::new(), Arc::default());
+    let definition = steps(NAME, json!([tool_step("only", "echo")]));
+    let rig = rig(&fx, definition, Runner::new(), Arc::default());
     let id = fx.seed_execution(NAME, ExecutionStatus::Running);
     fx.seed_step(id, "done", StepStatus::Completed, Some("{}"), None);
     fx.seed_step(id, "current", StepStatus::Running, None, None);
@@ -683,7 +684,8 @@ fn notices(rig: &Rig) -> Vec<String> {
 #[test]
 fn a_completion_before_the_reread_is_delivered_once() {
     let Some(fx) = Fixture::new() else { return };
-    let rig = rig(&fx, steps(NAME, json!([])), Runner::new(), Arc::default());
+    let definition = steps(NAME, json!([tool_step("only", "echo")]));
+    let rig = rig(&fx, definition, Runner::new(), Arc::default());
     // Ended before the subscription: the reread delivers what the run could not.
     let ended = fx.seed_execution(NAME, ExecutionStatus::Running);
     fx.run(

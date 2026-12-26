@@ -13,7 +13,7 @@
 //! The approval gate, the approve and reject decisions and the expiry pass are in
 //! [`approvals`]; resuming an approved run is in [`decisions`].
 //!
-//! Completion delivery and detached runs belong to later pairs. The collaborator seams are in
+//! Background runs, resume and cancel are in [`crate::runs`]. The collaborator seams are in
 //! [`host`], except the LLM, completion and tool seams beside their handlers in [`prompt`],
 //! [`wait`] and [`mcp`]. Without a wait host a `wait` step fails with Python's missing-registry
 //! text; without a tool host an `mcp` step fails with its missing-tool-proxy text. Nothing here
@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use gobby_core::json::{Json, PYTHON, dumps};
 use gobby_core::mcp::LauncherScope;
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_runtime::pystr;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -189,7 +190,6 @@ struct Run<'a> {
     project_id: Uuid,
     session_id: Option<Uuid>,
     parent_session_id: Option<Uuid>,
-    #[expect(dead_code, reason = "nested runs and MCP calls do not carry it yet")]
     launcher: LauncherScope,
     depth: u32,
     stack: BTreeSet<String>,
@@ -441,8 +441,9 @@ impl Executor {
     /// The failure handler (`pipeline_executor.py:819-892`): mark the running step and the
     /// execution failed, then deliver, emit `pipeline_failed`, notify and close the session.
     /// The failed status write stores the error as the run's failure marker. When that write
-    /// errors, the effects still run and the caller receives the store error; any other
-    /// storage failure inside the handler is ignored and the original error is returned.
+    /// errors, the effects still run and the caller receives the store error, unless the run's
+    /// lease was lost: then nothing is announced. Any other storage failure inside the handler
+    /// is ignored and the original error is returned.
     async fn fail(&self, run: &mut Run<'_>, mut error: ExecError) -> ExecError {
         let text = error.to_string();
         if let Some(step) = run.running_step {
@@ -462,6 +463,11 @@ impl Executor {
             Ok(Some(failed)) => run.execution = failed,
             Ok(None) => {}
             Err(store) => error = ExecError::Store(store),
+        }
+        // The lease this run started with is gone. The run may go on elsewhere, so a failure
+        // that could not be recorded is not announced either.
+        if FenceCapture::current_refused() {
+            return error;
         }
         if let Some(delivery) = &self.delivery {
             delivery
@@ -520,7 +526,7 @@ fn pipeline_name(pipeline: &Value) -> String {
 }
 
 /// `json_dumps(value)`: Python's default `json.dumps`.
-fn python_json(value: &Value) -> String {
+pub(crate) fn python_json(value: &Value) -> String {
     dumps(&Json::from(value), PYTHON).unwrap_or_else(|_| "null".to_owned())
 }
 

@@ -13,6 +13,7 @@ use super::Run;
 use super::context::{python_str, truthy};
 use super::host::{BoxFuture, ExecError};
 use super::steps::step_id;
+use crate::executions::ExecutionStore;
 use crate::model;
 
 /// One tool call of a step.
@@ -182,6 +183,7 @@ pub trait ToolHost: Send + Sync {
 /// Run one rendered mcp step of `run` and return its output.
 pub(super) async fn run_mcp_step(
     host: Option<&dyn ToolHost>,
+    store: &ExecutionStore,
     rendered: &Value,
     run: &Run<'_>,
 ) -> Result<Value, ExecError> {
@@ -210,26 +212,37 @@ pub(super) async fn run_mcp_step(
         execution_id: run.execution.id,
         step_execution_id: run.running_step,
         session_id: run.sessions.pipeline,
-        launcher: LauncherScope::unbound(),
+        launcher: run.launcher.clone(),
     };
-    let reply = host.call(call).await.map_err(|failure| match failure {
-        ToolCallFailure::CallerUnresolved => ExecError::Runtime(
-            "spawnable_agents: pipeline caller session cannot be resolved".to_owned(),
-        ),
-        ToolCallFailure::Unavailable => {
-            ExecError::Runtime("tool_proxy_getter returned None".to_owned())
+    let write = host.memory_write(&call).await.map_err(call_error)?;
+    let audited = match (&write, run.running_step) {
+        (Some(write), Some(step)) => {
+            let entry = json!({"server": server, "tool": tool, "target": write.target,
+                               "outcome": "unknown", "memory_id": null});
+            store.open_memory_write(step, &entry).await?;
+            Some((step, write.target))
         }
-        ToolCallFailure::Failed(text) => ExecError::Host(text),
-    })?;
-    let mut fields = match reply {
+        (Some(_), None) => {
+            return Err(ExecError::Runtime(
+                "a memory write needs a step row to name it".to_owned(),
+            ));
+        }
+        (None, _) => None,
+    };
+    let reply = host.call(call).await;
+    if let Some((step, target)) = audited
+        && let Some(settled) = settlement(&reply, target)
+    {
+        // Best effort: an entry that is not settled goes on saying `unknown`, which is true.
+        let _ = store.settle_memory_write(step, &settled).await;
+    }
+    let mut fields = match reply.map_err(call_error)? {
         ToolReply::Sdk(reply) => return sdk_output(reply).map_err(|text| failed(&text)),
         ToolReply::Value(Value::Object(fields)) => fields,
         ToolReply::Value(other) => return Ok(other),
     };
-    // Only the booleans count: `0` is not a false `success`, and `1` is not a true one.
-    let success = fields.get("success").and_then(Value::as_bool);
-    let error = fields.get("error").unwrap_or(&Value::Null);
-    if success == Some(false) || (!error.is_null() && success != Some(true)) {
+    if is_failure(&fields) {
+        let error = fields.get("error").unwrap_or(&Value::Null);
         let error = if truthy(error) {
             error.clone()
         } else {
@@ -245,6 +258,53 @@ pub(super) async fn run_mcp_step(
     // `remove` would move the last key into the gap.
     fields.shift_remove("success");
     Ok(Value::Object(fields))
+}
+
+/// The error a step fails with when its call has no reply.
+fn call_error(failure: ToolCallFailure) -> ExecError {
+    match failure {
+        ToolCallFailure::CallerUnresolved => ExecError::Runtime(
+            "spawnable_agents: pipeline caller session cannot be resolved".to_owned(),
+        ),
+        ToolCallFailure::Unavailable => {
+            ExecError::Runtime("tool_proxy_getter returned None".to_owned())
+        }
+        ToolCallFailure::Failed(text) => ExecError::Host(text),
+    }
+}
+
+/// Whether an internal tool's reply reports a failure. Only the booleans count: `0` is not a
+/// false `success`, and `1` is not a true one.
+fn is_failure(fields: &Map<String, Value>) -> bool {
+    let success = fields.get("success").and_then(Value::as_bool);
+    let error = fields.get("error").is_some_and(|error| !error.is_null());
+    success == Some(false) || (error && success != Some(true))
+}
+
+/// What a memory write's entry says after its call, or `None` when that is not known.
+fn settlement(reply: &Result<ToolReply, ToolCallFailure>, target: Option<Uuid>) -> Option<Value> {
+    let failed = json!({"outcome": "failed"});
+    let mut memory_id = json!(target);
+    let mut outcome = "written";
+    match reply {
+        // The host cannot always tell whether the tool ran.
+        Err(ToolCallFailure::Failed(_)) => return None,
+        Err(_) => return Some(failed),
+        Ok(ToolReply::Sdk(reply)) if reply.is_error => return Some(failed),
+        Ok(ToolReply::Value(Value::Object(fields))) => {
+            if is_failure(fields) {
+                return Some(failed);
+            }
+            if fields.get("skipped") == Some(&Value::Bool(true)) {
+                outcome = "skipped";
+            }
+            if let Some(id) = fields.get("memory").and_then(|memory| memory.get("id")) {
+                memory_id = id.clone();
+            }
+        }
+        Ok(_) => {}
+    }
+    Some(json!({"outcome": outcome, "memory_id": memory_id}))
 }
 
 /// The step output of an SDK result, or its text when it is an error (`handlers.py:116-126`).
