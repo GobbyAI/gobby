@@ -317,6 +317,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_notifications_are_queued_only_for_the_matching_thread_and_turn() {
+        let (_, _, shared) = echo();
+        let (_, run) = run(&shared);
+        for method in ["agent/messageDelta", "response_item", "event_msg"] {
+            let notification = |thread_id: &str, turn_id: &str| CodexNotification {
+                method: method.into(),
+                params: json!({"threadId": thread_id, "turnId": turn_id}),
+            };
+            let matching = notification("thread-1", "turn-1");
+            assert!(queued_for_thread(&matching, "thread-1"), "{method}");
+            assert!(run.owns(&matching), "{method}");
+            assert!(
+                !queued_for_thread(&notification("other", "turn-1"), "thread-1"),
+                "foreign thread for {method}"
+            );
+            assert!(
+                !run.owns(&notification("thread-1", "other")),
+                "foreign turn for {method}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn only_an_unfinished_run_interrupts_its_turn_when_dropped() {
         let (_child, mut frames, shared) = echo();
         let (events, unread) = run(&shared);
