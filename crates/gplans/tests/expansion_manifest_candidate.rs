@@ -74,7 +74,7 @@ fn a_manifest_marker_with_no_entries_refuses_instead_of_falling_back() {
     let plan = format!("{PLAN}\n## M1 Task Manifest\n`kind: manifest`\n\n```yaml\n[]\n```\n");
     assert!(
         prepare_contract_manifest(Path::new("task-1-synthetic.md"), plan.as_bytes(), None)
-            .is_err_and(|error| error.contains("missing manifest entries"))
+            .is_err_and(|error| error.contains("manifest YAML must be a non-empty list"))
     );
 }
 
