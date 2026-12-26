@@ -31,6 +31,43 @@ pub use order::reclassify_fenced_runs;
 #[cfg(all(test, unix))]
 pub(crate) use order::has_no_work;
 
+/// The completed slots of one no-worker recovery round, bound to its generation and lease.
+/// An outcome reports progress. A consumer still has to verify current lease and stop state
+/// before using it to admit work.
+#[derive(Debug)]
+pub struct NoWorkerRecoveryOutcome {
+    generation: u64,
+    lease_epoch: Option<i64>,
+    succeeded: Vec<RecoverySlot>,
+    failed: Vec<RecoverySlot>,
+    retryable: bool,
+}
+
+impl NoWorkerRecoveryOutcome {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The epoch of the held write fence, or `None` for an unfenced node.
+    pub fn lease_epoch(&self) -> Option<i64> {
+        self.lease_epoch
+    }
+
+    /// Skipped slots are absent.
+    pub fn succeeded(&self) -> &[RecoverySlot] {
+        &self.succeeded
+    }
+
+    pub fn failed(&self) -> &[RecoverySlot] {
+        &self.failed
+    }
+
+    /// A native hook barrier slot ran and failed. This is an intermediate round.
+    pub fn retryable(&self) -> bool {
+        self.retryable
+    }
+}
+
 /// Runs the recovery order for each spawn of one supervisor process.
 pub struct RecoveryDriver {
     admission: Option<AdmissionWriter>,
