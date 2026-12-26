@@ -15,8 +15,9 @@
 //!   `request_id`, replaces the template's quoted `"$request_id"` token (the only placeholder)
 //!   with the JSON-escaped ID, and writes the resulting JSON as one line. Missing or malformed
 //!   input, an absent placeholder, or invalid reply JSON fails the step (exit 125).
-//!   `read-stdin` reads and records standard input to its end; after `reply-json` it records
-//!   only the unread remainder. Without these steps input is never read.
+//!   `expect-stdin-json <JSON>` reads one newline-terminated line and compares its parsed JSON
+//!   value with the given value. Invalid input, an early EOF, or a mismatch fails the step.
+//!   `read-stdin` reads and records the remaining standard input to its end.
 //!   `write <name> <text>` writes the rest of the line to
 //!   `<name>` in the working directory; `size <i>` writes the byte size of the file named by
 //!   argument `i` (`argv[0]` is the program); `ignore-term`; `grandchild` leaves a sleeping
@@ -163,6 +164,18 @@ impl Launch {
                 "sleep" => std::thread::sleep(Duration::from_millis(text.parse().ok()?)),
                 "reply-json" => {
                     reply_json(&mut io::stdin().lock(), &mut io::stdout().lock(), text)?;
+                }
+                "expect-stdin-json" => {
+                    let expected: serde_json::Value = serde_json::from_str(text).ok()?;
+                    let mut input = String::new();
+                    io::stdin().lock().read_line(&mut input).ok()?;
+                    if !input.ends_with('\n') {
+                        return None;
+                    }
+                    let actual: serde_json::Value = serde_json::from_str(&input).ok()?;
+                    if actual != expected {
+                        return None;
+                    }
                 }
                 "read-stdin" => {
                     let mut input = Vec::new();
