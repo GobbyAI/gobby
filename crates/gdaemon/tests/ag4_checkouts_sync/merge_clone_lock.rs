@@ -85,11 +85,12 @@ fn holds_descriptor((device, inode): (u64, u64), across_exec: bool) -> bool {
     })
 }
 
-fn owner(root: &Path, inherit: bool, direct: bool) -> Result<()> {
+fn owner(root: &Path, role: &str) -> Result<()> {
     let target = lock_file(root, "target.lock")?;
     let clone = lock_file(root, "clone.lock")?;
     assert!(try_exclusive_lock(&target)?);
     assert!(try_exclusive_lock(&clone)?);
+    let direct = role.starts_with("direct-");
     let mut child = if direct {
         subprocess(root, "writer")?
     } else {
@@ -103,15 +104,30 @@ fn owner(root: &Path, inherit: bool, direct: bool) -> Result<()> {
             .stdin(Stdio::null());
         shell
     };
-    if inherit {
-        inherit_mutation_locks(&mut child, &[&target, &clone])?;
-    }
     let target_metadata = target.metadata()?;
     let clone_metadata = clone.metadata()?;
     let identities = [
         (target_metadata.dev(), target_metadata.ino()),
         (clone_metadata.dev(), clone_metadata.ino()),
     ];
+    match role {
+        "owner-without-inheritance" => {}
+        "direct-dup-owner" => {
+            // SAFETY: the closure owns both source files, and F_DUPFD is
+            // async-signal-safe. Fresh copies exist only in the spawned child.
+            unsafe {
+                child.pre_exec(move || {
+                    for file in [&target, &clone] {
+                        if libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 3) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        _ => inherit_mutation_locks(&mut child, &[&target, &clone])?,
+    }
     let trace = File::create(root.join("pre-exec-holds"))?;
     // SAFETY: the callback only uses async-signal-safe descriptor operations.
     // Its owned trace file keeps the output descriptor open through the callback.
@@ -173,9 +189,9 @@ fn lock_subprocess() -> Result<()> {
     let root = std::env::var_os(ROOT).context("lock witness root")?;
     let root = Path::new(&root);
     match std::env::var(ROLE)?.as_str() {
-        "owner" => owner(root, true, false),
-        "owner-without-inheritance" => owner(root, false, false),
-        "direct-owner" => owner(root, true, true),
+        role @ ("owner" | "owner-without-inheritance" | "direct-owner" | "direct-dup-owner") => {
+            owner(root, role)
+        }
         "git-owner" => git_owner(root),
         "writer" => writer(root),
         _ => anyhow::bail!("unknown lock witness role"),
@@ -234,7 +250,7 @@ fn after_owner_death(role: &str) -> Result<([bool; 2], String)> {
     })?;
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), incoming);
     let pre_exec = std::fs::read_to_string(root.join("pre-exec-holds"))?;
-    let shell = if role == "direct-owner" {
+    let shell = if role.starts_with("direct-") {
         String::new()
     } else {
         format!(
@@ -274,7 +290,18 @@ fn directly_execed_writer_inherits_both_lock_descriptors() -> Result<()> {
     let (held, trace) = after_owner_death("direct-owner")?;
     assert!(
         trace.contains("writer: target.lock=true\nclone.lock=true\n"),
-        "{trace}"
+        "successor held state: {held:?}\n{trace}"
+    );
+    assert_eq!(held, [true, true], "{trace}");
+    Ok(())
+}
+
+#[test]
+fn directly_execed_writer_inherits_fresh_non_cloexec_duplicates() -> Result<()> {
+    let (held, trace) = after_owner_death("direct-dup-owner")?;
+    assert!(
+        trace.contains("writer: target.lock=true\nclone.lock=true\n"),
+        "successor held state: {held:?}\n{trace}"
     );
     assert_eq!(held, [true, true], "{trace}");
     Ok(())
@@ -301,6 +328,7 @@ fn direct_git_mutator_keeps_both_locks_until_it_exits() -> Result<()> {
         Err(error) => Err(error.into()),
     })?;
     let mut input = connection.context("Git transaction stream")?;
+    input.set_nonblocking(false)?;
     input.set_read_timeout(Some(WAIT))?;
     input.set_write_timeout(Some(WAIT))?;
     let mut replies = BufReader::new(input.try_clone()?);
