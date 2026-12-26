@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::postgres_pool::Pool;
-use gobby_plans::checkout::select_plan_root;
+use gobby_plans::checkout::select_registered_plan_root;
 use gobby_plans::completed_sections::LandingRoots;
 use gobby_plans::expansion::{ContractCompileInput, compile_contract_structure};
 use gobby_plans::expansion_runs::ExpansionRun;
@@ -17,13 +17,14 @@ use gobby_tasks::git::require_root_in;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::checkout::{CheckoutId, CheckoutPin};
 use super::inputs::{Agents, ParentTask};
 
-pub(super) async fn resolve_root(
+async fn resolve_root(
     pool: &Pool,
     machine: Uuid,
     run: &ExpansionRun,
-) -> Result<(PathBuf, PathBuf)> {
+) -> Result<(PathBuf, PathBuf, CheckoutId)> {
     let project = run.project_id;
     let requested = PathBuf::from(run.plan_file.as_deref().context("run has no plan file")?);
     let machine_id = machine.to_string();
@@ -37,21 +38,34 @@ pub(super) async fn resolve_root(
             &[&session, &project, &machine],
         ).await?.map(|row| row.try_get::<_, Option<String>>(0)).transpose()?.flatten();
         let overlays = tx.query(
-            "SELECT worktree_path FROM worktrees WHERE project_id = $1 AND machine_id = $2
-             UNION ALL SELECT clone_path FROM clones WHERE project_id = $1 AND machine_id = $2",
+            "SELECT id, worktree_path, true FROM worktrees WHERE project_id = $1 AND machine_id = $2
+             UNION ALL SELECT id, clone_path, false FROM clones WHERE project_id = $1 AND machine_id = $2",
             &[&project, &machine],
-        ).await?.into_iter().map(|row| row.try_get::<_, String>(0)).collect::<Result<Vec<_>, _>>()?;
+        ).await?.into_iter().map(|row| {
+            let id = row.try_get(0)?;
+            let checkout = if row.try_get(2)? { CheckoutId::Worktree { id } } else { CheckoutId::Clone { id } };
+            Ok::<_, tokio_postgres::Error>((checkout, row.try_get::<_, String>(1)?))
+        }).collect::<Result<Vec<_>, _>>()?;
         Ok((primary, workspace, overlays))
     }).await?;
     tokio::task::spawn_blocking(move || {
-        let overlays = overlays.iter().map(Path::new).collect::<Vec<_>>();
-        let root = select_plan_root(
+        let paths = overlays
+            .iter()
+            .map(|(_, path)| Path::new(path))
+            .collect::<Vec<_>>();
+        let root = select_registered_plan_root(
             &requested,
             workspace.as_deref().map(Path::new),
-            &overlays,
+            &paths,
             Some(Path::new(&primary)),
         )?;
-        Ok((root, PathBuf::from(primary)))
+        let mut matches = overlays.iter().filter(|(_, path)| Path::new(path) == root);
+        let checkout = matches.next().map_or(CheckoutId::Primary, |(id, _)| *id);
+        ensure!(
+            matches.next().is_none(),
+            "plan checkout registration is ambiguous"
+        );
+        Ok((root.to_path_buf(), PathBuf::from(primary), checkout))
     })
     .await?
 }
@@ -62,6 +76,8 @@ pub(super) async fn open_folder(root: PathBuf, project: Uuid) -> Result<PlanFold
 
 pub(super) struct Source {
     pub root: PathBuf,
+    pub machine: Uuid,
+    pub checkout: CheckoutPin,
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub record: Option<PlanRecord>,
@@ -74,7 +90,7 @@ pub(super) async fn read_source(
     run: &ExpansionRun,
     parent: &ParentTask,
 ) -> Result<Source> {
-    let (root, primary) = resolve_root(pool, machine, run).await?;
+    let (root, primary, checkout) = resolve_root(pool, machine, run).await?;
     let reference = parent
         .seq
         .map_or_else(|| parent.id.to_string(), |seq| format!("#{seq}"));
@@ -87,6 +103,7 @@ pub(super) async fn read_source(
     let project = run.project_id;
     tokio::task::spawn_blocking(move || {
         let folder = PlanFolder::open(root.clone(), &project.to_string())?;
+        let checkout = CheckoutPin::capture(checkout, &folder, &root)?;
         let path = folder.relative(&plan_file)?;
         let bytes = folder.read(&path)?;
         let roots = folder
@@ -101,6 +118,8 @@ pub(super) async fn read_source(
         });
         Ok(Source {
             root,
+            machine,
+            checkout,
             path,
             bytes,
             record,

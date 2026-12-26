@@ -17,7 +17,8 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{PreparedPlan, finish_prepared_plan};
+use super::super::checkout::CheckoutId;
+use super::{PreparedCheckpoint, PreparedPlan, finish_prepared_plan};
 
 mod checkout_tests;
 
@@ -25,6 +26,8 @@ const PROJECT: Uuid = Uuid::from_u128(0x79201);
 const TASK: Uuid = Uuid::from_u128(0x79202);
 const RUN: Uuid = Uuid::from_u128(0x79203);
 const PLAN: Uuid = Uuid::from_u128(0x79204);
+const OWNER: Uuid = Uuid::from_u128(0x79210);
+const MACHINE: Uuid = Uuid::from_u128(0x79211);
 const PLAN_ID: &str = "task-1-synthetic";
 const PLAN_PATH: &str = ".gobby/plans/task-1-synthetic.md";
 const TOKEN: &str = "fixture-compile";
@@ -44,6 +47,7 @@ struct Fixture {
     root: tempfile::TempDir,
     pool: Pool,
     prepared: PreparedPlan,
+    checkpoint: Value,
     database: RunDatabase,
 }
 
@@ -104,6 +108,30 @@ impl Fixture {
             .await?;
         client
             .execute(
+                "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1, 'fixture@example.test', 'Fixture', 'x')",
+                &[&OWNER],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&MACHINE, &OWNER],
+            )
+            .await?;
+        let registered = root.path().canonicalize()?;
+        client.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &registered.to_str().context("test path is UTF-8")?],
+        ).await?;
+        let folder = PlanFolder::open(registered.clone(), &PROJECT.to_string())?;
+        let checkpoint = serde_json::to_value(PreparedCheckpoint {
+            plan: &prepared,
+            checkout: super::CheckoutPin::capture(CheckoutId::Primary, &folder, &registered)?,
+        })?;
+        drop(folder);
+        client
+            .execute(
                 "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'Docs', 1)",
                 &[&TASK, &PROJECT],
             )
@@ -116,7 +144,7 @@ impl Fixture {
         client.execute(
             "INSERT INTO expansion_runs (id, parent_task_id, project_id, status, input_source, plan_file, checkpoints_json)
              VALUES ($1, $2, $3, $4, 'plan', $5, $6)",
-            &[&RUN, &TASK, &PROJECT, &status, &PLAN_PATH, &json!({"compile_prepare": prepared})],
+            &[&RUN, &TASK, &PROJECT, &status, &PLAN_PATH, &json!({"compile_prepare": checkpoint})],
         ).await?;
         client.execute(
             "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
@@ -128,6 +156,7 @@ impl Fixture {
             root,
             pool: pool.with_fence(WriteFence::new(TOKEN, 1)),
             prepared,
+            checkpoint,
             database,
         })
     }
@@ -161,8 +190,14 @@ impl Fixture {
 
     async fn finish_run(&self, run_id: Uuid) -> Result<(ExpansionStatus, Option<Value>)> {
         let folder = PlanFolder::open(self.root.path().to_path_buf(), &PROJECT.to_string())?;
-        let run =
-            finish_prepared_plan(&self.pool, self.pool.capture_fence(), folder, run_id).await?;
+        let run = finish_prepared_plan(
+            &self.pool,
+            MACHINE,
+            self.pool.capture_fence(),
+            folder,
+            run_id,
+        )
+        .await?;
         Ok((run.status, run.compiled_spec))
     }
 
@@ -184,7 +219,7 @@ impl Fixture {
 async fn competing_prepare_cannot_overwrite_a_prior_publication() -> Result<()> {
     let fixture = Fixture::new("running").await?;
     let competing_run = Uuid::from_u128(0x79205);
-    let mut competing = serde_json::to_value(&fixture.prepared)?;
+    let mut competing = fixture.checkpoint.clone();
     let competing_bytes = fixture
         .prepared
         .candidate
@@ -415,7 +450,7 @@ async fn checkpoint_cannot_redirect_the_run_to_another_file_or_registry_row() ->
         ("plan_path", json!(other_path)),
         ("registry_id", json!(other_id)),
     ] {
-        let mut checkpoint = serde_json::to_value(&fixture.prepared)?;
+        let mut checkpoint = fixture.checkpoint.clone();
         checkpoint[key] = replacement;
         client
             .execute(
@@ -451,10 +486,16 @@ async fn prepared_run_refuses_a_guarded_checkout_for_another_project() -> Result
     )?;
     fs::write(&foreign_plan, ORIGINAL)?;
     let folder = PlanFolder::open(foreign.path().to_path_buf(), &foreign_project.to_string())?;
-    let error = finish_prepared_plan(&fixture.pool, fixture.pool.capture_fence(), folder, RUN)
-        .await
-        .err()
-        .context("foreign checkout must refuse")?;
+    let error = finish_prepared_plan(
+        &fixture.pool,
+        MACHINE,
+        fixture.pool.capture_fence(),
+        folder,
+        RUN,
+    )
+    .await
+    .err()
+    .context("foreign checkout must refuse")?;
     assert!(matches!(
         error.downcast_ref::<FileError>(),
         Some(FileError::WrongProject)
@@ -492,10 +533,16 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
             loop {
                 let row = observer
                     .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                         WHERE datname = current_database() AND wait_event_type = 'Lock'
-                           AND wait_event IN ('transactionid', 'tuple')
-                           AND query LIKE 'UPDATE expansion_runs%')",
+                        "SELECT EXISTS (
+                           SELECT 1 FROM pg_stat_activity AS cleanup
+                           JOIN pg_stat_activity AS publisher ON publisher.datname = cleanup.datname
+                           WHERE cleanup.datname = current_database()
+                             AND cleanup.query LIKE 'UPDATE expansion_runs%'
+                             AND cleanup.wait_event_type = 'Lock'
+                             AND cleanup.wait_event IN ('transactionid', 'tuple')
+                             AND publisher.query LIKE 'UPDATE expansion_runs%'
+                             AND publisher.wait_event = 'advisory'
+                             AND publisher.pid = ANY(pg_blocking_pids(cleanup.pid)))",
                         &[],
                     )
                     .await?;
@@ -505,15 +552,36 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
             }
         })
         .await;
+        let activity = if blocked.is_err() {
+            observer
+                .query(
+                    "SELECT concat_ws(' ', state, wait_event_type, wait_event,
+                                      pg_blocking_pids(pid)::text, left(query, 90))
+                     FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| row.get::<_, String>(0))
+                        .collect::<Vec<_>>()
+                })
+        } else {
+            Ok(Vec::new())
+        };
         lock.rollback().await?;
-        blocked.context("cleanup should wait on the publisher's run row")??;
+        blocked.with_context(|| format!(
+            "cleanup UPDATE did not wait on the run-row lock held by the publisher's advisory-blocked UPDATE: {activity:?}"
+        ))??;
         Ok::<_, anyhow::Error>(())
     };
     let (published, cleaned, witness) =
         tokio::join!(fixture.finish(), cleanup, release_when_blocked);
+    let published = published.context("publisher failed while cleanup was running")?;
+    let cleaned = cleaned.context("stale cleanup failed while publisher was running")?;
     witness?;
-    assert_eq!(published?.0, ExpansionStatus::Compiled);
-    assert!(cleaned?.is_empty());
+    assert_eq!(published.0, ExpansionStatus::Compiled);
+    assert!(cleaned.is_empty());
     Ok(())
 }
 
@@ -523,7 +591,7 @@ async fn revoked_capture_refuses_without_writing_plan_or_registry() -> Result<()
     let folder = PlanFolder::open(fixture.root.path().to_path_buf(), &PROJECT.to_string())?;
     let capture = fixture.pool.capture_fence();
     fixture.pool.revoke_fence();
-    let error = finish_prepared_plan(&fixture.pool, capture, folder, RUN)
+    let error = finish_prepared_plan(&fixture.pool, MACHINE, capture, folder, RUN)
         .await
         .err()
         .context("the revoked capture must refuse")?;

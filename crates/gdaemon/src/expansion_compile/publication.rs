@@ -15,7 +15,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::contract::{open_folder, resolve_root};
+use super::checkout::CheckoutPin;
+use super::contract::open_folder;
 use super::{RecoveredPrepare, ensure_running};
 
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -31,18 +32,28 @@ pub(super) struct PreparedPlan {
     pub(super) expansion_qa: Value,
 }
 
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub(super) struct PreparedCheckpoint<P = PreparedPlan, C = CheckoutPin> {
+    #[serde(flatten)]
+    pub(super) plan: P,
+    pub(super) checkout: C,
+}
+
 #[cfg(test)]
 async fn finish_prepared_plan(
     pool: &Pool,
+    machine: Uuid,
     fence: FenceCapture,
     folder: PlanFolder,
     run_id: Uuid,
 ) -> Result<ExpansionRun> {
     let run = read_run(pool, run_id).await?;
-    Ok(match recover(pool, fence, folder, run, None).await? {
-        Recovery::Recovered(recovered) => recovered.run,
-        Recovery::Unprepared(run) => run,
-    })
+    Ok(
+        match recover(pool, machine, fence, folder, run, None).await? {
+            Recovery::Recovered(recovered) => recovered.run,
+            Recovery::Unprepared(run) => run,
+        },
+    )
 }
 
 pub(super) enum Recovery {
@@ -50,11 +61,15 @@ pub(super) enum Recovery {
     Unprepared(ExpansionRun),
 }
 
-pub(super) fn checkpoint(run: &ExpansionRun) -> Result<Option<PreparedPlan>> {
+pub(super) fn checkpoint(run: &ExpansionRun) -> Result<Option<PreparedCheckpoint>> {
     run.checkpoints
         .as_ref()
         .and_then(|checkpoints| checkpoints.get("compile_prepare"))
-        .map(|value| serde_json::from_value(value.clone()).context("invalid compile preparation"))
+        .map(|value| {
+            serde_json::from_value(value.clone()).map_err(|_| {
+                anyhow::anyhow!("invalid compile preparation or missing prepared checkout binding")
+            })
+        })
         .transpose()
 }
 
@@ -120,6 +135,7 @@ pub(super) async fn lock_registration(
 
 pub(super) async fn recover(
     pool: &Pool,
+    machine: Uuid,
     fence: FenceCapture,
     guarded_folder: PlanFolder,
     run: ExpansionRun,
@@ -134,11 +150,11 @@ pub(super) async fn recover(
     };
     // The transaction callback may be dropped before PostgreSQL finishes COMMIT.
     let folder = &guarded_folder;
-    let path = plan_path(folder, &run, &prepared)?;
+    let path = plan_path(folder, &run, &prepared.plan)?;
     let bytes = folder.read(&path)?;
-    let candidate = prepared.candidate.as_bytes();
+    let candidate = prepared.plan.candidate.as_bytes();
     let staged = if run.status == ExpansionStatus::Running
-        && current_file(&bytes, &prepared) == PlanFileState::Original
+        && current_file(&bytes, &prepared.plan) == PlanFileState::Original
     {
         Some(folder.stage_plan(&path, &bytes, candidate)?)
     } else {
@@ -160,16 +176,23 @@ pub(super) async fn recover(
                 };
                 ensure!(locked == prepared, "compile preparation identity changed");
                 ensure!(
-                    path == plan_path(folder, &run, &locked)?,
+                    path == plan_path(folder, &run, &locked.plan)?,
                     "run plan identity changed"
                 );
-                let record = lock_registration(tx, folder, &run, &path, locked.registry_id).await?;
+                let root = locked
+                    .checkout
+                    .id
+                    .registered_root(tx, run.project_id, machine, true)
+                    .await?;
+                locked.checkout.verify(folder, &root)?;
+                let record =
+                    lock_registration(tx, folder, &run, &path, locked.plan.registry_id).await?;
                 let observed = folder.read(&path)?;
-                let action = publication_action(run.status, current_file(&observed, &locked))
+                let action = publication_action(run.status, current_file(&observed, &locked.plan))
                     .map_err(anyhow::Error::msg)?;
                 let previous_status = run.status;
                 if action != PublicationAction::Abandon {
-                    let candidate = locked.candidate.as_bytes();
+                    let candidate = locked.plan.candidate.as_bytes();
                     let source = decode_plan(candidate)?;
                     let plan_id = record.plan_id.clone();
                     let structure =
@@ -182,6 +205,7 @@ pub(super) async fn recover(
                         if let Some(signal) = cancelled {
                             ensure_running(signal)?;
                         }
+                        locked.checkout.verify(folder, &root)?;
                         if action == PublicationAction::PublishAndCompile {
                             let staged = staged.context("plan file changed before publication")?;
                             folder.publish_staged_plan(staged, &bytes)?;
@@ -197,11 +221,12 @@ pub(super) async fn recover(
                         if let Some(signal) = cancelled {
                             ensure_running(signal)?;
                         }
+                        locked.checkout.verify(folder, &root)?;
                         publish_coverage(folder, &path, candidate, &record, coverage)?;
                         Ok(())
                     })??;
                 }
-                settle_prepared(tx, run_id, &locked, action).await?;
+                settle_prepared(tx, run_id, &locked.plan, action).await?;
                 let run = expansion_runs::get(tx, run_id)
                     .await?
                     .context("expansion run disappeared during publication")?;
@@ -225,9 +250,23 @@ pub(super) async fn recover_registered(
     run: ExpansionRun,
     cancelled: Option<&watch::Receiver<bool>>,
 ) -> Result<Recovery> {
-    let (root, _) = resolve_root(pool, machine, &run).await?;
-    let folder = open_folder(root, run.project_id).await?;
-    recover(pool, fence, folder, run, cancelled).await
+    let Some(prepared) = checkpoint(&run)? else {
+        return Ok(Recovery::Unprepared(run));
+    };
+    let root = pool
+        .read_snapshot(async |tx| {
+            prepared
+                .checkout
+                .id
+                .registered_root(tx, run.project_id, machine, false)
+                .await
+        })
+        .await?;
+    let folder = open_folder(root.clone(), run.project_id)
+        .await
+        .map_err(|_| anyhow::anyhow!("prepared checkout could not be safely opened"))?;
+    prepared.checkout.verify(&folder, &root)?;
+    recover(pool, machine, fence, folder, run, cancelled).await
 }
 
 async fn settle_prepared(

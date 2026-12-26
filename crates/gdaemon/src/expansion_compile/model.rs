@@ -13,6 +13,8 @@ use super::inputs::{Agents, ParentTask};
 use super::prompt::render_compile_prompt;
 
 const FEATURE: &str = "gobby-tasks.expansion.";
+// Replace with guarded repository excerpts and verification commands before activation.
+const GUARDED_REPOSITORY_CONTEXT: Option<&str> = None;
 
 pub(super) async fn compile_model(
     pool: &Pool,
@@ -28,6 +30,8 @@ pub(super) async fn compile_model(
         setting("enabled").and_then(Value::as_bool) != Some(false),
         "task expansion is disabled"
     );
+    let repository_context = GUARDED_REPOSITORY_CONTEXT
+        .context("model-backed expansion requires guarded repository context")?;
     let user_key = setting("prompt_path")
         .and_then(Value::as_str)
         .filter(|key| !key.is_empty())
@@ -44,7 +48,7 @@ pub(super) async fn compile_model(
         "title": parent.title,
         "description": parent.description,
         "tdd_mode": true,
-        "context_str": "",
+        "context_str": repository_context,
         "research_str": "",
     });
     let context = values

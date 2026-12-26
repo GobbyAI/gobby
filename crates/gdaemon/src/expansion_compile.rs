@@ -1,3 +1,4 @@
+mod checkout;
 mod contract;
 mod inputs;
 mod model;
@@ -24,7 +25,8 @@ use uuid::Uuid;
 use self::contract::{ContractJob, Source, compile_contract, open_folder, read_source};
 use self::inputs::{Agents, parent_task, tdd_skills};
 use self::publication::{
-    PreparedPlan, Recovery, WRITE_TIMEOUT, checkpoint, lock_registration, lock_run, read_run,
+    PreparedCheckpoint, PreparedPlan, Recovery, WRITE_TIMEOUT, checkpoint, lock_registration,
+    lock_run, read_run,
 };
 
 pub type CompileError = anyhow::Error;
@@ -201,12 +203,20 @@ impl ExpansionCompiler {
             prepare.as_ref(),
         )
         .await?;
-        match folder {
-            Some(folder) if checkpoint(&stored)?.is_some() => Ok(recovered_run(
-                publication::recover(&self.pool, fence, folder, stored, Some(&cancelled)).await?,
-            )),
-            _ => Ok(stored),
+        drop(folder);
+        if checkpoint(&stored)?.is_some() {
+            return Ok(recovered_run(
+                publication::recover_registered(
+                    &self.pool,
+                    self.machine_id,
+                    fence,
+                    stored,
+                    Some(&cancelled),
+                )
+                .await?,
+            ));
         }
+        Ok(stored)
     }
 }
 
@@ -233,15 +243,25 @@ async fn store_compile(
                     return Ok(locked);
                 }
                 ensure!(locked.status == ExpansionStatus::Running, "run is not admitted for compilation");
+                let prepared = if let Some(prepare) = prepare {
+                    let (folder, source) = source.context("prepared checkout source is missing")?;
+                    let root = source.checkout.id
+                        .registered_root(tx, locked.project_id, source.machine, true).await?;
+                    source.checkout.verify(folder, &root)?;
+                    lock_registration(tx, folder, &locked, &source.path, prepare.registry_id).await?;
+                    Some(PreparedCheckpoint {
+                        checkout: &source.checkout,
+                        plan: prepare,
+                    })
+                } else {
+                    None
+                };
                 if let Some((folder, source)) = source {
-                    if let Some(plan) = prepare {
-                        lock_registration(tx, folder, &locked, &source.path, plan.registry_id).await?;
-                    }
                     fence.with_current_binding(pool, || folder.verify_source(&source.path, &source.bytes))??;
                 }
                 ensure_running(cancelled)?;
-                if let Some(prepare) = prepare {
-                    let checkpoint = serde_json::to_value(prepare)?;
+                if let Some(prepared) = prepared {
+                    let checkpoint = serde_json::to_value(prepared)?;
                     tx.execute(
                         "UPDATE expansion_runs SET checkpoints_json = COALESCE(checkpoints_json, '{}'::jsonb) ||
                             jsonb_build_object('compile_prepare', $2::jsonb), updated_at = now() WHERE id = $1",

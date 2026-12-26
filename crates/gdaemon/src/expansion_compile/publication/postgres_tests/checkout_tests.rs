@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{Fixture, ORIGINAL, PLAN_PATH, PROJECT, RUN, TASK};
+use super::{Fixture, MACHINE, ORIGINAL, OWNER, PLAN_PATH, PROJECT, RUN, TASK};
 use crate::expansion_compile::{
     CompileChecks,
     contract::{open_folder, read_source},
@@ -18,8 +18,6 @@ use crate::expansion_compile::{
     store_compile,
 };
 
-const OWNER: Uuid = Uuid::from_u128(0x79210);
-const MACHINE: Uuid = Uuid::from_u128(0x79211);
 const SESSION: Uuid = Uuid::from_u128(0x79212);
 const FIRST: Uuid = Uuid::from_u128(0x79213);
 const SECOND: Uuid = Uuid::from_u128(0x79214);
@@ -54,21 +52,8 @@ impl Checkouts {
             second_root.to_str().context("test path is UTF-8")?,
         );
         let client = fixture.pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO users (id, email, name, password_hash)
-             VALUES ($1, 'fixture@example.test', 'Fixture', 'x')",
-                &[&OWNER],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
-                &[&MACHINE, &OWNER],
-            )
-            .await?;
         client.execute(
-            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            "UPDATE project_checkouts SET root_path = $3 WHERE machine_id = $1 AND project_id = $2",
             &[&MACHINE, &PROJECT, &primary_path],
         ).await?;
         client

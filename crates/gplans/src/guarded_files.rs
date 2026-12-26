@@ -94,6 +94,14 @@ impl PlanFolder {
         self.verify_folder()
     }
 
+    /// Return the canonical root if the registry name still denotes this held checkout.
+    pub fn verify_checkout_root(&self, registered: &Path) -> Result<&Path, FileError> {
+        if !held_directory::still_names(registered, &self.checkout) {
+            return Err(FileError::Changed);
+        }
+        Ok(&self.root)
+    }
+
     pub fn relative(&self, input: &Path) -> Result<PathBuf, FileError> {
         let full = self.root.join(input);
         let tail = full
