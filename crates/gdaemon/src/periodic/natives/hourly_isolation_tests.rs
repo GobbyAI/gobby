@@ -993,6 +993,39 @@ async fn missing_cleanup_continues_after_a_database_error_for_one_row() -> Resul
 
 #[cfg(unix)]
 #[tokio::test]
+async fn missing_cleanup_retries_failed_finalization_after_git_removal() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "finalization-retry")?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "finalization-retry", &checkout)
+        .await?;
+    let url = fixture.database.url().to_owned();
+    let mut admin = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut admin = connect_readwrite_without_grant(&url)?;
+        admin.batch_execute(
+            "CREATE TABLE isolation_delete_block (id uuid REFERENCES worktrees(id))",
+        )?;
+        admin.execute("INSERT INTO isolation_delete_block (id) VALUES ($1)", &[&id])?;
+        Ok(admin)
+    })
+    .await??;
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(!checkout.exists(), "Git removal did not reach finalization");
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+
+    tokio::task::spawn_blocking(move || {
+        admin.execute("DELETE FROM isolation_delete_block WHERE id = $1", &[&id])
+    })
+    .await??;
+    fixture.run(MISSING_RECORDS).await?;
+    assert!(fixture.rows(Kind::Worktree).await?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn reconciliation_continues_after_a_database_error_for_one_checkout() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
