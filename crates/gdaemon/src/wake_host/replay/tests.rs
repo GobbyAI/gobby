@@ -721,7 +721,19 @@ async fn lease_lost_after_open_refuses_the_committed_turn_end() -> Result<()> {
 
 #[tokio::test]
 async fn revoking_while_the_reservation_is_uncommitted_rolls_it_back() -> Result<()> {
-    let (hub, fence) = fixture().await?;
+    let hub = Hub::with_schema(
+        "CREATE FUNCTION hold_replay_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(27405::bigint);
+                RETURN NEW;
+            END;
+         $$;
+         CREATE TRIGGER hold_replay_reservation AFTER INSERT OR UPDATE ON session_variables
+             FOR EACH ROW EXECUTE FUNCTION hold_replay_reservation();",
+        |_| None,
+    )
+    .await?;
+    let fence = bind_fence(&hub).await?;
     let (replay, sends) = recorder(&hub);
     let session = id(32);
     hub.session(session, "active", 0, "terminal", None).await?;
@@ -732,18 +744,6 @@ async fn revoking_while_the_reservation_is_uncommitted_rolls_it_back() -> Result
     let variables = hub.stored_variables(session).await?;
 
     let mut connection = hub.pool.get().await?;
-    connection
-        .batch_execute(
-            "CREATE FUNCTION hold_replay_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
-                BEGIN
-                    PERFORM pg_advisory_xact_lock(27405::bigint);
-                    RETURN NEW;
-                END;
-             $$;
-             CREATE TRIGGER hold_replay_reservation AFTER INSERT OR UPDATE ON session_variables
-                 FOR EACH ROW EXECUTE FUNCTION hold_replay_reservation();",
-        )
-        .await?;
     let barrier = connection.transaction().await?;
     barrier
         .query_one("SELECT pg_advisory_xact_lock(27405::bigint)", &[])
