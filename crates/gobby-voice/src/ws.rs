@@ -6,22 +6,26 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use gobby_core::admission::Caller;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::family::websocket::{
     WsClaim, WsClaimPort, WsConnection, WsDisconnectReason, WsFamilyPorts, WsFrame, WsHandlerError,
     WsLifecyclePort, WsSchedule,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use crate::VoiceService;
 use crate::api::VoiceError;
 use crate::attached::AttachedSpeech;
-use crate::stt::{SttError, TranscribeRequest, TranscriptionTask};
+use crate::stt::{SttError, TranscribeRequest, TranscriptionTask, WhisperSettings};
 
 const STT_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_AUDIO: &str = "No audio data provided";
 const STT_FAILED: &str = "Speech-to-text failed";
 const STT_TIMED_OUT: &str = "Speech-to-text timed out";
+const NATIVE_STT_UNAVAILABLE: &str =
+    "Native speech-to-text is unavailable. Check ffmpeg and Whisper model availability.";
 
 static CLAIMS: [WsClaim; 6] = [
     claim("voice_audio"),
@@ -124,6 +128,7 @@ pub struct VoiceWs {
     host: Arc<dyn VoiceWsHost>,
     attached: Arc<AttachedSpeech>,
     service: Option<VoiceService>,
+    config: Option<watch::Receiver<ConfigEpoch>>,
 }
 
 impl VoiceWs {
@@ -146,7 +151,13 @@ impl VoiceWs {
             host,
             attached,
             service,
+            config: None,
         }
+    }
+
+    pub(crate) fn with_config(mut self, config: watch::Receiver<ConfigEpoch>) -> Self {
+        self.config = Some(config);
+        self
     }
 
     /// Release a speech scope after its owner clears, deletes or detaches it.
@@ -283,13 +294,40 @@ impl VoiceWs {
         };
         let Some(service) = self.service.as_ref() else {
             let snapshot = self.host.status(Some(true), Some(false));
-            let reason = unavailable_reason(&snapshot);
+            let reason = unavailable_reason(
+                snapshot.get("enabled").and_then(Value::as_bool),
+                snapshot.get("stt_enabled").and_then(Value::as_bool),
+            );
             return send(
                 connection,
                 audio_status(target, request_id, "error", Some(reason)),
             )
             .await;
         };
+        let values = self
+            .config
+            .as_ref()
+            .map(|config| Arc::clone(&config.borrow().active_values));
+        if let Some(values) = values
+            .as_ref()
+            .filter(|values| !WhisperSettings::enabled(values))
+        {
+            let enabled = values
+                .get("voice.enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let stt_enabled = values.get("voice.stt_enabled").and_then(Value::as_bool);
+            return send(
+                connection,
+                audio_status(
+                    target,
+                    request_id,
+                    "error",
+                    Some(unavailable_reason(Some(enabled), stt_enabled)),
+                ),
+            )
+            .await;
+        }
         send(
             connection,
             audio_status(target, request_id, "transcribing", None),
@@ -321,20 +359,41 @@ impl VoiceWs {
             .get("mime_type")
             .and_then(Value::as_str)
             .unwrap_or("audio/webm");
+        let settings = values
+            .as_deref()
+            .map(WhisperSettings::from_values)
+            .unwrap_or(WhisperSettings {
+                model: "base",
+                use_gpu: true,
+            });
         let transcription = tokio::time::timeout_at(
             deadline.into(),
-            service.transcribe(TranscribeRequest {
-                audio: &bytes,
-                mime_type,
-                task: TranscriptionTask::Transcribe,
-                language: None,
-                prompt: None,
-                deadline,
-            }),
+            service.transcribe_configured(
+                TranscribeRequest {
+                    audio: &bytes,
+                    mime_type,
+                    task: TranscriptionTask::Transcribe,
+                    language: None,
+                    prompt: None,
+                    deadline,
+                },
+                settings,
+            ),
         )
         .await;
         let text = match transcription {
             Ok(Ok(result)) => result.text,
+            Ok(Err(VoiceError::Unavailable)) => {
+                let reason = service
+                    .stt_cache_permissions_reason()
+                    .await
+                    .unwrap_or(NATIVE_STT_UNAVAILABLE);
+                return send(
+                    connection,
+                    audio_status(target, request_id, "error", Some(reason)),
+                )
+                .await;
+            }
             Err(_) | Ok(Err(VoiceError::Transcription(SttError::Timeout))) => {
                 return send(
                     connection,
@@ -481,10 +540,10 @@ fn audio_status(
     frame
 }
 
-fn unavailable_reason(snapshot: &Map<String, Value>) -> &'static str {
-    if snapshot.get("enabled").and_then(Value::as_bool) == Some(false) {
+fn unavailable_reason(enabled: Option<bool>, stt_enabled: Option<bool>) -> &'static str {
+    if enabled == Some(false) {
         "Voice is not enabled. Turn on Voice features in Settings or run gobby install voice on the daemon host."
-    } else if snapshot.get("stt_enabled").and_then(Value::as_bool) == Some(false) {
+    } else if stt_enabled == Some(false) {
         "Speech-to-text is disabled in config."
     } else {
         "Speech-to-text requires the faster-whisper package. Run uv sync in the daemon checkout."

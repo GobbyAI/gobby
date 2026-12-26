@@ -41,6 +41,11 @@ mod zig_tar;
 
 pub use operator_account::operator_bootstrap_path;
 
+#[cfg(unix)]
+pub(crate) fn srt_runner_path(home: &std::path::Path) -> std::path::PathBuf {
+    verify::install_root(home).join("runner.mjs")
+}
+
 use crate::node_commands::Sandbox;
 #[cfg(unix)]
 use crate::node_commands::SandboxBackend;

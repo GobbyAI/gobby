@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -10,21 +11,27 @@ use axum::http::header::{CONTENT_TYPE, HeaderValue, LOCATION};
 use axum::http::{Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use gobby_core::admission::AgentClaims;
-use gobby_core::family::ConfigEpoch;
+use gobby_core::deployment::deployment_token;
+use gobby_core::family::{ConfigEpoch, Extensions};
 use gobby_core::grant::AiCapability;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
 use gobby_daemon::front_door::health::SERVED_BY_HEADER;
+use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription, TranscriptionTask};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::time::Instant;
 
 use super::{
     REFERENCE_TEXT, STATUS_MACHINE, STATUS_PATH, STATUS_PROJECT, StatusFixture, bound_status,
-    listen, status_grant, status_json, voice_http_fixture,
+    listen, status_grant, status_json, voice_http_fixture, voice_http_fixture_in,
+    voice_http_fixture_with_services,
 };
 
 const TRANSCRIBE: &str = "/api/voice/transcribe";
@@ -169,6 +176,49 @@ async fn scoped_status_reports_full_audio_capabilities() {
 }
 
 #[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn voice_status_reports_unsafe_whisper_cache_permissions() {
+    use std::fs::{self, DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let cache = home.join("models/whisper");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&cache)
+        .unwrap();
+    fs::set_permissions(&cache, Permissions::from_mode(0o755)).unwrap();
+
+    let engine = gobby_voice::stt::daemon_whisper_engine(&home, &[]).unwrap();
+    let config = active_config(json!({"voice.enabled": true, "voice.stt_enabled": true}));
+    let mut services = Extensions::new();
+    services.insert(Arc::<dyn SttEngine>::from(engine));
+    let mut fixture = voice_http_fixture_with_services(None, config, services, |state| state).await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let reply = fixture
+        .send(
+            Request::get(STATUS_PATH),
+            Body::empty(),
+            Some(&fixture.key),
+            Some(&grant),
+        )
+        .await;
+
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        status_json(reply).await["stt_reason"],
+        "Whisper cache folder permissions are unsafe. Restrict access to the daemon user."
+    );
+    assert_eq!(
+        fs::metadata(cache).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
 async fn transcribe_missing_file_matches_fastapi() {
     let mut fixture = voice_http_fixture(
         Some(bound_status()),
@@ -274,6 +324,234 @@ async fn bounded_upload_and_fastapi_envelopes() {
     assert!(matches!(calls.try_recv(), Err(TryRecvError::Empty)));
     assert_eq!(accepted.requests.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(refused.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn native_http_transcribes_with_the_context_engine() {
+    struct FixtureStt;
+
+    impl SttEngine for FixtureStt {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn transcribe<'a>(
+            &'a self,
+            request: TranscribeRequest<'a>,
+        ) -> BoxFut<'a, Result<Transcription, SttError>> {
+            Box::pin(async move {
+                assert_eq!(request.audio, b"fixture audio");
+                assert_eq!(request.language, Some("fr"));
+                assert_eq!(request.task, TranscriptionTask::Transcribe);
+                Ok(Transcription {
+                    text: "Fixture transcript.".into(),
+                    language: Some("fr".into()),
+                    segments: Vec::new(),
+                    task: request.task,
+                })
+            })
+        }
+    }
+
+    let mut services = Extensions::new();
+    services.insert(Arc::new(FixtureStt) as Arc<dyn SttEngine>);
+    let epoch = active_config(json!({"voice.enabled": true, "voice.stt_enabled": true}));
+    let fixture = voice_http_fixture_with_services(None, epoch, services, |state| state).await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let reply = submit_audio(
+        &fixture,
+        &grant,
+        Some(b"fixture audio"),
+        &[("provider", "whisper"), ("language", "fr")],
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let result = status_json(reply).await;
+    assert_eq!(result["text"], "Fixture transcript.");
+    assert_eq!(result["provider"], "whisper");
+    assert_eq!(result["model"], "base");
+
+    let epoch = active_config(json!({"voice.enabled": true, "voice.stt_enabled": true}));
+    let fixture = voice_http_fixture(None, epoch, |state| state).await;
+    let unavailable = submit_audio(
+        &fixture,
+        &grant,
+        Some(b"fixture audio"),
+        &[("provider", "whisper")],
+    )
+    .await;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn expired_local_transcription_never_reaches_remote_fallback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct StalledStt(AtomicBool);
+
+    impl SttEngine for StalledStt {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn transcribe<'a>(
+            &'a self,
+            request: TranscribeRequest<'a>,
+        ) -> BoxFut<'a, Result<Transcription, SttError>> {
+            Box::pin(async move {
+                if request.audio == b"stalled local fetch" {
+                    tokio::time::pause();
+                    tokio::time::sleep_until(request.deadline.into()).await;
+                    tokio::time::resume();
+                    self.0.store(true, Ordering::Relaxed);
+                }
+                Err(SttError::Unavailable)
+            })
+        }
+    }
+
+    let (seen, mut calls) = unbounded_channel();
+    let remote = listen(audio_provider_router(seen, StatusCode::OK)).await;
+    let config = active_config(json!({
+        "voice.enabled": true,
+        "voice.stt_enabled": true,
+        "voice.transcription_timeout_seconds": 1.0,
+        "voice.openai_compatible_audio": [audio_binding("fixture", remote.address, true)],
+    }));
+    let engine = Arc::new(StalledStt::default());
+    let mut services = Extensions::new();
+    services.insert(engine.clone() as Arc<dyn SttEngine>);
+    let fixture = voice_http_fixture_with_services(None, config, services, |state| state).await;
+    let grant = status_grant(AiCapability::Daemon {});
+
+    let available = transcribe(&fixture, &grant, Some(b"early local fetch failure")).await;
+    assert_eq!(available.status(), StatusCode::OK);
+    assert_eq!(calls.try_recv().unwrap().1, "/v1/audio/transcriptions");
+
+    let expired = transcribe(&fixture, &grant, Some(b"stalled local fetch")).await;
+    assert!(engine.0.load(Ordering::Relaxed));
+    assert_eq!(expired.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(matches!(calls.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn early_local_failure_expires_while_fallback_rechecks_the_epoch() {
+    struct UnavailableStt {
+        started: Arc<Notify>,
+        pool_held: Arc<Notify>,
+        deadline: UnboundedSender<Instant>,
+    }
+
+    impl SttEngine for UnavailableStt {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn transcribe<'a>(
+            &'a self,
+            request: TranscribeRequest<'a>,
+        ) -> BoxFut<'a, Result<Transcription, SttError>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.pool_held.notified().await;
+                let deadline = request.deadline.into();
+                assert!(Instant::now() < deadline);
+                self.deadline.send(deadline).unwrap();
+                Err(SttError::Unavailable)
+            })
+        }
+    }
+
+    let Some(database) = tokio::task::spawn_blocking(crate::fixture_database::ready_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-voice-fallback-deadline-test".into(),
+                acquire_timeout: Duration::from_secs(60),
+            },
+        )
+        .unwrap(),
+    );
+    let (seen, mut calls) = unbounded_channel();
+    let remote = listen(audio_provider_router(seen, StatusCode::OK)).await;
+    let config = active_config(json!({
+        "voice.enabled": true,
+        "voice.stt_enabled": true,
+        "voice.transcription_timeout_seconds": 30.0,
+        "voice.openai_compatible_audio": [audio_binding("fixture", remote.address, true)],
+    }));
+    let state = json!({
+        "desired_values": {},
+        "active_values": &*config.active_values,
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {},
+    });
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO config_active_state (deployment_token, revision, state)
+             VALUES ($1, $2, $3::text::jsonb)",
+            &[
+                &deployment_token(home.path()),
+                &config.revision,
+                &state.to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let started = Arc::new(Notify::new());
+    let pool_held = Arc::new(Notify::new());
+    let (deadline, mut returned_deadline) = unbounded_channel();
+    let mut services = Extensions::new();
+    services.insert(Arc::new(UnavailableStt {
+        started: Arc::clone(&started),
+        pool_held: Arc::clone(&pool_held),
+        deadline,
+    }) as Arc<dyn SttEngine>);
+    let fixture = voice_http_fixture_in(
+        home,
+        Some(Arc::clone(&pool)),
+        None,
+        config,
+        services,
+        |state| state,
+    )
+    .await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let request = transcribe(&fixture, &grant, Some(b"early local failure"));
+    let expire_during_epoch_read = async {
+        started.notified().await;
+        // Initial binding is done. Hold both slots until the local fallback budget expires.
+        let connections = tokio::try_join!(pool.get(), pool.get()).unwrap();
+        pool_held.notify_one();
+        let deadline = returned_deadline.recv().await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(deadline - Instant::now() + Duration::from_millis(1)).await;
+        tokio::time::resume();
+        drop(connections);
+    };
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(request, expire_during_epoch_read)
+    })
+    .await
+    .expect("the fallback fixture completes after releasing its pool slots");
+
+    assert_eq!(reply.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(matches!(calls.try_recv(), Err(TryRecvError::Empty)));
 }
 
 #[tokio::test]

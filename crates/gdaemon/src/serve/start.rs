@@ -357,8 +357,24 @@ where
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         #[cfg(unix)]
         crate::agent_spawn::production::Binding::install(&mut extensions, &path);
-        let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
-            .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
+        crate::agent_spawn_http::install(&mut extensions);
+        #[cfg(unix)]
+        let composer_release = if terminals.mode() == gobby_terminals::family::SupervisorMode::Owner {
+            let gate = crate::terminal_tools::target_gate::NativeTargetGate::new(
+                Arc::clone(&pool),
+                Arc::clone(&state.terminal_route),
+            );
+            gate.set_home(home.to_owned());
+            let release = gate.release_port();
+            extensions.insert_shared(gate);
+            Some(release)
+        } else {
+            (form == StartForm::Worker && runner == RunnerMode::Rust).then(|| {
+                crate::front_door::sessions::composer_worker(supervisor.worker_ops(), Arc::clone(&pool))
+            })
+        };
+        #[cfg(not(unix))]
+        let composer_release = None;
         if let Some(port) = composer_release.clone() {
             extensions.insert(port);
         }
@@ -571,6 +587,11 @@ where
             families,
             &bootstrap.front_door.routes,
         );
+        if bootstrap.front_door.routes.get("voice") == Some(&RouteBackend::Native)
+            && families.iter().any(|family| family.name() == "voice")
+        {
+            super::speech::install(&mut extensions, home)?;
+        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -736,6 +757,10 @@ where
             let _ = cron_owner.set(Arc::downgrade(&driver));
             supervisor = supervisor.with_recovery(driver);
         }
+        let speech = started
+            .as_ref()
+            .ok()
+            .and_then(|started| super::speech::SpeechTask::start(&started.ctx));
         stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
         let owner = Owner {
             state,
@@ -775,6 +800,9 @@ where
         let served = async {
             let tasks = tasks.into_iter().flatten().collect();
             let signalled = serve_owned(owner, doors, tasks, signal).await;
+            if let Some(speech) = speech {
+                speech.stop().await;
+            }
             hook_door::shutdown(hook_door).await;
             let signalled = signalled?;
             Ok(ServeExit::of(stop_control.as_ref(), signalled))

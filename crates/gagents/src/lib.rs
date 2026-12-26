@@ -15,6 +15,8 @@ pub mod blocked_run;
 pub mod capture;
 mod checkout_attribution;
 mod checkout_cleanup;
+#[cfg(unix)]
+mod checkout_clone;
 mod checkout_create;
 mod checkout_gate;
 mod checkout_git;

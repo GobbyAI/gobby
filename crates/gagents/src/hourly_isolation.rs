@@ -1,6 +1,8 @@
 //! Machine-scoped maintenance for worktree and clone registrations.
 
 mod reconciliation;
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::HashSet,
@@ -24,13 +26,17 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::{
-    deletion::{self, CLEANUP_TASK_CLOSED, Kind, Options, Outcome, RemovalIdentity, WriteError},
+    deletion::{
+        self, CLEANUP_TASK_CLOSED, Finalization, Kind, Outcome, RemovalIdentity, WriteError,
+    },
     effects::{LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects},
     runs::RunReadError,
 };
 
 const LOCAL_EXPIRY_LIMIT: i64 = 50;
 const REGISTRY_SCAN_LIMIT: i64 = 1_000;
+// Durable deleting checkout rows belong to startup recovery even after the path disappears.
+const MISSING_STATUS: &str = "AND w.status IS DISTINCT FROM 'deleting'";
 type ExpiryCursor = (DateTime<Utc>, Uuid);
 
 /// One operation in the hourly isolation pass, in worker order.
@@ -57,7 +63,6 @@ pub(crate) struct Candidate {
     source: Option<String>,
     pub(super) version: String,
     cleanup_after: Option<DateTime<Utc>>,
-    deleting: bool,
 }
 
 impl Candidate {
@@ -140,26 +145,6 @@ pub async fn run(
                     return Ok(count);
                 }
                 if provably_absent(Path::new(&candidate.path)).await {
-                    if candidate.deleting {
-                        match deletion::delete(
-                            ctx,
-                            candidate.kind,
-                            candidate.id,
-                            Some(candidate.project),
-                            None,
-                            Options::default(),
-                            LocalRemovalSurface::RecoverMissing,
-                        )
-                        .await
-                        {
-                            Ok(Outcome::Removed { .. }) => count += 1,
-                            Err(error) if FenceCapture::current_refused() => {
-                                return Err(error.into());
-                            }
-                            _ => (),
-                        }
-                        continue;
-                    }
                     match purge_missing(&**effects, &pool, &candidate).await {
                         Ok(removed) => count += u64::from(removed),
                         Err(WriteError(_, Some(kind))) if !FenceCapture::current_refused() => {
@@ -186,13 +171,13 @@ async fn candidates(
     let table = kind.table();
     let path = kind.path_column();
     let (predicate, order) = match selection {
-        Selection::Missing => (
-            String::new(),
-            match kind {
-                Kind::Worktree => "w.created_at DESC, w.id",
-                Kind::Clone => "(w.status='cleanup') DESC, w.created_at DESC, w.id",
-            },
-        ),
+        Selection::Missing => match kind {
+            Kind::Worktree => (MISSING_STATUS.to_owned(), "w.created_at DESC, w.id"),
+            Kind::Clone => (
+                MISSING_STATUS.to_owned(),
+                "(w.status='cleanup') DESC, w.created_at DESC, w.id",
+            ),
+        },
         Selection::LocalExpiry => (
             format!(
                 "AND w.status='merged' AND w.agent_session_id IS NULL
@@ -209,7 +194,7 @@ async fn candidates(
         .query(
             &format!(
                 "SELECT w.id, w.project_id, w.machine_id, w.{path}, pc.root_path, w.xmin::text,
-                        w.cleanup_after, w.status IS NOT DISTINCT FROM 'deleting'
+                        w.cleanup_after
                  FROM {table} w LEFT JOIN project_checkouts pc
                       ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
                  WHERE w.machine_id=$1 {predicate}
@@ -230,7 +215,6 @@ async fn candidates(
                 source: row.try_get(4)?,
                 version: row.try_get(5)?,
                 cleanup_after: row.try_get(6)?,
-                deleting: row.try_get(7)?,
             })
         })
         .collect()
@@ -369,7 +353,7 @@ async fn last_candidate_recheck(
     let path = candidate.kind.path_column();
     let expiry = match expected {
         Expected::Expired => "AND w.status='merged' AND w.cleanup_after < now()",
-        Expected::Missing => "AND w.status IS DISTINCT FROM 'deleting'",
+        Expected::Missing => MISSING_STATUS,
     };
     let eligible = tx
         .query_opt(
@@ -510,7 +494,13 @@ async fn purge_missing(
         if !missing_candidate_is_current(pool, tx, candidate).await? {
             return Ok(false);
         }
-        deletion::finalize_removed(tx, candidate.identity(), Some(&candidate.path)).await?;
+        deletion::finalize_removed(
+            tx,
+            candidate.identity(),
+            Some(&candidate.path),
+            Finalization::Hourly,
+        )
+        .await?;
         Ok(true)
     })
     .await

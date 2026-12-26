@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gobby_agents::effects::{LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove};
 use gobby_core::checkout_admission::removal::{
-    Receipt, ReceiptError, Reservation, legacy_worktree_removed,
+    Receipt, ReceiptError, ReceiptIntent, Reservation, legacy_worktree_removed,
 };
 use gobby_core::checkout_admission::{self, Key, Kind};
 use gobby_core::deployment::resolve_user_path;
@@ -21,7 +21,6 @@ pub(super) struct Guard {
     pool: Arc<Pool>,
     capture: FenceCapture,
     leaving_session: Option<Uuid>,
-    absent_only: bool,
 }
 
 impl Guard {
@@ -29,19 +28,29 @@ impl Guard {
         home: &std::path::Path,
         request: &LocalWorkspaceRemove,
         pool: Arc<Pool>,
-        capture: FenceCapture,
     ) -> Result<Option<Self>, LocalRemoveOutcome> {
-        let Some(reservation) = &request.admission else {
+        let Some(admission) = &request.admission else {
+            if request.surface == LocalRemovalSurface::Recovery {
+                return Err(refused(
+                    "Checkout recovery requires an admitted reservation",
+                    "checkout_reservation_changed",
+                ));
+            }
             return Ok(None);
         };
-        check_database(&pool, &capture, reservation, request.leaving_session)?;
+        let reservation = &admission.reservation;
+        let capture = &admission.authority;
+        check_database(&pool, capture, reservation, request.leaving_session).map_err(|_| {
+            refused(
+                "Checkout reservation could not be revalidated",
+                "checkout_reservation_changed",
+            )
+        })?;
         let receipt = match Receipt::load(home, reservation) {
             Ok(receipt) => receipt,
             Err(ReceiptError::Missing)
-                if matches!(
-                    request.surface,
-                    LocalRemovalSurface::Recovery | LocalRemovalSurface::RecoverMissing
-                ) && reservation.kind == Kind::Worktree
+                if request.surface == LocalRemovalSurface::Recovery
+                    && reservation.kind == Kind::Worktree
                     && request.branch_name.as_deref().is_some_and(|branch| {
                         legacy_worktree_removed(&reservation.path, &reservation.source, branch)
                             .unwrap_or(false)
@@ -61,6 +70,14 @@ impl Guard {
                 ));
             }
         };
+        if receipt.intent == ReceiptIntent::Unknown
+            || receipt.intent == ReceiptIntent::Abandon && reservation.kind != Kind::Worktree
+        {
+            return Err(refused(
+                "Checkout receipt does not prove the retirement intent",
+                "receipt_intent_unproven",
+            ));
+        }
         if capture
             .captured_epoch()
             .is_none_or(|epoch| epoch < receipt.epoch)
@@ -74,9 +91,8 @@ impl Guard {
             receipt,
             home: home.to_owned(),
             pool,
-            capture,
+            capture: capture.clone(),
             leaving_session: request.leaving_session,
-            absent_only: request.surface == LocalRemovalSurface::RecoverMissing,
         };
         let reservation = &guard.receipt.reservation;
         match reservation.path.symlink_metadata() {
@@ -97,12 +113,6 @@ impl Guard {
 
     fn check_tree(&self) -> Result<(), LocalRemoveOutcome> {
         let reservation = &self.receipt.reservation;
-        if self.absent_only {
-            return Err(refused(
-                "Checkout path is no longer absent",
-                "checkout_cleanup_changed",
-            ));
-        }
         if !self.receipt.witness.names_checkout(&reservation.path) {
             return Err(self.changed());
         }
@@ -138,20 +148,31 @@ impl Guard {
         }
     }
 
-    pub(super) fn delete_branch(&self) -> Result<(), LocalRemoveOutcome> {
+    pub(super) fn retains_branch(&self) -> bool {
+        self.receipt.intent == ReceiptIntent::Abandon
+    }
+
+    pub(super) fn expires_checkout(&self) -> bool {
+        self.receipt.intent == ReceiptIntent::Expire
+    }
+
+    pub(super) fn finish_worktree(&self) -> Result<(), LocalRemoveOutcome> {
         let reservation = &self.receipt.reservation;
-        self.receipt
-            .witness
-            .delete_branch(&reservation.path, &reservation.source, || {
+        let witness = &self.receipt.witness;
+        let result = if self.retains_branch() {
+            witness.check_retained_branch(&reservation.path, &reservation.source)
+        } else {
+            witness.delete_branch(&reservation.path, &reservation.source, || {
                 self.before_effect().is_ok()
             })
-            .map_err(|_| {
-                incomplete(
-                    "Checkout ref deletion could not be verified",
-                    "checkout_ref_changed",
-                    true,
-                )
-            })
+        };
+        result.map_err(|_| {
+            incomplete(
+                "Checkout branch disposition could not be verified",
+                "checkout_ref_changed",
+                true,
+            )
+        })
     }
 
     pub(super) fn before_effect(&self) -> Result<(), LocalRemoveOutcome> {

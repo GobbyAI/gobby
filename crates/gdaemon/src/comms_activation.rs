@@ -1,9 +1,12 @@
 //! Dormant daemon composition for the native communications owner.
 
 pub mod attachment_delivery;
+mod channel_credentials;
+pub mod channel_owner;
 mod inbound_store;
 pub mod ingress;
 mod native_actions;
+pub mod operator_directory;
 mod operator_io;
 pub mod outbound;
 pub mod providers;
@@ -206,14 +209,17 @@ impl CommsActivation {
         );
         let answers = match inputs.actions {
             CommsActions::Supplied(actions) => Answers::Supplied(actions),
-            CommsActions::Native(wakes) => Answers::native(NativeActions::new(
-                Arc::clone(&inputs.pool),
-                inputs.machine_id,
-                view.clone(),
+            CommsActions::Native(wakes) => Answers::native(
+                NativeActions::new(
+                    Arc::clone(&inputs.pool),
+                    inputs.machine_id,
+                    view.clone(),
+                    Arc::clone(&telegram),
+                    operator.clone(),
+                    wakes,
+                ),
                 Arc::clone(&telegram),
-                operator.clone(),
-                wakes,
-            )),
+            ),
         };
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
@@ -334,6 +340,13 @@ impl CommsActivation {
     /// The question port that GREEN 5293 binds to the native owner.
     pub fn question_comms(&self) -> Option<&dyn gobby_comms::telegram_questions::QuestionComms> {
         Some(self.telegram.as_ref())
+    }
+
+    /// The controller that asks a terminal session's questions; `None` for supplied actions.
+    pub fn telegram_questions(
+        &self,
+    ) -> Option<Arc<gobby_comms::telegram_questions::TelegramQuestionController>> {
+        self.store.questions()
     }
 
     /// The decision port that GREEN 5293 binds to the native owner.

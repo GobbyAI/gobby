@@ -18,7 +18,7 @@ use gobby_agents::effects::{
 };
 use gobby_core::{
     git_child::{GitExit, GitOutput, run_git_for_local_removal},
-    postgres_pool::{FenceCapture, Pool},
+    postgres_pool::Pool,
     route_family::BoxFut,
 };
 use serde_json::json;
@@ -37,6 +37,25 @@ mod adoption;
 mod expiry_safety;
 #[cfg(unix)]
 mod retirement;
+
+#[cfg(all(test, unix))]
+pub(crate) fn retire_worktree_at_branch_step(
+    home: &Path,
+    request: &LocalWorkspaceRemove,
+    pool: Arc<Pool>,
+    after_admission: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<LocalRemoveOutcome> {
+    let _lock = RemovalLock::acquire(&request.path)?
+        .ok_or_else(|| anyhow::anyhow!("fixture checkout removal lock was busy"))?;
+    let guard = retirement::Guard::begin(home, request, pool)
+        .map_err(|outcome| anyhow::anyhow!("fixture admission: {outcome:?}"))?
+        .ok_or_else(|| anyhow::anyhow!("fixture requires a retirement receipt"))?;
+    after_admission()?;
+    Ok(match guard.finish_worktree() {
+        Ok(()) => LocalRemoveOutcome::Removed,
+        Err(outcome) => outcome,
+    })
+}
 
 #[path = "agent_effects/cargo_target.rs"]
 pub(crate) mod cargo_target;
@@ -171,27 +190,24 @@ impl MachineEffects for AgentEffects {
     ) -> BoxFut<'_, LocalRemoveOutcome> {
         let home = self.home.clone();
         let pool = Arc::clone(&self.pool);
-        Box::pin(run_local_removal(
-            home,
-            request,
-            Arc::clone(&pool),
-            move |home| cargo_target::build_root(home, &pool),
-        ))
+        Box::pin(run_local_removal(home, request, pool, |home, pool| {
+            cargo_target::build_root(home, pool)
+        }))
     }
 
     fn prepare_local_workspace_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
         let home = self.home.clone();
         let configuration_home = home.clone();
         let pool = Arc::clone(&self.pool);
-        let effect_pool = Arc::clone(&pool);
         Box::pin(async move {
+            let configuration_pool = Arc::clone(&pool);
             let build_root = tokio::task::spawn_blocking(move || {
-                cargo_target::build_root(&configuration_home, &pool)
+                cargo_target::build_root(&configuration_home, &configuration_pool)
             })
             .await
             .unwrap_or_else(|error| Err(error.into()));
             let remove: PreparedLocalRemoval = Box::new(move |request| {
-                Box::pin(run_local_removal(home, request, effect_pool, move |_| {
+                Box::pin(run_local_removal(home, request, pool, move |_, _| {
                     build_root
                 }))
             });
@@ -271,10 +287,9 @@ async fn run_local_removal(
     home: PathBuf,
     request: LocalWorkspaceRemove,
     pool: Arc<Pool>,
-    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf> + Send + 'static,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf> + Send + 'static,
 ) -> LocalRemoveOutcome {
-    let capture = pool.effective_capture();
-    tokio::task::spawn_blocking(move || remove_local(&home, &request, pool, capture, build_root))
+    tokio::task::spawn_blocking(move || remove_local(&home, &request, pool, build_root))
         .await
         .unwrap_or_else(|_| {
             incomplete(
@@ -289,13 +304,12 @@ fn remove_local(
     home: &Path,
     request: &LocalWorkspaceRemove,
     pool: Arc<Pool>,
-    capture: FenceCapture,
-    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
     if request.surface == LocalRemovalSurface::MissingRegistry {
         return match request.path.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                cleanup_targets(home, request, build_root)
+                cleanup_targets(home, request, &pool, build_root)
             }
             _ => refused(
                 "Checkout path is no longer absent",
@@ -352,15 +366,21 @@ fn remove_local(
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
     #[cfg(unix)]
-    let guard = match retirement::Guard::begin(home, request, pool, capture) {
+    let guard = match retirement::Guard::begin(home, request, Arc::clone(&pool)) {
         Ok(guard) => guard,
         Err(outcome) => return outcome,
     };
-    #[cfg(not(unix))]
-    let _ = (pool, capture);
     let hourly = request.surface == LocalRemovalSurface::HourlyExpiry;
-    let deadline = hourly.then(|| Instant::now() + Duration::from_secs(60));
+    #[cfg(unix)]
+    let expiry = hourly
+        || guard
+            .as_ref()
+            .is_some_and(retirement::Guard::expires_checkout);
+    #[cfg(not(unix))]
+    let expiry = hourly;
+    let deadline = expiry.then(|| Instant::now() + Duration::from_secs(60));
     if let Some(deadline) = deadline
+        && (hourly || request.path.exists())
         && !expiry_safety::all_work_merged(request, deadline)
     {
         return refused(
@@ -389,19 +409,24 @@ fn remove_local(
     }
     #[cfg(unix)]
     if let Some(guard) = &guard
-        && let Err(outcome) = guard.before_target_cleanup()
+        && guard.before_target_cleanup().is_err()
     {
-        return outcome;
+        return incomplete(
+            "Checkout was removed before target cleanup could be verified",
+            "worktree_removal_incomplete",
+            true,
+        );
     }
-    cleanup_targets(home, request, build_root)
+    cleanup_targets(home, request, &pool, build_root)
 }
 
 fn cleanup_targets(
     home: &Path,
     request: &LocalWorkspaceRemove,
-    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+    pool: &Pool,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
-    let cleanup_error = match build_root(home) {
+    let cleanup_error = match build_root(home, pool) {
         Ok(build_root) => cargo_target::cleanup_checkout_cargo_target_dir(
             &build_root,
             &request.path,
@@ -466,6 +491,15 @@ fn remove_worktree(
 ) -> LocalRemoveOutcome {
     #[cfg(unix)]
     let deadline = deadline.or_else(|| guard.map(|_| Instant::now() + Duration::from_secs(60)));
+    #[cfg(unix)]
+    let retains_branch = guard.is_some_and(retirement::Guard::retains_branch);
+    #[cfg(not(unix))]
+    let retains_branch = false;
+    #[cfg(unix)]
+    let recover_partial_tree = request.surface == LocalRemovalSurface::Recovery
+        && guard.is_some_and(|guard| !guard.retains_branch() && !guard.expires_checkout());
+    #[cfg(not(unix))]
+    let recover_partial_tree = false;
     let git = |root: &Path, args: &[&str]| worktree_git(root, args, deadline);
     let git_ok = |root: &Path, args: &[&str]| {
         git(root, args).is_some_and(|output| output.status == GitExit::Code(0))
@@ -561,7 +595,10 @@ fn remove_worktree(
     let branch_status =
         git(source, &["show-ref", "--verify", "--quiet", &branch_ref]).map(|output| output.status);
     if branch_status != Some(GitExit::Code(0)) {
-        return if exists || (deadline.is_some() && branch_status != Some(GitExit::Code(1))) {
+        return if retains_branch
+            || exists
+            || (deadline.is_some() && branch_status != Some(GitExit::Code(1)))
+        {
             refused("Recorded branch not found", "worktree_branch_mismatch")
         } else {
             LocalRemoveOutcome::Removed
@@ -670,15 +707,13 @@ fn remove_worktree(
             if detached_head.is_some() {
                 return dirty(request.mode);
             }
-            if request.surface == LocalRemovalSurface::Recovery
-                && (entry.starts_with(" D ") || entry.starts_with("D  "))
-            {
+            if recover_partial_tree && (entry.starts_with(" D ") || entry.starts_with("D  ")) {
                 force_tree = true;
                 continue;
             }
 
             #[cfg(unix)]
-            if request.surface == LocalRemovalSurface::Recovery
+            if recover_partial_tree
                 && let Some(path) = entry.strip_prefix("?? ")
                 && crate::tree_adoption::generated_status_path(
                     true,
@@ -730,7 +765,7 @@ fn remove_worktree(
     }
     #[cfg(unix)]
     if let Some(guard) = guard {
-        return match guard.delete_branch() {
+        return match guard.finish_worktree() {
             Ok(()) => LocalRemoveOutcome::Removed,
             Err(outcome) => outcome,
         };

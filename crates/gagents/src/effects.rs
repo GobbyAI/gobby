@@ -16,6 +16,8 @@
 use std::path::{Path, PathBuf};
 
 use gobby_core::route_family::BoxFut;
+#[cfg(unix)]
+use gobby_core::{checkout_admission::removal::Reservation, postgres_pool::FenceCapture};
 use uuid::Uuid;
 
 /// The kind of workspace a merge or removal addresses.
@@ -82,8 +84,6 @@ pub enum LocalRemovalSurface {
     Http,
     /// The start-time recovery pass.
     Recovery,
-    /// Retry a reservation from the missing registry sweep without removing a tree.
-    RecoverMissing,
     /// Unattended expiry, which requires proof that all local work is merged.
     HourlyExpiry,
     /// Remove derived build targets for an already absent checkout.
@@ -91,7 +91,7 @@ pub enum LocalRemovalSurface {
 }
 
 /// A removal of a checkout this machine owns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LocalWorkspaceRemove {
     /// The project the checkout belongs to.
     pub project_id: Uuid,
@@ -117,7 +117,25 @@ pub struct LocalWorkspaceRemove {
     pub leaving_session: Option<Uuid>,
     /// Exact reservation to revalidate in the local effect runner.
     #[cfg(unix)]
-    pub admission: Option<gobby_core::checkout_admission::removal::Reservation>,
+    pub admission: Option<LocalRemovalAdmission>,
+}
+
+/// The committed checkout reservation and the lease that authorized the effect.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct LocalRemovalAdmission {
+    pub reservation: Reservation,
+    pub authority: FenceCapture,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for LocalRemovalAdmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalRemovalAdmission")
+            .field("reservation", &self.reservation)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The result of a local removal.

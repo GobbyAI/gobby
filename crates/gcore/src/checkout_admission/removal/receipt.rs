@@ -32,7 +32,21 @@ pub struct Reservation {
 pub struct Receipt {
     pub reservation: Reservation,
     pub epoch: i64,
+    #[serde(default)]
+    pub intent: ReceiptIntent,
     pub witness: Witness,
+}
+
+/// The durable disposition authorized when the checkout was reserved.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptIntent {
+    Delete,
+    Expire,
+    Abandon,
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]

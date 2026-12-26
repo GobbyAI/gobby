@@ -999,7 +999,7 @@ async fn missing_cleanup_continues_after_a_database_error_for_one_row() -> Resul
 
 #[cfg(unix)]
 #[tokio::test]
-async fn missing_cleanup_retries_failed_finalization_after_git_removal() -> Result<()> {
+async fn startup_retries_failed_finalization_after_git_removal() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
     let checkout = fixture.checkout(Kind::Worktree, "finalization-retry")?;
@@ -1029,6 +1029,9 @@ async fn missing_cleanup_retries_failed_finalization_after_git_removal() -> Resu
     })
     .await??;
     fixture.run(MISSING_RECORDS).await?;
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
+    assert_eq!(report.completed, 1, "{report:?}");
     assert!(fixture.rows(Kind::Worktree).await?.is_empty());
     Ok(())
 }
@@ -1096,7 +1099,7 @@ async fn interrupted_local_removal_finishes_only_the_missing_checkout_record() -
         .get()
         .await?
         .execute(
-            "UPDATE worktrees SET status = CASE WHEN id = $1 THEN 'deleting' ELSE 'active' END
+            "UPDATE worktrees SET status = CASE WHEN id = $1 THEN 'merged' ELSE 'active' END
          WHERE id IN ($1, $2)",
             &[&removed_id, &current_id],
         )
@@ -1105,9 +1108,12 @@ async fn interrupted_local_removal_finishes_only_the_missing_checkout_record() -
     fixture.run(MISSING_RECORDS).await?;
     assert_eq!(
         fixture.rows(Kind::Worktree).await?,
-        BTreeSet::from([removed_id, current_id])
+        BTreeSet::from([current_id])
     );
-    git(&fixture.source, &["branch", "-d", "interrupted"])?;
+    git(
+        &fixture.source,
+        &["show-ref", "--verify", "refs/heads/interrupted"],
+    )?;
 
     for _ in 0..2 {
         for step in STEPS {
@@ -1120,6 +1126,199 @@ async fn interrupted_local_removal_finishes_only_the_missing_checkout_record() -
             BTreeSet::from([current_id])
         );
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_sweep_leaves_absent_deleting_worktree_for_recovery() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gobby_agents::hourly_isolation::{Step, run};
+    use gobby_agents::recovery::recover_deleting;
+    use gobby_core::checkout_admission::{
+        Kind as CheckoutKind,
+        removal::{Receipt, ReceiptIntent, Reservation, Witness},
+    };
+
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let branch = "reserved-recovery";
+    let checkout = fixture.checkout(Kind::Worktree, branch)?;
+    let id = fixture
+        .register_expired(Kind::Worktree, branch, &checkout)
+        .await?;
+    let witness = Witness::observe(
+        CheckoutKind::Worktree,
+        &checkout,
+        &fixture.source,
+        Some(branch),
+        Some("main"),
+    )?;
+    git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
+    let target = fixture
+        .home
+        .join("cache/sandbox/cargo-target")
+        .join(crate::nodes::agents::sandbox::checkout_component(&checkout));
+    fs::create_dir_all(&target)?;
+    fs::write(target.join("keep"), b"reserved")?;
+
+    let conn = fixture.pool.get().await?;
+    let task = Uuid::new_v4();
+    let moved_task = Uuid::new_v4();
+    let base_commit = "0123456789abcdef0123456789abcdef01234567";
+    conn.execute(
+        "INSERT INTO tasks (id, project_id, title, validation_criteria, closed_at, closed_reason)
+         VALUES ($1, $3, 'fixture task', 'fixture criterion', now(), 'done'),
+                ($2, $3, 'moved task', 'fixture criterion', now(), 'done')",
+        &[&task, &moved_task, &fixture.project],
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, base_commit_sha)
+         VALUES ($1, $3, $4, $5), ($2, $3, $4, $5)",
+        &[&task, &moved_task, &id, &path(&checkout)?, &base_commit],
+    )
+    .await?;
+    let version: String = conn
+        .query_one(
+            "UPDATE worktrees SET status='deleting' WHERE id=$1 RETURNING xmin::text",
+            &[&id],
+        )
+        .await?
+        .get(0);
+    Receipt {
+        reservation: Reservation {
+            machine: fixture.machine,
+            project: fixture.project,
+            row: id,
+            version: version.clone(),
+            kind: CheckoutKind::Worktree,
+            path: checkout.clone(),
+            source: fixture.source.clone(),
+        },
+        epoch: fixture
+            .pool
+            .effective_capture()
+            .captured_epoch()
+            .context("fixture lease")?,
+        intent: ReceiptIntent::Expire,
+        witness,
+    }
+    .save(&fixture.home)?;
+    let candidates = AtomicUsize::new(0);
+    let removed = run(&fixture.family, Step::MissingRecords, || {
+        candidates.fetch_add(1, Ordering::Relaxed);
+        false
+    })
+    .await?;
+    assert_eq!(
+        candidates.load(Ordering::Relaxed),
+        0,
+        "recovery owns the row"
+    );
+    assert_eq!(removed, 0);
+    let row = conn
+        .query_one(
+            "SELECT status, xmin::text FROM worktrees WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+    assert_eq!(row.get::<_, String>(0), "deleting");
+    assert_eq!(row.get::<_, String>(1), version);
+    let artifact = conn
+        .query_one(
+            "SELECT worktree_id, worktree_path, base_commit_sha FROM task_artifacts WHERE task_id=$1",
+            &[&task],
+        )
+        .await?;
+    assert_eq!(artifact.get::<_, Uuid>(0), id);
+    assert_eq!(artifact.get::<_, String>(1), path(&checkout)?);
+    assert_eq!(artifact.get::<_, &str>(2), base_commit);
+    let epoch: i64 = conn
+        .query_one(
+            "SELECT fencing_epoch FROM deployment_runtime WHERE deployment_token=$1",
+            &[&DEPLOYMENT],
+        )
+        .await?
+        .get(0);
+    assert_eq!(epoch, 1);
+    assert!(target.join("keep").is_file());
+    git(
+        &fixture.source,
+        &["show-ref", "--verify", "refs/heads/reserved-recovery"],
+    )?;
+    let replacement_branch = "replacement-for-moved-task";
+    let replacement = fixture.checkout(Kind::Worktree, replacement_branch)?;
+    let replacement_id = fixture
+        .register_expired(Kind::Worktree, replacement_branch, &replacement)
+        .await?;
+    let replacement_base = "123456789abcdef0123456789abcdef012345678";
+    conn.execute(
+        "UPDATE task_artifacts SET worktree_id=$2, worktree_path=$3, base_commit_sha=$4 WHERE task_id=$1",
+        &[&moved_task, &replacement_id, &path(&replacement)?, &replacement_base],
+    )
+    .await?;
+    drop(conn);
+
+    let recovery = recover_deleting(&fixture.family).await;
+    assert_eq!(recovery.completed, 1, "{recovery:?}");
+    assert_eq!(
+        fixture.rows(Kind::Worktree).await?,
+        BTreeSet::from([replacement_id])
+    );
+    assert!(!target.exists());
+    let conn = fixture.pool.get().await?;
+    let retired = conn.query_one(
+        "SELECT worktree_id, worktree_path, base_commit_sha FROM task_artifacts WHERE task_id=$1",
+        &[&task],
+    ).await?;
+    assert_eq!(retired.get::<_, Option<Uuid>>(0), None);
+    assert_eq!(retired.get::<_, Option<&str>>(1), None);
+    assert_eq!(retired.get::<_, Option<&str>>(2), None);
+    let moved = conn.query_one(
+        "SELECT worktree_id, worktree_path, base_commit_sha FROM task_artifacts WHERE task_id=$1",
+        &[&moved_task],
+    ).await?;
+    assert_eq!(moved.get::<_, Uuid>(0), replacement_id);
+    assert_eq!(moved.get::<_, &str>(1), path(&replacement)?);
+    assert_eq!(moved.get::<_, &str>(2), replacement_base);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_sweep_leaves_worktree_reserved_after_selection() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gobby_agents::hourly_isolation::{Step, run};
+
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let branch = "late-recovery";
+    let checkout = fixture.checkout(Kind::Worktree, branch)?;
+    let id = fixture
+        .register_expired(Kind::Worktree, branch, &checkout)
+        .await?;
+    git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
+    let selected = AtomicUsize::new(0);
+    let removed = run(&fixture.family, Step::MissingRecords, || {
+        selected.fetch_add(1, Ordering::Relaxed);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let conn = fixture.pool.get().await?;
+                conn.execute("UPDATE worktrees SET status='deleting' WHERE id=$1", &[&id])
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            })
+        })
+        .expect("reserve selected worktree for recovery");
+        false
+    })
+    .await?;
+    assert_eq!(selected.load(Ordering::Relaxed), 1);
+    assert_eq!(removed, 0);
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
     Ok(())
 }
 
@@ -1300,6 +1499,7 @@ async fn reconciliation_refuses_a_checkout_removed_after_inspection() -> Result<
 enum LateGuard {
     RunningAgent,
     ClaimedTask,
+    StopHold,
     UnreadableStopHold,
     LeaseLost,
 }
@@ -1387,22 +1587,32 @@ async fn expiry_keeps_files_after_the_candidate_list(change: LateGuard) -> Resul
                 )
                 .await?;
         }
-        LateGuard::RunningAgent | LateGuard::UnreadableStopHold => {
-            let (session_status, run_status, marker) = if matches!(change, LateGuard::RunningAgent)
-            {
-                ("active", "running", "{}")
-            } else {
-                ("expired", "error", "{\"remote_stop\":[]}")
+        LateGuard::RunningAgent | LateGuard::StopHold | LateGuard::UnreadableStopHold => {
+            let run = Uuid::new_v4();
+            let (session_status, run_status, marker) = match change {
+                LateGuard::RunningAgent => ("active", "running", json!({})),
+                LateGuard::StopHold => (
+                    "expired",
+                    "error",
+                    json!({"remote_stop": {
+                        "run_id": run,
+                        "machine_id": fixture.machine,
+                        "terminal_id": Uuid::new_v4(),
+                        "attempt_generation": 1,
+                        "workspace_held": true,
+                        "expected_host_epoch": null,
+                    }}),
+                ),
+                _ => ("expired", "error", json!({"remote_stop": []})),
             };
             let session = fixture
                 .session_in(fixture.machine, &protected, session_status, 1)
                 .await?;
-            let run = Uuid::new_v4();
             barrier.execute(
                 "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
                                          provider, prompt, status, worktree_id, resume_metadata_json)
                  VALUES ($1, $2, $3, $3, 'codex', 'fixture', $4, $5, $6::text::jsonb)",
-                &[&run, &fixture.machine, &session, &run_status, &protected_id, &marker],
+                &[&run, &fixture.machine, &session, &run_status, &protected_id, &marker.to_string()],
             ).await?;
         }
     }
@@ -1436,6 +1646,12 @@ async fn a_run_started_after_candidate_listing_keeps_its_checkout() -> Result<()
 #[tokio::test]
 async fn a_task_claimed_after_candidate_listing_keeps_its_checkout() -> Result<()> {
     assert!(expiry_keeps_files_after_the_candidate_list(LateGuard::ClaimedTask).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_workspace_hold_after_candidate_listing_keeps_its_checkout() -> Result<()> {
+    assert!(expiry_keeps_files_after_the_candidate_list(LateGuard::StopHold).await?);
     Ok(())
 }
 

@@ -30,7 +30,7 @@ use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::mutate::StatusSink;
-use gobby_voice::stt::{SttEngine, TranscribeRequest, TranscriptionTask, whisper_engine};
+use gobby_voice::stt::{SttEngine, TranscribeRequest, TranscriptionTask, WhisperSettings};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
@@ -41,10 +41,13 @@ use super::outbound::{NativeSend, Outgoing};
 use super::telegram::binding_result;
 use super::{NativeCommsInputs, RuntimeView};
 
+mod menu;
 mod mirror_read;
 mod settled;
 mod store;
+pub(super) use menu::{is_agent_command, is_agent_menu};
 use settled::Settled;
+pub(super) use settled::is_question_press;
 use store::{OperatorStore, ProjectSessions};
 
 /// Builds a Telegram adapter with the writer owned by this composition.
@@ -76,17 +79,10 @@ impl NativeOperator {
         view: Arc<RuntimeView>,
         sender: NativeSend,
         operator: OperatorIoInputs,
-        home: &Path,
+        _home: &Path,
         config: &watch::Receiver<ConfigEpoch>,
     ) -> (Arc<Self>, Option<Arc<dyn Transcriber>>) {
-        let engine = operator.stt_engine.or_else(|| {
-            if !stt_enabled(&config.borrow()) {
-                return None;
-            }
-            let path = std::env::var_os("PATH")?;
-            let search = std::env::split_paths(&path).collect::<Vec<_>>();
-            whisper_engine(home, &search).ok().map(Arc::from)
-        });
+        let engine = operator.stt_engine;
         let store = Arc::new(OperatorStore {
             pool: inputs.pool.clone(),
             machine: inputs.machine_id,
@@ -409,17 +405,17 @@ impl OperatorIo for NativeOperator {
     }
 }
 
-fn stt_enabled(epoch: &ConfigEpoch) -> bool {
+fn stt_enabled(values: &Map<String, Value>) -> bool {
     ["voice.enabled", "voice.stt_enabled"]
         .iter()
-        .all(|key| epoch.active_values.get(*key).and_then(Value::as_bool) == Some(true))
+        .all(|key| values.get(*key).and_then(Value::as_bool) == Some(true))
 }
 
 struct LocalSpeech(Arc<dyn SttEngine>, watch::Receiver<ConfigEpoch>);
 
 impl Transcriber for LocalSpeech {
     fn available(&self) -> bool {
-        stt_enabled(&self.1.borrow()) && self.0.is_available()
+        stt_enabled(&self.1.borrow().active_values) && self.0.is_available()
     }
 
     fn transcribe<'a>(
@@ -429,15 +425,22 @@ impl Transcriber for LocalSpeech {
         deadline: Instant,
     ) -> BoxFut<'a, Result<String, TranscribeError>> {
         Box::pin(async move {
+            let values = Arc::clone(&self.1.borrow().active_values);
+            if !stt_enabled(&values) {
+                return Err(TranscribeError);
+            }
             self.0
-                .transcribe(TranscribeRequest {
-                    audio,
-                    mime_type,
-                    deadline: deadline.into_std(),
-                    task: TranscriptionTask::Transcribe,
-                    language: None,
-                    prompt: None,
-                })
+                .transcribe_configured(
+                    TranscribeRequest {
+                        audio,
+                        mime_type,
+                        deadline: deadline.into_std(),
+                        task: TranscriptionTask::Transcribe,
+                        language: None,
+                        prompt: None,
+                    },
+                    WhisperSettings::from_values(&values),
+                )
                 .await
                 .map(|result| result.text)
                 .map_err(|_| TranscribeError)
@@ -576,13 +579,6 @@ fn decision_sender_allowed(channel: &ChannelConfig, candidate: &CallbackCandidat
     evaluate_group_message(&channel.config_json, &message).authorized
 }
 
-pub(super) fn is_agent_menu(channel: &ChannelConfig, row: &CommsMessage) -> bool {
-    channel.channel_type == "telegram"
-        && operator_project(channel).is_some()
-        && row.content_type == "callback"
-        && row.metadata_json["callback_action"] == "agent_target"
-}
-
 fn source_matches(row: &CommsMessage, channel: Uuid, chat: &str, message: &str) -> bool {
     row.channel_id == channel
         && row.direction == Direction::Outbound
@@ -592,136 +588,6 @@ fn source_matches(row: &CommsMessage, channel: Uuid, chat: &str, message: &str) 
 
 fn value_uuid(value: &Value) -> Option<Uuid> {
     value.as_str()?.parse().ok()
-}
-
-impl NativeOperator {
-    pub(super) async fn agent_menu(
-        &self,
-        channel: &ChannelConfig,
-        row: &CommsMessage,
-        commit: bool,
-    ) -> Result<bool, SinkError> {
-        // A commit keeps the selection its settle admitted; it never selects by id again.
-        let selected = if commit {
-            self.settled.take(row.id)
-        } else {
-            self.store.select(channel.id)
-        };
-        let Some(selected) = selected.filter(|entry| {
-            entry.config.name == channel.name && channel.channel_type == "telegram"
-        }) else {
-            return Ok(false);
-        };
-        let Some((project, chat)) = operator_scope(channel) else {
-            return Ok(false);
-        };
-        let chat = chat.as_str();
-        let metadata = &row.metadata_json;
-        if metadata["chat_id"].as_str() != Some(chat)
-            || metadata["user_id"].as_str() != Some(chat)
-            || metadata["conversation_type"] != "private"
-            || row.platform_thread_id.is_some()
-            || metadata["callback_status"] != "ok"
-            || value_uuid(&metadata["callback_project_id"]) != Some(project)
-        {
-            return Ok(false);
-        }
-        let Some(source) = value_uuid(&metadata["callback_source_id"]) else {
-            return Ok(false);
-        };
-        let source = gobby_comms::store::get_message(&self.store.pool, source).await?;
-        if !source.is_some_and(|source| {
-            let known_id = metadata["callback_source_message_id"]
-                .as_str()
-                .unwrap_or_default();
-            source_matches(&source, channel.id, chat, known_id)
-                && source.metadata_json["callback_action"] == "agent_target"
-                && value_uuid(&source.metadata_json["agent_channel_id"]) == Some(channel.id)
-        }) {
-            return self
-                .menu_refusal(&selected, chat, "This agent menu is invalid.")
-                .await;
-        }
-        let choice = serde_json::from_str::<Value>(&row.content).unwrap_or(Value::Null);
-        let target = value_uuid(&choice["session_id"]).filter(|_| {
-            choice["op"] == "set" && value_uuid(&choice["channel_id"]) == Some(channel.id)
-        });
-        let Some(target) = target else {
-            return self
-                .menu_refusal(&selected, chat, "This agent choice is invalid.")
-                .await;
-        };
-        let scope = ProjectSessions {
-            store: &self.store,
-            project,
-        };
-        let Some(session) = scope.session(target).await? else {
-            return self
-                .menu_refusal(&selected, chat, "This agent is no longer running.")
-                .await;
-        };
-        if !scope.eligible(&session, false).await? {
-            return self
-                .menu_refusal(&selected, chat, "This agent is no longer running.")
-                .await;
-        }
-        if !commit {
-            self.settled.keep(row.id, selected);
-            return Ok(true);
-        }
-        if !self.current(&selected) {
-            return Ok(false);
-        }
-        let conversation = format!("dm:{chat}");
-        let switch =
-            self.bindings
-                .switch_conversation(&channel.name, channel.id, &conversation, target);
-        if store::ADMITTED
-            .scope(selected.clone(), switch)
-            .await
-            .is_err()
-        {
-            return self
-                .menu_refusal(&selected, chat, "This agent choice could not be saved.")
-                .await;
-        }
-        Ok(true)
-    }
-
-    /// Drops whatever the press `row` settled under; its inbound batch has ended.
-    pub(super) fn release_press(&self, row: Uuid) {
-        drop(self.settled.take(row));
-    }
-
-    fn current(&self, selected: &ActiveChannel) -> bool {
-        self.store
-            .view
-            .active_channel(&selected.config.name)
-            .is_some_and(|active| {
-                active.config.id == selected.config.id
-                    && Arc::ptr_eq(&active.adapter, &selected.adapter)
-            })
-    }
-
-    async fn menu_refusal(
-        &self,
-        selected: &ActiveChannel,
-        chat: &str,
-        reason: &str,
-    ) -> Result<bool, SinkError> {
-        if self.current(selected) {
-            let metadata = Map::from_iter([("platform_destination".into(), json!(chat))]);
-            let outgoing = Outgoing::text(reason, None, metadata, None);
-            // A refused adapter call left a failed row and a log line, and the press stays
-            // refused. A refusal that was not recorded fails the press.
-            self.store
-                .sender
-                .deliver(selected.clone(), outgoing)
-                .await
-                .map_err(|_| "the menu refusal was not sent")?;
-        }
-        Ok(false)
-    }
 }
 
 /// Operations reached through the composed native owner.

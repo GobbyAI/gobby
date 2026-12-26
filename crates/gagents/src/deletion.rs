@@ -1,11 +1,18 @@
 //! Shared checkout deletion transaction for HTTP, MCP, and recovery.
 
+mod finalize;
+
 use crate::checkout_gate::Principal;
+#[cfg(unix)]
+use crate::effects::LocalRemovalAdmission;
 use crate::effects::{
     LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove,
     MachineEffects, WorkspaceMode, WorkspaceRemove,
 };
 use crate::hourly_isolation::{self, Candidate};
+pub(crate) use finalize::{Finalization, RemovalIdentity, finalize_removed};
+#[cfg(unix)]
+use gobby_core::checkout_admission::removal::{ReceiptIntent, Reservation as CheckoutReservation};
 use gobby_core::{
     admission::Caller,
     checkout_admission,
@@ -13,7 +20,7 @@ use gobby_core::{
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     machine::read_machine_id_from_home,
-    postgres_pool::{Pool, Transaction, TransactionError},
+    postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
     project_metadata,
 };
 use serde_json::{Value, json};
@@ -87,7 +94,6 @@ pub(crate) enum Cleanup<'a> {
     StaleWorktree(&'a str),
     ExpiredWorktree(&'a str),
     StaleClone(&'a str),
-    Hourly(&'a Candidate),
 }
 
 impl Cleanup<'_> {
@@ -96,7 +102,6 @@ impl Cleanup<'_> {
             Self::StaleWorktree(version) => ("abandoned", version),
             Self::ExpiredWorktree(version) => ("merged", version),
             Self::StaleClone(version) => ("stale", version),
-            Self::Hourly(candidate) => ("merged", candidate.version.as_str()),
         };
         status == expected && version == selected
     }
@@ -161,9 +166,35 @@ pub(crate) async fn delete(
     options: Options,
     surface: LocalRemovalSurface,
 ) -> Result<Outcome, DomainError> {
-    remove(ctx, (kind, id), project, caller, options, surface, None)
-        .await
-        .map_err(|error| error.0)
+    remove(
+        ctx,
+        (kind, id),
+        project,
+        caller,
+        options,
+        Removal::Direct(surface),
+    )
+    .await
+    .map_err(|error| error.0)
+}
+
+pub(crate) async fn recover(
+    ctx: &FamilyContext,
+    kind: Kind,
+    id: Uuid,
+    version: &str,
+    authority: &FenceCapture,
+) -> Result<Outcome, DomainError> {
+    remove(
+        ctx,
+        (kind, id),
+        None,
+        None,
+        Options::default(),
+        Removal::Recovery { version, authority },
+    )
+    .await
+    .map_err(|error| error.0)
 }
 
 pub(crate) async fn remove_cleanup(
@@ -177,7 +208,6 @@ pub(crate) async fn remove_cleanup(
     let kind = match cleanup {
         Cleanup::StaleWorktree(_) | Cleanup::ExpiredWorktree(_) => Kind::Worktree,
         Cleanup::StaleClone(_) => Kind::Clone,
-        Cleanup::Hourly(candidate) => candidate.kind,
     };
     remove(
         ctx,
@@ -185,8 +215,7 @@ pub(crate) async fn remove_cleanup(
         Some(project),
         Some(caller),
         options,
-        LocalRemovalSurface::Mcp,
-        Some(cleanup),
+        Removal::Cleanup(cleanup),
     )
     .await
     .map_err(|error| error.0)
@@ -202,8 +231,7 @@ pub(crate) async fn remove_hourly(
         Some(candidate.project),
         None,
         Options::default(),
-        LocalRemovalSurface::HourlyExpiry,
-        Some(Cleanup::Hourly(candidate)),
+        Removal::Hourly(candidate),
     )
     .await
 }
@@ -237,62 +265,14 @@ struct Reservation {
     receipt: Option<gobby_core::checkout_admission::removal::Receipt>,
 }
 
-pub(crate) struct RemovalIdentity<'a> {
-    pub kind: Kind,
-    pub id: Uuid,
-    pub project: Uuid,
-    pub machine: Uuid,
-    pub path: &'a str,
-}
-
-/// Finalize a removal while the caller holds the matching checkout row lock.
-pub(crate) async fn finalize_removed(
-    tx: &Transaction<'_>,
-    checkout: RemovalIdentity<'_>,
-    index_root: Option<&str>,
-) -> Result<u64, WriteError> {
-    let RemovalIdentity {
-        kind,
-        id,
-        project,
-        machine,
-        path,
-    } = checkout;
-    if let Some(root) = index_root.filter(|_| matches!(kind, Kind::Worktree)) {
-        let overlay: Uuid = gobby_core::project::code_index_id_for_canonical_root(Path::new(root))
-            .parse()
-            .map_err(DomainError::internal)?;
-        tx.execute(
-            "DELETE FROM code_indexed_project_states s
-             WHERE s.machine_id=$1 AND s.project_id=$2 AND s.root_path=$3 AND s.project_id<>$4
-             AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=s.project_id)",
-            &[&machine, &overlay, &root, &project],
-        )
-        .await
-        .map_err(WriteError::row_statement)?;
-    }
-    let artifact = format!("{}_id", kind.name());
-    let column = kind.path_column();
-    let artifacts = tx
-        .execute(
-            &format!(
-                "UPDATE task_artifacts SET {artifact}=NULL, {column}=NULL WHERE {artifact}=$1"
-            ),
-            &[&id],
-        )
-        .await
-        .map_err(WriteError::row_statement)?;
-    tx.execute(
-        "UPDATE sessions SET workspace_path=NULL, workspace_generation=workspace_generation+1
-         WHERE project_id=$1 AND machine_id=$2 AND workspace_path=$3",
-        &[&project, &machine, &path],
-    )
-    .await
-    .map_err(WriteError::row_statement)?;
-    tx.execute(&format!("DELETE FROM {} WHERE id=$1", kind.table()), &[&id])
-        .await
-        .map_err(WriteError::row_statement)?;
-    Ok(artifacts)
+enum Removal<'a> {
+    Direct(LocalRemovalSurface),
+    Cleanup(Cleanup<'a>),
+    Hourly(&'a Candidate),
+    Recovery {
+        version: &'a str,
+        authority: &'a FenceCapture,
+    },
 }
 
 async fn remove(
@@ -301,8 +281,7 @@ async fn remove(
     project: Option<Uuid>,
     caller: Option<&Principal>,
     options: Options,
-    surface: LocalRemovalSurface,
-    cleanup: Option<Cleanup<'_>>,
+    removal: Removal<'_>,
 ) -> Result<Outcome, WriteError> {
     let pool = ctx
         .serve_pool()
@@ -326,8 +305,7 @@ async fn remove(
         project,
         caller,
         options,
-        surface,
-        cleanup,
+        removal,
     )
     .await
 }
@@ -346,8 +324,7 @@ async fn remove_with_services(
     project: Option<Uuid>,
     caller: Option<&Principal>,
     options: Options,
-    surface: LocalRemovalSurface,
-    cleanup: Option<Cleanup<'_>>,
+    removal: Removal<'_>,
 ) -> Result<Outcome, WriteError> {
     let RemovalServices {
         pool,
@@ -357,15 +334,23 @@ async fn remove_with_services(
         hook,
     } = services;
     let (kind, id) = target;
-    let hourly = cleanup.and_then(|cleanup| match cleanup {
-        Cleanup::Hourly(candidate) => Some(candidate),
-        _ => None,
-    });
-    let cleanup = cleanup.filter(|cleanup| !matches!(cleanup, Cleanup::Hourly(_)));
-    let recovery = matches!(
-        surface,
-        LocalRemovalSurface::Recovery | LocalRemovalSurface::RecoverMissing
-    );
+    let (surface, cleanup, hourly, captured) = match removal {
+        Removal::Direct(surface) => (surface, None, None, None),
+        Removal::Cleanup(cleanup) => (LocalRemovalSurface::Mcp, Some(cleanup), None, None),
+        Removal::Hourly(candidate) => (
+            LocalRemovalSurface::HourlyExpiry,
+            None,
+            Some(candidate),
+            None,
+        ),
+        Removal::Recovery { version, authority } => (
+            LocalRemovalSurface::Recovery,
+            None,
+            None,
+            Some((version, authority)),
+        ),
+    };
+    let recovery = captured.is_some();
     let table = kind.table();
     let path_column = kind.path_column();
     let Some(selected) = local::select(pool, kind, id).await? else {
@@ -384,7 +369,10 @@ async fn remove_with_services(
         return Err(forbidden().into());
     }
     let leaving_session = hook.and_then(|hook| hook.leaving_session);
-    let capture = pool.effective_capture();
+    let capture = captured.map_or_else(
+        || pool.effective_capture(),
+        |(_, authority)| authority.clone(),
+    );
     if selected.machine == local {
         local::require_current(pool, &capture)?;
     }
@@ -408,6 +396,14 @@ async fn remove_with_services(
         None
     };
     let retain = retained_removal.is_some();
+    #[cfg(unix)]
+    let intent = if retain {
+        ReceiptIntent::Abandon
+    } else if hourly.is_some() || matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
+        ReceiptIntent::Expire
+    } else {
+        ReceiptIntent::Delete
+    };
     let hourly_local_removal = if hourly.is_some_and(|candidate| candidate.machine == local) {
         Some(
             effects
@@ -487,7 +483,9 @@ async fn remove_with_services(
             {
                 return Err(forbidden().into());
             }
-                if recovery && (machine != local || prior != "deleting") {
+                if captured.is_some_and(|(version, _)| {
+                    machine != local || prior != "deleting" || row.get::<_, &str>(9) != version
+                }) {
                     return Ok(Err(Outcome::Refused(refusal(
                         "worktree_removal_in_progress",
                     ))));
@@ -498,7 +496,7 @@ async fn remove_with_services(
                     ))));
                 }
                 let remote = machine != local;
-                if remote
+                if (remote || hourly.is_some())
                     && matches!(kind, Kind::Worktree)
                     && crate::remote_stop::workspace_held_in(tx, id, machine)
                         .await
@@ -543,6 +541,9 @@ async fn remove_with_services(
                 {
                     return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
                 }
+                if !remote {
+                    local::require_current(pool, &capture)?;
+                }
                 let version = if recovery {
                     selected.version.clone()
                 } else {
@@ -561,7 +562,7 @@ async fn remove_with_services(
                     let epoch = capture
                         .captured_epoch()
                         .ok_or_else(|| unavailable("checkout lease unavailable"))?;
-                    let reservation = gobby_core::checkout_admission::removal::Reservation {
+                    let reservation = CheckoutReservation {
                         machine,
                         project: row_project,
                         row: id,
@@ -570,7 +571,7 @@ async fn remove_with_services(
                         path: PathBuf::from(&path),
                         source: PathBuf::from(&source),
                     };
-                    Some(local::save(home, reservation, epoch, witness).await?)
+                    Some(local::save(home, reservation, epoch, intent, witness).await?)
                 } else {
                     None
                 };
@@ -611,6 +612,16 @@ async fn remove_with_services(
         Err(outcome) => return Ok(outcome),
     };
     let remote = machine != local;
+    #[cfg(unix)]
+    let checkout = CheckoutReservation {
+        machine,
+        project: row_project,
+        row: id,
+        version: reservation.clone(),
+        kind: kind.admission_kind(),
+        path: PathBuf::from(&path),
+        source: PathBuf::from(&source),
+    };
     let local_request = || LocalWorkspaceRemove {
         project_id: row_project,
         mode: kind.mode(),
@@ -624,25 +635,22 @@ async fn remove_with_services(
         surface,
         leaving_session,
         #[cfg(unix)]
-        admission: Some(gobby_core::checkout_admission::removal::Reservation {
-            machine,
-            project: row_project,
-            row: id,
-            version: reservation.clone(),
-            kind: kind.admission_kind(),
-            path: PathBuf::from(&path),
-            source: PathBuf::from(&source),
+        admission: Some(LocalRemovalAdmission {
+            reservation: checkout.clone(),
+            authority: capture.clone(),
         }),
     };
     #[cfg(unix)]
     let receipt = if recovery && !remote {
-        match local_request().admission {
-            Some(reservation) => local::load_receipt(home, reservation).await,
-            None => None,
-        }
+        local::load_receipt(home, checkout.clone()).await
     } else {
         receipt
     };
+    #[cfg(unix)]
+    let retain = retain
+        || receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.intent == ReceiptIntent::Abandon);
     let index_root = local::index_root(kind, id, Path::new(&path), remote, recovery).await;
     let result = if remote {
         let request = WorkspaceRemove {
@@ -672,70 +680,57 @@ async fn remove_with_services(
     };
     let local_path = (!remote).then_some((machine, path.as_str()));
     if let Some(outcome) = result {
-        if matches!(outcome, Outcome::Refused(_)) && !recovery {
-            local::restore_prior_status(pool, table, id, &prior, &reservation, local_path).await?;
+        if let Outcome::Refused(reply) = &outcome
+            && (!recovery || retain && reply["uncommitted_changes"] == true)
+        {
+            let restore = if recovery { "abandoned" } else { &prior };
+            let restored =
+                local::restore_prior_status(pool, table, id, restore, &reservation, local_path)
+                    .await?;
+            #[cfg(unix)]
+            if restored && let Some(receipt) = receipt {
+                local::remove_receipt(home, receipt).await;
+            }
+            #[cfg(not(unix))]
+            let _ = restored;
         }
         return Ok(outcome);
     }
-    let outcome = pool.transaction(None, async |tx| -> Result<_, WriteError> {
-        if !remote {
-            local::require_current(pool, &capture)?;
-            if !local::try_key(tx, machine, &path).await? {
-                return Err(unavailable("checkout reservation is busy").into());
-            }
-        }
-        // Another writer can replace the deleting reservation while removal runs.
-        let reserved_row = tx
-            .query_opt(
-                &format!(
-                    "SELECT 1 FROM {table} WHERE id=$1 AND status='deleting' \
-                      AND xmin::text=$2 AND project_id=$3 AND machine_id=$4 \
-                      AND {path_column}=$5 FOR UPDATE"
-                ),
-                &[&id, &reservation, &row_project, &machine, &path],
-            )
-            .await?;
-        if reserved_row.is_none() {
-            return Ok(Outcome::Incomplete(json!({
-                "success": false,
-                "error_code": "worktree_removal_incomplete",
-                "error": "Checkout removal could not be finalized because its reservation changed",
-            })));
-        }
-        let checkout = RemovalIdentity {
+    let Some(artifacts) = finalize::finish_reserved(
+        pool,
+        RemovalIdentity {
             kind,
             id,
             project: row_project,
             machine,
             path: &path,
-        };
-        let artifacts = if retain {
-            tx.execute(
-                &format!("UPDATE {table} SET status=$2, updated_at=now() WHERE id=$1"),
-                &[&id, &prior],
-            ).await?;
-            0
-        } else {
-            finalize_removed(tx, checkout, index_root.as_deref().and_then(Path::to_str)).await?
-        };
-        Ok(Outcome::Removed {
-            id,
-            project: row_project,
-            machine,
-            branch,
-            path,
-            artifacts,
-            remote,
-        })
-    })
-    .await?;
+        },
+        &reservation,
+        (!remote).then_some(&capture),
+        index_root.as_deref().and_then(Path::to_str),
+        retain,
+    )
+    .await?
+    else {
+        return Ok(Outcome::Incomplete(json!({
+            "success": false,
+            "error_code": "worktree_removal_incomplete",
+            "error": "Checkout removal could not be finalized because its reservation changed",
+        })));
+    };
     #[cfg(unix)]
-    if matches!(outcome, Outcome::Removed { .. })
-        && let Some(receipt) = receipt
-    {
+    if let Some(receipt) = receipt {
         local::remove_receipt(home, receipt).await;
     }
-    Ok(outcome)
+    Ok(Outcome::Removed {
+        id,
+        project: row_project,
+        machine,
+        branch,
+        path,
+        artifacts,
+        remote,
+    })
 }
 
 pub(crate) async fn resolve_reference(

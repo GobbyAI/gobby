@@ -77,6 +77,9 @@ pub struct RereadFailed;
 pub type PendingRead =
     Arc<dyn Fn(Uuid) -> BoxFut<'static, Result<i64, RereadFailed>> + Send + Sync>;
 
+pub(crate) const COUNT_PENDING_SUBSCRIBERS: &str =
+    "SELECT count(*) FROM completion_subscribers WHERE completion_id = $1";
+
 /// The hub's reread of a run's remaining subscriber rows.
 pub fn hub_pending(pool: Arc<Pool>) -> PendingRead {
     Arc::new(move |run_id| {
@@ -84,10 +87,7 @@ pub fn hub_pending(pool: Arc<Pool>) -> PendingRead {
         Box::pin(async move {
             let client = pool.get().await.map_err(|_| RereadFailed)?;
             let row = client
-                .query_one(
-                    "SELECT count(*) FROM completion_subscribers WHERE completion_id = $1",
-                    &[&run_id],
-                )
+                .query_one(COUNT_PENDING_SUBSCRIBERS, &[&run_id])
                 .await
                 .map_err(|_| RereadFailed)?;
             row.try_get(0).map_err(|_| RereadFailed)

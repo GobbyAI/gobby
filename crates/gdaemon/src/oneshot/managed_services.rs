@@ -149,9 +149,9 @@ fn perform(action: Action) -> Result<Option<String>, String> {
     })
 }
 
-/// An interrupt ends the compose run with its children. Compose has its own process group, so
-/// the terminal's signal does not reach it.
-fn cancel_on_signal(cancel: CancelSignal) {
+/// An interrupt ends the docker command with its children. The command has its own process group,
+/// so the terminal's signal does not reach it.
+pub(super) fn cancel_on_signal(cancel: CancelSignal) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

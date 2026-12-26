@@ -25,6 +25,7 @@ async fn send(
         channel_name: channel_name.to_owned(),
         content: "synthetic rate limit check".to_owned(),
         session_id: None,
+        callback_project_id: None,
         metadata: Some(
             [("platform_destination".to_owned(), json!(destination))]
                 .into_iter()

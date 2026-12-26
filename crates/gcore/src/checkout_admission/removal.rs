@@ -15,7 +15,7 @@ use crate::git_child::{GitExit, GitOutput, run_git_for_local_removal_with_input}
 const REF_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod receipt;
-pub use receipt::{Receipt, ReceiptError, Reservation};
+pub use receipt::{Receipt, ReceiptError, ReceiptIntent, Reservation};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Repository {
@@ -140,6 +140,17 @@ impl Witness {
                 .as_ref()
                 .is_some_and(|base| !base.matches(source).unwrap_or(false))
         {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Verify the removed tree and its registration are absent while its branch is intact.
+    pub fn check_retained_branch(&self, path: &Path, source: &Path) -> Result<(), Unavailable> {
+        self.check_source(path, source)?;
+        let branch = self.branch.as_ref().ok_or(Unavailable)?;
+        verify_tree_absent(path, source, &branch.name)?;
+        if !branch.matches(source)? {
             return Err(Unavailable);
         }
         Ok(())

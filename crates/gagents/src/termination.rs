@@ -738,7 +738,7 @@ pub async fn settle_remote_prompt_delivery_failure(
     pool.fenced_transaction(None, async |tx| {
         let Some(row) = tx
             .query_opt(
-                "SELECT status, terminal_id, child_session_id FROM agent_runs
+                "SELECT status, terminal_id, child_session_id, id, machine_id FROM agent_runs
                  WHERE id = $1 AND machine_id = $2 FOR UPDATE",
                 &[&failure.run_id, &failure.machine_id],
             )
@@ -780,7 +780,7 @@ pub async fn settle_remote_prompt_delivery_failure(
             return Ok(RemotePromptFailureOutcome::Ineligible);
         }
         if let Some(terminal) = terminal {
-            crate::remote_stop::hold_in(tx, failure.run_id, terminal).await?;
+            crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
         }
         let ending = RunEnding {
             run_id: failure.run_id,
@@ -795,6 +795,7 @@ pub async fn settle_remote_prompt_delivery_failure(
             composed: None,
         };
         store_ending(tx, sessions, &ending).await?;
+        crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
         let terminal = terminal.map(TerminalIncarnation::from);
         Ok(RemotePromptFailureOutcome::Settled { terminal })
     })

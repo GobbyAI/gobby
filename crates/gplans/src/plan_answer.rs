@@ -103,10 +103,7 @@ fn raw_answer(plan_path: &Path, outcome: &PlanFileOutcome<'_>) -> Value {
             failure(texts, warnings)
         }
         PlanFileOutcome::ExemptionsUnavailable(error) => {
-            let reason = match error {
-                CompletedSectionsError::Identity(_) => "no project or plan identity",
-                CompletedSectionsError::OwnersUnavailable(_) => "task lookup failed",
-            };
+            let reason = error.reason();
             json!({
                 "valid": false,
                 "condition": "completed_section_exemptions_unavailable",

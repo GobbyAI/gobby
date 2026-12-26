@@ -40,8 +40,7 @@ pub async fn remove_hook_checkout(
             force: true,
             ..Options::default()
         },
-        LocalRemovalSurface::Mcp,
-        None,
+        Removal::Direct(LocalRemovalSurface::Mcp),
     )
     .await
     .map_err(|error| error.0)?;
@@ -136,22 +135,23 @@ pub(super) async fn restore_prior_status(
     prior: &str,
     reservation: &str,
     local_path: Option<(Uuid, &str)>,
-) -> Result<(), WriteError> {
+) -> Result<bool, WriteError> {
     pool.transaction(None, async |tx| -> Result<_, WriteError> {
         if let Some((machine, path)) = local_path
             && !try_key(tx, machine, path).await?
         {
             return Err(unavailable("checkout reservation is busy").into());
         }
-        tx.execute(
-            &format!(
-                "UPDATE {table} SET status=$2, updated_at=now() \
+        let restored = tx
+            .execute(
+                &format!(
+                    "UPDATE {table} SET status=$2, updated_at=now() \
              WHERE id=$1 AND status='deleting' AND xmin::text=$3"
-            ),
-            &[&id, &prior, &reservation],
-        )
-        .await?;
-        Ok(())
+                ),
+                &[&id, &prior, &reservation],
+            )
+            .await?;
+        Ok(restored == 1)
     })
     .await
 }
@@ -262,12 +262,14 @@ pub(super) async fn save(
     home: &Path,
     reservation: Reservation,
     epoch: i64,
+    intent: ReceiptIntent,
     witness: Witness,
 ) -> Result<Receipt, WriteError> {
     let home = home.to_owned();
     let receipt = Receipt {
         reservation,
         epoch,
+        intent,
         witness,
     };
     tokio::task::spawn_blocking(move || receipt.save(&home).map(|()| receipt))

@@ -26,6 +26,7 @@ pub mod create;
 pub mod crud;
 pub mod dependencies;
 pub mod dispatch_mutex;
+pub(crate) mod expansion;
 pub mod labels;
 pub mod observed_files;
 pub mod ops;

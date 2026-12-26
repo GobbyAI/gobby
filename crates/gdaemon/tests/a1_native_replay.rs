@@ -18,6 +18,8 @@
 mod attention;
 #[path = "a1_native_replay/seed.rs"]
 mod seed;
+#[path = "a1_native_replay/spawn_http.rs"]
+mod spawn_http;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;

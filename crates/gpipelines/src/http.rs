@@ -1,6 +1,7 @@
-//! Dormant HTTP surface for pipeline definitions.
+//! Dormant HTTP surfaces for pipeline definitions and executions.
 
 mod definition_actions;
+pub mod executions;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -435,7 +436,7 @@ fn dump_json(value: &Value) -> String {
     gobby_runtime::json::dumps(&Json::from(value))
 }
 
-fn iso(time: DateTime<Utc>) -> String {
+pub(crate) fn iso(time: DateTime<Utc>) -> String {
     let format = if time.timestamp_subsec_micros() == 0 {
         SecondsFormat::Secs
     } else {
@@ -456,11 +457,15 @@ impl Fields {
                 "There was an error parsing the body",
             )
         })?;
+        Self::parse(&bytes, json_body)
+    }
+
+    fn parse(bytes: &[u8], json_body: bool) -> Result<Self, Error> {
         let value = if bytes.is_empty() {
             Value::Null
         } else if json_body {
-            serde_json::from_slice(&bytes).map_err(|err| {
-                if err.is_io() || std::str::from_utf8(&bytes).is_err() {
+            serde_json::from_slice(bytes).map_err(|err| {
+                if err.is_io() || std::str::from_utf8(bytes).is_err() {
                     return Error::detail(
                         StatusCode::BAD_REQUEST,
                         "There was an error parsing the body",
@@ -476,7 +481,7 @@ impl Fields {
                 Error::Detail(StatusCode::UNPROCESSABLE_ENTITY, detail)
             })?
         } else {
-            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+            Value::String(String::from_utf8_lossy(bytes).into_owned())
         };
         match value {
             Value::Object(fields) => Ok(Self(fields)),
@@ -627,7 +632,11 @@ impl Fields {
     }
 
     fn enabled(&self, nullable: bool) -> Result<Option<bool>, Error> {
-        let Some(value) = self.0.get("enabled") else {
+        self.boolean("enabled", nullable)
+    }
+
+    fn boolean(&self, field: &str, nullable: bool) -> Result<Option<bool>, Error> {
+        let Some(value) = self.0.get(field) else {
             return Ok(None);
         };
         let (kind, message) = match value {
@@ -648,7 +657,7 @@ impl Fields {
         };
         Err(Error::issue(
             kind,
-            json!(["body", "enabled"]),
+            json!(["body", field]),
             message,
             value.clone(),
         ))

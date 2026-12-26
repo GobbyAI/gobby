@@ -150,3 +150,43 @@ async fn interrupted_abandoned_cleanup_recovers_after_tree_removal() -> Result<(
     )?;
     Ok(())
 }
+
+#[tokio::test]
+async fn interrupted_abandoned_cleanup_preserves_new_dirty_files() -> Result<()> {
+    let branch = "abandoned-new-dirty-file";
+    let (fixture, gate, checkout, id) = setup(branch).await?;
+    let (reserved, saved, stopped) =
+        abandon_before_recovery(&fixture, &gate, &checkout, id, false).await?;
+    assert_eq!(reserved, "deleting");
+    assert!(saved && stopped);
+    let dirty_path = checkout.join("new-local-work.txt");
+    fs::write(&dirty_path, "keep this local work")?;
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&logs);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || ReceiptLog(Arc::clone(&writer)))
+        .finish();
+    let report = gobby_agents::recovery::recover_deleting(&fixture.family)
+        .with_subscriber(subscriber)
+        .await;
+
+    assert_eq!((report.completed, report.refused, report.failed), (0, 1, 0));
+    assert_eq!(status(&fixture, id).await?, "abandoned");
+    assert_eq!(fs::read_to_string(dirty_path)?, "keep this local work");
+    git(
+        &fixture.source,
+        &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+    )?;
+    let bytes = logs
+        .lock()
+        .map_err(|_| anyhow::anyhow!("capture receipt diagnostics"))?;
+    let log = std::str::from_utf8(&bytes)?;
+    assert!(
+        log.lines()
+            .any(|line| line.contains(&id.to_string()) && line.contains("checkout_recovery_dirty"))
+    );
+    Ok(())
+}

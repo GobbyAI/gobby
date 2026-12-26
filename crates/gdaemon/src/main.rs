@@ -54,6 +54,16 @@ enum Command {
         #[arg(long)]
         since: Option<i64>,
     },
+    /// Sign in to an external MCP server as the operator.
+    McpAuth {
+        name: String,
+        #[arg(long)]
+        project_id: Option<uuid::Uuid>,
+        #[arg(long, default_value_t = 300.0)]
+        timeout: f64,
+        #[arg(long)]
+        shape: bool,
+    },
     Transcripts {
         #[command(subcommand)]
         command: TranscriptsCommand,
@@ -121,6 +131,7 @@ fn main() -> Result<()> {
     if let Some(code) = gobby_core::child::dispatch_watchdog() {
         std::process::exit(code);
     }
+    let agent_seat = std::env::var_os("GOBBY_AGENT_RUN_ID").is_some_and(|value| !value.is_empty());
     // SAFETY: only the watchdog dispatch, which starts no thread when it returns, runs before
     // this, so no other thread reads the environment.
     let inherited = unsafe { InheritedClaimInput::capture() };
@@ -175,6 +186,12 @@ fn main() -> Result<()> {
             serve(target, inherited)
         }
         Command::CompareReport { since } => compare_report(since),
+        Command::McpAuth {
+            name,
+            project_id,
+            timeout,
+            shape,
+        } => gobby_daemon::mcp::oauth::cli::run(&name, project_id, timeout, shape, agent_seat),
         Command::Transcripts {
             command: TranscriptsCommand::Check { format },
         } => check_transcripts(format),

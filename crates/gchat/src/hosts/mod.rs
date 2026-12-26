@@ -16,8 +16,9 @@ use crate::ws_turn::{
 
 mod acp;
 mod agy;
+pub use agy::{Host as AgyHost, LaunchConfig as AgyHostConfig};
 mod claude;
-mod codex;
+pub mod codex;
 mod droid;
 pub mod interactions;
 pub mod launch;
@@ -241,10 +242,10 @@ impl ChatHosts {
             ports,
             HashMap::from([
                 ("claude", Arc::new(claude::Host) as Arc<dyn ProviderHost>),
-                ("codex", Arc::new(codex::Host)),
+                ("codex", Arc::new(codex::Unavailable)),
                 ("grok", Arc::new(acp::Host)),
-                ("droid", Arc::new(droid::Host)),
-                ("agy", Arc::new(agy::Host)),
+                ("droid", Arc::new(droid::Host::default())),
+                ("agy", Arc::new(agy::Unavailable)),
             ]),
         )
     }
@@ -507,13 +508,17 @@ impl TurnHost for ChatHosts {
             output.bind_callbacks(callbacks.clone());
             drop(gate);
             let mut adjusted;
-            let request = if let Some(context) = context {
+            let request = if let Some(mut context) = context {
                 adjusted = request.clone();
-                let prompt = adjusted.injected_context.get_or_insert_default();
-                if !prompt.is_empty() {
-                    prompt.push_str("\n\n");
+                if let Some(prompt) = adjusted
+                    .injected_context
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                {
+                    context.push_str("\n\n");
+                    context.push_str(prompt);
                 }
-                prompt.push_str(&context);
+                adjusted.injected_context = Some(context);
                 &adjusted
             } else {
                 request

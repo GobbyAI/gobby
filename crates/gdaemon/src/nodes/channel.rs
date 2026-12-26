@@ -100,9 +100,14 @@ pub async fn key_tick<S: Sink<Message> + Unpin>(
         }
         Ok(Ok(true)) => false,
         Ok(Err(error)) => {
+            let error_class = match error {
+                KeyRecheckFailure::Pool => "pool",
+                KeyRecheckFailure::Query => "query",
+            };
             tracing::warn!(
                 target: "gobby.nodes.channel",
-                "node channel key recheck unproven: {error:#}"
+                %error_class,
+                "node channel key recheck unproven"
             );
             false
         }
@@ -119,14 +124,20 @@ pub async fn key_tick<S: Sink<Message> + Unpin>(
     }
 }
 
-async fn key_valid(pool: &Pool, key: Uuid) -> anyhow::Result<bool> {
-    let client = pool.get().await?;
+enum KeyRecheckFailure {
+    Pool,
+    Query,
+}
+
+async fn key_valid(pool: &Pool, key: Uuid) -> Result<bool, KeyRecheckFailure> {
+    let client = pool.get().await.map_err(|_| KeyRecheckFailure::Pool)?;
     Ok(client
         .query_opt(
             "SELECT 1 FROM api_keys WHERE id=$1::text::uuid AND revoked_at IS NULL",
             &[&key.to_string()],
         )
-        .await?
+        .await
+        .map_err(|_| KeyRecheckFailure::Query)?
         .is_some())
 }
 
@@ -360,37 +371,84 @@ trait ChannelIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ChannelIo for T {}
 
 #[cfg(any(unix, windows))]
+enum ConnectFailure {
+    Credentials,
+    Connect,
+    TlsName,
+    Tls,
+    Protocol,
+    Timeout,
+}
+
+#[cfg(any(unix, windows))]
+impl ConnectFailure {
+    fn from_tls(error: &std::io::Error) -> Self {
+        use tokio_rustls::rustls::{CertificateError, Error};
+
+        match error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<Error>())
+        {
+            Some(Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Self::TlsName,
+            _ => Self::Tls,
+        }
+    }
+
+    fn log_class(&self) -> &'static str {
+        match self {
+            Self::Credentials => "credentials",
+            Self::Connect => "connect",
+            Self::TlsName => "tls_name",
+            Self::Tls => "tls",
+            Self::Protocol => "protocol",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 async fn connect_client(
     node: &crate::state::NodeServices,
     skills_local: bool,
-) -> anyhow::Result<(tokio_tungstenite::WebSocketStream<Box<dyn ChannelIo>>, Uuid)> {
-    use anyhow::Context;
+) -> Result<(tokio_tungstenite::WebSocketStream<Box<dyn ChannelIo>>, Uuid), ConnectFailure> {
     use tokio_tungstenite::tungstenite::{Message as PeerMessage, client::IntoClientRequest};
-    let key = gobby_core::local_token::read_api_key_at(
-        node.bootstrap_path
-            .parent()
-            .context("bootstrap has no parent directory")?,
-    )?;
+    let home = node
+        .bootstrap_path
+        .parent()
+        .ok_or(ConnectFailure::Credentials)?;
+    let key =
+        gobby_core::local_token::read_api_key_at(home).map_err(|_| ConnectFailure::Credentials)?;
     let relay = &node.relay;
-    let stream = tokio::net::TcpStream::connect(&relay.dial).await?;
+    let stream = tokio::net::TcpStream::connect(&relay.dial)
+        .await
+        .map_err(|_| ConnectFailure::Connect)?;
     let stream: Box<dyn ChannelIo> = if let Some(config) = &relay.tls {
-        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(relay.host.clone())?;
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(relay.host.clone())
+            .map_err(|_| ConnectFailure::TlsName)?;
         Box::new(
             tokio_rustls::TlsConnector::from(config.clone())
                 .connect(name, stream)
-                .await?,
+                .await
+                .map_err(|error| ConnectFailure::from_tls(&error))?,
         )
     } else {
         Box::new(stream)
     };
     let scheme = if relay.tls.is_some() { "wss" } else { "ws" };
-    let mut request =
-        format!("{scheme}://{}/api/nodes/channel", relay.authority).into_client_request()?;
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {key}").parse()?);
-    let (mut socket, _) =
-        tokio_tungstenite::client_async_with_config(request, stream, None).await?;
+    let mut request = format!("{scheme}://{}/api/nodes/channel", relay.authority)
+        .into_client_request()
+        .map_err(|_| ConnectFailure::Protocol)?;
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {key}")
+            .parse()
+            .map_err(|_| ConnectFailure::Credentials)?,
+    );
+    let (mut socket, _) = tokio_tungstenite::client_async_with_config(request, stream, None)
+        .await
+        .map_err(|_| ConnectFailure::Protocol)?;
     let mut hello = serde_json::json!({
         "type": "hello", "node_version": env!("CARGO_PKG_VERSION"),
         "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
@@ -400,14 +458,23 @@ async fn connect_client(
     }
     socket
         .send(PeerMessage::Text(hello.to_string().into()))
-        .await?;
-    let message = socket.next().await.context("channel closed before ack")??;
-    let ack: serde_json::Value = serde_json::from_str(message.to_text()?)?;
-    anyhow::ensure!(ack["type"] == "ack", "invalid channel ack");
+        .await
+        .map_err(|_| ConnectFailure::Protocol)?;
+    let message = socket
+        .next()
+        .await
+        .ok_or(ConnectFailure::Protocol)?
+        .map_err(|_| ConnectFailure::Protocol)?;
+    let text = message.to_text().map_err(|_| ConnectFailure::Protocol)?;
+    let ack: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| ConnectFailure::Protocol)?;
+    if ack["type"] != "ack" {
+        return Err(ConnectFailure::Protocol);
+    }
     let machine = ack["machine_id"]
         .as_str()
         .and_then(|id| id.parse().ok())
-        .context("invalid channel ack machine")?;
+        .ok_or(ConnectFailure::Protocol)?;
     Ok((socket, machine))
 }
 
@@ -449,7 +516,7 @@ async fn run_client_inner(
             biased;
             _ = client_shutdown(shutdown.as_mut()) => break,
             result = tokio::time::timeout(timing.attempt_timeout, connect_client(&node, effect.is_some())) => {
-                result.map_err(anyhow::Error::from).and_then(std::convert::identity)
+                result.unwrap_or(Err(ConnectFailure::Timeout))
             }
         };
         if let Ok((socket, machine)) = attempt {
@@ -472,7 +539,8 @@ async fn run_client_inner(
         {
             tracing::warn!(
                 target: "gobby.nodes.channel",
-                "node channel connection failed; retrying with backoff: {error:#}"
+                error_class = %error.log_class(),
+                "node channel connection failed; retrying with backoff"
             );
             failure_reported = true;
         }

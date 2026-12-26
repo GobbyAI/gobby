@@ -1,7 +1,9 @@
 #![cfg(unix)]
 
+mod agent_menu;
 mod answer_mailbox;
 mod native_actions;
+mod questions;
 mod recorded_sends;
 
 use std::collections::{HashMap, VecDeque};
@@ -722,6 +724,15 @@ struct VoiceRig {
 
 impl VoiceRig {
     async fn new(enabled: bool, result: EngineResult, seconds: f64) -> Result<Self> {
+        Self::with_injection(enabled, result, seconds, true).await
+    }
+
+    async fn with_injection(
+        enabled: bool,
+        result: EngineResult,
+        seconds: f64,
+        inject_engine: bool,
+    ) -> Result<Self> {
         let engine = Arc::new(RecordingStt {
             result,
             requests: Mutex::default(),
@@ -731,6 +742,7 @@ impl VoiceRig {
             files: Mutex::new(HashMap::from([
                 ("text.txt".into(), (b"non-audio".as_slice(), "text/plain")),
                 ("first.ogg".into(), (FIRST_AUDIO, "Audio/OGG")),
+                ("decoder.ogg".into(), (&[42_u8; 512], "audio/ogg")),
                 (
                     "second.ogg".into(),
                     (b"second audio".as_slice(), "audio/ogg"),
@@ -747,7 +759,8 @@ impl VoiceRig {
                 json!(1024),
             ),
         ]);
-        let rig = Rig::new([adapter], Some(engine.clone()), config).await?;
+        let selected = inject_engine.then(|| engine.clone() as Arc<dyn SttEngine>);
+        let rig = Rig::new([adapter], selected, config).await?;
         let channel = channel("a3-voice");
         rig.seed_channel(&channel).await?;
         rig.activation.runtime().activate(&channel).await?;
@@ -783,6 +796,54 @@ impl VoiceRig {
         result.map_err(|error| anyhow::anyhow!("deliver voice fixture: {error}"))?;
         self.rig.message(&self.channel, id).await
     }
+}
+
+#[tokio::test]
+async fn telegram_voice_requires_an_injected_stt_engine() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const DECODER_FIXTURE: &str = "GOBBY_TEST_TELEGRAM_DECODER_FIXTURE";
+    if let Some(directory) = std::env::var_os(DECODER_FIXTURE) {
+        let fixture = VoiceRig::with_injection(true, EngineResult::Text, 7.0, false).await?;
+        let row = fixture
+            .send("voice-no-engine", CHAT, &["decoder.ogg"])
+            .await?
+            .context("admitted voice stored without an engine")?;
+        assert!(
+            !Path::new(&directory).join("decoder-ran").exists(),
+            "Telegram launched the fixture decoder without an injected STT engine"
+        );
+        assert_eq!(
+            row.metadata_json["voice_transcription_status"],
+            "unavailable"
+        );
+        assert_eq!(row.content, "fixture caption");
+        return Ok(());
+    }
+
+    let directory = tempfile::tempdir()?;
+    let decoder = directory.path().join("ffmpeg");
+    std::fs::write(
+        &decoder,
+        b"#!/bin/sh\n: > \"${0%/*}/decoder-ran\"\n/bin/cat > /dev/null\nprintf '\\001\\000'\n",
+    )?;
+    std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o700))?;
+    let output = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "comms_activation_operator::telegram_voice_requires_an_injected_stt_engine",
+        ])
+        .env("PATH", directory.path())
+        .env(DECODER_FIXTURE, directory.path())
+        .output()
+        .await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "Telegram decoder fixture subprocess failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1165,6 +1226,7 @@ struct TelegramRequests {
     updates: VecDeque<Value>,
     rate_limit_next_send: bool,
     refuse_sends: bool,
+    refuse_edits: bool,
 }
 
 struct TelegramLoopback {
@@ -1235,7 +1297,10 @@ async fn telegram_request(
             )
                 .into_response();
         }
-        "sendMessage" if requests.refuse_sends => {
+        "sendMessage" | "editMessageText"
+            if (name == "sendMessage" && requests.refuse_sends)
+                || (name == "editMessageText" && requests.refuse_edits) =>
+        {
             return (
                 axum::http::StatusCode::BAD_REQUEST,
                 axum::Json(json!({"ok": false, "description": "synthetic refusal"})),

@@ -500,32 +500,16 @@ pub fn merge_start(start: HookResponse, original: HookResponse) -> HookResponse 
     merged
 }
 
-/// agy_contract.py:55-70: `execution_num`, else `executionNum`; the first key present wins,
-/// null included. An integer is used; a boolean or a float is none; a string counts when,
-/// trimmed and without its leading minus signs, it is all ASCII digits. A value Python would
-/// parse but i64 cannot hold, or would fail to parse at all, is none.
-pub fn execution_num(input: &Value) -> Option<i64> {
-    execution_num_from_fields(input.as_object()?)
+/// Only an explicit JSON integer zero marks a new AGY user turn for budgeting.
+pub fn explicit_invocation_zero(input: &Map<String, Value>) -> bool {
+    input
+        .get("invocation_num")
+        .or_else(|| input.get("invocationNum"))
+        .and_then(Value::as_i64)
+        == Some(0)
 }
 
-pub(crate) fn execution_num_from_fields(input: &Map<String, Value>) -> Option<i64> {
-    match input
-        .get("execution_num")
-        .or_else(|| input.get("executionNum"))?
-    {
-        Value::Number(number) => number.as_i64(),
-        Value::String(text) => {
-            let text = text.trim();
-            let digits = text.trim_start_matches('-');
-            (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-                .then(|| text.parse().ok())
-                .flatten()
-        }
-        _ => None,
-    }
-}
-
-/// Continuation markers one AGY execution may emit (Python `AGY_FORCE_CONTINUE_LIMIT`).
+/// Continuation markers one AGY user turn may emit.
 pub const FORCE_CONTINUE_LIMIT: u32 = 10;
 
 /// Internal typed-dispatch metadata. Null means a budget was required but unconfirmed.
@@ -541,6 +525,10 @@ pub fn strip_unbudgeted_force_continue(
     }
     if response.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue") {
         response.remove("terminationBehavior");
+    }
+    if response.get("decision").and_then(Value::as_str) == Some("continue") {
+        response.remove("decision");
+        response.remove("reason");
     }
     response
 }

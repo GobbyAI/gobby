@@ -1,10 +1,11 @@
-//! Start-time reconciliation of worktree rows left in the deleting state.
+//! Start-time reconciliation of checkout rows left in the deleting state.
 
-use crate::{
-    deletion::{self, Kind, Options, Outcome},
-    effects::LocalRemovalSurface,
+use crate::deletion::{self, Kind, Outcome};
+use gobby_core::{
+    family::FamilyContext,
+    machine::read_machine_id_from_home,
+    postgres_pool::{FenceCapture, TransactionError},
 };
-use gobby_core::{family::FamilyContext, machine::read_machine_id_from_home};
 use uuid::Uuid;
 
 /// Counts for one recovery pass, including refusals that retain deleting rows.
@@ -16,74 +17,138 @@ pub struct RecoveryReport {
     pub failed: usize,
 }
 
-/// Reconcile only this machine's deleting worktrees, without forcing removal.
+/// Reconcile only this machine's deleting checkouts, without forcing removal.
 pub async fn recover_deleting(context: &FamilyContext) -> RecoveryReport {
-    let mut report = RecoveryReport::default();
-    let Some(pool) = context.serve_pool() else {
-        return report;
-    };
-    let Some(machine) = read_machine_id_from_home(context.home())
-        .ok()
-        .and_then(|id| id.parse::<Uuid>().ok())
-    else {
-        return report;
-    };
-    let Ok(conn) = pool.get().await else {
-        report.failed += 1;
-        return report;
-    };
-    let rows = conn.query(
-        "SELECT id, is_clone FROM (
-             SELECT id, false AS is_clone, created_at FROM worktrees WHERE machine_id=$1 AND status='deleting'
-             UNION ALL
-             SELECT id, true, created_at FROM clones WHERE machine_id=$1 AND status='deleting'
-         ) deleting ORDER BY created_at DESC, id",
-        &[&machine],
-    ).await;
-    drop(conn);
-    let Ok(rows) = rows else {
-        report.failed += 1;
-        return report;
-    };
-    for row in rows {
-        report.attempted += 1;
-        let id: uuid::Uuid = row.get(0);
-        let kind = if row.get(1) {
-            Kind::Clone
-        } else {
-            Kind::Worktree
-        };
-        match deletion::delete(
-            context,
-            kind,
-            id,
-            None,
-            None,
-            Options::default(),
-            LocalRemovalSurface::Recovery,
-        )
-        .await
-        {
-            Ok(Outcome::Removed { .. } | Outcome::Missing) => report.completed += 1,
-            Ok(Outcome::Refused(reply)) => {
-                report.refused += 1;
-                let reason = match reply["error_code"].as_str() {
-                    Some("receipt_missing") => "receipt_missing",
-                    Some("receipt_invalid") => "receipt_invalid",
-                    Some("receipt_version_changed") => "receipt_version_changed",
-                    _ => "checkout_recovery_refused",
-                };
-                tracing::warn!(checkout_id = %id, reason, "Checkout retirement needs attention");
-            }
-            Ok(Outcome::Incomplete(_)) | Err(_) => {
-                report.failed += 1;
-                tracing::warn!(checkout_id = %id, reason = "checkout_recovery_incomplete", "Checkout retirement needs attention");
-            }
-        }
+    match RecoveryBatch::capture(context).await {
+        Ok(Some(batch)) => batch.run(context).await,
+        Ok(None) => RecoveryReport::default(),
+        Err(_) => RecoveryReport {
+            failed: 1,
+            ..RecoveryReport::default()
+        },
     }
+}
+
+/// A startup sweep can only act on the exact rows seen before readiness.
+pub(crate) struct RecoveryBatch {
+    authority: FenceCapture,
     #[cfg(unix)]
-    remove_obsolete_receipts(&pool, context.home(), machine).await;
-    report
+    machine: Uuid,
+    rows: Vec<CapturedCheckout>,
+}
+
+struct CapturedCheckout {
+    id: Uuid,
+    kind: Kind,
+    version: String,
+}
+
+impl RecoveryBatch {
+    pub(crate) fn awaits_first_lease(&self, context: &FamilyContext) -> bool {
+        context.lease_state().is_some()
+            && context
+                .serve_pool()
+                .is_some_and(|pool| !self.authority.is_armed_for(&pool))
+    }
+
+    /// The managed serve pool starts revoked. Attach the process's initial snapshot
+    /// to the first lease before scheduling the delayed effect.
+    pub(crate) fn admit(mut self, context: &FamilyContext) -> Option<Self> {
+        let pool = context.serve_pool()?;
+        let authority = pool.capture_fence();
+        if !authority.is_armed_for(&pool) {
+            return None;
+        }
+        self.authority = authority;
+        Some(self)
+    }
+
+    pub(crate) async fn capture(context: &FamilyContext) -> Result<Option<Self>, TransactionError> {
+        let Some(pool) = context.serve_pool() else {
+            return Ok(None);
+        };
+        let Some(machine) = read_machine_id_from_home(context.home())
+            .ok()
+            .and_then(|id| id.parse::<Uuid>().ok())
+        else {
+            return Ok(None);
+        };
+        let authority = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+        let conn = pool.get().await?;
+        let rows = conn
+            .query(
+                "SELECT id, is_clone, version FROM (
+                     SELECT id, false AS is_clone, xmin::text AS version, created_at
+                     FROM worktrees WHERE machine_id=$1 AND status='deleting'
+                     UNION ALL
+                     SELECT id, true, xmin::text, created_at
+                     FROM clones WHERE machine_id=$1 AND status='deleting'
+                 ) deleting ORDER BY created_at DESC, id, is_clone",
+                &[&machine],
+            )
+            .await?
+            .into_iter()
+            .map(|row| {
+                Ok(CapturedCheckout {
+                    id: row.try_get(0)?,
+                    kind: if row.try_get(1)? {
+                        Kind::Clone
+                    } else {
+                        Kind::Worktree
+                    },
+                    version: row.try_get(2)?,
+                })
+            })
+            .collect::<Result<_, tokio_postgres::Error>>()?;
+        Ok(Some(Self {
+            authority,
+            #[cfg(unix)]
+            machine,
+            rows,
+        }))
+    }
+
+    pub(crate) async fn run(self, context: &FamilyContext) -> RecoveryReport {
+        let Self {
+            authority,
+            #[cfg(unix)]
+            machine,
+            rows,
+        } = self;
+        authority
+            .clone()
+            .scope(async {
+                let mut report = RecoveryReport::default();
+                for CapturedCheckout { id, kind, version } in rows {
+                    report.attempted += 1;
+                    match deletion::recover(context, kind, id, &version, &authority).await {
+                        Ok(Outcome::Removed { .. } | Outcome::Missing) => report.completed += 1,
+                        Ok(Outcome::Refused(reply)) => {
+                            report.refused += 1;
+                            let reason = match reply["error_code"].as_str() {
+                                Some("receipt_missing") => "receipt_missing",
+                                Some("receipt_invalid") => "receipt_invalid",
+                                Some("receipt_intent_unproven") => "receipt_intent_unproven",
+                                Some("receipt_version_changed") => "receipt_version_changed",
+                                _ if reply["uncommitted_changes"] == true => "checkout_recovery_dirty",
+                                _ => "checkout_recovery_refused",
+                            };
+                            tracing::warn!(checkout_id = %id, reason, "Checkout retirement needs attention");
+                        }
+                        Ok(Outcome::Incomplete(_)) | Err(_) => {
+                            report.failed += 1;
+                            tracing::warn!(checkout_id = %id, reason = "checkout_recovery_incomplete", "Checkout retirement needs attention");
+                        }
+                    }
+                }
+                #[cfg(unix)]
+                if let Some(pool) = context.serve_pool() {
+                    remove_obsolete_receipts(&pool, context.home(), machine).await;
+                }
+                report
+            })
+            .await
+    }
 }
 
 #[cfg(unix)]

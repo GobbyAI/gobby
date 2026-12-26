@@ -913,7 +913,7 @@ async fn proven_stop_names_a_last_turn_that_ended_without_completing() -> Result
     assert_eq!(
         applied,
         Some(settled(
-            false,
+            true,
             Some(DeadTerminalReason::EndedWithoutCompleting(
                 TurnDisposition::UserInterrupted
             )),
@@ -947,7 +947,7 @@ async fn proven_stop_fails_a_completion_that_did_not_settle() -> Result<()> {
     assert_eq!(
         applied,
         Some(settled(
-            false,
+            true,
             Some(DeadTerminalReason::CompletionUnsettled),
             true
         ))
@@ -980,7 +980,7 @@ async fn proven_stop_preserves_clean_exit_and_termination_ownership() -> Result<
     assert_eq!(
         applied,
         Some(settled(
-            false,
+            true,
             Some(DeadTerminalReason::CompleteRun {
                 attested_turns: Some(3)
             }),
@@ -1032,7 +1032,13 @@ async fn proven_stop_preserves_clean_exit_and_termination_ownership() -> Result<
             false
         ))
     );
-    assert_eq!(fixture.rows().await?, before);
+    assert_eq!(
+        fixture.rows().await?,
+        Rows {
+            terminal_state: "exited".to_owned(),
+            ..before
+        }
+    );
     Ok(())
 }
 
@@ -1116,7 +1122,7 @@ async fn dead_reason_inputs_read_from_the_rows_fail_safe() -> Result<()> {
         .await?;
         assert_eq!(
             applied,
-            Some(settled(false, Some(DeadTerminalReason::Died), true)),
+            Some(settled(true, Some(DeadTerminalReason::Died), true)),
             "{case}"
         );
         assert_eq!(
@@ -1244,6 +1250,118 @@ async fn exact_stop_proof_of_a_terminal_the_run_moved_off_leaves_the_run_untouch
 }
 
 #[tokio::test]
+async fn exact_stop_settles_sole_reverse_binding_without_forward_pointer() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}'"
+        ))
+        .await?;
+    let settled_stop = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    let rows = fixture.rows().await?;
+    assert_eq!(rows.terminal_state, "exited");
+    assert_eq!(rows.run_status, "error");
+    assert_eq!(rows.run_error.as_deref(), Some(DIED));
+    assert_eq!(rows.session_status, "expired");
+    assert_eq!(
+        settled_stop,
+        Some(settled(true, Some(DeadTerminalReason::Died), true))
+    );
+    assert_untouched_sibling(&rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_stop_refuses_two_reverse_bindings_without_forward_pointer() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    assert_refuses_two_reverse_bindings_without_forward_pointer(&fixture, "pending", NODE).await?;
+    assert_eq!(
+        fixture.other_terminal().await?,
+        ("pending".to_owned(), Some(RUN))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_stop_refuses_exited_foreign_second_binding_without_forward_pointer() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    assert_refuses_two_reverse_bindings_without_forward_pointer(&fixture, "exited", HUB).await?;
+    assert_eq!(
+        fixture.other_terminal().await?,
+        ("exited".to_owned(), Some(RUN))
+    );
+    Ok(())
+}
+
+async fn assert_refuses_two_reverse_bindings_without_forward_pointer(
+    fixture: &Fixture,
+    other_state: &str,
+    other_machine: Uuid,
+) -> Result<()> {
+    fixture.move_run_to_other_terminal().await?;
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}';
+             UPDATE terminals SET state = '{other_state}', machine_id = '{other_machine}'
+             WHERE id = '{OTHER_TERM}'"
+        ))
+        .await?;
+    let before = fixture.rows().await?;
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, None);
+    assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_stop_refuses_foreign_reverse_binding_without_forward_pointer() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}';
+             UPDATE terminals SET machine_id = '{HUB}' WHERE id = '{TERM}'"
+        ))
+        .await?;
+    let before = fixture.rows().await?;
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, None);
+    assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn exact_stop_proof_cannot_settle_a_pending_terminal_without_identity() -> Result<()> {
     let Some(fixture) = Fixture::new("running", "{}", "pending").await? else {
         return Ok(());
@@ -1288,7 +1406,17 @@ async fn exact_stop_proof_requires_a_matching_original_epoch() -> Result<()> {
     assert_eq!(mismatch, None);
     assert_eq!(fixture.rows().await?, before);
 
-    let applied = apply_fence_stopped(
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = $1",
+            &[&TERM],
+        )
+        .await?;
+    let newer = fixture.rows().await?;
+    let superseded = apply_fence_stopped(
         &fixture.pool,
         sink(),
         absent(NODE, RUN, TERM),
@@ -1297,12 +1425,24 @@ async fn exact_stop_proof_requires_a_matching_original_epoch() -> Result<()> {
         died_inputs(),
     )
     .await?;
+    assert_eq!(superseded, None);
+    assert_eq!(fixture.rows().await?, newer);
+
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    let rows = fixture.rows().await?;
+    assert_eq!(rows.terminal_state, "exited");
     assert_eq!(
         applied,
-        Some(settled(false, Some(DeadTerminalReason::Died), true))
+        Some(settled(true, Some(DeadTerminalReason::Died), true))
     );
-    let rows = fixture.rows().await?;
-    assert_eq!(rows.terminal_state, "live");
     assert_eq!(rows.run_status, "error");
     assert_eq!(rows.run_error.as_deref(), Some(DIED));
     assert_eq!(rows.session_status, "expired");
@@ -1605,10 +1745,10 @@ async fn a_proven_fence_still_fails_an_active_run_after_its_terminal_started() -
     .await?;
     assert_eq!(
         applied,
-        Some(settled(false, Some(DeadTerminalReason::Died), true))
+        Some(settled(true, Some(DeadTerminalReason::Died), true))
     );
     let rows = fixture.rows().await?;
-    assert_eq!(rows.terminal_state, "live");
+    assert_eq!(rows.terminal_state, "exited");
     assert_eq!(rows.run_error.as_deref(), Some(DIED));
     assert_untouched_sibling(&rows);
     Ok(())

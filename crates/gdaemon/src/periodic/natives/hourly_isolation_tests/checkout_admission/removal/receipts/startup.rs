@@ -1,7 +1,7 @@
 use gobby_agents::CheckoutsFamily;
 use gobby_core::checkout_admission::{
     Kind as CheckoutKind,
-    removal::{Receipt, Reservation, Witness},
+    removal::{Receipt, ReceiptIntent, Reservation, Witness},
 };
 use gobby_core::route_family::RouteFamily;
 
@@ -48,6 +48,7 @@ async fn reserve(
             .effective_capture()
             .captured_epoch()
             .context("fixture lease")?,
+        intent: ReceiptIntent::Delete,
         witness,
     };
     receipt.save(&fixture.home)?;
@@ -76,6 +77,7 @@ async fn startup_recovers_only_captured_checkout_versions() -> Result<()> {
         initial.push(reserve(&fixture, *kind, *id, path, branch).await?);
     }
     let family = CheckoutsFamily::new();
+    let starting = tokio::time::Instant::now();
     <CheckoutsFamily as RouteFamily<()>>::start(&family, &fixture.family)
         .await
         .map_err(|error| anyhow::anyhow!("checkout family start: {error:?}"))?;
@@ -83,6 +85,10 @@ async fn startup_recovers_only_captured_checkout_versions() -> Result<()> {
     for (kind, branch, path, id) in &checkouts[2..] {
         after_start.push(reserve(&fixture, *kind, *id, path, branch).await?);
     }
+    assert!(
+        starting.elapsed() < Duration::from_secs(5),
+        "late and replacement receipts must be committed before the startup effect can run"
+    );
     assert_ne!(&initial[2..], &after_start[2..], "fresh deleting versions");
 
     // The two positives were created first. Once both are gone, the pass has
@@ -166,15 +172,58 @@ async fn recovery_preserves_a_row_with_missing_or_unknown_removal_intent() -> Re
 
 #[tokio::test]
 async fn lost_authority_after_tree_removal_keeps_the_branch_for_takeover() -> Result<()> {
-    let (fixture, gate, checkout, id) = setup("authority-lost-after-tree").await?;
-    let result = at_removal(&fixture, &gate, async || {
-        git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
-        fixture.pool.revoke_fence();
-        Ok(())
-    })
-    .await;
+    use gobby_agents::effects::LocalRemovalAdmission;
 
-    assert!(result.is_err());
+    let branch = "authority-lost-after-tree";
+    let (fixture, _, checkout, id) = setup(branch).await?;
+    let version = reserve(&fixture, Kind::Worktree, id, &checkout, branch).await?;
+    let home = fixture.home.clone();
+    let pool = Arc::clone(&fixture.pool);
+    let source = fixture.source.clone();
+    let authority = pool.effective_capture();
+    let request = LocalWorkspaceRemove {
+        project_id: fixture.project,
+        mode: WorkspaceMode::Worktree,
+        path: checkout.clone(),
+        branch_name: Some(branch.into()),
+        source_root: source.clone(),
+        base_branch: Some("main".into()),
+        force: false,
+        force_delete_branch: false,
+        merged_into: None,
+        surface: LocalRemovalSurface::Recovery,
+        leaving_session: None,
+        admission: Some(LocalRemovalAdmission {
+            reservation: Reservation {
+                machine: fixture.machine,
+                project: fixture.project,
+                row: id,
+                version,
+                kind: CheckoutKind::Worktree,
+                path: checkout.clone(),
+                source: source.clone(),
+            },
+            authority: authority.clone(),
+        }),
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        crate::agent_effects::retire_worktree_at_branch_step(
+            &home,
+            &request,
+            Arc::clone(&pool),
+            || {
+                git(&source, &["worktree", "remove", path(&request.path)?])?;
+                pool.revoke_fence();
+                Ok(())
+            },
+        )
+    })
+    .await??;
+
+    assert!(
+        matches!(result, LocalRemoveOutcome::Incomplete { error_code, git_deleted: true, .. } if error_code == "checkout_ref_changed")
+    );
+    assert!(authority.refused());
     assert!(!checkout.exists());
     assert_eq!(status(&fixture, id).await?, "deleting");
     assert!(receipt(&fixture, id).is_file());

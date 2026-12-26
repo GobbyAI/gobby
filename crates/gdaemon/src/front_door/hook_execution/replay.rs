@@ -420,7 +420,7 @@ async fn mailbox_caller_scope_refused_keeps_the_binding_changed_answer() {
                 scope: EpochScope::Local,
                 session_id: &id.to_string(),
                 envelope_id: "mailbox-refusal",
-                execution_num: None,
+                agy_turn_budget: None,
                 staged_effects: &effects,
                 skip_empty_receipt: false,
             },

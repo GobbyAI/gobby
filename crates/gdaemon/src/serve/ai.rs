@@ -49,6 +49,28 @@ pub(super) fn bind_routes(
     let config = &bootstrap.front_door;
     let mut families = crate::front_door::registry::selectable(Some(pool), home);
     let ai_native = config.routes.get("ai") == Some(&RouteBackend::Native);
+    let voice_backend = families
+        .iter()
+        .find(|family| family.name() == "voice")
+        .map(|voice| {
+            config
+                .routes
+                .get("voice")
+                .copied()
+                .unwrap_or_else(|| voice.default_backend())
+        });
+    let search_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if let Some(backend) = voice_backend {
+        crate::voice_audio::bind_voice_probe(
+            extensions,
+            bootstrap.mode,
+            backend,
+            home,
+            &search_path,
+        );
+    }
     if ai_native {
         let state = extensions
             .get::<Arc<AiState>>()
@@ -66,24 +88,12 @@ pub(super) fn bind_routes(
                 machine,
             )));
         }
-        let voice_backend = families
-            .iter()
-            .find(|family| family.name() == "voice")
-            .map(|voice| {
-                config
-                    .routes
-                    .get("voice")
-                    .copied()
-                    .unwrap_or_else(|| voice.default_backend())
-            });
         if voice_backend == Some(RouteBackend::Native) {
             ai = ai.with_voice_source(Arc::new(HubVoiceStatus {
                 pool: Arc::clone(pool),
                 deployment_token: gobby_core::grant::deployment_token(home),
                 home: home.to_owned(),
-                search_path: std::env::var_os("PATH")
-                    .map(|path| std::env::split_paths(&path).collect())
-                    .unwrap_or_default(),
+                search_path,
             }));
         }
         let ai_slot = families
