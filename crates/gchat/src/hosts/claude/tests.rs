@@ -1048,7 +1048,13 @@ async fn a_stop_that_is_cut_short_can_be_repeated_until_the_process_is_gone() {
     let target = target();
     let cut = tokio::time::timeout(Duration::from_millis(200), rig.host.stop(&target)).await;
     assert!(cut.is_err() && first_runs(&rig));
-    assert_start_failure(&rig.turn("second").await);
+    let last = rig.turn("second").await;
+    assert_eq!(last["type"], "chat_error");
+    assert_eq!(last["code"], "INTERNAL_ERROR");
+    assert_eq!(
+        last["error"],
+        "An error occurred. Check daemon logs for details."
+    );
     assert_eq!(rig.logged("start").len(), 1);
 
     let stopped = rig.host.stop(&target).await;
