@@ -1029,7 +1029,36 @@ fn merge_resolve_falls_back_to_the_whole_file_after_an_invalid_hunk_reply() -> R
     Ok(())
 }
 
-fn merge_loses_model_authority(tool: &str) -> Result<Value> {
+/// Each waiting lock in the fixture database with its holder's state; no statement text.
+fn blocked_backends(url: &str) -> Result<Option<String>> {
+    Ok(connect_readwrite_without_grant(url)?
+        .query_one(
+            "SELECT string_agg(concat_ws(' ', 'lock', l.locktype, l.mode, 'holder', b.pid,
+                      b.application_name, b.state, b.wait_event_type, b.wait_event), '; ')
+             FROM pg_stat_activity w
+             CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS holder(pid)
+             JOIN pg_stat_activity b ON b.pid = holder.pid
+             LEFT JOIN pg_locks l ON l.pid = w.pid AND NOT l.granted
+             WHERE w.datname = current_database()",
+            &[],
+        )?
+        .get(0))
+}
+
+#[test]
+fn a_fence_held_during_the_model_call_fails_the_lease_check() -> Result<()> {
+    let error = merge_loses_model_authority("merge_start", true).unwrap_err();
+    let text = format!("{error:#}");
+    eprintln!("{text}");
+    assert!(
+        text.contains("model must run without holding the deployment fence"),
+        "{text}"
+    );
+    assert!(text.contains("idle in transaction"), "{text}");
+    Ok(())
+}
+
+fn merge_loses_model_authority(tool: &str, fence_held: bool) -> Result<Value> {
     let model = Arc::new(Model::default());
     let gateway = Gateway::with_model(Some(model.clone()))?;
     incoming(&gateway, true)?;
@@ -1055,23 +1084,52 @@ fn merge_loses_model_authority(tool: &str) -> Result<Value> {
         .lock()
         .unwrap()
         .push(Some("Synthetic post-revocation response.\n".into()));
+    let mut holder = connect_readwrite_without_grant(gateway._database.url())?;
+    if fence_held {
+        holder.batch_execute(
+            "BEGIN; SELECT 1 FROM deployment_runtime
+             WHERE deployment_token='merge-fixture' FOR SHARE",
+        )?;
+    }
 
+    let started = std::time::Instant::now();
     let (reply, snapshot) = runtime.block_on(async {
         tokio::join!(gateway.call(tool, &args), async {
-            let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
-                entered.notified().await;
-                let index = fs::read(gateway.root.join(".git/index"))?;
-                let file = fs::read(gateway.root.join("README.md"))?;
-                let updated = gateway.pool.get().await?.execute(
-                    "UPDATE deployment_runtime SET fencing_epoch=2 WHERE deployment_token='merge-fixture'",
-                    &[],
-                ).await?;
-                assert_eq!(updated, 1);
-                gateway.pool.rebind_fence(WriteFence::new("merge-fixture", 2));
-                anyhow::Ok((index, file))
-            }).await;
+            let snapshot = async {
+                tokio::time::timeout(Duration::from_secs(30), entered.notified())
+                    .await
+                    .context("model was not called")?;
+                eprintln!("{tool}: model called after {:.2?}", started.elapsed());
+                let rotation = async {
+                    let index = fs::read(gateway.root.join(".git/index"))?;
+                    let file = fs::read(gateway.root.join("README.md"))?;
+                    let updated = gateway.pool.get().await?.execute(
+                        "UPDATE deployment_runtime SET fencing_epoch=2 WHERE deployment_token='merge-fixture'",
+                        &[],
+                    ).await?;
+                    assert_eq!(updated, 1);
+                    gateway.pool.rebind_fence(WriteFence::new("merge-fixture", 2));
+                    anyhow::Ok((index, file))
+                };
+                tokio::pin!(rotation);
+                match tokio::time::timeout(Duration::from_secs(3), &mut rotation).await {
+                    Ok(done) => done,
+                    Err(elapsed) => {
+                        // The rotation is still pending here, so its blocker is visible.
+                        let url = gateway._database.url().to_owned();
+                        let blockers =
+                            tokio::task::spawn_blocking(move || blocked_backends(&url)).await;
+                        Err(elapsed).with_context(|| {
+                            format!(
+                                "model must run without holding the deployment fence; blocked: {blockers:?}"
+                            )
+                        })
+                    }
+                }
+            }
+            .await;
             resume.notify_one();
-            snapshot.context("model must run without holding the deployment fence")?
+            snapshot
         })
     });
     let (index, file) = snapshot?;
@@ -1096,7 +1154,7 @@ fn merge_loses_model_authority(tool: &str) -> Result<Value> {
 
 #[test]
 fn merge_start_does_not_store_a_model_answer_after_lease_rotation() -> Result<()> {
-    let reply = merge_loses_model_authority("merge_start")?;
+    let reply = merge_loses_model_authority("merge_start", false)?;
     assert_eq!(reply["next_step"], "merge_status", "{reply}");
     assert_eq!(reply["success"], false, "{reply}");
     assert_eq!(reply["error_code"], "checkout_refused", "{reply}");
@@ -1111,7 +1169,7 @@ fn merge_start_does_not_store_a_model_answer_after_lease_rotation() -> Result<()
 
 #[test]
 fn merge_resolve_does_not_store_a_model_answer_after_lease_rotation() -> Result<()> {
-    let reply = merge_loses_model_authority("merge_resolve")?;
+    let reply = merge_loses_model_authority("merge_resolve", false)?;
     assert_eq!(reply["success"], false, "{reply}");
     Ok(())
 }
