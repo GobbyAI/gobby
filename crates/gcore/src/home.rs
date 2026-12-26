@@ -216,7 +216,12 @@ fn windows_expand(path: &[u16], inputs: &WindowsHomeInputs<'_>) -> Option<Vec<u1
                 return None;
             }
             let kept = parent.len() - parent.iter().rev().take_while(|u| is_sep(**u)).count();
-            let parent = if kept == 0 { parent } else { &parent[..kept] };
+            let parent = match (kept, parent) {
+                (0, _) => parent,
+                // A drive root keeps its first separator, as in ntpath.dirname.
+                (2, [_, COLON, root, ..]) if is_sep(*root) => &parent[..3],
+                _ => &parent[..kept],
+            };
             home = windows_join(parent, target);
         }
     }
