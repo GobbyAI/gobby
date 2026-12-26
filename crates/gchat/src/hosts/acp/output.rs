@@ -101,17 +101,23 @@ impl ToolObservations {
         let mut input = &data["tool_input"];
         if self.grok {
             let raw = &data["result"]["raw"];
+            let explicit = data.get("reported_tool_name").unwrap_or(&raw["name"]);
+            let valid_name = match explicit {
+                Value::Null => true,
+                Value::String(name) => name.is_empty() || recognized_grok_name(tool_name(name)),
+                _ => false,
+            };
+            if !valid_name {
+                return Err(StreamFailure::UnapprovedTool);
+            }
             name = data["reported_tool_name"]
                 .as_str()
+                .filter(|name| !name.is_empty())
                 .map(tool_name)
                 .filter(|name| {
                     previous.is_some()
                         || suppressed.is_some()
-                        || (canonical_grok_name(name) && !read_tool(name))
-                        || matches!(
-                            *name,
-                            "search_replace" | "run_terminal_command" | "use_tool"
-                        )
+                        || (recognized_grok_name(name) && !read_tool(name))
                 })
                 .or(name)
                 .or_else(|| grok_report_name(raw).as_str().map(tool_name));
@@ -278,6 +284,11 @@ impl ToolObservations {
 
 fn read_tool(name: &str) -> bool {
     matches!(name, "Read" | "Glob" | "Grep" | "Ls" | "Fetch")
+}
+
+fn recognized_grok_name(name: &str) -> bool {
+    canonical_grok_name(name)
+        || matches!(name, "search_replace" | "run_terminal_command" | "use_tool")
 }
 
 fn canonical_grok_name(name: &str) -> bool {
@@ -480,6 +491,7 @@ fn terminal_grok_update(data: &Value) -> Option<Value> {
     Some(json!({
         "call_id": data["toolCallId"],
         "tool_name": grok_report_name(data),
+        "reported_tool_name": data["name"],
         "tool_input": grok_report_input(data),
         "tool_kind": data["kind"],
         "locations": data["locations"],

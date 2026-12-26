@@ -74,11 +74,9 @@ pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, 
                 "tool_name": tool_name,
                 "tool_input": tool_input,
             });
-            if let Some(name) = field(&update, "name")
-                .as_str()
-                .filter(|name| !name.is_empty())
-            {
-                data["reported_tool_name"] = name.into();
+            let reported_name = field(&update, "name");
+            if !reported_name.is_null() && reported_name != "" {
+                data["reported_tool_name"] = reported_name.clone();
             }
             let success = match field(&update, "status").as_str() {
                 Some("completed") => Some(true),

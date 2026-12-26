@@ -220,21 +220,27 @@ async fn assert_report_refused(name: Value, title: &str) {
 
 #[tokio::test]
 async fn grok_unknown_terminal_name_cannot_reuse_an_admitted_read() {
-    for content in [None, result_text()] {
-        let call = json!({
-            "name": "Read",
-            "title": "Read target.txt",
-            "kind": "read",
-            "rawInput": {"file_path": "target.txt"}
-        });
-        let mut update = tool_update(Some("completed"), content);
-        update["name"] = "fixture_unknown_tool".into();
-        update["title"] = "Read".into();
-        let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
-        assert!(frames.iter().any(|frame| frame["type"] == "error"));
-        let hooks = port.tools.lock().unwrap();
-        assert_eq!(hooks.len(), 1);
-        assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+    for name in [json!(7), json!("fixture_unknown_tool")] {
+        for content in [None, result_text()] {
+            let call = json!({
+                "name": "Read",
+                "title": "Read target.txt",
+                "kind": "read",
+                "rawInput": {"file_path": "target.txt"}
+            });
+            let mut update = tool_update(Some("completed"), content);
+            update["name"] = name.clone();
+            update["title"] = "Read".into();
+            let (frames, port) =
+                play_tool_notifications(Some(call), [update.clone(), update]).await;
+            assert!(
+                frames.iter().any(|frame| frame["type"] == "error"),
+                "{name}"
+            );
+            let hooks = port.tools.lock().unwrap();
+            assert_eq!(hooks.len(), 1);
+            assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+        }
     }
 }
 
