@@ -456,6 +456,69 @@ async fn next_in_bound_edit_refuses_when_the_mode_change_is_unsettled() {
     assert_eq!(in_flight_mode_change(true, "cancel").await, 1);
 }
 
+async fn permission_batch_across_mode_change(change_mode: bool, expected_reply: &str) {
+    const REPLY_OBSERVED: &str = "batch-permission-observed";
+    let edit = tool(
+        "edit-companion",
+        "Edit",
+        json!({"file_path":"fixture.txt", "old_string":"before", "new_string":"after"}),
+        "write",
+    );
+    let script = format!(
+        "{}stdout {}\nexpect-stdin-json {}\nwrite {REPLY_OBSERVED} {expected_reply}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        request(vec![read("prompted-read"), edit]),
+        reply(expected_reply),
+        idle(),
+    );
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    fixture.answer_before_tool(json!({"decision":"ask"}));
+    let turn = fixture.turn("permission-batch-mode", PROMPT);
+    tokio::pin!(turn);
+    let frame = tokio::select! {
+        _ = &mut turn => panic!("batch must wait for its first decision"),
+        frame = fixture.frame_of_type("tool_status") => frame,
+    };
+    assert_eq!(frame["status"], "pending_approval");
+    assert_eq!(frame["tool_call_id"], "prompted-read");
+    let gates = fixture.gates();
+    assert_eq!(gates.len(), 2, "preflight must gate the whole batch");
+    assert_eq!(gates[1]["tool_name"], "Edit");
+    if change_mode {
+        fixture.set_mode(ChatMode::Plan, false).await;
+        assert_eq!(fixture.configured_mode(), Some(ChatMode::Plan));
+    }
+    assert_eq!(
+        fixture
+            .decide(ChatDecision::Tool {
+                tool_call_id: "prompted-read",
+                decision: ToolDecision::Approve,
+            })
+            .await,
+        DecisionOutcome::Quiet,
+    );
+    assert_eq!(turn.await, CallerTurnEnd::Finished);
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace().join(REPLY_OBSERVED))
+            .ok()
+            .as_deref(),
+        Some(expected_reply),
+        "fake child must receive the exact batch permission reply"
+    );
+    assert_eq!(completed(&fixture.frames(), "permission-batch-mode"), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn batch_refuses_when_mode_tightens_during_a_prompted_tool() {
+    permission_batch_across_mode_change(true, "cancel").await;
+}
+
+#[tokio::test]
+async fn batch_allows_after_a_prompt_when_mode_stays_unchanged() {
+    permission_batch_across_mode_change(false, "proceed_once").await;
+}
+
 #[tokio::test]
 async fn synthetic_apply_patch_requires_every_target_to_be_in_bound() {
     // Synthetic input. Provider activation needs a version-pinned pre-effect capture.
