@@ -301,35 +301,50 @@ fn unmarked_python_remote_launch_matches_the_legacy_argv_for_each_mode() -> Resu
 #[cfg(unix)]
 #[test]
 fn marked_remote_launch_uses_prompt_free_provider_arguments() -> Result<()> {
-    for (name, mode) in [
-        ("claude-fresh", "interactive"),
-        ("claude-fresh", "one_shot"),
-        ("codex-fresh", "interactive"),
-        ("codex-fresh", "one_shot"),
-        ("droid-interactive", "interactive"),
-        ("droid-exec", "one_shot"),
-        ("grok-terminal", "interactive"),
-        ("grok-agent", "one_shot"),
-        ("agy-fresh", "interactive"),
-        ("agy-fresh", "one_shot"),
+    for (mode, fresh, resume) in [
+        ("interactive", "claude-fresh", "claude-resume"),
+        ("one_shot", "claude-fresh", "claude-resume"),
+        ("interactive", "codex-fresh", "codex-resume"),
+        ("one_shot", "codex-fresh", "codex-resume"),
+        (
+            "interactive",
+            "droid-interactive",
+            "droid-interactive-resume",
+        ),
+        ("one_shot", "droid-exec", "droid-exec-resume"),
+        ("interactive", "grok-terminal", "grok-resume"),
+        ("one_shot", "grok-agent", "grok-resume"),
+        ("interactive", "agy-fresh", "agy-resume"),
+        ("one_shot", "agy-fresh", "agy-resume"),
     ] {
-        let case = CommandCase::new(name)?;
-        let mut wire = serde_json::to_value(&case.payload)?;
-        wire["prompt_transport"] = json!("private_v1");
-        wire["execution_mode"] = json!(mode);
-        let payload: SpawnPayload = serde_json::from_value(wire)
-            .with_context(|| format!("decode the native private transport for {name} ({mode})"))?;
-        let argv = build_command(
-            &payload,
-            &case.cwd,
-            &case.home,
-            &case.sandbox,
-            &case.environment()?.env,
-        )?;
-        assert!(
-            argv.iter().all(|arg| !arg.contains(&payload.prompt)),
-            "marked {name} ({mode}) exposed its prompt in argv"
-        );
+        for name in [fresh, resume] {
+            let mut case = CommandCase::new(name)?;
+            let mut wire = serde_json::to_value(&case.payload)?;
+            wire["prompt_transport"] = json!("private_v1");
+            wire["execution_mode"] = json!(mode);
+            case.payload = serde_json::from_value(wire).with_context(|| {
+                format!("decode the native private transport for {name} ({mode})")
+            })?;
+            let environment = case.environment()?;
+            let argv = build_command(
+                &case.payload,
+                &case.cwd,
+                &case.home,
+                &case.sandbox,
+                &environment.env,
+            )?;
+            assert!(
+                argv.iter().all(|arg| !arg.contains(&case.payload.prompt)),
+                "marked {name} ({mode}) exposed its prompt in argv"
+            );
+            assert!(
+                environment
+                    .env
+                    .values()
+                    .all(|value| !value.contains(&case.payload.prompt)),
+                "marked {name} ({mode}) exposed its prompt in the environment"
+            );
+        }
     }
     Ok(())
 }
