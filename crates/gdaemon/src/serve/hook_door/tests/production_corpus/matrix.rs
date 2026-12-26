@@ -12,6 +12,9 @@ use crate::front_door::hook_execution::lanes::replay_observation::{
     BroadcastProbe, fault_hits, tool_progress,
 };
 
+mod verdicts;
+use verdicts::{Verdict, check_verdicts, expected_verdicts};
+
 pub(super) fn node_checkout(row: &Value) -> Result<Option<(Uuid, &str)>> {
     let Some(node) = row.get("node_checkout") else {
         return Ok(None);
@@ -158,7 +161,11 @@ fn canonicalize(value: &mut Value) {
     });
     match value {
         Value::String(text) => *text = UUID.replace_all(text, "<uuid>").into_owned(),
-        Value::Object(fields) => fields.values_mut().for_each(canonicalize),
+        Value::Object(fields) => {
+            fields.remove("_gobby_session_credential");
+            fields.remove("_gobby_delivery_receipt");
+            fields.values_mut().for_each(canonicalize);
+        }
         Value::Array(items) => items.iter_mut().for_each(canonicalize),
         _ => {}
     }
@@ -439,7 +446,7 @@ async fn deliver_setups(replay: &mut RouteReplay, row: &Value) -> Result<usize> 
     Ok(setup.len())
 }
 
-async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, usize)> {
+async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, usize, Verdict)> {
     let outage = json!({
         "endpoint": {
             "events": ["before_tool"], "can_block": true, "fail_closed": false, "retry_count": 0
@@ -558,9 +565,7 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
     let captured = replay.observation.take();
     shutdown(Some(replay.served)).await;
     let expected = &row["expect"];
-    let object = body.as_object_mut().context("native response object")?;
-    object.remove("_gobby_session_credential");
-    object.remove("_gobby_delivery_receipt");
+    ensure!(body.is_object(), "native response object");
     canonicalize(&mut body);
     let mut differences = Vec::new();
     let mut unwitnessed = Vec::new();
@@ -659,23 +664,24 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
             )
         );
     }
-    let verdict = if !witnessed {
-        "unmeasured"
-    } else if differences.is_empty() && unwitnessed.is_empty() {
-        "match"
+    let difference_text = differences.join(", ");
+    let verdict = if !witnessed || differences.is_empty() && !unwitnessed.is_empty() {
+        Verdict::Unmeasured
     } else if differences.is_empty() {
-        "unmeasured"
+        Verdict::Match
     } else {
-        "mismatch"
+        differences.sort();
+        Verdict::Mismatch(differences)
     };
     Ok((
         format!(
-            "{verdict} | {} | {} | {} | sessions (status, saved CLI owner): {before:?} -> {after:?}{evidence}{effect}",
+            "{} | {} | {difference_text} | {} | sessions (status, saved CLI owner): {before:?} -> {after:?}{evidence}{effect}",
+            verdict.label(),
             fault.owner(row),
-            differences.join(", "),
             unwitnessed.join(", ")
         ),
         setups,
+        verdict,
     ))
 }
 
@@ -719,7 +725,7 @@ fn production_hook_corpus_clean_delivery_cannot_prove_a_fault() -> Result<()> {
         .find(|row| row["id"] == "failing-webhook-dispatcher")
         .context("recorded dispatcher failure")?;
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool, Fault::None).await?;
+        let (verdict, setups, _) = measure(&row, pool, Fault::None).await?;
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         Ok(())
@@ -755,7 +761,7 @@ fn production_hook_corpus_session_manager_effect_order() -> Result<()> {
     }
     assert_eq!(order, ["get", "get", "start", "broadcast"]);
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        let (verdict, setups, _) = measure(&row, pool, Fault::for_row(&row)?).await?;
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         assert!(
@@ -789,7 +795,7 @@ fn production_hook_corpus_session_task_failure() -> Result<()> {
         [("get_session_tasks", "failed"), ("broadcast_event", "ok")]
     );
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        let (verdict, setups, _) = measure(&row, pool, Fault::for_row(&row)?).await?;
         assert_eq!(setups, 1);
         assert!(verdict.contains("[] -> [(\"active\", true)]"), "{verdict}");
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
@@ -819,7 +825,7 @@ fn production_hook_corpus_agent_run_manager_effect_order() -> Result<()> {
     assert_eq!(tail[1]["method"], "(attribute read)");
     assert_eq!(tail[1]["outcome"], "failed");
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        let (verdict, setups, _) = measure(&row, pool, Fault::for_row(&row)?).await?;
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         assert!(
@@ -858,7 +864,7 @@ fn production_hook_corpus_memory_manager_effect_order() -> Result<()> {
     assert_eq!(broadcast["method"], "broadcast_event");
     assert_eq!(broadcast["outcome"], "ok");
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        let (verdict, setups, _) = measure(&row, pool, Fault::for_row(&row)?).await?;
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         assert!(
@@ -896,7 +902,7 @@ fn production_hook_corpus_code_index_effect_order() -> Result<()> {
         ]
     );
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        let (verdict, setups, _) = measure(&row, pool, Fault::for_row(&row)?).await?;
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         assert!(
@@ -934,7 +940,7 @@ fn production_hook_corpus_terminal_registry_effect_order() -> Result<()> {
         ]
     );
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        let (verdict, setups, _) = measure(&row, pool, Fault::for_row(&row)?).await?;
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         assert!(
@@ -968,12 +974,39 @@ fn production_hook_corpus_broadcaster_effect_order() -> Result<()> {
         [("record_tool_start", "ok"), ("broadcast_event", "failed")]
     );
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        let (verdict, setups, _) = measure(&row, pool, Fault::for_row(&row)?).await?;
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         assert!(
             verdict.contains("committed tool start before broadcast"),
             "{verdict}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn production_hook_corpus_rejects_changed_decision() -> Result<()> {
+    let id = "claude-pre-tool-use";
+    let mut row = corpus()?
+        .into_iter()
+        .find(|row| row["id"] == id)
+        .context("recorded allow decision")?;
+    assert_eq!(row["expect"]["native_output"]["continue"], true);
+    row["expect"]["native_output"]["continue"] = json!(false);
+    let expected = expected_verdicts(CaseKind::Ordinary)
+        .remove(id)
+        .context("pinned verdict")?;
+    with_hook_database(async |pool| {
+        let (_, _, verdict) = measure(&row, pool, Fault::None).await?;
+        let error = check_verdicts(
+            &BTreeMap::from([(id.to_owned(), expected)]),
+            &BTreeMap::from([(id.to_owned(), verdict)]),
+        )
+        .expect_err("changed decision should fail the pinned comparison");
+        assert!(
+            error.to_string().contains("native_output.continue"),
+            "{error}"
         );
         Ok(())
     })
@@ -1019,6 +1052,7 @@ fn run_matrix(kind: CaseKind) -> Result<(usize, usize)> {
     let mut measured = 0;
     let mut setups = 0;
     let mut verdicts = BTreeMap::new();
+    let mut observed = BTreeMap::new();
     let mut failures = Vec::new();
     for row in corpus()? {
         if case_kind(&row)? != kind {
@@ -1027,16 +1061,15 @@ fn run_matrix(kind: CaseKind) -> Result<(usize, usize)> {
         let id = row["id"].as_str().context("case ID")?;
         let result = with_hook_database(async |pool| {
             let fault = Fault::for_row(&row)?;
-            let (verdict, count) = measure(&row, pool, fault).await?;
+            let (details, count, verdict) = measure(&row, pool, fault).await?;
             setups += count;
             measured += 1;
-            let class = verdict
-                .split(" | ")
-                .next()
-                .context("case verdict")?
-                .to_owned();
-            *verdicts.entry(class).or_insert(0) += 1;
-            println!("{id} | {verdict}");
+            *verdicts.entry(verdict.label()).or_insert(0) += 1;
+            ensure!(
+                observed.insert(id.to_owned(), verdict).is_none(),
+                "duplicate case {id}"
+            );
+            println!("{id} | {details}");
             Ok(())
         });
         if let Err(error) = result {
@@ -1049,5 +1082,6 @@ fn run_matrix(kind: CaseKind) -> Result<(usize, usize)> {
         failures.is_empty(),
         "{kind:?} corpus harness errors: {failures:?}"
     );
+    check_verdicts(&expected_verdicts(kind), &observed)?;
     Ok((measured, setups))
 }
