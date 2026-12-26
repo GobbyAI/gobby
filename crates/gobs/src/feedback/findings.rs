@@ -49,8 +49,8 @@ pub(super) struct Proposal {
     pub title: String,
     pub description: String,
     pub verification_evidence: String,
-    #[serde(default, deserialize_with = "present")]
-    pub priority: Option<Number>,
+    #[serde(default, deserialize_with = "whole_priority")]
+    pub priority: Option<i64>,
     // Python validates reviewer-proposed labels and supplies its own filing labels.
     #[serde(rename = "labels", default, deserialize_with = "present")]
     _labels: Option<Vec<String>>,
@@ -60,6 +60,21 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     value: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(value).map(Some)
+}
+
+fn whole_priority<'de, D: Deserializer<'de>>(value: D) -> Result<Option<i64>, D::Error> {
+    let priority = match Number::deserialize(value)?.as_f64() {
+        Some(1.0) => 1,
+        Some(2.0) => 2,
+        Some(3.0) => 3,
+        Some(4.0) => 4,
+        _ => {
+            return Err(serde::de::Error::custom(
+                "priority must be a whole number between 1 and 4",
+            ));
+        }
+    };
+    Ok(Some(priority))
 }
 
 impl Cluster {
@@ -86,15 +101,10 @@ impl Findings {
                 ));
             }
             if let Some(task) = &cluster.proposed_task
-                && (task.verification_evidence.trim().is_empty()
-                    || task.priority.as_ref().is_some_and(|priority| {
-                        !priority.as_f64().is_some_and(|value| {
-                            (1.0..=4.0).contains(&value) && value.fract() == 0.0
-                        })
-                    }))
+                && task.verification_evidence.trim().is_empty()
             {
                 return Err(FeedbackError::Invalid(
-                    "invalid task verification evidence or priority".into(),
+                    "invalid task verification evidence".into(),
                 ));
             }
             for id in &cluster.observation_ids {

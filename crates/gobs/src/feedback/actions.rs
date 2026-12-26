@@ -198,11 +198,7 @@ async fn apply_cluster(
         "llm-reviewed".into(),
         "awaiting-human-review".into(),
     ];
-    let mut priority = proposal
-        .priority
-        .as_ref()
-        .and_then(serde_json::Number::as_i64)
-        .unwrap_or(2);
+    let mut priority = proposal.priority.unwrap_or(2);
     if !verification.missing.is_empty() {
         labels.push("unverified-premise".into());
         priority = 3;
