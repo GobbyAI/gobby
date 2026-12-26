@@ -369,7 +369,10 @@ async fn launch_prompt_declines_an_operator_draft_without_waiting_or_typing() ->
     let terminal = launch.terminal_id.context("bound terminal")?;
     let file = private_prompt(MULTILINE)?;
     rig.pane.fire(Interrupt::Draft(terminal)).await;
-    assert_eq!(rig.ledger(terminal).await, ComposerRead::Draft);
+    assert!(matches!(
+        rig.ledger(terminal).await,
+        ComposerRead::Draft { .. }
+    ));
 
     let outcome = tokio::time::timeout(
         DRAFT_CHECK_LIMIT,
@@ -380,7 +383,10 @@ async fn launch_prompt_declines_an_operator_draft_without_waiting_or_typing() ->
 
     assert_eq!(outcome, LaunchPromptOutcome::NotReady);
     assert!(rig.pane.writes().is_empty());
-    assert_eq!(rig.ledger(terminal).await, ComposerRead::Draft);
+    assert!(matches!(
+        rig.ledger(terminal).await,
+        ComposerRead::Draft { .. }
+    ));
     assert_eq!(
         rig.pane.frame.lock().unwrap().as_deref(),
         Some("operator draft")

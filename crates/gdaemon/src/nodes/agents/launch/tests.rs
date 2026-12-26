@@ -1,5 +1,10 @@
-use super::{ExitReason, SrtInstallation, sandbox_from_inputs};
-use std::{fs, path::PathBuf};
+use super::{
+    ExitReason, SrtInstallation, exec_with_private_stdin, sandbox_from_inputs, write_private,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn installation() -> SrtInstallation {
     SrtInstallation {
