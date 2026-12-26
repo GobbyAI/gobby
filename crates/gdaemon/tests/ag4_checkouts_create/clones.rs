@@ -108,11 +108,20 @@ async fn recorded_clone_create_replays_schema_rows_and_git() -> Result<()> {
                 fixture.root.join("remote.git").display()
             ));
         }
-        let reply = create(&fixture, &arguments).await;
+        let mut reply = create(&fixture, &arguments).await;
         let id = reply["result"]["clone"]["id"]
             .as_str()
             .map(Uuid::parse_str)
             .transpose()?;
+        if id.is_some() {
+            for field in ["created_at", "updated_at"] {
+                let timestamp = reply["result"]["clone"][field]
+                    .as_str()
+                    .with_context(|| format!("{variant}: clone {field}"))?;
+                chrono::DateTime::parse_from_rfc3339(timestamp)?;
+                reply["result"]["clone"][field] = json!("<datetime>");
+            }
+        }
         let expected = fixture.materialize(&case["envelope"], id)?;
         let rows = fixture.rows().await?;
         let expected_rows = fixture.materialize(&recorded_rows(case, "after"), id)?;
@@ -227,6 +236,8 @@ async fn clone_create_reuses_a_branch_name_only_inside_the_clone() -> Result<()>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clone_create_refuses_pending_project_recovery() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let fixture = Fixture::open(Setup {
         native: true,
         ..Setup::default()
@@ -234,13 +245,12 @@ async fn clone_create_refuses_pending_project_recovery() -> Result<()> {
     .await?;
     let journal = fixture.repo.join(".gobby/.project-update-recovery");
     std::fs::create_dir_all(&journal)?;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
     std::fs::write(journal.join("pending.json"), b"{}")?;
     let before = fixture.rows().await?;
     let reply = create(&fixture, &json!({"branch_name": "pending"})).await;
-    assert!(
-        reply["result"]["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("recovery")),
+    assert_eq!(
+        reply["result"]["error_code"], "project_metadata_recovery_pending",
         "{reply}"
     );
     assert!(!clone_path(&fixture, "pending").exists());
