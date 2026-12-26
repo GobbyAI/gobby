@@ -29,6 +29,8 @@ pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
 pub mod casefold;
+#[cfg(feature = "postgres-pool")]
+pub mod checkout_admission;
 #[cfg(unix)]
 pub mod checkout_paths;
 #[cfg(feature = "child-process")]

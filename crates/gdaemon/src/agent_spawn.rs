@@ -22,6 +22,8 @@ use std::time::Duration;
 use gobby_agents::capture::TerminalIncarnation;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
+use gobby_agents::spawn_prepare::SpawnPrepareError;
+use gobby_core::checkout_admission::{self, Error as CheckoutError, Kind as CheckoutKind};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
@@ -251,6 +253,30 @@ impl SpawnHost {
         let result = self
             .pool
             .transaction(None, async |tx| {
+                if selection.machine == self.machine {
+                    let selected = selection
+                        .checkout
+                        .worktree
+                        .map(|id| (CheckoutKind::Worktree, id))
+                        .or_else(|| selection.checkout.clone.map(|id| (CheckoutKind::Clone, id)));
+                    let admitted = checkout_admission::admit_path(
+                        tx,
+                        selection.machine,
+                        selection.project,
+                        &selection.checkout.cwd,
+                    )
+                    .await;
+                    match admitted {
+                        Ok(identity) if selected.is_none() || selected == identity => (),
+                        Ok(_) | Err(CheckoutError::Stale) => {
+                            return Ok(Err(routed_refusal("checkout_stale", "Checkout changed")));
+                        }
+                        Err(CheckoutError::Busy) => {
+                            return Ok(Err(routed_refusal("checkout_busy", "Checkout is busy")));
+                        }
+                        Err(CheckoutError::Transaction(error)) => return Err(error.into()),
+                    }
+                }
                 // Task claims take the task row before session-variable locks.
                 let locked_task = match args.task_id.as_deref() {
                     Some(reference) => {
@@ -355,7 +381,18 @@ impl SpawnHost {
         {
             self.release_placement(attempt);
         }
-        let result = result.map_err(|_| SpawnError::Failed)?;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => match error.downcast_ref::<SpawnPrepareError>() {
+                Some(SpawnPrepareError::Checkout(CheckoutError::Busy)) => {
+                    return Ok(routed_refusal("checkout_busy", "Checkout is busy"));
+                }
+                Some(SpawnPrepareError::Checkout(CheckoutError::Stale)) => {
+                    return Ok(routed_refusal("checkout_stale", "Checkout changed"));
+                }
+                _ => return Err(SpawnError::Failed),
+            },
+        };
         let (attempt, sandbox) = match result {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(refusal),
