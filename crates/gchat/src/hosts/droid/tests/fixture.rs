@@ -25,7 +25,7 @@ use crate::hosts::{ChatHosts, ProviderHost};
 use crate::ws_config::{ChatMode, LiveConfig};
 use crate::ws_decisions::{ChatDecision, DecisionHost, DecisionOutcome, DecisionRequest};
 use crate::ws_heartbeat::ChatRuntime;
-use crate::ws_turn::{TurnEnd, TurnHost, TurnIdentity, TurnRequest};
+use crate::ws_turn::{TurnEnd, TurnHost, TurnIdentity, TurnRequest, TurnSession};
 
 const CONVERSATION: &str = "droid-fixture";
 const SESSION: &str = "22222222-0000-4000-8000-000000000002";
@@ -201,6 +201,24 @@ impl Fixture {
         )
         .await
         .expect("fixture decision must be recognized")
+    }
+
+    pub(super) async fn prepare(&self, request_id: &str) -> Result<(TurnSession, bool), String> {
+        let request = TurnRequest {
+            target: target(),
+            request_id: request_id.into(),
+            message_id: Some(request_id.into()),
+            provider: Some("droid".into()),
+            model: None,
+            content: String::new(),
+            content_blocks: Vec::new(),
+            pending: None,
+            live_config: None,
+            injected_context: None,
+        };
+        tokio::time::timeout(WAIT, self.hosts.prepare_with_host_status(&request))
+            .await
+            .expect("Droid prepare must finish")
     }
 
     pub(super) async fn turn(&self, request_id: &str, content: &str) -> CallerTurnEnd {

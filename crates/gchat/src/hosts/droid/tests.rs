@@ -137,6 +137,25 @@ async fn absent_launch_refuses_before_start_and_valid_launch_starts_one_child() 
 }
 
 #[tokio::test]
+async fn prepare_reports_a_child_start_once_and_reuses_the_session() {
+    let script = format!("{START}reply-json-rpc {}\nhang\n", initialized());
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+
+    let (first, started) = fixture.prepare("first-message").await.unwrap();
+    assert!(started);
+    assert_eq!(first.message_id, "first-message");
+    assert_eq!(first.config.provider.as_deref(), Some("droid"));
+    assert!(fixture.record(1).is_some());
+
+    let (second, started) = fixture.prepare("second-message").await.unwrap();
+    assert!(!started);
+    assert_eq!(second.message_id, "second-message");
+    assert_eq!(second.session_ref, first.session_ref);
+    assert!(fixture.record(2).is_none());
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn uncorrelated_initialization_never_delivers_a_prompt() {
     for id in [None, Some("different-initialization")] {
         let mut reply = json!({
