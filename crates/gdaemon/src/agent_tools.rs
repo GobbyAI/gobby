@@ -30,6 +30,8 @@ pub use assignment::install_assignment_notifier;
 
 const HUB_UNAVAILABLE: &str = "The Gobby PostgreSQL hub is unavailable";
 const ACTIVATION_FAILED: &str = "Agent definition activation failed";
+const SERVER: &str = "gobby-agents";
+const DESCRIPTION: &str = "Agent spawning - start, monitor, and manage subagents";
 
 pub(crate) fn family(
     pool: Arc<Pool>,
@@ -93,8 +95,8 @@ impl ToolFamily for AgentTools {
         let definition_pool = Arc::clone(&self.pool);
         let workspaces = self.workspaces.clone();
         ToolServer::new(
-            "gobby-agents",
-            "Agent spawning - start, monitor, and manage subagents",
+            SERVER,
+            DESCRIPTION,
             vec![
                 ToolDefinition::new(
                     "apply_persona",
