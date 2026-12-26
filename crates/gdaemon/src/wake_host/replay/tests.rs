@@ -1,11 +1,13 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::family::FamilyContext;
 use gobby_core::recovery_step::{RecoverySlot, StepTiming};
 use gobby_core::write_fence::WriteFence;
 use gobby_sessions::events::StatusTransition;
+use gobby_sessions::{mutate::update_status_in, status_sink_from};
 use serde_json::Value;
 use tokio::sync::Notify;
 
@@ -175,6 +177,75 @@ async fn committed_turn_end_coalesces_concurrent_notifications() -> Result<()> {
 }
 
 #[tokio::test]
+async fn startup_and_committed_notification_share_one_turn_end() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let session = id(12);
+    hub.session(session, "idle", 0, "terminal", None).await?;
+    let at = Utc::now();
+    set_status(&hub, session, "idle", at).await?;
+    message(&hub, session, at - TimeDelta::seconds(1)).await?;
+
+    let (startup, notification) = tokio::join!(
+        replay.open(fence),
+        replay.transition(effects(session, "idle", at))
+    );
+    startup?;
+    notification?;
+    replay.transition(effects(session, "idle", at)).await?;
+
+    assert_eq!(*sends.lock().unwrap(), [session]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_status_reaches_the_wake_through_its_subscription() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let session = id(13);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let pool = Arc::clone(&hub.pool);
+    let dispatch: Arc<Dispatch> = Arc::new(move |recipient| -> BoxFut<'static, _> {
+        let sender = sender.clone();
+        let pool = Arc::clone(&pool);
+        Box::pin(async move {
+            pool.get()
+                .await
+                .map_err(DomainError::internal)?
+                .query_one(
+                    "SELECT id FROM sessions WHERE id = $1 FOR UPDATE NOWAIT",
+                    &[&recipient],
+                )
+                .await
+                .map_err(DomainError::internal)?;
+            sender.send(recipient).map_err(DomainError::internal)?;
+            Ok(LiveWake::Deferred(None, "fixture"))
+        })
+    });
+    let replay = Arc::new(WakeReplay::new(Arc::clone(&hub.pool), dispatch));
+    let worker = replay.subscribe(Arc::new(StatusWorker(Arc::new(|_, _| {}))));
+    let context = FamilyContext::unconfigured();
+    let sink = status_sink_from(context.publisher(), Some(worker), None);
+    replay.open(fence).await?;
+    message(&hub, session, Utc::now() - TimeDelta::seconds(1)).await?;
+
+    hub.pool
+        .transaction(None, async |tx| -> Result<()> {
+            update_status_in(tx, session, "idle", None, sink).await?;
+            assert!(received.try_recv().is_err(), "before commit");
+            Ok(())
+        })
+        .await?;
+
+    let recipient = tokio::time::timeout(Duration::from_secs(2), received.recv())
+        .await
+        .context("the committed update must reach the replay dispatcher")?;
+    assert_eq!(recipient, Some(session));
+    replay.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn replay_matches_the_recorded_turn_end_status_cases() -> Result<()> {
     let corpus: Value = serde_json::from_str(include_str!(
         "../../../../../tests/contracts/agents_messaging/cases/replay.json"
@@ -253,7 +324,7 @@ async fn startup_leaves_web_chat_to_its_own_binding() -> Result<()> {
 }
 
 #[tokio::test]
-async fn revoked_or_replaced_lease_cannot_dispatch_replay() -> Result<()> {
+async fn replaced_lease_cannot_open_replay() -> Result<()> {
     let (hub, fence) = fixture().await?;
     let (replay, sends) = recorder(&hub);
     let session = id(9);
@@ -272,6 +343,44 @@ async fn revoked_or_replaced_lease_cannot_dispatch_replay() -> Result<()> {
 
     assert!(replay.open(fence).await.is_err());
     assert!(sends.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_lease_cannot_open_replay() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let session = id(14);
+    hub.session(session, "idle", 0, "terminal", None).await?;
+    message(&hub, session, Utc::now() - TimeDelta::seconds(1)).await?;
+    hub.pool.revoke_fence();
+
+    assert!(replay.open(fence).await.is_err());
+    assert!(sends.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lease_lost_after_open_refuses_the_committed_turn_end() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let session = id(15);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    replay.open(fence).await?;
+    let at = Utc::now();
+    set_status(&hub, session, "idle", at).await?;
+    message(&hub, session, at - TimeDelta::seconds(1)).await?;
+    let variables = hub.stored_variables(session).await?;
+    hub.pool.revoke_fence();
+
+    assert!(
+        replay
+            .transition(effects(session, "idle", at))
+            .await
+            .is_err()
+    );
+    assert!(sends.lock().unwrap().is_empty());
+    assert_eq!(hub.stored_variables(session).await?, variables);
     Ok(())
 }
 

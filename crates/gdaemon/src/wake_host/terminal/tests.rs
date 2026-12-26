@@ -2044,11 +2044,8 @@ async fn a_serve_built_host_writes_only_through_a_published_route() -> Result<()
 async fn focus_loss_on_the_published_registry_replays_the_held_wake() -> Result<()> {
     let rig = Rig::published(ComposerLedger::default()).await?;
     rig.publish()?;
-    let dispatcher = &rig
-        .published
-        .as_ref()
-        .context("a published rig")?
-        .dispatcher;
+    let published = rig.published.as_ref().context("a published rig")?;
+    let dispatcher = &published.dispatcher;
     let (session, terminal) = rig.seat(410).await?;
     let web = Requester {
         connection: Uuid::new_v4(),
@@ -2066,14 +2063,29 @@ async fn focus_loss_on_the_published_registry_replays_the_held_wake() -> Result<
         rig.dispatch_with(dispatcher, session, None).await?,
         skipped("pane_focused")
     );
+    let releases = Arc::new(AtomicUsize::new(0));
+    let production = focus_observer(
+        Arc::downgrade(&published.host),
+        Arc::clone(dispatcher),
+        Arc::new(NativeWebChatWake),
+    );
+    rig.pane.leases.set_focus_observer(Arc::new({
+        let releases = Arc::clone(&releases);
+        move |terminal| {
+            releases.fetch_add(1, Ordering::SeqCst);
+            production(terminal)
+        }
+    }));
     rig.pane.focus(terminal, false).await;
     assert!(rig.pane.leases.focus_held(terminal).await);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
     assert!(
         rig.pane.writes().is_empty(),
         "the web viewer keeps the hold"
     );
 
     rig.pane.leases.set_focus(second, web, false).await?;
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
     written(&rig, 2).await?;
     assert_eq!(rig.pane.writes(), wake_typed());
     stamped(&rig, session).await
