@@ -7,8 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use axum::{Router, http::StatusCode, routing::get};
+use bytes::Bytes;
+use futures_util::Stream;
 use gobby_core::child::{Captured, Cleanup, RunOutcome};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
@@ -115,6 +119,136 @@ async fn concurrent_first_requests_share_the_verified_model() -> io::Result<()> 
     assert_eq!(first.as_slice(), b"abc");
     assert_eq!(loads.load(Ordering::Relaxed), 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_first_loads_fetch_a_missing_model_once() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    let model = cache.join(MODEL.filename);
+    fs::remove_file(&model)?;
+    let engine = fixture::<Vec<u8>>(&cache);
+    let server = ModelServer::new(StatusCode::OK, b"abc").await?;
+    assert!(!model.exists());
+    assert_eq!(server.requests.load(Ordering::Relaxed), 0);
+
+    let load = |mut model: File, _: File, control: WhisperLoadControl| {
+        control.check()?;
+        let mut bytes = Vec::new();
+        model.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let deadline = fixture_deadline();
+    let fetch = async || server.fetch().await;
+    let (first, second) = tokio::join!(
+        engine.initialize_with_fetch(deadline, fetch, fetch, load),
+        engine.initialize_with_fetch(deadline, fetch, fetch, load),
+    );
+    let (first, second) = (first?, second?);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.as_slice(), b"abc");
+    assert_eq!(fs::read(model)?, b"abc");
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_model_hash_publishes_nothing() -> io::Result<()> {
+    let (kind, requests) = rejected_fetch(StatusCode::OK, b"bad").await?;
+    assert_eq!((kind, requests), (io::ErrorKind::InvalidData, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_model_fetch_publishes_nothing() -> io::Result<()> {
+    let (kind, requests) = rejected_fetch(StatusCode::SERVICE_UNAVAILABLE, b"abc").await?;
+    assert_eq!((kind, requests), (io::ErrorKind::Other, 1));
+    Ok(())
+}
+
+async fn rejected_fetch(
+    status: StatusCode,
+    body: &'static [u8],
+) -> io::Result<(io::ErrorKind, usize)> {
+    let (_root, cache) = verified_cache()?;
+    fs::remove_file(cache.join(MODEL.filename))?;
+    let engine = fixture::<()>(&cache);
+    let server = ModelServer::new(status, body).await?;
+    let fetch = async || server.fetch().await;
+    let error = engine
+        .initialize_with_fetch(fixture_deadline(), fetch, fetch, unset_loader)
+        .await
+        .expect_err("a rejected model must never reach the loader");
+    let files = fs::read_dir(&cache)?
+        .map(|entry| entry.map(|file| file.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(files, [VAD.filename]);
+    Ok((error.kind(), server.requests.load(Ordering::Relaxed)))
+}
+
+struct ModelServer {
+    url: String,
+    client: reqwest::Client,
+    requests: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl ModelServer {
+    async fn new(status: StatusCode, body: &'static [u8]) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/model", listener.local_addr()?);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(io::Error::other)?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&requests);
+        let router = Router::new().route(
+            "/model",
+            get(move || async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                (status, body)
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        Ok(Self {
+            url,
+            client,
+            requests,
+            server,
+        })
+    }
+
+    async fn fetch(&self) -> io::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
+        let response = self
+            .client
+            .get(&self.url)
+            .send()
+            .await
+            .map_err(io::Error::other)?;
+        let response = response.error_for_status().map_err(io::Error::other)?;
+        let bytes = response.bytes().await.map_err(io::Error::other)?;
+        Ok(futures_util::stream::iter([Ok(bytes)]))
+    }
+}
+
+impl Drop for ModelServer {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+// Tests-first shim: exercise the current cache-only behavior at the future fetch seam.
+impl<T: Send + Sync + 'static> LazyWhisper<T> {
+    async fn initialize_with_fetch<S: Stream<Item = io::Result<Bytes>>>(
+        &self,
+        deadline: Instant,
+        _fetch_model: impl AsyncFnOnce() -> io::Result<S>,
+        _fetch_vad: impl AsyncFnOnce() -> io::Result<S>,
+        load: impl FnOnce(File, File, WhisperLoadControl) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<Arc<T>> {
+        self.initialize(deadline, load).await
+    }
 }
 
 #[tokio::test]
