@@ -1,0 +1,394 @@
+use gobby_daemon::completion_delivery::{RevokeFailure, RevokeRun};
+use gobby_daemon::node_commands::{
+    CommandFrame, OkReply, ReplyFrame, ReplyResult, ReplyTag, StopExactCommand, StopExactResult,
+    StopExactStatus, TrueFlag,
+};
+
+use super::*;
+
+const EFFECT_BOUND: Duration = Duration::from_secs(20);
+const COMMIT_GATE: i64 = 2_603_301;
+
+#[derive(Clone, Copy)]
+enum RevokeResponse {
+    Incomplete,
+    Withhold,
+    SupersedeLease,
+}
+
+async fn prompt_stop_marker(pool: &Pool, run_id: Uuid) -> Result<(String, Value)> {
+    let client = pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT status, COALESCE(resume_metadata_json -> 'remote_stop', 'null'::jsonb)::text
+             FROM agent_runs WHERE id = $1",
+            &[&run_id],
+        )
+        .await?;
+    Ok((row.get(0), serde_json::from_str(&row.get::<_, String>(1))?))
+}
+
+fn assert_exact_marker(marker: &Value, terminal_pending: bool) {
+    assert_eq!(marker["run_id"], RUN.to_string());
+    assert_eq!(marker["terminal_id"], TERM.to_string());
+    assert_eq!(marker["machine_id"], NODE.to_string());
+    assert_eq!(marker["attempt_generation"], 1);
+    assert_eq!(marker["expected_host_epoch"], EPOCH);
+    assert_eq!(marker["workspace_held"], true);
+    assert_eq!(marker["terminal_stop_pending"], terminal_pending);
+}
+
+fn observe_revoke(fixture: &Fixture, response: RevokeResponse) -> RevokeRun {
+    let pool = fixture.pool.clone();
+    let effects = fixture.effects.0.clone();
+    Arc::new(move |run_id| {
+        let pool = pool.clone();
+        let effects = effects.clone();
+        Box::pin(async move {
+            let (status, marker) = prompt_stop_marker(&pool, run_id)
+                .await
+                .expect("read the committed failure from the revocation callback");
+            assert_eq!(status, "error");
+            assert_exact_marker(&marker, true);
+            effects.lock().unwrap().push(Effect::Revoke(run_id));
+            match response {
+                RevokeResponse::Incomplete => Err(RevokeFailure::Incomplete("fixture".into())),
+                RevokeResponse::Withhold => std::future::pending().await,
+                RevokeResponse::SupersedeLease => {
+                    pool.get()
+                        .await
+                        .expect("read the runtime fixture")
+                        .execute(
+                            "UPDATE deployment_runtime SET fencing_epoch = 2
+                             WHERE deployment_token = $1",
+                            &[&DEPLOYMENT],
+                        )
+                        .await
+                        .expect("supersede the existing writer lease");
+                    Ok(())
+                }
+            }
+        })
+    })
+}
+
+fn expect_exact_frame(frame: Option<CommandFrame>) -> StopExactCommand {
+    let Some(CommandFrame::StopExact(frame)) = frame else {
+        panic!("expected agent.stop_exact for the committed failure, got {frame:?}");
+    };
+    assert_eq!(frame.payload.run_id, RUN.to_string());
+    assert_eq!(frame.payload.terminal_id, TERM.to_string());
+    assert_eq!(frame.payload.expected_host_epoch.as_deref(), Some(EPOCH));
+    frame
+}
+
+fn stop_reply(request_id: String, epoch: &str) -> ReplyFrame {
+    ReplyFrame::Ok(OkReply {
+        frame_type: ReplyTag,
+        v: CONTRACT_VERSION,
+        request_id,
+        ok: TrueFlag,
+        result: ReplyResult::StopExact(StopExactResult {
+            status: StopExactStatus::Stopped,
+            observed_host_epoch: Some(epoch.into()),
+        }),
+    })
+}
+
+#[tokio::test]
+async fn prompt_failure_revokes_before_exact_stop_and_completes_once() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke(&fixture, RevokeResponse::Incomplete);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        ..fixture.services()
+    };
+    let request = submit(failure(RUN), Some(&services));
+    tokio::pin!(request);
+    let frame = tokio::time::timeout(EFFECT_BOUND, async {
+        tokio::select! {
+            reply = &mut request => panic!("request completed before exact stop: {}", reply.status()),
+            command = commands.recv() => expect_exact_frame(command),
+        }
+    })
+    .await?;
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN)],
+    );
+    commands.resolve(stop_reply(frame.request_id, EPOCH));
+    expect_response(
+        tokio::time::timeout(EFFECT_BOUND, request).await?,
+        StatusCode::OK,
+        json!({ "failed": true }),
+    )
+    .await?;
+    expect_response(
+        submit(failure(RUN), Some(&services)).await,
+        StatusCode::OK,
+        json!({ "failed": false }),
+    )
+    .await?;
+    let (status, marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    assert_eq!(status, "error");
+    assert_exact_marker(&marker, false);
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN), Effect::Completion(RUN)],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_completes_after_revoke_and_stop_timeouts() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke(&fixture, RevokeResponse::Withhold);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        ..fixture.services()
+    };
+    let response = tokio::time::timeout(EFFECT_BOUND, async {
+        let request = submit(failure(RUN), Some(&services));
+        tokio::pin!(request);
+        tokio::select! {
+            reply = &mut request => panic!("request completed before exact stop: {}", reply.status()),
+            command = commands.recv() => { expect_exact_frame(command); }
+        }
+        request.await
+    })
+    .await?;
+    expect_response(response, StatusCode::OK, json!({ "failed": true })).await?;
+    let (status, marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    assert_eq!(status, "error");
+    assert_exact_marker(&marker, true);
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN), Effect::Completion(RUN)],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_starts_no_further_effect_after_losing_the_lease() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke(&fixture, RevokeResponse::SupersedeLease);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        ..fixture.services()
+    };
+    let response = tokio::time::timeout(EFFECT_BOUND, async {
+        tokio::select! {
+            command = commands.recv() => panic!("stale authority sent a command: {command:?}"),
+            reply = submit(failure(RUN), Some(&services)) => reply,
+        }
+    })
+    .await?;
+    expect_response(response, StatusCode::OK, json!({ "failed": true })).await?;
+    let (status, marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    assert_eq!(status, "error");
+    assert_exact_marker(&marker, true);
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN)],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_refuses_another_requests_proof_and_a_wrong_epoch() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let sender = hub.registry.command_sender(NODE).unwrap();
+    let revoke = observe_revoke(&fixture, RevokeResponse::Incomplete);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        ..fixture.services()
+    };
+    let response = tokio::time::timeout(EFFECT_BOUND, async {
+        let request = submit(failure(RUN), Some(&services));
+        tokio::pin!(request);
+        let original = tokio::select! {
+            reply = &mut request => panic!("request completed before exact stop: {}", reply.status()),
+            command = commands.recv() => expect_exact_frame(command),
+        };
+        let other_id = Uuid::new_v4();
+        let other_terminal = Uuid::new_v4();
+        let mut other = original.clone();
+        other.request_id = other_id.to_string();
+        other.payload.terminal_id = other_terminal.to_string();
+        let exchange = async {
+            let answer = async {
+                let Some(CommandFrame::StopExact(other)) = commands.recv().await else {
+                    panic!("expected the other exact stop request");
+                };
+                assert_eq!(other.request_id, other_id.to_string());
+                assert_eq!(other.payload.terminal_id, other_terminal.to_string());
+                commands.resolve(stop_reply(other.request_id, EPOCH));
+            };
+            let (reply, ()) = tokio::join!(
+                sender.request(other_id, CommandFrame::StopExact(other)),
+                answer,
+            );
+            assert_eq!(reply, Some(stop_reply(other_id.to_string(), EPOCH)));
+        };
+        tokio::select! {
+            biased;
+            reply = &mut request => panic!("request completed without matching proof: {}", reply.status()),
+            () = exchange => {}
+        }
+        commands.resolve(stop_reply(original.request_id, "different-host-epoch"));
+        request.await
+    })
+    .await?;
+    expect_response(response, StatusCode::OK, json!({ "failed": true })).await?;
+    let (status, marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    assert_eq!(status, "error");
+    assert_exact_marker(&marker, true);
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN), Effect::Completion(RUN)],
+    );
+    Ok(())
+}
+
+async fn install_commit_probe(pool: &Pool, wait: bool) -> Result<()> {
+    let mut client = pool.get().await?;
+    let setup = client.transaction().await?;
+    setup.batch_execute("SET LOCAL ROLE NONE").await?;
+    let action = if wait {
+        format!("PERFORM pg_advisory_xact_lock({COMMIT_GATE});")
+    } else {
+        "RAISE check_violation USING MESSAGE = 'fixture deferred commit rejection';".into()
+    };
+    setup
+        .batch_execute(&format!(
+            "CREATE FUNCTION test_prompt_failure_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN {action} RETURN NEW; END; $$;
+         CREATE CONSTRAINT TRIGGER test_prompt_failure_commit
+         AFTER UPDATE ON agent_runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         WHEN (NEW.status = 'error') EXECUTE FUNCTION test_prompt_failure_commit();"
+        ))
+        .await?;
+    setup.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_does_not_start_effects_if_commit_is_rejected() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    install_commit_probe(&fixture.pool, false).await?;
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke(&fixture, RevokeResponse::Incomplete);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        ..fixture.services()
+    };
+    let response = tokio::time::timeout(EFFECT_BOUND, async {
+        tokio::select! {
+            biased;
+            command = commands.recv() => panic!("rejected commit sent a command: {command:?}"),
+            reply = submit(failure(RUN), Some(&services)) => reply,
+        }
+    })
+    .await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        prompt_stop_marker(&fixture.pool, RUN).await?,
+        ("running".into(), Value::Null),
+    );
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_starts_no_effects_with_an_indeterminate_commit() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    install_commit_probe(&fixture.pool, true).await?;
+    let mut client = fixture.pool.get().await?;
+    let gate = client.transaction().await?;
+    gate.batch_execute("SET LOCAL ROLE NONE").await?;
+    gate.query_one("SELECT pg_advisory_xact_lock($1)", &[&COMMIT_GATE])
+        .await?;
+    let gate_pid: i32 = gate.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke(&fixture, RevokeResponse::Incomplete);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        ..fixture.services()
+    };
+    let kill_commit = async {
+        loop {
+            gate.execute("SELECT pg_stat_clear_snapshot()", &[]).await?;
+            let row = gate.query_opt(
+                "SELECT locks.pid FROM pg_locks locks JOIN pg_stat_activity activity USING (pid)
+                 WHERE locks.locktype = 'advisory' AND NOT locks.granted
+                   AND $1 = ANY(pg_blocking_pids(locks.pid)) AND activity.query = 'COMMIT'",
+                &[&gate_pid],
+            ).await?;
+            if let Some(row) = row {
+                let pid: i32 = row.get(0);
+                let killed: bool = gate
+                    .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+                    .await?
+                    .get(0);
+                anyhow::ensure!(
+                    killed,
+                    "test backend must terminate before acknowledging commit"
+                );
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let request = async {
+        tokio::select! {
+            biased;
+            command = commands.recv() => panic!("unconfirmed commit sent a command: {command:?}"),
+            reply = submit(failure(RUN), Some(&services)) => reply,
+        }
+    };
+    let (terminated, response) =
+        tokio::time::timeout(EFFECT_BOUND, async { tokio::join!(kill_commit, request) }).await?;
+    terminated?;
+    gate.rollback().await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        prompt_stop_marker(&fixture.pool, RUN).await?,
+        ("running".into(), Value::Null),
+    );
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+    Ok(())
+}

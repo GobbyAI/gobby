@@ -20,6 +20,8 @@ use http_body_util::BodyExt;
 use serde_json::{json, value::RawValue};
 use uuid::Uuid;
 
+use super::HubNodes;
+use crate::completion_delivery::RevokeRun;
 use crate::node_commands::{
     CONTRACT_VERSION, PromptDeliveryFailureBody, PromptDeliveryFailureResult,
 };
@@ -27,6 +29,8 @@ use crate::node_commands::{
 pub struct PromptFailureServices<'a> {
     pub pool: &'a Pool,
     pub terminal: &'a dyn RunTerminal,
+    pub nodes: Option<&'a HubNodes>,
+    pub revoke: Option<&'a RevokeRun>,
     pub completion: &'a dyn CompletionDelivery,
     pub sessions: StatusSink,
     pub held_terminals: &'a [Uuid],

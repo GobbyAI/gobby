@@ -14,11 +14,15 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::node_commands::CONTRACT_VERSION;
 use gobby_daemon::nodes::prompt_delivery_failure::{PromptFailureServices, serve};
+use gobby_daemon::nodes::{HubNodes, channel::ChannelTiming, registry::Registry};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use uuid::{Uuid, uuid};
 
 use super::fixture_database::ready_database;
+
+#[path = "node_prompt_delivery_failure_exact_stop.rs"]
+mod exact_stop;
 
 const HUB: Uuid = uuid!("90660000-0000-4000-8000-000000000001");
 const NODE: Uuid = uuid!("90660000-0000-4000-8000-000000000002");
@@ -80,10 +84,11 @@ async fn expect_response(response: Response, status: StatusCode, expected: Value
 enum Effect {
     Stop(TerminalIncarnation, Duration),
     Completion(Uuid),
+    Revoke(Uuid),
 }
 
 #[derive(Default)]
-struct Effects(Mutex<Vec<Effect>>, Option<StopOutcome>);
+struct Effects(Arc<Mutex<Vec<Effect>>>, Option<StopOutcome>);
 
 impl RunTerminal for Effects {
     fn present<'a>(
@@ -134,7 +139,7 @@ impl CompletionDelivery for Effects {
 }
 
 struct Fixture {
-    pool: Pool,
+    pool: Arc<Pool>,
     effects: Effects,
     _database: RunDatabase,
 }
@@ -187,7 +192,7 @@ impl Fixture {
         )).await?;
         drop(client);
         Ok(Some(Self {
-            pool,
+            pool: Arc::new(pool),
             effects: Effects::default(),
             _database: database,
         }))
@@ -197,9 +202,19 @@ impl Fixture {
         PromptFailureServices {
             pool: &self.pool,
             terminal: &self.effects,
+            nodes: None,
+            revoke: None,
             completion: &self.effects,
             sessions: Arc::new(|_| {}),
             held_terminals: &[],
+        }
+    }
+
+    fn hub(&self) -> HubNodes {
+        HubNodes {
+            db: self.pool.clone(),
+            registry: Registry::default(),
+            timing: ChannelTiming::default(),
         }
     }
 }
