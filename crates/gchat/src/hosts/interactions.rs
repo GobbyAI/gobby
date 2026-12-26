@@ -67,7 +67,7 @@ pub fn should_supersede_pending_plan(
 #[derive(Default)]
 pub struct PlanState {
     pending_mode: Option<ChatMode>,
-    approved: bool,
+    pub(super) approved: bool,
     pub(super) feedback: Option<Arc<str>>,
 }
 
@@ -96,45 +96,9 @@ impl PlanState {
         self.clear_feedback();
     }
 
+    #[cfg(test)]
     pub fn context(&self, mode: ChatMode) -> Option<String> {
-        if mode != ChatMode::Plan {
-            return None;
-        }
-        if self.approved {
-            return Some(
-                concat!(
-                    "<plan-mode status=\"approved\">\n",
-                    "The user has approved your plan, but you are still in PLAN MODE.\n",
-                    "Do not execute changes until the session is explicitly switched to YOLO.\n",
-                    "</plan-mode>"
-                )
-                .into(),
-            );
-        }
-        let mut context = String::from(concat!(
-            "<plan-mode status=\"active\">\n",
-            "You are in PLAN MODE. Your role is to research and design, not execute.\n\n",
-            "ALLOWED: Read, Glob, Grep, gcode via Bash for code navigation (gcode outline/search/symbol), read-only Bash (ls, cat, grep, git status/log/diff, find)\n",
-            "BLOCKED: Edit, Write, NotebookEdit, write/destructive Bash/exec_command\n\n",
-            "Answer questions normally. Only produce a plan when the user asks you to plan, design, or build something.\n\n",
-            "When you do present a plan, structure it with:\n",
-            "1. Summary of changes needed\n",
-            "2. Files to modify and what changes to make\n",
-            "3. Implementation order\n",
-            "4. Verification steps\n\n",
-            "When you present a plan as message text, the message MUST use this exact format:\n",
-            "<proposed_plan>\n...the full plan...\n</proposed_plan>\n",
-            "Without the <proposed_plan> wrapper the plan cannot reach the user's approval UI and is lost. Never wrap answers or status text in these tags.\n",
-            "A plan delivered through a structured plan tool (ExitSpecMode, plan_update) is submitted as plain content — no tags.\n",
-            "The user will approve or request changes via the chat UI.\n\n"
-        ));
-        if let Some(feedback) = &self.feedback {
-            context.push_str("USER FEEDBACK on previous plan:\n");
-            context.push_str(feedback);
-            context.push_str("\nAddress the feedback and present the revised plan. Prose plans go wrapped in <proposed_plan> tags again; structured plan tools (ExitSpecMode, plan_update) submit plain content.\n");
-        }
-        context.push_str("</plan-mode>");
-        Some(context)
+        managed_mode_context(mode, self.approved, self.feedback.as_deref())
     }
 
     pub fn take_approved_mode(&mut self, mode: ChatMode) -> Option<ChatMode> {
@@ -143,6 +107,51 @@ impl PlanState {
         }
         self.pending_mode.take()
     }
+}
+
+pub(super) fn managed_mode_context(
+    mode: ChatMode,
+    approved: bool,
+    feedback: Option<&str>,
+) -> Option<String> {
+    if mode != ChatMode::Plan {
+        return None;
+    }
+    if approved {
+        return Some(
+            concat!(
+                "<plan-mode status=\"approved\">\n",
+                "The user has approved your plan, but you are still in PLAN MODE.\n",
+                "Do not execute changes until the session is explicitly switched to YOLO.\n",
+                "</plan-mode>"
+            )
+            .into(),
+        );
+    }
+    let mut context = String::from(concat!(
+        "<plan-mode status=\"active\">\n",
+        "You are in PLAN MODE. Your role is to research and design, not execute.\n\n",
+        "ALLOWED: Read, Glob, Grep, gcode via Bash for code navigation (gcode outline/search/symbol), read-only Bash (ls, cat, grep, git status/log/diff, find)\n",
+        "BLOCKED: Edit, Write, NotebookEdit, write/destructive Bash/exec_command\n\n",
+        "Answer questions normally. Only produce a plan when the user asks you to plan, design, or build something.\n\n",
+        "When you do present a plan, structure it with:\n",
+        "1. Summary of changes needed\n",
+        "2. Files to modify and what changes to make\n",
+        "3. Implementation order\n",
+        "4. Verification steps\n\n",
+        "When you present a plan as message text, the message MUST use this exact format:\n",
+        "<proposed_plan>\n...the full plan...\n</proposed_plan>\n",
+        "Without the <proposed_plan> wrapper the plan cannot reach the user's approval UI and is lost. Never wrap answers or status text in these tags.\n",
+        "A plan delivered through a structured plan tool (ExitSpecMode, plan_update) is submitted as plain content — no tags.\n",
+        "The user will approve or request changes via the chat UI.\n\n"
+    ));
+    if let Some(feedback) = feedback {
+        context.push_str("USER FEEDBACK on previous plan:\n");
+        context.push_str(feedback);
+        context.push_str("\nAddress the feedback and present the revised plan. Prose plans go wrapped in <proposed_plan> tags again; structured plan tools (ExitSpecMode, plan_update) submit plain content.\n");
+    }
+    context.push_str("</plan-mode>");
+    Some(context)
 }
 
 enum Kind {
