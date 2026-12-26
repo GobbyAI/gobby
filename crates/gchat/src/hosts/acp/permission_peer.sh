@@ -22,8 +22,11 @@ while IFS= read -r frame; do
             prompt_id=$(request_id "$frame")
             printf '{"jsonrpc":"2.0","id":401,"method":"session/request_permission","params":{"sessionId":"session-1","toolCall":{"toolCallId":"read-1","name":"Read","kind":"read","rawInput":{"path":"original.txt"}},"options":[%s]}}\n' "$permission_options"
             IFS= read -r reply
-            printf '%s\n' "$reply" > "$1"
+            printf '%s\n' "$reply" >> "$1"
             printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id"
+            ;;
+        *'"id":401,'*|*'"id":401}'*)
+            printf '%s\n' "$frame" >> "$1"
             ;;
     esac
 done

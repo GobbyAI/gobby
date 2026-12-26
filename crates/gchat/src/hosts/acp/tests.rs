@@ -16,11 +16,12 @@ use super::permission_reply;
 use crate::turn_hooks::ToolInput;
 
 mod hook_gate;
+pub(in crate::hosts) use hook_gate::replacing_port;
 
 const PEER: &str = include_str!("permission_peer.sh");
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-struct Scratch(PathBuf);
+pub(in crate::hosts) struct Scratch(pub(in crate::hosts) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -60,7 +61,7 @@ async fn permission_outcome(replace: bool) -> Value {
     outcome
 }
 
-async fn permission_exchange(
+pub(in crate::hosts) async fn permission_exchange(
     callback: PreToolCallback,
     offer_once: bool,
     prompt_timeout: Duration,
@@ -129,8 +130,15 @@ async fn permission_exchange(
     .await
     .expect("prompt should complete after the permission response");
     drop(prompt);
+    client
+        .create_session(None)
+        .await
+        .expect("flush all permission responses through the peer");
     client.stop().await;
-    let received: Value = serde_json::from_slice(&fs::read(response).expect("captured permission"))
+    let replies = fs::read_to_string(response).expect("captured permission replies");
+    let mut replies = replies.lines();
+    let received: Value = serde_json::from_str(replies.next().expect("peer received a reply"))
         .expect("valid ACP permission JSON");
+    assert!(replies.next().is_none(), "peer received a duplicate reply");
     received["result"]["outcome"].clone()
 }

@@ -43,6 +43,13 @@ struct Port {
     events: Mutex<Vec<LifecycleEvent>>,
 }
 
+pub(in crate::hosts) fn replacing_port() -> Arc<dyn LifecyclePort> {
+    Arc::new(Port {
+        hook: Hook::Replace,
+        events: Mutex::default(),
+    })
+}
+
 impl LifecyclePort for Port {
     fn evaluate<'a>(
         &'a self,
