@@ -475,27 +475,87 @@ async fn conflicting_merge_aborts_and_keeps_checkout_and_rows() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gobby_only_dirt_and_a_preexisting_stash_survive_landing() -> Result<()> {
-    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    use std::sync::Arc;
+
+    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
     let target = fixture.checkout();
     std::fs::write(target.join("tracked.txt"), "earlier user data\n")?;
     git(&target, &["stash", "push", "-m", "earlier stash"])?;
-    let stash = git(&target, &["stash", "list", "--format=%H"])?;
-    assert!(!stash.trim().is_empty());
-    std::fs::create_dir_all(target.join(".gobby"))?;
-    let metadata = target.join(".gobby/synthetic-sync.txt");
-    std::fs::write(&metadata, "base sync state\n")?;
-    git(&target, &["add", ".gobby/synthetic-sync.txt"])?;
-    git(&target, &["commit", "-m", "Track sync state"])?;
-    std::fs::write(&metadata, "dirty sync state\n")?;
-    let answer = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    let earlier = git(&target, &["rev-parse", "refs/stash"])?;
+    let metadata = dirty_gobby_sync_file(&target)?;
+    let owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
+    owner
+        .batch_execute("BEGIN; LOCK TABLE worktrees IN SHARE MODE")
+        .await?;
+    let target_ref = target.join(".git/refs/heads/main");
+    let before = std::fs::read_to_string(&target_ref)?;
+    let mut merge = start_merge(&fixture);
+    wait_for_ref_move(&target_ref, &before, &mut merge).await?;
+    let operation = git(&target, &["rev-parse", "refs/stash"])?;
+    assert_ne!(operation, earlier, "the merge produced its own stash");
+
+    std::fs::write(fixture.worktree.join("tracked.txt"), "other writer\n")?;
+    git(&fixture.worktree, &["stash", "push", "-m", "other writer"])?;
+    let concurrent = git(&fixture.worktree, &["rev-parse", "refs/stash"])?;
+    owner.batch_execute("ROLLBACK").await?;
+    let answer = merge.await?;
     assert_eq!(answer["result"]["landing"], "merge", "{answer}");
     assert_eq!(answer["result"]["merged"], true, "{answer}");
+    assert_eq!(answer["result"]["stash_sha"], operation.trim(), "{answer}");
+    assert!(
+        answer["result"]["stash_notice"]
+            .as_str()
+            .is_some_and(|notice| notice.contains("kept"))
+    );
     assert_eq!(std::fs::read_to_string(metadata)?, "dirty sync state\n");
-    assert_eq!(git(&target, &["stash", "list", "--format=%H"])?, stash);
+    let stash = git(&target, &["stash", "list", "--format=%H"])?;
+    assert_eq!(
+        stash.lines().collect::<Vec<_>>(),
+        [concurrent.trim(), operation.trim(), earlier.trim()]
+    );
     assert_eq!(
         fixture.status().await?,
         json!({"status":"merged","merged":true,"cleanup":true})
     );
+    Ok(())
+}
+
+fn dirty_gobby_sync_file(target: &Path) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(target.join(".gobby"))?;
+    let metadata = target.join(".gobby/synthetic-sync.txt");
+    std::fs::write(&metadata, "base sync state\n")?;
+    git(target, &["add", ".gobby/synthetic-sync.txt"])?;
+    git(target, &["commit", "-m", "Track sync state"])?;
+    std::fs::write(&metadata, "dirty sync state\n")?;
+    Ok(metadata)
+}
+
+fn assert_retained_stash(target: &Path, reply: &Value) -> Result<()> {
+    let oid = reply["result"]["stash_sha"]
+        .as_str()
+        .context("operation stash SHA")?;
+    let stashes = git(target, &["stash", "list", "--format=%H%x00%gs"])?;
+    assert!(stashes.lines().any(|entry| {
+        entry
+            .split_once('\0')
+            .is_some_and(|(listed, subject)| listed == oid && subject.contains("gobby-merge"))
+    }));
+    let object = format!("{oid}:.gobby/synthetic-sync.txt");
+    assert_eq!(git(target, &["show", &object])?, "dirty sync state\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_conflict_retains_the_restored_gobby_stash() -> Result<()> {
+    let fixture = Fixture::open(Base::Diverged).await?;
+    let target = fixture.checkout();
+    let metadata = dirty_gobby_sync_file(&target)?;
+    let before = fixture.rows().await?;
+    let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(reply["result"]["has_conflicts"], true, "{reply}");
+    assert_eq!(std::fs::read_to_string(metadata)?, "dirty sync state\n");
+    assert_retained_stash(&target, &reply)?;
+    assert_eq!(fixture.rows().await?, before);
     Ok(())
 }
 
@@ -647,31 +707,24 @@ fn assert_unsettled(reply: &Value) {
     assert!(reply["result"].to_string().contains("unsettled"), "{reply}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn merge_can_settle_under_a_new_lease_without_a_second_commit() -> Result<()> {
-    use crate::ag4_checkouts_fence::{arm, rebind};
-    use std::{sync::Arc, time::Duration};
+fn start_merge(fixture: &std::sync::Arc<Fixture>) -> tokio::task::JoinHandle<Value> {
+    let fixture = std::sync::Arc::clone(fixture);
+    tokio::spawn(async move { fixture.merge(json!({"worktree_id": WORKTREE})).await })
+}
 
-    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
-    let owner = arm(&fixture._database, &fixture.pool).await?;
-    let target = fixture.checkout();
-    let target_ref = target.join(".git/refs/heads/main");
-    let before = std::fs::read_to_string(&target_ref)?;
-    let rows = fixture.rows().await?;
-    // Reads can proceed while row settlement waits for the write lock.
-    owner
-        .batch_execute("BEGIN; LOCK TABLE worktrees IN SHARE MODE")
-        .await?;
-    let mut merge = tokio::spawn({
-        let fixture = Arc::clone(&fixture);
-        async move { fixture.merge(json!({"worktree_id": WORKTREE})).await }
-    });
-    let landed = tokio::time::timeout(Duration::from_secs(15), async {
+async fn wait_for_ref_move(
+    target_ref: &Path,
+    before: &str,
+    merge: &mut tokio::task::JoinHandle<Value>,
+) -> Result<String> {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             tokio::select! {
-                reply = &mut merge => anyhow::bail!("merge answered before moving the ref: {}", reply?),
+                reply = &mut *merge => anyhow::bail!("merge answered before moving the ref: {}", reply?),
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                    let observed = std::fs::read_to_string(&target_ref)?;
+                    let observed = std::fs::read_to_string(target_ref)?;
                     if observed != before {
                         return Ok(observed);
                     }
@@ -679,12 +732,34 @@ async fn merge_can_settle_under_a_new_lease_without_a_second_commit() -> Result<
             }
         }
     })
-    .await;
+    .await
+    .context("waiting for target ref move")?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_can_settle_under_a_new_lease_without_a_second_commit() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rebind};
+    use std::sync::Arc;
+
+    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let target = fixture.checkout();
+    dirty_gobby_sync_file(&target)?;
+    let target_ref = target.join(".git/refs/heads/main");
+    let before = std::fs::read_to_string(&target_ref)?;
+    let rows = fixture.rows().await?;
+    // Reads can proceed while row settlement waits for the write lock.
+    owner
+        .batch_execute("BEGIN; LOCK TABLE worktrees IN SHARE MODE")
+        .await?;
+    let mut merge = start_merge(&fixture);
+    let landed = wait_for_ref_move(&target_ref, &before, &mut merge).await;
     fixture.pool.revoke_fence();
     owner.batch_execute("ROLLBACK").await?;
-    let landed = landed.context("waiting for target ref move")??;
+    let landed = landed?;
     let reply = merge.await?;
     assert_unsettled(&reply);
+    assert_retained_stash(&target, &reply)?;
     assert_eq!(fixture.rows().await?, rows);
     assert_eq!(git(&target, &["rev-parse", "HEAD"])?, landed);
 
