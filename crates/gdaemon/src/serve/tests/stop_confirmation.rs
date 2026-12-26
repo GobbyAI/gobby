@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{
     ConfigEpoch, ConfigEpochPublisher, ContextParts, Extensions, FamilyContext, config_channel,
 };
 use gobby_core::grant::deployment_token;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::RouteBackend;
 use gobby_core::write_fence::WriteFence;
 use gobby_ingress::adapter_execution::{AdapterExecutionPort, AdmittedDelivery};
 use gobby_ingress::envelope::Envelope;
@@ -297,7 +297,7 @@ fn run_child(test: &str) -> Result<Output> {
             r#"#!/bin/sh
 [ "$GOBBY_HOOKS_DISABLED" = 1 ] || exit 2
 [ -z "${{GOBBY_AGENT_API_TOKEN+x}}" ] || exit 3
-[ -z "${{DATABASE_URL+x}}" ] || exit 4
+[ -z "${{DATABASE_URL+x}}${{GCODE_DATABASE_URL+x}}${{GOBBY_POSTGRES_DSN+x}}${{GOBBY_DATABASE_URL+x}}" ] || exit 4
 case " $* " in
     *"{MESSAGE_MARK}"*) exit 5 ;;
     *" --sandbox read-only "*) ;;
@@ -344,6 +344,9 @@ printf '%s' "$reply" > "$output"
         .env_clear()
         .env(CHILD, "1")
         .env("DATABASE_URL", database)
+        .env("GCODE_DATABASE_URL", "fixture-only")
+        .env("GOBBY_POSTGRES_DSN", "fixture-only")
+        .env("GOBBY_DATABASE_URL", "fixture-only")
         .env("GOBBY_TEST_PROTECT", "1")
         .env("GOBBY_AGENT_API_TOKEN", "synthetic-token-must-be-stripped")
         .env("PATH", bin)

@@ -345,6 +345,36 @@ mod tests {
         );
     }
 
+    /// No provider CLI learns a database address that the daemon inherited.
+    #[test]
+    fn no_provider_inherits_a_database_address() {
+        let names = [
+            "DATABASE_URL",
+            "GCODE_DATABASE_URL",
+            "GOBBY_POSTGRES_DSN",
+            "GOBBY_DATABASE_URL",
+        ];
+        let mut inherited: ProviderEnvironment = names
+            .iter()
+            .map(|name| (OsString::from(name), OsString::from("fixture-only")))
+            .collect();
+        inherited.insert("SYNTHETIC_KEPT".into(), "kept".into());
+        let directory = tempfile::tempdir().expect("temporary cwd");
+        for provider in ["codex", "grok", "agy", "droid", "claude"] {
+            let snapshot = strip_endpoint_key(inherited.clone(), KeyCase::HOST);
+            let (remove, overlay) = policy(provider, directory.path()).expect("known provider");
+            let child = compose_env(&snapshot, &EnvPolicy::Inherit { remove, overlay });
+            let left: Vec<_> = names
+                .iter()
+                .filter(|name| child.contains_key(&OsString::from(name)))
+                .collect();
+            assert!(left.is_empty(), "{provider} inherits {left:?}");
+            assert!(child.contains_key(&OsString::from("SYNTHETIC_KEPT")));
+        }
+        let spelled = ProviderEnvironment::from([("Database_Url".into(), "fixture-only".into())]);
+        assert!(strip_endpoint_key(spelled, KeyCase::Insensitive).is_empty());
+    }
+
     fn protected(provider: &str, ordinary: &[&str]) -> Option<Vec<OsString>> {
         protective_args(provider, Path::new("/w"), Path::new("/h"), os(ordinary)).ok()
     }

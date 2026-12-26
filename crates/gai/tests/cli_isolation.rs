@@ -25,7 +25,14 @@ const SENTINEL: &str = "synthetic-agent-token-0001";
 const ENDPOINT_KEY: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
 const ENDPOINT_SENTINEL: &str = "synthetic-daemon-endpoint-value-0001";
 /// What every child loses from the inherited environment.
-const STRIPPED: [&str; 2] = [AGENT_TOKEN, ENDPOINT_KEY];
+const STRIPPED: [&str; 6] = [
+    AGENT_TOKEN,
+    ENDPOINT_KEY,
+    "DATABASE_URL",
+    "GCODE_DATABASE_URL",
+    "GOBBY_POSTGRES_DSN",
+    "GOBBY_DATABASE_URL",
+];
 /// Pinned claude-agent-sdk version (`uv.lock`), which the SDK writes into the child environment.
 const SDK_VERSION: &str = "0.2.144";
 
