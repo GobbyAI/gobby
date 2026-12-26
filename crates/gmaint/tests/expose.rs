@@ -46,8 +46,9 @@ struct Machine {
 }
 
 impl Machine {
-    /// `up` and `stop` each fail while a file of the name `fail-up` or `fail-stop` has a line
-    /// left; every failure takes one line away.
+    /// Each verb fails while the file `fail-` with its name has a line left; every failure takes
+    /// one line away. `ps` lists a service from the first successful `up` to a successful `stop`,
+    /// and with `running` from the beginning.
     fn new(running: bool) -> Self {
         let root = tempfile::tempdir().expect("root");
         let at = |name: &str| root.path().join(name);
@@ -62,13 +63,14 @@ impl Machine {
         )
         .expect("version");
         let here = root.path().display();
-        let listed = if running { "echo postgres" } else { ":" };
+        if running {
+            fs::write(at("running"), "postgres\n").expect("state");
+        }
         script(
             &at("bin/docker"),
             &format!(
                 "for word in \"$@\"; do case \"$word\" in ps|up|stop) verb=$word; break;; esac; done\n\
                  echo \"$GOBBY_SERVICES_BIND_ADDRESS $verb\" >> '{here}/calls'\n\
-                 if [ \"$verb\" = ps ]; then echo \"$@\" > '{here}/ps'; {listed}; exit 0; fi\n\
                  if [ \"$verb\" = up ] && [ -e '{here}/hang' ]; then\n\
                    mv '{here}/hang' '{here}/hung'; sleep 300\n\
                  fi\n\
@@ -76,7 +78,12 @@ impl Machine {
                  if [ -s \"$left\" ]; then\n\
                    sed 1d \"$left\" > \"$left.next\"; mv \"$left.next\" \"$left\"\n\
                    echo \"no $verb\" >&2; exit 1\n\
-                 fi"
+                 fi\n\
+                 case \"$verb\" in\n\
+                   ps) echo \"$@\" > '{here}/ps'; cat '{here}/running' 2>/dev/null || :;;\n\
+                   up) echo postgres > '{here}/running';;\n\
+                   stop) rm -f '{here}/running';;\n\
+                 esac"
             ),
         );
         script(
@@ -397,7 +404,21 @@ async fn a_failure_restores_the_services() {
             &[("up", 1), ("stop", 1)],
             None,
             format!("{STAGING}; prior bind restored; compose was already stopped"),
-            &["100.64.0.7 up", "127.0.0.1 stop"],
+            &["100.64.0.7 up", "127.0.0.1 stop", "127.0.0.1 ps"],
+        ),
+        (
+            false,
+            &[("stop", 1)],
+            Some("the hub is unavailable"),
+            "Endpoint publication failed: the hub is unavailable; prior bind restored; rollback \
+             failed to stop the datastores: Docker compose stop failed: no stop"
+                .to_owned(),
+            &[
+                "100.64.0.7 up",
+                "100.64.0.7 up",
+                "127.0.0.1 stop",
+                "127.0.0.1 ps",
+            ],
         ),
         (
             true,
@@ -444,6 +465,28 @@ async fn a_failure_restores_the_services() {
         let calls = machine.calls();
         assert_eq!(calls[0], "127.0.0.1 ps", "{expected}");
         assert_eq!(calls[1..], *after, "{expected}");
+    }
+}
+
+/// The rollback needs the earlier state, so an exposure does not begin without it.
+#[tokio::test]
+async fn an_unknown_earlier_state_changes_nothing() {
+    for running in [true, false] {
+        let machine = Machine::new(running);
+        machine.fail("ps", 1);
+        let hub = FakeHub::new(&machine);
+        let before = machine.bootstrap();
+        assert_eq!(
+            machine.expose(&hub).await,
+            Err(
+                "Could not tell whether the datastores are running, so nothing was changed: \
+                 Docker compose ps failed: no ps\n"
+                    .to_owned()
+            )
+        );
+        assert!(machine.bootstrap() == before, "the bootstrap file changed");
+        assert!(hub.published().is_empty());
+        assert_eq!(machine.calls(), ["127.0.0.1 ps"]);
     }
 }
 
