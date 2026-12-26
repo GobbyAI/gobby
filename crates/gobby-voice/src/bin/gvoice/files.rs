@@ -35,21 +35,31 @@ pub(crate) fn read_regular(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(crate) fn read_model_json(path: &Path, expected: &str) -> Result<Vec<u8>> {
-    read_model_asset(path, 64 * 1024, expected)
-}
-
-pub(crate) fn read_model_asset(path: &Path, max_bytes: usize, expected: &str) -> Result<Vec<u8>> {
-    let bytes = read_regular(path, max_bytes)?;
+pub(crate) fn read_model_asset(
+    folder: &gobby_core::files_home::held_folder::HeldFolder,
+    artifact: &str,
+) -> Result<Vec<u8>> {
+    let (size, expected) = gobby_voice::engine::local_model_asset(artifact)
+        .ok_or_else(|| anyhow::anyhow!("unrecognized model artifact"))?;
+    let leaf = artifact
+        .rsplit('/')
+        .next()
+        .context("invalid model artifact")?;
+    let file = gobby_voice::stt::artifact::open_owned_cache_artifact(folder, leaf)
+        .map_err(|_| anyhow::anyhow!("model artifact could not be opened"))?;
+    let size_limit = u64::try_from(size)?;
+    ensure!(
+        file.metadata()?.len() == size_limit,
+        "invalid model artifact length"
+    );
+    let mut bytes = Vec::with_capacity(size);
+    file.take(size_limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() == size, "invalid model artifact length");
     ensure!(
         format!("{:x}", Sha256::digest(&bytes)) == expected,
-        "unsupported model configuration"
+        "model artifact digest mismatch"
     );
     Ok(bytes)
-}
-
-pub(crate) fn read_weights(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    read_regular(path, max_bytes)
 }
 
 pub(crate) fn private_output(path: &Path) -> Result<File> {

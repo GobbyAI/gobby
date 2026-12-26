@@ -323,10 +323,19 @@ impl ChildPipes {
         if samples.is_closed() {
             return Ok(FinishedReply::Done);
         }
-        timeout(limits.reply, write_command(&mut self.input, &command))
-            .await
-            .map_err(|_| LocalEngineError::ReplyTimeout)?
-            .map_err(|_| LocalEngineError::Protocol)?;
+        tokio::select! {
+            biased;
+            result = timeout(limits.reply, write_command(&mut self.input, &command)) => {
+                result
+                    .map_err(|_| LocalEngineError::ReplyTimeout)?
+                    .map_err(|_| LocalEngineError::Protocol)?;
+            }
+            () = samples.closed() => {
+                // An incomplete frame leaves stdin unusable. The supervisor reaps this child
+                // before it acknowledges cancellation.
+                return Err(LocalEngineError::Unavailable);
+            }
+        }
         drop(command);
         let mut cancelling = None;
         loop {

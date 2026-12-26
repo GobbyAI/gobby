@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use gobby_core::files_home::held_folder::HeldFolder;
 use serde::Deserialize;
 use tokenizers::models::bpe::{BPE, Merges, Vocab};
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
@@ -25,18 +25,10 @@ struct Config {
 }
 
 /// Load the exact Base tokenizer using Crane's local Hugging Face BPE path.
-pub(crate) fn load(dir: &Path) -> Result<Tokenizer> {
-    let vocab = read_model_asset(
-        &dir.join("vocab.json"),
-        4 * 1024 * 1024,
-        "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
-    )?;
+pub(crate) fn load(folder: &HeldFolder) -> Result<Tokenizer> {
+    let vocab = read_model_asset(folder, "vocab.json")?;
     let vocab: Vocab = serde_json::from_slice(&vocab)?;
-    let merges = read_model_asset(
-        &dir.join("merges.txt"),
-        4 * 1024 * 1024,
-        "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
-    )?;
+    let merges = read_model_asset(folder, "merges.txt")?;
     let merges: Merges = std::str::from_utf8(&merges)?
         .lines()
         .filter(|line| !line.starts_with("#version"))
@@ -45,11 +37,7 @@ pub(crate) fn load(dir: &Path) -> Result<Tokenizer> {
             Ok((left.to_owned(), right.to_owned()))
         })
         .collect::<Result<_>>()?;
-    let config = read_model_asset(
-        &dir.join("tokenizer_config.json"),
-        64 * 1024,
-        "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670",
-    )?;
+    let config = read_model_asset(folder, "tokenizer_config.json")?;
     let config: Config = serde_json::from_slice(&config)?;
     let bpe = BPE::builder()
         .vocab_and_merges(vocab, merges)

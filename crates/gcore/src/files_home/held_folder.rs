@@ -62,6 +62,12 @@ impl HeldFolder {
         self.0.open(name)
     }
 
+    /// Open an owned, single-link regular file without group or other write access.
+    #[cfg(unix)]
+    pub fn open_owned(&self, name: &OsStr) -> Result<File, FilesHomeError> {
+        self.0.open_owned(name)
+    }
+
     /// The names in this folder, in no particular order.
     pub fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {
         self.0.names()

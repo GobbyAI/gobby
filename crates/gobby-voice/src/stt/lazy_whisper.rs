@@ -1,34 +1,26 @@
 //! Lazy initialization and shared, verified downloads for Whisper.
 
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-use std::time::Duration;
 
 #[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
 use bytes::Bytes;
 #[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
 use futures_util::Stream;
 #[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-use gobby_core::files_home::FilesHomeError;
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
 use gobby_core::files_home::held_folder::HeldFolder;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-use tokio_util::task::AbortOnDropHandle;
 
+#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
+use super::artifact::open_model_cache;
 use super::artifact::{ArtifactRequest, PinnedArtifact, lookup};
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-use super::artifact::{cache_folder_error, hold_artifact_cache};
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-use super::artifact_resolver::resolve_whisper_pair;
 use super::artifact_resolver::{DownloadLimits, cached_whisper};
+#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
+use super::artifact_resolver::{FetchState, resolve_whisper_pair};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native;
@@ -74,41 +66,10 @@ pub struct LazyWhisper<T> {
     limits: DownloadLimits,
     initialized: Arc<Mutex<Option<Arc<T>>>>,
     #[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-    fetch: Mutex<FetchState>,
+    fetch: Mutex<FetchState<(File, File)>>,
 }
-
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-const FETCH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 type FetchResult = io::Result<(File, File)>;
-
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-#[derive(Default)]
-enum FetchState {
-    #[default]
-    Idle,
-    Running(AbortOnDropHandle<(Instant, FetchResult)>),
-    FailedUntil(Instant),
-}
-
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-impl FetchState {
-    async fn finish(&mut self) -> FetchResult {
-        let Self::Running(worker) = self else {
-            unreachable!("fetch worker was installed")
-        };
-        // Await by reference so a requester deadline leaves the worker in the slot.
-        let (finished, result) = worker
-            .await
-            .unwrap_or_else(|error| (Instant::now(), Err(io::Error::other(error))));
-        *self = if result.is_ok() {
-            Self::Idle
-        } else {
-            Self::FailedUntil(finished + FETCH_RETRY_DELAY)
-        };
-        result
-    }
-}
 
 impl<T: Send + Sync + 'static> LazyWhisper<T> {
     /// Select a pinned artifact pair without accessing the cache.
@@ -168,37 +129,22 @@ impl<T: Send + Sync + 'static> LazyWhisper<T> {
         self.initialize_from(
             deadline,
             || async {
-                let mut fetch = self.fetch.lock().await;
-                if matches!(*fetch, FetchState::FailedUntil(retry) if Instant::now() < retry) {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                if matches!(&*fetch, FetchState::Running(worker) if worker.is_finished()) {
-                    let result = fetch.finish().await;
-                    if !matches!(*fetch, FetchState::FailedUntil(retry) if Instant::now() >= retry)
-                    {
-                        return result;
-                    }
-                }
-                if !matches!(*fetch, FetchState::Running(_)) {
-                    let path = self.cache_path.clone();
-                    let model = self.model;
-                    let vad = self.vad;
-                    let limits = self.limits;
-                    let worker = tokio::spawn(async move {
-                        let result = resolve_whisper_pair(
-                            move || hold_or_create_cache(&path),
-                            model,
-                            vad,
-                            limits,
-                            fetch_model,
-                            fetch_vad,
-                        )
-                        .await;
-                        (Instant::now(), result)
-                    });
-                    *fetch = FetchState::Running(AbortOnDropHandle::new(worker));
-                }
-                fetch.finish().await
+                let path = self.cache_path.clone();
+                let model = self.model;
+                let vad = self.vad;
+                let limits = self.limits;
+                self.fetch
+                    .lock()
+                    .await
+                    .get_or_fetch(resolve_whisper_pair(
+                        move || hold_or_create_cache(&path),
+                        model,
+                        vad,
+                        limits,
+                        fetch_model,
+                        fetch_vad,
+                    ))
+                    .await
             },
             load,
         )
@@ -247,51 +193,15 @@ impl<T: Send + Sync + 'static> LazyWhisper<T> {
 
 #[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
 fn hold_or_create_cache(path: &std::path::Path) -> io::Result<HeldFolder> {
-    open_cache(path, true)
+    open_model_cache(path, "whisper", true)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn cache_permissions_reason(path: &std::path::Path) -> Option<&'static str> {
-    match open_cache(path, false) {
+    match open_model_cache(path, "whisper", false) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             Some("Whisper cache folder permissions are unsafe. Restrict access to the daemon user.")
         }
         _ => None,
     }
-}
-
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-fn open_cache(path: &std::path::Path, create: bool) -> io::Result<HeldFolder> {
-    let Some(home) = path
-        .parent()
-        .filter(|parent| parent.ends_with("models") && path.ends_with("whisper"))
-        .and_then(std::path::Path::parent)
-    else {
-        return hold_artifact_cache(path);
-    };
-    let home = hold_artifact_cache(home)?;
-    let models = open_cache_child(&home, "models", HeldFolder::owned_folder, create)?;
-    open_cache_child(&models, "whisper", HeldFolder::private_folder, create)
-}
-
-#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
-fn open_cache_child(
-    parent: &HeldFolder,
-    name: &str,
-    open: fn(&HeldFolder, &OsStr) -> Result<HeldFolder, FilesHomeError>,
-    create: bool,
-) -> io::Result<HeldFolder> {
-    let name = OsStr::new(name);
-    match open(parent, name) {
-        Err(FilesHomeError::Io(error)) if create && error.kind() == io::ErrorKind::NotFound => {
-            match parent.create_private_folder(name) {
-                Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    open(parent, name)
-                }
-                result => result,
-            }
-        }
-        result => result,
-    }
-    .map_err(cache_folder_error)
 }

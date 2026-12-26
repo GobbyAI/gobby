@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{ErrorKind, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path};
 
@@ -44,16 +44,7 @@ impl Folder {
     ) -> Result<Self, FilesHomeError> {
         let folder = self.folder(name)?;
         let status = sys::fstat(folder.0.as_fd())?;
-        if status.st_uid != super::effective_uid() {
-            return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
-        }
-        if status.st_mode & refused_mode != 0 {
-            return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
-        }
-        #[cfg(target_os = "macos")]
-        if sys::has_extended_acl(folder.0.as_fd())? {
-            return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
-        }
+        check_owned(folder.0.as_fd(), &status, refused_mode)?;
         Ok(folder)
     }
 
@@ -72,6 +63,16 @@ impl Folder {
             return Err(FilesHomeError::HardLinked);
         }
         Ok(File::from(opened))
+    }
+
+    pub(in crate::files_home) fn open_owned(&self, name: &OsStr) -> Result<File, FilesHomeError> {
+        let file = self.open(name)?;
+        let status = sys::fstat(file.as_fd())?;
+        if status.st_nlink != 1 {
+            return Err(FilesHomeError::HardLinked);
+        }
+        check_owned(file.as_fd(), &status, 0o022)?;
+        Ok(file)
     }
 
     pub(in crate::files_home) fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {
@@ -286,6 +287,26 @@ impl Folder {
         sys::open_at(directory, name, DIRECTORY_FLAGS, 0)
             .map_err(|error| refuse_component(directory, name, error))
     }
+}
+
+fn check_owned(
+    fd: BorrowedFd<'_>,
+    status: &libc::stat,
+    refused_mode: libc::mode_t,
+) -> Result<(), FilesHomeError> {
+    if status.st_uid != super::effective_uid() {
+        return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
+    }
+    if status.st_mode & refused_mode != 0 {
+        return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+    }
+    #[cfg(target_os = "macos")]
+    if sys::has_extended_acl(fd)? {
+        return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = fd;
+    Ok(())
 }
 
 /// One literal entry name: no separator, NUL, `.` or `..`.

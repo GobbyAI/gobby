@@ -7,12 +7,29 @@ use futures_util::stream::BoxStream;
 use gobby_core::route_family::BoxFut;
 
 use crate::crane::{CraneEngine, CraneSettings};
+use crate::stt::artifact::PinnedArtifact;
 
 mod local;
+#[cfg(unix)]
+mod model_cache;
+mod model_pins;
+#[cfg(all(test, unix))]
+mod model_tests;
+#[cfg(all(test, unix))]
+mod reply_tests;
 mod runtime;
 
 pub use runtime::SpeechRuntime;
 pub(crate) use runtime::{SpeechSettings, SpeechStatus};
+
+/// Return the exact length and digest of a native speech model artifact.
+#[cfg(feature = "local-tts")]
+pub fn local_model_asset(filename: &str) -> Option<(usize, &'static str)> {
+    let (pin, size) = model_pins::MODEL_PINS
+        .iter()
+        .find(|(pin, _)| pin.filename == filename)?;
+    Some((usize::try_from(*size).ok()?, pin.sha256))
+}
 
 /// Mono signed 16-bit little-endian PCM and the sample rate it plays at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +52,15 @@ pub enum EngineError {
     /// The configured speech provider is unknown.
     #[error("unknown speech provider")]
     UnknownProvider,
-    /// The managed executable or its model weights are unavailable.
+    /// The managed executable is unavailable.
     #[error("Local speech engine is not provisioned")]
     LocalUnprovisioned,
+    /// The selected local engine can download its missing artifacts on demand.
+    #[error("local speech model is not cached")]
+    LocalModelPending,
+    /// Local speech artifacts could not be acquired or safely opened.
+    #[error("local speech model is unavailable")]
+    LocalModelUnavailable,
     /// The reference audio is not a readable, nonempty, complete WAV, or the reference text is empty.
     #[error("speech engine reference is invalid")]
     InvalidReference,
@@ -51,6 +74,11 @@ pub enum EngineError {
 
 /// A text-to-speech engine.
 pub trait SpeechEngine: Send + Sync {
+    /// Whether an on-demand engine has completed startup since its last warmup.
+    fn started_on_demand(&self) -> bool {
+        false
+    }
+
     /// Checks the engine's inputs and readiness without synthesizing.
     fn ready(&self) -> BoxFut<'_, Result<(), EngineError>>;
     /// Synthesizes `text` as a stream of PCM chunks.
@@ -67,15 +95,33 @@ pub struct LocalSpeechPaths {
     /// Directory of model files used by the executable.
     pub model_dir: PathBuf,
     watchdog: Option<PathBuf>,
+    #[cfg(unix)]
+    pins: &'static [(PinnedArtifact, u64)],
+    #[cfg(all(test, unix))]
+    test_download: Option<model_tests::DownloadSource>,
 }
 
 impl LocalSpeechPaths {
     /// Accepts explicit paths so callers can supply an isolated engine fixture.
     pub fn new(executable: PathBuf, model_dir: PathBuf) -> Self {
+        Self::from_pins(executable, model_dir, model_pins::MODEL_PINS)
+    }
+
+    fn from_pins(
+        executable: PathBuf,
+        model_dir: PathBuf,
+        pins: &'static [(PinnedArtifact, u64)],
+    ) -> Self {
+        #[cfg(not(unix))]
+        let _ = pins;
         Self {
             executable,
             model_dir,
             watchdog: None,
+            #[cfg(unix)]
+            pins,
+            #[cfg(all(test, unix))]
+            test_download: None,
         }
     }
 
@@ -107,7 +153,7 @@ impl LocalSpeechPaths {
         select_speech_engine(provider, crane)
     }
 
-    /// Checks whether both managed local inputs are present without starting a child.
+    /// Checks whether the managed executable is installed and executable.
     pub fn provisioned(&self) -> bool {
         let Ok(executable) = self.executable.metadata() else {
             return false;
@@ -119,7 +165,14 @@ impl LocalSpeechPaths {
                 return false;
             }
         }
-        executable.is_file() && self.model_dir.join("model.safetensors").is_file()
+        executable.is_file()
+    }
+}
+
+#[cfg(not(unix))]
+impl LocalSpeechPaths {
+    async fn prepare_model(&self, _download: bool) -> std::io::Result<bool> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

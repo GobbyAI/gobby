@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::stream;
@@ -13,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{EngineError, LocalSpeechPaths, SpeechChunk, SpeechEngine, SpeechStream};
 use crate::local_engine::{EngineLimits, LocalEngine, LocalEngineError, SpeakRequest};
+use crate::stt::artifact_resolver::FetchState;
 
 pub(super) struct LocalSpeech {
     invocation: Arc<Invocation>,
@@ -28,6 +30,8 @@ struct Invocation {
 #[derive(Default)]
 struct Generation {
     child: Mutex<Option<LocalEngine>>,
+    fetch: Mutex<FetchState<()>>,
+    started: AtomicBool,
     cancel: CancellationToken,
 }
 
@@ -52,19 +56,41 @@ impl LocalSpeech {
 }
 
 impl SpeechEngine for LocalSpeech {
+    fn started_on_demand(&self) -> bool {
+        self.generation.started.load(Ordering::Relaxed) && !self.generation.cancel.is_cancelled()
+    }
+
     fn ready(&self) -> BoxFut<'_, Result<(), EngineError>> {
         Box::pin(async {
             let generation = Arc::clone(&self.generation);
             let invocation = Arc::clone(&self.invocation);
             tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    _ = generation.cancel.cancelled() => Err(EngineError::Unavailable),
-                    mut child = generation.child.lock() => {
-                        invocation.start_if_needed(&mut child, generation.cancel.cancelled())
-                            .await.map(|_| ())
+                if generation.cancel.is_cancelled() {
+                    return Err(EngineError::Unavailable);
+                }
+                let Ok(mut child) = generation.child.try_lock() else {
+                    return if generation.started.load(Ordering::Relaxed) {
+                        Ok(())
+                    } else {
+                        Err(EngineError::LocalModelPending)
+                    };
+                };
+                if child.as_ref().is_none_or(LocalEngine::is_closed) {
+                    generation.started.store(false, Ordering::Relaxed);
+                    let present = tokio::select! {
+                        biased;
+                        _ = generation.cancel.cancelled() => return Err(EngineError::Unavailable),
+                        present = invocation.paths.prepare_model(false) => present,
+                    }
+                    .map_err(|_| EngineError::LocalModelUnavailable)?;
+                    if !present {
+                        return Err(EngineError::LocalModelPending);
                     }
                 }
+                invocation
+                    .start_if_needed(&mut child, generation.cancel.cancelled())
+                    .await?;
+                Ok(())
             })
             .await
             .map_err(|_| EngineError::Unavailable)?
@@ -105,6 +131,7 @@ impl SpeechEngine for LocalSpeech {
             self.generation.cancel.cancel();
             let mut child = self.generation.child.lock().await;
             stop(&mut child).await;
+            self.generation.fetch.lock().await.cancel().await;
         })
     }
 }
@@ -168,6 +195,20 @@ impl Generation {
             _ = tx.closed() => return Ok(()),
             child = self.child.lock() => child,
         };
+        if child.as_ref().is_none_or(LocalEngine::is_closed) {
+            self.started.store(false, Ordering::Relaxed);
+            let paths = voice.paths.clone();
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Ok(()),
+                _ = tx.closed() => return Ok(()),
+                acquired = async {
+                    self.fetch.lock().await.get_or_fetch(async move {
+                        paths.prepare_model(true).await.map(|_| ())
+                    }).await
+                } => acquired.map_err(|_| EngineError::LocalModelUnavailable)?,
+            }
+        }
         let engine = voice
             .start_if_needed(&mut child, async {
                 tokio::select! {
@@ -176,6 +217,7 @@ impl Generation {
                 }
             })
             .await?;
+        self.started.store(true, Ordering::Relaxed);
         let sample_rate = engine.sample_rate();
         let id = engine.next_id();
         let mut reply = engine
