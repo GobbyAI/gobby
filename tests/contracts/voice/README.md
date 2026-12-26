@@ -36,6 +36,38 @@ and refuses emitted endpoint and private home paths. Audio bytes are synthetic,
 with base64, length and SHA-256 in the applicable trace entries. Output uses the
 shared v3 recorder's canonical JSON writer.
 
+## Native replay
+
+The Rust replay reads the same `cases.json` directly. The native WebSocket handler
+receives all 17 recorded requests. The fixtures observe ordered sends, owner
+dispatch, warmup requests, STT input bytes and final listener state. The two TTS
+rows exercise the sentence pipeline with a fake worker. The daemon's listener
+stream test also checks the ordered WebSocket metadata and PCM pairs from
+`tts_order`. The daemon HTTP replay sends all nine recorded requests through
+the native front door using a grant, temporary state and loopback or injected
+audio engines.
+
+These rows have differences at the exercised native boundaries.
+
+| Case | Native behavior checked |
+| --- | --- |
+| `audio_malformed` | The base64 decoder detail becomes `Speech-to-text failed`. STT receives no audio. |
+| `audio_tiny` | The short-recording guidance becomes `Speech-to-text failed`. The one-byte recording reaches the injected STT boundary. |
+| `audio_no_stt` | The unbound service reproduces the recorded package-probe error. A bound native engine reporting unavailable is covered separately by the native WebSocket family tests. |
+| `audio_chat`, `audio_attached` | The duration is a nonnegative integer from the native clock. Python records a scripted 125 ms. |
+| `tts_order` | Each metadata frame also carries the native session, reply and subscription generation. |
+| `tts_error` | The first sentence fails and suppresses subsequent audio. The native speech sink receives a typed failure. Python emits a conditioning-error string. |
+| `http_status` | The isolated native route reports both runtimes unavailable. The Python recording supplies positive readiness probes. Other status fields are compared. |
+| `http_provider_unavailable` | The recorder injects a typed adapter exception and records a structured 503. Both production OpenAI-compatible adapters treat an upstream HTTP 503 as a generic transcription failure. The replay asserts HTTP 500 and checks the request bytes and model. A separate native test checks the structured 503 for unavailable local Whisper, whose message is `Whisper is unavailable`. |
+
+## Whisper accuracy
+
+The accuracy run stopped at the missing local Whisper model. The pinned
+`ggml-base.bin` is 147,951,465 bytes with SHA-256
+`60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe`.
+The [pinned repository tree metadata](https://huggingface.co/api/models/ggerganov/whisper.cpp/tree/fb5ed9369c26eaf08392504d8446da431e0fffb9)
+records the size and digest. No WER was measured.
+
 ## Recording
 
 From the repository root with the checkout environment installed, run only under

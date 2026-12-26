@@ -16,6 +16,9 @@ use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
 use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWs, VoiceWsHost};
 use serde_json::{Map, Value, json};
 
+#[path = "ws/recorded.rs"]
+mod recorded;
+
 /// A listener transport that accepts every pair.
 struct NoWire;
 
