@@ -74,6 +74,12 @@ pub struct DirectoryError;
 /// A directory lookup call.
 pub type DirectoryCall<'a, T> = BoxFut<'a, Result<T, DirectoryError>>;
 
+/// The enrolled operator's linked identity and stored conversation data.
+pub struct OperatorIdentity {
+    pub id: Uuid,
+    pub metadata: Map<String, Value>,
+}
+
 /// The lookups the operator gate makes. Nothing in this crate implements it; the daemon binds
 /// one over the hub and the installed definitions.
 pub trait OperatorDirectory: Send + Sync {
@@ -97,13 +103,21 @@ pub trait OperatorDirectory: Send + Sync {
     /// The active channel the manager holds under `name` (Python's `_channel_by_name`).
     fn active_channel<'a>(&'a self, name: &'a str) -> DirectoryCall<'a, Option<ChannelConfig>>;
 
-    /// The `metadata_json` of the identity of `external_user_id` on `channel_id`, or `None`
-    /// when no identity has them (Python's `get_identity_by_external`).
-    fn identity_metadata<'a>(
+    /// The linked identity and its metadata on the selected channel.
+    fn identity<'a>(
         &'a self,
         channel_id: Uuid,
         external_user_id: &'a str,
-    ) -> DirectoryCall<'a, Option<Map<String, Value>>>;
+    ) -> DirectoryCall<'a, Option<OperatorIdentity>>;
+
+    /// The active session attached to a conversation, when one exists.
+    fn attached_session<'a>(
+        &'a self,
+        _channel_id: Uuid,
+        _conversation_id: &'a str,
+    ) -> DirectoryCall<'a, Option<Uuid>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Python's `operator_destination(channel, caller)` for a caller that is not daemon-run: the
@@ -144,37 +158,66 @@ pub async fn operator_destination(
         return refuse(NOT_PERMITTED_ON_CHANNEL);
     }
 
-    let channels = directory.channels().await.map_err(unavailable)?;
-    let mut permitted = channels.iter().filter(|configured| {
+    let permitted = operator_channel(directory, &project, channel).await?;
+    Ok(operator_conversation(directory, &permitted.name)
+        .await?
+        .chat_id)
+}
+
+/// Find the one enabled Telegram channel configured for the project after checking the grant.
+pub async fn operator_channel(
+    directory: &dyn OperatorDirectory,
+    project: &str,
+    channel: &str,
+) -> Result<ChannelConfig, String> {
+    let channels = directory
+        .channels()
+        .await
+        .map_err(|_| DIRECTORY_UNAVAILABLE.to_owned())?;
+    let mut permitted = channels.into_iter().filter(|configured| {
         configured.enabled
             && configured.channel_type == "telegram"
             && configured
                 .config_json
                 .get("operator_project_id")
                 .and_then(Value::as_str)
-                == Some(project.as_str())
+                == Some(project)
     });
     let (Some(permitted), None) = (permitted.next(), permitted.next()) else {
-        return refuse(ONE_PROJECT_CHANNEL_REQUIRED);
+        return Err(ONE_PROJECT_CHANNEL_REQUIRED.to_owned());
     };
     if channel != permitted.name {
-        return refuse(NOT_PERMITTED_ON_CHANNEL);
+        return Err(NOT_PERMITTED_ON_CHANNEL.to_owned());
     }
+    Ok(permitted)
+}
 
+/// The recorded DM of an active Telegram channel's enrolled operator.
+pub struct OperatorConversation {
+    pub channel: ChannelConfig,
+    pub identity_id: Uuid,
+    pub chat_id: String,
+}
+
+/// Discover the enrolled operator's DM. Sending callers check their grant first.
+pub async fn operator_conversation(
+    directory: &dyn OperatorDirectory,
+    channel: &str,
+) -> Result<OperatorConversation, String> {
+    let unavailable = |_: DirectoryError| DIRECTORY_UNAVAILABLE.to_owned();
     let active = directory
-        .active_channel(&permitted.name)
+        .active_channel(channel)
         .await
-        .map_err(unavailable)?;
-    let Some(active) = active.filter(|active| active.channel_type == "telegram") else {
-        return refuse(ACTIVE_TELEGRAM_REQUIRED);
-    };
+        .map_err(unavailable)?
+        .filter(|active| active.channel_type == "telegram")
+        .ok_or_else(|| ACTIVE_TELEGRAM_REQUIRED.to_owned())?;
     let senders = allowed_senders(&active.config_json);
     let mut senders = senders.iter();
     let (Some(sender), None) = (senders.next(), senders.next()) else {
-        return refuse(ONE_ENROLLED_OPERATOR_REQUIRED);
+        return Err(ONE_ENROLLED_OPERATOR_REQUIRED.to_owned());
     };
-    let Some(metadata) = directory
-        .identity_metadata(active.id, sender)
+    let identity = directory
+        .identity(active.id, sender)
         .await
         .map_err(unavailable)?
     else {

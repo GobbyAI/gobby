@@ -10768,6 +10768,12 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 
 - **Dormant Telegram channel holds (#27278 pair 1, ruling `65b34249`).** Native limits the hold reported to the channel's send limiter to 120 seconds. Python reports the full wait from Telegram's JSON. Native keeps the raw wait in the typed error and still returns immediately when the wait exceeds its retry limit. The Python capture retains the original callback values and all retry outcomes.
 - **Dormant native send binding (#27278 pair 2, ruling `f97c6b5b`).** Native checks the stored channel name, ID and enabled state before recording the pending message. The final guarded read after the limiter wait admits the binding. A rename or disable committed before that read is honored, and one committed later may overlap the admitted send. The existing lease and active adapter checks still run before the provider call, which runs outside the database transaction.
+- **Activation conditions for native send tools (#27278, ruling `a2b6dde5` and review `064285bd`).** The dormant tools preserve Python caller admission, with a caller session ID in the proactive audit event. Before registration, exercise all five conditions through FrontDoor.
+  1. Verified project-bound callers receive the unknown-channel response for cross-project discovery and sends.
+  2. Daemon-run `send_proactive_message` receives the same forbidden response as daemon-run `send_message`.
+  3. The operator grant, enrolled DM lookup and final text or attachment delivery use the same stored channel ID, including when a replacement reuses the channel name.
+  4. Keyboard callbacks use the admitted caller's project and ignore a supplied project.
+  5. Gateway refusals leave no stored message and cause no provider call.
 
 - **Dormant native Telegram adapter (#26755 pair 4g, landing 1116).** GREEN `83e31f9e`, candidate `a5cde21f92`, landed at `3a03b80fbf`. Lane difference report `032c5d2f` records the following behavior against Python.
 

@@ -2,6 +2,8 @@
 //! record of what happened to it. Rows run on an isolated hub with fake channels.
 
 mod fixtures;
+mod send_http;
+mod send_tools;
 mod stored_channel;
 
 use std::sync::Arc;
