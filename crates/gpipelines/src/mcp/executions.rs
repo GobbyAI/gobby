@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::project_context;
 use crate::executions::{ExecutionStore, PipelineExecution};
-use crate::executor::{ExecError, PipelineSessions, reject_step, token_refused};
+use crate::executor::{ExecError, token_refused};
 use crate::render::numeric;
 use crate::resolve::{DiscoveredPipeline, resolve};
 use crate::runs::{MachineOwner, ResumeRequest, RunControl, RunRequest, fail};
@@ -39,7 +39,6 @@ pub trait MachineOwners: Send + Sync {
 pub struct ExecutionToolPorts {
     pub pool: Arc<Pool>,
     pub control: Arc<RunControl>,
-    pub sessions: Arc<dyn PipelineSessions>,
     pub owners: Arc<dyn MachineOwners>,
 }
 
@@ -486,7 +485,7 @@ async fn decision(
         let launcher = launcher(caller);
         ports.control.approve(token, Some(decider), launcher).await
     } else {
-        reject_step(&store, Some(ports.sessions.as_ref()), token, Some(decider)).await
+        ports.control.reject(token, decider).await
     }
 }
 

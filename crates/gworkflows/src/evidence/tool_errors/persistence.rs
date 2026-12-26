@@ -1,12 +1,10 @@
 //! Dormant session-variable owner for native tool outcomes.
 
-use std::cmp::Reverse;
-
 use chrono::{DateTime, SecondsFormat};
 use gobby_core::json::Json;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
-use gobby_core::tool_error_text::extract_error_snippet;
+use gobby_core::tool_error_text::extract_edited_error_snippet;
 use gobby_core::tool_outcomes::{classify_raw_tool_result, hook_event_tool_outcome};
 use gobby_sessions::counted_calls::{already_counted, remember_counted};
 use gobby_sessions::open_tool_errors::{OpenToolError, normalize_open_tool_error_records};
@@ -17,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     OpenToolErrorIdentity, ToolFailureObservation, gateway_identity, is_wrapper_echo,
-    observe_tool_failure,
+    observe_tool_failure, redact_tokens, token_argument,
 };
 use crate::event::HookEvent;
 
@@ -88,35 +86,9 @@ pub async fn track_executed_gateway_outcome(
 /// `arguments`. A refusal may quote its `token` argument to the caller; the stored text never
 /// holds it, plain or escaped as JSON.
 fn gateway_error(arguments: [&Map<String, Value>; 2], result: &Value) -> String {
-    let mut tokens: Vec<String> = arguments
-        .iter()
-        .filter_map(|arguments| arguments.get("token")?.as_str())
-        .filter(|token| !token.is_empty())
-        .flat_map(|token| {
-            let quoted = Value::from(token).to_string();
-            [token.to_owned(), quoted[1..quoted.len() - 1].to_owned()]
-        })
-        .collect();
-    // The longest first, so a token inside another one leaves no part of it.
-    tokens.sort_by_key(|token| Reverse(token.len()));
-    extract_error_snippet(&Json::from(&redacted(result, &tokens)))
-}
-
-fn redacted(value: &Value, tokens: &[String]) -> Value {
-    let text = |text: &str| {
-        tokens.iter().fold(text.to_owned(), |text, token| {
-            text.replace(token.as_str(), "[REDACTED]")
-        })
-    };
-    match value {
-        Value::String(value) => Value::String(text(value)),
-        Value::Array(items) => items.iter().map(|item| redacted(item, tokens)).collect(),
-        Value::Object(fields) => fields
-            .iter()
-            .map(|(key, value)| (text(key), redacted(value, tokens)))
-            .collect(),
-        other => other.clone(),
-    }
+    extract_edited_error_snippet(&Json::from(result), |text| {
+        redact_tokens(&text, arguments.map(token_argument))
+    })
 }
 
 /// Revalidate the admitted caller under the variable mutation lock and update its exact
@@ -294,6 +266,78 @@ mod tests {
                 stored,
                 "{result}"
             );
+        }
+    }
+
+    /// The text is chosen by the result's own keys, whatever the token is.
+    #[test]
+    fn a_token_never_changes_which_text_is_stored() {
+        let result = json!({"success": false, "error": "the reason", "content": "the rest"});
+        for (sent, stored) in [("error", "the reason"), ("reason", "the [REDACTED]")] {
+            let sent = token(sent);
+            assert_eq!(gateway_error([&sent, &sent], &result), stored, "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn overlapping_tokens_leave_no_part_of_either() {
+        let result = json!({"success": false, "error": "refused: sent-value-supplied"});
+        let (sent, supplied) = (token("sent-value"), token("value-supplied"));
+        for arguments in [[&sent, &supplied], [&supplied, &sent]] {
+            assert_eq!(gateway_error(arguments, &result), "refused: [REDACTED]");
+        }
+    }
+
+    #[test]
+    fn every_form_of_a_token_is_redacted_whole() {
+        let odd = "a\"é\\";
+        let once = Value::from(odd).to_string();
+        let twice = Value::from(once.as_str()).to_string();
+        for (text, token, kept) in [
+            ("x abcab y", "abcab", "x [REDACTED] y"),
+            // One value overlapping its own repeat.
+            ("x abcabcab y", "abcab", "x [REDACTED] y"),
+            (once.as_str(), odd, "\"[REDACTED]\""),
+            (twice.as_str(), odd, "\"\\\"[REDACTED]\\\"\""),
+            ("nothing to hide", "", "nothing to hide"),
+        ] {
+            assert_eq!(redact_tokens(text, [Some(token), None]), kept, "{text}");
+        }
+    }
+
+    /// The CLI reports a tool by its own name with the arguments as the input, or by its routed
+    /// name with the arguments inside the input. With no error text the whole event is stored.
+    #[test]
+    fn a_failed_tool_hook_is_stored_without_its_token() {
+        let refused = "refused: sent-value";
+        for (event, stored) in [
+            (
+                json!({"tool_name": "synthetic", "tool_input": {"token": "sent-value"},
+                    "tool_output": refused, "is_failure": true}),
+                "refused: [REDACTED]",
+            ),
+            (
+                json!({"mcp_server": "synthetic", "mcp_tool": "decide",
+                    "tool_input": {"arguments": {"token": "sent-value"}},
+                    "tool_output": refused, "is_failure": true}),
+                "refused: [REDACTED]",
+            ),
+            (
+                json!({"mcp_server": "synthetic", "mcp_tool": "decide",
+                    "tool_input": {"token": "sent-value"},
+                    "tool_output": {"error": refused}, "is_failure": true}),
+                "refused: [REDACTED]",
+            ),
+            (
+                json!({"tool_name": "synthetic", "tool_input": {"token": "sent-value"},
+                    "is_failure": true}),
+                r#"{"tool_input":{"token":"[REDACTED]"},"tool_name":"synthetic"}"#,
+            ),
+        ] {
+            let ToolFailureObservation::Failed { error, .. } = observe_tool_failure(&event) else {
+                panic!("not observed as failed: {event}");
+            };
+            assert_eq!(error.expose(), stored, "{event}");
         }
     }
 

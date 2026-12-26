@@ -18,6 +18,7 @@ use gobby_pipelines::resolve::{discover, resolve};
 use gobby_pipelines::runs::{ChildRun, MachineOwner, RunControl, RunHost, RunPorts};
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, ListDefinitions, PipelineStore};
 use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
@@ -183,7 +184,6 @@ impl Rig {
             ExecutionToolPorts {
                 pool: self.fx.pool(),
                 control: self.control.clone(),
-                sessions: self.sessions.clone(),
                 owners: self.owners.clone(),
             },
             discover(&rows, None),
@@ -778,6 +778,65 @@ fn two_approvals_at_once_take_effect_once() {
         ExecutionStatus::Completed
     );
     assert_eq!(rig.fx.steps(id).len(), 1);
+}
+
+/// Owns every machine, once `go` has a permit.
+struct Held {
+    asked: Semaphore,
+    go: Semaphore,
+}
+
+impl MachineOwner for Held {
+    fn require_owned(&self, _machine: Uuid) -> BoxFuture<'_, Result<(), &'static str>> {
+        self.asked.add_permits(1);
+        Box::pin(async {
+            let _go = self.go.acquire().await.expect("open");
+            Ok(())
+        })
+    }
+}
+
+/// A cancel that has started decides its run alone: a reject of the same run waits for it.
+#[test]
+fn a_reject_waits_for_a_cancel_of_the_same_run() {
+    let Some(fx) = Fixture::parallel() else {
+        return;
+    };
+    let rig = Rig::over(fx, &[gated()]);
+    let run = rig.call(
+        "run_pipeline",
+        json!({"name": "synthetic-runtime-approval"}),
+    );
+    let id = rig.finish(&run);
+    let arguments = json!({"token": rig.token(id)});
+    let held = Arc::new(Held {
+        asked: Semaphore::new(0),
+        go: Semaphore::new(0),
+    });
+    let (control, owner) = (rig.control.clone(), held.clone());
+    let cancel = rig
+        .fx
+        .spawn(async move { control.cancel(id, Some(&*owner)).await });
+    drop(rig.fx.run(held.asked.acquire()).expect("open"));
+    let registry = rig.registry.clone();
+    let mut reject = rig.fx.spawn(async move {
+        registry
+            .call(SERVER, "reject_pipeline", operator(), arguments)
+            .await
+    });
+    let early = rig
+        .fx
+        .run(async { tokio::time::timeout(Duration::from_millis(500), &mut reject).await });
+    assert!(early.is_err(), "the reject did not wait: {early:?}");
+    held.go.add_permits(1);
+    let cancelled = rig.fx.run(cancel).expect("joined").expect("reply");
+    assert_eq!(cancelled["success"], true, "{cancelled}");
+    let rejected = rig.fx.run(reject).expect("joined").expect("reply");
+    assert_eq!(rejected["success"], false, "{rejected}");
+    assert_eq!(
+        rig.fx.execution(id).unwrap().status,
+        ExecutionStatus::Cancelled
+    );
 }
 
 /// Python's argument for each tool's target, as the recorder passes it.

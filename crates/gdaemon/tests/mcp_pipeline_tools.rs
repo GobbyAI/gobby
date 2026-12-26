@@ -186,7 +186,7 @@ impl Rig {
                 RunPorts {
                     executor,
                     loader,
-                    sessions: sessions.clone(),
+                    sessions,
                     delivery,
                     host: Arc::new(Host),
                 },
@@ -199,7 +199,6 @@ impl Rig {
                 ExecutionToolPorts {
                     pool: Arc::clone(&hub.pool),
                     control: Arc::clone(&control),
-                    sessions,
                     owners: Arc::new(Host),
                 },
                 discover(&rows, None),
@@ -263,6 +262,31 @@ impl Rig {
             "SELECT id::text, pipeline_name, project_id::text FROM pipeline_executions \
              ORDER BY created_at",
         )
+    }
+
+    /// Records `result` as the after phase does for `tool`, called with `sent` and dispatched
+    /// with `dispatched`.
+    fn record(&self, tool: &str, sent: &Value, dispatched: &Value, result: &Value) {
+        let [sent, dispatched] =
+            [sent, dispatched].map(|arguments| arguments.as_object().expect("the arguments"));
+        self.hub
+            .runtime
+            .block_on(track_executed_gateway_outcome(
+                &self.hub.pool,
+                CALLER_SESSION.parse().expect("the caller session"),
+                (SERVER, tool, sent),
+                (SERVER, tool, dispatched),
+                result,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            ))
+            .expect("record the outcome");
+    }
+
+    /// The caller session's open tool errors.
+    fn recorded_errors(&self) -> Vec<Value> {
+        let rows = self.hub.open_tool_errors();
+        assert_eq!(rows.len(), 1, "one session holds the record: {rows:?}");
+        serde_json::from_str(&rows[0][1]).expect("the records")
     }
 }
 
@@ -466,6 +490,19 @@ fn tables_holding(hub: &Hub, text: &str) -> Vec<String> {
 #[test]
 fn a_refused_token_reaches_no_log_and_no_row() {
     let rig = Rig::start();
+    let logs = captured(&rig);
+    for tool in ["approve_pipeline", "reject_pipeline"] {
+        for door in DOORS {
+            let (_, body) = rig.call(door, tool, &json!({"token": REFUSED}));
+            assert!(body.to_string().contains(REFUSED), "{tool} {door}: {body}");
+        }
+    }
+    assert_nowhere(&rig, &logs, REFUSED);
+}
+
+/// Every log line of the process from here on, at every level. It sees every thread and spawned
+/// task, so a test that uses it needs its own process, which nextest gives it.
+fn captured(rig: &Rig) -> Logs {
     let logs = Logs::default();
     let writer = Arc::clone(&logs);
     let subscriber = tracing_subscriber::fmt()
@@ -473,20 +510,68 @@ fn a_refused_token_reaches_no_log_and_no_row() {
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || LogWriter(Arc::clone(&writer)))
         .finish();
-    {
-        let _subscriber = tracing::subscriber::set_default(subscriber);
-        tracing::info!("the capture is on");
-        for tool in ["approve_pipeline", "reject_pipeline"] {
-            for door in DOORS {
-                let (_, body) = rig.call(door, tool, &json!({"token": REFUSED}));
-                assert!(body.to_string().contains(REFUSED), "{tool} {door}: {body}");
-            }
-        }
-    }
+    tracing::subscriber::set_global_default(subscriber).expect("the process's one capture");
+    let spawned = async { tracing::info!("a spawned task is captured") };
+    rig.hub
+        .runtime
+        .block_on(async { tokio::spawn(spawned).await })
+        .expect("the spawned task ends");
+    logs
+}
+
+/// No captured line and no row of the hub holds `token`.
+fn assert_nowhere(rig: &Rig, logs: &Logs, token: &str) {
     let logs = String::from_utf8_lossy(&logs.lock().expect("captured logs")).into_owned();
-    assert!(logs.contains("the capture is on"), "{logs}");
-    assert!(!logs.contains(REFUSED), "{logs}");
-    assert_eq!(tables_holding(&rig.hub, REFUSED), Vec::<String>::new());
+    assert!(logs.contains("a spawned task is captured"), "{logs}");
+    assert!(!logs.contains(token), "{logs}");
+    assert_eq!(tables_holding(&rig.hub, token), Vec::<String>::new());
+}
+
+/// An installed rule may replace the caller's token with another one, which the refusal then
+/// quotes. The caller never sent that one, so no door's reply holds it, and the stored failure
+/// record, the hub's other rows and the logs hold neither.
+#[test]
+fn a_token_a_rule_supplied_reaches_no_reply_no_row_and_no_log() {
+    const SUPPLIED: &str = "Kd5yRb1TzQe8LhXw3NcVu6MgSa9PfJo0iUt4ErYqCvB";
+    let rig = Rig::start();
+    let logs = captured(&rig);
+    let (sent, supplied) = (json!({"token": REFUSED}), json!({"token": SUPPLIED}));
+    for tool in ["approve_pipeline", "reject_pipeline"] {
+        for door in DOORS {
+            let extra = json!({"dispatch_project_id": CALLER_PROJECT, "ticket": TICKET});
+            let rewritten = allow(SERVER, tool, supplied.clone(), extra);
+            rig.fixture.decide(rewritten);
+            let (fixture, target) = (&rig.fixture, (SERVER, tool));
+            let route = match door {
+                "rest_call" => Route::Call,
+                _ => Route::PerTool,
+            };
+            let (_, body) = rig.hub.runtime.block_on(async {
+                match door {
+                    "mcp" => mcp(fixture, target, sent.clone(), CALLER_PROJECT).await,
+                    _ => {
+                        let mark = Mark::Wrapped;
+                        rest(fixture, route, mark, target, sent.clone(), CALLER_PROJECT).await
+                    }
+                }
+            });
+            let text = body.to_string();
+            assert!(
+                text.contains("Invalid or already used approval token: [REDACTED]"),
+                "{tool} {door}: {body}"
+            );
+            assert!(!text.contains(SUPPLIED), "{tool} {door}: {body}");
+        }
+        let error = format!("refused: {SUPPLIED}, sent: {REFUSED}");
+        let refused = json!({"success": false, "error": error});
+        rig.record(tool, &sent, &supplied, &refused);
+    }
+    let recorded = rig.recorded_errors();
+    let errors: Vec<_> = recorded.iter().map(|record| &record["error"]).collect();
+    assert_eq!(errors, ["refused: [REDACTED], sent: [REDACTED]"; 2]);
+    for token in [SUPPLIED, REFUSED] {
+        assert_nowhere(&rig, &logs, token);
+    }
 }
 
 /// The after phase records a failed call in the session's variables. The token of a refused
@@ -499,22 +584,9 @@ fn the_failure_record_of_a_refused_approval_holds_no_token() {
         let (_, body) = rig.call("rest_call", tool, &arguments);
         let result = body.get("result").unwrap_or(&body);
         assert!(result.to_string().contains(REFUSED), "{tool}: {body}");
-        let call = (SERVER, tool, arguments.as_object().expect("the arguments"));
-        rig.hub
-            .runtime
-            .block_on(track_executed_gateway_outcome(
-                &rig.hub.pool,
-                CALLER_SESSION.parse().expect("the caller session"),
-                call,
-                call,
-                result,
-                tokio::time::Instant::now() + Duration::from_secs(5),
-            ))
-            .expect("record the outcome");
+        rig.record(tool, &arguments, &arguments, result);
     }
-    let rows = rig.hub.open_tool_errors();
-    assert_eq!(rows.len(), 1, "one session holds the record: {rows:?}");
-    let recorded: Value = serde_json::from_str(&rows[0][1]).expect("the records");
-    assert_eq!(recorded.as_array().map(Vec::len), Some(2), "{recorded}");
+    let recorded = rig.recorded_errors();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
     assert_eq!(tables_holding(&rig.hub, REFUSED), Vec::<String>::new());
 }
