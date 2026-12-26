@@ -569,7 +569,13 @@ class PostgresHubDatabase:
         # Daemon shutdown reserves three seconds after its 17-second async
         # cleanup deadline before the CLI force-kills the process at 20
         # seconds. Leave a one-second scheduling margin inside that tail.
-        self._pool.close(timeout=_POOL_CLOSE_TIMEOUT_SECONDS)
+        try:
+            self._pool.close(timeout=_POOL_CLOSE_TIMEOUT_SECONDS)
+        except BaseException:
+            # The database stays registered, so a later close must retry.
+            with self._fence_condition:
+                self._pool_closed = False
+            raise
         self._pool_opened = False
         _OPEN_DATABASES.discard(self)
 
