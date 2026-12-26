@@ -363,7 +363,7 @@ pub async fn list_messages(
     rows.iter().map(message).collect()
 }
 
-fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
+pub(crate) fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
     let direction = match row.try_get::<_, &str>("direction")? {
         "inbound" => Direction::Inbound,
         "outbound" => Direction::Outbound,
@@ -387,7 +387,7 @@ fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
 }
 
 /// The `comms_messages` columns [`message`] reads, as Python's `SELECT *` returns them.
-const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
+pub(crate) const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
      platform_message_id, platform_thread_id, session_id, status, error, metadata_json, created_at";
 
 /// The stored message with this id (Python's `get_message`,

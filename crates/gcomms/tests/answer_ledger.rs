@@ -318,6 +318,26 @@ async fn another_machines_answers_are_neither_listed_nor_swept() -> Result<()> {
     Ok(())
 }
 
+/// Not Python's behaviour: its claim takes any answer it is given.
+#[tokio::test]
+async fn another_machines_answer_is_never_claimed() -> Result<()> {
+    let Some(hub) = Hub::open().await? else {
+        return Ok(());
+    };
+    let pending =
+        json!({"answer_delivery": "responder", "answer_outcome": "pending", "answer_attempt": 1});
+    let id = hub.plant("remote", REMOTE_ASKER, &pending, 0).await?;
+
+    assert!(!hub.ledger.claim_answer(id, 1, "mine").await?);
+    assert_eq!(hub.metadata(id).await?, pending);
+    let (_, closed) = hub.mailbox(id).await?;
+    assert!(!closed, "the mailbox row stays open for its own machine");
+
+    let elsewhere = HubAnswerLedger::new(hub.db.pool.clone(), OTHER_MACHINE);
+    assert!(elsewhere.claim_answer(id, 1, "theirs").await?);
+    Ok(())
+}
+
 /// Waits until two backends of this database wait for a lock.
 async fn both_claims_wait(hub: &Hub) -> Result<()> {
     for _ in 0..500 {
