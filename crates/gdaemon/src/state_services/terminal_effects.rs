@@ -25,6 +25,8 @@ use crate::nodes::{HubNodes, internal_api};
 pub(crate) struct TerminalToolEffects<C> {
     pub ops: WorkerOps<C>,
     pub invoke_budget: Duration,
+    #[cfg(unix)]
+    pub native_gate: Option<Arc<crate::terminal_tools::target_gate::NativeTargetGate>>,
 }
 
 #[derive(serde::Deserialize)]

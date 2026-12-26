@@ -1,7 +1,11 @@
 //! Public send_keys and send_wake replay against synthetic terminal effects.
 use super::*;
 use crate::state::TerminalRouteSlot;
-use crate::terminal_tools::target_gate::NativeTargetGate;
+use crate::terminal_tools::family_with_owner;
+use crate::terminal_tools::target_gate::input::{Boundary, GateIo};
+use crate::terminal_tools::target_gate::{NativeTargetGate, foreground};
+use gobby_core::route_family::BoxFut;
+use gobby_sessions::composer::{ComposerRelease, VerifiedComposerCaller};
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::leases::Registry;
 use gobby_terminals::repository::Terminal;
@@ -11,6 +15,7 @@ use gobby_terminals::write::{
 use gobby_terminals::write_api::{Route, TokenSlot};
 use std::sync::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::Notify;
 
 #[path = "cases.rs"]
 mod cases;
@@ -25,6 +30,7 @@ struct Counts {
     frames: usize,
     clears: Vec<String>,
     writes: Vec<Step>,
+    fired: Option<Boundary>,
 }
 
 #[derive(Default)]
@@ -34,15 +40,23 @@ struct Expected {
     frames: usize,
     recovery: Option<&'static str>,
     clears: Vec<String>,
+    readback: bool,
 }
 
 struct Host {
     counts: Mutex<Counts>,
     case: Case,
+    readback: Option<&'static str>,
     processes: Option<Processes>,
     drain: bool,
     race: Option<Boundary>,
+    release_during_clear: bool,
+    uncertain_clear: bool,
+    clear_started: Notify,
+    resume_clear: Notify,
     pool: Arc<Pool>,
+    ledger: Arc<AsyncMutex<ComposerLedger>>,
+    routes: std::sync::Weak<std::sync::RwLock<Option<Arc<Route>>>>,
 }
 
 impl Host {
@@ -72,17 +86,6 @@ impl Host {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Boundary {
-    BeforeForeground,
-    AfterForeground,
-    AfterFrame,
-    BeforeDrain,
-    BeforeWrite,
-    LedgerBeforeDrain,
-    RouteBeforeWrite,
-}
-
 impl Runtime for Host {
     fn write<'a>(
         &'a self,
@@ -99,6 +102,143 @@ impl Runtime for Host {
                 counts.writes.push(step.clone());
             }
             Ok(Delivery::Delivered)
+        })
+    }
+
+    fn write_with_composer<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        ledger: Option<Arc<AsyncMutex<ComposerLedger>>>,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async move {
+            let ledger = ledger.expect("clear must use the receipted writer");
+            assert!(Arc::ptr_eq(&ledger, &self.ledger));
+            let first = self.counts.lock().expect("host counters").clears.is_empty();
+            if self.release_during_clear && first {
+                self.clear_started.notify_one();
+                self.resume_clear.notified().await;
+            }
+            let outcome = self.write(terminal, step).await?;
+            if self.uncertain_clear {
+                return Ok(Delivery::Uncertain {
+                    detail: "fixture lost clear acknowledgment".into(),
+                });
+            }
+            let _ = ledger
+                .lock()
+                .await
+                .observe_write(TERMINAL, Origin::Daemon, step, true, 2.0);
+            Ok(outcome)
+        })
+    }
+}
+
+impl GateIo for Host {
+    fn foreground<'a>(
+        &'a self,
+        shell: u32,
+        context: Option<Value>,
+    ) -> BoxFut<'a, foreground::Foreground> {
+        Box::pin(async move {
+            assert_eq!(shell, 4321);
+            self.counts.lock().expect("host counters").foreground += 1;
+            let Some(processes) = &self.processes else {
+                return foreground::Foreground::Unconfirmed;
+            };
+            foreground::classify(
+                &processes.leader,
+                processes.child.as_ref(),
+                context
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .and_then(gobby_terminals::native_seat::recorded_cli),
+                &processes.runner,
+                Some(processes.path.as_os_str()),
+            )
+        })
+    }
+
+    fn snapshot<'a>(&'a self, terminal: &'a Terminal) -> BoxFut<'a, Result<Option<String>, ()>> {
+        Box::pin(async move {
+            assert_eq!(terminal.id.to_string(), TERMINAL);
+            if self.case.pane == cases::Pane::Missing {
+                return Ok(None);
+            }
+            let mut counts = self.counts.lock().expect("host counters");
+            counts.frames += 1;
+            if self.case.id == "uncertain-readback-host" && counts.frames == 2 {
+                return Err(());
+            }
+            if let Some(frame) = self.readback.filter(|_| !counts.clears.is_empty()) {
+                return Ok((!frame.is_empty()).then(|| frame.into()));
+            }
+            Ok(match self.case.pane {
+                cases::Pane::Frame(frame) => Some(frame.into()),
+                _ => None,
+            })
+        })
+    }
+
+    fn checkpoint<'a>(&'a self, at: Boundary) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            if self.race != Some(at) {
+                return;
+            }
+            let prior = self.counts.lock().expect("host counters").fired.replace(at);
+            assert!(prior.is_none(), "refused effect retried");
+            match at {
+                Boundary::RouteBeforeWrite => {
+                    *self
+                        .routes
+                        .upgrade()
+                        .expect("fixture route slot")
+                        .write()
+                        .expect("fixture route") = None
+                }
+                Boundary::LedgerBeforeDrain | Boundary::BeforeSettlement => {
+                    let _ = self.ledger.lock().await.observe_write(
+                        TERMINAL,
+                        Origin::Operator,
+                        &Step {
+                            kind: Kind::Text,
+                            payload: "newer draft".into(),
+                            submit: false,
+                        },
+                        true,
+                        3.0,
+                    );
+                }
+                Boundary::ModalBeforeDrain => self.ledger.lock().await.open_wait(TERMINAL),
+                Boundary::EpochBeforeWrite => self
+                    .ledger
+                    .lock()
+                    .await
+                    .record_spawn(TERMINAL, "successor-epoch"),
+                _ => {
+                    if matches!(at, Boundary::BeforeDrain | Boundary::BeforeWrite) {
+                        let row = self
+                            .pool
+                            .get()
+                            .await
+                            .expect("isolated fixture client")
+                            .query_one(
+                                "SELECT unresolved_writes FROM terminals WHERE id = $1::text::uuid",
+                                &[&TERMINAL],
+                            )
+                            .await
+                            .expect("persisted latch");
+                        let latch: Value = row.get(0);
+                        assert!(latch.as_object().is_some_and(|entries| !entries.is_empty()));
+                    }
+                    change(
+                        &self.pool,
+                        &format!("UPDATE terminals SET session_id = NULL WHERE id = '{TERMINAL}'"),
+                    )
+                    .await
+                    .expect("fixture binding change");
+                }
+            }
         })
     }
 }
@@ -122,6 +262,7 @@ fn caller(mut ctx: ToolContext) -> ToolContext {
 
 struct RequestCase {
     case: Case,
+    readback: Option<&'static str>,
     reference: &'static str,
     processes: Option<Processes>,
     wake: bool,
@@ -132,12 +273,15 @@ struct RequestCase {
     no_route: bool,
     no_ledger: bool,
     stale_epoch: bool,
+    release_during_clear: bool,
+    uncertain_clear: bool,
 }
 
 impl RequestCase {
     fn new(case: Case, wake: bool) -> Self {
         Self {
             case,
+            readback: None,
             reference: TARGET,
             processes: None,
             wake,
@@ -148,6 +292,8 @@ impl RequestCase {
             no_route: false,
             no_ledger: false,
             stale_epoch: false,
+            release_during_clear: false,
+            uncertain_clear: false,
         }
     }
 }
@@ -171,33 +317,6 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
     if input.case.id != "missing-manifests" {
         seed_manifests(pool, input.case).await?;
     }
-    let host = Arc::new(Host {
-        case: input.case,
-        processes: input.processes,
-        drain: input.drain,
-        race: input.race,
-        counts: Mutex::new(Counts::default()),
-        pool: Arc::clone(pool),
-    });
-    if input.case.id != "unbound" {
-        host.seed_binding_facts().await?;
-    }
-    let (leases, _events) = Registry::new(8);
-    let coordinator = Coordinator::new(
-        Arc::clone(pool),
-        Arc::new(leases),
-        Runtimes {
-            native: Some(host.clone()),
-        },
-    );
-    let routes = TerminalRouteSlot::default();
-    if !input.no_route {
-        *routes.write().expect("fixture route") = Some(Arc::new(Route::new(
-            Arc::new(coordinator),
-            TokenSlot::default(),
-        )));
-    }
-    let gate = NativeTargetGate::new(Arc::clone(pool), routes);
     let mut ledger = ComposerLedger::default();
     ledger.record_spawn(
         TERMINAL,
@@ -229,6 +348,46 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
         }
     }
     let ledger = Arc::new(AsyncMutex::new(ledger));
+    let routes = TerminalRouteSlot::default();
+    let tree = tempfile::tempdir()?;
+    let processes = match input.processes {
+        Some(processes) => Some(processes),
+        None => process_cases::default_scene(tree.path(), input.case.foreground)?,
+    };
+    let host = Arc::new(Host {
+        case: input.case,
+        readback: input.readback,
+        processes,
+        drain: input.drain,
+        race: input.race,
+        release_during_clear: input.release_during_clear,
+        uncertain_clear: input.uncertain_clear,
+        clear_started: Notify::new(),
+        resume_clear: Notify::new(),
+        counts: Mutex::new(Counts::default()),
+        pool: Arc::clone(pool),
+        ledger: Arc::clone(&ledger),
+        routes: Arc::downgrade(&routes),
+    });
+    if input.case.id != "unbound" {
+        host.seed_binding_facts().await?;
+    }
+    let (leases, _events) = Registry::new(8);
+    let coordinator = Coordinator::new(
+        Arc::clone(pool),
+        Arc::new(leases),
+        Runtimes {
+            native: Some(host.clone()),
+        },
+    );
+    if !input.no_route {
+        *routes.write().expect("fixture route") = Some(Arc::new(Route::new(
+            Arc::new(coordinator),
+            TokenSlot::default(),
+        )));
+    }
+    let gate = NativeTargetGate::new(Arc::clone(pool), routes);
+    assert!(gate.test_io.set(host.clone()).is_ok());
     if !input.no_ledger {
         assert!(gate.attach_ledger(Arc::clone(&ledger)));
     }
@@ -246,8 +405,13 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
     let script = rig(answers);
     let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
     let source: HubTranscriptsSource = Arc::new(|| None);
-    // The current registry has no owner gate input. RED exercises that exact route.
-    let family = family_with(Arc::clone(pool), ops, source, WORKER_REPLY_BUDGET);
+    let family = family_with_owner(
+        Arc::clone(pool),
+        ops,
+        source,
+        crate::lifecycle::worker_exchange::INVOKE_DEADLINE,
+        Some(Arc::clone(&gate)),
+    );
     let registry = ToolRegistry::new(vec![family])?;
     let (tool, args) = if input.wake {
         ("send_wake", json!({"session_id": input.reference}))
@@ -257,7 +421,39 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
             json!({"session_id": input.reference, "keys": input.keys, "literal": input.literal, "idempotency_key": Uuid::new_v4().simple().to_string()}),
         )
     };
-    let answer = registry.call("gobby-sessions", tool, ctx, args).await?;
+    let principal = VerifiedComposerCaller::from_context(&ctx);
+    let retry = input.uncertain_clear.then(|| (ctx.clone(), args.clone()));
+    let call = registry.call("gobby-sessions", tool, ctx, args);
+    let answer = if input.release_during_clear {
+        let release = async {
+            host.clear_started.notified().await;
+            let release = gate.release_verified(TARGET, Some(CALLER), principal);
+            tokio::pin!(release);
+            tokio::select! {
+                result = &mut release => anyhow::bail!("release bypassed the active clear: {result:?}"),
+                _ = gate.writer_waiting.notified() => host.resume_clear.notify_one(),
+            }
+            ensure!(
+                release.await? == TERMINAL,
+                "release selected a different pane"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::try_join!(async { Ok::<_, anyhow::Error>(call.await?) }, release)
+        })
+        .await??;
+        answer
+    } else {
+        call.await?
+    };
+    if let Some((ctx, args)) = retry {
+        let retry = registry.call("gobby-sessions", tool, ctx, args).await?;
+        ensure!(
+            retry["success"] == false,
+            "retry reported an uncertain clear as delivered"
+        );
+    }
     let ops = script
         .worker
         .frames()
@@ -266,6 +462,24 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
         .collect();
     let counts = std::mem::take(&mut *host.counts.lock().expect("host counters"));
     let composer = ledger.lock().await.read_for_delivery(TERMINAL);
+    if counts.foreground > 0 {
+        let row = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT unresolved_writes FROM terminals WHERE id = $1::text::uuid",
+                &[&TERMINAL],
+            )
+            .await?;
+        let latches: Value = row.get(0);
+        ensure!(
+            latches
+                .as_object()
+                .is_some_and(|entries| entries.len() == usize::from(input.uncertain_clear)),
+            "{}: unexpected unresolved write count",
+            input.case.id
+        );
+    }
     Ok(Outcome {
         answer,
         ops,
@@ -292,7 +506,11 @@ impl Outcome {
                 && correct_recovery
                 && self.ops.iter().all(|op| op == "recipient_policy")
                 && self.counts.foreground == expected.foreground
-                && self.counts.frames == expected.frames
+                && if expected.readback {
+                    self.counts.frames > expected.frames
+                } else {
+                    self.counts.frames == expected.frames
+                }
                 && self.counts.clears == expected.clears
                 && self.counts.writes.len() == writes,
             "{id}: wanted {} got {actual}, worker {:?}, foreground {}, frames {}, clears {}, writes {}",
@@ -356,14 +574,14 @@ id = "hook_idle"
 state = "idle"
 priority = 500
 region = "whole_recent"
-contains = ["Stop hook error:", "Rule enforced by Gobby:"]
+line_regex = ['(?i)Stop hook error:|Rule enforced by Gobby:']
 
 [[rules]]
 id = "turn_in_flight"
 state = "working"
 priority = 100
 region = "whole_recent"
-contains = ["esc to interrupt", "Thinking"]
+line_regex = ['(?i)esc to interrupt|thinking']
 
 [[rules]]
 id = "active_work"
@@ -377,14 +595,14 @@ id = "composer_empty"
 state = "idle"
 priority = 20
 region = "whole_recent"
-line_regex = ["^❯\\s*$"]
+line_regex = ['(?m)^❯[^\S\n]*$']
 
 [[rules]]
 id = "composer_draft"
 state = "working"
 priority = 10
 region = "whole_recent"
-line_regex = ["^❯\\s+\\S"]
+line_regex = ['(?m)^❯[^\S\n]+\S']
 "#;
 
 async fn seed_manifests(pool: &Pool, case: Case) -> Result<()> {

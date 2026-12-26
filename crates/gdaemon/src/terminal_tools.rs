@@ -45,26 +45,43 @@ pub(crate) fn family<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
     transcripts: TerminalTranscripts,
+    native_gate: Option<Arc<target_gate::NativeTargetGate>>,
 ) -> Box<dyn ToolFamily> {
-    family_with(
+    family_with_owner(
         pool,
         ops,
         Arc::new(move || transcripts.current()),
         INVOKE_DEADLINE,
+        native_gate,
     )
 }
 
 /// The family over a given source of the hub's transcripts, each worker invoke held to
 /// `invoke_budget`.
+#[cfg(test)]
 fn family_with<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
     transcripts: HubTranscriptsSource,
     invoke_budget: Duration,
 ) -> Box<dyn ToolFamily> {
+    family_with_owner(pool, ops, transcripts, invoke_budget, None)
+}
+
+fn family_with_owner<C: WorkerChannel + Send + 'static>(
+    pool: Arc<Pool>,
+    ops: WorkerOps<C>,
+    transcripts: HubTranscriptsSource,
+    invoke_budget: Duration,
+    native_gate: Option<Arc<target_gate::NativeTargetGate>>,
+) -> Box<dyn ToolFamily> {
     Box::new(TerminalTools(Arc::new(TerminalService {
         pool,
-        effects: TerminalToolEffects { ops, invoke_budget },
+        effects: TerminalToolEffects {
+            ops,
+            invoke_budget,
+            native_gate,
+        },
         transcripts,
     })))
 }
@@ -497,6 +514,18 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             Err(_) => return unconfirmed(),
         };
+
+        if let Some(gate) = &self.effects.native_gate {
+            if Uuid::parse_str(&target.id).ok() != bound.session_id
+                || Some(bound.project_id) != target.project_id
+                || bound.machine_id != target.machine_id
+            {
+                return unconfirmed();
+            }
+            return gate
+                .deliver_keys(ctx, bound, args, wake, key, self.effects.invoke_budget)
+                .await;
+        }
 
         let named = (!args.literal).then(|| crate::casefold::casefold(keys));
         let clear_held = named

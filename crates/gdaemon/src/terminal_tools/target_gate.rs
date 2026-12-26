@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::composer::{
     ComposerOperator, ComposerRelease, ComposerReleasePort, VerifiedComposerCaller, is_self_release,
@@ -10,17 +10,26 @@ use gobby_sessions::register::LIVE_STATUSES;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::repository::{self, Terminal};
 use gobby_terminals::write_api::Route;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::terminal_for_session;
 use crate::state::TerminalRouteSlot;
 
+#[cfg(unix)]
+pub(super) mod foreground;
+#[cfg(unix)]
+pub(super) mod input;
+
 pub(crate) struct NativeTargetGate {
     pool: Arc<Pool>,
     routes: TerminalRouteSlot,
     ledger: OnceLock<Arc<Mutex<ComposerLedger>>>,
+    #[cfg(unix)]
+    home: OnceLock<std::path::PathBuf>,
+    #[cfg(all(unix, test))]
+    pub(super) test_io: OnceLock<Arc<dyn input::GateIo>>,
     #[cfg(test)]
     pub(crate) writer_waiting: tokio::sync::Notify,
 }
@@ -31,6 +40,10 @@ impl NativeTargetGate {
             pool,
             routes,
             ledger: OnceLock::new(),
+            #[cfg(unix)]
+            home: OnceLock::new(),
+            #[cfg(all(unix, test))]
+            test_io: OnceLock::new(),
             #[cfg(test)]
             writer_waiting: tokio::sync::Notify::new(),
         })
@@ -53,6 +66,18 @@ impl NativeTargetGate {
 
     fn route(&self) -> Option<Arc<Route>> {
         self.routes.read().ok()?.clone()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn set_home(&self, home: std::path::PathBuf) {
+        let _ = self.home.set(home);
+    }
+
+    #[cfg(unix)]
+    fn route_is_current(&self, route: &Arc<Route>) -> bool {
+        self.routes
+            .read()
+            .is_ok_and(|slot| slot.as_ref().is_some_and(|live| Arc::ptr_eq(live, route)))
     }
 }
 
@@ -80,7 +105,7 @@ fn unavailable() -> DomainError {
 fn forbidden() -> DomainError {
     DomainError::new(
         DomainErrorClass::Forbidden,
-        "Composer release requires a verified session in the target project",
+        "Composer release requires a verified live caller and a live bound target",
     )
     .with_detail(json!({"error_code": "forbidden"}))
 }
@@ -158,52 +183,13 @@ impl NativeTargetGate {
             })
         };
         let _hold = lock.await;
-        let mut ledger = shared.lock().await;
         let terminal_id = bound.id.to_string();
         self.pool
             .transaction(None, async |tx| {
-                // Lock sessions in a consistent order before the terminal. The release
-                // is local and has no durable SQL mutation to replay on a failed commit.
-                let caller_id = caller.map(|principal| principal.session);
-                let caller_project = caller.map(|principal| principal.project);
-                let sessions = tx
-                    .query(
-                        "SELECT id FROM sessions
-                             WHERE ((id = $1 AND project_id = $2 AND machine_id = $3)
-                                    OR (id = $4 AND project_id = $5))
-                               AND status = ANY($6)
-                             ORDER BY id FOR UPDATE",
-                        &[
-                            &target,
-                            &bound.project_id,
-                            &bound.machine_id,
-                            &caller_id,
-                            &caller_project,
-                            &LIVE_STATUSES.as_slice(),
-                        ],
-                    )
-                    .await?;
-                if caller.is_some() && sessions.len() != 2 {
-                    return Ok::<_, repository::RepositoryError>(Err(forbidden()));
+                if let Err(refused) = lock_binding(tx, target, caller, &bound).await? {
+                    return Ok::<_, repository::RepositoryError>(Err(refused));
                 }
-                if sessions.is_empty() {
-                    return Ok(Err(no_live_terminal(session_id)));
-                }
-                let locked = tx
-                    .query_opt(
-                        "SELECT id FROM terminals WHERE id = $1 FOR UPDATE",
-                        &[&bound.id],
-                    )
-                    .await?;
-                if locked.is_none()
-                    || repository::session_binding::live_for_session(tx, target).await?
-                        != Some(bound.id)
-                    || !repository::get(tx, bound.id)
-                        .await?
-                        .is_some_and(|row| same_binding(&bound, &row))
-                {
-                    return Ok(Err(unavailable()));
-                }
+                let mut ledger = shared.lock().await;
                 let routes = self.routes.read().ok();
                 if !routes
                     .as_ref()
@@ -224,6 +210,64 @@ impl NativeTargetGate {
             .map_err(|_| unavailable())??;
         Ok(terminal_id)
     }
+}
+
+/// Take sorted session locks, then the terminal row. The caller already holds
+/// the terminal writer lease. Ledger reads follow the SQL locks.
+async fn lock_binding(
+    tx: &Transaction<'_>,
+    target: Uuid,
+    caller: Option<VerifiedComposerCaller>,
+    bound: &Terminal,
+) -> Result<Result<Option<Value>, DomainError>, repository::RepositoryError> {
+    let caller_id = caller.map(|principal| principal.session);
+    let caller_project = caller.map(|principal| principal.project);
+    let sessions = tx
+        .query(
+            "SELECT id, project_id, machine_id, terminal_context FROM sessions
+         WHERE ((id = $1 AND project_id = $2 AND machine_id = $3)
+                OR (id = $4 AND project_id = $5))
+           AND status = ANY($6)
+         ORDER BY id FOR UPDATE",
+            &[
+                &target,
+                &bound.project_id,
+                &bound.machine_id,
+                &caller_id,
+                &caller_project,
+                &LIVE_STATUSES.as_slice(),
+            ],
+        )
+        .await?;
+    if caller.is_some_and(|caller| {
+        !sessions.iter().any(|row| {
+            row.get::<_, Uuid>(0) == caller.session && row.get::<_, Uuid>(1) == caller.project
+        })
+    }) {
+        return Ok(Err(forbidden()));
+    }
+    let Some(session) = sessions.iter().find(|row| {
+        row.get::<_, Uuid>(0) == target
+            && row.get::<_, Uuid>(1) == bound.project_id
+            && row.get::<_, Uuid>(2) == bound.machine_id
+    }) else {
+        return Ok(Err(no_live_terminal(&target.to_string())));
+    };
+    let locked = tx
+        .query_opt(
+            "SELECT id FROM terminals WHERE id = $1 FOR UPDATE",
+            &[&bound.id],
+        )
+        .await?;
+    if locked.is_none()
+        || repository::session_binding::live_for_session(tx, target).await? != Some(bound.id)
+        || !repository::get(tx, bound.id)
+            .await?
+            .is_some_and(|row| same_binding(bound, &row))
+    {
+        return Ok(Err(unavailable()));
+    }
+    Ok(Ok(session.try_get(3).map_err(TransactionError::from)?))
 }
 
 fn no_live_terminal(session_id: &str) -> DomainError {

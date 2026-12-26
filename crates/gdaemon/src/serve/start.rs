@@ -327,6 +327,7 @@ where
                 Arc::clone(&pool),
                 Arc::clone(&state.terminal_route),
             );
+            gate.set_home(home.to_owned());
             let release = gate.release_port();
             extensions.insert_shared(gate);
             Some(release)

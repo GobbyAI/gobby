@@ -173,6 +173,8 @@ fn production_families_with_broker(
             Arc::clone(&deps.pool),
             deps.worker_ops.clone(),
             transcripts,
+            deps.services
+                .get::<crate::terminal_tools::target_gate::NativeTargetGate>(),
         ));
     }
     families.push(gobby_voice::vocabulary_tools(

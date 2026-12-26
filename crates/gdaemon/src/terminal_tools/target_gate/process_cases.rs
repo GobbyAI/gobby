@@ -1,20 +1,13 @@
 //! Install trees are real, but these process facts never read a live pane.
 use super::cases::{BASE, BUSY, Foreground, SPINNER, UNCONFIRMED, foreground, frame};
 use super::*;
+use crate::terminal_tools::target_gate::foreground::Process;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 const GROUP: u32 = 4321;
 const CHILD: u32 = 4322;
-
-pub(super) struct Process {
-    pub(super) pid: u32,
-    pub(super) group: u32,
-    pub(super) binary: PathBuf,
-    pub(super) script: Option<PathBuf>,
-    pub(super) birth: f64,
-}
 
 impl Process {
     fn new(pid: u32, binary: PathBuf) -> Self {
@@ -26,6 +19,20 @@ impl Process {
             birth: 1.0,
         }
     }
+}
+
+pub(super) fn default_scene(root: &Path, process: Foreground) -> Result<Option<Processes>> {
+    let cli = match process {
+        Foreground::Provider => "claude",
+        Foreground::Shell => "zsh",
+        Foreground::Other(name) => name,
+        Foreground::Unreadable | Foreground::MissingGroup => return Ok(None),
+    };
+    let binary = file(root.join("installed").join(cli))?;
+    if process == Foreground::Provider {
+        link(&binary, &root.join("bin").join(cli))?;
+    }
+    Ok(Some(setup(root, binary)))
 }
 
 pub(super) struct Processes {
@@ -167,13 +174,15 @@ fn node_cases(srt: bool) -> Result<()> {
 }
 
 #[test]
-fn foreground_node_matrix() -> Result<()> {
-    node_cases(false)
+fn foreground_node_matrix() {
+    let outcome = node_cases(false);
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[test]
-fn foreground_srt_node_matrix() -> Result<()> {
-    node_cases(true)
+fn foreground_srt_node_matrix() {
+    let outcome = node_cases(true);
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[test]

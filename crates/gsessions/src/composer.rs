@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use gobby_core::domain_error::DomainError;
+use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
 
@@ -9,6 +10,31 @@ use uuid::Uuid;
 pub struct VerifiedComposerCaller {
     pub session: Uuid,
     pub project: Uuid,
+}
+
+impl VerifiedComposerCaller {
+    /// The dispatch session must be the credential's session. The dispatch
+    /// project selects names and references, so the claim supplies the project
+    /// to verify against the caller's own session row.
+    pub fn from_context(ctx: &ToolContext) -> Option<Self> {
+        let (session_id, project_id) = match ctx.caller.as_ref()? {
+            ToolCaller::Session {
+                session_id,
+                project_id,
+                ..
+            }
+            | ToolCaller::Agent {
+                session_id,
+                project_id,
+                ..
+            } => (session_id, project_id),
+            _ => return None,
+        };
+        let session = Uuid::parse_str(session_id).ok()?;
+        let project = Uuid::parse_str(project_id).ok()?;
+        (Uuid::parse_str(ctx.session_id.as_deref()?.trim()).ok()? == session)
+            .then_some(Self { session, project })
+    }
 }
 
 /// Authority supplied by the admitted HTTP control route. A session header

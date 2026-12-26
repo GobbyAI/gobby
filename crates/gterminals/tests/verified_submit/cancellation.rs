@@ -7,7 +7,7 @@ use super::*;
 struct ParkedReceipt {
     accepted: Notify,
     finish: Notify,
-    writes: Mutex<Vec<Kind>>,
+    writes: Mutex<Vec<Step>>,
 }
 
 impl Runtime for ParkedReceipt {
@@ -26,7 +26,10 @@ impl Runtime for ParkedReceipt {
         ledger: Option<Arc<AsyncMutex<ComposerLedger>>>,
     ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
         Box::pin(async move {
-            self.writes.lock().expect("fixture writes").push(step.kind);
+            self.writes
+                .lock()
+                .expect("fixture writes")
+                .push(step.clone());
             self.accepted.notify_one();
             self.finish.notified().await;
             ledger
@@ -106,7 +109,11 @@ async fn cancelled_shared_submit_holds_the_writer_through_receipt_settlement() -
     assert_eq!(retry, VerifiedSubmitOutcome::Unverified);
     assert_eq!(
         *runtime.writes.lock().expect("fixture writes"),
-        [Kind::Paste]
+        [Step {
+            kind: Kind::Text,
+            payload: TEXT.into(),
+            submit: false,
+        }]
     );
     Ok(())
 }

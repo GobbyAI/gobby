@@ -291,7 +291,7 @@ where
 {
     let key = api_key_format::generate();
     let Some(run) = database(&key, State::LiveTerminal)? else {
-        eprintln!("{}", gobby_test_support::full_daemon::SKIP_LINE);
+        println!("{}", gobby_test_support::full_daemon::SKIP_LINE);
         return Ok(());
     };
     let runtime = tokio::runtime::Builder::new_current_thread()

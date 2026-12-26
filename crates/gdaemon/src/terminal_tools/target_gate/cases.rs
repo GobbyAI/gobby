@@ -1,7 +1,7 @@
 //! Native replay of the session terminal send_keys acceptance cases.
 use super::*;
 
-const IDLE: &str = "────────────────────\n❯ \n────────────────────";
+pub(super) const IDLE: &str = "────────────────────\n❯ \n────────────────────";
 pub(super) const SPINNER: &str = "Stop hook error: validation failed\n✻ Thinking… (12s · esc to interrupt)\n────────────────────\n❯ \n────────────────────";
 pub(super) const UNCONFIRMED: &str = "send_keys_target_unconfirmed";
 const SHELL: &str = "send_keys_target_bare_shell";
@@ -27,7 +27,7 @@ pub(super) enum Foreground {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pane {
+pub(super) enum Pane {
     Missing,
     Unreadable,
     Frame(&'static str),
@@ -39,7 +39,7 @@ pub(super) struct Case {
     code: &'static str,
     pub(super) foreground: Foreground,
     pub(super) composer: Composer,
-    pane: Pane,
+    pub(super) pane: Pane,
 }
 
 pub(super) const BASE: Case = Case {
@@ -198,18 +198,20 @@ impl Case {
 }
 
 #[test]
-fn gate_refusals() -> Result<()> {
-    replay(REFUSALS, true)
+fn gate_refusals() {
+    let outcome = replay(REFUSALS, true);
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[test]
-fn gate_without_idle_check() -> Result<()> {
-    replay(REFUSALS, false)
+fn gate_without_idle_check() {
+    let outcome = replay(REFUSALS, false);
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[test]
-fn gate_idle_and_credential_position() -> Result<()> {
-    replay(
+fn gate_idle_and_credential_position() {
+    let outcome = replay(
         [
             BASE,
             frame(
@@ -225,12 +227,13 @@ fn gate_idle_and_credential_position() -> Result<()> {
             ),
         ],
         true,
-    )
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[test]
-fn gate_activity_error() -> Result<()> {
-    replay(
+fn gate_activity_error() {
+    let outcome = replay(
         [frame(
             "busy-rule-issue",
             BUSY,
@@ -242,7 +245,8 @@ fn gate_activity_error() -> Result<()> {
             ),
         )],
         true,
-    )
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[test]
@@ -473,7 +477,9 @@ fn bound_gate_effects() -> Result<()> {
             (Boundary::BeforeDrain, 1, 1, true),
             (Boundary::BeforeWrite, 1, 1, false),
             (Boundary::LedgerBeforeDrain, 1, 1, true),
+            (Boundary::ModalBeforeDrain, 1, 1, true),
             (Boundary::RouteBeforeWrite, 1, 1, false),
+            (Boundary::EpochBeforeWrite, 1, 1, false),
         ] {
             let mut request = RequestCase::new(
                 if drain {
@@ -490,6 +496,11 @@ fn bound_gate_effects() -> Result<()> {
                 request.literal = false;
             }
             let outcome = run(&pool, caller(context.clone()), request).await?;
+            assert_eq!(
+                outcome.counts.fired,
+                Some(boundary),
+                "race did not reach its checkpoint"
+            );
             let expected = Expected {
                 code: UNCONFIRMED,
                 foreground,
@@ -533,6 +544,7 @@ fn gate_held_drain() -> Result<()> {
             ("held-wake", "ctrl_k", false, Composer::Held, true),
             ("backspace", "backspace", false, Composer::Held, true),
             ("delete", "delete", false, Composer::Held, true),
+            ("missing-final-frame", "ctrl_u", false, Composer::Held, true),
             ("clear-with-enter", "ctrl_u\n", true, Composer::Held, false),
             ("text", "/compact", true, Composer::Held, false),
             ("enter", "enter", false, Composer::Held, false),
@@ -544,6 +556,8 @@ fn gate_held_drain() -> Result<()> {
             request.keys = keys;
             request.literal = literal;
             request.drain = drain;
+            request.release_during_clear = id == "compact-lower";
+            request.readback = (id == "missing-final-frame").then_some("");
             let result = run(&pool, caller(context.clone()), request).await?;
             let mut expected = case.expected(false);
             if drain {
@@ -555,7 +569,7 @@ fn gate_held_drain() -> Result<()> {
                         .clears
                         .extend(["ctrl_u", "ctrl_k", "backspace", "delete"].map(str::to_owned));
                 }
-                expected.frames = 2;
+                expected.readback = true;
                 if result.composer != ComposerRead::Empty {
                     failures.push(format!("{id}: held text survived"));
                 }
@@ -570,8 +584,77 @@ fn gate_held_drain() -> Result<()> {
 }
 
 #[test]
-fn gate_empty_ledger_safety() -> Result<()> {
-    replay(
+fn gate_does_not_repeat_or_settle_a_clear_with_an_unknown_ack() -> Result<()> {
+    with_bound_terminal(|pool, context| async move {
+        let mut request = RequestCase::new(composer("unknown-clear-ack", Composer::Held), false);
+        request.keys = "ctrl_u";
+        request.literal = false;
+        request.drain = true;
+        request.uncertain_clear = true;
+        let result = run(&pool, caller(context), request).await?;
+        assert_eq!(result.answer["indeterminate"], true);
+        assert_eq!(result.answer["success"], false);
+        assert!(matches!(result.composer, ComposerRead::Held { .. }));
+        assert_eq!(result.counts.foreground, 2);
+        assert_eq!(result.counts.frames, 2);
+        assert_eq!(result.counts.clears, ["\x7f".repeat(8)]);
+        assert!(result.counts.writes.is_empty() && result.ops.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn gate_verifies_drain_readback_and_rechecks_before_settlement() -> Result<()> {
+    with_bound_terminal(|pool, context| async move {
+        for (id, expected_code) in [
+            ("visible-draft", BUSY),
+            ("newer-operator-input", UNCONFIRMED),
+            ("uncertain-readback-host", UNCONFIRMED),
+        ] {
+            let settled_race = id == "newer-operator-input";
+            let mut request = RequestCase::new(composer(id, Composer::Held), false);
+            request.keys = "ctrl_u";
+            request.literal = false;
+            request.drain = true;
+            if settled_race {
+                request.race = Some(Boundary::BeforeSettlement);
+            } else if id == "visible-draft" {
+                request.readback =
+                    Some("────────────────────\n❯ still present\n────────────────────");
+            }
+            let result = run(&pool, caller(context.clone()), request).await?;
+            assert_eq!(
+                result.counts.fired,
+                settled_race.then_some(Boundary::BeforeSettlement)
+            );
+            let mut expected = Expected {
+                code: expected_code,
+                foreground: 1,
+                frames: 1,
+                readback: true,
+                recovery: (expected_code == BUSY)
+                    .then_some("send_keys(keys='ctrl_u', literal=false)"),
+                clears: vec!["\x7f".repeat(8)],
+            };
+            for _ in 0..8 {
+                expected
+                    .clears
+                    .extend(["ctrl_u", "ctrl_k", "backspace", "delete"].map(str::to_owned));
+            }
+            result.check(id, expected)?;
+            if settled_race {
+                assert!(matches!(result.composer, ComposerRead::Draft { .. }));
+            } else {
+                assert!(matches!(result.composer, ComposerRead::Held { .. }));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn gate_empty_ledger_safety() {
+    let outcome = replay(
         [
             foreground("bare-shell", SHELL, Foreground::Shell),
             frame("credential", CREDENTIAL, "Password:"),
@@ -582,5 +665,6 @@ fn gate_empty_ledger_safety() -> Result<()> {
             ),
         ],
         true,
-    )
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
 }

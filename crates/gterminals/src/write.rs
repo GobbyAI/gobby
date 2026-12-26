@@ -396,6 +396,14 @@ impl Coordinator {
             return Err(Refusal::Write(failure));
         }
         let _held = self.acquire(request.terminal_id).await;
+        self.write_locked(request, None).await
+    }
+
+    async fn write_locked(
+        &self,
+        request: WriteRequest,
+        guard: Option<&dyn verified_submit::VerifiedWriteGuard>,
+    ) -> Result<Outcome, Refusal> {
         let terminal = self.require(request.terminal_id).await?;
         let fingerprint = request
             .idempotency_key
@@ -436,7 +444,23 @@ impl Coordinator {
             }
             return Err(Refusal::RetiredToken);
         }
-        match runtime.write(&terminal, &request.step).await {
+        // The latch is outside the effect's binding transaction. A guard that
+        // refuses before dispatch can retire its own latch without replay risk.
+        let result = match guard {
+            Some(guard) => {
+                guard
+                    .dispatch_guarded(runtime.as_ref(), &terminal, &request.step)
+                    .await
+            }
+            None => Some(runtime.write(&terminal, &request.step).await),
+        };
+        let Some(result) = result else {
+            if latch {
+                self.clear(request.terminal_id, &request.action_key).await?;
+            }
+            return Err(Refusal::RetiredToken);
+        };
+        match result {
             Ok(Delivery::Delivered) => {
                 if latch {
                     self.clear(request.terminal_id, &request.action_key).await?;

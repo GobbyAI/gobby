@@ -19,6 +19,8 @@ use std::collections::{BTreeSet, HashMap};
 pub use attention::{
     AttentionClassification, AttentionInput, AttentionTransition, classify_attention,
 };
+#[cfg(unix)]
+pub(crate) use idle::plain_text;
 pub use idle::{ComposerRead, ComposerState, IdleDetector};
 pub use loop_tracker::LoopTracker;
 pub use manifest::{DetectionState, ManifestError};

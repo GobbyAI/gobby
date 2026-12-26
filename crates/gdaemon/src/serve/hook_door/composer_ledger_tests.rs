@@ -600,11 +600,14 @@ mod native_release {
             let before = fixture.snapshot().await?;
             let call = fixture.release(fixture.caller.clone(), TARGET);
             tokio::pin!(call);
-            tokio::select! {
-                _ = &mut call => anyhow::bail!("release bypassed the writer lock"),
-                () = fixture.gate.writer_waiting.notified() => {}
-                () = tokio::time::sleep(Duration::from_secs(2)) => anyhow::bail!("writer lock was never pending"),
-            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    _ = &mut call => anyhow::bail!("release bypassed the writer lock"),
+                    () = fixture.gate.writer_waiting.notified() => Ok(()),
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer lock was never pending"))??;
             fixture
                 .change(&format!(
                     "UPDATE terminals SET host_epoch = 'replacement' WHERE id = '{TERMINAL}'"
