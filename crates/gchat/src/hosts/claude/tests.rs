@@ -571,7 +571,7 @@ impl Drop for Root {
 
 struct Rig {
     fake: Arc<Fake>,
-    host: Arc<dyn ProviderHost>,
+    host: Arc<Host>,
     recorder: Arc<Recorder>,
     runtime: ChatRuntime,
     connection: WsConnection,
@@ -611,9 +611,10 @@ impl Rig {
             }),
             release_tools: Notify::new(),
         });
-        let host: Arc<dyn ProviderHost> = Arc::new(Host::new(fake.clone()));
+        let host = Arc::new(Host::new(fake.clone()));
+        let provider: Arc<dyn ProviderHost> = host.clone();
         let recorder = Arc::new(Recorder {
-            hosts: ChatHosts::with_providers(fake.clone(), [("claude", host.clone())].into()),
+            hosts: ChatHosts::with_providers(fake.clone(), [("claude", provider)].into()),
             fake: fake.clone(),
         });
         let output = Arc::new(Output::default());
@@ -1006,32 +1007,59 @@ async fn clearing_the_chat_ends_the_process() {
     assert!(frames.iter().any(|frame| frame["type"] == "chat_cleared"));
 }
 
+/// The first process ignores the end of its input and a request to terminate.
+const STUBBORN: &str = "import signal
+if START == 1:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    log(event='pid', pid=os.getpid())
+    turn()
+    while True:
+        time.sleep(0.1)
+turn()
+idle()
+";
+
+/// Whether the first process of `STUBBORN` still exists.
+fn first_runs(rig: &Rig) -> bool {
+    let pid = rig.logged("pid")[0]["pid"].to_string();
+    let mut probe = std::process::Command::new("/bin/kill");
+    probe.args(["-0", &pid]).stderr(std::process::Stdio::null());
+    probe.status().unwrap().success()
+}
+
 #[tokio::test]
 async fn a_stop_that_is_cut_short_can_be_repeated_until_the_process_is_gone() {
-    // It ignores the end of its input and a request to terminate.
-    let rig = Rig::new(
-        "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
-         log(event='pid', pid=os.getpid())\nturn()\nwhile True:\n    time.sleep(0.1)\n",
-    );
+    let rig = Rig::new(STUBBORN);
     rig.turn("first").await;
-    let pid = rig.logged("pid")[0]["pid"].to_string();
-    let runs = || {
-        let mut probe = std::process::Command::new("/bin/kill");
-        probe.args(["-0", &pid]).stderr(std::process::Stdio::null());
-        probe.status().unwrap().success()
-    };
-
     let target = target();
     let cut = tokio::time::timeout(Duration::from_millis(200), rig.host.stop(&target)).await;
-    assert!(cut.is_err() && runs());
+    assert!(cut.is_err() && first_runs(&rig));
     assert_eq!(rig.turn("second").await["type"], "error");
     assert_eq!(rig.logged("start").len(), 1);
 
     let stopped = rig.host.stop(&target).await;
     assert!(matches!(stopped, Ok(StopOutcome::Stopped)));
-    assert!(!runs());
+    assert!(!first_runs(&rig));
     let again = rig.host.stop(&target).await;
     assert!(matches!(again, Ok(StopOutcome::AlreadyGone)));
+}
+
+#[tokio::test]
+async fn a_reconnect_that_is_cut_short_still_owns_the_old_process() {
+    let rig = Rig::new(STUBBORN);
+    rig.turn("first").await;
+    let target = target();
+    let switched = rig.host.switch_model(&target, "elsewhere").await;
+    assert_eq!(switched, Ok(()));
+    let chat = rig.host.chat(&target).unwrap();
+    let cut = tokio::time::timeout(Duration::from_millis(200), chat.ready(None)).await;
+    assert!(cut.is_err() && first_runs(&rig));
+    assert!(chat.state().process.is_some());
+    assert_eq!(rig.logged("start").len(), 1);
+
+    assert!(chat.ready(None).await.is_ok());
+    assert!(!first_runs(&rig));
+    assert_eq!(rig.logged("start").len(), 2);
 }
 
 // History
@@ -1824,11 +1852,13 @@ async fn dropping_the_host_removes_the_system_prompt_file() {
     let file = rig.prompt_file();
     assert!(file.is_some());
     let Rig {
+        host,
         recorder,
         runtime,
         root: _root,
         ..
     } = rig;
+    drop(host);
     drop(runtime);
     drop(recorder);
     let gone = || {
