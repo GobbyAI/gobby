@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.203"
+version = "0.4.204"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -103,7 +103,7 @@ tower-service = "0.3"
 tracing = "0.1.44"
 tracing-subscriber = "0.3"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

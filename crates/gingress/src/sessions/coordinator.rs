@@ -237,6 +237,12 @@ pub trait StartupRegistration: Send + Sync {
     ) -> BoxFut<'a, Result<BindingRow, DispatchError>>;
 
     fn delete_mark<'a>(&'a self, key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>>;
+
+    /// The birth of the seat the daemon proved for this hook's `parent_pid`, if it proved one.
+    /// The process is recorded only while it still has this birth.
+    fn proven_parent_birth(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Register on the admitted machine and consume a startup mark after durable success.
@@ -262,7 +268,8 @@ pub fn register_startup<'a>(
         };
         let mark = owner.read_mark(key).await?;
         let mut registration = event.clone();
-        super::terminal_context::enrich_admitted_context(&mut registration, scope).await;
+        let birth = owner.proven_parent_birth();
+        super::terminal_context::enrich_seated_context(&mut registration, scope, birth).await;
         let row = owner.register(key, &registration, mark).await?;
         if row.id.is_empty() || row.machine_id.as_deref() != Some(hub_machine) {
             return Ok(None);

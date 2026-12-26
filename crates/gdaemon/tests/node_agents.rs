@@ -334,6 +334,7 @@ fn run(phase: RunPhase, workspace: Option<WorkspaceRecord>) -> RunRecord {
         accepted_at_ms: 100,
         workspace,
         host_terminal_id: Some("host-terminal".into()),
+        prompt_exit_pending: false,
     }
 }
 

@@ -225,6 +225,7 @@ pub(super) fn envelope(id: &str, kind: &str) -> InboundMessage {
 pub(super) struct Adapter {
     pub(super) messages: Mutex<Vec<OutboundMessage>>,
     pub(super) gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    pub(super) refusal: Mutex<Option<AdapterError>>,
 }
 
 impl ChannelAdapter for Adapter {
@@ -259,6 +260,9 @@ impl ChannelAdapter for Adapter {
                 resume.notified().await;
             }
             self.messages.lock().unwrap().push(message.clone());
+            if let Some(refusal) = self.refusal.lock().unwrap().take() {
+                return Err(refusal);
+            }
             Ok(Some("4101".into()))
         })
     }

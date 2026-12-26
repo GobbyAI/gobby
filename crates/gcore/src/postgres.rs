@@ -49,6 +49,18 @@ pub fn connect_readwrite_without_grant(database_url: &str) -> anyhow::Result<Cli
     connect_once(database_url)
 }
 
+/// Check the exact columns used by the lookup, including column-only grants.
+/// A missing table resolves to NULL without issuing a failing read.
+pub(crate) fn can_read_config_value(conn: &mut Client) -> anyhow::Result<bool> {
+    let row = conn.query_one(
+        "SELECT has_column_privilege(store, 'key', 'SELECT')
+             AND has_column_privilege(store, 'value', 'SELECT')
+         FROM (SELECT to_regclass('config_store') AS store) AS resolved",
+        &[],
+    )?;
+    Ok(row.try_get::<_, Option<bool>>(0)?.unwrap_or(false))
+}
+
 /// Read a raw config value from the Gobby `config_store` table.
 ///
 /// Returns the raw stored value (which may be JSON-encoded). Callers should

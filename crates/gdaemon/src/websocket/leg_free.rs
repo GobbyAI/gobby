@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::WsFrame;
 use gobby_core::json::quote;
+use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -23,6 +24,7 @@ use crate::websocket::admission::{self, AUTHENTICATION_REQUIRED, Refused};
 use crate::websocket::broker::{Batch, BroadcastBroker, Registration};
 use crate::websocket::connection::Connection;
 use crate::websocket::dispatch::{BROWSER_REFUSED, Claims, Verified, permitted};
+use crate::websocket::lifetime::{AUTHENTICATION_CLOSE, Credential, Lifetime};
 use crate::websocket::registry::WsRegistry;
 use crate::websocket::subscriptions::{EntryMode, INVALID_JSON};
 use crate::websocket::transport_support::{close_after_upgrade, close_frame, handshake};
@@ -32,8 +34,21 @@ use super::{KEEPALIVE, Keepalive, NativeWs, Settings, TOO_BIG, pong_due, public_
 /// Python's ping reply on a socket whose latency is unmeasured.
 const PONG: &str = r#"{"type": "pong", "latency": 0.0}"#;
 
-/// Python's refusal close code for the browser entry.
-const AUTHENTICATION_CLOSE: u16 = 4401;
+/// Answers an upgrade the entry refused: HTTP on the direct entry, a close on the browser's.
+pub(super) fn refuse(
+    refused: Refused,
+    response: Response<Body>,
+    upgrade: OnUpgrade,
+) -> Response<Body> {
+    match refused {
+        Refused::Http(status, body) => admission::raw_response(status, body),
+        Refused::Close => {
+            let code = CloseCode::from(AUTHENTICATION_CLOSE);
+            close_after_upgrade(upgrade, close_frame(code, AUTHENTICATION_REQUIRED));
+            response
+        }
+    }
+}
 
 impl NativeWs {
     /// Admits one public upgrade with no Python leg. A handshake refusal is answered
@@ -44,6 +59,7 @@ impl NativeWs {
         mut request: Request<Body>,
         entry: EntryMode,
         settings: Option<Settings>,
+        credential: Result<Option<Credential>, Refused>,
     ) -> Response<Body> {
         let response = match handshake(&request) {
             Ok(response) => response,
@@ -53,17 +69,11 @@ impl NativeWs {
         let Some(settings) = settings else {
             return self.unavailable_for(entry, response, upgrade);
         };
-        let caller = match admission::decide(entry, &request) {
-            Ok(caller) => caller,
-            Err(Refused::Http(status, body)) => return admission::raw_response(status, body),
-            Err(Refused::Close) => {
-                let close = close_frame(
-                    CloseCode::from(AUTHENTICATION_CLOSE),
-                    AUTHENTICATION_REQUIRED,
-                );
-                close_after_upgrade(upgrade, close);
-                return response;
-            }
+        let decided = admission::decide(entry, &request)
+            .and_then(|caller| credential.map(|credential| (caller, credential)));
+        let (caller, credential) = match decided {
+            Ok(decided) => decided,
+            Err(refused) => return refuse(refused, response, upgrade),
         };
         // The front door attaches the selected claims to every upgrade it routes here, so a
         // request without them did not come through it.
@@ -71,12 +81,14 @@ impl NativeWs {
             return self.unavailable_for(entry, response, upgrade);
         };
         let transport = self.clone();
+        let lifetime = self.lifetime(credential);
         tokio::spawn(async move {
             let Ok(upgraded) = upgrade.await else {
                 return;
             };
+            let io = TokioIo::new(upgraded);
             transport
-                .serve_leg_free(TokioIo::new(upgraded), settings, registry, caller, entry)
+                .serve_leg_free(io, settings, registry, caller, entry, lifetime)
                 .await;
         });
         response
@@ -89,6 +101,7 @@ impl NativeWs {
         registry: Arc<WsRegistry>,
         caller: Caller,
         entry: EntryMode,
+        lifetime: Option<Lifetime>,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -129,6 +142,7 @@ impl NativeWs {
         let context = Arc::clone(connection.context());
         let welcome = welcome_frame(entry, &context.caller, &registry, confined);
         connection
+            .with_lifetime(lifetime)
             .run(welcome, writer_done, move |scheduler| {
                 let claims = Claims {
                     registry: Some(registry),

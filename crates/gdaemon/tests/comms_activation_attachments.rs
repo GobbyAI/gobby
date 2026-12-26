@@ -4,8 +4,10 @@
 //!
 //! Inbound rows come from the real sink path of a composed owner on an isolated hub. Every row
 //! runs its composed good case first, so each refusal below states its adapter call delta from
-//! a known count: an admission refusal calls the adapter 0 times and a provider refusal exactly
-//! once, and no row is written either way (R3).
+//! a known count: an admission refusal calls the adapter 0 times and writes no row, and a
+//! provider refusal calls it exactly once and leaves a failed message and its attachment row.
+
+mod recorded_sends;
 
 #[path = "../../gcomms/tests/common/fake_http.rs"]
 mod fake_http;
@@ -53,8 +55,7 @@ use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::attachment_delivery::{
-    ATTACHMENT_SEND_FAILED, AttachmentDelivery, DeliveryError, DeliveryParts, DeliverySend,
-    Destination,
+    AttachmentDelivery, DeliveryError, DeliveryParts, DeliverySend, Destination,
 };
 use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs};
 use gobby_runtime::secrets::SecretStore;
@@ -67,7 +68,9 @@ use uuid::Uuid;
 use self::fake_http::{FakeHttp, Reply};
 
 const COMPOSED: &str = "attachment delivery port is composed";
-const MARKER: &str = "A4-SECRET-MARKER";
+const FOLDER_MARKER: &str = "A4-FOLDER-MARKER";
+const NAME_MARKER: &str = "A4-NAME-MARKER";
+const PROVIDER_MARKER: &str = "A4-PROVIDER-MARKER";
 const CAP: u64 = 64;
 const SERVER: &str = "gobby-communications";
 const SEND: &str = "send_attachment";
@@ -100,6 +103,8 @@ struct TestAdapter {
 #[derive(Default)]
 struct Shared {
     sent: Mutex<Vec<(String, String, Vec<u8>)>>,
+    /// The metadata of the latest attachment send.
+    metadata: Mutex<Map<String, Value>>,
     refuse: Mutex<Option<String>>,
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fetches: Mutex<VecDeque<Vec<u8>>>,
@@ -249,6 +254,7 @@ impl ChannelAdapter for TestAdapter {
         let channel = self.channel.clone();
         let record = (channel, destination, received);
         self.shared.sent.lock().unwrap().push(record);
+        *self.shared.metadata.lock().unwrap() = message.metadata.clone();
         if let Some((inner, source)) = &self.wrapped {
             std::fs::remove_file(source).expect("the shim removes the admitted source name");
             assert!(
@@ -871,7 +877,25 @@ impl Rig {
         Ok(())
     }
 
-    /// A provider refusal: exactly one more call, carrying `bytes`, and no row written.
+    /// The newest outbound message row and its attachment row.
+    async fn last_send(&self) -> Result<(Value, Value)> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT to_jsonb(m), to_jsonb(a) FROM comms_messages m \
+                 JOIN comms_attachments a ON a.message_id = m.id \
+                 WHERE m.direction = 'outbound' ORDER BY m.created_at DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .context("no recorded attachment send")?;
+        Ok((row.get(0), row.get(1)))
+    }
+
+    /// A provider refusal: exactly one more call, carrying `bytes`, and one more message and
+    /// attachment row, both for a failed send.
     async fn one_call(&self, mark: &Mark, bytes: &[u8], what: &str) -> Result<Mark> {
         let sent = self.adapter.sent();
         assert_eq!(
@@ -886,9 +910,11 @@ impl Rig {
         );
         assert_eq!(
             self.rows().await?,
-            mark.rows,
-            "{what}: row counts unchanged"
+            (mark.rows.0 + 1, mark.rows.1 + 1),
+            "{what}: one more message row and attachment row"
         );
+        let (message, _) = self.last_send().await?;
+        assert_eq!(message["status"], "failed", "{what}");
         self.mark().await
     }
 
@@ -1179,7 +1205,14 @@ async fn source_replacement_never_sends_or_persists() -> Result<()> {
         b"a4.3 replacement",
         "the name now reads other bytes"
     );
-    assert_eq!(rig.rows().await?, before.rows, "a send persists no row");
+    assert_eq!(
+        rig.rows().await?,
+        (before.rows.0 + 1, before.rows.1 + 1),
+        "a send persists one message row and one attachment row"
+    );
+    let (message, attachment) = rig.last_send().await?;
+    assert_eq!(message["status"], "sent");
+    assert_eq!(attachment["filename"], "source.bin");
 
     let mark = rig.mark().await?;
     for (label, path) in rig.unadmitted()? {
@@ -1204,7 +1237,7 @@ async fn source_replacement_never_sends_or_persists() -> Result<()> {
 async fn attachment_errors_and_records_are_public_safe() -> Result<()> {
     let rig = Rig::open().await?;
     let bytes = b"a4.4 public bytes";
-    let good = rig.file(&format!("{MARKER}-dir/{MARKER}.bin"), bytes)?;
+    let good = rig.file(&format!("{FOLDER_MARKER}-dir/{NAME_MARKER}.bin"), bytes)?;
     rig.send(&good, &to(&rig.b.name, Some(DEST_B)))
         .await
         .expect(COMPOSED);
@@ -1224,7 +1257,8 @@ async fn attachment_errors_and_records_are_public_safe() -> Result<()> {
 
     // S2: a path outside every root, at both tool origins.
     let outside = write(
-        &rig.outside.join(format!("{MARKER}-out/{MARKER}.txt")),
+        &rig.outside
+            .join(format!("{FOLDER_MARKER}-out/{NAME_MARKER}.txt")),
         b"outside",
     )?;
     let answer = rig.send_tool(&outside).await?;
@@ -1237,7 +1271,7 @@ async fn attachment_errors_and_records_are_public_safe() -> Result<()> {
     rig.unchanged(&mark, "outside every root").await?;
 
     // T1: an admission refusal inside a root.
-    let fifo = rig.fifo(&format!("{MARKER}-dir/{MARKER}.fifo"))?;
+    let fifo = rig.fifo(&format!("{FOLDER_MARKER}-dir/{NAME_MARKER}.fifo"))?;
     let refused = rig.send(&fifo, &to(&rig.b.name, Some(DEST_B))).await;
     assert_eq!(refused, Err(DeliveryError::Refused), "marker fifo: seam");
     answers.push(shown(&refused));
@@ -1248,7 +1282,7 @@ async fn attachment_errors_and_records_are_public_safe() -> Result<()> {
 
     // T1: a provider refusal whose text carries the marker.
     rig.adapter
-        .refuse_next(&format!("{MARKER} provider detail"));
+        .refuse_next(&format!("{PROVIDER_MARKER} provider detail"));
     let refused = rig.send(&good, &to(&rig.b.name, Some(DEST_B))).await;
     assert_eq!(
         refused,
@@ -1258,11 +1292,20 @@ async fn attachment_errors_and_records_are_public_safe() -> Result<()> {
     answers.push(shown(&refused));
     let mark = rig.one_call(&mark, bytes, "provider: seam").await?;
     rig.adapter
-        .refuse_next(&format!("{MARKER} provider detail"));
-    let answer = rig.send_tool(&good).await?;
-    assert_eq!(answer, refusal(ATTACHMENT_SEND_FAILED), "provider: tool");
-    answers.push(answer.to_string());
+        .refuse_next(&format!("{PROVIDER_MARKER} provider detail"));
+    let mut answer = rig.send_tool(&good).await?;
     rig.one_call(&mark, bytes, "provider: tool").await?;
+    let (message, attachment) = rig.last_send().await?;
+    assert_eq!(answer["success"], false, "provider: tool");
+    assert_eq!(answer["message"]["id"], message["id"]);
+    assert_eq!(answer["message"]["status"], "failed");
+    assert_eq!(answer["message"]["error"], "platform call failed");
+    assert_eq!(answer["attachment"]["id"], attachment["id"]);
+    assert_eq!(answer["attachment"]["message_id"], message["id"]);
+    // The caller named the file, so the answer may repeat its name, in this field only.
+    let name = answer["attachment"]["filename"].take();
+    assert_eq!(name, format!("{NAME_MARKER}.bin"));
+    answers.push(answer.to_string());
     drop(capture);
 
     let log = String::from_utf8(log.0.lock().unwrap().clone())?;
@@ -1270,14 +1313,32 @@ async fn attachment_errors_and_records_are_public_safe() -> Result<()> {
         log.contains("a4 capture armed"),
         "the capture saw the test thread"
     );
-    for answer in &answers {
-        assert!(!answer.contains(MARKER), "returned value: {answer}");
+    let rows = rig.comms_rows().await?;
+    for marker in [FOLDER_MARKER, NAME_MARKER, PROVIDER_MARKER] {
+        for answer in &answers {
+            assert!(!answer.contains(marker), "returned value: {answer}");
+        }
+        assert!(!log.contains(marker), "the log carries {marker}");
     }
-    assert!(
-        !rig.comms_rows().await?.contains(MARKER),
-        "a comms_* row carries the marker"
+    for marker in [FOLDER_MARKER, PROVIDER_MARKER] {
+        assert!(!rows.contains(marker), "a comms_* row carries {marker}");
+    }
+    let named: i64 = rig
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM comms_attachments WHERE filename = $1",
+            &[&format!("{NAME_MARKER}.bin")],
+        )
+        .await?
+        .get(0);
+    assert_eq!(named, 3, "the sent file and the two refused ones");
+    assert_eq!(
+        rows.matches(NAME_MARKER).count(),
+        3,
+        "the file name is stored in comms_attachments.filename only"
     );
-    assert!(!log.contains(MARKER), "the log carries the marker");
     Ok(())
 }
 

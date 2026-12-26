@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use super::session_claim::ProvenClaim;
 use super::steps::Translator;
+use crate::codex_thread_seat::ThreadSeat;
 
 /// The kernel-verified socket peer of a delivery, and the CLI its claim proved to own the
 /// session it names. Neither is ever read from the payload.
@@ -26,16 +27,34 @@ use super::steps::Translator;
 pub(in crate::front_door::hook_execution) struct DeliveryCaller {
     pub peer: Option<VerifiedSocketPeer>,
     pub claim: Option<ProvenCli>,
+    pub launch_run: Option<AdmittedLaunchRun>,
     /// The claim brought the session back.
     pub revived: bool,
+    /// What the claim decided about the TUI of a thread on a shared Codex host.
+    pub seat: Option<ThreadSeat>,
+}
+
+#[derive(Clone)]
+pub(in crate::front_door::hook_execution) struct AdmittedLaunchRun {
+    pub run: Uuid,
+    pub session: Uuid,
+    pub machine: Uuid,
+    pub project: Uuid,
+    pub source: String,
 }
 
 impl DeliveryCaller {
-    pub(super) fn new(peer: Option<VerifiedSocketPeer>, proven: Option<&ProvenClaim>) -> Self {
+    pub(super) fn new(
+        peer: Option<VerifiedSocketPeer>,
+        proven: Option<&ProvenClaim>,
+        seat: Option<ThreadSeat>,
+    ) -> Self {
         Self {
             peer,
             claim: proven.and_then(ProvenClaim::owner),
+            launch_run: None,
             revived: proven.is_some_and(ProvenClaim::revived),
+            seat,
         }
     }
 }
@@ -57,7 +76,7 @@ impl AdmittedHookDelivery {
             spool_key: None,
             detached_replay: false,
             replay: KeylessBeginReplay { enqueued_at: None },
-            caller: DeliveryCaller::new(None, None),
+            caller: DeliveryCaller::new(None, None, None),
             receipt_id: None,
             mutation_scope: None,
         }

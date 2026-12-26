@@ -102,7 +102,7 @@ pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
-use session_start::StartLane;
+pub(super) use session_start::{ClearRollout, StartLane, ThreadHook};
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]
@@ -489,6 +489,7 @@ pub struct Lanes {
     terminal_repair: TerminalRepair,
     worktree: WorktreeLane,
     start: StartLane,
+    launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
 }
 
 impl Lanes {
@@ -573,8 +574,17 @@ impl Lanes {
             worker_handoff,
             worktree,
             start,
+            launch_attention: None,
             handles,
         }
+    }
+
+    pub(crate) fn with_launch_attention(
+        mut self,
+        host: Option<Arc<crate::wake_host::NativeAttentionHost>>,
+    ) -> Self {
+        self.launch_attention = host;
+        self
     }
 
     /// The session-start admission lane.

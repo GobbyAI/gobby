@@ -69,14 +69,14 @@ impl Maintenance {
                 state.flight = Some(flight.clone());
                 let invalidation = state.invalidation;
                 let service = Arc::clone(self);
-                tokio::spawn(async move {
+                tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
                     let result = service.rebuild(None).await;
                     let mut state = service.reindex.state();
                     send.send_replace(Some(result));
                     if state.invalidation == invalidation {
                         state.flight = None;
                     }
-                });
+                }));
                 flight
             }
         };
@@ -94,25 +94,25 @@ impl Maintenance {
             Ok(None) => {
                 return json!({"success": false, "error": "Vector store or embedding function not configured"});
             }
-            Err(error) => {
-                log::warn!("Memory embedding reindex unavailable: {error}");
+            Err(_) => {
+                log::warn!("Memory embedding reindex unavailable");
                 return failed(0);
             }
         };
         let rows = match self.rows(project).await {
             Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("Memory embedding reindex source read failed: {error}");
+            Err(_) => {
+                log::warn!("Memory embedding reindex source read failed");
                 return failed(0);
             }
         };
         match self.rebuild_rows(&vectors, project, &rows).await {
             Ok(result) => result,
-            Err(error) => {
+            Err(_) => {
                 if project.is_none() {
                     self.reindex.state().completed = None;
                 }
-                log::warn!("Memory embedding reindex failed: {error}");
+                log::warn!("Memory embedding reindex failed");
                 failed(rows.len())
             }
         }

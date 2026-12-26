@@ -4,18 +4,24 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::http::request::Parts;
 use gobby_agents::sessions_read::PoolAgentsRead;
-use gobby_chat::resume_read::{ChatResumeReader, ChatResumeSource, CurrentChatPolicy};
+use gobby_chat::resume_read::{
+    ChatResumeObservations, ChatResumeReader, ChatResumeSource, CurrentChatPolicy,
+};
 use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_core::config::exact_key_default;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::ConfigEpoch;
+use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
 use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
 use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
-use gobby_sessions::http::ReadServices;
+use gobby_sessions::http::{ReadServices, read_router};
 use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
@@ -28,6 +34,7 @@ use gobby_tasks::session_refs::{
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_postgres::GenericClient;
@@ -192,9 +199,61 @@ pub fn read_services_with_chat(
     )
 }
 
-/// The owners of the Sessions read routes over the serve pool, on `machine`. Dormant:
-/// nothing mounts the routes yet. One value serves every request, so the overrides
-/// reader keeps its last good read across them.
+/// Build the native Sessions read routes for the caller's shared WebChat runtime.
+/// Wave 2 owns installation in the front door. Until the ACP registry is available,
+/// preserve the reader's fallback for unavailable observations.
+pub fn native_read_mount(
+    pool: &Arc<Pool>,
+    machine: Uuid,
+    runtime: Arc<ChatRuntime>,
+    config: watch::Receiver<ConfigEpoch>,
+) -> Router {
+    let reads = read_services_with_chat(
+        pool,
+        machine,
+        runtime,
+        current_chat_policy(config),
+        Arc::new(|_| ChatResumeObservations::default()),
+    );
+    read_router(Arc::new(reads))
+}
+
+/// Use one active revision per read, including reloads after the mount was built.
+pub fn current_chat_policy(config: watch::Receiver<ConfigEpoch>) -> Arc<CurrentChatPolicy> {
+    Arc::new(move || {
+        let values = Arc::clone(&config.borrow().active_values);
+        // Match Python's versioned web_chat_sandbox_policy_hash payload and JSON bytes.
+        let mut policy = json!({"version": 2, "scope": "web_chat"});
+        for field in [
+            "enabled",
+            "backend",
+            "mode",
+            "allow_network",
+            "extra_read_paths",
+            "extra_write_paths",
+            "extra_deny_read_paths",
+            "extra_deny_write_paths",
+            "allowed_domains",
+            "denied_domains",
+            "allow_git_network",
+            "allow_package_registries",
+            "allow_unix_sockets",
+        ] {
+            let key = format!("web_chat_sandbox.{field}");
+            policy[field] = values
+                .get(&key)
+                .or_else(|| exact_key_default(&key))
+                .cloned()
+                .expect("each WebChat sandbox field has a registered default");
+        }
+        let bytes = dumps(&Json::from(&policy), CANONICAL)
+            .expect("the WebChat sandbox policy contains only strings, booleans and lists");
+        format!("{:x}", Sha256::digest(bytes.as_bytes())).into()
+    })
+}
+
+/// The owners of the Sessions read routes over the serve pool, on `machine`.
+/// One value serves every request, so the overrides reader keeps its last good read.
 pub fn read_services(
     pool: &Arc<Pool>,
     machine: Uuid,

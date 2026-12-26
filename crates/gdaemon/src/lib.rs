@@ -6,6 +6,8 @@ pub mod admin_lifecycle;
 pub mod agent_effects;
 #[cfg(unix)]
 pub mod agent_prompt_sweep;
+pub mod agent_spawn;
+pub(crate) mod agent_spawn_facts;
 pub mod agent_spawn_preview;
 mod agent_tools;
 #[cfg(unix)]
@@ -24,6 +26,7 @@ pub mod checkout_create_effects;
 pub mod closure_evaluator;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;
+pub mod codex_thread_seat;
 pub mod comms_activation;
 #[cfg(unix)]
 pub mod comms_send_ops;

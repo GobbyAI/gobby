@@ -67,7 +67,6 @@ fn claude_argv(
     )?;
     push_pair(&mut argv, "--settings", &settings);
     argv.extend(passthrough);
-    push_prompt(&mut argv, &payload.prompt);
     Ok(argv)
 }
 
@@ -285,7 +284,6 @@ fn grok_argv(payload: &SpawnPayload, cwd: &Path) -> Vec<String> {
     if non_empty(&payload.execution_mode) != Some("interactive") {
         argv.push("--single".into());
     }
-    push_prompt(&mut argv, &payload.prompt);
     argv
 }
 
@@ -306,7 +304,6 @@ fn droid_argv(payload: &SpawnPayload, cwd: &Path) -> Vec<String> {
             push_optional(&mut argv, "--reasoning-effort", &payload.reasoning_effort);
         }
     }
-    push_prompt(&mut argv, &payload.prompt);
     argv
 }
 
@@ -320,8 +317,13 @@ fn agy_argv(payload: &SpawnPayload, cwd: &Path) -> Vec<String> {
     ]);
     push_optional(&mut argv, "--model", &payload.model);
     push_optional(&mut argv, "--effort", &payload.reasoning_effort);
-    if !payload.prompt.is_empty() {
-        push_pair(&mut argv, "--print", &payload.prompt);
+    if !payload.prompt.is_empty() && non_empty(&payload.execution_mode) != Some("interactive") {
+        argv.extend([
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+        ]);
     }
     argv.push("--sandbox=false".into());
     argv
@@ -338,13 +340,6 @@ fn push_pair(argv: &mut Vec<String>, flag: &str, value: &str) {
 fn push_optional(argv: &mut Vec<String>, flag: &str, value: &Option<String>) {
     if let Some(value) = non_empty(value) {
         push_pair(argv, flag, value);
-    }
-}
-
-/// The prompt is the last argument; an empty prompt adds nothing.
-fn push_prompt(argv: &mut Vec<String>, prompt: &str) {
-    if !prompt.is_empty() {
-        argv.push(prompt.to_string());
     }
 }
 

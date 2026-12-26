@@ -9,11 +9,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use chrono::Utc;
+use gobby_agents::runs::completion::CompletionDelivery;
+use gobby_core::admission::PeerClaimant;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
-use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
+use gobby_ingress::sessions::cli_claim::{StartupPin, same_process};
 use gobby_projects::user_document::read_user_profile;
 use gobby_sessions::hook_rows::{
     HookMutationScope, HookRegistration, HookRows, RegistrationParent,
@@ -33,6 +35,7 @@ use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
 use super::chain::{PinnedProject, UnboundHandlers};
 use super::refusal::refusal;
+use crate::codex_thread_seat::ThreadSeat;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
@@ -41,21 +44,21 @@ use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::composer::start_authority::LocalStartCaller;
 use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
-use crate::hook_handlers::composer::worker_compact::{CompactContinuation, StartRuntime};
+use crate::hook_handlers::composer::worker_compact::{
+    CatalogModels, CompactContinuation, StartRuntime,
+};
 use crate::hook_handlers::observation;
 use crate::hook_handlers::session_start::NativeSessionStart;
-use crate::hook_handlers::session_start::materialize::LifecycleRow;
 use crate::hook_handlers::session_start::materialize::native::NativeStartInputs;
 use crate::hook_handlers::session_start::response::context_variables::UserProfileReader;
-use crate::hook_handlers::session_start::response::native::{
-    NativeSessionStartResponse, SessionStartRuntime,
-};
-use crate::hook_handlers::session_start::response::reported_model::resolve_reported_model;
+use crate::hook_handlers::session_start::response::native::NativeSessionStartResponse;
 use crate::hook_handlers::session_start::response::startup_claim::ClaimOwner;
 use crate::hook_handlers::session_start::response::{StartEffect, StartupClaim};
 use crate::hook_handlers::stop;
 use crate::hook_handlers::worktree::native::Owner;
 use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
+
+mod session_end;
 
 const DEBUG_ECHO_KEY: &str = "workflow.debug_echo_context";
 
@@ -114,24 +117,6 @@ impl Lanes {
     }
 }
 
-/// A prompt's or model switch's reported model, resolved against the source's provider catalog on
-/// the hub. Neither schedules a compact continuation.
-struct CatalogModels<'a>(&'a Pool);
-
-impl SessionStartRuntime for CatalogModels<'_> {
-    fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
-        Box::pin(async { Err(unbound("the compact continuation")) })
-    }
-
-    fn resolve_model<'a>(
-        &'a self,
-        source: SessionSource,
-        model: &'a str,
-    ) -> BoxFut<'a, Option<String>> {
-        Box::pin(resolve_reported_model(self.0, source, model))
-    }
-}
-
 /// The user profile a session start seeds, read from the hub's files owner (profile.py:66-77).
 struct HubProfile<'a>(&'a Path);
 
@@ -187,12 +172,44 @@ pub(super) struct DoorHandlers<'a> {
     pub shutting_down: bool,
     /// The delivery's blocking deadline.
     pub deadline: Instant,
+    /// Serve's completion hand-off for an ended managed run.
+    pub completion: Option<&'a dyn CompletionDelivery>,
     pub rest: UnboundHandlers,
 }
 
 impl DoorHandlers<'_> {
     fn row(&self) -> Option<&SessionRow> {
         self.bound.or_else(|| self.picked.get())
+    }
+
+    fn admitted_launch_run(&self, row: &SessionRow, event: &HookEvent) -> Option<Uuid> {
+        let caller = self.delivery.caller();
+        let run = caller.launch_run.as_ref()?;
+        let PeerClaimant::Cli { cli_pid, start, .. } = caller.peer.as_ref()?.claimant()? else {
+            return None;
+        };
+        let context = row.terminal_context.as_ref()?.as_object()?;
+        let owner_pid = match context.get("parent_pid")? {
+            Value::Number(pid) => u32::try_from(pid.as_u64()?).ok()?,
+            Value::String(pid) => pid.trim().parse().ok()?,
+            _ => return None,
+        };
+        let peer = StartupPin {
+            cli_pid: *cli_pid,
+            cli_create_time: start.legacy_seconds(),
+        };
+        (self.local
+            && same_process(peer, owner_pid, context.get("parent_create_time"))
+            && row.agent_run_id == Some(run.run)
+            && row.id == run.session
+            && row.machine_id == run.machine
+            && row.machine_id == self.lanes.handles.hub
+            && row.project_id == run.project
+            && row.project_id == self.project
+            && row.source == run.source
+            && row.source == event.source.as_str()
+            && row.external_id == event.session_id)
+            .then_some(run.run)
     }
 
     fn stop(&self) -> Result<NativeStop, HandlerError> {
@@ -248,7 +265,22 @@ impl DoorHandlers<'_> {
             _ => {}
         }
         let Some(replay) = self.delivery.turn_replay() else {
-            return agent::before_agent(event, &ports).await;
+            let response = agent::before_agent(event, &ports).await?;
+            let caller = self.delivery.caller();
+            if self.local
+                && caller.peer.is_some()
+                && let (Some(host), Some(row)) = (&self.lanes.launch_attention, self.bound)
+                && row.machine_id == self.lanes.handles.hub
+                && row.project_id == self.project
+                && row.source == event.source.as_str()
+                && row.external_id == event.session_id
+            {
+                let run = self.admitted_launch_run(row, event);
+                if caller.claim.is_some() || run.is_some() {
+                    host.observe_launch_submit(row.id, row.project_id, event, run);
+                }
+            }
+            return Ok(response);
         };
         if let Some(response) = agent::before_agent_replay(event, &ports, replay).await? {
             return Ok(response);
@@ -295,10 +327,12 @@ impl DoorHandlers<'_> {
         let cwd = event.cwd.as_deref().map(PathBuf::from);
 
         let caller = self.delivery.caller();
+        let authenticated_local = self.local && caller.peer.is_some() && caller.claim.is_some();
         let local_caller = match (self.local, caller.peer.as_ref()) {
             (true, Some(peer)) => Some(LocalStartCaller {
                 peer,
                 claim: caller.claim,
+                seat: caller.seat.and_then(ThreadSeat::proven),
                 source,
                 external_id: &external_id,
                 resume: mode == "resume",
@@ -332,7 +366,7 @@ impl DoorHandlers<'_> {
         };
         let runtime = StartRuntime {
             continuation: &continuation,
-            resolve_model: &|_, _| None,
+            models: CatalogModels(&handles.pool),
         };
         let ledger = Ledger::new(handles.home.join("hooks/inbox"));
         let tdd_skill = tdd_skill_from_config(&handles.config.borrow().active_values);
@@ -384,9 +418,24 @@ impl DoorHandlers<'_> {
             workspace: parts.workspace(),
             processor,
         };
-        start
+        let result = start
             .handle_with_binding(event, inputs, self.delivery.mutation_scope)
-            .await
+            .await?;
+        if let Some(host) = &lanes.launch_attention
+            && let Some(session) = result.metadata.get("session_id").and_then(Value::as_str)
+            && let Ok(session) = session.parse()
+            && let Some(project) = result.metadata.get("project_id").and_then(Value::as_str)
+            && let Ok(project) = project.parse()
+        {
+            let run = self
+                .bound
+                .filter(|row| row.id == session && row.project_id == project)
+                .and_then(|row| self.admitted_launch_run(row, event));
+            if authenticated_local || run.is_some() {
+                host.observe_launch_start(session, project, event, run);
+            }
+        }
+        Ok(result)
     }
 
     /// The repository a local worktree hook acts in: the project's registered checkout the hook
@@ -552,7 +601,7 @@ impl HookHandlers for DoorHandlers<'_> {
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.rest.handle_session_end(event)
+        Box::pin(self.session_end(event))
     }
 
     fn handle_event<'a>(

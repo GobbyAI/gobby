@@ -7,6 +7,7 @@ use gobby_core::{
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::dream::{
     Admission, DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig, DreamStore,
@@ -23,6 +24,8 @@ const PROJECT: Uuid = Uuid::from_u128(0x64571513_169e_4129_b3ca_921d81326528);
 const FOREIGN_PROJECT: Uuid = Uuid::from_u128(0x64571513_169e_4129_b3ca_921d81426528);
 
 const FIXTURE: &str = r#"
+INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+VALUES ('dream-service-fixture', 1, 'fixture');
 INSERT INTO projects (id, name) VALUES
   ('64571513-169e-4129-b3ca-921d81326528', 'dream service alpha'),
   ('64571513-169e-4129-b3ca-921d81426528', 'dream service beta');
@@ -83,7 +86,8 @@ async fn setup_with_extra_sql(extra_sql: &'static str) -> (RunDatabase, Arc<Pool
             acquire_timeout: Duration::from_secs(5),
         },
     )
-    .expect("build private pool");
+    .expect("build private pool")
+    .with_fence(WriteFence::new("dream-service-fixture", 1));
     (db, Arc::new(pool))
 }
 

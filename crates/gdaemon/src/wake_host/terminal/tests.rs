@@ -10,6 +10,9 @@ mod restart_handover;
 #[path = "tests/composer_feed.rs"]
 mod composer_feed;
 
+#[path = "tests/launch_prompt.rs"]
+mod launch_prompt;
+
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
@@ -74,6 +77,7 @@ const TURN_OPEN: &str = "transcript-turn-open";
 /// A change the pane makes to the world at one point of a wake.
 #[derive(Clone, Copy)]
 enum Interrupt {
+    HoldPasteReceipt,
     /// The next turn read waits for `turn_resumed` after signalling `turn_held`.
     HoldTurn,
     /// The agent CLI exits to its shell.
@@ -81,7 +85,10 @@ enum Interrupt {
     /// The pane is replaced: a new attempt of the same terminal.
     ReplacePane(Uuid),
     /// The terminal is bound to another session.
-    Rebind { terminal: Uuid, session: Uuid },
+    Rebind {
+        terminal: Uuid,
+        session: Uuid,
+    },
     /// The terminal loses its session binding; its row stays live.
     Unbind(Uuid),
     /// The pane's process is replaced under the same terminal and attempt.
@@ -123,6 +130,9 @@ struct Pane {
     /// Once set, the next turn read waits for `turn_resumed` after signalling `turn_held`.
     hold_turn: AtomicBool,
     turn_held: Notify,
+    paste_held: Notify,
+    paste_resumed: Notify,
+    launch_entered: Notify,
     turn_resumed: Notify,
     uncertain_paste: AtomicBool,
     viewers: Mutex<HashMap<Uuid, (Attachment, Requester)>>,
@@ -184,6 +194,10 @@ impl Pane {
 
     async fn fire(&self, interrupt: Interrupt) {
         match interrupt {
+            Interrupt::HoldPasteReceipt => {
+                self.paste_held.notify_one();
+                self.paste_resumed.notified().await;
+            }
             Interrupt::HoldTurn => self.hold_turn.store(true, Ordering::SeqCst),
             Interrupt::BareShell => *self.foreground.lock().unwrap() = ForegroundProcess::BareShell,
             Interrupt::ReplacePane(terminal) => {
@@ -281,11 +295,16 @@ impl Runtime for Pane {
                 .push((step.kind, step.payload.clone()));
             let id = terminal.id.to_string();
             match step.kind {
-                Kind::Text => {
-                    self.ledger
-                        .lock()
-                        .await
-                        .observe_write(&id, Origin::Daemon, step, true, 0.0);
+                Kind::Text | Kind::Paste => {
+                    if step.kind == Kind::Text {
+                        self.ledger.lock().await.observe_write(
+                            &id,
+                            Origin::Daemon,
+                            step,
+                            true,
+                            0.0,
+                        );
+                    }
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
                     self.take_and_fire(&self.after_paste).await;
                     if self.uncertain_paste.load(Ordering::SeqCst) {
@@ -300,8 +319,14 @@ impl Runtime for Pane {
                     let mut ledger = self.ledger.lock().await;
                     ledger.observe_write(&id, Origin::Daemon, step, true, 0.0);
                     ledger.record_submit(&id, true);
+                    self.launch_entered.notify_one();
                 }
-                other => panic!("unexpected wake write {other:?}"),
+                Kind::Input => {
+                    self.ledger
+                        .lock()
+                        .await
+                        .observe_write(&id, Origin::Operator, step, true, 0.0);
+                }
             }
             Ok(Delivery::Delivered)
         })
@@ -401,6 +426,9 @@ impl Rig {
                 on_turn: StdMutex::default(),
                 hold_turn: AtomicBool::new(false),
                 turn_held: Notify::new(),
+                paste_held: Notify::new(),
+                paste_resumed: Notify::new(),
+                launch_entered: Notify::new(),
                 turn_resumed: Notify::new(),
                 uncertain_paste: AtomicBool::new(false),
                 viewers: Mutex::default(),

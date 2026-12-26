@@ -418,6 +418,10 @@ impl FakeGterm {
             .clear();
     }
 
+    pub fn set_inventory(&self, inventory: Vec<Value>) {
+        self.script.lock().expect("fixture script").inventory = inventory;
+    }
+
     pub fn refuse_writes(&self) {
         self.script.lock().expect("fixture script").refuse_write = true;
     }
@@ -458,6 +462,18 @@ impl FakeGterm {
     pub fn terminal_exited(&self) -> Result<()> {
         self.events.send(json!({"event":"terminal_exited","epoch":EPOCH,"seq":1,
             "terminal_id":"fixture-terminal","host_terminal_id":"fixture-host-terminal","exit_code":0}))?;
+        Ok(())
+    }
+
+    pub fn terminal_exited_for(&self, terminal_id: &str, host_terminal_id: &str) -> Result<()> {
+        let seq = {
+            let mut script = self.script.lock().expect("fixture inventory");
+            script.seq += 1;
+            script.seq
+        };
+        self.events
+            .send(json!({"event":"terminal_exited","epoch":EPOCH,"seq":seq,
+            "terminal_id":terminal_id,"host_terminal_id":host_terminal_id,"exit_code":0}))?;
         Ok(())
     }
 

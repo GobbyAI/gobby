@@ -5,6 +5,7 @@
 //! Every provider is a loopback fake; nothing reaches a real provider.
 
 mod discord;
+mod email_oauth;
 pub(super) mod fixtures;
 mod slack;
 mod sms;

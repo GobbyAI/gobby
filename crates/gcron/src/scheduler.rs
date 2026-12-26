@@ -8,9 +8,9 @@ use std::sync::Arc;
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::files_home::{DirectoryScan, Identity};
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::admission::{AdmissionOwner, ManualAdmission, admit_manual, claim_scheduled};
@@ -111,6 +111,7 @@ pub struct Scheduler {
     owner_id: Uuid,
     lease: Arc<LeaseFence>,
     recovered: Option<RecoveryReport>,
+    authority: Option<FenceCapture>,
     workers: HashMap<Uuid, JoinHandle<()>>,
     output_files: Option<OutputFiles>,
     orphan_scan: Option<DirectoryScan>,
@@ -135,6 +136,7 @@ impl Scheduler {
                 predecessor,
             }),
             recovered: None,
+            authority: None,
             workers: HashMap::new(),
             output_files: None,
             orphan_scan: None,
@@ -157,7 +159,7 @@ impl Scheduler {
 
     pub async fn reconcile(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         now: DateTime<Utc>,
     ) -> Result<RecoveryReport, DomainError> {
         if *self.lease.stop.borrow()
@@ -172,8 +174,18 @@ impl Scheduler {
         if let Some(report) = &self.recovered {
             return Ok(report.clone());
         }
-        let report =
-            recovery::reconcile(db, self.machine_id, self.output_files.as_ref(), now).await?;
+        if self.authority.is_none() {
+            self.authority = Some(crate::write::capture(db)?);
+        }
+        let report = self
+            .authority(db)?
+            .scope(recovery::reconcile(
+                db,
+                self.machine_id,
+                self.output_files.as_ref(),
+                now,
+            ))
+            .await?;
         if let Some(files) = &self.output_files {
             maintenance::retry_orphans(db, files, &mut self.orphan_scan).await?;
         }
@@ -183,7 +195,7 @@ impl Scheduler {
 
     pub async fn tick(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         config: &SchedulerConfig,
         now: DateTime<Utc>,
     ) -> Result<Vec<ClaimedRun>, DomainError> {
@@ -191,77 +203,95 @@ impl Scheduler {
         if !config.enabled {
             return Ok(Vec::new());
         }
-        Jobs::delete_removed_automation_jobs(db, self.output_files.as_ref()).await?;
-        self.sweep(db, config, now).await?;
-        maintenance::reap_finished_parents(db, self.machine_id, now, &self.lease.stop).await?;
+        self.authority(db)?
+            .scope(async {
+                Jobs::delete_removed_automation_jobs(db, self.output_files.as_ref()).await?;
+                self.sweep(db, config, now).await?;
+                maintenance::reap_finished_parents(db, self.machine_id, now, &self.lease.stop)
+                    .await?;
 
-        let available = i64::from(config.max_concurrent_jobs)
-            - Runs::count_running(db, self.machine_id).await?;
-        if available <= 0 {
-            return Ok(Vec::new());
-        }
-        let due = db
-            .query(
-                "SELECT id, project_id, next_run_at FROM cron_jobs
+                let client = db.get().await.map_err(DomainError::internal)?;
+                let available = i64::from(config.max_concurrent_jobs)
+                    - Runs::count_running(&**client, self.machine_id).await?;
+                if available <= 0 {
+                    return Ok(Vec::new());
+                }
+                let due = client
+                    .query(
+                        "SELECT id, project_id, next_run_at FROM cron_jobs
              WHERE enabled AND next_run_at <= $1 ORDER BY next_run_at, id",
-                &[&now],
-            )
-            .await
-            .map_err(storage_error)?;
-        let owner = self.admission_owner(config);
-        let mut claimed = Vec::new();
-        for row in due {
-            if *self.lease.stop.borrow() {
-                break;
-            }
-            let job_id = row.try_get("id").map_err(storage_error)?;
-            let project_id = row.try_get("project_id").map_err(storage_error)?;
-            let expected = row.try_get("next_run_at").map_err(storage_error)?;
-            match claim_scheduled(db, project_id, job_id, expected, owner, now, |job| {
-                outside_backoff(job, config, now)
+                        &[&now],
+                    )
+                    .await
+                    .map_err(storage_error)?;
+                drop(client);
+                let owner = self.admission_owner(config);
+                let mut claimed = Vec::new();
+                for row in due {
+                    if *self.lease.stop.borrow() {
+                        break;
+                    }
+                    let job_id = row.try_get("id").map_err(storage_error)?;
+                    let project_id = row.try_get("project_id").map_err(storage_error)?;
+                    let expected = row.try_get("next_run_at").map_err(storage_error)?;
+                    match claim_scheduled(db, project_id, job_id, expected, owner, now, |job| {
+                        outside_backoff(job, config, now)
+                    })
+                    .await
+                    {
+                        Ok(Some((job, run))) => claimed.push(ClaimedRun { job, run }),
+                        Ok(None) => continue,
+                        Err(error) if crate::write::is_stale(&error) => return Err(error),
+                        Err(error) => {
+                            // An ordinary job failure leaves earlier claims with this caller.
+                            tracing::warn!(%job_id, %error, "cron scheduled admission failed");
+                            continue;
+                        }
+                    }
+                    if claimed.len() as i64 >= available {
+                        break;
+                    }
+                }
+                Ok(claimed)
             })
             .await
-            {
-                Ok(Some((job, run))) => claimed.push(ClaimedRun { job, run }),
-                Ok(None) => continue,
-                Err(error) => {
-                    // Already committed claims still belong to the caller even if a later
-                    // job cannot be dispatched in this tick.
-                    tracing::warn!(%job_id, %error, "cron scheduled admission failed");
-                    continue;
-                }
-            }
-            if claimed.len() as i64 >= available {
-                break;
-            }
-        }
-        Ok(claimed)
     }
 
     pub async fn manual(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         job_id: Uuid,
         config: &SchedulerConfig,
         now: DateTime<Utc>,
     ) -> Result<ManualAdmission, DomainError> {
         self.require_reconciled()?;
-        self.sweep(db, config, now).await?;
-        self.require_reconciled()?;
-        admit_manual(db, project_id, job_id, self.admission_owner(config), now).await
+        self.authority(db)?
+            .scope(async {
+                self.sweep(db, config, now).await?;
+                self.require_reconciled()?;
+                admit_manual(db, project_id, job_id, self.admission_owner(config), now).await
+            })
+            .await
     }
 
     pub async fn cleanup(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         config: &SchedulerConfig,
         retention_days: i64,
         now: DateTime<Utc>,
     ) -> Result<(), DomainError> {
         self.require_reconciled()?;
         if config.enabled {
-            maintenance::cleanup(db, self.output_files.as_ref(), retention_days, now).await?;
+            self.authority(db)?
+                .scope(maintenance::cleanup(
+                    db,
+                    self.output_files.as_ref(),
+                    retention_days,
+                    now,
+                ))
+                .await?;
             if let Some(files) = &self.output_files {
                 maintenance::retry_orphans(db, files, &mut self.orphan_scan).await?;
             }
@@ -271,13 +301,37 @@ impl Scheduler {
 
     pub async fn finish(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         run_id: Uuid,
         outcome: RunOutcome,
         now: DateTime<Utc>,
     ) -> Result<bool, DomainError> {
         self.require_reconciled()?;
-        maintenance::finish(db, self.machine_id, self.owner_id, run_id, outcome, now).await
+        self.authority(db)?
+            .scope(maintenance::finish(
+                db,
+                self.machine_id,
+                self.owner_id,
+                run_id,
+                outcome,
+                now,
+            ))
+            .await
+    }
+
+    // A scheduler that reconciled under an earlier epoch cannot adopt a
+    // replacement lease when a delayed worker returns.
+    fn authority(&self, db: &Pool) -> Result<FenceCapture, DomainError> {
+        let admitted = crate::write::capture(db)?;
+        if !self
+            .authority
+            .as_ref()
+            .is_some_and(|capture| capture.same_authority(&admitted))
+        {
+            admitted.note_refused();
+            return Err(crate::write::stale());
+        }
+        Ok(admitted)
     }
 
     pub fn track<F>(&mut self, run_id: Uuid, work: impl FnOnce(watch::Receiver<bool>) -> F) -> bool
@@ -289,7 +343,10 @@ impl Scheduler {
             return false;
         }
         let live = Arc::clone(&self.lease.live);
-        let work = work(self.lease.stop.subscribe());
+        let Some(authority) = self.authority.clone() else {
+            return false;
+        };
+        let work = authority.scope(work(self.lease.stop.subscribe()));
         self.workers.insert(
             run_id,
             tokio::spawn(async move {
@@ -339,7 +396,7 @@ impl Scheduler {
 
     async fn sweep(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         config: &SchedulerConfig,
         now: DateTime<Utc>,
     ) -> Result<(), DomainError> {

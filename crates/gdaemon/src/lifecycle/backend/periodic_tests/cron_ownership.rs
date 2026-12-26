@@ -19,7 +19,7 @@ use super::{ADMIT_WAIT, NamedFamily, ambiguous_lend, claim, fixture_config, read
 use super::{boots, records, recovery_driver, supervise, wait_until};
 use crate::cron_runtime::test_support as cron_fixture;
 use crate::cron_runtime::{CronBinding, CronSettings};
-use crate::lease::NamedLock;
+use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::ownership::{OwnerKey, OwnerRow};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
@@ -31,12 +31,38 @@ use crate::startup::gate::tests::hub::{Hub, hub_case};
 const HANDLER: &str = "probe-cron-handler";
 static HANDLER_FAMILY: NamedFamily = NamedFamily("probe-cron-owner");
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn synthetic_manual_owner_stays_exclusive_after_respawn() -> Result<()> {
-    hub_case(async |hub| manual_case(hub).await).await
+async fn acquire_cron_lease(db: &cron_fixture::TestDb) -> Result<ActiveDaemonLease> {
+    let mut lease = ActiveDaemonLease::new(
+        Arc::clone(&db.pool),
+        &Uuid::new_v4().to_string(),
+        "cron-job-fence",
+        LeaseMode::Standalone,
+    )?;
+    anyhow::ensure!(
+        lease.try_acquire().await?,
+        "acquire the isolated cron lease"
+    );
+    db.pool.rebind_fence(
+        lease
+            .write_fence()
+            .context("cron lease has no write fence")?,
+    );
+    Ok(lease)
 }
 
-async fn manual_case(hub: &Hub) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synthetic_manual_owner_stays_exclusive_after_respawn() -> Result<()> {
+    hub_case(async |hub| {
+        assert!(
+            manual_case(hub).await?,
+            "the current worker admits and dispatches the run"
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn manual_case(hub: &Hub) -> Result<bool> {
     let db = cron_fixture::TestDb::open()
         .await?
         .context("the Cron rows require an isolated test database")?;
@@ -75,11 +101,7 @@ async fn manual_case(hub: &Hub) -> Result<()> {
             )
             .await?;
     }
-    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
-        db.url().parse()?,
-        tokio_postgres::NoTls,
-    ))
-    .build()?;
+    let pool = db.pool.clone();
     let (dispatch, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
     let binding = CronBinding::new(
         pool,
@@ -133,11 +155,7 @@ async fn manual_case(hub: &Hub) -> Result<()> {
     let recovery = recovery_driver(Vec::new());
     let owner = OnceLock::from(Arc::downgrade(&recovery));
     let manual = RecoveryDriver::cron_manual_service(Arc::new(owner));
-    let mut lease = hub.lease()?;
-    anyhow::ensure!(
-        lease.try_acquire().await?,
-        "acquire the isolated supervisor lease"
-    );
+    let lease = acquire_cron_lease(&db).await?;
     let mut supervisor = BackendSupervisor::with_runner(
         Some(Arc::new(NamedLock::new(lease))),
         claim(home),
@@ -183,7 +201,10 @@ async fn manual_case(hub: &Hub) -> Result<()> {
         let retired = client
             .try_request(ambiguous_lend())
             .expect("queue worker retirement");
-        assert_eq!(retired.await.err(), Some(ExchangeError::Unknown));
+        assert_eq!(
+            tokio::time::timeout(ADMIT_WAIT, retired).await?.err(),
+            Some(ExchangeError::Unknown)
+        );
 
         assert!(wait_until(ADMIT_WAIT, || home.join("create-parked").exists()).await);
         let parked = (manual.0)(project, jobs[1]).await;
@@ -215,7 +236,6 @@ async fn manual_case(hub: &Hub) -> Result<()> {
             .iter()
             .any(|entry| entry["name"] == "services.start.expansion_cleanup")
     );
-    assert!(matches!(current, Ok(ManualAdmission::Admitted(_))) && current_dispatch);
     assert!(matches!(parked, Err(ref error) if error.class() == DomainErrorClass::Unavailable));
     let runs = db
         .client
@@ -230,7 +250,7 @@ async fn manual_case(hub: &Hub) -> Result<()> {
             && runs == 0,
         "a manual claim must wait for the handler cohort's startup omission: {first:?}, runs={runs}"
     );
-    Ok(())
+    Ok(matches!(current, Ok(ManualAdmission::Admitted(_))) && current_dispatch)
 }
 
 #[path = "cron_ownership/due_direct.rs"]

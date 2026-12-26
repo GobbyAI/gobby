@@ -1,6 +1,7 @@
 //! Explicit SessionStart resume: rebind a persisted terminal row to a fresh runtime.
 
 use chrono::Utc;
+use gobby_core::session_variables::SessionVariableMutation;
 use serde_json::{Map, Value};
 
 use super::{
@@ -119,6 +120,11 @@ impl HookRows<'_> {
                     external_id: resume.observed_external_id,
                     source: resume.source,
                     session_type: "terminal",
+                })
+                .await?;
+                // A revive takes the session's variable lock before its row.
+                tx.acquire_lock(&SessionVariableMutation {
+                    session_id: resume.session_id,
                 })
                 .await?;
                 let Some(current) = locked_row(tx, resume.session_id).await?.filter(|row| {

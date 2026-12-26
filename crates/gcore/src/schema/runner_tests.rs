@@ -4589,3 +4589,45 @@ fn foreign_unmarked_derived_role_survives_a_colliding_issuance() -> anyhow::Resu
     foreign.query_one("SELECT 1", &[])?;
     Ok(())
 }
+
+#[test]
+fn cron_output_columns_preserve_historical_runs() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        anyhow::bail!("cron migration requires an isolated test hub");
+    };
+    let prior = MIGRATIONS.partition_point(|migration| migration.version <= 513);
+    SchemaRunner::with_migrations_for_test(&mut client, "public", &MIGRATIONS[..prior])?.apply()?;
+    client.batch_execute(
+        "INSERT INTO users (id, email, name, password_hash) VALUES
+           ('20000000-0000-4000-8000-000000000001', 'cron@test.invalid', 'cron', 'test');
+         INSERT INTO machines (id, hostname, owner_user_id) VALUES
+           ('20000000-0000-4000-8000-000000000002', 'cron-test',
+            '20000000-0000-4000-8000-000000000001');
+         INSERT INTO projects (id, name) VALUES
+           ('20000000-0000-4000-8000-000000000003', 'cron-test');
+         INSERT INTO cron_jobs (id, project_id, name, schedule_type, action_type, action_config)
+         VALUES ('20000000-0000-4000-8000-000000000004',
+                 '20000000-0000-4000-8000-000000000003', 'historical', 'interval', 'shell', '{}');
+         INSERT INTO cron_runs (id, cron_job_id, machine_id, triggered_at, completed_at, status, output)
+         VALUES ('20000000-0000-4000-8000-000000000005',
+                 '20000000-0000-4000-8000-000000000004', '20000000-0000-4000-8000-000000000002',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', 'completed', 'legacy output');",
+    )?;
+    let report = SchemaRunner::new(&mut client, "public")?.apply()?;
+    assert!(!report.baseline_applied);
+    let row = client.query_one(
+        "SELECT status, output, output_bytes_seen, output_raw_ref, output_truncated
+         FROM cron_runs WHERE id = '20000000-0000-4000-8000-000000000005'",
+        &[],
+    )?;
+    assert_eq!(row.get::<_, &str>(0), "completed");
+    assert_eq!(row.get::<_, &str>(1), "legacy output");
+    assert_eq!(row.get::<_, Option<i64>>(2), None);
+    assert_eq!(row.get::<_, Option<&str>>(3), None);
+    assert_eq!(row.get::<_, Option<bool>>(4), None);
+    SchemaRunner::new(&mut client, "public")?.verify()?;
+    Ok(())
+}

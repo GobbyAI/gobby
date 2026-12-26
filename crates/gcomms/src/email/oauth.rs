@@ -1,5 +1,6 @@
 //! OAuth token exchange and connection-scoped refresh state for outbound email.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use reqwest::{Method, Url, header};
@@ -18,6 +19,9 @@ const REFRESH_MARGIN_SECONDS: u64 = 60;
 
 pub(super) enum EndpointPolicy {
     Https,
+    /// The channel's URL passes the same checks as [`Self::Https`]; the exchange then goes to
+    /// this loopback address, at that URL's path.
+    HttpsAtLoopback(SocketAddr),
     #[cfg(test)]
     LoopbackHttp,
 }
@@ -60,7 +64,7 @@ impl OAuth {
         };
         let url = Url::parse(raw_url).map_err(|_| invalid_endpoint())?;
         let permitted_scheme = match policy {
-            EndpointPolicy::Https => url.scheme() == "https",
+            EndpointPolicy::Https | EndpointPolicy::HttpsAtLoopback(_) => url.scheme() == "https",
             #[cfg(test)]
             EndpointPolicy::LoopbackHttp => {
                 url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
@@ -78,9 +82,12 @@ impl OAuth {
         let client_id = resolve_secret(secrets, settings.get("oauth2_client_id"), None)?;
         let client_secret = resolve_secret(secrets, settings.get("oauth2_client_secret"), None)?;
         let refresh_token = resolve_secret(secrets, settings.get("oauth2_refresh_token"), None)?;
-        let endpoint =
-            PlatformHttp::new("email token exchange", url.as_str(), None, EXCHANGE_TIMEOUT)
-                .map_err(AdapterError::from)?;
+        let root = match policy {
+            EndpointPolicy::HttpsAtLoopback(address) => format!("http://{address}{}", url.path()),
+            _ => url.into(),
+        };
+        let endpoint = PlatformHttp::new("email token exchange", &root, None, EXCHANGE_TIMEOUT)
+            .map_err(AdapterError::from)?;
         Ok(Self {
             endpoint,
             client_id,

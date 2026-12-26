@@ -57,20 +57,23 @@ SELECT
 ";
 
 /// `LocalCommunicationsStore.delete_messages_before` (`src/gobby/storage/communications.py`):
-/// the deleted count and the local paths of this machine's attachments on them.
+/// the deleted count and the local paths of this machine's attachments on them. The paths are
+/// returned only after an observed commit, so an uncertain one leaves their files in place.
 pub async fn delete_messages_before(
     pool: &Pool,
     cutoff: DateTime<Utc>,
     limit: i64,
     machine_id: Uuid,
 ) -> Result<(u64, Vec<String>), StoreError> {
-    let client = pool.get().await?;
-    let row = client
-        .query_one(DELETE_MESSAGES_BEFORE, &[&cutoff, &machine_id, &limit])
-        .await?;
-    let deleted: i64 = row.try_get("deleted_count")?;
-    let paths: Vec<String> = row.try_get("local_paths")?;
-    Ok((u64::try_from(deleted).unwrap_or_default(), paths))
+    pool.transaction(None, async |txn| {
+        let row = txn
+            .query_one(DELETE_MESSAGES_BEFORE, &[&cutoff, &machine_id, &limit])
+            .await?;
+        let deleted: i64 = row.try_get("deleted_count")?;
+        let paths: Vec<String> = row.try_get("local_paths")?;
+        Ok((u64::try_from(deleted).unwrap_or_default(), paths))
+    })
+    .await
 }
 
 /// `AttachmentManager.delete_paths` (`src/gobby/communications/attachments.py`): unlinks each

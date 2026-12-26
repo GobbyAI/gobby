@@ -10,7 +10,7 @@ use gobby_comms::inbound::{
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
-use gobby_comms::threads::{MAX_THREADS, ThreadMap};
+use gobby_comms::threads::ThreadMap;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
@@ -25,7 +25,7 @@ pub(super) struct HubInboundStore {
     actions: Arc<dyn InboundComms>,
     telegram: Arc<TelegramComms>,
     operator: Arc<NativeOperator>,
-    threads: Mutex<ThreadMap>,
+    threads: Arc<Mutex<ThreadMap>>,
 }
 
 impl HubInboundStore {
@@ -35,6 +35,7 @@ impl HubInboundStore {
         actions: Arc<dyn InboundComms>,
         telegram: Arc<TelegramComms>,
         operator: Arc<NativeOperator>,
+        threads: Arc<Mutex<ThreadMap>>,
     ) -> Self {
         Self {
             pool,
@@ -42,7 +43,7 @@ impl HubInboundStore {
             actions,
             telegram,
             operator,
-            threads: Mutex::new(ThreadMap::new(MAX_THREADS)),
+            threads,
         }
     }
 

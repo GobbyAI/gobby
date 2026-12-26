@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 use super::binding_reads::{bound_session, proven_row, refuse_missing_claude_node_session};
 use super::lanes::{DoorPass, resolve_project};
+use super::run_session::refuse_session;
 use super::session_claim::settles;
 use super::{HookExecution, PassBinding, Passed, SweepMode, failed_pass, unavailable};
 use crate::hook_inbox_drain::{
@@ -410,6 +411,9 @@ impl HookExecution {
             .door()
             .ok_or_else(|| unavailable("no hook lanes are bound"))?;
         let skipped_begin = OnceLock::new();
+        let completion = self
+            .context
+            .extension::<std::sync::Arc<dyn gobby_agents::runs::completion::CompletionDelivery>>();
         let dispatched = door
             .lanes
             .dispatch(
@@ -429,6 +433,7 @@ impl HookExecution {
                     matches_no_row: binding.matches_no_row,
                     scope: binding.scope,
                     deadline: binding.deadline,
+                    completion: completion.as_deref().map(AsRef::as_ref),
                 },
                 event,
                 admission,
@@ -441,6 +446,10 @@ impl HookExecution {
             return Err(AdapterExecutionError::Forbidden {
                 code: BINDING_CHANGED,
             });
+        }
+        // The run's row moved after the hook was admitted. A failed tool decision would only block.
+        if binding.rows.run_refused() {
+            return Err(refuse_session());
         }
         if dispatched.is_err()
             && let Some(scope) = replay_scope

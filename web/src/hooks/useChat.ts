@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { createSocketBackoff } from "./socketBackoff";
 import type {
   AcpAvailableCommand,
   ChatMessage,
@@ -31,6 +32,7 @@ import { useSessionAttachmentState } from "./useChat/sessionAttachmentState";
 import { useSessionIdentityState } from "./useChat/sessionIdentityState";
 import { useChatSessionViewing } from "./useChat/sessionViewing";
 import { useChatTransport } from "./useChat/transport";
+import type { StreamExpiry } from "./useChat/transportTypes";
 import { useContinuationRestore } from "./useChat/useContinuationRestore";
 
 interface TransportErrorNotice {
@@ -67,7 +69,8 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
   }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<number | null>(null);
+  const [backoff] = useState(() => createSocketBackoff(2_000));
+  const streamExpiryRef = useRef<StreamExpiry | null>(null);
   const lastServerModeTimestampRef = useRef<number>(0);
   const transportErrorSeqRef = useRef(0);
   const transportErrorTimerRef = useRef<number | null>(null);
@@ -438,7 +441,8 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
     planContentRef,
     planToolCallIdRef,
     preAttachContextUsageRef,
-    reconnectTimeoutRef,
+    backoff,
+    streamExpiryRef,
     reportTransportError,
     resolveAgentName,
     restoreContinuationState,
@@ -668,7 +672,8 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
     dbSessionIdRef,
     initialViewingSessionIdRef,
     lastSeqRef,
-    reconnectTimeoutRef,
+    backoff,
+    streamExpiryRef,
     setIsConnected,
     setIsReconnecting,
     setIsLoadingMessages,

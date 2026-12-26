@@ -22,6 +22,11 @@ use crate::lease::LeaseState;
 use crate::lifecycle::shutdown_intent::{MarkerIntent, MarkerSlot};
 use crate::lifecycle::worker_ops::StopFlag;
 
+mod ends;
+
+pub(crate) use ends::EndHold;
+use ends::Ends;
+
 /// What the stop ends in: the worker respawns, or the supervisor stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopIntent {
@@ -133,6 +138,7 @@ struct Inner {
     started: watch::Sender<bool>,
     requests: mpsc::Sender<CommittedStop>,
     exit_intent: watch::Sender<Option<StopBudget>>,
+    ends: watch::Sender<Ends>,
     handoff_guard: Mutex<Option<HandoffGuard>>,
     marker_slot: Arc<MarkerSlot>,
     stop_ids: AtomicU64,
@@ -182,6 +188,7 @@ impl StopControl {
             started: watch::channel(false).0,
             requests,
             exit_intent: watch::channel(None).0,
+            ends: watch::channel(Ends::default()).0,
             handoff_guard: Mutex::new(None),
             marker_slot: Arc::new(MarkerSlot::new()),
             stop_ids: AtomicU64::new(0),
@@ -382,6 +389,7 @@ impl StopReservation {
             return Err((BeginError::Superseded, Box::new(self)));
         }
         let stop_id = inner.stop_ids.fetch_add(1, Ordering::Relaxed) + 1;
+        let intent = request.intent;
         let committed = CommittedStop {
             request,
             budget: self.budget,
@@ -401,6 +409,10 @@ impl StopReservation {
             return Err((BeginError::StopUnavailable, Box::new(self)));
         }
         inner.exit_intent.send_replace(Some(self.budget));
+        // A restart may keep this process. One that does not closes the ends in `settle_ends`.
+        if intent == StopIntent::Stop {
+            inner.ends.send_modify(|ends| ends.closed = true);
+        }
         reserved.bound = false;
         drop(reserved);
         self.committed = true;
@@ -431,11 +443,12 @@ impl Drop for StopReservation {
     }
 }
 
-/// Releases the reservation a dropped stale stop held. Its fenced generation stays fenced,
-/// and its ticket and guard are dropped by the caller after the lock.
+/// Releases the reservation a dropped stale stop held and admits session ends again. Its fenced
+/// generation stays fenced, and its ticket and guard are dropped by the caller after the lock.
 fn settle_stale(inner: &Inner, reserved: &mut Reserved) {
     reserved.started = false;
     inner.exit_intent.send_replace(None);
+    inner.ends.send_modify(|ends| ends.closed = false);
     inner.started.send_replace(false);
 }
 

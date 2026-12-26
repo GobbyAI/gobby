@@ -32,11 +32,11 @@ use gobby_terminals::control::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 #[cfg(unix)]
 use std::{
     path::{Path, PathBuf},
     sync::PoisonError,
-    time::Duration,
 };
 #[cfg(unix)]
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
@@ -45,8 +45,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 #[cfg(unix)]
 const LIVE_LIMIT: usize = 1_000;
 /// Preparation past this bound fails the run as `prepare_timeout`.
-#[cfg(unix)]
-const PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
 /// TERM grace before the host escalates a cancel to SIGKILL. It stays inside the host call deadline.
 #[cfg(unix)]
 const CANCEL_GRACE_MS: u64 = 1_000;
@@ -439,6 +438,7 @@ async fn spawn(
             accepted_at_ms: now_ms(),
             workspace: None,
             host_terminal_id: None,
+            prompt_exit_pending: false,
         },
     );
     if let Err(error) = next.commit(&agents.home, &agents.changed) {

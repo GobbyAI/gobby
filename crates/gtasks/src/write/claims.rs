@@ -27,6 +27,7 @@ pub(crate) use authority::{ClaimAuthorityRefusal, require_claim_authority_locked
 pub(crate) use delegation::{TaskDelegation, delegate_task};
 pub(crate) use escalation::{
     EscalationOutcome, ParentNotice, TaskEscalation, de_escalate_claimed, escalate_claimed,
+    escalate_landing,
 };
 pub(crate) use session_claim::{SessionClaim, claim_for_session};
 
@@ -282,7 +283,9 @@ pub(super) async fn claim_locked(
     task_json(tx, claim.task_id).await
 }
 
-async fn record_successful_claim(
+/// Project a committed-to-be claim transition in its caller's transaction.
+/// The caller holds the task row and the previous and new owners' variable locks.
+pub async fn record_successful_claim(
     tx: &Transaction<'_>,
     task_id: &str,
     claimant: Uuid,

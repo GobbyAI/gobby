@@ -312,6 +312,7 @@ mod cutover {
     use gobby_core::postgres::connect_readwrite_without_grant;
     use gobby_core::postgres_pool::{Pool, PoolSettings};
     use gobby_core::route_family::{BoxFut, RouteFamily};
+    use gobby_core::write_fence::WriteFence;
     use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
     use gobby_daemon::front_door::admission::browser::{
         BrowserTesting, BrowserTestingRegistry, CapabilityLiveness,
@@ -372,18 +373,16 @@ mod cutover {
             .collect()
     }
 
-    fn pool(url: &str, writer: &str) -> Arc<Pool> {
-        Arc::new(
-            Pool::build(
-                url,
-                PoolSettings {
-                    max_size: 2,
-                    application_name: writer.into(),
-                    acquire_timeout: Duration::from_secs(5),
-                },
-            )
-            .expect("build the fixture pool"),
+    fn pool(url: &str, writer: &str) -> Pool {
+        Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: writer.into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
         )
+        .expect("build the fixture pool")
     }
 
     /// Two records and a ledger of every committed surfaced write, named by its connection.
@@ -398,7 +397,9 @@ mod cutover {
             connect_readwrite_without_grant(database.url()).expect("open the private database");
         connection
             .batch_execute(&format!(
-                "INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'memory cutover');
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                     VALUES ('{NATIVE}', 1, 'fixture');
+                 INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'memory cutover');
                  {SEED}
                  INSERT INTO memories (id, project_id, content) VALUES ('{SECOND}', '{PROJECT}',
                      'A longer record that names the Corpus once among many unrelated words, '
@@ -509,8 +510,11 @@ mod cutover {
     struct LiveCapability;
 
     impl CapabilityLiveness for LiveCapability {
-        fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-            Box::pin(async { true })
+        fn try_is_live<'a>(
+            &'a self,
+            _claims: &'a AgentClaims,
+        ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+            Box::pin(async { Ok(true) })
         }
     }
 
@@ -578,14 +582,19 @@ mod cutover {
                 ),
             };
             let mut handles = ContextHandles::new(None, epoch);
-            handles.serve_pool = Some(pool(database.url(), NATIVE));
+            handles.serve_pool = Some(Arc::new(
+                pool(database.url(), NATIVE).with_fence(WriteFence::new(NATIVE, 1)),
+            ));
             let context = handles.context(Extensions::new());
             RouteFamily::<FrontDoorState>::start(&*MEMORY, &context)
                 .await
                 .expect("start the memory fixture");
+            // The dream routes are claimed only with a bound service.
+            let dreams = crate::memory_dream::idle_service(Arc::new(pool(database.url(), NATIVE)));
+            assert!(MEMORY.bind_dream_http(dreams), "one harness per process");
 
             let python_peer = Arc::new(Python {
-                pool: pool(database.url(), PYTHON),
+                pool: Arc::new(pool(database.url(), PYTHON)),
                 served: Mutex::default(),
                 record: Mutex::default(),
             });

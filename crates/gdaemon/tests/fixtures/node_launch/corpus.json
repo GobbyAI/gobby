@@ -29,8 +29,7 @@
           "--settings",
           "{\"sandbox\":{\"enabled\":false},\"idleCompaction\":false}",
           "--add-dir",
-          "/opt/shared",
-          "implement the contract"
+          "/opt/shared"
         ],
         "env": {
           "ANTHROPIC_API_KEY": "ambient-ANTHROPIC_API_KEY",
@@ -186,8 +185,7 @@
           "claude-resume-id",
           "--dangerously-skip-permissions",
           "--settings",
-          "{\"sandbox\":{\"enabled\":false},\"idleCompaction\":false}",
-          "implement the contract"
+          "{\"sandbox\":{\"enabled\":false},\"idleCompaction\":false}"
         ],
         "env": {
           "ANTHROPIC_API_KEY": "ambient-ANTHROPIC_API_KEY",
@@ -932,8 +930,7 @@
           "model-x",
           "--reasoning-effort",
           "high",
-          "--single",
-          "implement the contract"
+          "--single"
         ],
         "env": {
           "CARGO_HOME": "<gobby_home>/cache/cargo",
@@ -1066,8 +1063,7 @@
           "--model",
           "model-x",
           "--reasoning-effort",
-          "high",
-          "implement the contract"
+          "high"
         ],
         "env": {
           "CARGO_HOME": "<gobby_home>/cache/cargo",
@@ -1192,8 +1188,7 @@
           "<workspace>",
           "--resume",
           "grok-resume-id",
-          "--single",
-          "implement the contract"
+          "--single"
         ],
         "env": {
           "CARGO_HOME": "<gobby_home>/cache/cargo",
@@ -1318,8 +1313,7 @@
           "--reasoning-effort",
           "high",
           "--auto",
-          "high",
-          "implement the contract"
+          "high"
         ],
         "env": {
           "CARGO_HOME": "<gobby_home>/cache/cargo",
@@ -1451,8 +1445,7 @@
           "--cwd",
           "<workspace>",
           "--auto",
-          "high",
-          "implement the contract"
+          "high"
         ],
         "env": {
           "CARGO_HOME": "<gobby_home>/cache/cargo",
@@ -1572,8 +1565,7 @@
           "--model",
           "model-x",
           "--reasoning-effort",
-          "high",
-          "implement the contract"
+          "high"
         ],
         "env": {
           "CARGO_HOME": "<gobby_home>/cache/cargo",
@@ -1697,8 +1689,7 @@
           "--model",
           "model-x",
           "--reasoning-effort",
-          "high",
-          "implement the contract"
+          "high"
         ],
         "env": {
           "CARGO_HOME": "<gobby_home>/cache/cargo",
@@ -1830,8 +1821,10 @@
           "model-x",
           "--effort",
           "high",
-          "--print",
-          "implement the contract",
+          "--input-format",
+          "stream-json",
+          "--output-format",
+          "stream-json",
           "--sandbox=false"
         ],
         "env": {
@@ -1966,8 +1959,10 @@
           "--dangerously-skip-permissions",
           "--add-dir",
           "<workspace>",
-          "--print",
-          "implement the contract",
+          "--input-format",
+          "stream-json",
+          "--output-format",
+          "stream-json",
           "--sandbox=false"
         ],
         "env": {
