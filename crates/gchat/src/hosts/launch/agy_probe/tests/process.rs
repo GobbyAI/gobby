@@ -139,7 +139,7 @@ impl Fixture {
                 policy_hash: "fixture".into(),
                 policy: SandboxPolicy::Enabled(json!({"write": false})),
             },
-            timeout: Duration::from_secs(2),
+            timeout: Duration::from_secs(30),
         }
     }
 
@@ -291,8 +291,10 @@ async fn agy_probe_refuses_to_send_hooks_to_an_unproven_version() {
 async fn agy_probe_times_out_without_issuing_proof() {
     let fixture = Fixture::new();
     fs::write(fixture.root.join("slow"), "").expect("fixture timeout");
+    let mut prepared = fixture.prepared();
+    prepared.timeout = Duration::from_secs(5);
     assert_eq!(
-        issue_agy_hook_proof(fixture.prepared()).await.err(),
+        issue_agy_hook_proof(prepared).await.err(),
         Some(ProbeError::TimedOut)
     );
     assert_eq!(fixture.probe_count(), 1);

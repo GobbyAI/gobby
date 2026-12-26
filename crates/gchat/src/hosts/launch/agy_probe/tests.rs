@@ -110,13 +110,15 @@ fn agy_listing_refuses_missing_unknown_duplicate_and_malformed_fields() {
         .expect("fixture object")
         .remove("status");
     let duplicate = format!(r#"{{"status":"SUCCESS",{}"#, &listing().to_string()[1..]);
+    let mut oversized = listing().to_string().into_bytes();
+    oversized.resize(1024 * 1024 + 1, b' ');
     for bytes in [
         unknown.to_string().into_bytes(),
         missing.to_string().into_bytes(),
         duplicate.into_bytes(),
         b"{".to_vec(),
         vec![0xff],
-        vec![b' '; 1024 * 1024],
+        oversized,
     ] {
         assert_eq!(
             validate_hook_listing(&bytes, SOURCE, MANAGED_COMMAND),
