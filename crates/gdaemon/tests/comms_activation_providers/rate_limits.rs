@@ -169,7 +169,7 @@ async fn slack_429_reaches_only_its_channel_limiter() -> Result<()> {
 }
 
 #[tokio::test]
-async fn deactivation_clears_an_existing_channel_hold() -> Result<()> {
+async fn a_channel_hold_survives_deactivation_and_reactivation() -> Result<()> {
     let (rig, calls) = slack_fixture(None).await?;
     let row = channel("reactivated", "slack", slack_config());
     let runtime = rig.activation.runtime();
@@ -190,12 +190,8 @@ async fn deactivation_clears_an_existing_channel_hold() -> Result<()> {
         .activate(&row)
         .await
         .expect("same channel reactivates");
-    let next = send(sender, &row.name, destination).await?;
-    assert!(
-        matches!(next, SendOutcome::Sent(_)),
-        "no hold survives deactivation"
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert_held(sender, &row.name, destination).await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
     Ok(())
 }
 
