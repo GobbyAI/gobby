@@ -841,8 +841,8 @@ async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<(
     let task = Uuid::new_v4();
     let conn = fixture.pool.get().await?;
     conn.execute(
-        "INSERT INTO tasks (id, project_id, title, validation_criteria, closed_at)
-         VALUES ($1, $2, 'fixture task', 'fixture criterion', now())",
+        "INSERT INTO tasks (id, project_id, title, validation_criteria, closed_at, closed_reason)
+         VALUES ($1, $2, 'fixture task', 'fixture criterion', now(), 'done')",
         &[&task, &fixture.project],
     )
     .await?;
@@ -891,7 +891,8 @@ async fn expiry_rechecks_after_the_candidate_list(change: LateGuard) -> Result<(
                 .await?;
             barrier
                 .execute(
-                    "UPDATE tasks SET claimed_by_session_id = $1, closed_at = NULL WHERE id = $2",
+                    "UPDATE tasks SET claimed_by_session_id = $1, closed_at = NULL, closed_reason = NULL
+                     WHERE id = $2",
                     &[&session, &task],
                 )
                 .await?;
