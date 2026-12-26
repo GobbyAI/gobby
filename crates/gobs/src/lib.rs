@@ -23,6 +23,8 @@ pub mod observations;
 pub mod resources;
 pub mod status;
 
+pub use admin::collect_current_metrics;
+
 /// The observability family and the state its start hook takes from the context.
 pub struct ObsFamily {
     admin: OnceLock<admin::AdminState>,
