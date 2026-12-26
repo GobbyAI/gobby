@@ -15,6 +15,8 @@ use uuid::Uuid;
 use super::permission_reply;
 use crate::turn_hooks::ToolInput;
 
+mod hook_gate;
+
 const PEER: &str = include_str!("permission_peer.sh");
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -39,6 +41,30 @@ async fn hook_replaced_input_is_refused_over_acp() {
 }
 
 async fn permission_outcome(replace: bool) -> Value {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let recorded = calls.clone();
+    let callback: PreToolCallback = Arc::new(move |request| {
+        assert_eq!(request.tool_use_id.as_deref(), Some("read-1"));
+        assert_eq!(request.tool_input, json!({"path":"original.txt"}));
+        assert!(request.permission.is_some());
+        recorded.fetch_add(1, Ordering::Relaxed);
+        let input = if replace {
+            ToolInput::Replaced(json!({"path":"changed.txt"}))
+        } else {
+            ToolInput::Unchanged(request.tool_input)
+        };
+        Box::pin(async move { Ok(Some(permission_reply(input))) })
+    });
+    let outcome = permission_exchange(callback, true, TIMEOUT).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    outcome
+}
+
+async fn permission_exchange(
+    callback: PreToolCallback,
+    offer_once: bool,
+    prompt_timeout: Duration,
+) -> Value {
     let fixture = Scratch(std::env::temp_dir().join(format!("gchat-acp-{}", Uuid::new_v4())));
     fs::create_dir(&fixture.0).expect("create isolated ACP fixture");
     let cwd = fixture.0.canonicalize().expect("canonical fixture root");
@@ -51,7 +77,11 @@ async fn permission_outcome(replace: bool) -> Value {
         cli_name: "grok".into(),
         display_name: "Grok fixture".into(),
         cli_path: Some(PathBuf::from("/bin/sh")),
-        base_args: vec![peer.into_os_string(), response.clone().into_os_string()],
+        base_args: vec![
+            peer.into_os_string(),
+            response.clone().into_os_string(),
+            if offer_once { "once" } else { "always" }.into(),
+        ],
         extra_args: Vec::new(),
         base_env: [
             (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
@@ -65,7 +95,7 @@ async fn permission_outcome(replace: bool) -> Value {
         additional_directories: Vec::new(),
         session_id: None,
         request_timeout: TIMEOUT,
-        prompt_timeout: Some(TIMEOUT),
+        prompt_timeout: Some(prompt_timeout),
         protocol_version: 1,
         auto_session: true,
         supports_cached_auth: false,
@@ -81,20 +111,6 @@ async fn permission_outcome(replace: bool) -> Value {
     let mut client = AcpClient::start(options, AcpCallbacks::default())
         .await
         .expect("initialize local ACP peer");
-    let calls = Arc::new(AtomicUsize::new(0));
-    let recorded = calls.clone();
-    let callback: PreToolCallback = Arc::new(move |request| {
-        assert_eq!(request.tool_use_id.as_deref(), Some("read-1"));
-        assert_eq!(request.tool_input, json!({"path":"original.txt"}));
-        assert!(request.permission.is_some());
-        recorded.fetch_add(1, Ordering::Relaxed);
-        let input = if replace {
-            ToolInput::Replaced(json!({"path":"changed.txt"}))
-        } else {
-            ToolInput::Unchanged(request.tool_input)
-        };
-        Box::pin(async move { Ok(Some(permission_reply(input))) })
-    });
     let mut prompt = client
         .send_with_scoped_permissions(PromptInput::Text("read".into()), callback)
         .await
@@ -114,7 +130,6 @@ async fn permission_outcome(replace: bool) -> Value {
     .expect("prompt should complete after the permission response");
     drop(prompt);
     client.stop().await;
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
     let received: Value = serde_json::from_slice(&fs::read(response).expect("captured permission"))
         .expect("valid ACP permission JSON");
     received["result"]["outcome"].clone()
