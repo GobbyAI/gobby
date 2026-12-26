@@ -124,6 +124,7 @@ impl HookExecution {
                 DoorPass {
                     delivery: &delivery,
                     skipped_begin: &skipped_begin,
+                    launch_submission: &OnceLock::new(),
                     manager: &door.manager,
                     pass: &pass,
                     rows: &rows,

@@ -1,6 +1,6 @@
 use gobby_agents::capture::TerminalIncarnation;
 use gobby_core::degradation::redact_terminal_output;
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{PoolError, Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_tasks::write::claims::record_successful_claim;
 use gobby_tasks::write::dispatch_mutex::clear_dispatch_mutex_by_run_in;
@@ -13,10 +13,36 @@ use gobby_terminals::write::verified_submit::{
     LaunchPromptMarker, launch_prompt_marker, reserve_launch_prompt_in,
 };
 use serde_json::json;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::admission::{Attempt, Seat};
 use crate::wake_host::LaunchProof;
+
+#[derive(Debug, thiserror::Error)]
+#[error("launch prompt settlement binding changed")]
+struct PromptBindingChanged;
+
+pub(super) fn retry_prompt_settlement(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<TransactionError>() {
+        Some(TransactionError::DeadlinePassed)
+        | Some(TransactionError::Pool(PoolError::AcquireTimeout | PoolError::Unavailable { .. })) => {
+            true
+        }
+        Some(TransactionError::Server(error)) => {
+            error.is_closed()
+                || error.code().is_some_and(|code| {
+                    [
+                        SqlState::LOCK_NOT_AVAILABLE,
+                        SqlState::T_R_SERIALIZATION_FAILURE,
+                        SqlState::T_R_DEADLOCK_DETECTED,
+                    ]
+                    .contains(code)
+                })
+        }
+        _ => false,
+    }
+}
 
 /// Commit the launch receipt, state and claim together. Only the admission's
 /// owner can transfer a claim, and a task changed since admission is left alone.
@@ -172,25 +198,22 @@ pub(super) async fn finish_prompt(
     }
     anyhow::ensure!(
         id.terminal_id == Some(bound.terminal_id),
-        "launch terminal changed owner"
+        PromptBindingChanged
     );
     if let Some(proof) = proof {
-        anyhow::ensure!(
-            proof.confirm_in(tx).await?,
-            "authenticated launch prompt receipt no longer matches"
-        );
+        anyhow::ensure!(proof.confirm_in(tx).await?, PromptBindingChanged);
     } else {
         anyhow::ensure!(
             lock_recovered_terminal(tx, attempt, bound, Some(repository::State::Live)).await?,
-            "draft terminal changed owner"
+            PromptBindingChanged
         );
         let row = repository::get_for_update(tx, bound.terminal_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("draft terminal disappeared"))?;
+            .ok_or(PromptBindingChanged)?;
         anyhow::ensure!(
             launch_prompt_marker(&row, &format!("launch:{}", id.attempt_id))
                 == Some(LaunchPromptMarker::Reserved),
-            "draft launch reservation no longer matches"
+            PromptBindingChanged
         );
     }
     report_started(tx, attempt, claim, reason).await?;

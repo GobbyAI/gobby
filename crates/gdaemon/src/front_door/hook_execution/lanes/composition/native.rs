@@ -28,8 +28,8 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::super::super::answer::bound_session;
 use super::super::super::replay_evidence::AdmittedHookDelivery;
+use super::super::super::{LaunchSubmission, answer::bound_session};
 use super::super::session_start::{ClearRollout, StartDelivery};
 use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
@@ -157,6 +157,7 @@ fn agent_depth(data: &Map<String, Value>) -> i32 {
 pub(super) struct DoorHandlers<'a> {
     pub delivery: &'a AdmittedHookDelivery,
     pub skipped_begin: &'a OnceLock<()>,
+    pub launch_submission: &'a OnceLock<LaunchSubmission>,
     pub lanes: &'a Lanes,
     pub rows: &'a HookRows<'a>,
     /// The row the door bound.
@@ -184,8 +185,21 @@ impl DoorHandlers<'_> {
 
     fn admitted_launch_run(&self, row: &SessionRow, event: &HookEvent) -> Option<Uuid> {
         let caller = self.delivery.caller();
+        if !self.local
+            || self.delivery.is_detached_replay()
+            || row.machine_id != self.lanes.handles.hub
+            || row.project_id != self.project
+            || row.source != event.source.as_str()
+            || row.external_id != event.session_id
+        {
+            return None;
+        }
+        let peer = caller.peer.as_ref()?;
+        if caller.claim.is_some() && caller.launch_run.is_none() {
+            return row.agent_run_id;
+        }
         let run = caller.launch_run.as_ref()?;
-        let PeerClaimant::Cli { cli_pid, start, .. } = caller.peer.as_ref()?.claimant()? else {
+        let PeerClaimant::Cli { cli_pid, start, .. } = peer.claimant()? else {
             return None;
         };
         let context = row.terminal_context.as_ref()?.as_object()?;
@@ -198,17 +212,12 @@ impl DoorHandlers<'_> {
             cli_pid: *cli_pid,
             cli_create_time: start.legacy_seconds(),
         };
-        (self.local
-            && same_process(peer, owner_pid, context.get("parent_create_time"))
+        (same_process(peer, owner_pid, context.get("parent_create_time"))
             && row.agent_run_id == Some(run.run)
             && row.id == run.session
             && row.machine_id == run.machine
-            && row.machine_id == self.lanes.handles.hub
             && row.project_id == run.project
-            && row.project_id == self.project
-            && row.source == run.source
-            && row.source == event.source.as_str()
-            && row.external_id == event.session_id)
+            && row.source == run.source)
             .then_some(run.run)
     }
 
@@ -266,19 +275,16 @@ impl DoorHandlers<'_> {
         }
         let Some(replay) = self.delivery.turn_replay() else {
             let response = agent::before_agent(event, &ports).await?;
-            let caller = self.delivery.caller();
-            if self.local
-                && caller.peer.is_some()
-                && let (Some(host), Some(row)) = (&self.lanes.launch_attention, self.bound)
-                && row.machine_id == self.lanes.handles.hub
-                && row.project_id == self.project
-                && row.source == event.source.as_str()
-                && row.external_id == event.session_id
+            if !self.shutting_down
+                && event.event_type == HookEventType::BeforeAgent
+                && let Some(row) = self.bound
+                && let Some(run) = self.admitted_launch_run(row, event)
             {
-                let run = self.admitted_launch_run(row, event);
-                if caller.claim.is_some() || run.is_some() {
-                    host.observe_launch_submit(row.id, row.project_id, event, run);
-                }
+                let _ = self.launch_submission.set(LaunchSubmission {
+                    session: row.id,
+                    project: row.project_id,
+                    run,
+                });
             }
             return Ok(response);
         };
@@ -327,7 +333,6 @@ impl DoorHandlers<'_> {
         let cwd = event.cwd.as_deref().map(PathBuf::from);
 
         let caller = self.delivery.caller();
-        let authenticated_local = self.local && caller.peer.is_some() && caller.claim.is_some();
         let local_caller = match (self.local, caller.peer.as_ref()) {
             (true, Some(peer)) => Some(LocalStartCaller {
                 peer,
@@ -431,7 +436,7 @@ impl DoorHandlers<'_> {
                 .bound
                 .filter(|row| row.id == session && row.project_id == project)
                 .and_then(|row| self.admitted_launch_run(row, event));
-            if authenticated_local || run.is_some() {
+            if let Some(run) = run {
                 host.observe_launch_start(session, project, event, run);
             }
         }

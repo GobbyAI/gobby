@@ -38,6 +38,7 @@ fn initial_and_resume_prompts_stay_out_of_native_launch_arguments() -> Result<()
         let name = case["name"].as_str().context("a launch case name")?;
         let mut payload: SpawnPayload = serde_json::from_value(case["inputs"]["payload"].clone())?;
         payload.prompt = format!("{SENTINEL}\nsecond line");
+        payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
         let argv = build_command(&payload, cwd, home, &sandbox, &env)?;
         if argv.iter().any(|argument| argument.contains(SENTINEL)) {
             leaking.push(name);

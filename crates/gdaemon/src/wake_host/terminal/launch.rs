@@ -56,6 +56,7 @@ pub(crate) enum Delivery {
     Confirmed(LaunchProof),
     OperatorDraft(TerminalIncarnation),
     NotReady,
+    FocusExpired,
     Unconfirmed(TerminalIncarnation),
 }
 
@@ -136,7 +137,7 @@ impl NativeAttentionHost {
         session: Uuid,
         project: Uuid,
         source: SessionSource,
-        run: Option<Uuid>,
+        run: Uuid,
     ) -> Option<Arc<ExpectedLaunch>> {
         let launch = self
             .launch_receipts
@@ -147,14 +148,12 @@ impl NativeAttentionHost {
             .cloned()?;
         (launch.identity.project_id == project
             && launch.source == source
-            && run.is_none_or(|run| {
-                run == launch.identity.run_id
-                    && launch.fence.holds()
-                    && launch
-                        .pool_fence
-                        .with_current_binding(&self.pool, || ())
-                        .is_ok()
-            }))
+            && run == launch.identity.run_id
+            && launch.fence.holds()
+            && launch
+                .pool_fence
+                .with_current_binding(&self.pool, || ())
+                .is_ok())
         .then_some(launch)
     }
 
@@ -164,7 +163,7 @@ impl NativeAttentionHost {
         session: Uuid,
         project: Uuid,
         event: &HookEvent,
-        run: Option<Uuid>,
+        run: Uuid,
     ) {
         let Some(launch) = self.launch_for_event(session, project, event.source, run) else {
             return;
@@ -188,7 +187,7 @@ impl NativeAttentionHost {
         session: Uuid,
         project: Uuid,
         event: &HookEvent,
-        run: Option<Uuid>,
+        run: Uuid,
     ) {
         let Some(launch) = self.launch_for_event(session, project, event.source, run) else {
             return;
@@ -282,38 +281,42 @@ impl LaunchRegistration<'_> {
         }
         let identity = &self.launch.identity;
         let probe = LedgerProbe(Arc::clone(&handles.ledger));
+        let leases = self.coordinator.leases();
+        let mut focus_held = false;
         let ready = timeout_at(deadline, async {
             while self.launch.fence.holds() {
+                focus_held = leases.focus_held(id).await;
+                if focus_held {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
                 if let Some(terminal) = self.bound_terminal().await {
-                    if probe
+                    let ready = probe
                         .launch_prompt_ready(identity, Some(identity), &terminal)
-                        .await
-                    {
-                        return true;
-                    }
-                    let composer = handles.composer(id).await;
-                    if composer.blocked_reason.is_none() && composer.state == ComposerState::Draft {
-                        return true;
+                        .await;
+                    let ready = ready || {
+                        let composer = handles.composer(id).await;
+                        composer.blocked_reason.is_none() && composer.state == ComposerState::Draft
+                    };
+                    if ready {
+                        let lease = self.coordinator.lock_verified_submit_shared(id).await;
+                        let terminal = self.bound_terminal().await?;
+                        let composer = handles.composer(id).await;
+                        focus_held = leases.focus_held(id).await;
+                        if !focus_held {
+                            return Some((lease, terminal, composer));
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            false
+            None
         })
         .await;
-        if !matches!(ready, Ok(true)) {
-            return Delivery::NotReady;
-        }
-        let Ok(lease) =
-            timeout_at(deadline, self.coordinator.lock_verified_submit_shared(id)).await
-        else {
-            return Delivery::NotReady;
-        };
-        let Ok(Some(terminal)) = timeout_at(deadline, self.bound_terminal()).await else {
-            return Delivery::NotReady;
-        };
-        let Ok(composer) = timeout_at(deadline, handles.composer(id)).await else {
-            return Delivery::NotReady;
+        let (lease, terminal, composer) = match ready {
+            Ok(Some(ready)) => ready,
+            Err(_) if focus_held => return Delivery::FocusExpired,
+            _ => return Delivery::NotReady,
         };
         let key = format!("launch:{}", self.launch.identity.attempt_id);
         if composer.state == ComposerState::Draft && composer.blocked_reason.is_none() {

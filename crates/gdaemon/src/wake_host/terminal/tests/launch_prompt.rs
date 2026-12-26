@@ -548,7 +548,12 @@ async fn submit_start(
     else {
         return Ok(LaunchPromptOutcome::NotReady);
     };
-    host.observe_launch_start(identity.child_session_id, identity.project_id, start, None);
+    host.observe_launch_start(
+        identity.child_session_id,
+        identity.project_id,
+        start,
+        identity.run_id,
+    );
     if !prompt.saw_start() {
         return Ok(LaunchPromptOutcome::NotReady);
     }
@@ -563,7 +568,7 @@ async fn submit_start(
             let text = rig.pane.writes().into_iter().rev().find_map(|(kind, text)|
                 (kind == Kind::Paste).then_some(text)).context("paste preceding Enter")?;
             submitted.data.insert("prompt".into(), json!(text));
-            host.observe_launch_submit(identity.child_session_id, identity.project_id, &submitted, None);
+            host.observe_launch_submit(identity.child_session_id, identity.project_id, &submitted, identity.run_id);
             delivery.await
         }
     };
@@ -608,7 +613,9 @@ async fn submit_start(
                 .await;
             LaunchPromptOutcome::NotReady
         }
-        launch::Delivery::NotReady => LaunchPromptOutcome::NotReady,
+        launch::Delivery::NotReady | launch::Delivery::FocusExpired => {
+            LaunchPromptOutcome::NotReady
+        }
         launch::Delivery::Unconfirmed(_) => LaunchPromptOutcome::Unconfirmed,
     })
 }
@@ -800,7 +807,7 @@ async fn launch_prompt_expires_unsent_when_viewer_focus_stays_held() -> Result<(
         identity.child_session_id,
         identity.project_id,
         &start_event(&identity, "startup", SessionSource::Claude),
-        None,
+        identity.run_id,
     );
     registration.attach_prompt(file.path().to_owned());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
@@ -816,7 +823,7 @@ async fn launch_prompt_expires_unsent_when_viewer_focus_stays_held() -> Result<(
         assert!(rig.pane.writes().is_empty());
         tokio::time::timeout_at(deadline + DRAFT_CHECK_LIMIT, &mut delivery).await?
     };
-    assert!(!matches!(outcome, launch::Delivery::Confirmed(_)));
+    assert!(matches!(outcome, launch::Delivery::FocusExpired));
     drop(registration);
     assert!(!file.path().try_exists()?);
     assert!(rig.pane.leases.focus_held(terminal).await);
@@ -876,7 +883,7 @@ async fn launch_prompt_requires_the_submitted_digest_from_its_bound_session() ->
         launch.child_session_id,
         launch.project_id,
         &start_event(&launch, "startup", source),
-        None,
+        launch.run_id,
     );
     prompt.attach_prompt(file.path().to_owned());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -888,9 +895,9 @@ async fn launch_prompt_requires_the_submitted_digest_from_its_bound_session() ->
             let mut event = event(HookEventType::BeforeAgent);
             event.source = source;
             event.data.insert("prompt".into(), json!(MULTILINE));
-            host.observe_launch_submit(unrelated.child_session_id, launch.project_id, &event, None);
+            host.observe_launch_submit(unrelated.child_session_id, launch.project_id, &event, unrelated.run_id);
             event.data.insert("prompt".into(), json!("different synthetic prompt"));
-            host.observe_launch_submit(launch.child_session_id, launch.project_id, &event, None);
+            host.observe_launch_submit(launch.child_session_id, launch.project_id, &event, launch.run_id);
             delivery.await
         }
     };
@@ -1438,7 +1445,7 @@ async fn launch_prompt_recovery_preserves_a_pane_with_an_unsettled_draft() -> Re
         identity.child_session_id,
         identity.project_id,
         &start_event(&identity, "startup", SessionSource::Claude),
-        None,
+        identity.run_id,
     );
     prompt.attach_prompt(file.path().to_owned());
     assert!(matches!(
@@ -1521,7 +1528,7 @@ async fn launch_prompt_retries_draft_settlement_until_commit_or_lease_loss() -> 
             identity.child_session_id,
             identity.project_id,
             &start_event(&identity, "startup", SessionSource::Claude),
-            None,
+            identity.run_id,
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let launch::Delivery::OperatorDraft(bound) = prompt.deliver(deadline).await else {
@@ -1596,7 +1603,7 @@ async fn launch_draft_settlement_returns_when_its_pane_is_replaced() -> Result<(
         identity.child_session_id,
         identity.project_id,
         &start_event(&identity, "startup", SessionSource::Claude),
-        None,
+        identity.run_id,
     );
     let deadline = tokio::time::Instant::now() + DRAFT_CHECK_LIMIT;
     let launch::Delivery::OperatorDraft(bound) = prompt.deliver(deadline).await else {

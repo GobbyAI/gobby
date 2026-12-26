@@ -48,6 +48,12 @@ use self::request::{SpawnArgs, refusal, routed_refusal};
 pub trait SpawnIo: Send + Sync {
     fn node_connected(&self, machine: Uuid) -> bool;
 
+    /// Exact private prompt transport support on the authenticated node connection.
+    fn node_private_prompt_supported(&self, _machine: Uuid) -> bool {
+        // The current node handshake carries no private prompt transport proof.
+        false
+    }
+
     fn launch<'a>(
         &'a self,
         launch: AdmittedLaunch<'a>,
@@ -103,13 +109,7 @@ fn launch_uses_composer(selection: &preflight::Selection, args: &SpawnArgs) -> b
 }
 
 fn launch_prompt_source(payload: &SpawnPayload) -> Option<gobby_workflows::event::SessionSource> {
-    let composer = match payload.provider.as_str() {
-        "claude" => true,
-        "droid" => payload.droid_mode == crate::node_commands::DroidMode::Interactive,
-        "grok" | "agy" => payload.execution_mode.as_deref() == Some("interactive"),
-        _ => false,
-    };
-    if composer && !payload.prompt.is_empty() {
+    if payload.has_private_composer_prompt() {
         gobby_workflows::event::SessionSource::from_wire(&payload.provider)
     } else {
         None
@@ -129,6 +129,7 @@ fn prompt_test_attempt(identity: crate::hub_launch::composition::LaunchIdentity)
 
 const LAUNCH_PROMPT_DRAFT: &str = "agent_running_without_launch_prompt_operator_draft";
 const LAUNCH_PROMPT_NOT_READY: &str = "launch_prompt_not_ready";
+const LAUNCH_PROMPT_FOCUS_EXPIRED: &str = "launch_prompt_focus_expired";
 const LAUNCH_PROMPT_UNCONFIRMED: &str = "launch_prompt_submission_unconfirmed";
 const LAUNCH_PROMPT_RECOVERED: &str = "launch_prompt_recovered_before_paste";
 
@@ -255,6 +256,31 @@ impl SpawnHost {
         capture.scope(self.spawn_scoped(ctx, args)).await
     }
 
+    fn remote_prompt_refusal(
+        &self,
+        selection: &preflight::Selection,
+        args: &SpawnArgs,
+    ) -> Option<Value> {
+        if selection.machine == self.machine {
+            return None;
+        }
+        if launch_uses_composer(selection, args) {
+            return Some(remote_composer_refusal());
+        }
+        if !self.io.node_connected(selection.machine) {
+            return Some(routed_refusal("node_offline", "Launch node is offline"));
+        }
+        if (!args.prompt.is_empty() || selection.execution_mode(args) == "interactive")
+            && !self.io.node_private_prompt_supported(selection.machine)
+        {
+            return Some(routed_refusal(
+                "remote_prompt_transport_unavailable",
+                "Launch node has not proved private prompt transport support",
+            ));
+        }
+        None
+    }
+
     async fn spawn_scoped(
         self: &Arc<Self>,
         ctx: &ToolContext,
@@ -272,11 +298,8 @@ impl SpawnHost {
             Ok(selection) => selection,
             Err(refusal) => return Ok(refusal),
         };
-        if selection.machine != self.machine && launch_uses_composer(&selection, &args) {
-            return Ok(remote_composer_refusal());
-        }
-        if selection.machine != self.machine && !self.io.node_connected(selection.machine) {
-            return Ok(routed_refusal("node_offline", "Launch node is offline"));
+        if let Some(refusal) = self.remote_prompt_refusal(&selection, &args) {
+            return Ok(refusal);
         }
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
@@ -355,8 +378,8 @@ impl SpawnHost {
                     Ok(current) => current,
                     Err(error) => return Ok::<_, anyhow::Error>(Err(error)),
                 };
-                if current.machine != self.machine && launch_uses_composer(&current, &args) {
-                    return Ok(Err(remote_composer_refusal()));
+                if let Some(refusal) = self.remote_prompt_refusal(&current, &args) {
+                    return Ok(Err(refusal));
                 }
                 if current.authority.actor.id != selection.authority.actor.id
                     || current.authority.actor.owner != selection.authority.actor.owner
@@ -468,6 +491,8 @@ impl SpawnHost {
                 &selection.root,
             );
         }
+        payload.prompt_transport = (!payload.prompt.is_empty())
+            .then_some(crate::node_commands::PromptTransport::PrivateV1);
         let run = id.run_id;
         let terminal = id.terminal_id;
         let wait_for_prompt = !remote && launch_prompt_source(&payload).is_some();
@@ -664,17 +689,23 @@ impl SpawnHost {
                                     .await;
                                 return;
                             }
-                            LaunchPromptDelivery::NotReady => {
+                            outcome @ (LaunchPromptDelivery::NotReady
+                            | LaunchPromptDelivery::FocusExpired) => {
+                                let reason =
+                                    if matches!(outcome, LaunchPromptDelivery::FocusExpired) {
+                                        LAUNCH_PROMPT_FOCUS_EXPIRED
+                                    } else {
+                                        LAUNCH_PROMPT_NOT_READY
+                                    };
                                 drop(prompt);
                                 self.end_unsubmitted_launch(
                                     &attempt,
                                     None,
-                                    LAUNCH_PROMPT_NOT_READY,
+                                    reason,
                                     clean_isolation,
                                 )
                                 .await;
-                                let _ = response
-                                    .send(RemoteAnswer::PromptFailed(LAUNCH_PROMPT_NOT_READY));
+                                let _ = response.send(RemoteAnswer::PromptFailed(reason));
                                 return;
                             }
                             LaunchPromptDelivery::Unconfirmed(terminal) => {
@@ -735,13 +766,12 @@ impl SpawnHost {
         bound: &TerminalIncarnation,
         proof: Option<&LaunchProof>,
     ) -> bool {
-        use gobby_core::postgres_pool::TransactionError;
-
-        while prompt.holds_authority() {
-            let result = self
-                .pool
-                .fenced_transaction_until(
-                    Instant::now() + Duration::from_secs(2),
+        let deadline = Instant::now() + PROMPT_WINDOW;
+        while prompt.holds_authority() && Instant::now() < deadline {
+            let result = tokio::time::timeout_at(
+                deadline,
+                self.pool.fenced_transaction_until(
+                    deadline.min(Instant::now() + Duration::from_secs(2)),
                     None,
                     async |tx| {
                         let finished =
@@ -749,19 +779,18 @@ impl SpawnHost {
                         anyhow::ensure!(prompt.holds_authority(), "launch prompt lost authority");
                         Ok::<_, anyhow::Error>(finished)
                     },
-                )
-                .await;
+                ),
+            )
+            .await;
             match result {
-                Ok(finished) => return finished,
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<TransactionError>(),
-                        Some(TransactionError::Stale(_) | TransactionError::Unfenced)
-                    ) =>
-                {
-                    return false;
+                Ok(Ok(finished)) => return finished,
+                Ok(Err(error)) if settle::retry_prompt_settlement(&error) => {
+                    tokio::time::sleep_until(
+                        deadline.min(Instant::now() + Duration::from_millis(100)),
+                    )
+                    .await;
                 }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                _ => return false,
             }
         }
         false
@@ -779,6 +808,8 @@ impl SpawnHost {
             .await
         {
             self.complete_launch_attention(attempt).await;
+        } else {
+            tracing::warn!(run_id = %attempt.identity.run_id, "launch prompt draft settlement refused");
         }
     }
 

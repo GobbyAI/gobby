@@ -162,6 +162,7 @@ pub(super) fn payload(
         }),
         provider: selected.provider.clone(),
         model: selected.model.clone(),
+        prompt_transport: None,
         prompt,
         provider_args: Vec::new(),
         reasoning_effort: selected.reasoning(args).effective_effort,

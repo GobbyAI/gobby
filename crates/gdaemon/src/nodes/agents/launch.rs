@@ -228,7 +228,11 @@ pub(crate) fn prepare(
     payload: &SpawnPayload,
     cwd: &Path,
 ) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
-    if payload.provider == "droid" && payload.droid_mode == crate::node_commands::DroidMode::Exec {
+    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
+    if private_prompt
+        && payload.provider == "droid"
+        && payload.droid_mode == crate::node_commands::DroidMode::Exec
+    {
         return Err(LaunchFailure::new(
             ExitReason::PrepareFailed,
             "droid_exec_stdin_unverified",
@@ -263,9 +267,9 @@ pub(crate) fn prepare(
     .map_err(prepare_error)?;
     let mut command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
-    if payload.provider == "grok"
+    if private_prompt
+        && payload.provider == "grok"
         && payload.execution_mode.as_deref() != Some("interactive")
-        && !payload.prompt.is_empty()
     {
         let unavailable =
             || LaunchFailure::new(ExitReason::PrepareFailed, "grok_prompt_file_unavailable");
@@ -281,9 +285,9 @@ pub(crate) fn prepare(
         ]);
     }
     let mut argv = wrap_with_prefix(&sandbox, &provider_env.argv_prefix, &command);
-    if payload.provider == "agy"
+    if private_prompt
+        && payload.provider == "agy"
         && payload.execution_mode.as_deref() != Some("interactive")
-        && !payload.prompt.is_empty()
     {
         let failure =
             || LaunchFailure::new(ExitReason::PrepareFailed, "prompt_stdin_prepare_failed");

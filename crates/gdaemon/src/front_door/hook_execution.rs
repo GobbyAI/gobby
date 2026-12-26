@@ -39,7 +39,7 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
@@ -452,6 +452,7 @@ impl HookExecution {
             session: session_id,
             verdict,
             skipped_begin,
+            launch_submission,
             row,
             exported,
         } = self.pass(&binding, &mut event, &mut *admission).await?;
@@ -528,6 +529,7 @@ impl HookExecution {
         } else {
             None
         };
+        let allowed = decision.decision == HookDecision::Allow;
         let rendered = match enriched {
             Some(rendered) => {
                 if let Some(mail) = &mail {
@@ -617,6 +619,22 @@ impl HookExecution {
                 interaction_authority,
             )
             .await;
+        if allowed
+            && !encodes_denial(&response)
+            && !skipped_begin
+            && hold.is_none()
+            && let Some(submission) = launch_submission
+            && let Some(host) = self
+                .door()
+                .and_then(|door| door.lanes.launch_attention.as_ref())
+        {
+            host.observe_launch_submit(
+                submission.session,
+                submission.project,
+                &event,
+                submission.run,
+            );
+        }
         // hook_manager.py:488-506, :759-760: a tool decision its own pass evaluated is a verdict.
         Ok(AdapterOutcome {
             response,
@@ -819,6 +837,7 @@ impl HookExecution {
 #[derive(Default)]
 struct Passed {
     skipped_begin: bool,
+    launch_submission: Option<LaunchSubmission>,
     response: HookResponse,
     staged: StagedEffects,
     /// The session the rules ran for.
@@ -829,6 +848,13 @@ struct Passed {
     row: Option<SessionRow>,
     /// What the feed shows of a hook that ran to its end.
     exported: Option<HookResponse>,
+}
+
+/// The native handler's authenticated binding, observed only after the live reply succeeds.
+struct LaunchSubmission {
+    session: Uuid,
+    project: Uuid,
+    run: Uuid,
 }
 
 /// What every rule pass of one delivery runs with.

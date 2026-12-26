@@ -87,6 +87,10 @@ impl SpawnIo for FakeIo {
         machine.to_string() == NODE && !self.node_offline
     }
 
+    fn node_private_prompt_supported(&self, machine: Uuid) -> bool {
+        self.node_connected(machine) && !self.node_prompt_contract_missing
+    }
+
     fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
         Box::pin(async { Some(self.bound_credential_roots.clone()) })
     }
@@ -280,6 +284,10 @@ impl SpawnIo for PausedPreparation {
 
     fn node_connected(&self, machine: Uuid) -> bool {
         self.effects.node_connected(machine)
+    }
+
+    fn node_private_prompt_supported(&self, machine: Uuid) -> bool {
+        self.effects.node_private_prompt_supported(machine)
     }
 
     fn launch<'a>(

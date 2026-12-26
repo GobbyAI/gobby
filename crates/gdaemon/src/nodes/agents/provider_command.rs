@@ -62,6 +62,7 @@ fn claude_argv(
         managed_claude_settings([&payload.provider_args, &sandbox_launch.provider_args])?;
     push_pair(&mut argv, "--settings", &settings);
     argv.extend(passthrough);
+    push_legacy_prompt(&mut argv, payload);
     Ok(argv)
 }
 
@@ -230,6 +231,7 @@ fn grok_argv(payload: &SpawnPayload, cwd: &Path) -> Vec<String> {
     if non_empty(&payload.execution_mode) != Some("interactive") {
         argv.push("--single".into());
     }
+    push_legacy_prompt(&mut argv, payload);
     argv
 }
 
@@ -250,6 +252,7 @@ fn droid_argv(payload: &SpawnPayload, cwd: &Path) -> Vec<String> {
             push_optional(&mut argv, "--reasoning-effort", &payload.reasoning_effort);
         }
     }
+    push_legacy_prompt(&mut argv, payload);
     argv
 }
 
@@ -263,13 +266,23 @@ fn agy_argv(payload: &SpawnPayload, cwd: &Path) -> Vec<String> {
     ]);
     push_optional(&mut argv, "--model", &payload.model);
     push_optional(&mut argv, "--effort", &payload.reasoning_effort);
-    if !payload.prompt.is_empty() && non_empty(&payload.execution_mode) != Some("interactive") {
-        argv.extend([
-            "--input-format".into(),
-            "stream-json".into(),
-            "--output-format".into(),
-            "stream-json".into(),
-        ]);
+    if !payload.prompt.is_empty() {
+        let interactive = payload.execution_mode.as_deref() == Some("interactive");
+        if payload.prompt_transport.is_none() {
+            let flag = if interactive {
+                "--prompt-interactive"
+            } else {
+                "--print"
+            };
+            push_pair(&mut argv, flag, &payload.prompt);
+        } else if !interactive {
+            argv.extend([
+                "--input-format".into(),
+                "stream-json".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+            ]);
+        }
     }
     argv.push("--sandbox=false".into());
     argv
@@ -286,6 +299,12 @@ fn push_pair(argv: &mut Vec<String>, flag: &str, value: &str) {
 fn push_optional(argv: &mut Vec<String>, flag: &str, value: &Option<String>) {
     if let Some(value) = non_empty(value) {
         push_pair(argv, flag, value);
+    }
+}
+
+fn push_legacy_prompt(argv: &mut Vec<String>, payload: &SpawnPayload) {
+    if payload.prompt_transport.is_none() && !payload.prompt.is_empty() {
+        argv.push(payload.prompt.clone());
     }
 }
 

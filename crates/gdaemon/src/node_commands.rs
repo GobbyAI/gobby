@@ -316,6 +316,12 @@ pub struct SpawnMonitor {
     pub init_timeout_seconds: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptTransport {
+    PrivateV1,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnPayload {
@@ -334,6 +340,8 @@ pub struct SpawnPayload {
     #[serde(deserialize_with = "Option::deserialize")]
     pub model: Option<String>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_transport: Option<PromptTransport>,
     pub provider_args: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub reasoning_effort: Option<String>,
@@ -368,6 +376,20 @@ pub struct SpawnPayload {
     pub droid_mode: DroidMode,
     pub prewarm_pre_commit_store: bool,
     pub monitor: SpawnMonitor,
+}
+
+impl SpawnPayload {
+    pub(crate) fn has_private_composer_prompt(&self) -> bool {
+        if self.prompt_transport.is_none() || self.prompt.is_empty() {
+            return false;
+        }
+        match self.provider.as_str() {
+            "claude" => true,
+            "droid" => self.droid_mode == DroidMode::Interactive,
+            "grok" | "agy" => self.execution_mode.as_deref() == Some("interactive"),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
