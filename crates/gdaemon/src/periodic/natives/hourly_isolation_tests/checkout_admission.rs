@@ -264,16 +264,19 @@ async fn a_superseded_lease_does_not_bind_or_revive_a_managed_hook_session() -> 
     fixture.pool.revoke_fence();
     fixture.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
 
-    let registration = capture
-        .scope(register(&fixture, "revoked-hook", &checkout))
+    capture
+        .clone()
+        .scope(async {
+            let registration = register(&fixture, "revoked-hook", &checkout).await;
+            assert!(registration.is_err());
+            let sink: StatusSink = Arc::new(|_| {});
+            let hooks = HookRows::new(&fixture.pool, &sink, None, fixture.machine);
+            let revived = hooks
+                .revive_expired_terminal_session_reporting(existing, None, true)
+                .await;
+            assert!(revived.is_err());
+        })
         .await;
-    assert!(registration.is_err());
-    let sink: StatusSink = Arc::new(|_| {});
-    let hooks = HookRows::new(&fixture.pool, &sink, None, fixture.machine);
-    let revived = capture
-        .scope(hooks.revive_expired_terminal_session_reporting(existing, None, true))
-        .await;
-    assert!(revived.is_err());
     assert!(capture.refused());
     let conn = fixture.pool.get().await?;
     let status: String = conn
