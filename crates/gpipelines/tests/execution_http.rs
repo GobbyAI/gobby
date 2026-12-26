@@ -13,12 +13,14 @@ use executor_support::{CALLER, Delivery, Fixture, Log, PROJECT, Runner, Sessions
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
+use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::ExecutionStatus;
 use gobby_pipelines::executor::{BoxFuture, PipelineLoader};
 use gobby_pipelines::http::executions::PipelineExecutions;
 use gobby_pipelines::runs::{ChildRun, RunControl, RunHost, RunPorts};
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const ROOT: &str = "/api/pipelines";
@@ -30,6 +32,7 @@ struct Surface {
     fx: Fixture,
     family: PipelineExecutions,
     oracle: Value,
+    runner: Arc<Runner>,
 }
 
 struct StoredLoader(PipelineStore);
@@ -87,7 +90,7 @@ impl Surface {
             log: Arc::new(Log::default()),
         });
         let executor = fx
-            .executor(runner, Arc::new(fx.manager()))
+            .executor(runner.clone(), Arc::new(fx.manager()))
             .with_loader(loader.clone())
             .with_sessions(sessions.clone())
             .with_delivery(delivery.clone());
@@ -106,7 +109,12 @@ impl Surface {
             "../../../tests/contracts/pipeline_execution/runtime.json"
         ))
         .expect("parse the Python execution recording");
-        Some(Self { fx, family, oracle })
+        Some(Self {
+            fx,
+            family,
+            oracle,
+            runner,
+        })
     }
 
     fn seed_definition(&self, case: &Value) {
@@ -125,6 +133,18 @@ impl Surface {
                 tags: None,
             }))
             .expect("seed recorded pipeline definition");
+    }
+
+    fn bind_lease(&self, epoch: i64) {
+        let deployment = "synthetic-pipeline-http";
+        self.fx.sql(&format!(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('{deployment}', {epoch}, 'fixture')
+             ON CONFLICT (deployment_token) DO UPDATE SET fencing_epoch = {epoch}"
+        ));
+        self.fx
+            .pool()
+            .rebind_fence(WriteFence::new(deployment, epoch));
     }
 
     async fn send(
@@ -402,6 +422,127 @@ fn dropping_run_request_during_insert_still_dispatches_the_run() {
         surface.fx.run(ticks.tick());
     };
     surface.assert_persisted(id, case);
+}
+
+#[test]
+fn run_body_wait_keeps_the_ingress_lease() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let case = &surface.oracle["success"]["http_database"];
+    surface.seed_definition(&case["execution"]);
+    let pool = surface.fx.pool();
+    surface.bind_lease(1);
+    let (entered, waiting) = oneshot::channel();
+    let (finish, body_ready) = oneshot::channel();
+    let payload = json!({"name": SUCCESS, "project_id": PROJECT,
+        "inputs": {"label": "http-label"}})
+    .to_string();
+    let old_body = payload.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        entered.send(()).expect("request began polling its body");
+        body_ready.await.map(|()| old_body)
+    }));
+    let family = surface.family.clone();
+    let request = Request::post(format!("{ROOT}/run"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(operator())
+        .body(body)
+        .unwrap();
+    let old = surface.fx.spawn(
+        pool.capture_fence()
+            .scope(async move { family.answer(request).await.status() }),
+    );
+    surface
+        .fx
+        .run(async { tokio::time::timeout(Duration::from_secs(8), waiting).await })
+        .expect("old request reaches its body wait")
+        .expect("body waiting signal");
+    surface.bind_lease(2);
+    finish.send(()).expect("release old body");
+    let refused = surface
+        .fx
+        .run(async { tokio::time::timeout(Duration::from_secs(8), old).await })
+        .expect("old request settled")
+        .expect("old request returned HTTP status");
+    assert_eq!(refused, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(surface.fx.execution_count(), 0);
+    assert!(surface.runner.commands().is_empty());
+
+    let reply = surface.fx.run(pool.capture_fence().scope(surface.send(
+        Method::POST,
+        "/run",
+        operator(),
+        Body::from(payload),
+    )));
+    replay(reply.clone(), &surface.oracle["success"]["http_run"]);
+    surface.assert_persisted(execution_id(&reply.1), case);
+    assert_eq!(surface.runner.commands(), vec!["synthetic echo http-label"]);
+}
+
+#[test]
+fn approval_continuation_keeps_the_lease_that_consumed_the_token() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let case = &surface.oracle["approvals"]["http_approve"];
+    surface.seed_definition(&case["waiting_database"]["execution"]);
+    surface.bind_lease(1);
+    let (id, token) = approval(&surface, "approve");
+    surface.fx.sql(&format!(
+        "UPDATE pipeline_executions SET definition_json = NULL WHERE id = '{id}'"
+    ));
+    surface
+        .fx
+        .sql("BEGIN; LOCK TABLE pipeline_definitions IN ACCESS EXCLUSIVE MODE");
+    let family = surface.family.clone();
+    let request = Request::post(format!("{ROOT}/approve/{token}"))
+        .extension(operator())
+        .body(Body::empty())
+        .unwrap();
+    let pending = surface.fx.spawn(
+        surface
+            .fx
+            .pool()
+            .capture_fence()
+            .scope(async move { family.answer(request).await.status() }),
+    );
+    let limit = Instant::now() + Duration::from_secs(8);
+    let mut ticks = surface
+        .fx
+        .run(async { tokio::time::interval(Duration::from_millis(25)) });
+    loop {
+        let blocked: bool = surface
+            .fx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+             AND relation = 'pipeline_definitions'::regclass
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                &[],
+            )
+            .get(0);
+        if blocked {
+            break;
+        }
+        assert!(
+            !pending.is_finished() && Instant::now() < limit,
+            "approval reached the legacy loader"
+        );
+        surface.fx.run(ticks.tick());
+    }
+    let before = (surface.fx.execution(id), surface.fx.steps(id));
+    assert!(before.1[0].approved_at.is_some());
+    assert!(before.1[0].approval_token.is_none());
+    surface.bind_lease(2);
+    surface.fx.sql("COMMIT");
+    let refused = surface
+        .fx
+        .run(async { tokio::time::timeout(Duration::from_secs(8), pending).await })
+        .expect("approval settled")
+        .expect("approval returned HTTP status");
+    assert_eq!(refused, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
+    assert!(surface.runner.commands().is_empty());
 }
 
 fn approval(surface: &Surface, decision: &str) -> (Uuid, String) {
