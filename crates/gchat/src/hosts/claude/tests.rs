@@ -1567,10 +1567,10 @@ async fn claude_default_registry_refuses_without_launching_the_fake() {
 
     let result = hosts.prepare(&request).await;
     assert_eq!(result.err().as_deref(), Some(crate::hosts::UNAVAILABLE));
-    assert!(rig.logged("pid").is_empty());
+    assert!(rig.logged("start").is_empty());
 
     rig.turn("first").await;
-    assert_eq!(rig.logged("pid").len(), 1);
+    assert_eq!(rig.logged("start").len(), 1);
 }
 
 #[tokio::test]
