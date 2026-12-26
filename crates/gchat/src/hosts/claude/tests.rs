@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use gobby_core::acp::{CallbackError, SandboxLaunch, SandboxPrepare, SandboxRequest};
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
@@ -174,7 +175,9 @@ def turn(session="fixture"):
 
 START = starts() + 1
 flags = sys.argv[1:]
-entry = {"event": "start", "argv": flags}
+# Only the names: a value can be a secret of the machine that runs the test.
+entry = {"event": "start", "argv": flags, "sandbox": os.environ.get("FIXTURE_SANDBOX"),
+         "names": sorted(os.environ)}
 if "--system-prompt-file" in flags:
     path = flags[flags.index("--system-prompt-file") + 1]
     with open(path) as text:
@@ -209,6 +212,10 @@ struct State {
     steps: Vec<&'static str>,
     results: Vec<Option<TurnStreamError>>,
     hold_tools: bool,
+    /// The pinned policy, when it is enabled.
+    sandbox: Option<Value>,
+    sandbox_prepare: Option<SandboxPrepare>,
+    settings: Option<PathBuf>,
 }
 
 /// Every boundary around the host: stores, launch inputs and lifecycle rules.
@@ -261,6 +268,10 @@ impl HostPorts for Fake {
         row: &'a StoredChat,
     ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
         Box::pin(async move {
+            let (sandbox, history) = {
+                let mut state = self.state();
+                (state.sandbox.clone(), state.history.pop_front())
+            };
             Ok(ProviderLaunch {
                 cwd: self.root.clone(),
                 workspace_generation: 0,
@@ -269,18 +280,14 @@ impl HostPorts for Fake {
                 permission_mode: row.config.mode,
                 sandbox: SandboxSnapshot {
                     policy_hash: "fixture-policy".into(),
-                    policy: SandboxPolicy::Disabled,
+                    policy: sandbox.map_or(SandboxPolicy::Disabled, SandboxPolicy::Enabled),
                 },
                 daemon_port: 1,
                 websocket_port: 2,
                 provider_resume_id: None,
                 session_ref: Some("#1".into()),
                 source_session_id: None,
-                history: self
-                    .state()
-                    .history
-                    .pop_front()
-                    .unwrap_or(LaunchHistory::None),
+                history: history.unwrap_or(LaunchHistory::None),
                 system_prompt_override: None,
                 agy_hook_proof: None,
             })
@@ -318,13 +325,17 @@ impl ClaudePort for Fake {
     ) -> BoxFut<'a, Result<ClaudeProcess, String>> {
         Box::pin(async move {
             let path = std::env::var_os("PATH").expect("PATH");
+            let (sandbox_prepare, settings) = {
+                let state = self.state();
+                (state.sandbox_prepare.clone(), state.settings.clone())
+            };
             Ok(ClaudeProcess {
                 cli_path: self.root.join("claude"),
-                sandbox: None,
+                sandbox_prepare,
                 parent_env: [("PATH".into(), path)].into(),
-                env_overrides: Default::default(),
-                required_env: Default::default(),
-                settings: None,
+                env_overrides: [("FIXTURE_OVERRIDE".into(), "1".into())].into(),
+                required_env: [("FIXTURE_REQUIRED".into(), "1".into())].into(),
+                settings,
                 mcp_servers: json!({"gobby": {"command": "gobby", "args": []}}),
                 system_prompt: SYSTEM_PROMPT.into(),
                 current_branch: None,
@@ -566,6 +577,9 @@ impl Rig {
                 steps: Vec::new(),
                 results: Vec::new(),
                 hold_tools: false,
+                sandbox: None,
+                sandbox_prepare: None,
+                settings: None,
             }),
             release_tools: Notify::new(),
         });
@@ -859,6 +873,33 @@ async fn a_permission_request_whose_input_is_no_object_is_denied_unasked() {
     assert!(!evaluated.contains(&LifecycleEvent::ToolPermissionRequest));
 }
 
+#[tokio::test]
+async fn an_allowed_tool_is_judged_once_and_runs_with_its_own_input() {
+    let rig = Rig::new(concat!(
+        "opening()\nrequest()\narguments = {'file_path': 'notes', 'limit': 3}\ntool('t1')\n",
+        "answer(hook('PreToolUse', tool_name='Read', tool_input=arguments, tool_use_id='t1'))\n",
+        "answer(permission('Read', arguments, tool_use_id='t1'))\ndone()\nidle()\n",
+    ));
+    let last = rig.turn("first").await;
+    assert_eq!(last["sdk_session_id"], "fixture");
+    let hooks = rig.answers("PreToolUse");
+    assert_eq!(hooks.len(), 1);
+    assert!(!denied(&hooks[0]));
+    assert_eq!(
+        rig.answers("permission"),
+        [json!({
+            "behavior": "allow",
+            "updatedInput": {"file_path": "notes", "limit": 3},
+        })]
+    );
+    let count = |wanted| {
+        let evaluated = &rig.fake.state().evaluated;
+        evaluated.iter().filter(|event| **event == wanted).count()
+    };
+    assert_eq!(count(LifecycleEvent::BeforeTool), 1);
+    assert_eq!(count(LifecycleEvent::ToolPermissionRequest), 0);
+}
+
 // Failures
 
 #[tokio::test]
@@ -1117,6 +1158,138 @@ async fn a_start_loads_only_what_gobby_passes() {
             let timeout = start["hooks"][hook][0]["timeout"].as_f64();
             assert!(timeout.is_some_and(|limit| limit > 600.0), "{hook}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_process_gets_only_the_environment_and_servers_of_its_port() {
+    let rig = Rig::new(TURNS);
+    rig.turn("first").await;
+    let starts = rig.logged("start");
+    assert_eq!(starts.len(), 1);
+    let names = starts[0]["names"].as_array().unwrap();
+    for passed in ["PATH", "FIXTURE_OVERRIDE", "FIXTURE_REQUIRED"] {
+        assert!(names.contains(&json!(passed)), "{passed}");
+    }
+    let foreign = "CARGO_MANIFEST_DIR";
+    assert!(std::env::var_os(foreign).is_some());
+    assert!(!names.contains(&json!(foreign)));
+    let servers = argument(&starts[0], "--mcp-config").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(servers).unwrap(),
+        json!({"mcpServers": {"gobby": {"command": "gobby", "args": []}}})
+    );
+}
+
+#[tokio::test]
+async fn settings_that_allow_a_tool_or_hold_a_hook_start_nothing() {
+    let hook = json!([{"hooks": [{"type": "command", "command": "true"}]}]);
+    let refused = [
+        json!({"permissions": {"allow": ["Bash"]}}).to_string(),
+        json!({"permissions": {"defaultMode": "bypassPermissions"}}).to_string(),
+        json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": true}}).to_string(),
+        // Unset, the CLI may allow Bash inside its sandbox by itself.
+        json!({"sandbox": {"enabled": true}}).to_string(),
+        json!({"hooks": {"PreToolUse": hook}}).to_string(),
+        "[]".into(),
+        "{".into(),
+    ];
+    for settings in refused {
+        let rig = Rig::new(TURNS);
+        let file = rig.root.0.join("settings.json");
+        fs::write(&file, &settings).unwrap();
+        rig.fake.state().settings = Some(file);
+        let last = rig.turn("first").await;
+        assert_eq!(last["type"], "error", "{settings}");
+        assert!(rig.logged("start").is_empty(), "{settings}");
+    }
+    let missing = Rig::new(TURNS);
+    missing.fake.state().settings = Some(missing.root.0.join("absent.json"));
+    assert_eq!(missing.turn("first").await["type"], "error");
+    assert!(missing.logged("start").is_empty());
+}
+
+#[tokio::test]
+async fn settings_without_a_rule_reach_the_process() {
+    let rig = Rig::new(TURNS);
+    let file = rig.root.0.join("settings.json");
+    let settings = json!({
+        "hooks": {"PreToolUse": [], "Stop": []},
+        "permissions": {"allow": [], "deny": ["WebFetch"]},
+        "sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false},
+    });
+    fs::write(&file, settings.to_string()).unwrap();
+    rig.fake.state().settings = Some(file.clone());
+    rig.turn("first").await;
+    let starts = rig.logged("start");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(argument(&starts[0], "--settings"), file.to_str());
+}
+
+#[tokio::test]
+async fn an_enabled_sandbox_that_cannot_be_prepared_starts_nothing() {
+    let failing: SandboxPrepare =
+        Arc::new(|_| Box::pin(async { Err(CallbackError(PROVIDER_TEXT.into())) }));
+    for prepare in [None, Some(failing)] {
+        let rig = Rig::new(TURNS);
+        rig.fake.state().sandbox = Some(json!({"enabled": true}));
+        rig.fake.state().sandbox_prepare = prepare;
+        let last = rig.turn("first").await;
+        assert_eq!(last["type"], "error");
+        assert!(rig.logged("start").is_empty());
+        assert!(!json!(rig.frames()).to_string().contains(PROVIDER_TEXT));
+    }
+}
+
+#[tokio::test]
+async fn every_process_gets_a_sandbox_of_its_own() {
+    let rig = Rig::new(TURNS);
+    let policy = json!({"enabled": true});
+    let requests = Arc::new(Mutex::new(Vec::<SandboxRequest>::new()));
+    let cleaned = Arc::new(Mutex::new(Vec::new()));
+    let prepare: SandboxPrepare = {
+        let (requests, cleaned) = (requests.clone(), cleaned.clone());
+        Arc::new(move |request| {
+            let argv = request.argv.clone();
+            let mut requests = requests.lock().unwrap();
+            requests.push(request);
+            let (number, cleaned) = (requests.len(), cleaned.clone());
+            Box::pin(async move {
+                Ok(SandboxLaunch {
+                    argv,
+                    environment_overlay: [("FIXTURE_SANDBOX".into(), number.to_string().into())]
+                        .into(),
+                    cleanup: Box::new(move || cleaned.lock().unwrap().push(number)),
+                })
+            })
+        })
+    };
+    rig.fake.state().sandbox = Some(policy.clone());
+    rig.fake.state().sandbox_prepare = Some(prepare);
+    rig.turn("first").await;
+    let switched = rig
+        .recorder
+        .hosts
+        .switch_model(&target(), "elsewhere")
+        .await;
+    assert_eq!(switched, Ok(()));
+    rig.turn("second").await;
+    let starts = rig.logged("start");
+    let sandboxes: Vec<&Value> = starts.iter().map(|start| &start["sandbox"]).collect();
+    assert_eq!(sandboxes, ["1", "2"]);
+    rig.send("clear_chat", "clear").await;
+    assert_eq!(*cleaned.lock().unwrap(), [1, 2]);
+    for (request, start) in requests.lock().unwrap().iter().zip(&starts) {
+        assert_eq!(request.options.policy, policy);
+        assert_eq!(request.options.run_id.as_deref(), Some(SESSION));
+        assert_eq!(request.provider, "claude");
+        assert_eq!(request.workspace, rig.root.0);
+        assert_eq!((request.daemon_port, request.websocket_port), (1, 2));
+        assert_eq!(request.argv, [rig.root.0.join("claude")]);
+        // The sandbox has to let the process read its prompt.
+        let file = request.prompt_file.as_deref().and_then(Path::to_str);
+        assert!(file.is_some());
+        assert_eq!(file, start["prompt"]["path"].as_str());
     }
 }
 

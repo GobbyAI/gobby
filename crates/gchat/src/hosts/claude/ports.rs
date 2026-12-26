@@ -1,7 +1,7 @@
 //! Effects the Claude host needs beyond the shared launch value.
 use std::path::{Path, PathBuf};
 
-use gobby_core::acp::{ChildEnvironment, SandboxLaunch};
+use gobby_core::acp::{ChildEnvironment, SandboxPrepare};
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
@@ -12,12 +12,14 @@ use crate::ws_turn::TurnIdentity;
 /// `Debug` implementation.
 pub struct ClaudeProcess {
     pub cli_path: PathBuf,
-    /// Prepared anew for every process, under the policy pinned in the launch value.
-    pub sandbox: Option<SandboxLaunch>,
+    /// Prepares every process of a chat whose pinned policy is enabled. Without it such a
+    /// chat does not start.
+    pub sandbox_prepare: Option<SandboxPrepare>,
     pub parent_env: ChildEnvironment,
     pub env_overrides: ChildEnvironment,
     pub required_env: ChildEnvironment,
-    /// The sandbox settings. They must not hold an allow rule.
+    /// The one settings file the CLI loads. The host refuses it when it holds a hook or
+    /// anything that allows a tool.
     pub settings: Option<PathBuf>,
     pub mcp_servers: Value,
     pub system_prompt: String,
