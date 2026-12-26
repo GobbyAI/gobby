@@ -335,7 +335,13 @@ impl SttEngine for WhisperReadiness {
                         settings.model.to_owned(),
                     )
                     .await
-                    .map_err(|_| SttError::Unavailable)?;
+                    .map_err(|_| {
+                        if tokio::time::Instant::now() >= request.deadline.into() {
+                            SttError::Timeout
+                        } else {
+                            SttError::Unavailable
+                        }
+                    })?;
                 Some((native, engine))
             } else {
                 None

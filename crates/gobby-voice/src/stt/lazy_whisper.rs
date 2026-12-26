@@ -91,6 +91,25 @@ enum FetchState {
     FailedUntil(Instant),
 }
 
+#[cfg(any(all(test, unix), target_os = "linux", target_os = "macos"))]
+impl FetchState {
+    async fn finish(&mut self) -> FetchResult {
+        let Self::Running(worker) = self else {
+            unreachable!("fetch worker was installed")
+        };
+        // Await by reference so a requester deadline leaves the worker in the slot.
+        let (finished, result) = worker
+            .await
+            .unwrap_or_else(|error| (Instant::now(), Err(io::Error::other(error))));
+        *self = if result.is_ok() {
+            Self::Idle
+        } else {
+            Self::FailedUntil(finished + FETCH_RETRY_DELAY)
+        };
+        result
+    }
+}
+
 impl<T: Send + Sync + 'static> LazyWhisper<T> {
     /// Select a pinned artifact pair without accessing the cache.
     pub fn new(cache_path: PathBuf, model: &str, limits: DownloadLimits) -> Option<Self> {
@@ -153,6 +172,13 @@ impl<T: Send + Sync + 'static> LazyWhisper<T> {
                 if matches!(*fetch, FetchState::FailedUntil(retry) if Instant::now() < retry) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
+                if matches!(&*fetch, FetchState::Running(worker) if worker.is_finished()) {
+                    let result = fetch.finish().await;
+                    if !matches!(*fetch, FetchState::FailedUntil(retry) if Instant::now() >= retry)
+                    {
+                        return result;
+                    }
+                }
                 if !matches!(*fetch, FetchState::Running(_)) {
                     let path = self.cache_path.clone();
                     let model = self.model;
@@ -172,19 +198,7 @@ impl<T: Send + Sync + 'static> LazyWhisper<T> {
                     });
                     *fetch = FetchState::Running(AbortOnDropHandle::new(worker));
                 }
-                let FetchState::Running(worker) = &mut *fetch else {
-                    unreachable!("fetch worker was installed")
-                };
-                // Await by reference so a requester deadline leaves the worker in the slot.
-                let result = worker.await;
-                let (finished, result) =
-                    result.unwrap_or_else(|error| (Instant::now(), Err(io::Error::other(error))));
-                *fetch = if result.is_ok() {
-                    FetchState::Idle
-                } else {
-                    FetchState::FailedUntil(finished + FETCH_RETRY_DELAY)
-                };
-                result
+                fetch.finish().await
             },
             load,
         )

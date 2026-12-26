@@ -78,6 +78,14 @@ impl VoiceService {
             .map_err(VoiceError::from)
     }
 
+    pub(crate) async fn stt_cache_permissions_reason(&self) -> Option<&'static str> {
+        let engine = Arc::clone(self.stt.as_ref()?);
+        tokio::task::spawn_blocking(move || engine.cache_permissions_reason())
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Start one synthesis request and return its PCM stream.
     pub async fn synthesize_stream(&self, text: &str) -> Result<VoiceSpeechStream, VoiceError> {
         let engine = self.speech.as_ref().ok_or(VoiceError::Unavailable)?;

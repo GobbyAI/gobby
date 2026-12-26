@@ -24,6 +24,8 @@ const STT_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_AUDIO: &str = "No audio data provided";
 const STT_FAILED: &str = "Speech-to-text failed";
 const STT_TIMED_OUT: &str = "Speech-to-text timed out";
+const NATIVE_STT_UNAVAILABLE: &str =
+    "Native speech-to-text is unavailable. Check ffmpeg and Whisper model availability.";
 
 static CLAIMS: [WsClaim; 6] = [
     claim("voice_audio"),
@@ -382,14 +384,13 @@ impl VoiceWs {
         let text = match transcription {
             Ok(Ok(result)) => result.text,
             Ok(Err(VoiceError::Unavailable)) => {
+                let reason = service
+                    .stt_cache_permissions_reason()
+                    .await
+                    .unwrap_or(NATIVE_STT_UNAVAILABLE);
                 return send(
                     connection,
-                    audio_status(
-                        target,
-                        request_id,
-                        "error",
-                        Some(unavailable_reason(None, None)),
-                    ),
+                    audio_status(target, request_id, "error", Some(reason)),
                 )
                 .await;
             }

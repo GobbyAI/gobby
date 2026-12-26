@@ -259,7 +259,15 @@ async fn local_audio(
         ),
     )
     .await
-    .map_err(|_| SttError::Timeout)??;
+    .map_err(|_| SttError::Timeout)?
+    .map_err(|error| {
+        // The local future can finish with an error on the deadline poll.
+        if tokio::time::Instant::now() >= deadline.into() {
+            SttError::Timeout
+        } else {
+            error
+        }
+    })?;
     let segments = output
         .segments
         .into_iter()
