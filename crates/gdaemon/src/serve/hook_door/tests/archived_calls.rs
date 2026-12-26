@@ -378,10 +378,11 @@ fn the_last_write_of_a_close_is_refused_once_the_lease_is_superseded() -> Result
         seat.store(SESSION, &variables).await?;
         seat.new_turn(SESSION).await?;
         seat.queue(FILE, &own_result(seat))?;
-        // The release locks the session's row even when the call holds no edit.
+        // The release locks the session's row even when the call holds no edit. The close's first
+        // read only shares that row, so it passes this lock and the release is the first to wait.
         let held = seat.pool.get().await?;
         held.batch_execute(&format!(
-            "BEGIN; SELECT 1 FROM sessions WHERE id = '{SESSION}' FOR NO KEY UPDATE"
+            "BEGIN; SELECT 1 FROM sessions WHERE id = '{SESSION}' FOR SHARE"
         ))
         .await?;
         // The pool lends two connections, one to the test and one to the close.
