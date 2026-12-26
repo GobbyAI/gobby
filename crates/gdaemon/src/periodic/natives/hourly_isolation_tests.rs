@@ -895,11 +895,14 @@ async fn expiry_continues_after_one_candidate_statement_is_cancelled() -> Result
         .query_one("SELECT pg_backend_pid()", &[])
         .await?
         .get(0);
-    let observer = fixture.pool.get().await?;
+    let (observer, connection) =
+        tokio_postgres::connect(fixture.database.url(), tokio_postgres::NoTls).await?;
+    tokio::pin!(connection);
 
     // A PostgreSQL statement timeout uses the same SQLSTATE as an explicit cancellation.
     // Cancel the fixture's blocked admission query without waiting for a wall-clock timeout.
     // Observe it outside the locking transaction so each poll sees current activity.
+    // Use the fixture login directly because the runtime role cannot signal this test backend.
     let cancel_blocked_query = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if let Some(waiter) = observer
@@ -925,6 +928,10 @@ async fn expiry_continues_after_one_candidate_statement_is_cancelled() -> Result
     let expiry = fixture.run(EXPIRED_WORKTREES);
     tokio::pin!(expiry);
     tokio::select! {
+        result = &mut connection => {
+            result.context("observe candidate admission")?;
+            anyhow::bail!("candidate observer disconnected before cancellation");
+        }
         result = &mut expiry => {
             result?;
             anyhow::bail!("expiry finished before reaching the blocked checkout");
