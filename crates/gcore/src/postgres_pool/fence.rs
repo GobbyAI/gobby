@@ -64,6 +64,11 @@ pub struct FenceCapture {
 }
 
 impl FenceCapture {
+    /// Returns the fence for this capture while it is the pool's current armed binding.
+    pub fn write_fence_for(&self, _pool: &Pool) -> Result<WriteFence, TransactionError> {
+        Err(TransactionError::Unfenced)
+    }
+
     /// Pin this pool's captured binding through one synchronous external effect.
     /// The caller must already hold the deployment fence. Keep the effect short and
     /// independent of the pool, since revocation and rebinding wait for it to finish.
@@ -274,3 +279,76 @@ impl Pool {
 #[cfg(test)]
 #[path = "fence_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod write_fence_for_tests {
+    use super::*;
+    use crate::postgres_pool::PoolSettings;
+    use std::time::Duration;
+
+    fn pool() -> Pool {
+        Pool::build(
+            "postgresql://fixture@127.0.0.1:1/fixture",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-capture-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("build lazy fixture pool")
+    }
+
+    #[test]
+    fn returns_the_current_armed_fence() {
+        let fence = WriteFence::new("deployment", 1);
+        let pool = pool().with_fence(fence.clone());
+        assert_eq!(pool.capture_fence().write_fence_for(&pool).unwrap(), fence);
+    }
+
+    #[test]
+    fn refuses_a_foreign_pool_with_the_same_fence() {
+        let fence = WriteFence::new("deployment", 1);
+        let original = pool().with_fence(fence.clone());
+        let foreign = pool().with_fence(fence);
+        assert!(matches!(
+            original.capture_fence().write_fence_for(&foreign),
+            Err(TransactionError::Unfenced)
+        ));
+    }
+
+    #[test]
+    fn refuses_a_dormant_capture_after_arming() {
+        let pool = pool();
+        let capture = pool.capture_fence();
+        pool.rebind_fence(WriteFence::new("deployment", 1));
+        assert!(matches!(
+            capture.write_fence_for(&pool),
+            Err(TransactionError::Unfenced)
+        ));
+    }
+
+    #[test]
+    fn refuses_a_revoked_binding() {
+        let pool = pool().with_fence(WriteFence::new("deployment", 1));
+        let capture = pool.capture_fence();
+        pool.revoke_fence();
+        assert!(matches!(
+            capture.write_fence_for(&pool),
+            Err(TransactionError::Stale(_))
+        ));
+        assert!(capture.refused());
+    }
+
+    #[test]
+    fn refuses_an_old_binding_with_identical_fence_values() {
+        let fence = WriteFence::new("deployment", 1);
+        let pool = pool().with_fence(fence.clone());
+        let capture = pool.capture_fence();
+        pool.rebind_fence(fence);
+        assert!(matches!(
+            capture.write_fence_for(&pool),
+            Err(TransactionError::Stale(_))
+        ));
+        assert!(capture.refused());
+    }
+}
