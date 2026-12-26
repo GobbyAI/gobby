@@ -279,6 +279,7 @@ fn recorded_start(hub: &Hub, fixture: &ReviewFixture, case: &Value, args: &Value
             "UPDATE plan_review_evidence
              SET finalized_at = now(), approved_at = now(),
                  round_result = '{\"verdict\": \"approved\", \"findings\": []}'::jsonb,
+                 approval_result = '{\"verdict\": \"approved\", \"findings\": []}'::jsonb,
                  lesson_mint_status = 'pending'
              WHERE evidence_id = $1::text::uuid",
             &[&evidence],
