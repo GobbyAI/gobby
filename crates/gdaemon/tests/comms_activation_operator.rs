@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+mod agent_menu;
 mod answer_mailbox;
 mod native_actions;
 mod recorded_sends;
@@ -1165,6 +1166,7 @@ struct TelegramRequests {
     updates: VecDeque<Value>,
     rate_limit_next_send: bool,
     refuse_sends: bool,
+    refuse_edits: bool,
 }
 
 struct TelegramLoopback {
@@ -1235,7 +1237,10 @@ async fn telegram_request(
             )
                 .into_response();
         }
-        "sendMessage" if requests.refuse_sends => {
+        "sendMessage" | "editMessageText"
+            if (name == "sendMessage" && requests.refuse_sends)
+                || (name == "editMessageText" && requests.refuse_edits) =>
+        {
             return (
                 axum::http::StatusCode::BAD_REQUEST,
                 axum::Json(json!({"ok": false, "description": "synthetic refusal"})),

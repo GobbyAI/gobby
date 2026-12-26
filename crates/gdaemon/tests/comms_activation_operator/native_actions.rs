@@ -57,16 +57,16 @@ impl WakeDispatcher for Wakes {
     }
 }
 
-struct Native {
-    rig: Rig,
-    loopback: TelegramLoopback,
+pub(super) struct Native {
+    pub(super) rig: Rig,
+    pub(super) loopback: TelegramLoopback,
     wakes: Arc<Wakes>,
-    project: Uuid,
+    pub(super) project: Uuid,
     identity: Uuid,
 }
 
 impl Native {
-    async fn new() -> Result<Self> {
+    pub(super) async fn new() -> Result<Self> {
         let loopback = TelegramLoopback::new().await?;
         let root = loopback.root.clone();
         let wakes = Arc::new(Wakes::default());
@@ -92,7 +92,7 @@ impl Native {
         })
     }
 
-    async fn seat(&self, status: &str) -> Result<Uuid> {
+    pub(super) async fn seat(&self, status: &str) -> Result<Uuid> {
         self.rig.session(self.project, status, "codex", None).await
     }
 
@@ -124,12 +124,12 @@ impl Native {
     }
 
     /// An enrolled operator channel whose saved target is `holder`.
-    async fn saved_channel(&self, name: &str, holder: Uuid) -> Result<ChannelConfig> {
+    pub(super) async fn saved_channel(&self, name: &str, holder: Uuid) -> Result<ChannelConfig> {
         self.saved_targets(name, json!({CONVERSATION: holder}))
             .await
     }
 
-    async fn saved_targets(&self, name: &str, targets: Value) -> Result<ChannelConfig> {
+    pub(super) async fn saved_targets(&self, name: &str, targets: Value) -> Result<ChannelConfig> {
         let mut channel = telegram_channel(name, self.project);
         channel
             .config_json
@@ -184,7 +184,7 @@ impl Native {
         Ok(id)
     }
 
-    async fn start(&self, channel: &ChannelConfig) -> Result<()> {
+    pub(super) async fn start(&self, channel: &ChannelConfig) -> Result<()> {
         self.rig
             .activation
             .operator_io()
@@ -223,12 +223,12 @@ impl Native {
         });
     }
 
-    async fn target(&self, channel: &ChannelConfig) -> Result<Value> {
+    pub(super) async fn target(&self, channel: &ChannelConfig) -> Result<Value> {
         Ok(self.rig.config(channel).await?["telegram_agent_targets"][CONVERSATION].clone())
     }
 
     /// Mailbox rows as (id, sender, recipient, content, operator mark), oldest first.
-    async fn mailbox(&self) -> Result<Vec<(Uuid, Uuid, Uuid, String, bool)>> {
+    pub(super) async fn mailbox(&self) -> Result<Vec<(Uuid, Uuid, Uuid, String, bool)>> {
         Ok(self
             .rig
             .pool
