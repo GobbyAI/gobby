@@ -32,6 +32,13 @@ command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py
 filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(claude_initialize) | binary(cli_isolation) | binary(codex_images) | binary(cli_reasoning))'
 setup = 'gai-fake-child'
 
+[scripts.setup.gchat-fake-child]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-chat", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-chat) & (test(hosts::agy::tests::) | test(hosts::droid::tests::))'
+setup = 'gchat-fake-child'
+
 # The isolation tests read a synthetic home (a fresh owner-only directory), a sentinel agent
 # token, a sentinel endpoint credential and a sentinel inherited provider credential from their
 # environment, since the crate forbids unsafe and so cannot set its own.

@@ -26,6 +26,7 @@ pub mod protocol_text;
 pub mod acp;
 pub mod activation;
 pub mod agent_build;
+pub mod agy_tools;
 pub mod ai_context;
 pub mod ai_types;
 pub mod casefold;
