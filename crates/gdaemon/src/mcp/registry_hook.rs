@@ -247,6 +247,9 @@ fn production_families_with_broker(
     families.push(Box::new(crate::plans_registry::PlansTools(Arc::clone(
         &deps.pool,
     ))));
+    families.push(Box::new(crate::feedback_tools::FeedbackTools::new(
+        gobby_obs::feedback::FeedbackReviewService::new(Arc::clone(&deps.pool), Default::default()),
+    )));
     families
 }
 

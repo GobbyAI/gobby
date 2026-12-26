@@ -499,6 +499,10 @@ mod obs_observations;
 
 #[path = "obs_feedback.rs"]
 mod obs_feedback;
+#[path = "obs_feedback_routes.rs"]
+mod obs_feedback_routes;
+#[path = "obs_feedback_tools.rs"]
+mod obs_feedback_tools;
 
 #[path = "obs_periodic.rs"]
 mod obs_periodic;

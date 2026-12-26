@@ -11231,3 +11231,29 @@ own directory (#27267, `990ff6e1`). Before activating AGY, verify where AGY
 `antigravity-cli/brain/<conversation>/`. If real AGY uses that location, admit
 only Markdown belonging to the chat's own conversation and test both admission
 and refusal.
+
+### #27418 Feedback route admission
+
+Coordinator rulings `c1c48276-ee7a-4713-ac6b-d0058cae95e8` and
+`0f98361c-8a84-4eeb-a4bb-e1187062a8a0` tighten the Python feedback read contract
+for confined browsers. The Feedback tab's status and run list use the project's
+backlog and runs whose entire frozen batch still resolves to that project. The
+status omits the global schedule. Detail and pages use the same whole-batch
+check. A mixed, foreign, or historically unowned batch answers like an unknown
+run. The confined status, list, and detail projections return a null
+`digest_md` because the daily digest can contain prior runs from other projects.
+Review initiation, entries, and the global latest run require operator scope.
+
+Operator browser and CLI requests retain the recorded response shapes. The MCP
+reviewer receives its assigned run through a verified, live reviewer identity.
+An identical replay returns the persisted submission result under the review
+row lock. Shared locks on the reviewer, session, and checkout refuse a concurrent
+writer before effects. The report follows the assigned checkout and frozen
+destination.
+
+The feedback HTTP family and the three MCP tools default to Proxy. The native
+POST has no live reviewer binding. Before activation, publish the assignment
+before the reviewer can call the tools and prove local revocation blocks writes
+while checkpoint and failure cleanup wait for the review row. Carry forward
+#27417's project and directory admission, input bounds, platform support, and
+report recovery conditions.
