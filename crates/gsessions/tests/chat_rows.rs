@@ -19,10 +19,19 @@ const LIMIT: Duration = Duration::from_secs(10);
 const KEY: &str = "Read";
 
 #[test]
-fn turn_row_accepts_the_current_provider_during_idle_and_handoff() -> Result<()> {
+fn turn_row_accepts_every_live_owner_status_for_the_current_provider() -> Result<()> {
     with_session("active", async |pool| {
         as_chat(&pool).await?;
-        for status in ["active", "idle", "awaiting_handoff"] {
+        for status in [
+            "active",
+            "paused",
+            "waiting",
+            "idle",
+            "interrupted",
+            "awaiting_input",
+            "awaiting_approval",
+            "awaiting_handoff",
+        ] {
             pool.transaction(None, async |tx| {
                 tx.execute(
                     "UPDATE sessions SET status = $2 WHERE id = $1",
@@ -37,7 +46,9 @@ fn turn_row_accepts_the_current_provider_during_idle_and_handoff() -> Result<()>
                     lock_turn_row(tx, SESSION, PROJECT, "codex").await
                 })
                 .await?
-                .expect("the current web chat row permits this turn write");
+                .unwrap_or_else(|| {
+                    panic!("current web chat row with {status} must permit a turn write")
+                });
             assert_eq!(row.id, SESSION);
             assert_eq!(row.status.as_deref(), Some(status));
         }
