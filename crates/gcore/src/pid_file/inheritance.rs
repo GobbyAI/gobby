@@ -169,10 +169,9 @@ mod unix {
         // SAFETY: fcntl just proved the descriptor open, and ManuallyDrop never closes it.
         let inherited = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
         let held = inherited.metadata().map_err(|_| InvalidProof)?;
-        if !held.file_type().is_file()
-            || held.mode() & 0o077 != 0
-            || held.uid() != nix::unistd::geteuid().as_raw()
-        {
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        let effective_uid = unsafe { libc::geteuid() };
+        if !held.file_type().is_file() || held.mode() & 0o077 != 0 || held.uid() != effective_uid {
             return Err(InvalidProof);
         }
 
