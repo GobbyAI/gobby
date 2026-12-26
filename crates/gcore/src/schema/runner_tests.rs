@@ -51,6 +51,104 @@ static COPY_THEN_DESTRUCTIVE: &[EmbeddedMigration] = &[COPY_THEN_FENCE, DESTRUCT
 
 pub(super) static DATABASE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn code_index_write_fence_survives_upgrade_and_role_reuse() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_upgrading, mut upgrade)) = scratch_database()? else {
+        return Ok(());
+    };
+    let next = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 516)
+        .expect("embedded code-index fence migration");
+    let mut old_runner =
+        SchemaRunner::with_migrations_for_test(&mut upgrade, "public", &MIGRATIONS[..next])?;
+    old_runner.apply()?;
+    assert_eq!(old_runner.current_version()?, 515);
+    let runtime_default_grant: bool = upgrade
+        .query_one(
+            "SELECT EXISTS (
+            SELECT FROM pg_catalog.pg_default_acl AS defaults
+            CROSS JOIN LATERAL pg_catalog.aclexplode(defaults.defaclacl) AS acl
+            WHERE defaults.defaclrole = current_user::regrole
+              AND defaults.defaclnamespace = 'public'::regnamespace
+              AND defaults.defaclobjtype = 'f'
+              AND acl.grantee = 'gobby_daemon_runtime'::regrole
+              AND acl.privilege_type = 'EXECUTE'
+        )",
+            &[],
+        )?
+        .get(0);
+    assert!(runtime_default_grant);
+
+    let report = SchemaRunner::new(&mut upgrade, "public")?.apply()?;
+    assert!(!report.baseline_applied);
+    assert_eq!(report.migrations_applied, MIGRATIONS.len() - next);
+
+    let Some((_other, mut fresh)) = scratch_database()? else {
+        anyhow::bail!("isolated hub became unavailable");
+    };
+    let report = SchemaRunner::new(&mut fresh, "public")?.apply()?;
+    assert!(report.baseline_applied);
+    let execute_and_owner = "SELECT
+        pg_catalog.has_function_privilege('gobby_daemon_runtime', p.oid, 'EXECUTE'),
+        pg_catalog.has_function_privilege('gobby_gcode_capability', p.oid, 'EXECUTE'),
+        p.proowner
+        FROM pg_catalog.pg_proc AS p
+        WHERE p.oid = 'public.gobby_admit_code_index_write(text,bigint)'::regprocedure";
+    let upgraded = upgrade.query_one(execute_and_owner, &[])?;
+    let reused = fresh.query_one(execute_and_owner, &[])?;
+    for row in [&upgraded, &reused] {
+        assert!(!row.get::<_, bool>(0));
+        assert!(row.get::<_, bool>(1));
+    }
+    assert_eq!(upgraded.get::<_, u32>(2), reused.get::<_, u32>(2));
+    Ok(())
+}
+
+#[test]
+fn code_index_write_fence_refuses_an_existing_owner_with_the_wrong_shape() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    SchemaRunner::new(&mut client, "public")?.apply()?;
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.filename.ends_with("_scoped_code_index_write_fence.sql"))
+        .expect("embedded code-index fence migration");
+    let remove_function = "DROP FUNCTION public.gobby_admit_code_index_write(text, bigint)";
+
+    let mut control = client.transaction()?;
+    control.batch_execute(remove_function)?;
+    control.batch_execute(migration.sql)?;
+    control.rollback()?;
+
+    for tamper in [
+        "ALTER ROLE gobby_code_fence_reader LOGIN",
+        "GRANT gobby_code_fence_reader TO gobby_daemon_runtime",
+        "GRANT pg_read_all_settings TO gobby_code_fence_reader",
+    ] {
+        let mut tx = client.transaction()?;
+        tx.batch_execute(remove_function)?;
+        tx.batch_execute(tamper)?;
+        let error = tx
+            .batch_execute(migration.sql)
+            .expect_err("a tampered fence owner must be refused");
+        assert_eq!(
+            error.as_db_error().map(postgres::error::DbError::message),
+            Some("gobby_code_fence_reader exists with an unexpected role shape"),
+            "case: {tamper}",
+        );
+        tx.rollback()?;
+    }
+    Ok(())
+}
+
 fn native_only_terminals_fixture() -> anyhow::Result<Option<(ScratchDatabase, Client)>> {
     let Some((database, mut client)) = scratch_database()? else {
         return Ok(None);
