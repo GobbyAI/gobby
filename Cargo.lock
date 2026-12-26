@@ -3648,6 +3648,7 @@ dependencies = [
  "gobby-ai",
  "gobby-core",
  "gobby-tasks",
+ "libc",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
