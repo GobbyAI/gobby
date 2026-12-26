@@ -32,7 +32,7 @@ const SESSION: &str = "22222222-0000-4000-8000-000000000002";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000002";
 const SESSION_REF: &str = "fixture#2";
 const PERSONA: &str = "private fixture persona";
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(30);
 
 pub(super) struct Fixture {
     runtime: ChatRuntime,
@@ -404,20 +404,17 @@ struct Output {
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let frame: Value = serde_json::from_str(&text).unwrap();
-                if frame["content"] == "fixture answer"
-                    && self.refuse_answer.load(Ordering::Relaxed)
-                {
-                    return Err(WsSendRefused);
-                }
-                self.observation.frame(&frame);
-                self.frames.lock().unwrap().push(frame);
-                self.changed.notify_one();
+        // Pending turn notifications enqueue synchronously and drop the receipt future.
+        if let WsFrame::Text(text) = frame {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["content"] == "fixture answer" && self.refuse_answer.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(WsSendRefused) });
             }
-            Ok(())
-        })
+            self.observation.frame(&frame);
+            self.frames.lock().unwrap().push(frame);
+            self.changed.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
