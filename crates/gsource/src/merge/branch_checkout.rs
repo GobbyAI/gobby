@@ -260,7 +260,11 @@ fn conflict_detail(output: &GitOutput, branch: &str) -> String {
     const DETAIL_LIMIT: usize = 3072;
     for bytes in [&output.stderr, &output.stdout] {
         let detail = String::from_utf8_lossy(&bytes[..bytes.len().min(DETAIL_LIMIT)]);
-        let detail = detail[..detail.floor_char_boundary(DETAIL_LIMIT)].trim();
+        let mut end = detail.len().min(DETAIL_LIMIT);
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        let detail = detail[..end].trim();
         if !detail.is_empty() {
             return detail.to_owned();
         }
