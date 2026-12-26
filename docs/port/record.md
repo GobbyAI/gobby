@@ -8715,6 +8715,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
   - Before switching `/api/health` or `/api/admin/status` to Native, move hook stamp filesystem I/O off the request path. Bound the observation by file type, size, and time. Keep the fixed read-error diagnostic and cover oversized or unsuitable stamps in validation. Coordinator `ac372e4f` and static review `76945de6`.
   - Before #26036 binds `GtermHealthPort`, show that `last_error`, `host_mismatch`, and `failure_reason` contain only text Python exposes today. Verify that a path marker and a credential marker in the underlying error stay out of the public response. Security review `a2d68d20`.
 
+- **Dormant feedback review (#27417, ruling `4625cced`).** Native filing preserves a validated whole-number priority from 1 through 4, including JSON `3.0`. Python files the decimal form at priority 2. Activation requires authenticated project-scoped admission for reads and writes, findings and summary byte limits, and theme and title length limits before similarity matching. Report publication requires directory identity through publication with concurrent moves constrained, durable identity by run, destination and rendered digest, a generation comparison before replacement, and a recovery witness for successful rename followed by commit failure or process death. Publication activates only on platforms with supported confinement.
+
 <!-- gport:end found:OBS -->
 
 ### PROJ-2
