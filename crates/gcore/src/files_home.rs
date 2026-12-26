@@ -683,6 +683,17 @@ impl FilesHome {
             Err(FilesHomeError::Unsupported)
         }
     }
+
+    /// Removes a reserved directory from an owner-controlled root that permits reads by
+    /// other users. The root and its ancestors still pass ownership and write-mode checks.
+    #[cfg(unix)]
+    pub fn remove_owned_child_tree(
+        root: &Path,
+        rel: &RelPath,
+        expected: Identity,
+    ) -> Result<Unlinked, FilesHomeError> {
+        Self::hold_with(root, true, true, Hooks::default())?.remove_tree_if(rel, expected)
+    }
 }
 
 /// Streams `src` into `file` in chunks, refusing past `limit` bytes or once `cancel` is set, then
