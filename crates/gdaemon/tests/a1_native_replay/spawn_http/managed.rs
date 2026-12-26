@@ -12,12 +12,14 @@ async fn seed_managed(run: &RunContext<'_>) -> Result<(Value, Seeded), String> {
             AGENT,
             json!({"name": AGENT, "surfaces": ["spawn"], "provider": "claude",
                    "model": "synthetic-model", "reasoning_effort": "medium",
-                   "prompts": {"agent": "Synthetic managed preamble."}}),
+                   "prompts": {"agent": "Synthetic managed preamble."},
+                   "workflows": {"rule_selectors": {}}}),
         ),
         (
             PERSONA,
             json!({"name": PERSONA, "surfaces": ["persona"],
-                   "prompts": {"persona": "Synthetic persona prompt."}}),
+                   "prompts": {"persona": "Synthetic persona prompt."},
+                   "workflows": {"rule_selectors": {}}}),
         ),
     ] {
         run.db

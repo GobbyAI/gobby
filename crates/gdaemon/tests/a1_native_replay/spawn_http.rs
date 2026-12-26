@@ -135,7 +135,8 @@ async fn spawn_door_with_host(
 }
 
 async fn seed_definition(db: &Client) -> Result<(), String> {
-    let definition = json!({"name": "default", "prompts": {"agent": "Synthetic seat."}});
+    let definition = json!({"name": "default", "prompts": {"agent": "Synthetic seat."},
+                            "workflows": {"rule_selectors": {}}});
     db.execute(
         "INSERT INTO agent_definitions (id, name, definition_json) \
          VALUES (gen_random_uuid(), 'default', $1::text::jsonb)",
