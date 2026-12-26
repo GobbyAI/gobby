@@ -103,6 +103,9 @@ mod attachment_owner_relay;
 #[path = "auth_family.rs"]
 mod auth_family;
 
+#[path = "bootstrap_mode.rs"]
+mod bootstrap_mode;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
@@ -487,6 +490,36 @@ mod obs_periodic;
 
 #[path = "obs_status.rs"]
 mod obs_status;
+
+#[path = "oneshot_admission.rs"]
+mod oneshot_admission;
+
+#[path = "oneshot_contract.rs"]
+mod oneshot_contract;
+
+#[path = "oneshot_datastores.rs"]
+mod oneshot_datastores;
+
+#[path = "oneshot_handoff_guard.rs"]
+mod oneshot_handoff_guard;
+
+#[path = "oneshot_hub_backup.rs"]
+mod oneshot_hub_backup;
+
+#[path = "oneshot_pack.rs"]
+mod oneshot_pack;
+
+#[path = "oneshot_postgres_admin.rs"]
+mod oneshot_postgres_admin;
+
+#[path = "oneshot_postgres_backup.rs"]
+mod oneshot_postgres_backup;
+
+#[path = "oneshot_start_proof.rs"]
+mod oneshot_start_proof;
+
+#[path = "oneshot_status_read.rs"]
+mod oneshot_status_read;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
