@@ -83,18 +83,21 @@ fn fixture_now() -> SystemTime {
 
 /// The recorded valid token for [`SERVICE_ROOT`].
 fn valid_token() -> String {
+    verifier_token("valid")
+}
+
+fn verifier_token(name: &str) -> String {
     let fixture = verifier_fixture();
     let case = fixture["cases"]
         .as_array()
-        .and_then(|cases| cases.iter().find(|case| case["name"] == "valid"))
-        .expect("the valid fixture case")
-        .clone();
+        .and_then(|cases| cases.iter().find(|case| case["name"] == name))
+        .expect("the named verifier fixture case");
     format!(
         "{}{}.{}.{}",
-        text(&case, "scheme"),
-        URL_SAFE_NO_PAD.encode(text(&case, "header")),
-        URL_SAFE_NO_PAD.encode(text(&case, "claims")),
-        text(&case, "signature"),
+        text(case, "scheme"),
+        URL_SAFE_NO_PAD.encode(text(case, "header")),
+        URL_SAFE_NO_PAD.encode(text(case, "claims")),
+        text(case, "signature"),
     )
 }
 
@@ -247,6 +250,13 @@ struct Teams {
 
 impl Teams {
     async fn compose() -> Result<Self> {
+        Self::compose_with_connector(|_| json_reply(StatusCode::OK, json!({"id": "fixture-reply"})))
+            .await
+    }
+
+    async fn compose_with_connector(
+        reply: impl Fn(&Hit) -> Response + Send + Sync + 'static,
+    ) -> Result<Self> {
         let (oauth, oauth_address) = Fake::start(|_| {
             json_reply(
                 StatusCode::OK,
@@ -258,8 +268,7 @@ impl Teams {
             )
         })
         .await?;
-        let (connector, connector_address) =
-            Fake::start(|_| json_reply(StatusCode::OK, json!({"id": "fixture-reply"}))).await?;
+        let (connector, connector_address) = Fake::start(reply).await?;
         let rig = Rig::compose(RigOptions {
             endpoints: LoopbackEndpoints {
                 teams: Some(TeamsLoopback {
@@ -329,6 +338,62 @@ impl Teams {
 }
 
 type Answer = (StatusCode, Value);
+
+#[tokio::test]
+async fn teams_429_reaches_only_its_channel_limiter() -> Result<()> {
+    use super::rate_limits::{assert_hold, replies};
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peer_calls = Arc::clone(&calls);
+    let teams = Teams::compose_with_connector(move |_| {
+        replies(&peer_calls, json!({"id": "fixture-reply"}), false)
+    })
+    .await?;
+    teams
+        .rig
+        .seed_secret("RATE_LIMIT_TEAMS_OTHER_APP", "x")
+        .await?;
+    let password = format!("$secret:{PASSWORD_SECRET}");
+    let limited = teams
+        .channel("limited", &format!("$secret:{APP_SECRET}"), &password)
+        .await?;
+    let unaffected = teams
+        .channel(
+            "unaffected",
+            "$secret:RATE_LIMIT_TEAMS_OTHER_APP",
+            &password,
+        )
+        .await?;
+    let (_keys, keys_address) = Fake::start(|_| json_reply(StatusCode::OK, key_set())).await?;
+    let router = teams.router_over(keys_address)?;
+    let token = verifier_token("audience in a list");
+    let runtime = teams.rig.activation.runtime();
+    for row in [&limited, &unaffected] {
+        runtime
+            .activate(row)
+            .await
+            .expect("fixture Teams channel activates");
+        let answer = post(
+            &router,
+            &row.name,
+            Some(&token),
+            Body::from(activity(&row.name, SERVICE_ROOT)),
+        )
+        .await?;
+        assert!(
+            stored_one(&answer),
+            "verified Teams activity installed its route"
+        );
+    }
+    assert_hold(
+        &teams.rig,
+        &calls,
+        &limited.name,
+        &unaffected.name,
+        CONVERSATION,
+    )
+    .await
+}
 
 async fn post(router: &Router, name: &str, token: Option<&str>, body: Body) -> Result<Answer> {
     let mut request = axum::http::Request::post(format!("/api/comms/webhooks/{name}")).header(

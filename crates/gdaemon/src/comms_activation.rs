@@ -76,6 +76,7 @@ impl PreparedComms {
 
 /// The daemon's composed native communications owner.
 pub struct CommsActivation {
+    sender: NativeSend,
     inbound: PreparedComms,
     runtime: Arc<ChannelRuntime>,
     store: Arc<HubInboundStore>,
@@ -162,12 +163,13 @@ impl CommsActivation {
             .or(decision_locks)
             .unwrap_or_default();
         let threads = Arc::new(Mutex::new(ThreadMap::new(MAX_THREADS)));
+        let limiter = Arc::new(gobby_comms::rate_limiter::TokenBucketRateLimiter::default());
         let sender = NativeSend::new(NativeSendParts {
             pool: Arc::clone(&inputs.pool),
             machine_id: inputs.machine_id,
             channels: view.clone(),
             config: config.clone(),
-            limiter: Arc::default(),
+            limiter: Arc::clone(&limiter),
             threads: Arc::clone(&threads),
             events: Arc::new(NoEvents),
         });
@@ -180,8 +182,14 @@ impl CommsActivation {
             context,
             locks,
         ));
-        let (operator, transcriber) =
-            NativeOperator::new(&inputs, view.clone(), sender, operator, files_home, &config);
+        let (operator, transcriber) = NativeOperator::new(
+            &inputs,
+            view.clone(),
+            sender.clone(),
+            operator,
+            files_home,
+            &config,
+        );
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
@@ -205,7 +213,7 @@ impl CommsActivation {
             DEFAULT_POLL_INTERVAL,
             policy,
         ));
-        let runtime = Arc::new(ChannelRuntime::new(
+        let runtime = Arc::new(ChannelRuntime::new_with_limiter(
             inputs.pool,
             Arc::new(StoreAdapterFactory {
                 adapters: inputs.adapters,
@@ -216,9 +224,11 @@ impl CommsActivation {
             Arc::new(PreparedSecrets::default()),
             policy,
             polling,
+            limiter,
         ));
         view.bind(&runtime)?;
         Ok(Some(Self {
+            sender,
             inbound,
             runtime,
             store,
@@ -278,6 +288,11 @@ impl CommsActivation {
     /// The single active-channel registry and lifecycle owner for the daemon's composed sink.
     pub fn runtime(&self) -> &ChannelRuntime {
         &self.runtime
+    }
+
+    /// Returns the native sender composed with this channel runtime.
+    pub fn sender(&self) -> &NativeSend {
+        &self.sender
     }
 
     /// The provider webhook router, unmounted: `providers` must be this activation's factory.
