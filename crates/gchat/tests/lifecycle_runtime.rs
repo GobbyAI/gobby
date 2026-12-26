@@ -49,14 +49,24 @@ enum Step {
     Acknowledged(Uuid),
 }
 
-type Log = Arc<Mutex<Vec<Step>>>;
+type Log = Arc<LogState>;
+
+#[derive(Default)]
+struct LogState {
+    steps: Mutex<Vec<Step>>,
+    stopped: Notify,
+}
 
 fn push(log: &Log, step: Step) {
-    log.lock().expect("log").push(step);
+    let stopped = matches!(step, Step::Lifecycle(LifecycleEvent::Stop, _));
+    log.steps.lock().expect("log").push(step);
+    if stopped {
+        log.stopped.notify_one();
+    }
 }
 
 fn steps(log: &Log) -> Vec<Step> {
-    log.lock().expect("log").clone()
+    log.steps.lock().expect("log").clone()
 }
 
 /// The lifecycle evaluations in `log`, in order.
@@ -464,12 +474,8 @@ async fn a_completed_turn_evaluates_stop_completed_after_done() {
 
     fixture.finished_turn(SHARED, "turn").await;
     let stop = Step::Lifecycle(LifecycleEvent::Stop, id(SESSION));
-    let evaluated = tokio::time::timeout(Duration::from_secs(2), async {
-        while !steps(&fixture.log).contains(&stop) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    let evaluated =
+        tokio::time::timeout(Duration::from_secs(2), fixture.log.stopped.notified()).await;
 
     let all = steps(&fixture.log);
     assert!(evaluated.is_ok(), "Stop was never evaluated: {all:?}");

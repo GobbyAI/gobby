@@ -81,6 +81,7 @@ enum Event {
 struct FakeHost {
     events: Mutex<Vec<Event>>,
     started: Notify,
+    ended: Notify,
     live_model: Option<String>,
 }
 
@@ -166,6 +167,7 @@ impl TurnHost for FakeHost {
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             self.push(Event::Ended(target.clone(), reason));
+            self.ended.notify_one();
             Ok(())
         })
     }
@@ -465,18 +467,9 @@ async fn dropping_the_caller_future_stops_its_turn() {
         }
         () = started(&host) => {}
     }
-    tokio::time::timeout(WAIT, async {
-        while !host
-            .events
-            .lock()
-            .expect("events")
-            .contains(&Event::Ended(target(SHARED), TurnEnd::Stop))
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("dropped turn ended");
+    tokio::time::timeout(WAIT, host.ended.notified())
+        .await
+        .expect("dropped turn ended");
     assert_eq!(
         host.events(),
         [
@@ -511,8 +504,8 @@ async fn dropping_a_superseded_caller_future_leaves_its_successor_running() {
     )
     .await;
     started(&host).await;
+    // The successor starts after the runtime joins the superseded turn.
     drop(old);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         host.events(),
         [
