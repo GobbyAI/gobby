@@ -116,6 +116,7 @@ struct SnapshotClient<'a> {
     api_key: Option<&'a str>,
     limit: u64,
     json_limit: usize,
+    request_timeout: Duration,
     cancel: &'a CancelSignal,
 }
 
@@ -197,7 +198,8 @@ impl<'a> SnapshotClient<'a> {
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(options.request_timeout)
+            .connect_timeout(options.request_timeout)
+            .read_timeout(options.request_timeout)
             .default_headers(headers)
             .build()
             .map_err(|_| io::Error::other("could not initialize Qdrant client"))?;
@@ -207,6 +209,7 @@ impl<'a> SnapshotClient<'a> {
             api_key,
             limit: options.max_snapshot_bytes,
             json_limit: options.max_json_bytes,
+            request_timeout: options.request_timeout,
             cancel,
         })
     }
@@ -354,7 +357,9 @@ impl<'a> SnapshotClient<'a> {
         output: std::fs::File,
     ) -> io::Result<(String, u64)> {
         check_cancel(self.cancel)?;
-        let mut response = response(self.request(Method::GET, endpoint)?).await?;
+        let download = response(self.request(Method::GET, endpoint)?).await;
+        check_cancel(self.cancel)?;
+        let mut response = download?;
         if response
             .content_length()
             .is_some_and(|bytes| bytes > self.limit)
@@ -364,8 +369,13 @@ impl<'a> SnapshotClient<'a> {
         let mut output = tokio::fs::File::from_std(output);
         let mut size_bytes = 0u64;
         let mut digest = Sha256::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        loop {
             check_cancel(self.cancel)?;
+            let chunk = response.chunk().await;
+            check_cancel(self.cancel)?;
+            let Some(chunk) = chunk.map_err(transport_error)? else {
+                break;
+            };
             size_bytes = size_bytes.saturating_add(chunk.len() as u64);
             if size_bytes > self.limit {
                 return Err(invalid("Qdrant snapshot exceeded its byte limit"));
@@ -386,7 +396,7 @@ impl<'a> SnapshotClient<'a> {
     ) -> io::Result<T> {
         let limit = self.json_limit;
         let exceeded = || invalid(format!("Qdrant JSON exceeded its {limit} byte limit"));
-        let mut response = response(request).await?;
+        let mut response = response(request.timeout(self.request_timeout)).await?;
         if response
             .content_length()
             .is_some_and(|bytes| bytes > limit as u64)
