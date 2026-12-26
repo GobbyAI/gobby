@@ -433,12 +433,7 @@ fn spawn_agent_does_not_redispatch_or_compensate_a_remote_launch_in_doubt() -> R
                     "terminal_id": terminal
                 })
             );
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while io.node.load(Ordering::SeqCst) == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await?;
+            assert_eq!(io.node.load(Ordering::SeqCst), 1);
             assert_eq!(call(registry, PARENT, args).await?["success"], false);
             let row = pool
                 .get()
@@ -544,19 +539,19 @@ async fn wait_for_status(pool: &Pool, run: Uuid, status: &str) -> Result<()> {
     .await?
 }
 
-fn fixture(
+fn fixture<T>(
     io: FakeIo,
-    test: impl AsyncFnOnce(&Pool, &ToolRegistry, &FakeIo) -> Result<()>,
-) -> Result<()> {
+    test: impl AsyncFnOnce(&Pool, &ToolRegistry, &FakeIo) -> Result<T>,
+) -> Result<T> {
     fixture_with_binding(io, async |pool, registry, io, _, _| {
         test(pool, registry, io).await
     })
 }
 
-fn fixture_with_binding(
+fn fixture_with_binding<T>(
     io: FakeIo,
-    test: impl AsyncFnOnce(&Arc<Pool>, &ToolRegistry, &FakeIo, &TestSpawnBinding, &str) -> Result<()>,
-) -> Result<()> {
+    test: impl AsyncFnOnce(&Arc<Pool>, &ToolRegistry, &FakeIo, &TestSpawnBinding, &str) -> Result<T>,
+) -> Result<T> {
     let url = database_url_for_tests().expect("isolated hub URL");
     let guard =
         check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None).expect("isolated hub");

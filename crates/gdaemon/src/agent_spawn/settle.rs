@@ -53,6 +53,11 @@ pub(super) async fn started(
     {
         return Ok(false);
     }
+    if let Some(recovered) = recovered_terminal
+        && !lock_recovered_terminal(tx, attempt, recovered, Some(repository::State::Live)).await?
+    {
+        return Ok(false);
+    }
     let pid = pid.and_then(|value| i32::try_from(value).ok());
     if tx
         .execute(
@@ -68,17 +73,6 @@ pub(super) async fn started(
         != 1
     {
         return Ok(false);
-    }
-    if let Some(recovered) = recovered_terminal {
-        let current = repository::get_for_update(tx, recovered.terminal_id).await?;
-        anyhow::ensure!(
-            current.is_some_and(|row| row.state == repository::State::Live
-                && row.agent_run_id == Some(run)
-                && row.session_id == Some(child)
-                && row.machine_id == id.machine_id
-                && row.attempt_generation == recovered.attempt_generation),
-            "recovered launch no longer has the observed live terminal"
-        );
     }
     if let Some(placement) = attempt.placement {
         let terminal = repository::get(tx, placement.terminal_id)
@@ -153,6 +147,7 @@ pub(super) async fn failed(
     status: &'static str,
     error: &str,
     retire_grant: bool,
+    recovered_terminal: Option<&TerminalIncarnation>,
 ) -> anyhow::Result<bool> {
     let id = &attempt.identity;
     let run = id.run_id;
@@ -164,15 +159,21 @@ pub(super) async fn failed(
         &[&child],
     )
     .await?;
+    if let Some(recovered) = recovered_terminal
+        && !lock_recovered_terminal(tx, attempt, recovered, None).await?
+    {
+        return Ok(false);
+    }
     let changed = tx
         .query_opt(
             "UPDATE agent_runs SET status = $4, error = $5, completed_at = now(), updated_at = now(),
              resume_metadata_json = CASE WHEN $6 THEN COALESCE(resume_metadata_json, '{}'::jsonb)
                  || '{\"native_spawn_phase\":\"retire\"}'::jsonb ELSE resume_metadata_json END
          WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
+           AND terminal_id IS NOT DISTINCT FROM $7
            AND status IN ('pending', 'running') AND ($4 <> 'cancelled' OR status = 'pending')
          RETURNING started_at IS NOT NULL",
-            &[&run, &child, &id.machine_id, &status, &error, &retire_grant],
+            &[&run, &child, &id.machine_id, &status, &error, &retire_grant, &id.terminal_id],
         )
         .await?;
     let Some(changed) = changed else {
@@ -192,6 +193,40 @@ pub(super) async fn failed(
         clear_dispatch_mutex_by_run_in(tx, run).await?;
     }
     Ok(true)
+}
+
+pub(super) async fn lock_recovered_terminal(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    observed: &TerminalIncarnation,
+    state: Option<repository::State>,
+) -> anyhow::Result<bool> {
+    let id = &attempt.identity;
+    if tx
+        .query_opt(
+            "SELECT id FROM agent_runs WHERE id = $1 AND child_session_id = $2
+             AND machine_id = $3 AND terminal_id = $4 FOR UPDATE",
+            &[
+                &id.run_id,
+                &id.child_session_id,
+                &id.machine_id,
+                &observed.terminal_id,
+            ],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    Ok(repository::get_for_update(tx, observed.terminal_id)
+        .await?
+        .is_some_and(|row| {
+            state.is_none_or(|state| row.state == state)
+                && row.agent_run_id == Some(id.run_id)
+                && row.session_id == Some(id.child_session_id)
+                && row.machine_id == id.machine_id
+                && row.attempt_generation == observed.attempt_generation
+        }))
 }
 
 pub(super) async fn release_failed_seat(

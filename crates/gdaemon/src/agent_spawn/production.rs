@@ -161,7 +161,8 @@ impl Binding {
                 database_url.clone(),
                 machine,
                 home,
-            ),
+            )
+            .with_sql_timeout(gobby_runtime::spawn_grant::SPAWN_GRANT_SQL_TIMEOUT),
             bootstrap_path: self.bootstrap_path.clone(),
             config: context.subscribe_config(),
             fence,

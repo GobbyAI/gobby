@@ -1,14 +1,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::session_variables::merge_variables_in;
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::node_commands::{SpawnMode, SpawnPayload, WorkspaceMode};
 use crate::nodes::agents::{state::WorkspaceRecord, workspace};
+
+const ISOLATION_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn prepare(
     pool: &Arc<Pool>,
@@ -42,7 +46,7 @@ pub(super) async fn prepare(
     })
     .await??
     .context("agent isolation plan is missing")?;
-    pool.transaction(None, async |tx| {
+    pool.transaction_until(Instant::now() + ISOLATION_WRITE_TIMEOUT, None, async |tx| {
         let planned = serde_json::to_value(&record)?;
         let updated = tx.execute(
             "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json || $4, updated_at = now()
@@ -57,7 +61,7 @@ pub(super) async fn prepare(
         .await
         .map_err(|_| anyhow::anyhow!("agent isolation could not be created"))?;
     record.created = true;
-    pool.transaction(None, async |tx| {
+    pool.transaction_until(Instant::now() + ISOLATION_WRITE_TIMEOUT, None, async |tx| {
         let owned = serde_json::to_value(&record)?;
         let updated = tx.execute(
             "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json || $4, updated_at = now()
@@ -68,7 +72,7 @@ pub(super) async fn prepare(
         ensure!(updated == 1, "agent isolation changed during creation");
         Ok::<_, anyhow::Error>(())
     }).await?;
-    pool.transaction(None, async |tx| {
+    pool.transaction_until(Instant::now() + ISOLATION_WRITE_TIMEOUT, None, async |tx| {
         bind(tx, run, project, child, machine, &record).await
     })
     .await?;

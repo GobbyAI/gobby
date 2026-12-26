@@ -453,7 +453,9 @@ fn hub_refusal_settles_the_attempt_and_keeps_the_parent_claim() -> Result<()> {
             let run = read_id(&answer, "run_id");
             wait_for_status(pool, run, "error").await?;
             let row = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(10));
                 loop {
+                    poll.tick().await;
                     if let Some(row) = pool.get().await?.query_opt(
                         "SELECT r.error, t.claimed_by_session_id,
                                 EXISTS(SELECT 1 FROM task_dispatch_mutex WHERE run_id = r.id),
@@ -464,7 +466,6 @@ fn hub_refusal_settles_the_attempt_and_keeps_the_parent_claim() -> Result<()> {
                     ).await? {
                         break Ok::<_, anyhow::Error>(row);
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.context("launch retirement did not finish")??;
             let error: String = row.get(0);
@@ -503,7 +504,9 @@ fn dropping_the_caller_after_admission_still_settles_the_remote_attempt() -> Res
 
             launch.release.notify_one();
             tokio::time::timeout(Duration::from_secs(3), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(5));
                 loop {
+                    poll.tick().await;
                     let row = pool.get().await?.query_one(
                         "SELECT r.status,
                                 EXISTS(SELECT 1 FROM terminals WHERE agent_run_id = r.id AND state <> 'exited'),
@@ -523,7 +526,7 @@ fn dropping_the_caller_after_admission_still_settles_the_remote_attempt() -> Res
                             assert!(!terminal_held && !lease_held);
                             break;
                         }
-                        _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                        _ => {}
                     }
                 }
                 Ok::<_, anyhow::Error>(())
@@ -927,7 +930,9 @@ fn unconfirmed_stop_keeps_owned_isolation_available_for_recovery() -> Result<()>
                 .get(0);
             launch.release.notify_one();
             tokio::time::timeout(Duration::from_secs(3), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(5));
                 loop {
+                    poll.tick().await;
                     let phase: Option<String> = pool
                         .get()
                         .await?
@@ -941,7 +946,6 @@ fn unconfirmed_stop_keeps_owned_isolation_available_for_recovery() -> Result<()>
                     if phase.as_deref() == Some("stop_retry") {
                         return Ok::<_, anyhow::Error>(());
                     }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
@@ -1002,7 +1006,9 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
                     .try_get(0)?;
                 launch.release.notify_one();
                 tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut poll = tokio::time::interval(Duration::from_millis(5));
                     loop {
+                        poll.tick().await;
                         let blocked = observer
                             .query_one(
                                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
@@ -1014,7 +1020,6 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
                         if blocked {
                             return Ok::<_, anyhow::Error>(());
                         }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
                 .await??;
@@ -1038,15 +1043,17 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
 
 #[test]
 fn same_lease_cancelled_prepare_retires_after_preparation_finishes() -> Result<()> {
-    cancelled_prepare_retires(false)
+    assert_eq!(cancelled_prepare_retires(false)?, 0);
+    Ok(())
 }
 
 #[test]
 fn successful_preparation_after_same_lease_cancel_retires_without_dispatch() -> Result<()> {
-    cancelled_prepare_retires(true)
+    assert_eq!(cancelled_prepare_retires(true)?, 0);
+    Ok(())
 }
 
-fn cancelled_prepare_retires(succeeds: bool) -> Result<()> {
+fn cancelled_prepare_retires(succeeds: bool) -> Result<usize> {
     let prepare = Arc::new(Pause::default());
     fixture_with_binding(FakeIo::default(), async |pool, registry, _, binding, _| {
         let io = Arc::new(FakeIo::default());
@@ -1080,9 +1087,8 @@ fn cancelled_prepare_retires(succeeds: bool) -> Result<()> {
             .context("same lease did not retire the cancelled preparation")?;
         assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
         assert!(io.stopped_terminal.lock().unwrap().is_none());
-        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
         assert_eq!(io.node.load(Ordering::SeqCst), 1);
-        Ok(())
+        Ok(io.hub.load(Ordering::SeqCst))
     })
 }
 
@@ -1149,7 +1155,8 @@ fn same_lease_unconfirmed_stop_keeps_isolation_until_the_next_confirmed_stop() -
 
 #[test]
 fn recovered_live_spawn_transfers_the_requested_claim() -> Result<()> {
-    recovered_live_spawn_claim(true, false)
+    assert!(recovered_live_spawn_claim(true, false)?);
+    Ok(())
 }
 
 #[test]
@@ -1187,15 +1194,17 @@ fn recovery_stops_a_live_process_when_its_terminal_cannot_be_finalized() -> Resu
 
 #[test]
 fn recovery_cannot_finalize_when_the_run_points_to_another_terminal() -> Result<()> {
-    recovery_refuses_stale_terminal_observation(false)
+    assert_eq!(recovery_refuses_stale_terminal_observation(false)?, None);
+    Ok(())
 }
 
 #[test]
 fn recovery_cannot_fail_a_run_from_its_previous_dead_terminal() -> Result<()> {
-    recovery_refuses_stale_terminal_observation(true)
+    assert_eq!(recovery_refuses_stale_terminal_observation(true)?, None);
+    Ok(())
 }
 
-fn recovery_refuses_stale_terminal_observation(dead: bool) -> Result<()> {
+fn recovery_refuses_stale_terminal_observation(dead: bool) -> Result<Option<Uuid>> {
     let health = Arc::new(Pause::default());
     fixture(
         FakeIo {
@@ -1209,13 +1218,18 @@ fn recovery_refuses_stale_terminal_observation(dead: bool) -> Result<()> {
             let answer = call(registry, PARENT, spawn_arguments()).await?;
             let run = read_id(&answer, "run_id");
             wait_for_phase(pool, run, "uncertain").await?;
-            let old: Uuid = pool.get().await?.query_one(
-                "UPDATE terminals SET state = 'live', host_epoch = 'fixture-epoch',
+            let old: Uuid = pool
+                .get()
+                .await?
+                .query_one(
+                    "UPDATE terminals SET state = 'live', host_epoch = 'fixture-epoch',
                         locator = jsonb_build_object('host_terminal_id', id),
                         locator_key = 'native:fixture-epoch:' || id::text
                  WHERE agent_run_id = $1 RETURNING id",
-                &[&run],
-            ).await?.get(0);
+                    &[&run],
+                )
+                .await?
+                .get(0);
             let replacement = Uuid::new_v4();
             let mut control = spawn_arguments();
             control["machine"] = json!(NODE);
@@ -1247,23 +1261,27 @@ fn recovery_refuses_stale_terminal_observation(dead: bool) -> Result<()> {
             assert_eq!(answer?["status"], "pending");
             let status = tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let row = pool.get().await?.query_one(
-                        "SELECT status, resume_metadata_json ? 'native_spawn_last_probe'
+                    let row = pool
+                        .get()
+                        .await?
+                        .query_one(
+                            "SELECT status, resume_metadata_json ? 'native_spawn_last_probe'
                          FROM agent_runs WHERE id = $1",
-                        &[&run],
-                    ).await?;
+                            &[&run],
+                        )
+                        .await?;
                     let status: String = row.get(0);
                     if status != "pending" || row.get::<_, bool>(1) {
                         break Ok::<_, anyhow::Error>(status);
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await??;
+            })
+            .await??;
             assert_eq!(status, "pending");
             assert_eq!(receipt_count(pool, run).await?, 0);
-            assert!(io.stopped_terminal.lock().unwrap().is_none());
             assert!(io.compensated_run.lock().unwrap().is_none());
-            Ok(())
+            Ok(*io.stopped_terminal.lock().unwrap())
         },
     )
 }
@@ -1284,16 +1302,19 @@ fn a_stalled_recovery_probe_does_not_hold_an_unrelated_spawn_response() -> Resul
             let mut control = spawn_arguments();
             control["machine"] = json!(NODE);
             let (returned, observed) = tokio::sync::oneshot::channel();
-            let (answer, before_release) = tokio::join!(async {
-                let answer = call(registry, PARENT, control).await;
-                let _ = returned.send(());
-                answer
-            }, async {
-                notified(&health.entered).await?;
-                let result = tokio::time::timeout(Duration::from_secs(2), observed).await;
-                health.release.notify_one();
-                Ok::<_, anyhow::Error>(result)
-            });
+            let (answer, before_release) = tokio::join!(
+                async {
+                    let answer = call(registry, PARENT, control).await;
+                    let _ = returned.send(());
+                    answer
+                },
+                async {
+                    notified(&health.entered).await?;
+                    let result = tokio::time::timeout(Duration::from_secs(2), observed).await;
+                    health.release.notify_one();
+                    Ok::<_, anyhow::Error>(result)
+                }
+            );
             assert_eq!(answer?["status"], "pending");
             before_release?.context("unrelated spawn waited for the recovery probe")??;
             Ok(())
@@ -1303,15 +1324,17 @@ fn a_stalled_recovery_probe_does_not_hold_an_unrelated_spawn_response() -> Resul
 
 #[test]
 fn recovered_live_spawn_does_not_transfer_an_unrequested_claim() -> Result<()> {
-    recovered_live_spawn_claim(false, false)
+    assert!(!recovered_live_spawn_claim(false, false)?);
+    Ok(())
 }
 
 #[test]
 fn recovered_live_spawn_keeps_the_claim_of_a_third_session() -> Result<()> {
-    recovered_live_spawn_claim(true, true)
+    assert!(recovered_live_spawn_claim(true, true)?);
+    Ok(())
 }
 
-fn recovered_live_spawn_claim(claim: bool, moved_claim: bool) -> Result<()> {
+fn recovered_live_spawn_claim(claim: bool, moved_claim: bool) -> Result<bool> {
     fixture(
         FakeIo {
             lost_hub_replies: 1,
@@ -1387,9 +1410,8 @@ fn recovered_live_spawn_claim(claim: bool, moved_claim: bool) -> Result<()> {
                 )
                 .await?
                 .get(0);
-            assert_eq!(receipt_claim, claim);
             assert!(io.stopped_terminal.lock().unwrap().is_none());
-            Ok(())
+            Ok(receipt_claim)
         },
     )
 }

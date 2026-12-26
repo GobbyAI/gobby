@@ -3,11 +3,11 @@
 #[cfg(test)]
 mod tests;
 
-#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_agents::capture::TerminalIncarnation;
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_terminals::repository;
 use gobby_terminals::workspace_placement::{PlacementAttempt, rollback_owned};
@@ -294,7 +294,7 @@ impl SpawnHost {
         }
     }
 
-    pub(super) async fn retry_retirements(&self) {
+    async fn retry_retirements(&self) {
         let Ok(_guard) = self.retirement_lock.try_lock() else {
             return;
         };
@@ -345,13 +345,40 @@ impl SpawnHost {
     }
 
     pub(super) async fn recover_unsettled(&self, stopping: bool) {
-        let Ok(_guard) = self.retirement_lock.try_lock() else {
+        let Ok(_guard) = self.recovery_lock.try_lock() else {
             return;
         };
-        if !self.holds_lease().await {
+        let rows = self.recovery_candidates(stopping).await;
+        self.recover_candidates(rows, stopping).await;
+    }
+
+    pub(super) async fn queue_recovery(self: &Arc<Self>) {
+        let Ok(guard) = Arc::clone(&self.recovery_lock).try_lock_owned() else {
+            return;
+        };
+        // Snapshot before reserving the new run so this pass cannot recover its launch.
+        let rows = self.recovery_candidates(false).await;
+        let mut work = self
+            .work
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *self.stop.borrow() {
             return;
         }
-        let Ok(rows) = self.pool.read_snapshot(async |tx| {
+        while work.try_join_next().is_some() {}
+        let host = Arc::clone(self);
+        work.spawn(FenceCapture::carry(async move {
+            let _guard = guard;
+            host.retry_retirements().await;
+            host.recover_candidates(rows, false).await;
+        }));
+    }
+
+    async fn recovery_candidates(&self, stopping: bool) -> Vec<Row> {
+        if !self.holds_lease().await {
+            return Vec::new();
+        }
+        self.pool.read_snapshot(async |tx| {
             tx.query(
                 "SELECT r.id, r.child_session_id, r.parent_session_id, s.project_id,
                         r.terminal_id, t.spawn_key, r.resume_metadata_json, r.task_id, r.status,
@@ -372,7 +399,10 @@ impl SpawnHost {
                  END, r.id LIMIT 8",
                 &[&self.machine, &stopping, &self.generation.to_string()],
             ).await
-        }).await else { return };
+        }).await.unwrap_or_default()
+    }
+
+    async fn recover_candidates(&self, rows: Vec<Row>, stopping: bool) {
         for row in rows {
             let Ok((attempt, metadata, status)) = decode_attempt(self.machine, &row) else {
                 continue;
@@ -381,7 +411,7 @@ impl SpawnHost {
             let Some(phase) = metadata["native_spawn_phase"].as_str() else {
                 continue;
             };
-            if phase != "prepare" {
+            let recovered_terminal = if phase != "prepare" {
                 let Some(terminal) = attempt.identity.terminal_id else {
                     self.rotate_recovery(run, phase).await;
                     continue;
@@ -401,10 +431,10 @@ impl SpawnHost {
                     self.rotate_recovery(run, phase).await;
                     continue;
                 }
+                let bound = TerminalIncarnation::from(&observed);
                 match timeout(RETIREMENT_INTERVAL, self.io.health(run, terminal)).await {
-                    Ok(TerminalHealth::Dead { .. }) => {}
+                    Ok(TerminalHealth::Dead { .. }) => Some(bound),
                     Ok(TerminalHealth::Live) => {
-                        let bound = TerminalIncarnation::from(&observed);
                         if observed.state == repository::State::Live {
                             let claim_requested = metadata["native_spawn_claim_requested"]
                                 .as_bool()
@@ -428,6 +458,7 @@ impl SpawnHost {
                             }
                         }
                         let clean = metadata["native_spawn_cleanup"].as_bool().unwrap_or(false);
+                        let _guard = self.retirement_lock.lock().await;
                         if self.reserve_failed_recovery(&attempt, &bound).await {
                             self.stop_and_retire(run, terminal, clean).await;
                         } else {
@@ -440,7 +471,9 @@ impl SpawnHost {
                         continue;
                     }
                 }
-            }
+            } else {
+                None
+            };
             let ended = if status == "pending" {
                 "cancelled"
             } else {
@@ -455,6 +488,7 @@ impl SpawnHost {
                         ended,
                         "Recovered agent launch did not survive",
                         true,
+                        recovered_terminal.as_ref(),
                     )
                     .await
                 })
@@ -466,7 +500,7 @@ impl SpawnHost {
                     // A successor rechecks the durable marker after any in-flight issuer write.
                     let _ = self.io.compensate(run, clean).await;
                 } else {
-                    self.retire(run, clean).await;
+                    self.finish_retirement(run, clean).await;
                 }
                 self.deliver_failed_completion(run).await;
             } else if !stopping {
@@ -486,6 +520,9 @@ impl SpawnHost {
         self.pool.transaction(None, async |tx| {
             tx.acquire_lock(&SessionVariableTransfer::new([id.child_session_id])).await?;
             tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id.child_session_id]).await?;
+            if !settle::lock_recovered_terminal(tx, attempt, bound, None).await? {
+                return Ok(false);
+            }
             let changed = tx.query_opt(
                 "UPDATE agent_runs SET status = 'error', completed_at = now(), updated_at = now(),
                        error = 'Live agent launch could not be finalized',
@@ -500,11 +537,6 @@ impl SpawnHost {
             let Some(changed) = changed else {
                 return Ok(false);
             };
-            let row = repository::get_for_update(tx, bound.terminal_id).await?;
-            anyhow::ensure!(row.is_some_and(|row| row.agent_run_id == Some(id.run_id)
-                && row.machine_id == id.machine_id && row.session_id == Some(id.child_session_id)
-                && row.attempt_generation == bound.attempt_generation),
-                "unfinalized launch no longer has the observed terminal");
             settle::release_failed_seat(tx, attempt, changed.try_get(0)?).await?;
             Ok::<_, anyhow::Error>(true)
         }).await.is_ok_and(|reserved| reserved)

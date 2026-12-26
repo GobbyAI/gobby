@@ -74,15 +74,21 @@ impl CompletionDelivery for WaitingParent {
 
 #[test]
 fn a_recovered_spawn_end_hands_completion_to_its_waiting_parent_once() -> Result<()> {
-    recover_completion(false)
+    assert!(
+        matches!(recover_completion(false)?.as_slice(), [CompletionHandoff::Existing { run_id, .. }] if *run_id == RUN)
+    );
+    Ok(())
 }
 
 #[test]
 fn a_retired_lease_cannot_settle_or_deliver_an_uncertain_spawn() -> Result<()> {
-    recover_completion(true)
+    assert!(
+        matches!(recover_completion(true)?.as_slice(), [CompletionHandoff::Existing { run_id, .. }] if *run_id == RUN)
+    );
+    Ok(())
 }
 
-fn recover_completion(replace_lease: bool) -> Result<()> {
+fn recover_completion(replace_lease: bool) -> Result<Vec<CompletionHandoff>> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
@@ -169,10 +175,7 @@ fn recover_completion(replace_lease: bool) -> Result<()> {
             }).await;
             let row = client.query_one("SELECT status, parent_session_id FROM agent_runs WHERE id = $1", &[&RUN]).await?;
             assert_eq!((row.get::<_, String>(0).as_str(), row.get::<_, Uuid>(1)), ("cancelled", PARENT));
-            let deliveries = parent.0.lock().unwrap();
-            assert!(matches!(deliveries.as_slice(), [CompletionHandoff::Existing { run_id, .. }] if *run_id == RUN),
-                "the waiting parent should receive the recovered completion exactly once");
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(std::mem::take(&mut *parent.0.lock().unwrap()))
         });
     database.teardown()?;
     result

@@ -9051,6 +9051,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Additional native spawn activation checks (#27399, #26054).** `crates/gdaemon/src/agent_spawn/isolation.rs` owns reconciling an owned directory or branch left after Git creation began and before its durable creation proof, including failure, deadline and daemon loss. `crates/gdaemon/src/agent_spawn/dispatch.rs` enforces the stricter native policy of refusing a disabled or non-SRT agent sandbox. `crates/gdaemon/src/agent_spawn/production.rs` starts the host once per lease, so an activation failure such as an exceeded SRT lock wait leaves it unavailable for that lease. The `agent_started` receipt's `claim` field records the request. The task owner and the run's `claimed_session_id` record the outcome. Activation requires a passing Linux CI build of the landed code. The local cross-check stopped at `openssl-sys` and `whisper-rs-sys`. Windows compile legs remain with release CI.
 
+- **Native spawn completion replay (#27399).** While `spawn_agent` stays in Proxy, Python replays the durable `completion_subscribers` ledger on startup through `CompletionSubscriberRecovery` in `crates/gdaemon/src/lifecycle/recovery.rs` and `src/gobby/runner_lifecycle_agents.py`. Before native activation, `crates/gdaemon/src/completion_delivery.rs` and `crates/gdaemon/src/agent_spawn/retirement.rs` must carry that replay into Rust and retry undelivered completions on the same lease. Keep each subscriber pending until delivery is acknowledged and retry pending rows in bounded passes. Prove that an interruption after retirement commits and before delivery wakes the subscriber once without repeating cleanup.
+
 <!-- gport:end found:AG-1 -->
 
 ### AG-2

@@ -104,6 +104,7 @@ pub struct SpawnHost {
     generation: Uuid,
     stop: watch::Sender<bool>,
     work: Mutex<JoinSet<()>>,
+    recovery_lock: Arc<tokio::sync::Mutex<()>>,
     retirement_lock: tokio::sync::Mutex<()>,
     completion: Option<Arc<dyn CompletionDelivery>>,
     occupancy: Option<Arc<SpawnOccupancy>>,
@@ -146,6 +147,7 @@ impl SpawnHost {
             generation: Uuid::new_v4(),
             stop: watch::channel(false).0,
             work: Mutex::new(JoinSet::new()),
+            recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             retirement_lock: tokio::sync::Mutex::new(()),
             completion: None,
             occupancy: None,
@@ -232,9 +234,8 @@ impl SpawnHost {
             .build_root(&selection.root)
             .await
             .ok_or(SpawnError::Failed)?;
-        self.retry_retirements().await;
         self.recover_before_retry(&selection, &args).await?;
-        self.recover_unsettled(false).await;
+        self.queue_recovery().await;
         let reservation = match Reservation::new(&selection, &args) {
             Ok(reservation) => reservation,
             Err(error) => return Ok(error),
@@ -598,6 +599,7 @@ impl SpawnHost {
                     "error",
                     error,
                     attempt.identity.machine_id == self.machine,
+                    None,
                 )
                 .await
             })

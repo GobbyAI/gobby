@@ -269,6 +269,7 @@ pub struct ManagedCredentials {
     pub(super) hub_conninfo: String,
     pub(super) machine_id: Uuid,
     pub(super) runtime_root: PathBuf,
+    sql_timeout: Option<Duration>,
 }
 
 impl ManagedCredentials {
@@ -283,7 +284,13 @@ impl ManagedCredentials {
             hub_conninfo,
             machine_id,
             runtime_root,
+            sql_timeout: None,
         }
+    }
+
+    pub fn with_sql_timeout(mut self, timeout: Duration) -> Self {
+        self.sql_timeout = Some(timeout);
+        self
     }
 
     /// `issue` (managed_credentials.py:131-224): the expiry check and the heartbeat, then
@@ -801,22 +808,35 @@ impl ManagedCredentials {
 
     /// [`auth_schema`] on a checkout of its own, as Python resolves it before its first write.
     pub(super) async fn auth_schema(&self) -> Result<String, Failure> {
-        let client = self.pool.get().await?;
-        auth_schema(&client).await
+        let lookup = async {
+            let client = self.pool.get().await?;
+            auth_schema(&client).await
+        };
+        match self.sql_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, lookup)
+                .await
+                .map_err(|_| Failure::Issuance)?,
+            None => lookup.await,
+        }
     }
 
     /// One writing statement in a transaction of its own, as Python's `fetchone` commits each.
-    /// It goes through [`Pool::transaction`], where the daemon's lease fence is checked.
+    /// The pool checks the daemon's lease fence and applies the configured write deadline.
     pub(super) async fn write(
         &self,
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, TransactionError> {
-        self.pool
-            .transaction(None, async |transaction| {
-                transaction.query_opt(statement, params).await
-            })
-            .await
+        let write = async |transaction: &gobby_core::postgres_pool::Transaction<'_>| {
+            transaction.query_opt(statement, params).await
+        };
+        if let Some(timeout) = self.sql_timeout {
+            self.pool
+                .transaction_until(tokio::time::Instant::now() + timeout, None, write)
+                .await
+        } else {
+            self.pool.transaction(None, write).await
+        }
     }
 }
 

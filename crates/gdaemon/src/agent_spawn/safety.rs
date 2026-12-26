@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Utc;
+use gobby_agents::capture::TerminalIncarnation;
 use gobby_agents::spawn_write_grants::{
     WriteGrantRequest, WriteGrantRun, WriteGrantSession, resolve_write_grant,
 };
@@ -108,7 +109,8 @@ impl SpawnHost {
                 tx.query_opt(
                     "SELECT r.id, r.child_session_id, r.parent_session_id, ter.id,
                         r.resume_metadata_json->'resumed_spawn', ter.spawn_key,
-                        COALESCE(r.resume_metadata_json -> 'native_spawn_cleanup' = 'true'::jsonb, false)
+                        COALESCE(r.resume_metadata_json -> 'native_spawn_cleanup' = 'true'::jsonb, false),
+                        ter.attempt_generation, ter.host_epoch
                  FROM task_dispatch_mutex d JOIN tasks t ON t.id = d.task_id
                  JOIN agent_runs r ON r.id = d.run_id JOIN terminals ter ON ter.id = r.terminal_id
                  WHERE t.project_id = $1 AND t.id = $2
@@ -140,6 +142,11 @@ impl SpawnHost {
         };
         let (run_id, child_session_id, parent_session_id, terminal) =
             read().map_err(|_| SpawnError::Failed)?;
+        let observed = TerminalIncarnation {
+            terminal_id: terminal,
+            attempt_generation: row.try_get(7).map_err(|_| SpawnError::Failed)?,
+            host_epoch: row.try_get(8).map_err(|_| SpawnError::Failed)?,
+        };
         if !matches!(
             tokio::time::timeout(Duration::from_secs(5), self.io.health(run_id, terminal)).await,
             Ok(TerminalHealth::Dead { .. })
@@ -183,6 +190,7 @@ impl SpawnHost {
                     "cancelled",
                     "Prior lease did not launch the agent",
                     true,
+                    Some(&observed),
                 )
                 .await
             })

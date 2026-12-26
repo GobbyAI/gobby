@@ -12,6 +12,7 @@ use gobby_core::grant::{
 };
 use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::capabilities::capabilities_from_snapshot;
@@ -24,6 +25,9 @@ use crate::managed::{
     materialize_managed_launch,
 };
 use crate::secrets::SecretStore;
+
+/// Bounds the grant preflight and each native credential SQL transaction.
+pub const SPAWN_GRANT_SQL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct SpawnGrantRequest<'a> {
     pub fence: &'a WriteFence,
@@ -47,21 +51,26 @@ pub async fn issue_spawn_grant(
     request: SpawnGrantRequest<'_>,
 ) -> Result<ManagedLaunch, SpawnGrantUnavailable> {
     let token = request.fence.token();
-    let active = active_state(pool, token)
-        .await
-        .ok()
-        .flatten()
-        .ok_or(SpawnGrantUnavailable)?;
-    let fence = read_fence(pool, token)
-        .await
-        .ok()
-        .flatten()
-        .filter(|fence| fence.epoch == request.fence.epoch())
-        .ok_or(SpawnGrantUnavailable)?;
-    let store = SecretStore::new(Arc::clone(pool), request.home.to_owned());
-    let secrets = active_secrets(&store, token, &active)
-        .await
-        .map_err(|_| SpawnGrantUnavailable)?;
+    let (active, fence, secrets) = timeout(SPAWN_GRANT_SQL_TIMEOUT, async {
+        let active = active_state(pool, token)
+            .await
+            .ok()
+            .flatten()
+            .ok_or(SpawnGrantUnavailable)?;
+        let fence = read_fence(pool, token)
+            .await
+            .ok()
+            .flatten()
+            .filter(|fence| fence.epoch == request.fence.epoch())
+            .ok_or(SpawnGrantUnavailable)?;
+        let store = SecretStore::new(Arc::clone(pool), request.home.to_owned());
+        let secrets = active_secrets(&store, token, &active)
+            .await
+            .map_err(|_| SpawnGrantUnavailable)?;
+        Ok::<_, SpawnGrantUnavailable>((active, fence, secrets))
+    })
+    .await
+    .map_err(|_| SpawnGrantUnavailable)??;
     let now = SystemTime::now();
     let issued_at = epoch_seconds(now).ok_or(SpawnGrantUnavailable)?;
     let ttl = grant_lifetime_seconds(&active);
