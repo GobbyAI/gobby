@@ -32,6 +32,7 @@ use crate::hook_inbox_drain::{DispatchOutcome, ReplayBinding};
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
 
+mod archived_calls;
 mod classification;
 mod replay;
 mod run_first_hook;
