@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use gobby_plans::expansion_runs::ExpansionStatus;
@@ -145,6 +146,58 @@ async fn moved_session_recovers_only_in_pinned_worktree() -> Result<()> {
     assert_eq!(
         fs::read_to_string(checkouts.fixture.plan_path())?,
         checkouts.fixture.prepared.candidate
+    );
+    assert_eq!(
+        fs::read_to_string(checkouts.second.path().join(PLAN_PATH))?,
+        ORIGINAL
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn contended_checkout_leaves_prepare_intact_until_recovery_is_retried() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let fixture = &checkouts.fixture;
+    let before = read_run(&fixture.pool, RUN).await?;
+    let mut client = fixture.pool.get().await?;
+    let writer = client.transaction().await?;
+    writer
+        .query_one(
+            "SELECT id FROM worktrees WHERE id = $1 FOR UPDATE",
+            &[&FIRST],
+        )
+        .await?;
+
+    let error = tokio::time::timeout(Duration::from_secs(2), checkouts.recover())
+        .await
+        .context("recovery must release its run lock without waiting for the checkout writer")?
+        .err()
+        .context("a busy registered checkout must return a retryable refusal")?;
+    assert_eq!(
+        error.to_string(),
+        "prepared checkout registration is busy; retry expansion"
+    );
+    writer
+        .query_one(
+            "SELECT id FROM expansion_runs WHERE id = $1 FOR UPDATE NOWAIT",
+            &[&RUN],
+        )
+        .await?;
+    let retained = read_run(&fixture.pool, RUN).await?;
+    assert_eq!(retained.status, ExpansionStatus::Running);
+    assert_eq!(retained.checkpoints, before.checkpoints);
+    assert_eq!(retained.compiled_spec, before.compiled_spec);
+    assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
+    assert_eq!(
+        fixture.registry_hash().await?,
+        fixture.prepared.original_hash
+    );
+    writer.rollback().await?;
+
+    assert!(matches!(checkouts.recover().await?, Recovery::Recovered(_)));
+    assert_eq!(
+        fs::read_to_string(fixture.plan_path())?,
+        fixture.prepared.candidate
     );
     assert_eq!(
         fs::read_to_string(checkouts.second.path().join(PLAN_PATH))?,
