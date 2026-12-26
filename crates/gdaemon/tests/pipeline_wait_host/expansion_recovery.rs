@@ -1,0 +1,559 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome};
+use gobby_ai::AiState;
+use gobby_ai::config::SecretSource;
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
+};
+use gobby_ai::llm::TextGenerationService;
+use gobby_core::route_family::BoxFut;
+use gobby_core::{domain_error::DomainError, family::FamilyContext};
+use gobby_daemon::expansion_compile::ExpansionCompiler;
+use gobby_daemon::expansion_runtime::{ExpansionRuntime, ExpansionRuntimeError, StartExpansion};
+use gobby_plans::document::decode_plan;
+use gobby_plans::expansion::{ContractManifest, prepare_contract_manifest};
+use gobby_plans::expansion_runs::ExpansionStatus;
+use gobby_runtime::secrets::SecretError;
+use gobby_tasks::expansion::apply_run;
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, watch};
+
+use super::*;
+
+const PLAN_ID: &str = "task-1-synthetic";
+const PLAN_PATH: &str = ".gobby/plans/task-1-synthetic.md";
+const ORIGINAL: &str = "> **Plan ID:** task-1-synthetic\n\n\
+    ## P1 Phase\n`kind: framing`\n\n\
+    ### 1.1 Work [category: docs]\n`kind: deliverable`\n\n\
+    Target: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n\
+    - 1.1.1 — Docs exist. file: `docs/synthetic.md`\n";
+
+struct NoProvider;
+
+impl AiHost for NoProvider {
+    fn send(&self, _request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        panic!("prepared recovery must not send provider traffic");
+    }
+
+    fn run(
+        &self,
+        _argv: &[&str],
+        _timeout: Duration,
+    ) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("prepared recovery must not start a provider process");
+    }
+
+    fn which(&self, _name: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _high: f64) -> f64 {
+        low
+    }
+}
+
+impl SecretSource for NoProvider {
+    fn open_sealed<'a>(
+        &'a self,
+        _token: &'a str,
+        _aad: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        panic!("prepared recovery must not open secrets");
+    }
+
+    fn secret<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        panic!("prepared recovery must not resolve provider credentials");
+    }
+}
+
+fn compiler(pool: Arc<Pool>) -> ExpansionCompiler {
+    let (_, config) = watch::channel(None);
+    let ai = AiState::new(config, Arc::new(NoProvider), Arc::new(NoProvider));
+    ExpansionCompiler::new(
+        pool,
+        Arc::new(TextGenerationService::new(ai)),
+        FamilyContext::unconfigured().config_publisher(),
+        MACHINE,
+    )
+}
+
+#[derive(Default)]
+struct DeclineWake(Notify);
+
+impl WakeDispatcher for DeclineWake {
+    fn dispatch<'a>(
+        &'a self,
+        messages: &'a [Message],
+    ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>> {
+        Box::pin(async move {
+            self.0.notify_one();
+            Ok(messages
+                .iter()
+                .map(|message| WakeOutcome {
+                    message_id: message.id,
+                    session_id: message.to_session,
+                    delivered: false,
+                    details: json!({}),
+                })
+                .collect())
+        })
+    }
+}
+
+fn runtime(
+    pool: &Arc<Pool>,
+    waiter: &Arc<CompletionWaiter>,
+) -> (ExpansionRuntime, Arc<DeclineWake>) {
+    let wake = Arc::new(DeclineWake::default());
+    let mailbox = Mailbox::new(Arc::clone(pool), wake.clone());
+    let service = ExpansionRuntime::new(
+        Arc::clone(pool),
+        compiler(Arc::clone(pool)),
+        Arc::clone(waiter),
+        Arc::new(mailbox),
+    );
+    (service, wake)
+}
+
+fn notice_count(fixture: &Fixture, run: Uuid) -> i64 {
+    fixture.query(
+        "SELECT count(*) FROM inter_session_messages
+         WHERE to_session = $1 AND message_type = 'completion_notification'
+           AND metadata_json ->> 'completion_id' = $2",
+        &[&FIRST, &run.to_string()],
+    )[0]
+    .get(0)
+}
+
+fn seed_checkout(fixture: &Fixture, root: &Path) -> Result<(Uuid, String)> {
+    let root = root.canonicalize()?;
+    fs::create_dir_all(root.join(".gobby/plans"))?;
+    fs::write(
+        root.join(".gobby/project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )?;
+    fs::write(root.join(PLAN_PATH), ORIGINAL)?;
+    let root_text = root.to_str().context("fixture root must be UTF-8")?;
+    fixture.query(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[&MACHINE, &PROJECT, &root_text],
+    );
+    let registry_id = Uuid::new_v4();
+    let original_hash = decode_plan(ORIGINAL.as_bytes())?.source_hash;
+    fixture.query(
+        "INSERT INTO plans (id, project_id, plan_id, plan_path, plan_hash, plan_kind, state, root_task_ref)
+         VALUES ($1, $2, $3, $4, $5, 'implementation', 'active', '1')",
+        &[&registry_id, &PROJECT, &PLAN_ID, &PLAN_PATH, &original_hash],
+    );
+    Ok((registry_id, original_hash))
+}
+
+fn seed_prepared(fixture: &Fixture, run_id: Uuid, root: &Path) -> Result<()> {
+    let (registry_id, original_hash) = seed_checkout(fixture, root)?;
+    let root = root.canonicalize()?;
+    let ContractManifest::Synthesized(candidate) =
+        prepare_contract_manifest(Path::new(PLAN_PATH), ORIGINAL.as_bytes(), None)
+            .map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("fixture needs synthesized coverage");
+    };
+    let checkpoint = json!({
+        "compile_prepare": {
+            "registry_id": registry_id,
+            "plan_path": PLAN_PATH,
+            "original_hash": original_hash,
+            "candidate": String::from_utf8(candidate)?,
+            "compiled_spec": {"tasks": [{"id": "1.1", "title": "Write docs"}]},
+            "compile_validation": {"valid": true, "errors": []},
+            "expansion_qa": {"check_0": {"passed": true}},
+            "checkout": {
+                "kind": "primary",
+                "root_digest": format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()))
+            }
+        }
+    });
+    fixture.query(
+        "UPDATE expansion_runs SET input_source = 'plan', plan_file = $2, checkpoints_json = $3
+         WHERE id = $1",
+        &[&run_id, &PLAN_PATH, &checkpoint],
+    );
+    Ok(())
+}
+
+#[test]
+fn committed_prepare_without_a_notification_settles_a_fresh_waiter() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    let id = run(&fixture, "running", 60, false);
+    seed_prepared(&fixture, id, checkout.path())?;
+    let pool = pool(&fixture);
+    let compiler = compiler(Arc::clone(&pool));
+    fixture.run(async {
+        let recovered = compiler
+            .recover_prepared(id, pool.capture_fence())
+            .await?
+            .context("the first process must commit the prepared row")?;
+        assert_eq!(recovered.previous_status, ExpansionStatus::Running);
+        assert_eq!(recovered.run.status, ExpansionStatus::Compiled);
+        let expected = recovered.run.completion().context("compile-only result")?;
+
+        // Simulate losing the process after the commit and before waiter delivery.
+        assert!(
+            compiler
+                .recover_prepared(id, pool.capture_fence())
+                .await?
+                .is_none()
+        );
+        let waiter = CompletionWaiter::default();
+        let reads = CompletionReads::native(pool);
+        let actual = waiter.wait(id, Some(Duration::from_secs(2)), &reads).await;
+        assert_eq!(actual, Ok(expected));
+        Ok(())
+    })
+}
+
+#[test]
+fn startup_abandons_a_cancelled_prepare_without_writing_or_notifying() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    let id = run(&fixture, "cancelled", 60, false);
+    seed_prepared(&fixture, id, checkout.path())?;
+    let pool = pool(&fixture);
+    let compiler = compiler(Arc::clone(&pool));
+    let waiter = Arc::new(CompletionWaiter::default());
+    let cleanup = ExpansionCleanup::new(Arc::clone(&pool), Arc::clone(&waiter));
+    let reads = CompletionReads::native(pool);
+
+    fixture.run(async {
+        let pending = Reads(Ok(DurableCompletion::Pending));
+        let mut notice = std::pin::pin!(waiter.wait(id, None, &pending));
+        assert_pending(notice.as_mut());
+
+        cleanup.recover_and_run(&compiler).await?;
+
+        let Ok(DurableCompletion::Settled(outcome)) = reads.read(id).await else {
+            anyhow::bail!("the cancelled run must stay settled");
+        };
+        assert_eq!(outcome["status"], "cancelled");
+        assert!(
+            outcome["run"]["checkpoints"]
+                .get("compile_prepare")
+                .is_none()
+        );
+        assert_pending(notice.as_mut());
+        Ok::<_, anyhow::Error>(())
+    })?;
+    assert_eq!(
+        fs::read(checkout.path().join(PLAN_PATH))?,
+        ORIGINAL.as_bytes()
+    );
+    assert!(!checkout.path().join(".gobby/plans/coverage").exists());
+    Ok(())
+}
+
+#[test]
+fn startup_recovers_other_prepares_after_a_checkout_disappears() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    let id = run(&fixture, "running", 60, false);
+    seed_prepared(&fixture, id, checkout.path())?;
+    let missing_id = Uuid::from_u128(0x187);
+    let missing_task = Uuid::new_v4();
+    fixture.query(
+        "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'Other expansion', 1)",
+        &[&missing_task, &OTHER_PROJECT],
+    );
+    fixture.query(
+        "INSERT INTO expansion_runs (id, parent_task_id, project_id, status, input_source,
+                                     plan_file, checkpoints_json, created_at, updated_at)
+         SELECT $1, $2, $3, status, input_source, plan_file, checkpoints_json,
+                created_at - interval '1 minute', updated_at
+         FROM expansion_runs WHERE id = $4",
+        &[&missing_id, &missing_task, &OTHER_PROJECT, &id],
+    );
+    let pool = pool(&fixture);
+    let compiler = compiler(Arc::clone(&pool));
+    let waiter = Arc::new(CompletionWaiter::default());
+    let cleanup = ExpansionCleanup::new(Arc::clone(&pool), Arc::clone(&waiter));
+    let reads = CompletionReads::native(pool);
+
+    fixture.run(async {
+        let pending = Reads(Ok(DurableCompletion::Pending));
+        let mut notice = std::pin::pin!(waiter.wait(id, Some(Duration::from_secs(2)), &pending));
+        assert_pending(notice.as_mut());
+
+        cleanup.recover_and_run(&compiler).await?;
+
+        let live = notice.await.context("other prepare must still notify")?;
+        assert_eq!(live["status"], "compiled");
+        assert_eq!(reads.read(id).await, Ok(DurableCompletion::Settled(live)));
+        assert_eq!(reads.read(missing_id).await, Ok(DurableCompletion::Pending));
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let rows = fixture.query(
+        "SELECT checkpoints_json ? 'compile_prepare' FROM expansion_runs WHERE id = $1",
+        &[&missing_id],
+    );
+    assert!(rows[0].get::<_, bool>(0));
+    Ok(())
+}
+
+#[test]
+fn foreign_session_cannot_resume_a_prepared_run() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    let id = run(&fixture, "running", 60, false);
+    seed_prepared(&fixture, id, checkout.path())?;
+    fixture.query(
+        "UPDATE sessions SET project_id = $1 WHERE id = $2",
+        &[&OTHER_PROJECT, &SECOND],
+    );
+    let pool = pool(&fixture);
+    let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+
+    assert!(matches!(
+        fixture.run(runtime.resume(SECOND, id)),
+        Err(ExpansionRuntimeError::RunNotFound)
+    ));
+    assert_eq!(row(&fixture, id).0, "running");
+    assert_eq!(
+        fs::read_to_string(checkout.path().join(PLAN_PATH))?,
+        ORIGINAL
+    );
+    let rows = fixture.query(
+        "SELECT checkpoints_json ? 'compile_prepare' FROM expansion_runs WHERE id = $1",
+        &[&id],
+    );
+    assert!(rows[0].get::<_, bool>(0));
+    Ok(())
+}
+
+fn start_request(plan_file: Option<&str>, auto_apply: bool) -> StartExpansion {
+    StartExpansion {
+        parent_task_id: ROOT,
+        plan_file: plan_file.map(str::to_owned),
+        auto_apply,
+        subscribe_caller: true,
+        force_new: false,
+        provider: None,
+        model: None,
+    }
+}
+
+#[test]
+fn immediate_contract_expansion_subscribes_before_compiling_and_applies() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    // Record the pre-worker ordering inside the database, not by timing the caller.
+    fixture.sql(
+        "CREATE FUNCTION check_expansion_subscription() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.status = 'running'
+              AND NOT EXISTS (SELECT 1 FROM completion_subscribers WHERE completion_id = NEW.id)
+           THEN RAISE EXCEPTION 'expansion worker reached running before subscription'; END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER check_expansion_subscription BEFORE INSERT OR UPDATE ON expansion_runs
+         FOR EACH ROW EXECUTE FUNCTION check_expansion_subscription();",
+    );
+    let pool = pool(&fixture);
+    let waiter = Arc::new(CompletionWaiter::default());
+    let (runtime, _) = runtime(&pool, &waiter);
+    let reads = CompletionReads::native(pool);
+
+    fixture.run(async {
+        let accepted = runtime
+            .start(FIRST, start_request(Some(PLAN_PATH), true))
+            .await?;
+        let result = waiter
+            .wait(accepted.id, Some(Duration::from_secs(10)), &reads)
+            .await
+            .context("accepted contract expansion must settle")?;
+        assert_eq!(result["status"], "completed");
+        assert_eq!(
+            reads.read(accepted.id).await,
+            Ok(DurableCompletion::Settled(result))
+        );
+        Ok::<_, anyhow::Error>(())
+    })?;
+    let children = fixture.query("SELECT id FROM tasks WHERE parent_task_id = $1", &[&ROOT]);
+    assert_eq!(children.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn model_expansion_without_guarded_context_fails_once_without_provider_io() -> Result<()> {
+    let fixture = fixture();
+    let pool = pool(&fixture);
+    let waiter = Arc::new(CompletionWaiter::default());
+    let (runtime, wake) = runtime(&pool, &waiter);
+    let reads = CompletionReads::native(pool);
+
+    fixture.run(async {
+        let accepted = runtime.start(FIRST, start_request(None, true)).await?;
+        let live = waiter
+            .wait(accepted.id, Some(Duration::from_secs(10)), &reads)
+            .await
+            .context("model refusal must settle")?;
+        assert_eq!(live["status"], "failed");
+        assert_eq!(
+            live["error"],
+            "model-backed expansion requires guarded repository context"
+        );
+        assert!(live["run"]["checkpoints"].get("compile_prepare").is_none());
+        let durable = CompletionWaiter::default()
+            .wait(accepted.id, Some(Duration::from_secs(2)), &reads)
+            .await;
+        assert_eq!(durable, Ok(live));
+        timeout(Duration::from_secs(2), wake.0.notified()).await?;
+        assert_eq!(notice_count(&fixture, accepted.id), 1);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    assert!(
+        fixture
+            .query("SELECT id FROM tasks WHERE parent_task_id = $1", &[&ROOT])
+            .is_empty()
+    );
+    assert!(fixture.query("SELECT id FROM plans", &[]).is_empty());
+    Ok(())
+}
+
+#[test]
+fn exhausted_prepare_checkout_busy_settles_once_without_a_checkpoint() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let pool = pool(&fixture);
+    let waiter = Arc::new(CompletionWaiter::default());
+    let (runtime, wake) = runtime(&pool, &waiter);
+    let reads = CompletionReads::native(Arc::clone(&pool));
+
+    fixture.run(async {
+        let mut client = pool.get().await?;
+        let lock = client.transaction().await?;
+        lock.query_one(
+            "SELECT project_id FROM project_checkouts WHERE project_id = $1 AND machine_id = $2
+             FOR UPDATE",
+            &[&PROJECT, &MACHINE],
+        )
+        .await?;
+        let accepted = runtime
+            .start(FIRST, start_request(Some(PLAN_PATH), false))
+            .await?;
+        let live = waiter
+            .wait(accepted.id, Some(Duration::from_secs(15)), &reads)
+            .await
+            .context("exhausted prepare must settle")?;
+        lock.rollback().await?;
+        assert_eq!(live["status"], "failed");
+        assert_eq!(
+            live["error"],
+            "prepared checkout registration is busy; retry expansion"
+        );
+        assert!(live["run"]["checkpoints"].get("compile_prepare").is_none());
+        assert_eq!(
+            reads.read(accepted.id).await,
+            Ok(DurableCompletion::Settled(live))
+        );
+        timeout(Duration::from_secs(2), wake.0.notified()).await?;
+        assert_eq!(notice_count(&fixture, accepted.id), 1);
+        Ok::<_, anyhow::Error>(())
+    })?;
+
+    assert_eq!(
+        fs::read_to_string(checkout.path().join(PLAN_PATH))?,
+        ORIGINAL
+    );
+    assert!(!checkout.path().join(".gobby/plans/coverage").exists());
+    Ok(())
+}
+
+#[test]
+fn resumed_compile_only_run_stays_applicable_without_a_second_settlement() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let pool = pool(&fixture);
+    let waiter = Arc::new(CompletionWaiter::default());
+    let (runtime, wake) = runtime(&pool, &waiter);
+    let reads = CompletionReads::native(Arc::clone(&pool));
+
+    fixture.run(async {
+        let accepted = runtime
+            .start(FIRST, start_request(Some(PLAN_PATH), false))
+            .await?;
+        let live = waiter
+            .wait(accepted.id, Some(Duration::from_secs(10)), &reads)
+            .await
+            .context("compile-only run must settle")?;
+        assert_eq!(live["status"], "compiled");
+        assert_eq!(
+            reads.read(accepted.id).await,
+            Ok(DurableCompletion::Settled(live))
+        );
+        timeout(Duration::from_secs(2), wake.0.notified()).await?;
+        let pending = Reads(Ok(DurableCompletion::Pending));
+        let mut duplicate = std::pin::pin!(waiter.wait(accepted.id, None, &pending));
+        assert_pending(duplicate.as_mut());
+
+        let resumed = runtime.resume(FIRST, accepted.id).await?;
+        assert_eq!(resumed.status, ExpansionStatus::Compiled);
+        apply_run(&pool, accepted.id, Some(FIRST)).await?;
+        let cancelled = runtime.cancel(FIRST, accepted.id).await?;
+        assert_eq!(cancelled.status, ExpansionStatus::Completed);
+        assert_pending(duplicate.as_mut());
+        assert_eq!(notice_count(&fixture, accepted.id), 1);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn cancellation_of_unowned_running_prepare_wins_and_resume_only_cleans_up() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    let id = run(&fixture, "running", 60, false);
+    seed_prepared(&fixture, id, checkout.path())?;
+    let pool = pool(&fixture);
+    let waiter = Arc::new(CompletionWaiter::default());
+    let (runtime, _) = runtime(&pool, &waiter);
+
+    fixture.run(async {
+        let pending = Reads(Ok(DurableCompletion::Pending));
+        let mut wait = std::pin::pin!(waiter.wait(id, Some(Duration::from_secs(2)), &pending));
+        assert_pending(wait.as_mut());
+
+        assert_eq!(
+            runtime.cancel(FIRST, id).await?.status,
+            ExpansionStatus::Cancelled
+        );
+        assert_eq!(
+            wait.await.context("cancel must settle the waiter")?["status"],
+            "cancelled"
+        );
+
+        let mut duplicate = std::pin::pin!(waiter.wait(id, None, &pending));
+        assert_pending(duplicate.as_mut());
+        let resumed = runtime.resume(FIRST, id).await?;
+        assert_eq!(resumed.status, ExpansionStatus::Cancelled);
+        assert!(
+            resumed
+                .checkpoints
+                .as_ref()
+                .and_then(|data| data.get("compile_prepare"))
+                .is_none()
+        );
+        assert_pending(duplicate.as_mut());
+        Ok::<_, anyhow::Error>(())
+    })?;
+    assert_eq!(
+        fs::read_to_string(checkout.path().join(PLAN_PATH))?,
+        ORIGINAL
+    );
+    assert!(!checkout.path().join(".gobby/plans/coverage").exists());
+    Ok(())
+}

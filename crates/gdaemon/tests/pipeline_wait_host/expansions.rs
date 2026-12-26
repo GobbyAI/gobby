@@ -5,6 +5,9 @@ use std::task::{Context, Waker};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::pipeline_host::ExpansionCleanup;
 
+#[path = "expansion_recovery.rs"]
+mod recovery;
+
 const ROOT: Uuid = Uuid::from_u128(0x7a51);
 const TOKEN: &str = "expansion-cleanup-test";
 const STALE: &str = "Expansion run exceeded stale timeout (30m)";
