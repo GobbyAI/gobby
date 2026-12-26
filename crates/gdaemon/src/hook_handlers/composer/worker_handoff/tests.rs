@@ -22,7 +22,7 @@ use crate::front_door::hook_execution::lanes::WorkerHandoff;
 use crate::hook_handlers::{composer::provider_recovery::WakeBinding, test_support::event};
 use crate::lifecycle::worker_ops::{
     ComposerOp, OpError, WorkerOpClient, WorkerOps,
-    tests::{Answer, FakeWorker, Rig, rig},
+    tests::{Answer, FakeWorker, Rig, rig, rig_at},
 };
 
 const SESSION: Uuid = Uuid::from_u128(26905);
@@ -351,6 +351,40 @@ async fn retrying_an_unanswered_handoff_hop_sends_no_second_delivery() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unanswered_handoff_does_not_swallow_distinct_hops() {
+    for another_session in [true, false] {
+        let h = harness([Answer::Held(json!(true)), Answer::Reply(json!(true))]);
+        let port = hop(&h.ops);
+        port.stop(binding()).await;
+        assert_eq!(h.worker.frames(), [frame("stop", no_tool())]);
+
+        let mut distinct = std::pin::pin!(async {
+            if another_session {
+                port.stop(WakeBinding {
+                    session: Uuid::from_u128(26908),
+                    ..binding()
+                })
+                .await;
+            } else {
+                port.compact_boundary(binding()).await;
+            }
+        });
+        let first_poll = futures_util::poll!(&mut distinct);
+        h.worker.release();
+        if first_poll.is_pending() {
+            distinct.await;
+        }
+
+        let mut expected = frame("compact_boundary", no_tool());
+        if another_session {
+            expected = frame("stop", no_tool());
+            expected.1["session_id"] = json!(Uuid::from_u128(26908));
+        }
+        assert_eq!(h.worker.frames(), [frame("stop", no_tool()), expected]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unanswered_handoff_retires_its_generation_at_60_seconds() {
     let mut h = harness([Answer::Wedged]);
     let start = Instant::now();
@@ -368,12 +402,31 @@ async fn an_unanswered_handoff_retires_its_generation_at_60_seconds() {
     assert_eq!(retire.generation, generation);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_handoff_can_be_retried_on_the_replacement_generation() {
+    let mut h = harness([Answer::Wedged]);
+    let start = Instant::now();
+
+    hop(&h.ops).stop(binding()).await;
+    let retirement = tokio::time::timeout_at(start + Duration::from_secs(61), h.rig.retires.recv())
+        .await
+        .expect("retirement by the exchange bound")
+        .expect("retirement signal");
+    let replacement = rig_at(retirement.generation + 1, [Answer::Reply(json!(true))]);
+    h._attached.send_replace(Some(replacement.ops.clone()));
+
+    hop(&h.ops).stop(binding()).await;
+
+    assert_eq!(h.worker.frames(), [frame("stop", no_tool())]);
+    assert_eq!(replacement.worker.frames(), [frame("stop", no_tool())]);
+}
+
 fn delivery_lease() -> (WriteFence, FenceCapture) {
     let fence = WriteFence::new("worker-handoff-test", 1);
     let pool = Pool::build(
         "postgresql://unused@127.0.0.1/unused",
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-gdaemon-test-handoff-lease".into(),
             acquire_timeout: Duration::from_secs(1),
         },
