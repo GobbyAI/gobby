@@ -13,17 +13,19 @@
 //! And the access policy is read again when a queued turn starts.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::FutureExt;
+use futures_util::future::{join, join_all};
 use gobby_core::casefold::casefold;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use serde_json::{Map, Value};
-use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::adapter::InboundMessage;
@@ -148,6 +150,7 @@ struct State {
     /// The answers queued or running, with the attempt this responder claimed, if it did.
     owed: HashMap<Uuid, Option<i64>>,
     retries: HashMap<Retry, JoinHandle<()>>,
+    commands: JoinSet<()>,
 }
 
 type ConversationKey = (Uuid, String);
@@ -211,8 +214,10 @@ enum TurnError {
     Backend(#[from] BackendError),
     #[error(transparent)]
     Platform(#[from] PlatformError),
-    #[error("the lease ended during the turn")]
+    #[error("the lease ended before the reply")]
     LeaseLost,
+    #[error("it panicked")]
+    Panicked,
 }
 
 impl State {
@@ -254,21 +259,65 @@ impl Inner {
             .await
     }
 
-    async fn run_command(&self, command: Command, context: ResponderContext) {
-        let id = context.message.id;
-        let reply = match command {
-            Command::New => self.backend.new_session(context.clone()),
-            Command::Reset => self.backend.reset_session(context.clone()),
-            Command::Stop => self.backend.stop_turn(context.clone()),
-            Command::Status => self.backend.status(context.clone()),
-            Command::Help => self.backend.help(context.clone()),
-        }
-        .await;
-        let result = match reply {
-            Ok(reply) => self.reply(&context, reply).await.map_err(TurnError::from),
-            Err(error) => Err(error.into()),
+    /// Sends what `act` answers, unless the lease it began under is over by then.
+    async fn respond<'a>(
+        &'a self,
+        capture: &FenceCapture,
+        context: &ResponderContext,
+        act: impl FnOnce(&'a dyn ResponderBackend, ResponderContext) -> BackendReply<'a>,
+    ) -> Result<(), TurnError> {
+        let work = async {
+            let reply = act(self.backend.as_ref(), context.clone()).await?;
+            if !capture.is_current() {
+                return Err(TurnError::LeaseLost);
+            }
+            Ok(self.reply(context, reply).await?)
         };
-        if let Err(error) = result {
+        // Nothing of `work` is used after a panic.
+        let result = AssertUnwindSafe(work).catch_unwind().await;
+        result.unwrap_or(Err(TurnError::Panicked))
+    }
+
+    /// Runs a command at once, as a task that ends with the lease, and waits for it.
+    async fn command(
+        self: &Arc<Self>,
+        capture: FenceCapture,
+        command: Command,
+        context: ResponderContext,
+    ) {
+        let (running, ended) = oneshot::channel::<()>();
+        {
+            let mut state = self.state();
+            if state.stopped || !capture.is_current() {
+                return;
+            }
+            let inner = Arc::clone(self);
+            let work = capture.clone().scope(async move {
+                let _running = running;
+                inner.run_command(&capture, command, context).await;
+            });
+            while state.commands.try_join_next().is_some() {}
+            state.commands.spawn(work);
+        }
+        // Nothing is ever sent: the channel closes when the task ends or is stopped.
+        let _ = ended.await;
+    }
+
+    async fn run_command(
+        &self,
+        capture: &FenceCapture,
+        command: Command,
+        context: ResponderContext,
+    ) {
+        let act = match command {
+            Command::New => ResponderBackend::new_session,
+            Command::Reset => ResponderBackend::reset_session,
+            Command::Stop => ResponderBackend::stop_turn,
+            Command::Status => ResponderBackend::status,
+            Command::Help => ResponderBackend::help,
+        };
+        if let Err(error) = self.respond(capture, &context, act).await {
+            let id = context.message.id;
             tracing::warn!(message = %id, ?command, %error, "a chat command failed");
         }
     }
@@ -357,7 +406,6 @@ impl Inner {
         }
     }
 
-    /// Runs a turn and sends its reply, unless the lease it began under is over by then.
     async fn run_turn(
         &self,
         capture: &FenceCapture,
@@ -373,15 +421,8 @@ impl Inner {
             Some(reaction) => self.react(&context, Some(reaction)).await,
             None => false,
         };
-        let result = async {
-            let reply = self.backend.run_turn(context.clone()).await?;
-            if !capture.is_current() {
-                return Err(TurnError::LeaseLost);
-            }
-            self.reply(&context, reply).await?;
-            Ok(())
-        }
-        .await;
+        let act = ResponderBackend::run_turn;
+        let result = self.respond(capture, &context, act).await;
         if marked {
             self.react(&context, None).await;
         }
@@ -648,10 +689,10 @@ impl Inner {
 
     // ---- the end of a lease --------------------------------------------------------------------
 
-    /// Stops every turn and retry of the current lease. Returns that lease and the answers whose
-    /// claims it had won, with their attempts.
+    /// Stops every turn, command and retry of the current lease. Returns that lease and the
+    /// answers whose claims it had won, with their attempts.
     async fn end_lease(&self, stopped: bool) -> (Option<Lease>, Vec<(Uuid, i64)>) {
-        let (lease, claimed, tasks) = {
+        let (lease, claimed, tasks, mut commands) = {
             let mut state = self.state();
             state.stopped |= stopped;
             state.swept = false;
@@ -662,17 +703,16 @@ impl Inner {
             let claimed = owed
                 .into_iter()
                 .filter_map(|(id, attempt)| Some((id, attempt?)));
-            (state.lease.take(), claimed.collect(), tasks)
+            let commands = std::mem::take(&mut state.commands);
+            (state.lease.take(), claimed.collect(), tasks, commands)
         };
         for task in &tasks {
             task.abort();
         }
         // Each is cancelled, or finished just before.
-        if tokio::time::timeout(STOP_LIMIT, join_all(tasks))
-            .await
-            .is_err()
-        {
-            tracing::warn!("a turn did not stop with its lease");
+        let ended = join(join_all(tasks), commands.shutdown());
+        if tokio::time::timeout(STOP_LIMIT, ended).await.is_err() {
+            tracing::warn!("a turn or command did not stop with its lease");
         }
         self.changed.notify_waiters();
         (lease, claimed)
@@ -824,10 +864,11 @@ impl CommunicationsResponder {
         }
     }
 
-    /// Stops every turn, running or queued, and every retry, within [`STOP_LIMIT`]. An answer
-    /// whose turn this interrupts is in doubt from the next lease on; the others wait for that
-    /// [`Self::bind_lease`]. The daemon calls this when it loses its lease, after revoking its
-    /// pool's fence, so that no turn goes on acting beside the daemon that holds the next one.
+    /// Stops every turn, running or queued, every command and every retry, within
+    /// [`STOP_LIMIT`]. An answer whose turn this interrupts is in doubt from the next lease on;
+    /// the others wait for that [`Self::bind_lease`]. The daemon calls this when it loses its
+    /// lease, after revoking its pool's fence, so that no turn goes on acting beside the daemon
+    /// that holds the next one.
     pub async fn lose_lease(&self) {
         self.0.end_lease(false).await;
     }
@@ -885,7 +926,7 @@ impl CommunicationsResponder {
             }
         };
         if let Some(command) = Command::parse(&message.content) {
-            return inner.run_command(command, context).await;
+            return inner.command(capture, command, context).await;
         }
         let key = (context.channel.id, context.conversation_id.clone());
         let turn = Turn {
