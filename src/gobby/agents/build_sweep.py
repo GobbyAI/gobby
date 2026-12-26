@@ -348,20 +348,9 @@ _CACHE_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55\n"
 _RUSTC_INFO = ".rustc_info.json"
 _WORKSPACE_SESSION = re.compile(r"session-([1-9][0-9]*)")
 _TARGET_TRIPLE = re.compile(r"[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+){2,4}")
-_COMPONENT = r"[\w-]+"
-_UNIT = rf"{_COMPONENT}-[0-9a-f]{{16}}"
 _PROFILE_LOCKS = frozenset({".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"})
+_PROFILE_OUTPUT_DIRS = frozenset({".fingerprint", "build", "deps", "examples", "incremental"})
 _FOREIGN_WORKSPACE_ENTRIES = frozenset({".git", ".gobby-checkout", "gobby-test-srt-home"})
-_INCREMENTAL_DIR = rf"{_COMPONENT}-[a-z0-9]+/s-[a-z0-9]+-[a-z0-9]+(?:-[a-z0-9]+)?"
-_INCREMENTAL_FILE = re.compile(
-    rf"{_INCREMENTAL_DIR}(?:\.lock|/(?:query-cache\.bin|dep-graph\.bin|work-products\.bin|"
-    r"metadata\.rmeta|[a-z0-9]+\.(?:o|obj)))"
-)
-_ARTIFACT = re.compile(rf"{_UNIT}(?:\.(?:d|rlib|rmeta|dylib|so|dll|lib|a|exe|pdb|o|obj))?")
-_CODEGEN_OBJECT = re.compile(
-    rf"{_UNIT}\.(?:[a-z0-9]{{20,26}}\.[a-z0-9]{{5,12}}|{_COMPONENT}\.[0-9a-f]{{16}}-cgu\.[0-9]+)"
-    r"\.rcgu\.(?:o|obj)"
-)
 
 
 def has_workspace_receipt(project: Path, project_id: str) -> bool:
@@ -431,7 +420,7 @@ def _workspace_targets(project: Path) -> Iterator[tuple[int, Path]]:
 def _workspace_output_entry(
     path: tuple[str, ...], info: os.stat_result, siblings: set[str]
 ) -> bool:
-    """Recognize Cargo's output layout conservatively, including the file names within it."""
+    """Recognize Cargo profile roots and their generated output sections."""
     is_dir = stat.S_ISDIR(info.st_mode)
     if path[-1] in _FOREIGN_WORKSPACE_ENTRIES or (not is_dir and not stat.S_ISREG(info.st_mode)):
         return False
@@ -448,7 +437,7 @@ def _workspace_output_entry(
     name = path[-1]
     if len(path) == 2:
         if is_dir:
-            return name in (".fingerprint", "build", "deps", "examples", "incremental")
+            return name in _PROFILE_OUTPUT_DIRS
         return (
             (name in _PROFILE_LOCKS and info.st_size == 0)
             or (name.endswith(".d") and (name[:-2] in siblings or f"{name[:-2]}.rlib" in siblings))
@@ -458,26 +447,7 @@ def _workspace_output_entry(
                 and f"{Path(name).stem}.d" in siblings
             )
         )
-    section = path[1]
-    relative = "/".join(path[2:])
-    match section:
-        case "deps" | "examples":
-            return not is_dir and (
-                bool(_CODEGEN_OBJECT.fullmatch(relative))
-                or (
-                    bool(_ARTIFACT.fullmatch(relative))
-                    and ("." in name or _is_executable_file(info))
-                )
-            )
-        case ".fingerprint" | "build":
-            # Cargo owns the contents of a crate's hashed build and fingerprint directories.
-            return bool(re.fullmatch(_UNIT, path[2])) and (len(path) > 3 or is_dir)
-        case "incremental":
-            if is_dir:
-                return bool(re.fullmatch(rf"{_COMPONENT}-[a-z0-9]+|{_INCREMENTAL_DIR}", relative))
-            return bool(_INCREMENTAL_FILE.fullmatch(relative))
-        case _:
-            return False
+    return path[1] in _PROFILE_OUTPUT_DIRS
 
 
 def _entry_identity(info: os.stat_result) -> tuple[int, ...]:
