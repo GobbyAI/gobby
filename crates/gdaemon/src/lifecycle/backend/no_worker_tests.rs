@@ -119,7 +119,11 @@ async fn a_current_recovery_outcome_attaches_once() {
     advance_and_settle(Duration::ZERO).await;
     assert_eq!(rig.probe.runs(), 0, "a first run waits for its due time");
     advance_and_settle(2 * BOUND).await;
-    assert_eq!(rig.probe.runs(), 1, "one due run is observed after settling");
+    assert_eq!(
+        rig.probe.runs(),
+        1,
+        "one due run is observed after settling"
+    );
     assert!(
         !rig.attach(GENERATION, Some(EPOCH), &[], false),
         "replayed recovery outcome"

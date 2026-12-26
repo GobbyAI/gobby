@@ -1,6 +1,6 @@
 //! Family ownership declarations for the worker lifecycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -249,6 +249,24 @@ impl OwnerSnapshot {
 
     pub(crate) fn native_cohort(&self, key: OwnerKey) -> &'static [OwnerKey] {
         self.owners.get(&key).map_or(&[], |owner| owner.cohort)
+    }
+
+    /// The no-worker authority replaces the evidence of a worker omission only. Periodic
+    /// members must have a native binding and recovery members must have actually succeeded.
+    pub(crate) fn no_worker_cohort_proven(
+        &self,
+        step: &'static str,
+        succeeded: &BTreeSet<RecoverySlot>,
+        periodic_ready: &impl Fn(&str) -> bool,
+    ) -> bool {
+        self.native_cohort(OwnerKey::PeriodicStep(step))
+            .iter()
+            .all(|&key| match key {
+                OwnerKey::PeriodicStep(member) => periodic_ready(member),
+                OwnerKey::Recovery(slot) => succeeded.contains(&slot),
+                // Startup and handler ownership needs separate evidence.
+                _ => false,
+            })
     }
 
     pub(super) fn startup_proven(
