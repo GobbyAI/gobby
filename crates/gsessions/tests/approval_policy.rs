@@ -711,19 +711,53 @@ fn plan_mode_admits_each_providers_own_plan_place_only() {
 #[test]
 fn plan_mode_admits_no_plan_file_of_another_conversation() {
     let workspace = Workspace::new();
+    let conversations = [
+        None,
+        Some(""),
+        Some("other"),
+        Some("cwd"),
+        Some(".."),
+        Some("cwd/own"),
+    ];
     let mut admitted = Vec::new();
     for (provider, directory, place) in PLAN_PLACES {
         let Some(place) = place else { continue };
-        for conversation in [None, Some(""), Some("other"), Some("cwd")] {
+        for conversation in conversations {
             if workspace.home_allows(provider, conversation, &Path::new(directory).join(place)) {
                 admitted.push((provider, conversation));
             }
         }
     }
-    let shared = ["claude", "droid"].map(|provider| {
-        [None, Some(""), Some("other"), Some("cwd")].map(|conversation| (provider, conversation))
-    });
+    let shared = ["claude", "droid"]
+        .map(|provider| conversations.map(|conversation| (provider, conversation)));
     assert_eq!(admitted, shared.concat());
+}
+
+/// Each target is the one a rule would admit that joins the id onto the path.
+#[test]
+fn plan_mode_admits_nothing_for_a_conversation_id_that_is_a_path() {
+    let workspace = Workspace::new();
+    let mut admitted = Vec::new();
+    for (provider, directory, folder, name) in [
+        ("grok", ".grok", "sessions/cwd", "plan.md"),
+        ("agy", ".gemini", "antigravity-cli/brain", "new.md"),
+    ] {
+        let own = workspace.base.path().join("home").join(directory);
+        let absolute = own.join("agents");
+        for id in [
+            "",
+            ".",
+            "..",
+            "own/sub",
+            absolute.to_str().expect("UTF-8 path"),
+        ] {
+            let target = own.join(folder).join(id).join(name);
+            if workspace.home_allows(provider, Some(id), &target) {
+                admitted.push(format!("{provider}, {id:?}: {}", target.display()));
+            }
+        }
+    }
+    assert!(admitted.is_empty(), "{admitted:#?}");
 }
 
 #[test]
@@ -741,6 +775,10 @@ fn plan_mode_refuses_a_link_in_place_of_a_plan_file_or_its_folders() {
         fs::create_dir_all(own.join("agents")).expect("create directory");
         fs::create_dir_all(file.parent().expect("plan folder")).expect("create directory");
         fs::write(own.join("settings.json"), "{}").expect("write settings");
+        assert!(
+            workspace.home_allows(provider, Some("own"), &file),
+            "{provider}: {place} without a link"
+        );
         for target in [own.join("settings.json"), outside.join("new.md")] {
             symlink(&target, &file).expect("create link");
             if workspace.home_allows(provider, Some("own"), &file) {
