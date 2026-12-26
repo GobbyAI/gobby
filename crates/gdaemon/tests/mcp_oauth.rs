@@ -18,7 +18,9 @@ use gobby_core::write_fence::WriteFence;
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
 use oauth::{OAuthError, OAuthService, OAuthTarget};
-use remote::{BACKOFF, DENIAL, ECHO, HOLD_REFRESH, MALFORMED, Remote, browser, returned_callback};
+use remote::{
+    BACKOFF, DENIAL, ECHO, HOLD_REFRESH, MALFORMED, PLAIN_ONLY, Remote, browser, returned_callback,
+};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Method, Request, StatusCode, Url};
 use serde_json::Value;
@@ -271,6 +273,41 @@ async fn oauth_login_discovers_uses_s256_and_reuses_the_registered_client() {
         1,
         "client registered twice"
     );
+    assert!(
+        fixture.used_two_distinct_states(),
+        "login reused a callback state"
+    );
+}
+
+#[tokio::test]
+async fn oauth_does_not_register_when_only_plain_pkce_is_supported() {
+    let local = Local::new().await;
+    local.remote.fixture.mode(PLAIN_ONLY);
+    let result = local.login().await;
+    assert!(matches!(result, Err(OAuthError::Protocol)));
+    assert_eq!(
+        local
+            .remote
+            .fixture
+            .registration_calls
+            .load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn oauth_rejects_a_stored_redirect_outside_the_callback_path_before_network() {
+    let local = Local::new().await;
+    local.require_login().await;
+    let fixture = &local.remote.fixture;
+    let mut record = local.record().await.expect("read the registered client");
+    record["client"]["redirect_uris"] = serde_json::json!(["http://127.0.0.1:9/wrong"]);
+    local.persist_like_python(&record).await;
+    let before = fixture.resource_calls.load(Ordering::SeqCst);
+    let result = local.login().await;
+    assert!(matches!(result, Err(OAuthError::Callback)));
+    assert_eq!(fixture.resource_calls.load(Ordering::SeqCst), before);
+    assert_eq!(fixture.registration_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

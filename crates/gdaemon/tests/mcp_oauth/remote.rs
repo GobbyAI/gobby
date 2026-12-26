@@ -26,6 +26,7 @@ pub const BACKOFF: u8 = 2;
 pub const ECHO: u8 = 3;
 pub const HOLD_REFRESH: u8 = 4;
 pub const MALFORMED: u8 = 5;
+pub const PLAIN_ONLY: u8 = 6;
 
 pub struct Remote {
     pub fixture: Arc<Fixture>,
@@ -43,6 +44,8 @@ pub struct Fixture {
     rotated_refresh: String,
     challenge: Mutex<String>,
     verifier: Mutex<String>,
+    registered_redirect: Mutex<String>,
+    states: Mutex<Vec<String>>,
     redirect: Mutex<Option<Url>>,
     token_endpoint: Mutex<Option<Url>>,
     token_redirect: Mutex<Option<Url>>,
@@ -73,6 +76,8 @@ impl Remote {
             rotated_refresh: marker(),
             challenge: Mutex::new(String::new()),
             verifier: Mutex::new(String::new()),
+            registered_redirect: Mutex::new(String::new()),
+            states: Mutex::new(Vec::new()),
             redirect: Mutex::new(None),
             token_endpoint: Mutex::new(None),
             token_redirect: Mutex::new(None),
@@ -171,6 +176,11 @@ impl Fixture {
         }
     }
 
+    pub fn used_two_distinct_states(&self) -> bool {
+        let states = self.states.lock().expect("fixture state mutex");
+        states.len() == 2 && states[0] != states[1]
+    }
+
     fn basic_credentials(&self) -> String {
         STANDARD.encode(format!(
             "{}:{}",
@@ -222,6 +232,11 @@ async fn metadata(State(fixture): State<Arc<Fixture>>) -> Json<Value> {
         .lock()
         .expect("fixture endpoint mutex");
     let initial_token_endpoint = fixture.url("/token");
+    let method = if fixture.mode.load(Ordering::SeqCst) == PLAIN_ONLY {
+        "plain"
+    } else {
+        "S256"
+    };
     Json(json!({
         "issuer": issuer.as_ref().unwrap_or(&fixture.origin).as_str().trim_end_matches('/'),
         "authorization_endpoint": fixture.url("/authorize").as_str(),
@@ -229,7 +244,7 @@ async fn metadata(State(fixture): State<Arc<Fixture>>) -> Json<Value> {
         "registration_endpoint": fixture.url("/register").as_str(),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
-        "code_challenge_methods_supported": ["S256"],
+        "code_challenge_methods_supported": [method],
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
         "authorization_response_iss_parameter_supported": true,
     }))
@@ -240,9 +255,16 @@ async fn register(
     Json(mut registration): Json<Value>,
 ) -> Response {
     fixture.registration_calls.fetch_add(1, Ordering::SeqCst);
-    if !registration.is_object() || registration.get("redirect_uris").is_none() {
+    let Some(redirect) = registration["redirect_uris"][0].as_str() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !Url::parse(redirect).is_ok_and(|value| loopback_callback(&value)) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    *fixture
+        .registered_redirect
+        .lock()
+        .expect("fixture redirect registration mutex") = redirect.to_owned();
     registration["client_id"] = json!(fixture.client_id);
     registration["client_secret"] = json!(fixture.client_secret);
     registration["token_endpoint_auth_method"] = json!("client_secret_basic");
@@ -271,6 +293,18 @@ async fn authorize(
     if !loopback_callback(&callback) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if callback.as_str()
+        != fixture
+            .registered_redirect
+            .lock()
+            .expect("fixture redirect registration mutex")
+            .as_str()
+        || !URL_SAFE_NO_PAD
+            .decode(&query.state)
+            .is_ok_and(|bytes| bytes.len() >= 32)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     *fixture.challenge.lock().expect("fixture challenge mutex") = query.code_challenge;
     let mut pairs = callback.query_pairs_mut();
     pairs.append_pair("state", &query.state);
@@ -282,6 +316,11 @@ async fn authorize(
         pairs.append_pair("code", &fixture.code);
     }
     drop(pairs);
+    fixture
+        .states
+        .lock()
+        .expect("fixture state mutex")
+        .push(query.state);
     (StatusCode::FOUND, [(header::LOCATION, callback.as_str())]).into_response()
 }
 
@@ -314,7 +353,15 @@ async fn token(State(fixture): State<Arc<Fixture>>, headers: HeaderMap, body: By
     match field("grant_type") {
         "authorization_code" => {
             fixture.exchange_calls.fetch_add(1, Ordering::SeqCst);
-            if field("code") != fixture.code || field("code_verifier").len() < 43 {
+            if field("code") != fixture.code
+                || field("code_verifier").len() < 43
+                || field("redirect_uri")
+                    != fixture
+                        .registered_redirect
+                        .lock()
+                        .expect("fixture redirect registration mutex")
+                        .as_str()
+            {
                 return StatusCode::BAD_REQUEST.into_response();
             }
             *fixture.verifier.lock().expect("fixture verifier mutex") =

@@ -35,9 +35,11 @@ impl OAuthTarget {
 pub enum OAuthError {
     Unavailable,
     AuthorizationRequired,
+    Callback,
     CallbackExpired,
     ConsentDenied,
     DisallowedEndpoint,
+    Protocol,
     RateLimited,
     StaleLease,
 }
