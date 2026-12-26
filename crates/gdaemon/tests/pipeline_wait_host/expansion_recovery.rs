@@ -23,6 +23,9 @@ use tokio::sync::{Notify, watch};
 
 use super::*;
 
+#[path = "expansion_recovery/preflight.rs"]
+mod preflight;
+
 const PLAN_ID: &str = "task-1-synthetic";
 const PLAN_PATH: &str = ".gobby/plans/task-1-synthetic.md";
 const ORIGINAL: &str = "> **Plan ID:** task-1-synthetic\n\n\
@@ -154,6 +157,15 @@ fn seed_checkout(fixture: &Fixture, root: &Path) -> Result<(Uuid, String)> {
     let root_text = root.to_str().context("fixture root must be UTF-8")?;
     fixture.query(
         "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[&MACHINE, &PROJECT, &root_text],
+    );
+    fixture.query(
+        "INSERT INTO code_indexed_projects (id) VALUES ($1)",
+        &[&PROJECT],
+    );
+    fixture.query(
+        "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+         VALUES ($1, $2, $3)",
         &[&MACHINE, &PROJECT, &root_text],
     );
     let registry_id = Uuid::new_v4();
@@ -466,7 +478,7 @@ fn model_expansion_without_guarded_context_fails_once_without_provider_io() -> R
     let (runtime, wake) = runtime(&pool, &waiter);
     let reads = CompletionReads::native(pool);
 
-    fixture.run(async {
+    let id = fixture.run(async {
         let accepted = runtime
             .start(FIRST, start_request(None, true))
             .await
@@ -486,9 +498,9 @@ fn model_expansion_without_guarded_context_fails_once_without_provider_io() -> R
             .await;
         assert_eq!(durable, Ok(live));
         timeout(Duration::from_secs(2), wake.0.notified()).await?;
-        assert_eq!(notice_count(&fixture, accepted.id), 1);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(accepted.id)
     })?;
+    assert_eq!(notice_count(&fixture, id), 1);
     assert!(
         fixture
             .query("SELECT id FROM tasks WHERE parent_task_id = $1", &[&ROOT])
@@ -509,7 +521,7 @@ fn exhausted_prepare_checkout_busy_settles_once_without_a_checkpoint() -> Result
     let reads = CompletionReads::native(Arc::clone(&pool));
     let controls = control_pool(&fixture)?;
 
-    fixture.run(async {
+    let id = fixture.run(async {
         let mut client = controls.get().await?;
         let lock = client.transaction().await?;
         lock.query_one(
@@ -540,9 +552,9 @@ fn exhausted_prepare_checkout_busy_settles_once_without_a_checkpoint() -> Result
             Ok(DurableCompletion::Settled(live))
         );
         timeout(Duration::from_secs(2), wake.0.notified()).await?;
-        assert_eq!(notice_count(&fixture, accepted.id), 1);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(accepted.id)
     })?;
+    assert_eq!(notice_count(&fixture, id), 1);
 
     assert_eq!(
         fs::read_to_string(checkout.path().join(PLAN_PATH))?,
@@ -562,7 +574,7 @@ fn resumed_compile_only_run_stays_applicable_without_a_second_settlement() -> Re
     let (runtime, wake) = runtime(&pool, &waiter);
     let reads = CompletionReads::native(Arc::clone(&pool));
 
-    fixture.run(async {
+    let id = fixture.run(async {
         let accepted = runtime
             .start(FIRST, start_request(Some(PLAN_PATH), false))
             .await
@@ -587,9 +599,9 @@ fn resumed_compile_only_run_stays_applicable_without_a_second_settlement() -> Re
         let cancelled = runtime.cancel(FIRST, accepted.id).await?;
         assert_eq!(cancelled.status, ExpansionStatus::Completed);
         assert_pending(duplicate.as_mut());
-        assert_eq!(notice_count(&fixture, accepted.id), 1);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(accepted.id)
     })?;
+    assert_eq!(notice_count(&fixture, id), 1);
     Ok(())
 }
 
@@ -774,7 +786,7 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
     let reads = CompletionReads::native(Arc::clone(&pool));
     let controls = control_pool(&fixture)?;
 
-    fixture.run(async {
+    let id = fixture.run(async {
         let mut client = controls.get().await?;
         let lock = client.transaction().await?;
         lock.query_one(
@@ -794,16 +806,25 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
                     &[&ROOT],
                 )
                 .await?;
+            let parent_pid: i32 = parent_lock
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await?
+                .get(0);
             let mut starts = std::pin::pin!(async { tokio::join!(first, second) });
             let both_waiting = async {
                 let observer = controls.get().await?;
                 loop {
                     let row = observer
                         .query_one(
-                            "SELECT count(*) FROM pg_stat_activity
-                             WHERE datname = current_database() AND application_name = $1
-                               AND wait_event_type = 'Lock' AND query ILIKE '%FOR NO KEY UPDATE%'",
-                            &[&"gobby-gdaemon-expansion-cleanup-test"],
+                            "WITH RECURSIVE blocked(pid) AS (
+                                 SELECT $2::int
+                                 UNION
+                                 SELECT a.pid FROM pg_stat_activity a JOIN blocked b
+                                   ON b.pid = ANY(pg_blocking_pids(a.pid))
+                                 WHERE a.datname = current_database() AND a.application_name = $1
+                             )
+                             SELECT count(*) FROM blocked WHERE pid <> $2",
+                            &[&"gobby-gdaemon-expansion-cleanup-test", &parent_pid],
                         )
                         .await?;
                     if row.get::<_, i64>(0) == 2 {
@@ -830,7 +851,12 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
         let first = first.expect("the first caller starts an expansion");
         let second = second.expect("the second caller reuses the live expansion");
         assert_eq!(first.id, second.id);
-        assert_eq!(fixture.query("SELECT id FROM expansion_runs", &[]).len(), 1);
+        assert_eq!(
+            lock.query("SELECT id FROM expansion_runs", &[])
+                .await?
+                .len(),
+            1
+        );
         lock.rollback().await?;
         let result = waiter
             .wait(first.id, Some(Duration::from_secs(10)), &reads)
@@ -838,9 +864,9 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
             .expect("the reused run must settle");
         assert_eq!(result["status"], "compiled");
         timeout(Duration::from_secs(2), wake.0.notified()).await?;
-        assert_eq!(notice_count(&fixture, first.id), 1);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(first.id)
     })?;
+    assert_eq!(notice_count(&fixture, id), 1);
     Ok(fixture
         .query("SELECT run_id FROM expansion_worker_entries", &[])
         .len())
@@ -916,16 +942,16 @@ fn reused_run_settling_before_subscription_commit_is_visible_to_the_caller() -> 
 
         assert_eq!(reused.id, id);
         assert_eq!(reused.status, ExpansionStatus::Cancelled);
-        assert_eq!(notices_for(&fixture, SECOND, id), 0);
-        assert!(
-            fixture
-                .query(
-                    "SELECT 1 FROM completion_subscribers WHERE completion_id = $1 AND session_id = $2",
-                    &[&id, &SECOND],
-                )
-                .is_empty()
-        );
         Ok::<_, anyhow::Error>(())
     })?;
+    assert_eq!(notices_for(&fixture, SECOND, id), 0);
+    assert!(
+        fixture
+            .query(
+                "SELECT 1 FROM completion_subscribers WHERE completion_id = $1 AND session_id = $2",
+                &[&id, &SECOND],
+            )
+            .is_empty()
+    );
     Ok(())
 }

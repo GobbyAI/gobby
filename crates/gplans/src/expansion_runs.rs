@@ -244,6 +244,7 @@ pub async fn cleanup_stale_runs(
             "UPDATE expansion_runs
              SET status = 'failed', error = $1, completed_at = NOW(), updated_at = NOW()
              WHERE status IN ('running', 'applying')
+               AND NOT COALESCE(checkpoints_json ? 'compile_prepare', false)
                AND updated_at < NOW() - make_interval(mins => $2)
                AND ($3::uuid IS NULL OR parent_task_id = $3)
              RETURNING *",

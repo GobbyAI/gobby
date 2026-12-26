@@ -3743,6 +3743,13 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   caps. Activation evidence covers tracked, untracked and ignored inputs, links in the file and
   parent components, traversal, each name group, both caps, command precedence, and a recorded
   prompt comparison with Python.
+- #27395 uses a contract plan for the dormant start-to-apply proof. A run that needs a model
+  but lacks guarded repository context settles as failed before provider access. After the
+  guarded collector lands, expansion-family activation also requires a model-stub run
+  from native start through committed apply, with matching live and durable completion.
+- Native start refuses symlinked plan paths and pending project metadata recovery before
+  creating a run. It stores the plan path relative to its selected, registered checkout and the
+  worker verifies that checkout again before reading the plan.
 <!-- gport:end debt:PLANS -->
 
 ### AI-2: AI 2: embedding switch and the serving lease
