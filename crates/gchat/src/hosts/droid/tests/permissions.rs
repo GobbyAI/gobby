@@ -164,6 +164,20 @@ async fn factory_mcp_name_reaches_the_same_policy_as_the_canonical_name() {
 }
 
 #[tokio::test]
+async fn malformed_mcp_names_are_cancelled_before_the_gate() {
+    for name in ["___list_mcp_servers", "gobby___", "gobby___list___servers"] {
+        let malformed = tool("mcp-1", name, json!({}), "read");
+        let gates = expect_permission(ChatMode::Bypass, vec![malformed], "cancel").await;
+        assert!(gates.is_empty(), "malformed name reached policy: {name}");
+    }
+
+    let valid = tool("mcp-1", "gobby___call_tool", json!({}), "read");
+    let gates = expect_permission(ChatMode::Bypass, vec![valid], "proceed_once").await;
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0]["tool_name"], "mcp__gobby__call_tool");
+}
+
+#[tokio::test]
 async fn complete_allowed_batch_gets_one_positive_reply() {
     let gates = expect_permission(
         ChatMode::Bypass,
@@ -174,6 +188,22 @@ async fn complete_allowed_batch_gets_one_positive_reply() {
     assert_eq!(gates.len(), 2);
     assert_eq!(gates[0]["tool_use_id"], "read-1");
     assert_eq!(gates[1]["tool_use_id"], "read-2");
+}
+
+#[tokio::test]
+async fn allowed_read_cannot_approve_a_valid_but_refused_write_in_the_same_batch() {
+    let create = tool(
+        "write-1",
+        "Create",
+        json!({"file_path": "fixture.txt", "content": "fixture"}),
+        "write",
+    );
+    let batch = vec![read("read-1"), create];
+    expect_permission(ChatMode::Bypass, batch.clone(), "proceed_once").await;
+    let gates = expect_permission(ChatMode::Plan, batch, "cancel").await;
+    assert_eq!(gates.len(), 2);
+    assert_eq!(gates[0]["tool_name"], "Read");
+    assert_eq!(gates[1]["tool_name"], "Write");
 }
 
 #[tokio::test]
@@ -255,7 +285,19 @@ async fn matching_execution_consumes_approval_once_and_duplicate_is_ignored() {
         fixture.turn("matched", PROMPT).await,
         CallerTurnEnd::Finished
     );
-    assert_eq!(completed(&fixture.frames(), "matched"), 1);
+    let frames = fixture.frames();
+    assert_eq!(completed(&frames, "matched"), 1);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["type"] == "tool_status"
+                    && frame["tool_call_id"] == "read-1"
+                    && frame["status"] == "calling"
+            })
+            .count(),
+        1
+    );
     assert_eq!(fixture.gates().len(), 1);
     fixture.stop().await;
 }
