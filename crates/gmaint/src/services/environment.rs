@@ -211,12 +211,7 @@ pub async fn resolve(
                 "Qdrant config is required; {QDRANT_URL} must be set by `gobby install`"
             ));
         }
-        let http = port(&settings, QDRANT_PORT, 6333)?;
-        let grpc = http
-            .checked_add(1)
-            .ok_or_else(|| "GOBBY_QDRANT_GRPC_PORT must be between 1 and 65535".to_owned())?;
-        runtime.set("GOBBY_QDRANT_HTTP_PORT", http.to_string())?;
-        runtime.set("GOBBY_QDRANT_GRPC_PORT", grpc.to_string())?;
+        set_qdrant_ports(&mut runtime, port(&settings, QDRANT_PORT, 6333)?)?;
     }
     if falkor {
         let host = match settings.get(FALKOR_HOST) {
@@ -247,6 +242,25 @@ pub async fn resolve(
         runtime.set("GOBBY_FALKORDB_PORT", port.to_string())?;
     }
     Ok(runtime)
+}
+
+pub(super) fn resolve_qdrant_install(
+    home: &Path,
+    assets: &Path,
+    port: u16,
+) -> Result<ComposeRuntime, String> {
+    let mut runtime = resolve_postgres(home, assets)?;
+    runtime.profiles = vec![Profile::Qdrant];
+    set_qdrant_ports(&mut runtime, port)?;
+    Ok(runtime)
+}
+
+fn set_qdrant_ports(runtime: &mut ComposeRuntime, http: u16) -> Result<(), String> {
+    let grpc = http
+        .checked_add(1)
+        .ok_or_else(|| "GOBBY_QDRANT_GRPC_PORT must be between 1 and 65535".to_owned())?;
+    runtime.set("GOBBY_QDRANT_HTTP_PORT", http.to_string())?;
+    runtime.set("GOBBY_QDRANT_GRPC_PORT", grpc.to_string())
 }
 
 /// The variables that every compose run needs, without the hub: compose fills in the whole file

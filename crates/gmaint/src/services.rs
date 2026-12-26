@@ -13,7 +13,10 @@ use gobby_core::child::{CancelSignal, ProviderEnvironment};
 pub mod compose;
 pub mod docker_guard;
 pub mod environment;
+mod install;
 pub mod lock;
+
+pub use install::InstallTarget;
 
 use docker_guard::{Docker, DockerError, Invocation};
 use environment::{Bootstrap, ComposeRuntime, Hub, Profile};

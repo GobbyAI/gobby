@@ -37,6 +37,42 @@ pub fn reconcile(template: &Path, manifest: &Path) -> Result<Reconciliation, Str
     } else {
         None
     };
+    reconcile_text(template, deployed, |current| {
+        replace(manifest, current).map_err(|error| error.to_string())
+    })
+}
+
+pub(super) fn reconcile_private(
+    directory: &gobby_core::files_home::held_folder::HeldFolder,
+    template: &std::ffi::OsStr,
+    manifest: &std::ffi::OsStr,
+) -> Result<Reconciliation, String> {
+    use gobby_core::files_home::FilesHomeError;
+    use std::io::Read as _;
+
+    let read = |name| match directory.open(name) {
+        Ok(mut file) => {
+            let mut text = String::new();
+            file.read_to_string(&mut text)
+                .map_err(|error| error.to_string())?;
+            Ok(Some(text))
+        }
+        Err(FilesHomeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    };
+    let template = read(template)?.ok_or("the managed Compose template is missing")?;
+    reconcile_text(template, read(manifest)?, |current| {
+        directory
+            .replace_file(manifest, current.as_bytes())
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn reconcile_text(
+    template: String,
+    deployed: Option<String>,
+    write: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<Reconciliation, String> {
     let current = keep_disabled_restart(template, deployed.as_deref())?;
     if deployed.as_ref() == Some(&current) {
         return Ok(Reconciliation {
@@ -44,7 +80,7 @@ pub fn reconcile(template: &Path, manifest: &Path) -> Result<Reconciliation, Str
             ..Reconciliation::default()
         });
     }
-    replace(manifest, &current).map_err(|error| error.to_string())?;
+    write(&current)?;
     Ok(Reconciliation {
         refreshed: true,
         had_deployed_manifest: deployed.is_some(),
@@ -171,6 +207,23 @@ pub(super) async fn refusal(
     home: &Path,
     limit: Duration,
 ) -> Option<String> {
+    check_docker(environment, home, limit, true).await
+}
+
+pub(super) async fn install_refusal(
+    environment: &ProviderEnvironment,
+    home: &Path,
+    limit: Duration,
+) -> Option<String> {
+    check_docker(environment, home, limit, false).await
+}
+
+async fn check_docker(
+    environment: &ProviderEnvironment,
+    home: &Path,
+    limit: Duration,
+    require_healthy: bool,
+) -> Option<String> {
     let failed = |class: &str| {
         Some(format!(
             "the docker service health check could not run: {class}"
@@ -227,12 +280,12 @@ pub(super) async fn refusal(
         return Some("the docker service health check gave too much output".into());
     }
     match String::from_utf8(output.stdout) {
-        Ok(text) => unhealthy(&text),
+        Ok(text) => unhealthy(&text, require_healthy),
         Err(_) => failed("UnicodeDecodeError"),
     }
 }
 
-fn unhealthy(listing: &str) -> Option<String> {
+fn unhealthy(listing: &str, require_healthy: bool) -> Option<String> {
     let mut containers: [Option<(&str, &str)>; Profile::ALL.len()] = Default::default();
     for line in listing.lines() {
         let fields: Vec<_> = line.split('\t').collect();
@@ -248,6 +301,9 @@ fn unhealthy(listing: &str) -> Option<String> {
                 "docker lists more than one {service} service container"
             ));
         }
+    }
+    if !require_healthy {
+        return None;
     }
     let failing: Vec<_> = Profile::ALL
         .iter()

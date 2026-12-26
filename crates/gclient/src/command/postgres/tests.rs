@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -49,8 +49,9 @@ esac
 
 fn fixture() -> Result<(TempDir, OperatorContext)> {
     let root = tempfile::tempdir()?;
-    let bin_dir = root.path().join("bin");
-    let gobby_home = root.path().join("home");
+    let canonical = root.path().canonicalize()?;
+    let bin_dir = canonical.join("bin");
+    let gobby_home = canonical.join("home");
     fs::create_dir(&bin_dir)?;
     fs::create_dir(&gobby_home)?;
     let daemon = bin_dir.join("gdaemon");
@@ -66,7 +67,7 @@ fn fixture() -> Result<(TempDir, OperatorContext)> {
         }))?,
     )?;
     let context = OperatorContext {
-        cwd: root.path().to_owned(),
+        cwd: canonical,
         gobby_home,
         bin_dir,
         search_path: None,
@@ -116,6 +117,76 @@ async fn a_refused_install_writes_nothing() -> Result<()> {
         assert!(context.bin_dir.join("refusal-called").is_file(), "{case}");
         assert!(!context.bin_dir.join("install-called").exists(), "{case}");
         assert_eq!(fs::read_dir(&context.gobby_home)?.count(), 0, "{case}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unavailable_preflight_does_not_create_the_home() -> Result<()> {
+    for case in REFUSED_INSTALLS {
+        for present in [false, true] {
+            let (_root, context) = fixture()?;
+            let daemon = context.bin_dir.join("gdaemon");
+            if present {
+                fs::write(daemon, "#!/bin/sh\nkill -KILL $$\n")?;
+            } else {
+                fs::remove_file(daemon)?;
+            }
+            fs::remove_dir(&context.gobby_home)?;
+
+            let golden = CliGolden::load(case)?;
+            let output = run(&golden.invocation.argv, &context).await;
+            assert_ne!(output.exit, 0, "{case}, daemon present: {present}");
+            assert!(
+                !context.gobby_home.exists(),
+                "{case}, daemon present: {present}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn install_does_not_write_through_a_services_symlink() -> Result<()> {
+    for case in REFUSED_INSTALLS {
+        let (root, context) = fixture()?;
+        fs::write(
+            context.bin_dir.join("gdaemon"),
+            FAKE_DAEMON.replace("exit 1", "exit 0"),
+        )?;
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside)?;
+        symlink(&outside, context.gobby_home.join("services"))?;
+
+        let golden = CliGolden::load(case)?;
+        let output = run(&golden.invocation.argv, &context).await;
+        assert_ne!(output.exit, 0, "{case}");
+        assert!(context.bin_dir.join("refusal-called").is_file(), "{case}");
+        assert!(!context.bin_dir.join("install-called").exists(), "{case}");
+        assert_eq!(fs::read_dir(outside)?.count(), 0, "{case}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_admitted_install_writes_private_assets_before_dispatch() -> Result<()> {
+    for case in REFUSED_INSTALLS {
+        let (_root, context) = fixture()?;
+        fs::write(
+            context.bin_dir.join("gdaemon"),
+            FAKE_DAEMON.replace("exit 1", "exit 0").replace(
+                "        exit 97",
+                "        test -f \"$GOBBY_HOME/services/docker-compose.services.yml\"",
+            ),
+        )?;
+        let golden = CliGolden::load(case)?;
+        let output = run(&golden.invocation.argv, &context).await;
+        assert_eq!(output.exit, 0, "{case}");
+        assert!(context.bin_dir.join("install-called").is_file(), "{case}");
+        let services = context.gobby_home.join("services");
+        let manifest = services.join("docker-compose.services.yml");
+        assert_eq!(fs::metadata(&services)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(manifest)?.permissions().mode() & 0o777, 0o600);
     }
     Ok(())
 }
