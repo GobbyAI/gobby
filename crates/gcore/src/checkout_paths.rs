@@ -56,6 +56,25 @@ impl Target {
         Ok(Self { root, relative })
     }
 
+    /// Resolve as usual and require the resulting root to be the directory already held by
+    /// the caller. An admitted checkout replaced during path resolution cannot supply data.
+    pub fn resolve_held(held: &OwnedFd, root: &Path, requested: &str) -> Result<Self, PathError> {
+        let target = Self::resolve(root, requested)?;
+        let expected = fstat(held).map_err(PathError::Unopened)?;
+        let actual = fstat(&target.root).map_err(PathError::Unopened)?;
+        if (expected.st_dev, expected.st_ino) != (actual.st_dev, actual.st_ino) {
+            return Err(PathError::Outside);
+        }
+        Ok(target)
+    }
+
+    /// Open an exact canonical directory without following a symlink at any component.
+    pub fn hold_root(root: &Path) -> Result<OwnedFd, PathError> {
+        let relative = root.strip_prefix("/").map_err(|_| PathError::Outside)?;
+        let base = openat(CWD, "/", directory_flags(), Mode::empty()).map_err(unreached)?;
+        Self::below(&base, relative)?.directory()
+    }
+
     /// Names `relative` below the directory `held` without resolving anything. Only plain names
     /// and `.` are accepted, so the path cannot climb out of `held` by its spelling, and every
     /// later open refuses a link on the way.
