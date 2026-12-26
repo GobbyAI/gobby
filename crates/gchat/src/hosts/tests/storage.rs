@@ -9,6 +9,8 @@ use super::*;
 use crate::hosts::state::StorageRole;
 use crate::store;
 
+mod runtime_barriers;
+
 async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
