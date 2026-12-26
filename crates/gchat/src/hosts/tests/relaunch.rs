@@ -452,6 +452,63 @@ async fn mode_change_on_relaunch_resets_plan_only_after_retry_succeeds() {
 }
 
 #[tokio::test]
+async fn stricter_stored_mode_on_relaunch_clears_old_plan_approval() {
+    let (provider, rig) = rig();
+    let session = prepare(&rig, "agy").await;
+    session.state().plan.approve(ChatMode::Bypass);
+    provider.needed.store(true, Ordering::SeqCst);
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    let mut request = request("agy");
+    request.live_config = Some(LiveConfig {
+        mode: ChatMode::Bypass,
+        ..LiveConfig::default()
+    });
+
+    let started = rig.hosts.prepare(&request).await.unwrap();
+
+    assert_eq!(started.config.mode, ChatMode::Plan);
+    assert_retained(&rig, &session);
+    assert!(
+        !session.state().plan.approved,
+        "the stricter stored mode must clear the old approval"
+    );
+}
+
+#[tokio::test]
+async fn unchanged_effective_mode_on_relaunch_preserves_plan_state() {
+    let (provider, rig) = rig();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    let session = prepare(&rig, "agy").await;
+    session.state().plan.approve(ChatMode::Plan);
+    let mut request = request("agy");
+    request.live_config = Some(LiveConfig {
+        mode: ChatMode::Bypass,
+        ..LiveConfig::default()
+    });
+
+    provider.needed.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+    assert_eq!(started.config.mode, ChatMode::Plan);
+    assert!(
+        session.state().plan.approved,
+        "the unchanged effective mode must preserve approval"
+    );
+
+    session
+        .state()
+        .plan
+        .request_changes(Some("revise the plan"));
+    provider.needed.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+    assert_eq!(started.config.mode, ChatMode::Plan);
+    assert_retained(&rig, &session);
+    assert_eq!(
+        session.state().plan.feedback.as_deref(),
+        Some("revise the plan")
+    );
+}
+
+#[tokio::test]
 async fn default_provider_reuses_the_prepared_host() {
     let (provider, rig) = rig();
     let original = prepare(&rig, "claude").await;
