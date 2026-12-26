@@ -19,7 +19,7 @@ use super::notifications::NotificationContext;
 use super::run::queued_for_thread;
 use super::{
     CodexApprovalCallback, CodexCallbacks, CodexClock, CodexConnectionState, CodexNotification,
-    CodexNotificationCallback, CodexRequestCallback, wait_for,
+    CodexNotificationCallback, CodexNotificationObserver, CodexRequestCallback, wait_for,
 };
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -58,6 +58,7 @@ pub(super) struct Handlers {
     pub(super) requests: BTreeMap<String, CodexRequestCallback>,
     pub(super) approval: Option<CodexApprovalCallback>,
     global: Option<CodexNotificationCallback>,
+    pub(super) observers: BTreeMap<String, CodexNotificationObserver>,
     pub(super) subscriptions: Vec<(u64, String, CodexNotificationCallback)>,
     pub(super) next_subscription: u64,
 }
@@ -101,6 +102,7 @@ impl Shared {
                 requests: callbacks.requests,
                 approval: callbacks.approval,
                 global: callbacks.notification,
+                observers: BTreeMap::new(),
                 subscriptions: Vec::new(),
                 next_subscription: 0,
             }),
@@ -373,6 +375,10 @@ impl Shared {
     /// subscribers, in that order, and to the runs (`client_rpc.py:291-310`). The
     /// callbacks run in `deliver`, so one may await a request on this client.
     fn notify(&self, method: String, params: Value, deliveries: &mpsc::UnboundedSender<Delivery>) {
+        let observer = lock(&self.handlers).observers.get(&method).cloned();
+        if let Some(observer) = observer {
+            observer(&params);
+        }
         let params = match params {
             Value::Object(fields) => Value::Object(lock(&self.context).enrich(&method, fields)),
             other => other,

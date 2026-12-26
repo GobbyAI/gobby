@@ -56,6 +56,7 @@ pub type CodexRequestCallback = Arc<dyn Fn(Value) -> CallbackFuture<Value> + Sen
 pub type CodexApprovalCallback = Arc<dyn Fn(String, Value) -> CallbackFuture<Value> + Send + Sync>;
 pub type CodexNotificationCallback =
     Arc<dyn Fn(CodexNotification) -> CallbackFuture<()> + Send + Sync>;
+pub type CodexNotificationObserver = Arc<dyn Fn(&Value) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodexSubscription(u64);
@@ -295,12 +296,18 @@ impl CodexClient {
         self.shared.unsubscribe(subscription.0);
     }
 
-    #[cfg(test)]
-    fn register_notification_observer(
+    /// Observe raw parameters for one exact method on the reader, before asynchronous delivery.
+    /// A new registration for the same method replaces the previous one. The observer must
+    /// return promptly: blocking or waiting for a provider response stops the reader.
+    pub fn register_notification_observer(
         &self,
-        _method: &str,
-        _observer: Arc<dyn Fn(&Value) + Send + Sync>,
+        method: &str,
+        observer: CodexNotificationObserver,
     ) {
+        let previous = lock(&self.shared.handlers)
+            .observers
+            .insert(method.to_owned(), observer);
+        drop(previous);
     }
 
     /// Answer server requests that have no exact handler.
