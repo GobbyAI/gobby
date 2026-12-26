@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use gobby_comms::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
-    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
+    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, RateLimitSink,
+    SecretLookup,
 };
 use gobby_comms::discord::DiscordAdapter;
 use gobby_comms::email::EmailAdapter;
@@ -457,6 +458,10 @@ impl Drop for Instance {
 }
 
 impl ChannelAdapter for Instance {
+    fn bind_rate_limit(&self, sink: RateLimitSink) {
+        self.inner().bind_rate_limit(sink);
+    }
+
     fn supports_webhooks(&self) -> bool {
         self.inner().supports_webhooks()
     }
