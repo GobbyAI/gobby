@@ -27,6 +27,9 @@ pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// Python's `backupCount`.
 pub const BACKUP_COUNT: u32 = 5;
 
+// Prune and nightly repair can write the same rotating log through different instances.
+static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 /// The sweep step whose failure a record reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceEvent {
@@ -137,7 +140,28 @@ impl MaintenanceLog {
         project_id: &str,
         failure: LoggedFailure<'_>,
     ) -> Result<(), MaintenanceLogError> {
-        let line = render_failure(event, project_id, failure) + "\n";
+        self.record_line(render_failure(event, project_id, failure))
+    }
+
+    pub(super) fn record_nightly_repair(
+        &self,
+        run_id: &str,
+        project_id: &str,
+        root: &Path,
+        status: &str,
+    ) -> Result<(), MaintenanceLogError> {
+        let line = serde_json::json!({
+            "event": "nightly_repair",
+            "run_id": run_id,
+            "project_id": project_id,
+            "root_path": root.to_string_lossy(),
+            "status": status,
+        });
+        self.record_line(line.to_string())
+    }
+
+    fn record_line(&self, mut line: String) -> Result<(), MaintenanceLogError> {
+        line.push('\n');
         let size = line.len() as u64;
         if size > MAX_LOG_FILE_BYTES {
             return Err(MaintenanceLogError::TooLarge {
@@ -147,6 +171,7 @@ impl MaintenanceLog {
         }
         let mut fallback = self.fallback.lock().unwrap_or_else(PoisonError::into_inner);
         if !*fallback {
+            let _write = LOG_WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             let opened = self.open();
             *fallback = opened.is_err();
             match opened.and_then(|file| self.append(file, &line)) {

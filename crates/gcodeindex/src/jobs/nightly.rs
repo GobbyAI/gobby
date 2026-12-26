@@ -7,7 +7,7 @@ use std::time::Duration;
 use gobby_code::node::hub::job_reconcile::{
     NightlyReconcileReceipt, reconcile_project_with_gateway,
 };
-use gobby_core::child::CancelSignal;
+use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use gobby_core::project::code_index_id_for_root;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -16,7 +16,7 @@ use tokio::task::{JoinSet, spawn_blocking};
 use super::child::redact;
 use super::maintenance::{Eligibility, MaintenanceLaunch, resolve_indexed_project};
 use super::run::{JobOutcome, JobSlot};
-use super::sync::{IndexedProject, StoreError};
+use super::sync::{FailureKind, IndexedProject, StoreError};
 use command::{ScopedGcode, UNCONFIRMED_CHILD};
 
 mod command;
@@ -29,6 +29,15 @@ pub trait NightlyStore: Send + Sync {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError>;
     fn registry_state(&self, project_id: &str) -> Result<(bool, bool), StoreError>;
     fn record_receipt(&self, receipt: &NightlyReconcileReceipt) -> Result<(), StoreError>;
+
+    /// A local check that does not open a database connection.
+    fn check_admitted(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn add_child_authority(&self, _env: &mut ProviderEnvironment) {}
+
+    fn record_repair(&self, _run_id: &str, _project_id: &str, _root: &Path, _status: &str) {}
 }
 
 /// Runs at most one nightly pass on this scheduler's project inventory.
@@ -240,19 +249,31 @@ impl Pass {
         &self,
         project_id: &str,
         root: &Path,
-        environment: &gobby_core::child::ProviderEnvironment,
+        environment: &ProviderEnvironment,
     ) -> Result<(NightlyReconcileReceipt, bool), String> {
         self.check_stop()?;
+        let mut environment = environment.clone();
+        self.store.add_child_authority(&mut environment);
+        let admit = || self.check_stop();
         let mut gcode = ScopedGcode::new(
             &self.runtime,
             &self.binary,
             root,
-            environment,
+            &environment,
             self.settings.timeout,
             self.settings.report_limit_bytes,
             &self.cancel,
-        );
-        gcode.repair().map_err(|error| error.to_string())?;
+        )
+        .with_admission(&admit);
+        let repair = gcode.repair();
+        let status = match &repair {
+            Ok(()) => "completed",
+            Err(error) if error.kind == FailureKind::Timeout => "timed_out",
+            Err(_) => "failed",
+        };
+        self.store
+            .record_repair(&self.run_id, project_id, root, status);
+        repair.map_err(|error| error.to_string())?;
         let receipt = reconcile_project_with_gateway(
             &mut gcode,
             &self.run_id,
@@ -272,7 +293,7 @@ impl Pass {
         {
             Err("nightly repair stopped".to_owned())
         } else {
-            Ok(())
+            self.store.check_admitted()
         }
     }
 }

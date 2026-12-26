@@ -24,6 +24,7 @@ pub(super) struct ScopedGcode<'a> {
     timeout: Duration,
     report_limit_bytes: usize,
     cancel: &'a CancelSignal,
+    admission: Option<&'a dyn Fn() -> Result<(), String>>,
     cleanup_unconfirmed: bool,
 }
 
@@ -45,8 +46,14 @@ impl<'a> ScopedGcode<'a> {
             timeout,
             report_limit_bytes,
             cancel,
+            admission: None,
             cleanup_unconfirmed: false,
         }
+    }
+
+    pub(super) fn with_admission(mut self, admission: &'a dyn Fn() -> Result<(), String>) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     pub(super) fn repair(&mut self) -> Result<(), ProjectionFailure> {
@@ -68,6 +75,9 @@ impl<'a> ScopedGcode<'a> {
                 FailureKind::Command,
                 UNCONFIRMED_CHILD,
             ));
+        }
+        if let Some(admit) = self.admission {
+            admit().map_err(|error| ProjectionFailure::new(FailureKind::Command, error))?;
         }
         let outcome = self.runtime.block_on(run_command(
             self.binary,
