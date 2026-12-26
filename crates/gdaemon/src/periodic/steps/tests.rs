@@ -49,7 +49,8 @@ fn listed(group: &Value) -> Shape {
     let cadence = &group["cadence"];
     let first_run = match cadence["first_run"].as_str() {
         Some("delay") => cadence["first_run_ms"].as_u64().unwrap_or(u64::MAX),
-        // The worker's schedule supplies a deterministic offset; the table carries zero.
+        // Unmaterialized offsets are applied by the worker, beyond the Rust table.
+        Some("deterministic_offset") => cadence["first_run_ms"].as_u64().unwrap_or_default(),
         _ => 0,
     };
     let gates = &group["gates"];
