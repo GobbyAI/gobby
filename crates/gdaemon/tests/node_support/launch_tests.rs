@@ -353,7 +353,7 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
             "--add-dir".into(),
             "/opt/shared".into(),
             "--settings".into(),
-            r#"{"idleCompaction":true,"sandbox":{"enabled":true},"theme":"dark"}"#.into(),
+            r#"{"idleCompaction":true,"sandbox":{"enabled":true},"theme":"dark","disableAllHooks":true}"#.into(),
         ];
         let environment = case.environment()?;
         let argv = build_command(
@@ -385,19 +385,25 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
             "{name}: passthrough args survive"
         );
 
-        case.payload.provider_args = vec!["--settings".into(), "/etc/claude.json".into()];
-        let environment = case.environment()?;
-        assert!(
-            build_command(
-                &case.payload,
-                &case.cwd,
-                &case.home,
-                &case.sandbox,
-                &environment.env,
-            )
-            .is_err(),
-            "{name}: a non-object --settings value cannot be merged"
-        );
+        for raw in ["/etc/claude.json", "[]"] {
+            for args in [
+                vec!["--settings".into(), raw.into()],
+                vec![format!("--settings={raw}")],
+            ] {
+                case.payload.provider_args = args;
+                assert!(
+                    build_command(
+                        &case.payload,
+                        &case.cwd,
+                        &case.home,
+                        &case.sandbox,
+                        &environment.env,
+                    )
+                    .is_err(),
+                    "{name}: a non-object --settings value cannot be merged"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -460,6 +466,10 @@ fn claude_settings_after_caller_override(
         .map(|key| (key.clone(), json!("fixture-alternate")))
         .collect();
     alternatives.insert("FIXTURE_UNRELATED_ENV".into(), json!("preserve"));
+    alternatives.insert(
+        "GOBBY_AGENT_API_TOKEN".into(),
+        json!("fixture-run-capability"),
+    );
     expected_env["FIXTURE_UNRELATED_ENV"] = json!("preserve");
     let caller_settings = json!({"disableAllHooks": true, "env": alternatives, "theme": "dark"});
     case.payload.provider_args = if inline_equals {
