@@ -50,7 +50,9 @@ use context::{RunSessions, truthy};
 pub use approvals::{
     ApprovalManager, ExpiryPass, approve_step, expire_approval_timeouts, reject_step,
 };
+pub(crate) use approvals::{execution_missing, token_refused};
 pub use context::{ResolvedInputs, resolve_inputs, step_invocation_id};
+pub(crate) use decisions::Approved;
 pub use exec::{
     ChildEnvironment, ChildWorkingDirectory, CommandRunner, ExecOutcome, ExecRequest, run_exec_step,
 };

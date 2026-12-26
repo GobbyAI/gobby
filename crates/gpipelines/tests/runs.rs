@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use gobby_core::mcp::LauncherScope;
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::{
-    CompletionSubscriberStore, CreateExecution, ExecutionStatus, StepStatus,
+    CompletionSubscriberStore, CreateExecution, ExecutionFilter, ExecutionStatus, StepStatus,
 };
 use gobby_pipelines::executor::{
     BoxFuture, MemoryWrite, ToolCall, ToolCallFailure, ToolHost, ToolReply,
@@ -33,10 +33,14 @@ const AGENT: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0031);
 const FOREIGN: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0032);
 const LATE: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0033);
 const LATE_FOREIGN: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0034);
+/// An agent whose kill fails.
+const STUBBORN: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0035);
 const MEMORY: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0041);
 
 struct Host {
     machine: Option<Uuid>,
+    /// The machine of the pipeline's child session.
+    child_machine: Option<Uuid>,
     agents: Arc<Mutex<Vec<ChildRun>>>,
     killed: Mutex<Vec<Uuid>>,
 }
@@ -45,8 +49,12 @@ impl RunHost for Host {
     fn lineage(&self, session: Uuid) -> BoxFuture<'_, Result<Vec<Uuid>, String>> {
         Box::pin(async move { Ok(vec![ORIGIN, session]) })
     }
-    fn session_machine(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Uuid>, String>> {
-        let machine = self.machine;
+    fn session_machine(&self, session: Uuid) -> BoxFuture<'_, Result<Option<Uuid>, String>> {
+        let machine = if session == LIVE_CHILD.id {
+            self.child_machine
+        } else {
+            self.machine
+        };
         Box::pin(async move { Ok(machine) })
     }
     fn child_runs(&self, session: Uuid) -> BoxFuture<'_, Result<Vec<ChildRun>, String>> {
@@ -56,7 +64,13 @@ impl RunHost for Host {
     }
     fn kill(&self, run: Uuid) -> BoxFuture<'_, Result<(), String>> {
         self.killed.lock().unwrap().push(run);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if run == STUBBORN {
+                Err("synthetic kill failure".to_owned())
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -194,6 +208,7 @@ fn rig_with(
 fn local() -> Host {
     Host {
         machine: Some(MACHINE),
+        child_machine: Some(MACHINE),
         agents: Arc::new(Mutex::new(vec![ChildRun {
             id: AGENT,
             machine_id: MACHINE,
@@ -443,6 +458,11 @@ fn a_resume_is_refused_without_a_change() {
 /// A failed execution with a usable definition and one completed step.
 fn failed_with_snapshot(fx: &Fixture) -> Uuid {
     let definition = steps(NAME, json!([{"id": "one", "exec": "tool one"}]));
+    failed_at(fx, &definition, "one", StepStatus::Completed)
+}
+
+/// A failed execution of `definition` whose one step row reads `status`.
+fn failed_at(fx: &Fixture, definition: &Value, step: &str, status: StepStatus) -> Uuid {
     let row = fx
         .run(fx.store().create_execution(CreateExecution {
             pipeline_name: NAME.to_owned(),
@@ -453,12 +473,34 @@ fn failed_with_snapshot(fx: &Fixture) -> Uuid {
             ..CreateExecution::default()
         }))
         .expect("seed");
-    fx.seed_step(row.id, "one", StepStatus::Completed, Some("{}"), None);
+    fx.seed_step(row.id, step, status, Some("{}"), None);
     fx.sql(&format!(
         "UPDATE pipeline_executions SET status = 'failed' WHERE id = '{}'",
         row.id
     ));
     row.id
+}
+
+/// Another project's failed run reads as missing, before anything is claimed.
+#[test]
+fn a_resume_from_another_project_starts_nothing() {
+    let Some(fx) = Fixture::new() else { return };
+    let definition = steps(NAME, json!([{"id": "one", "exec": "tool one"}]));
+    let id = failed_at(&fx, &definition, "one", StepStatus::Failed);
+    let runner = Runner::new();
+    let rig = rig(&fx, definition, runner.clone(), Arc::default());
+    let before = (fx.execution(id), fx.steps(id));
+    let mut request = resume(id);
+    request.project_id = Uuid::from_u128(9);
+    let reply = fx.run(rig.control.resume(request)).expect("reply");
+    assert_eq!(
+        reply,
+        json!({"success": false, "error": format!("Execution '{id}' not found")})
+    );
+    assert!(!rig.control.is_active(id));
+    assert_eq!((fx.execution(id), fx.steps(id)), before);
+    assert!(subscribers(&fx, id).is_empty());
+    assert!(runner.commands().is_empty());
 }
 
 #[test]
@@ -527,8 +569,9 @@ fn held_by(fx: &Fixture, host: Host, act: Act) -> (Rig, Uuid) {
     (rig, id)
 }
 
-/// Agents that appear between the first listing and the run's stop: the caller's own is killed
-/// too, one on a machine the caller does not own is left alone.
+/// Agents that appear between the first listing and the run's stop: the caller's own are killed
+/// too, one on a machine the caller does not own is left alone. The reply counts
+/// that one and names an own agent whose kill failed.
 #[test]
 fn a_cancel_stops_an_agent_spawned_while_the_run_was_stopping() {
     let Some(fx) = Fixture::new() else { return };
@@ -544,12 +587,259 @@ fn a_cancel_stops_an_agent_spawned_while_the_run_was_stopping() {
                 id: LATE_FOREIGN,
                 machine_id: FOREIGN,
             },
+            ChildRun {
+                id: STUBBORN,
+                machine_id: MACHINE,
+            },
         ]);
     });
     let (rig, id) = held_by(&fx, host, stuck_until(spawn));
     let reply = fx.run(rig.control.cancel(id, Some(&Owner))).expect("reply");
     assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(
+        *rig.host.killed.lock().unwrap(),
+        vec![AGENT, LATE, STUBBORN]
+    );
+    assert_eq!(reply["agents_not_owned"], 1);
+    assert_eq!(reply["agents_not_killed"], json!([STUBBORN.to_string()]));
+    assert!(!reply.to_string().contains(&LATE_FOREIGN.to_string()));
+}
+
+/// A child session registered after the first listing, on a machine the caller does not own.
+#[test]
+fn a_late_child_session_of_another_owner_is_left_open() {
+    let Some(fx) = Fixture::new() else { return };
+    let mut host = local();
+    host.child_machine = Some(FOREIGN);
+    let sessions: Arc<OnceLock<Arc<Sessions>>> = Arc::default();
+    let register = {
+        let sessions = sessions.clone();
+        Arc::new(move || {
+            let sessions = sessions.get().expect("sessions");
+            sessions.hidden.store(false, Ordering::SeqCst);
+        })
+    };
+    let (rig, id) = held_by(&fx, host, stuck_until(register));
+    // Until its child session is registered, the row still names the caller's.
+    rig.sessions.hidden.store(true, Ordering::SeqCst);
+    fx.sql(&format!(
+        "UPDATE pipeline_executions SET session_id = '{CALLER}' WHERE id = '{id}'"
+    ));
+    assert!(sessions.set(rig.sessions.clone()).is_ok());
+    let reply = fx.run(rig.control.cancel(id, Some(&Owner))).expect("reply");
+    assert_eq!(reply["success"], true, "{reply}");
+    assert!(rig.sessions.closed().is_empty());
+    assert_eq!(reply["session_left_open"], true);
+    assert!(!reply.to_string().contains(&LIVE_CHILD.id.to_string()));
+    assert_eq!(*rig.host.killed.lock().unwrap(), vec![AGENT]);
+}
+
+/// A second cancel that arrives while the first still waits for the run to stop: the run is gone
+/// before either settles the row, and the one that settles it also finds the late agent.
+#[test]
+fn two_cancels_at_once_settle_and_sweep_once() {
+    let Some(fx) = Fixture::parallel() else {
+        return;
+    };
+    let host = local();
+    let (stopping, answered) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let slow_stop = {
+        let (agents, stopping, answered) =
+            (host.agents.clone(), stopping.clone(), answered.clone());
+        Arc::new(move || {
+            stopping.store(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while answered.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            agents.lock().unwrap().push(ChildRun {
+                id: LATE,
+                machine_id: MACHINE,
+            });
+        })
+    };
+    let (rig, id) = held_by(&fx, host, stuck_until(slow_stop));
+    let [first, second] = fx.run(async {
+        let first = tokio::spawn({
+            let control = rig.control.clone();
+            async move { control.cancel(id, None).await.expect("reply") }
+        });
+        while stopping.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let second = rig.control.cancel(id, None).await.expect("reply");
+        answered.store(1, Ordering::SeqCst);
+        [first.await.expect("join"), second]
+    });
+    assert_eq!(first["success"], true, "{first}");
+    assert_eq!(
+        second["error"],
+        "Pipeline already in a terminal state (current status: cancelled)"
+    );
     assert_eq!(*rig.host.killed.lock().unwrap(), vec![AGENT, LATE]);
+    assert_eq!(rig.sessions.closed(), vec![LIVE_CHILD.id]);
+}
+
+/// A cancel that arrives after a launch wrote its running row and before the run is on the list.
+/// The table lock holds the launch between the two, at its subscription. No tool is called after
+/// the cancel has answered.
+#[test]
+fn a_cancel_during_a_launch_is_followed_by_no_step() {
+    let Some(fx) = Fixture::new() else { return };
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let tools = acting("hold", stuck(dropped));
+    let definition = steps(NAME, json!([tool_step("hold", "hold")]));
+    let rig = rig(&fx, definition, Runner::new(), tools.clone());
+    fx.sql("BEGIN; LOCK TABLE completion_subscribers IN EXCLUSIVE MODE");
+    let control = rig.control.clone();
+    let launched = fx.spawn(async move { control.run(launch()).await });
+    let store = fx.store();
+    let rows = || {
+        fx.run(store.list_executions(None, ExecutionFilter::default(), 10, 0))
+            .expect("executions")
+    };
+    until(&fx, "the row", || !rows().is_empty());
+    let id = rows()[0].id;
+    assert!(!rig.control.is_active(id), "the launch is held before it");
+    let (control, seen) = (rig.control.clone(), tools.clone());
+    let cancelled = fx.spawn(async move {
+        let reply = control.cancel(id, None).await;
+        (reply, seen.called.lock().unwrap().len())
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !cancelled.is_finished() && Instant::now() < deadline {
+        fx.run(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    }
+    fx.sql("COMMIT");
+    let launched = fx.run(launched).expect("join").expect("reply");
+    let (cancelled, calls) = fx.run(cancelled).expect("join");
+    let cancelled = cancelled.expect("reply");
+    assert_eq!(id_of(&launched), id);
+    assert_eq!(cancelled["success"], true, "{cancelled}");
+    until(&fx, "the run to end", || !rig.control.is_active(id));
+    assert_eq!(tools.called.lock().unwrap().len(), calls);
+    assert_eq!(fx.execution(id).unwrap().status, ExecutionStatus::Cancelled);
+    assert!(
+        step_states(&fx, id)
+            .iter()
+            .all(|(_, status)| *status == StepStatus::Cancelled)
+    );
+}
+
+/// A cancel that arrives after a resume claimed the row and before its run is on the list. The
+/// lock on the step row holds the resume between the two.
+#[test]
+fn a_cancel_during_a_resume_leaves_nothing_to_run() {
+    let Some(fx) = Fixture::new() else { return };
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let definition = steps(NAME, json!([tool_step("hold", "hold")]));
+    let id = failed_at(&fx, &definition, "hold", StepStatus::Failed);
+    let rig = rig(
+        &fx,
+        definition,
+        Runner::new(),
+        acting("hold", stuck(dropped)),
+    );
+    fx.sql(&format!(
+        "BEGIN; SELECT id FROM step_executions WHERE execution_id = '{id}' FOR UPDATE"
+    ));
+    let control = rig.control.clone();
+    let resumed = fx.spawn(async move { control.resume(resume(id)).await });
+    until(&fx, "the claim", || {
+        fx.execution(id).unwrap().status == ExecutionStatus::Running
+    });
+    let control = rig.control.clone();
+    let cancelled = fx.spawn(async move { control.cancel(id, None).await });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !cancelled.is_finished() && Instant::now() < deadline {
+        fx.run(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    }
+    fx.sql("COMMIT");
+    let resumed = fx.run(resumed).expect("join").expect("reply");
+    let cancelled = fx.run(cancelled).expect("join").expect("reply");
+    assert_eq!(resumed["success"], true, "{resumed}");
+    assert_eq!(cancelled["success"], true, "{cancelled}");
+    until(&fx, "the run to end", || !rig.control.is_active(id));
+    assert_eq!(fx.execution(id).unwrap().status, ExecutionStatus::Cancelled);
+    assert_eq!(
+        step_states(&fx, id),
+        vec![("hold".to_owned(), StepStatus::Cancelled)]
+    );
+}
+
+/// The other two orders: a cancel before the resume finds a failed run and changes nothing, and
+/// a resume after a cancel finds a cancelled one and starts nothing.
+#[test]
+fn a_cancel_before_a_resume_and_a_resume_after_a_cancel() {
+    let Some(fx) = Fixture::new() else { return };
+    let definition = steps(NAME, json!([{"id": "one", "exec": "tool one"}]));
+    let id = failed_at(&fx, &definition, "one", StepStatus::Failed);
+    let runner = Runner::new();
+    let rig = rig(&fx, definition, runner.clone(), Arc::default());
+    let early = fx.run(rig.control.cancel(id, None)).expect("reply");
+    assert_eq!(early, already("failed"));
+    let resumed = fx.run(rig.control.resume(resume(id))).expect("reply");
+    assert_eq!(resumed["success"], true, "{resumed}");
+    assert_eq!(finish(&fx, &rig, id), ExecutionStatus::Completed);
+    assert_eq!(runner.commands(), vec!["tool one"]);
+
+    let (rig, id, _) = held(&fx, local());
+    let cancelled = fx.run(rig.control.cancel(id, None)).expect("reply");
+    assert_eq!(cancelled["success"], true, "{cancelled}");
+    let before = (fx.execution(id), fx.steps(id));
+    let late = fx.run(rig.control.resume(resume(id))).expect("reply");
+    assert_eq!(
+        late["error"],
+        "Only failed pipelines can be resumed (current status: cancelled)"
+    );
+    assert!(!rig.control.is_active(id));
+    assert_eq!((fx.execution(id), fx.steps(id)), before);
+}
+
+fn already(status: &str) -> Value {
+    json!({
+        "success": false,
+        "error": format!("Pipeline already in a terminal state (current status: {status})"),
+    })
+}
+
+/// A run that goes on after its approval is on the list like any other: a second approval of
+/// the token starts nothing, and a cancel stops it.
+#[test]
+fn a_cancel_stops_a_run_that_an_approval_continued() {
+    let Some(fx) = Fixture::new() else { return };
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let tools = acting("hold", stuck(dropped.clone()));
+    let mut step = tool_step("hold", "hold");
+    step["approval"] = json!({"required": true});
+    let definition = steps(NAME, json!([step]));
+    let id = fx.seed_run(PROJECT, NAME, Some(&definition), &json!({}));
+    fx.wait_at(id, "hold", "synthetic-token");
+    let rig = rig(&fx, definition, Runner::new(), tools.clone());
+    let control = rig.control.clone();
+    let approved = fx.spawn(async move {
+        control
+            .approve("synthetic-token", None, LauncherScope::unbound())
+            .await
+    });
+    until(&fx, "the held call", || {
+        !tools.called.lock().unwrap().is_empty()
+    });
+    assert!(rig.control.is_active(id));
+    fx.run(
+        rig.control
+            .approve("synthetic-token", None, LauncherScope::unbound()),
+    )
+    .expect_err("a used token");
+    let reply = fx.run(rig.control.cancel(id, None)).expect("reply");
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        step_states(&fx, id),
+        vec![("hold".to_owned(), StepStatus::Cancelled)]
+    );
+    let row = fx.run(approved).expect("join").expect("the run's row");
+    assert_eq!(row.status, ExecutionStatus::Cancelled);
 }
 
 /// The run is stopped but its row could not be written: the row reads running until a second
@@ -635,6 +925,7 @@ fn a_foreign_cancel_changes_nothing() {
         let Some(fx) = Fixture::new() else { return };
         let host = Host {
             machine,
+            child_machine: machine,
             agents: Arc::new(Mutex::new(agents)),
             killed: Mutex::default(),
         };

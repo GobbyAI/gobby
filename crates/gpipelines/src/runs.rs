@@ -8,27 +8,32 @@
 //! exist here. The caller is subscribed before the run starts, so a run that ends at once still
 //! finds its subscriber.
 //!
+//! Starting, continuing and cancelling one execution take turns, so a cancel never overlaps the
+//! moment a run is claimed and put on the list.
+//!
 //! Nothing here is wired into the daemon yet.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::LauncherScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_runtime::pystr;
 use serde_json::{Map, Value, json};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex as TurnMutex, OwnedMutexGuard, oneshot, watch};
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use crate::executions::{
-    CompletionSubscriberStore, CreateExecution, ExecutionStatus, ExecutionStore, StepStatus,
-    StepUpdate,
+    CompletionSubscriberStore, CreateExecution, ExecutionStatus, ExecutionStore, PipelineExecution,
+    StepStatus, StepUpdate,
 };
 use crate::executor::{
-    BoxFuture, CompletionDelivery, ExecError, ExecuteRequest, Executor, PipelineLoader,
-    PipelineSessions, python_json,
+    Approved, BoxFuture, CompletionDelivery, ExecError, ExecuteRequest, Executor, PipelineLoader,
+    PipelineSessions, execution_missing, python_json, token_refused,
 };
 use crate::model;
 use crate::render::input_refusal;
@@ -51,7 +56,7 @@ pub trait RunHost: Send + Sync {
     /// The running and pending agent runs a session spawned.
     fn child_runs(&self, session_id: Uuid) -> BoxFuture<'_, Result<Vec<ChildRun>, String>>;
 
-    /// Kills one agent run.
+    /// Kills one agent run. `Ok` also when it had already ended.
     fn kill(&self, run_id: Uuid) -> BoxFuture<'_, Result<(), String>>;
 }
 
@@ -92,8 +97,24 @@ pub struct RunPorts {
     pub host: Arc<dyn RunHost>,
 }
 
+/// A run in progress: how to stop it, and a channel that closes once it is gone.
+#[derive(Clone)]
+struct Run {
+    task: AbortHandle,
+    ended: watch::Receiver<()>,
+}
+
+impl Run {
+    async fn gone(mut self) {
+        while self.ended.changed().await.is_ok() {}
+    }
+}
+
 /// The runs in progress, by execution.
-type Active = Arc<Mutex<HashMap<Uuid, JoinHandle<()>>>>;
+type Active = Arc<Mutex<HashMap<Uuid, Run>>>;
+
+/// One lock per execution that is being started, continued or cancelled.
+type Turns = Mutex<HashMap<Uuid, Weak<TurnMutex<()>>>>;
 
 /// Starts, resumes and cancels pipeline runs, and owns the ones it started.
 pub struct RunControl {
@@ -106,6 +127,7 @@ pub struct RunControl {
     delivery: Arc<dyn CompletionDelivery>,
     host: Arc<dyn RunHost>,
     active: Active,
+    turns: Turns,
 }
 
 impl fmt::Debug for RunControl {
@@ -141,14 +163,16 @@ fn internal(error: String) -> DomainError {
     DomainError::new(DomainErrorClass::Internal, error)
 }
 
-fn lock(active: &Active) -> MutexGuard<'_, HashMap<Uuid, JoinHandle<()>>> {
+fn lock(active: &Active) -> MutexGuard<'_, HashMap<Uuid, Run>> {
     active.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Takes an ended run off the list, unless a later run of the same execution replaced it.
+/// Takes an ended run off the list, unless a later run of the same execution replaced it, and
+/// then reports it gone. Both happen under the list's lock.
 struct Leave {
     active: Active,
     execution_id: Uuid,
+    running: Option<watch::Sender<()>>,
 }
 
 impl Drop for Leave {
@@ -156,10 +180,11 @@ impl Drop for Leave {
         let mut active = lock(&self.active);
         let own = active
             .get(&self.execution_id)
-            .is_some_and(|run| Some(run.id()) == tokio::task::try_id());
+            .is_some_and(|run| Some(run.task.id()) == tokio::task::try_id());
         if own {
             active.remove(&self.execution_id);
         }
+        self.running.take();
     }
 }
 
@@ -175,6 +200,7 @@ impl RunControl {
             delivery: ports.delivery,
             host: ports.host,
             active: Active::default(),
+            turns: Turns::default(),
         }
     }
 
@@ -215,11 +241,13 @@ impl RunControl {
                 )));
             }
         };
+        // A cancel that came before this turn has settled the row, and the run then claims nothing.
+        let _turn = self.turn(execution.id).await;
         self.store_subscription(execution.id, session_id).await;
         let mut request = ExecuteRequest::new(pipeline, inputs, project_id);
         request.session_id = session_id;
         request.launcher = launcher;
-        self.start(execution.id, request);
+        self.execute(execution.id, request);
         Ok(json!({
             "success": true,
             "status": "running",
@@ -234,7 +262,11 @@ impl RunControl {
     /// The current definition decides only whether the pipeline still exists and is enabled.
     pub async fn resume(&self, request: ResumeRequest) -> Result<Value, DomainError> {
         let id = request.execution_id;
-        let Some(execution) = self.store.get_execution(id).await? else {
+        // Held until the run is on the list, so a cancel meets either a failed row or a listed run.
+        let _turn = self.turn(id).await;
+        // Another project's run reads as missing.
+        let found = self.store.get_execution(id).await?;
+        let Some(execution) = found.filter(|row| row.project_id == request.project_id) else {
             return Ok(refused(format!("Execution '{id}' not found")));
         };
         if execution.status != ExecutionStatus::Failed {
@@ -284,7 +316,7 @@ impl RunControl {
             Some(Value::Object(inputs)) => inputs,
             _ => Map::new(),
         };
-        // Two callers may both have read the run as failed. Only the one that claims it goes on.
+        // Another daemon may have read the run as failed too. Only the one that claims it goes on.
         if self
             .store
             .claim_failed_execution_for_resume(id)
@@ -305,10 +337,10 @@ impl RunControl {
             }
         };
         self.store_subscription(id, request.session_id).await;
-        let mut execute = ExecuteRequest::new(pipeline, inputs, request.project_id);
+        let mut execute = ExecuteRequest::new(pipeline, inputs, execution.project_id);
         execute.session_id = request.session_id.or(execution.session_id);
         execute.launcher = request.launcher;
-        self.start(id, execute);
+        self.execute(id, execute);
         Ok(json!({
             "success": true,
             "status": "resuming",
@@ -322,13 +354,57 @@ impl RunControl {
         }))
     }
 
+    /// Approves the step holding `token` and answers when its run ended or waits again, as
+    /// [`Executor::approve`] does. The run goes on in the background like any other, so a cancel
+    /// can stop it; a stopped run answers its current row.
+    pub async fn approve(
+        &self,
+        token: &str,
+        approved_by: Option<&str>,
+        launcher: LauncherScope,
+    ) -> Result<PipelineExecution, ExecError> {
+        let Some(step) = self.store.get_step_by_approval_token(token).await? else {
+            return Err(token_refused(token));
+        };
+        let id = step.execution_id;
+        let finished = {
+            let _turn = self.turn(id).await;
+            let admitted = self
+                .executor
+                .admit_approval(token, approved_by, launcher)
+                .await?;
+            let request = match admitted {
+                Approved::Continue(request) => *request,
+                Approved::Settled(execution) => return Ok(*execution),
+            };
+            let executor = Arc::clone(&self.executor);
+            let (reply, finished) = oneshot::channel();
+            self.start(id, async move {
+                let _ = reply.send(executor.continue_approved(request).await);
+            });
+            finished
+        };
+        if let Ok(result) = finished.await {
+            return result;
+        }
+        // The run was stopped. A cancel holds the turn until it has settled the row.
+        let _turn = self.turn(id).await;
+        self.store
+            .get_execution(id)
+            .await?
+            .ok_or_else(|| execution_missing(id))
+    }
+
     /// Cancels an execution and kills the agents it spawned. A bound caller that does not own the
-    /// execution and every agent listed before the stop is refused before anything changes.
+    /// execution and every agent listed before the stop is refused before anything changes. The
+    /// reply says what the cancel left behind; agents of other owners are only counted.
     pub async fn cancel(
         &self,
         execution_id: Uuid,
         caller: Option<&dyn MachineOwner>,
     ) -> Result<Value, DomainError> {
+        // A run never holds its own turn, so it can be joined below while this one is held.
+        let _turn = self.turn(execution_id).await;
         let Some(execution) = self.store.get_execution(execution_id).await? else {
             return Ok(refused(format!("Execution '{execution_id}' not found")));
         };
@@ -390,24 +466,35 @@ impl RunControl {
             }
         }
         // Read again: the run may have registered its child session, or spawned an agent, after the
-        // first read. It is too late to refuse, so an agent the caller does not own is left alone.
-        if let Ok(Some(child)) = self.child_session(execution_id).await {
-            for late in self.host.child_runs(child).await.unwrap_or_default() {
-                let known = agents.iter().any(|agent| agent.id == late.id);
-                let owned = match caller {
-                    Some(caller) => caller.require_owned(late.machine_id).await.is_ok(),
-                    None => true,
-                };
-                if !known && owned {
-                    agents.push(late);
+        // first read. It is too late to refuse, so what the caller does not own is left alone.
+        let mut not_owned = 0_usize;
+        let mut left_open = false;
+        if let Ok(Some(session)) = self.child_session(execution_id).await {
+            for late in self.host.child_runs(session).await.unwrap_or_default() {
+                if agents.iter().any(|agent| agent.id == late.id) {
+                    continue;
+                }
+                match caller {
+                    Some(caller) if caller.require_owned(late.machine_id).await.is_err() => {
+                        not_owned += 1;
+                    }
+                    _ => agents.push(late),
                 }
             }
-            let _ = self.sessions.close(child).await;
+            let owned = match caller {
+                // A session of the first read has passed the check above.
+                Some(caller) if child != Some(session) => self.owns_session(caller, session).await,
+                _ => true,
+            };
+            left_open = !owned || self.sessions.close(session).await.is_err();
         }
+        let mut not_killed = Vec::new();
         for agent in agents {
-            let _ = self.host.kill(agent.id).await;
+            if self.host.kill(agent.id).await.is_err() {
+                not_killed.push(agent.id.to_string());
+            }
         }
-        Ok(json!({
+        let mut reply = json!({
             "success": true,
             "status": "cancelled",
             "execution_id": execution_id.to_string(),
@@ -416,7 +503,17 @@ impl RunControl {
                 execution.pipeline_name,
                 &execution_id.to_string()[..8]
             ),
-        }))
+        });
+        if not_owned > 0 {
+            reply["agents_not_owned"] = json!(not_owned);
+        }
+        if !not_killed.is_empty() {
+            reply["agents_not_killed"] = json!(not_killed);
+        }
+        if left_open {
+            reply["session_left_open"] = json!(true);
+        }
+        Ok(reply)
     }
 
     /// Subscribes a session and its ancestors to an execution's completion. An execution that
@@ -430,19 +527,35 @@ impl RunControl {
     pub fn is_active(&self, execution_id: Uuid) -> bool {
         lock(&self.active)
             .get(&execution_id)
-            .is_some_and(|run| !run.is_finished())
+            .is_some_and(|run| run.ended.has_changed().is_ok())
     }
 
     /// Drops every run this control started, and returns when none is left. Their rows stay as
     /// they are for restart recovery.
     pub async fn stop(&self) {
-        let runs: Vec<JoinHandle<()>> = lock(&self.active).drain().map(|(_, run)| run).collect();
+        let runs: Vec<Run> = lock(&self.active).values().cloned().collect();
         for run in &runs {
-            run.abort();
+            run.task.abort();
         }
         for run in runs {
-            let _ = run.await;
+            run.gone().await;
         }
+    }
+
+    /// Waits for the execution's turn. Its holder is the only one to start, continue or cancel
+    /// that execution through this control.
+    async fn turn(&self, execution_id: Uuid) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            let live = turns.get(&execution_id).and_then(Weak::upgrade);
+            live.unwrap_or_else(|| {
+                let turn = Arc::new(TurnMutex::new(()));
+                turns.insert(execution_id, Arc::downgrade(&turn));
+                turn
+            })
+        };
+        turn.lock_owned().await
     }
 
     /// The current definition of an enabled pipeline, or the refusal.
@@ -457,46 +570,56 @@ impl RunControl {
         }
     }
 
-    /// Runs a stored execution in the background, under the lease it was admitted with: after
-    /// that lease is lost its writes are refused, even when this daemon holds a later one.
-    fn start(&self, execution_id: Uuid, mut request: ExecuteRequest) {
+    /// Starts a stored execution, and records a failure the executor left open.
+    fn execute(&self, execution_id: Uuid, mut request: ExecuteRequest) {
         request.execution_id = Some(execution_id);
         let (executor, store) = (Arc::clone(&self.executor), Arc::clone(&self.store));
-        let on_list = Arc::clone(&self.active);
-        let work = async move {
-            let _leave = Leave {
-                active: on_list,
-                execution_id,
-            };
+        self.start(execution_id, async move {
             match executor.execute(request).await {
                 Ok(_) | Err(ExecError::ApprovalRequired(_)) => {}
                 Err(error) => fail_unfinished(&store, execution_id, &error.to_string()).await,
             }
+        });
+    }
+
+    /// Runs `work` in the background and on the list, under the lease it was admitted with: after
+    /// that lease is lost its writes are refused, even when this daemon holds a later one. The
+    /// caller holds the execution's turn.
+    fn start(&self, execution_id: Uuid, work: impl Future<Output = ()> + Send + 'static) {
+        let (running, ended) = watch::channel(());
+        // Made outside the task, so a run dropped before its first poll is reported gone too.
+        let leave = Leave {
+            active: Arc::clone(&self.active),
+            execution_id,
+            running: Some(running),
         };
-        let work = self.pool.capture_fence().scope(work);
-        // Held across the spawn, so the run cannot leave the list before it is on it.
+        let work = async move {
+            let _leave = leave;
+            work.await;
+        };
+        let task = tokio::spawn(self.pool.capture_fence().scope(work)).abort_handle();
+        // Not locked across the spawn: a runtime that is shutting down drops the run in it.
         let mut active = lock(&self.active);
-        active.insert(execution_id, tokio::spawn(work));
+        if ended.has_changed().is_ok() {
+            active.insert(execution_id, Run { task, ended });
+        }
     }
 
     /// Drops an execution's run and waits until it is gone. A step that cancels its own run is
     /// inside that run: it is left to finish its call, after which the executor reads the
     /// cancelled row and stops.
     async fn drop_run(&self, execution_id: Uuid) {
-        let run = {
-            let mut active = lock(&self.active);
-            let own = active
-                .get(&execution_id)
-                .is_some_and(|run| Some(run.id()) == tokio::task::try_id());
-            if own {
-                None
-            } else {
-                active.remove(&execution_id)
-            }
-        };
-        if let Some(run) = run {
-            run.abort();
-            let _ = run.await;
+        let run = lock(&self.active).get(&execution_id).cloned();
+        if let Some(run) = run.filter(|run| Some(run.task.id()) != tokio::task::try_id()) {
+            run.task.abort();
+            run.gone().await;
+        }
+    }
+
+    async fn owns_session(&self, caller: &dyn MachineOwner, session_id: Uuid) -> bool {
+        match self.host.session_machine(session_id).await {
+            Ok(Some(machine)) => caller.require_owned(machine).await.is_ok(),
+            _ => false,
         }
     }
 
