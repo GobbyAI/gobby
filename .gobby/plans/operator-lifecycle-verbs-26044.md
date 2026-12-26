@@ -312,6 +312,7 @@ Targets:
 - Restage: port `src/gobby/cli/install_setup_srt.py`, lines 149 to 204, over the bytes that `crates/gdaemon/src/nodes/agents/sandbox/verify.rs` embeds. It runs before the verify and changes only a drifted runner.
 - Flags: `--checkout <DIR>`, `--candidate <PATH>` and `--expected-identity <JSON>`, all optional. Exit 0 prints nothing; a refusal prints its text on stderr and exits 1. The unhealthy-service check stays with `managed-services refusal` (4.1).
 - The sandbox flags come from the native configuration service over the bootstrap's database URL. A failed read refuses.
+- Python also refuses a checkout with uncommitted bundled content, because its startup sync publishes that content. gdaemon publishes only what it embeds, so this proof does not refuse; a test covers that dirty checkout files allow the start. A caller that can publish checkout templates keeps the refusal (lead's ruling, 2026-12-25).
 - Python tests to replay: `tests/cli/test_daemon_preflight.py`, `tests/cli/test_restart_build_root_preflight.py`, `tests/cli/test_daemon_set_coherence.py`. Security read required.
 
 **Acceptance:**
@@ -459,6 +460,7 @@ Targets:
 - Order: activation admission (1.3), the singleton gate over the shared record (1.2), protected runs (1.3), then the admin shutdown route. The route answers 409 `handoff_pending`; `--wait` retries each second up to 30 minutes and `--force` passes force. On the typed 503, run `gdaemon handoff-guard` and use the signal fallback.
 - `stop.rs` exports the stop function that restart, cutover, restore, hub-backup, pack and unpack call. It stops only a process whose identity the record proves.
 - The answer of the protected-run check can belong to a daemon that is replaced before the stop. The verb records the daemon's process and generation before admission and requires the same identity when it stops. If it changed, the verb stops nothing and asks again or returns. This holds with `--force` too, and the server's own check without force stays. An address from the environment can point away from the recorded daemon, so a refused connection alone never proves that no daemon runs.
+- `Probe::Refused` is a hint only. The probe resolves the host again after the request, and its bind check accepts an unspecified address, or any address where the system allows nonlocal binds. Before a lifecycle decision uses it, pin the resolved addresses to the request and leave an unspecified or unproven target unanswered, with a control for a wildcard and for a changed address. 3.3 needs the singleton record in the same way (readers, 2026-12-25).
 - `gdaemon handoff-guard` (2.1) releases its handoff lock before it exits, so its answer is old when the signal is sent. Before the signal fallback is activated, this leaf proves that no handoff can be staged between the successful check and the signal, and that the signal reaches the daemon generation that was checked (lead's gate, 2026-12-25).
 - A plain stop leaves the terminal host running. `--docker` calls `gdaemon managed-services stop` (4.1).
 - Goldens: `cli_v1a_stop_not_running`, `cli_v1a_stop_unknown_option`. Tests to replay: `tests/cli/test_daemon_singleton.py`, `tests/cli/test_lifecycle_daemon_commands.py`. Security read required.
@@ -561,6 +563,7 @@ Targets:
 - 3.5.3 - A path with special characters cannot add a unit field. test: `crates/gclient/src/command/service/tests.rs::unit_values_are_quoted`.
 - 3.5.4 - A manager that starts nothing leaves no reservation. test: `crates/gclient/src/command/service/tests.rs::a_failed_enable_releases_the_reservation`.
 - 3.5.5 - Tests write to temporary unit directories only. test: `crates/gclient/src/command/service/tests.rs::unit_paths_stay_in_the_test_home`.
+- 3.5.6 - A reservation that gclient issues at 1800000000.0000067 is expired at 1800000030.0000067, with the features that gclient ships. test: `crates/gclient/src/command/service/tests.rs::a_reservation_expires_exactly`.
 
 ### 3.6 status (depends: 1.4, 2.3, 3.1, 3.5)
 `kind: deliverable`
@@ -1009,6 +1012,11 @@ hub-backup restore (section 6.7 until 2026-12-25):
 - 6.6.10 - No run principal is left after the restore. test: `crates/gmaint/tests/hub_backup_restore.rs::restored_run_principals_are_removed`.
 - 6.6.11 - A running daemon refuses the restore, and no daemon starts before its last write. test: `crates/gmaint/tests/hub_backup_restore.rs::no_daemon_runs_during_a_restore`.
 - 6.6.12 - The database URL is absent from the child's arguments and from all output. test: `crates/gclient/src/command/hub_backup/tests.rs::the_url_stays_in_the_environment`.
+- 6.6.13 - The staging directory and the destination's parent are refused unless they are trusted, and nothing else can change them between validation and the rename. test: `crates/gmaint/tests/hub_backup_run.rs::publishing_needs_trusted_parents`.
+- 6.6.14 - After a failed sync of the parent the published directory stays, and its manifest, artifacts and parent are verified again. test: `crates/gmaint/tests/hub_backup_run.rs::a_failed_parent_sync_keeps_the_backup`.
+- 6.6.15 - A live PID, a held claim and a malformed PID file each refuse, through the real record and lock. test: `crates/gmaint/tests/hub_backup_restore.rs::a_restore_needs_a_proven_absence`.
+- 6.6.16 - The manifest gate refuses a backup that is too old, names another source, has one store without `restore_verified`, has a changed artifact, or has a `created_at` past a small clock tolerance; it accepts a sound one. The last refusal is an intended difference from Python. test: `crates/gmaint/tests/hub_backup_restore.rs::the_manifest_gate_names_each_refusal`.
+- 6.6.17 - A target with another port, user, database or system identifier is refused. test: `crates/gmaint/tests/hub_backup_restore.rs::the_database_target_must_match`.
 
 ### 6.8 pack and unpack (depends: 1.3, 2.1, 2.2, 3.2, 3.3, 4.3, 6.4)
 `kind: deliverable`
