@@ -27,6 +27,7 @@ pub(crate) mod daemon_notices;
 mod messaging;
 
 pub use assignment::install_assignment_notifier;
+pub(crate) use attachment_facts::MailboxFacts;
 
 const HUB_UNAVAILABLE: &str = "The Gobby PostgreSQL hub is unavailable";
 const ACTIVATION_FAILED: &str = "Agent definition activation failed";
