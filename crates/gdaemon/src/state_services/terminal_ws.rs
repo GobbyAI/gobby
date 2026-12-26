@@ -2,6 +2,8 @@
 
 use super::terminal_effects;
 use crate::family_start::ProcessFamilies;
+use crate::lifecycle::worker_channel::WorkerLink;
+use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::Pool;
@@ -45,14 +47,14 @@ pub(super) fn bind_terminal_ws(
 /// `ATTACH_HISTORY_LINES` in Python's `config/terminals.py`.
 pub(super) const ATTACH_HISTORY_LINES: usize = 500;
 
-pub(super) struct TerminalWsEffects {
+pub(super) struct TerminalWsEffects<C = WorkerLink> {
     pub(super) pool: Arc<Pool>,
     /// Absent when the terminal host is disabled.
     pub(super) host: Option<HostAttach>,
-    pub(super) ops: Option<Arc<WorkerOps>>,
+    pub(super) ops: Option<Arc<WorkerOps<C>>>,
 }
 
-impl TerminalEffects for TerminalWsEffects {
+impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C> {
     fn operator_write<'a>(
         &'a self,
         terminal: &'a Terminal,

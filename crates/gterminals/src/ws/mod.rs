@@ -185,6 +185,11 @@ pub trait TerminalEffects: Send + Sync + 'static {
         Box::pin(async { Err(EffectUnavailable) })
     }
 
+    /// Whether the lease these effects act under was lost.
+    fn authority_lost(&self) -> bool {
+        false
+    }
+
     /// How long a relay waits for an upgraded host to answer before a lost frame
     /// stream ends its attachment.
     fn reopen_window(&self) -> Duration {

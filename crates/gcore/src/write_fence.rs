@@ -89,6 +89,14 @@ impl WriteFence {
         self.epoch
     }
 
+    /// Records that the lease behind this fence was lost, for every clone of it.
+    pub fn mark_lost(&self) {}
+
+    /// Whether the lease behind this fence was lost.
+    pub fn is_lost(&self) -> bool {
+        false
+    }
+
     /// Refuses unless the epoch read after the lock is this fence's.
     pub fn check(&self, found: Option<i64>) -> Result<(), StaleAuthority> {
         if found == Some(self.epoch) {

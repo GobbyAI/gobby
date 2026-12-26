@@ -134,7 +134,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
     }
 }
 
-impl TerminalWsEffects {
+impl<C: WorkerChannel + Send + 'static> TerminalWsEffects<C> {
     /// `terminals.attach_history_lines`, read for each attach because it can change.
     pub(super) async fn history_lines(&self) -> anyhow::Result<usize> {
         let stored: Option<String> = self

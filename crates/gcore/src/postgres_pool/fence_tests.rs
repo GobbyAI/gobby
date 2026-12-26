@@ -10,6 +10,9 @@ use super::*;
 use crate::postgres_pool::{DedicatedSession, PoolSettings, TransactionError};
 use crate::write_fence::{StaleAuthority, WriteFence};
 
+#[path = "fence_tests/lost_mark.rs"]
+mod lost_mark;
+
 fn database_url() -> Option<String> {
     match gobby_test_support::hub_guard::database_url_with_env(&|name| std::env::var(name).ok()) {
         Ok(url) => Some(url),
