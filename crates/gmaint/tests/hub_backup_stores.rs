@@ -13,7 +13,7 @@ use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use gobby_maintenance::hub_backup::{falkordb, qdrant, volumes};
 use gobby_maintenance::services::docker_guard::Docker;
 use serde_json::{Value, json};
-use tempfile::{TempDir, tempdir};
+use tempfile::{TempDir, tempdir_in};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -22,6 +22,12 @@ const WAIT: Duration = Duration::from_secs(5);
 const API_KEY: &str = "fixture-qdrant-key";
 const REDIS_SECRET: &str = "fixture; redis secret !";
 const IMAGE: &str = "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+
+fn tempdir() -> io::Result<TempDir> {
+    // The backup opens every component without following links. macOS puts
+    // the default temp directory through /var, which is an alias of /private/var.
+    tempdir_in(std::env::temp_dir().canonicalize()?)
+}
 
 struct FakeDocker {
     root: TempDir,
@@ -108,6 +114,14 @@ printf '<%s>\n' "$@" >> "$FIXTURE_ROOT/redis-argv"
 [ "$REDISCLI_AUTH" = 'fixture; redis secret !' ] || exit 54
 [ "$1" = --raw ] || exit 55
 case "$2" in
+TIME)
+    if [ -f "$FIXTURE_ROOT/clock-behind" ]; then
+        /bin/rm "$FIXTURE_ROOT/clock-behind"
+        printf '20\n900000\n'
+    else
+        printf '21\n100000\n'
+    fi
+    ;;
 LASTSAVE)
     if [ -f "$FIXTURE_ROOT/saved" ] && [ -f "$FIXTURE_ROOT/ready" ] && [ ! -f "$FIXTURE_ROOT/stale" ]; then
         printf '21\n'
@@ -165,6 +179,11 @@ fn volume_fixture(archive_payload: &[u8]) -> FakeDocker {
     let fake = FakeDocker::new(
         r#"case "$1" in
 run) shift ;;
+volume)
+    [ "$2" = inspect ] && [ "$5" = fixture_data ] || exit 66
+    printf 'fixture_data\n'
+    exit 0
+    ;;
 rm)
     [ "$2" = -f ] && [ "$3" = "$(/bin/cat "$FIXTURE_ROOT/started")" ] || exit 62
     /bin/rm "$FIXTURE_ROOT/running"
@@ -173,7 +192,10 @@ rm)
 inspect)
     for name do :; done
     [ "$name" = "$(/bin/cat "$FIXTURE_ROOT/started")" ] || exit 63
-    [ ! -f "$FIXTURE_ROOT/running" ] || exit 0
+    if [ -f "$FIXTURE_ROOT/running" ]; then
+        printf '%s\n' "$name"
+        exit 0
+    fi
     printf 'Error: No such container: %s\n' "$name" >&2
     exit 1
     ;;
@@ -204,6 +226,7 @@ case "$archive" in
     ;;
 *)
     /bin/ls -ld "$destination/$archive" > "$FIXTURE_ROOT/inventory-mode" || exit 65
+    /bin/ls -ld "$destination" > "$FIXTURE_ROOT/staging-mode" || exit 67
     /bin/cat "$FIXTURE_ROOT/inventory.tar" > "$destination/$archive"
     ;;
 esac
@@ -299,6 +322,7 @@ fn snapshot_prefix(name: &str) -> Vec<(String, Vec<u8>)> {
         qdrant_json(json!({ "collections": [{ "name": "memory" }] })),
         qdrant_json(json!({ "count": 0 })),
         qdrant_json(json!({ "points": [], "next_page_offset": null })),
+        qdrant_json(json!({ "count": 0 })),
         qdrant_json(json!({ "name": name })),
     ]
 }
@@ -319,6 +343,7 @@ async fn foreign_snapshots_stay() {
             "next_page_offset": null
         })),
     );
+    responses[4] = qdrant_json(json!({ "count": 2 }));
     responses.push(("200 OK".into(), b"synthetic snapshot".to_vec()));
     responses.push(qdrant_json(json!(true)));
     let (url, server) = qdrant_fixture(responses).await;
@@ -339,6 +364,7 @@ async fn foreign_snapshots_stay() {
         "POST /collections/memory/points/count HTTP/1.1",
         "POST /collections/memory/points/scroll HTTP/1.1",
         "POST /collections/memory/points/scroll HTTP/1.1",
+        "POST /collections/memory/points/count HTTP/1.1",
         "POST /collections/memory/snapshots?wait=true HTTP/1.1",
         "GET /collections/memory/snapshots/only-this-run.snapshot HTTP/1.1",
         "DELETE /collections/memory/snapshots/only-this-run.snapshot?wait=true HTTP/1.1",
@@ -367,6 +393,157 @@ async fn foreign_snapshots_stay() {
     assert_eq!(artifacts[0].sha256, sha256);
     let mode = fs::metadata(artifact).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn paged_qdrant_digest_matches_python_in_both_orders() {
+    let first = json!({"id": 1, "payload": {"label": "first"}, "vector": [0.5, 1.0]});
+    let second = json!({"id": 2, "payload": {"label": "second"}, "vector": [1.0, 0.5]});
+    let expected = "a2fb31941979b5a553c9f71aaf212be94f3e77f6157f65b670f4e7d0ef2319c4";
+    let in_memory = gobby_maintenance::hub_backup::inventory::qdrant_points_digest(&[
+        first.clone(),
+        second.clone(),
+    ])
+    .unwrap();
+    assert_eq!(in_memory, expected);
+    let fixtures = [
+        vec![qdrant_json(
+            json!({"points": [first.clone(), second.clone()], "next_page_offset": null}),
+        )],
+        vec![
+            qdrant_json(json!({"points": [second], "next_page_offset": 2})),
+            qdrant_json(json!({"points": [first], "next_page_offset": null})),
+        ],
+    ];
+    for pages in fixtures {
+        let root = tempdir().unwrap();
+        let count = qdrant_json(json!({"count": 2}));
+        let mut responses = vec![
+            qdrant_json(json!({ "collections": [{ "name": "memory" }] })),
+            count.clone(),
+        ];
+        responses.extend(pages);
+        responses.extend([
+            count,
+            qdrant_json(json!({"name": "ours.snapshot"})),
+            ("200 OK".into(), b"fixture".to_vec()),
+            qdrant_json(json!(true)),
+        ]);
+        let (url, server) = qdrant_fixture(responses).await;
+        let (_, details) = tokio::time::timeout(
+            WAIT,
+            qdrant::capture(&url, None, root.path(), None, &CancelSignal::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(details["collections"]["memory"]["content_sha256"], expected);
+        let requests = tokio::time::timeout(WAIT, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.line.contains("/points/count"))
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn qdrant_oversized_page_fails_before_snapshot_creation() {
+    let root = tempdir().unwrap();
+    let options = qdrant::CaptureOptions {
+        max_json_bytes: 128,
+        ..Default::default()
+    };
+    let (url, server) = qdrant_fixture(vec![
+        qdrant_json(json!({"collections": [{"name": "memory"}]})),
+        qdrant_json(json!({"count": 1})),
+        qdrant_json(json!({
+            "points": [{"id": 1, "payload": "a".repeat(256), "vector": [1]}],
+            "next_page_offset": null
+        })),
+    ])
+    .await;
+    let error = tokio::time::timeout(
+        WAIT,
+        qdrant::capture(
+            &url,
+            None,
+            root.path(),
+            Some(&options),
+            &CancelSignal::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect_err("an oversized page must fail before taking the snapshot");
+    assert!(error.to_string().contains("128 byte limit"), "{error}");
+    let requests = tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(!root.path().join("qdrant").exists());
+}
+
+#[tokio::test]
+async fn qdrant_scroll_refuses_nonadvancing_offsets() {
+    for offset in [2, 3] {
+        let root = tempdir().unwrap();
+        let (url, server) = qdrant_fixture(vec![
+            qdrant_json(json!({"collections": [{"name": "memory"}]})),
+            qdrant_json(json!({"count": 5})),
+            qdrant_json(json!({"points": [{"id": 1}], "next_page_offset": 3})),
+            qdrant_json(json!({"points": [{"id": 3}], "next_page_offset": offset})),
+        ])
+        .await;
+        let error = tokio::time::timeout(
+            WAIT,
+            qdrant::capture(&url, None, root.path(), None, &CancelSignal::new()),
+        )
+        .await
+        .unwrap()
+        .expect_err("the cursor must move strictly forward");
+        assert!(error.to_string().contains("did not advance"), "{error}");
+        let requests = tokio::time::timeout(WAIT, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests.len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn qdrant_refuses_a_count_changed_after_scroll() {
+    let root = tempdir().unwrap();
+    let (url, server) = qdrant_fixture(vec![
+        qdrant_json(json!({"collections": [{"name": "memory"}]})),
+        qdrant_json(json!({"count": 1})),
+        qdrant_json(json!({"points": [{"id": 1}], "next_page_offset": null})),
+        qdrant_json(json!({"count": 2})),
+    ])
+    .await;
+    let error = tokio::time::timeout(
+        WAIT,
+        qdrant::capture(&url, None, root.path(), None, &CancelSignal::new()),
+    )
+    .await
+    .unwrap()
+    .expect_err("the backup needs two agreeing exact counts");
+    assert!(error.to_string().contains("count changed"), "{error}");
+    let requests = tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 4);
 }
 
 #[tokio::test]
@@ -419,7 +596,7 @@ async fn failed_transfer(status: &str, response: Vec<u8>, expected: &str) -> io:
         .unwrap()
         .unwrap();
     assert_eq!(
-        requests[5].line,
+        requests[6].line,
         "DELETE /collections/memory/snapshots/ours.snapshot?wait=true HTTP/1.1"
     );
     assert!(!root.path().join("qdrant/memory.snapshot").exists());
@@ -504,7 +681,7 @@ async fn qdrant_rejects_snapshot_names_with_path_components() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(!error.to_string().contains(API_KEY));
     assert!(!root.path().join("qdrant/memory.snapshot").exists());
 }
@@ -537,9 +714,9 @@ async fn qdrant_refuses_redirect_and_reports_failed_snapshot_cleanup() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
     assert_eq!(
-        requests[5].line,
+        requests[6].line,
         "DELETE /collections/memory/snapshots/ours.snapshot?wait=true HTTP/1.1"
     );
     assert!(
@@ -595,6 +772,7 @@ async fn falkor_requires_both_fresh_timestamp_and_success_status() {
 async fn store_passwords_stay_out_of_arguments() {
     let root = tempdir().unwrap();
     let fake = falkor_fixture(true);
+    fs::write(fake.root.path().join("clock-behind"), []).unwrap();
     let (artifacts, details) = tokio::time::timeout(WAIT, fake.capture_falkordb(root.path(), WAIT))
         .await
         .unwrap()
@@ -603,6 +781,8 @@ async fn store_passwords_stay_out_of_arguments() {
     let container = fake.calls("redis-argv");
     assert!(host.contains("<cp>"));
     assert!(container.contains("<GRAPH.QUERY>\n<fixture graph>"));
+    let until_save = container.split("<BGSAVE>").next().unwrap();
+    assert_eq!(until_save.matches("<TIME>").count(), 2);
     assert!(!host.contains(REDIS_SECRET));
     assert!(!container.contains(REDIS_SECRET));
     assert!(!container.contains("<-a>"));
@@ -628,6 +808,7 @@ printf '%s\n' "$REDISCLI_AUTH" >&2
 case "$2" in
 INFO) printf 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n' ;;
 LASTSAVE) printf '20\n' ;;
+TIME) printf '21\n100000\n' ;;
 BGSAVE) printf 'ERR Background save already in progress %s\n' "$REDISCLI_AUTH" ;;
 *) exit 58 ;;
 esac
@@ -686,12 +867,13 @@ async fn store_records_match_python() {
     assert!(!argv.contains("docker.sock"));
     assert_eq!(argv.matches(&format!("<{IMAGE}>")).count(), 2);
     assert_eq!(
-        argv.matches("<type=volume,src=fixture_data,dst=/source,readonly>")
+        argv.matches("<type=volume,src=fixture_data,dst=/source,readonly,volume-nocopy>")
             .count(),
         2
     );
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     assert!(fake.calls("inventory-mode").starts_with("-rw-------"));
+    assert!(fake.calls("staging-mode").starts_with("drwx------"));
     assert_eq!(
         fs::read_dir(root.path().join("volumes")).unwrap().count(),
         1
