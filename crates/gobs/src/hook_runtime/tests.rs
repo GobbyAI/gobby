@@ -42,16 +42,18 @@ fn slow_read_expires_the_snapshot_and_holds_its_only_slot() {
 
     let startup_timeout = Duration::from_secs(5);
     reads.recv_timeout(startup_timeout).expect("initial read");
-    let deadline = Instant::now() + startup_timeout;
-    while observer.snapshot().state != State::Compatible {
-        assert!(
-            Instant::now() < deadline,
-            "initial observation was never published"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
     reads.recv_timeout(startup_timeout).expect("second read");
+    // Starting the second read proves the first has already been published.
+    // Inspect the stored sample before checking what callers see after expiry.
+    assert_eq!(
+        observer
+            .observation
+            .lock()
+            .expect("observation lock")
+            .as_ref()
+            .map(|sample| sample.stamp.state),
+        Some(State::Compatible)
+    );
     let retry_window = REFRESH_INTERVAL + READ_DEADLINE + Duration::from_millis(50);
     assert_eq!(
         reads.recv_timeout(retry_window),

@@ -1047,14 +1047,21 @@ fn hook_runtime_rejects_an_oversized_valid_stamp() -> Result<()> {
 }
 
 #[cfg(unix)]
-#[test]
-fn hook_runtime_rejects_a_fifo_without_waiting_for_a_writer() -> Result<()> {
-    use std::time::{Duration, Instant};
+#[tokio::test]
+async fn hook_runtime_rejects_a_fifo_without_waiting_for_a_writer() -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::timeout;
 
     const CHILD_HOME: &str = "GOBBY_TEST_HOOK_RUNTIME_FIFO_HOME";
+    const READER_READY: &str = "FIFO fixture entering stamp observation";
     if let Some(home) = std::env::var_os(CHILD_HOME) {
         let home = Path::new(&home);
-        std::fs::write(home.join("reader-ready"), b"")?;
+        writeln!(std::io::stdout(), "\n{READER_READY}")?;
+        std::io::stdout().flush()?;
         let observation = hook_runtime::read(home);
         assert_eq!(
             observation.to_json(),
@@ -1082,39 +1089,44 @@ fn hook_runtime_rejects_a_fifo_without_waiting_for_a_writer() -> Result<()> {
             .success()
     );
 
-    let mut reader = std::process::Command::new(std::env::current_exe()?)
+    let mut reader = tokio::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
             "obs_status::hook_runtime_rejects_a_fifo_without_waiting_for_a_writer",
+            "--nocapture",
         ])
         .env(CHILD_HOME, home.path())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
-    let ready_path = home.path().join("reader-ready");
-    let mut entered = false;
-    let mut deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = reader.try_wait()? {
-            assert!(status.success(), "FIFO observation failed: {status}");
-            assert!(ready_path.is_file(), "FIFO reader child did not run");
-            return Ok(());
-        }
-        if !entered && ready_path.is_file() {
-            entered = true;
-            deadline = Instant::now() + Duration::from_secs(1);
-        }
-        if Instant::now() >= deadline {
-            match reader.kill() {
-                Ok(()) => {
-                    reader.wait()?;
+    let result: Result<()> = async {
+        let stdout = reader.stdout.take().expect("child stdout is piped");
+        let mut lines = BufReader::new(stdout).lines();
+        timeout(Duration::from_secs(5), async {
+            while let Some(line) = lines.next_line().await? {
+                if line == READER_READY {
+                    return Ok(());
                 }
-                Err(error) if reader.try_wait()?.is_none() => return Err(error.into()),
-                Err(_) => {}
             }
-            assert!(entered, "FIFO reader child did not reach the observation");
-            anyhow::bail!("FIFO observation must finish without a writer");
-        }
-        std::thread::sleep(Duration::from_millis(10));
+            anyhow::bail!("FIFO reader child exited before starting the observation");
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("FIFO reader child did not start the observation"))??;
+        let status = timeout(Duration::from_secs(1), reader.wait())
+            .await
+            .map_err(|_| anyhow::anyhow!("FIFO observation must finish without a writer"))??;
+        anyhow::ensure!(status.success(), "FIFO observation failed: {status}");
+        Ok(())
     }
+    .await;
+    if result.is_err() && reader.try_wait()?.is_none() {
+        match reader.kill().await {
+            Ok(()) => {}
+            Err(error) if reader.try_wait()?.is_none() => return Err(error.into()),
+            Err(_) => {}
+        }
+    }
+    result
 }
 
 #[test]
