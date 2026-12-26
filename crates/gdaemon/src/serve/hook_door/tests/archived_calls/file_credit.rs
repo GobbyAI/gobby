@@ -20,11 +20,13 @@ async fn on_write(seat: &Seat, key: &str, action: &str) -> Result<()> {
         .get()
         .await?
         .batch_execute(&format!(
-            "CREATE FUNCTION credit_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+            "RESET ROLE;
+             CREATE FUNCTION credit_fault() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN {action}; RETURN NEW; END $$;
              CREATE TRIGGER credit_fault BEFORE UPDATE ON session_variables FOR EACH ROW
              WHEN (NEW.variables -> '{key}' IS DISTINCT FROM OLD.variables -> '{key}')
-             EXECUTE FUNCTION credit_fault()"
+             EXECUTE FUNCTION credit_fault();
+             SET ROLE gobby_daemon_runtime"
         ))
         .await?;
     Ok(())
@@ -34,7 +36,11 @@ async fn credit_works(seat: &Seat) -> Result<()> {
     seat.pool
         .get()
         .await?
-        .batch_execute("DROP TRIGGER credit_fault ON session_variables")
+        .batch_execute(
+            "RESET ROLE;
+             DROP TRIGGER credit_fault ON session_variables;
+             SET ROLE gobby_daemon_runtime",
+        )
         .await?;
     Ok(())
 }
