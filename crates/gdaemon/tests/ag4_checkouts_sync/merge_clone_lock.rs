@@ -3,10 +3,12 @@ use anyhow::{Context, Result, ensure};
 use gobby_agents::checkout_merge_test::inherit_mutation_locks;
 use gobby_core::durable_file::try_exclusive_lock;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
+use std::net::Shutdown;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -18,6 +20,7 @@ const SUBPROCESS: &str = "ag4_checkouts_sync::merge_clone_lock::lock_subprocess"
 const ROOT: &str = "GOBBY_CHECKOUT_LOCK_WITNESS_ROOT";
 const ROLE: &str = "GOBBY_CHECKOUT_LOCK_WITNESS_ROLE";
 const REF: &str = "refs/heads/lock-witness";
+const GIT_SOCKET: &str = "git.sock";
 const WAIT: Duration = Duration::from_secs(15);
 const SPAWN_WRITER: &str = r#"
 for lock in target.lock clone.lock; do
@@ -82,19 +85,24 @@ fn holds_descriptor((device, inode): (u64, u64), across_exec: bool) -> bool {
     })
 }
 
-fn owner(root: &Path, inherit: bool) -> Result<()> {
+fn owner(root: &Path, inherit: bool, direct: bool) -> Result<()> {
     let target = lock_file(root, "target.lock")?;
     let clone = lock_file(root, "clone.lock")?;
     assert!(try_exclusive_lock(&target)?);
     assert!(try_exclusive_lock(&clone)?);
-    let mut child = Command::new("/bin/sh");
-    child
-        .args(["-c", SPAWN_WRITER, "checkout-lock-witness"])
-        .arg(std::env::current_exe()?)
-        .arg(SUBPROCESS)
-        .env(ROOT, root)
-        .env(ROLE, "writer")
-        .stdin(Stdio::null());
+    let mut child = if direct {
+        subprocess(root, "writer")?
+    } else {
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args(["-c", SPAWN_WRITER, "checkout-lock-witness"])
+            .arg(std::env::current_exe()?)
+            .arg(SUBPROCESS)
+            .env(ROOT, root)
+            .env(ROLE, "writer")
+            .stdin(Stdio::null());
+        shell
+    };
     if inherit {
         inherit_mutation_locks(&mut child, &[&target, &clone])?;
     }
@@ -119,6 +127,24 @@ fn owner(root: &Path, inherit: bool) -> Result<()> {
     }
     ensure!(child.status()?.success(), "inherited lock child failed");
     until("owner release", || Ok(root.join("release").exists()))
+}
+
+fn git_owner(root: &Path) -> Result<()> {
+    let target = lock_file(root, "target.lock")?;
+    let clone = lock_file(root, "clone.lock")?;
+    assert!(try_exclusive_lock(&target)?);
+    assert!(try_exclusive_lock(&clone)?);
+    let stream = UnixStream::connect(root.join(GIT_SOCKET))?;
+    let input = OwnedFd::from(stream.try_clone()?);
+    let output = OwnedFd::from(stream);
+    let mut git = Command::new("git");
+    git.current_dir(root)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(output));
+    inherit_mutation_locks(&mut git, &[&target, &clone])?;
+    ensure!(git.status()?.success(), "Git transaction failed");
+    Ok(())
 }
 
 fn writer(root: &Path) -> Result<()> {
@@ -147,22 +173,36 @@ fn lock_subprocess() -> Result<()> {
     let root = std::env::var_os(ROOT).context("lock witness root")?;
     let root = Path::new(&root);
     match std::env::var(ROLE)?.as_str() {
-        "owner" => owner(root, true),
-        "owner-without-inheritance" => owner(root, false),
+        "owner" => owner(root, true, false),
+        "owner-without-inheritance" => owner(root, false, false),
+        "direct-owner" => owner(root, true, true),
+        "git-owner" => git_owner(root),
         "writer" => writer(root),
         _ => anyhow::bail!("unknown lock witness role"),
     }
 }
 
-fn after_owner_death(role: &str) -> Result<([bool; 2], String)> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
+fn prepare_ref(root: &Path) -> Result<(String, String)> {
     git(root, &["init", "--initial-branch=main"])?;
     git(root, &["commit", "--allow-empty", "-m", "Synthetic base"])?;
     let original = git(root, &["rev-parse", "HEAD"])?.trim_end().to_owned();
     git(root, &["update-ref", REF, &original])?;
     git(root, &["commit", "--allow-empty", "-m", "Synthetic effect"])?;
     let incoming = git(root, &["rev-parse", "HEAD"])?.trim_end().to_owned();
+    Ok((original, incoming))
+}
+
+fn held_locks(root: &Path) -> Result<[bool; 2]> {
+    Ok([
+        !try_exclusive_lock(&lock_file(root, "target.lock")?)?,
+        !try_exclusive_lock(&lock_file(root, "clone.lock")?)?,
+    ])
+}
+
+fn after_owner_death(role: &str) -> Result<([bool; 2], String)> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (original, incoming) = prepare_ref(root)?;
     std::fs::write(root.join("old"), &original)?;
     std::fs::write(root.join("new"), &incoming)?;
 
@@ -182,10 +222,7 @@ fn after_owner_death(role: &str) -> Result<([bool; 2], String)> {
     assert!(!status.success());
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), original);
 
-    let held = [
-        !try_exclusive_lock(&lock_file(root, "target.lock")?)?,
-        !try_exclusive_lock(&lock_file(root, "clone.lock")?)?,
-    ];
+    let held = held_locks(root)?;
     std::fs::write(root.join("release"), b"")?;
     until("descendant Git effect", || {
         Ok(root.join("descendant-done").exists())
@@ -197,11 +234,18 @@ fn after_owner_death(role: &str) -> Result<([bool; 2], String)> {
     })?;
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), incoming);
     let pre_exec = std::fs::read_to_string(root.join("pre-exec-holds"))?;
-    let shell = std::fs::read_to_string(root.join("shell-holds"))?;
+    let shell = if role == "direct-owner" {
+        String::new()
+    } else {
+        format!(
+            "shell: {}",
+            std::fs::read_to_string(root.join("shell-holds"))?
+        )
+    };
     let writer = std::fs::read_to_string(root.join("writer-holds"))?;
     Ok((
         held,
-        format!("pre-exec target/clone: {pre_exec}\nshell: {shell}writer: {writer}"),
+        format!("pre-exec target/clone: {pre_exec}\n{shell}writer: {writer}"),
     ))
 }
 
@@ -222,5 +266,65 @@ fn without_inheritance_the_same_witness_observes_both_locks_released_early() -> 
         after_owner_death("owner-without-inheritance")?.0,
         [false, false]
     );
+    Ok(())
+}
+
+#[test]
+fn directly_execed_writer_inherits_both_lock_descriptors() -> Result<()> {
+    let (held, trace) = after_owner_death("direct-owner")?;
+    assert!(
+        trace.contains("writer: target.lock=true\nclone.lock=true\n"),
+        "{trace}"
+    );
+    assert_eq!(held, [true, true], "{trace}");
+    Ok(())
+}
+
+#[test]
+fn direct_git_mutator_keeps_both_locks_until_it_exits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (original, incoming) = prepare_ref(root)?;
+    let listener = UnixListener::bind(root.join(GIT_SOCKET))?;
+    listener.set_nonblocking(true)?;
+    let mut owner = subprocess(root, "git-owner")?.spawn()?;
+    let mut connection = None;
+    until("Git transaction stream", || match listener.accept() {
+        Ok((stream, _)) => {
+            connection = Some(stream);
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            ensure!(owner.try_wait()?.is_none(), "Git lock owner exited early");
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    })?;
+    let mut input = connection.context("Git transaction stream")?;
+    input.set_read_timeout(Some(WAIT))?;
+    input.set_write_timeout(Some(WAIT))?;
+    let mut replies = BufReader::new(input.try_clone()?);
+    writeln!(input, "start")?;
+    let mut reply = String::new();
+    replies.read_line(&mut reply)?;
+    assert_eq!(reply, "start: ok\n");
+    owner.kill()?;
+    assert!(!owner.wait()?.success());
+    assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), original);
+    let held = held_locks(root)?;
+    writeln!(input, "update {REF} {incoming} {original}\nprepare\ncommit")?;
+    input.shutdown(Shutdown::Write)?;
+    reply.clear();
+    replies.read_line(&mut reply)?;
+    assert_eq!(reply, "prepare: ok\n");
+    reply.clear();
+    replies.read_line(&mut reply)?;
+    assert_eq!(reply, "commit: ok\n");
+    until(
+        "direct Git exit",
+        || Ok(held_locks(root)? == [false, false]),
+    )?;
+    assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), incoming);
+    assert_eq!(held, [true, true], "Git lost both locks at exec");
     Ok(())
 }
