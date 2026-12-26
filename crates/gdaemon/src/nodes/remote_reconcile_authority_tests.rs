@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::{Pool, PoolSettings, WriteFence};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use uuid::{Uuid, uuid};
