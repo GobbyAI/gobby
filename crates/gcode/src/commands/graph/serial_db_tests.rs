@@ -1,6 +1,6 @@
 //! Graph lifecycle commands against the PostgreSQL test hub and the isolated graph store
 //! (`gobby_test_support::falkor_store`). The snapshot hold is observed, never taken, so the
-//! store's save schedule is not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+//! store's save schedule is not touched. Fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

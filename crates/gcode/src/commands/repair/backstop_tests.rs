@@ -1,7 +1,7 @@
 //! Repair's backstop against the PostgreSQL test hub and the isolated graph store
 //! (`gobby_test_support::falkor_store`), run as the managed role of a maintenance principal so
 //! row-level security applies. The backstop takes no snapshot hold, so the store's save schedule is
-//! not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+//! not touched. Fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 
 mod serial_db {
     use std::collections::{BTreeSet, HashMap};

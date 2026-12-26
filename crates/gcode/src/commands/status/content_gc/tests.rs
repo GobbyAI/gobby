@@ -2235,7 +2235,7 @@ mod falkor_store {
     /// The production delete and sweep closures of `prune_content_versions_holding` run against
     /// the isolated graph store: the expired version's graph copy is deleted under a real
     /// snapshot hold, the orphan its deletion leaves is swept, and the live version keeps its
-    /// symbol and callee. Skips when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+    /// symbol and callee. Fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
     #[test]
     #[cfg_attr(
         not(gcode_postgres_tests),

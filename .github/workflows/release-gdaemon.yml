@@ -77,6 +77,7 @@ jobs:
         run: |
           GOBBY_DATABASE_URL="$DATABASE_URL" cargo run -p gobby-daemon --bin gdaemon -- schema apply
           cargo build -p gobby-daemon --example backend_supervisor_fixture --example no_worker_serve_fixture
+          cargo build -p gobby-hooks
 
       - name: Run tests
         run: cargo nextest run --profile ci -p gobby-daemon
