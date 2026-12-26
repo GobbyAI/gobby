@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use gobby_chat::store::{self, NewMessage, StoreError};
 use gobby_chat::wire::decode_optional_fields;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -11,7 +11,7 @@ use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio::process::Command;
-use tokio::time::{sleep, timeout};
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tokio_postgres::{Client, NoTls};
 
 const HISTORY_SQL: &str =
@@ -270,6 +270,56 @@ async fn history_json_nonstring_scalar_falls_back() -> Result<()> {
 }
 
 #[tokio::test]
+async fn save_in_joins_the_callers_transaction() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let message = NewMessage {
+        conversation_id: CONVERSATION,
+        role: "user",
+        content: "part of the caller's transaction",
+        seq: None,
+        tool_calls: None,
+        content_blocks: None,
+        metadata: None,
+    };
+    let outcome: Result<()> = db
+        .pool
+        .transaction(None, async |tx| {
+            let id = store::save_in(tx, &message).await?;
+            let row = tx
+                .query_opt(
+                    "SELECT seq, content FROM chat_messages WHERE id = $1",
+                    &[&id],
+                )
+                .await?
+                .expect("the caller sees its append before committing");
+            assert_eq!(row.try_get::<_, i32>("seq")?, 1);
+            assert_eq!(row.try_get::<_, &str>("content")?, message.content);
+            bail!("the caller rolled back");
+        })
+        .await;
+    assert_eq!(
+        outcome.expect_err("the caller rolled back").to_string(),
+        "the caller rolled back"
+    );
+    assert_eq!(
+        db.history(CONVERSATION, 0, 50).await?,
+        json!({"messages": [], "max_seq": 0})
+    );
+    let id = db
+        .pool
+        .transaction(None, async |tx| store::save_in(tx, &message).await)
+        .await?;
+    let row = db
+        .client
+        .query_one("SELECT seq FROM chat_messages WHERE id = $1", &[&id])
+        .await?;
+    assert_eq!(row.try_get::<_, i32>("seq")?, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn save_interleaves_with_python_on_existing_fence() -> Result<()> {
     const SHARED: &str = "shared-producers";
     let Some(db) = Fixture::open().await? else {
@@ -308,7 +358,10 @@ async fn save_interleaves_with_python_on_existing_fence() -> Result<()> {
     let release = async {
         timeout(Duration::from_secs(12), async {
             // Both actual producers must reach the held fence before either may append.
+            let mut observations = interval(Duration::from_millis(20));
+            observations.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
+                observations.tick().await;
                 let waiting: i64 = db
                     .client
                     .query_one(
@@ -322,7 +375,6 @@ async fn save_interleaves_with_python_on_existing_fence() -> Result<()> {
                 if waiting == 2 {
                     return Ok::<(), tokio_postgres::Error>(());
                 }
-                sleep(Duration::from_millis(20)).await;
             }
         })
         .await??;

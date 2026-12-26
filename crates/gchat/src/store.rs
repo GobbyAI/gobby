@@ -126,6 +126,13 @@ pub async fn save(pool: &Pool, message: &NewMessage<'_>) -> Result<Uuid, StoreEr
     .await
 }
 
+pub async fn save_in(
+    _txn: &Transaction<'_>,
+    _message: &NewMessage<'_>,
+) -> Result<Uuid, StoreError> {
+    Ok(Uuid::nil())
+}
+
 async fn lock_producer_fence(txn: &Transaction<'_>, conversation: &str) -> Result<(), StoreError> {
     txn.execute(
         "INSERT INTO chat_attachment_cleanup_fences (scope_kind, scope_id, state)
