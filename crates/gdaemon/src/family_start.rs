@@ -165,6 +165,17 @@ async fn prepare_from(
         startup: inputs.startup,
         extensions: inputs.extensions,
     };
+    if activation.iter().any(|entry| {
+        matches!(entry.family.name(), "health" | "obs") && entry.backend != RouteBackend::Proxy
+    }) {
+        match gobby_obs::hook_runtime::Observer::start(&parts.home) {
+            Ok(observer) => parts.extensions.insert(observer),
+            Err(_) => start_warning(
+                &mut start_warnings,
+                "hook stamp observer could not start".into(),
+            ),
+        }
+    }
     if let Some(hooks) = activation
         .iter()
         .find(|entry| entry.family.name() == HOOKS_FAMILY)

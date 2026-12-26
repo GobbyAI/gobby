@@ -24,7 +24,7 @@ use axum::http::{Method, Request, Response, StatusCode, header::CONTENT_TYPE};
 use gobby_core::admission::{
     AgentClaims, InternalCall, InternalCallError, ObjectScope, OutboundRequest,
 };
-use gobby_core::bootstrap::RouteBackend;
+use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
 };
@@ -42,6 +42,7 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::state::RuntimeState;
 use gobby_obs::hook_runtime;
 use gobby_obs::status::{CodeIndexVerification, GenerationEndpoints};
 use serde_json::{Value, json};
@@ -184,6 +185,7 @@ struct StatusDoor {
     registry: Arc<BrowserTestingRegistry>,
     python: Arc<FakePython>,
     home: tempfile::TempDir,
+    stamp_observer: Arc<hook_runtime::Observer>,
 }
 
 impl StatusDoor {
@@ -206,6 +208,8 @@ impl StatusDoor {
         let home = tempfile::tempdir()?;
         let python = FakePython::new();
         let mut extensions = Extensions::new();
+        let stamp_observer = Arc::new(hook_runtime::Observer::start(home.path())?);
+        extensions.insert_shared(Arc::clone(&stamp_observer));
         extensions.insert(Arc::clone(&python) as Arc<dyn InternalCall>);
         if let Some(verification) = ports.verification {
             extensions.insert(verification as Arc<dyn CodeIndexVerification>);
@@ -244,17 +248,35 @@ impl StatusDoor {
             )
             .with_cors(CorsPolicy::default());
         state.context = Arc::new(ctx);
+        state.runtime = Some(Arc::new(RuntimeState {
+            mode: RunMode::Hub,
+            lease: None,
+            lease_state: None,
+            backend: tokio::sync::watch::channel(gobby_core::family::BackendStatus::Starting {
+                pid: 1,
+            })
+            .1,
+            backend_wait: tokio::sync::watch::channel(None).1,
+            write_token: Default::default(),
+            terminal_route: Default::default(),
+        }));
         let table = RouteTable::new(
             FAMILIES,
-            &BTreeMap::from([("obs".into(), RouteBackend::Native)]),
+            &BTreeMap::from([
+                ("obs".into(), RouteBackend::Native),
+                ("health".into(), RouteBackend::Native),
+            ]),
             &state,
         );
-        Ok(Self {
+        let fixture = Self {
             door: FrontDoor::new(state, table),
             registry,
             python,
             home,
-        })
+            stamp_observer,
+        };
+        fixture.wait_for_stamp("absent").await?;
+        Ok(fixture)
     }
 
     fn confined_cookie(&self, project: Uuid) -> String {
@@ -275,7 +297,11 @@ impl StatusDoor {
     }
 
     async fn get(&self, cookie: Option<&str>) -> Result<Reply> {
-        let mut request = Request::get(STATUS).header("host", "127.0.0.1:60887");
+        self.get_path(STATUS, cookie).await
+    }
+
+    async fn get_path(&self, path: &str, cookie: Option<&str>) -> Result<Reply> {
+        let mut request = Request::get(path).header("host", "127.0.0.1:60887");
         if let Some(cookie) = cookie {
             request = request.header("cookie", cookie);
         }
@@ -305,6 +331,47 @@ impl StatusDoor {
         std::fs::write(bin.join(".ghook-runtime.json"), contents)?;
         Ok(())
     }
+
+    async fn wait_for_stamp(&self, state: &str) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.stamp_observer.snapshot().to_json()["state"] != state {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn health_and_admin_status_use_the_same_bounded_stamp_observation() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let door = StatusDoor::new(&db, Ports::default()).await?;
+    door.python.answer(&python_reply());
+
+    let mut contents = format!(
+        r#"{{"schema_version":1,"ghook_version":"{}","response_capability":"oversized-fixture-marker"}}"#,
+        ghook_pin()
+    )
+    .into_bytes();
+    contents.resize(128 * 1024, b' ');
+    door.stamp(&contents)?;
+    door.wait_for_stamp("malformed").await?;
+
+    let public = door.get_path("/api/health", None).await?;
+    assert_eq!(public.status, StatusCode::OK);
+    let expected = diagnostic(
+        door.home.path(),
+        "malformed",
+        "Runtime stamp could not be read (OSError).",
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    assert_eq!(public.json()?["hook_runtime"], expected);
+    assert_eq!(door.status().await?["hook_runtime"], expected);
+    Ok(())
 }
 
 async fn open_db() -> Result<TestDb> {
@@ -641,6 +708,7 @@ async fn status_computes_its_own_blocks_over_the_python_reply() -> Result<()> {
     // A stale stamp degrades the rollup through the native hook runtime.
     door.python.answer(&reply);
     door.stamp(br#"{"schema_version": 1, "ghook_version": "0.0.1"}"#)?;
+    door.wait_for_stamp("stale_version").await?;
     let body = door.status().await?;
     assert_eq!(body["hook_runtime"]["state"], json!("stale_version"));
     assert_eq!(body["status"], json!("degraded"), "a stale ghook degrades");
@@ -1035,8 +1103,13 @@ fn hook_runtime_rejects_a_fifo_without_waiting_for_a_writer() -> Result<()> {
             deadline = Instant::now() + Duration::from_secs(1);
         }
         if Instant::now() >= deadline {
-            reader.kill()?;
-            reader.wait()?;
+            match reader.kill() {
+                Ok(()) => {
+                    reader.wait()?;
+                }
+                Err(error) if reader.try_wait()?.is_none() => return Err(error.into()),
+                Err(_) => {}
+            }
             assert!(entered, "FIFO reader child did not reach the observation");
             anyhow::bail!("FIFO observation must finish without a writer");
         }

@@ -90,6 +90,9 @@ impl Fixture {
         let startup = Arc::new(StartupProgress::new());
         let mut extensions = Extensions::new();
         extensions.insert_shared(startup.clone());
+        extensions.insert(
+            gobby_obs::hook_runtime::Observer::start(home.path()).expect("fixture stamp observer"),
+        );
         state.context = Arc::new(FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: Some(backend_rx),
@@ -155,6 +158,18 @@ impl Fixture {
 
     fn stamp_path(&self) -> std::path::PathBuf {
         self.home.path().join("bin").join(".ghook-runtime.json")
+    }
+
+    async fn wait_for_stamp(&self, expected: &Value) {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gobby_obs::hook_runtime::snapshot(&self.state.context).to_json() != *expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture stamp observation");
     }
 
     fn diagnostics(&self, stamp: Value) -> Value {
@@ -243,6 +258,7 @@ async fn native_health_port_matches_ready_and_degraded_python_fields_for_each_ca
         "gdaemon": {"admission": fixture.admission_report(), "degraded": []},
     });
 
+    fixture.wait_for_stamp(&expected["hook_runtime"]).await;
     for authenticated in [false, true] {
         assert_eq!(
             fixture.health(&door, authenticated, StatusCode::OK).await,
@@ -267,6 +283,7 @@ async fn native_health_port_matches_ready_and_degraded_python_fields_for_each_ca
         "response_capability": "hook-response.v1",
         "compatible": false,
     }));
+    fixture.wait_for_stamp(&expected["hook_runtime"]).await;
     assert_eq!(fixture.health(&door, false, StatusCode::OK).await, expected);
 
     std::fs::remove_file(stamp).expect("remove the fixture stamp");
@@ -275,6 +292,7 @@ async fn native_health_port_matches_ready_and_degraded_python_fields_for_each_ca
     fixture.state.context.degraded().mark("a-service");
     expected["degraded_services"] = json!(["a-service", "z-service"]);
     expected["gdaemon"]["degraded"] = expected["degraded_services"].clone();
+    fixture.wait_for_stamp(&expected["hook_runtime"]).await;
     assert_eq!(fixture.health(&door, false, StatusCode::OK).await, expected);
 }
 
@@ -288,18 +306,17 @@ async fn native_health_port_reports_a_read_error_without_publishing_the_io_cause
         .expect_err("reading the fixture stamp fails")
         .to_string();
     let door = fixture.door(Some(RouteBackend::Native));
+    let diagnostic = fixture.diagnostics(json!({
+        "state": "malformed",
+        "detail": "Runtime stamp could not be read (IsADirectoryError).",
+        "compatible": false,
+    }));
+    fixture.wait_for_stamp(&diagnostic).await;
 
     let body = fixture.health(&door, false, StatusCode::OK).await;
 
     assert_eq!(body["status"], "degraded");
-    assert_eq!(
-        body["hook_runtime"],
-        fixture.diagnostics(json!({
-            "state": "malformed",
-            "detail": "Runtime stamp could not be read (IsADirectoryError).",
-            "compatible": false,
-        }))
-    );
+    assert_eq!(body["hook_runtime"], diagnostic);
     assert!(!body.to_string().contains(&raw_error));
 }
 
