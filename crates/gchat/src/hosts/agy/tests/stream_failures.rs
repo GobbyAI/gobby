@@ -1,3 +1,4 @@
+use super::relaunch::wait_for_marker;
 use super::*;
 use crate::turn_hooks::TurnHooks;
 use crate::turn_output::{TurnNotifications, TurnStreamError};
@@ -196,6 +197,53 @@ async fn agy_refuses_a_write_if_stale_stdout_arrives_after_prepare() -> Result<(
 }
 
 #[tokio::test]
+async fn agy_process_refuses_stale_stdout_before_writing_a_prompt() -> Result<()> {
+    let fixture = Fixture::new(concat!(
+        "launch *\n",
+        "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"/fixture message\"}}\n",
+        "stdout {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"provider-id\"}}\n",
+        "stdout {\"event\":\"result\",\"result\":{\"status\":\"CANCELED\",\"conversation_id\":\"provider-id\"}}\n",
+        "write stale-ready yes\n",
+        "read-stdin\nexit 0\n",
+    ))?;
+    let request = request();
+    let mut launch = fixture.launch();
+    launch.agy_hook_proof = Some(fixture.proof(&request.target)?);
+    let hosts = fixture.hosts(&request.target, launch);
+    let first = stream_directly(&hosts, &request, Arc::new(Frames::default()))
+        .await?
+        .expect("the first prompt must complete");
+    assert_eq!(first.sdk_session_id, "provider-id");
+    wait_for_marker(&fixture.cwd.join("stale-ready")).await?;
+
+    // Reach the write guard independently of the registry's readiness check.
+    let slot = fixture
+        .host
+        .slot(&request.target)
+        .context("AGY child slot")?;
+    let (mut active, _) = slot.begin().await.context("active AGY child")?;
+    let result = active
+        .process()
+        .write_prompt(b"{\"event\":\"user\",\"message\":{\"content\":\"second prompt\"}}\n")
+        .await;
+    assert!(
+        matches!(result, Err(TurnStreamError::Connection)),
+        "stale stdout must reject the prompt before writing, got {result:?}"
+    );
+    active.keep();
+    fixture
+        .host
+        .stop(&request.target)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        fixture.record().await?.stdin.as_deref(),
+        Some(b"".as_slice())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn agy_skips_invalid_utf8_and_reads_the_next_result() -> Result<()> {
     let fixture = Fixture::new("launch *\nexit 125\n")?;
     fs::write(
@@ -372,6 +420,46 @@ async fn agy_reports_typed_output_refusal_after_one_send() -> Result<()> {
     assert_eq!(output.0.load(Ordering::SeqCst), 1);
     assert!(Record::read(&fixture.records, 2).is_none());
     Ok(())
+}
+
+#[tokio::test]
+async fn agy_dropping_the_process_lease_reaps_without_registry_cleanup() -> Result<()> {
+    let fixture = Fixture::new("launch *\nexit 125\n")?;
+    fs::write(
+        &fixture.executable,
+        concat!(
+            "#!/bin/sh\n",
+            "printf '%s' \"$$\" > child-pid.tmp\n",
+            "/bin/mv child-pid.tmp child-pid\n",
+            "exec /bin/sleep 60\n",
+        ),
+    )?;
+    let request = request();
+    let mut launch = fixture.launch();
+    launch.agy_hook_proof = Some(fixture.proof(&request.target)?);
+    fixture
+        .host
+        .start(&request, launch)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    wait_for_marker(&fixture.cwd.join("child-pid")).await?;
+    let slot = fixture
+        .host
+        .slot(&request.target)
+        .context("AGY child slot")?;
+    let (mut active, _) = slot.begin().await.context("active AGY child")?;
+    let mut record = Vec::new();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            active.process().read_record(&mut record),
+        )
+        .await
+        .is_err(),
+        "the child must be blocked on stdout when the lease is dropped"
+    );
+    drop(active);
+    assert_fixture_child_reaped(&fixture).await
 }
 
 #[tokio::test]

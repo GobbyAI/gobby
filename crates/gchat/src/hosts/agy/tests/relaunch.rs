@@ -157,7 +157,7 @@ async fn assert_relaunch(
     Ok(())
 }
 
-async fn wait_for_marker(marker: &Path) -> Result<()> {
+pub(super) async fn wait_for_marker(marker: &Path) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut interval = tokio::time::interval(Duration::from_millis(10));
         while !marker.is_file() {
@@ -165,5 +165,5 @@ async fn wait_for_marker(marker: &Path) -> Result<()> {
         }
     })
     .await
-    .context("the original AGY child did not emit its stale frame")
+    .with_context(|| format!("AGY fixture marker missing: {}", marker.display()))
 }
