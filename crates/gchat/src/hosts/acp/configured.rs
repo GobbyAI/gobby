@@ -537,14 +537,14 @@ impl ProviderHost for ConfiguredAcpHost {
             let input = output::prompt_input(request, &first_prompt);
             let tools = output::ToolObservations::new(&self.config.name);
             let permission = tools.permission(callbacks.clone(), request.request_id.clone());
+            // A failed or cancelled write may already have reached the provider.
+            launch.has_history = true;
             let prompt = live
                 .client
                 .send_with_scoped_permissions(input, permission)
                 .await;
             if prompt.is_ok() {
                 launch.awaiting_prompt = false;
-                // The provider may act on the prompt before sending its first event.
-                launch.has_history = true;
             } else {
                 let _ = tokio::time::timeout(STOP_LIMIT, self.clients.pause(live)).await;
             }
