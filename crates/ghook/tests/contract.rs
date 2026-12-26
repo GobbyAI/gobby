@@ -1120,6 +1120,279 @@ fn daemon_success_maps_deny_and_block_bodies() -> TestResult {
 }
 
 #[test]
+fn chat_tool_ignores_project_hook_disable() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    fs::create_dir(root.join(".gobby"))?;
+    fs::write(
+        root.join(".gobby/project.json"),
+        r#"{"id":"fixture-project","hooks_disabled":true}"#,
+    )?;
+    let input = serde_json::json!({
+        "session_id": "fixture-chat",
+        "tool_name": "fixture_tool",
+        "tool_input": {},
+        "workspacePaths": [root],
+    })
+    .to_string();
+
+    for (cli, cwd, decision) in [
+        ("agy", root, "/decision"),
+        ("agy", home.path(), "/decision"),
+        ("droid", root, "/hookSpecificOutput/permissionDecision"),
+    ] {
+        let run = |url: &str| {
+            run_ghook_with_dirs_and_args(
+                home.path(),
+                state.path(),
+                Some(cli),
+                Some("PreToolUse"),
+                url,
+                &input,
+                RunGhookExtras {
+                    cwd: Some(cwd),
+                    args: &[],
+                    env: &[
+                        ("GOBBY_WEB_CHAT_CHILD", "1"),
+                        ("GOBBY_PROJECT_ID", "fixture-project"),
+                    ],
+                },
+            )
+        };
+        let (url, daemon) = start_daemon(http_ok_json(
+            r#"{"decision":"deny","reason":"fixture decision"}"#,
+        ))?;
+        let output = run(&url)?;
+        assert!(output.status.success(), "{cli}");
+        let answer: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            answer.pointer(decision),
+            Some(&Value::from("deny")),
+            "{cli}"
+        );
+        assert!(join_daemon(daemon)?.contains("fixture_tool"), "{cli}");
+
+        let output = run(&closed_local_url()?)?;
+        assert!(output.status.success(), "{cli}");
+        let answer: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            answer.pointer(decision),
+            Some(&Value::from("deny")),
+            "{cli}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_tool_remains_gated_when_project_hook_disable_changes() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let root = home.path();
+    fs::create_dir(root.join(".gobby"))?;
+    let marker = root.join(".gobby/project.json");
+    let run = |url: &str| {
+        run_ghook_with_dirs_and_args(
+            root,
+            state.path(),
+            Some("agy"),
+            Some("PreToolUse"),
+            url,
+            r#"{"session_id":"fixture-chat","tool_name":"fixture_tool","tool_input":{}}"#,
+            RunGhookExtras {
+                cwd: Some(root),
+                args: &[],
+                env: &[
+                    ("GOBBY_WEB_CHAT_CHILD", "1"),
+                    ("GOBBY_PROJECT_ID", "fixture-project"),
+                ],
+            },
+        )
+    };
+
+    fs::write(&marker, r#"{"id":"fixture-project"}"#)?;
+    let (url, daemon) = start_daemon(http_ok_json(r#"{"decision":"allow"}"#))?;
+    let output = run(&url)?;
+    assert!(output.status.success());
+    assert_json_stdout(&output, serde_json::json!({"decision":"allow"}))?;
+    assert!(join_daemon(daemon)?.contains("fixture_tool"));
+
+    fs::write(&marker, r#"{"id":"fixture-project","hooks_disabled":true}"#)?;
+    for remove_marker in [false, true] {
+        if remove_marker {
+            fs::remove_file(&marker)?;
+        }
+        let output = run(&closed_local_url()?)?;
+        assert!(output.status.success());
+        let answer: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(answer["decision"], "deny", "removed={remove_marker}");
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_project_hook_disable_still_applies_outside_tool_gate() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    fs::create_dir(home.path().join(".gobby"))?;
+    fs::write(
+        home.path().join(".gobby/project.json"),
+        r#"{"id":"fixture-project","hooks_disabled":true}"#,
+    )?;
+    let closed = closed_local_url()?;
+    for (event, env) in [
+        ("PreToolUse", &[][..]),
+        ("PreToolUse", &[("GOBBY_WEB_CHAT_CHILD", "0")][..]),
+        ("SessionStart", &[("GOBBY_WEB_CHAT_CHILD", "1")][..]),
+    ] {
+        let output = run_ghook_with_dirs_and_args(
+            home.path(),
+            state.path(),
+            Some("agy"),
+            Some(event),
+            &closed,
+            "not json",
+            RunGhookExtras {
+                cwd: Some(home.path()),
+                args: &[],
+                env,
+            },
+        )?;
+        assert!(output.status.success(), "{event}");
+        if event == "PreToolUse" {
+            assert_json_stdout(&output, serde_json::json!({"decision":"allow"}))?;
+        }
+        assert_stderr_empty(&output, "project disabled outside chat tool")?;
+        assert!(!state.path().join("hooks").exists(), "{event}");
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_tool_hooks_disabled_env_refuses_agy_and_preserves_droid() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let closed = closed_local_url()?;
+    for cli in ["droid", "agy"] {
+        let output = run_ghook_with_dirs_and_args(
+            home.path(),
+            state.path(),
+            Some(cli),
+            Some("PreToolUse"),
+            &closed,
+            r#"{"session_id":"fixture-chat","tool_name":"fixture_tool","tool_input":{}}"#,
+            RunGhookExtras {
+                cwd: Some(home.path()),
+                args: &[],
+                env: &[("GOBBY_WEB_CHAT_CHILD", "1"), ("GOBBY_HOOKS_DISABLED", "1")],
+            },
+        )?;
+        assert!(output.status.success(), "{cli}");
+        let answer: Value = serde_json::from_slice(&output.stdout)?;
+        if cli == "agy" {
+            assert_eq!(answer["decision"], "deny");
+        } else {
+            assert_eq!(answer, serde_json::json!({}));
+        }
+        assert_stderr_empty(&output, "chat tool with hooks disabled in environment")?;
+        assert!(!state.path().join("hooks").exists(), "{cli}");
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_chat_pre_tool_use_denies_when_daemon_is_unavailable() -> TestResult {
+    let (exit, output, ran) = run_agy_chat_gate(&closed_local_url()?)?;
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "deny");
+    assert!(!ran);
+    Ok(())
+}
+
+#[test]
+fn agy_chat_pre_tool_use_denies_when_daemon_times_out() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let daemon = thread::spawn(move || -> io::Result<String> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(40)))?;
+        let request = read_http_request(&mut stream)?;
+        stream.read_to_end(&mut Vec::new())?;
+        Ok(request)
+    });
+    let (exit, output, ran) = run_agy_chat_gate(&url)?;
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "deny");
+    assert!(!ran);
+    assert!(join_daemon(daemon)?.contains("\"hook_type\":\"PreToolUse\""));
+    Ok(())
+}
+
+#[test]
+fn agy_chat_pre_tool_use_denies_when_daemon_refuses() -> TestResult {
+    let (url, daemon) = start_daemon(http_ok_json(
+        r#"{"decision":"deny","reason":"fixture refusal"}"#,
+    ))?;
+    let (exit, output, ran) = run_agy_chat_gate(&url)?;
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "deny");
+    assert_eq!(output["reason"], "fixture refusal");
+    assert!(!ran);
+    assert!(join_daemon(daemon)?.contains("\"hook_type\":\"PreToolUse\""));
+    Ok(())
+}
+
+#[test]
+fn agy_chat_pre_tool_use_allow_control_runs_the_fake_tool() -> TestResult {
+    let (url, daemon) = start_daemon(http_ok_json(
+        r#"{"decision":"allow","reason":"fixture allowance"}"#,
+    ))?;
+    let (exit, output, ran) = run_agy_chat_gate(&url)?;
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "allow");
+    assert_eq!(output["reason"], "fixture allowance");
+    assert!(ran);
+    assert!(join_daemon(daemon)?.contains("\"hook_type\":\"PreToolUse\""));
+    Ok(())
+}
+
+fn run_agy_chat_gate(
+    daemon_url: &str,
+) -> Result<(Option<i32>, Value, bool), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let gobby_home = tempfile::tempdir()?;
+    let output = run_ghook_with_dirs_and_args(
+        home.path(),
+        gobby_home.path(),
+        Some("agy"),
+        Some("PreToolUse"),
+        daemon_url,
+        r#"{"session_id":"fixture-agy","tool_name":"fixture_tool","tool_input":{}}"#,
+        RunGhookExtras {
+            cwd: Some(home.path()),
+            args: &[],
+            env: &[
+                ("GOBBY_WEB_CHAT_CHILD", "1"),
+                ("GOBBY_SESSION_ID", "22222222-0000-4000-8000-000000000001"),
+                ("GOBBY_PROJECT_ID", "33333333-0000-4000-8000-000000000001"),
+                (
+                    "GOBBY_AGY_LAUNCH_NONCE",
+                    "ad65d6e6-a9f2-40db-b552-20e653a948d1",
+                ),
+            ],
+        },
+    )?;
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let marker = home.path().join("fake-tool-ran");
+    if output.status.success() && answer["decision"] != "deny" {
+        fs::write(&marker, b"ran")?;
+    }
+    Ok((output.status.code(), answer, marker.exists()))
+}
+
+#[test]
 fn daemon_post_includes_local_machine_identity() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
@@ -2061,6 +2334,7 @@ fn run_diagnose_with_dirs(
         .env("GOBBY_DAEMON_URL", daemon_url)
         .env_remove("GOBBY_HOOKS_DISABLED")
         .env_remove("GOBBY_IS_SPAWNED_AGENT")
+        .env_remove("GOBBY_WEB_CHAT_CHILD")
         .env_remove("GOBBY_SHUTDOWN_HOOK_ALLOW_SECONDS")
         .env_remove("GOBBY_SOURCE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
@@ -2155,6 +2429,7 @@ fn run_ghook_with_dirs_and_args(
         .env_remove("GOBBY_DAEMON_PORT")
         .env_remove("GOBBY_HOOKS_DISABLED")
         .env_remove("GOBBY_IS_SPAWNED_AGENT")
+        .env_remove("GOBBY_WEB_CHAT_CHILD")
         .env_remove("GOBBY_PROJECT_ID")
         .env_remove("GOBBY_SESSION_ID")
         .env_remove("GOBBY_AGENT_RUN_ID")

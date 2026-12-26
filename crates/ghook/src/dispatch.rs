@@ -53,16 +53,25 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     };
     let spawn_marker = std::env::var("GOBBY_IS_SPAWNED_AGENT");
     let cfg = cfg.with_spawned_agent(spawn_marker.as_deref() == Ok("1"));
+    let web_chat_child = !matches!(
+        std::env::var("GOBBY_WEB_CHAT_CHILD").as_deref(),
+        Ok("0") | Err(std::env::VarError::NotPresent)
+    );
     let tool_fails_closed = !matches!(
         spawn_marker.as_deref(),
         Ok("0") | Err(std::env::VarError::NotPresent)
-    );
+    ) || web_chat_child;
+    let decision = DecisionHook::for_hook(cfg.source, hook_type);
+    let chat_tool = web_chat_child && matches!(decision, Some(DecisionHook::Tool));
 
     // Daemon-spawned ACP subprocesses (for example grok --acp) set
     // GOBBY_HOOKS_DISABLED=1 to stop their inherited SessionStart hook from
     // registering phantom sessions. Short-circuit before any side effects: no
     // enqueue, no POST, no terminal-context enrichment.
     if hooks_disabled_by_env() {
+        if chat_tool && cfg.source == "agy" {
+            return emit_exit(DecisionHook::Tool.deny(cfg.source, "chat hooks disabled"));
+        }
         if statusline::is_statusline_hook(cli, hook_type) {
             return ExitCode::SUCCESS;
         }
@@ -77,7 +86,6 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     }
 
     let is_critical = cfg.is_critical_hook(hook_type);
-    let decision = DecisionHook::for_hook(cfg.source, hook_type);
 
     // IMPORTANT: walk up for project context BEFORE any detach.
     // Sandbox FS-read denials or a detached process's cwd semantics on
@@ -86,7 +94,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     let mut project_root = gobby_core::project::find_project_root(&cwd);
     let managed_by_environment = has_managed_environment();
 
-    if project_hooks_disabled(project_root.as_deref()) {
+    if !chat_tool && project_hooks_disabled(project_root.as_deref()) {
         if statusline::is_statusline_hook(cli, hook_type) {
             return ExitCode::SUCCESS;
         }
@@ -129,7 +137,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
 
     if project_root.is_none() {
         project_root = project_root_from_workspace_paths(&input_data);
-        if project_hooks_disabled(project_root.as_deref()) {
+        if !chat_tool && project_hooks_disabled(project_root.as_deref()) {
             return emit_exit(continue_action(cfg.source, hook_type));
         }
     }
