@@ -14,7 +14,7 @@
 use std::fmt;
 
 use gobby_agents::effects::EffectFailure;
-use gobby_agents::remote_stop::run_workspace_held_in;
+use gobby_agents::remote_stop::{record_terminal_stopped_in, run_workspace_held_in};
 use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::runs::store::record_runtime_in;
@@ -42,6 +42,10 @@ use crate::hook_session_end::{
     RowEndedRun, SessionEndReleases, SessionEndTermination, terminate_session_end_run,
 };
 use crate::node_commands::{ExitReason, ReplyResult, ReportAgent, ReportExit};
+
+#[cfg(test)]
+#[path = "remote_reconcile_authority_tests.rs"]
+mod authority_tests;
 
 /// What a spawn identity changed on the reported run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,7 +291,11 @@ pub async fn apply_absent_started(
         let Some(run) = lock_run(tx, row.run_id).await? else {
             return Ok(None);
         };
-        if run.recovery_protected || !run.active || run.terminal_id != Some(row.terminal_id) {
+        if run.recovery_protected
+            || !run.active
+            || run.machine_id != row.machine_id
+            || run.terminal_id != Some(row.terminal_id)
+        {
             return Ok(None);
         }
         let Some(terminal) = get_for_update(tx, row.terminal_id).await? else {
@@ -296,7 +304,10 @@ pub async fn apply_absent_started(
         if terminal.machine_id == row.machine_id
             && terminal.agent_run_id == Some(row.run_id)
             && terminal.attempt_generation == attempt_generation
-            && terminal.state == State::Live
+            && matches!(
+                terminal.state,
+                State::Live | State::Orphaned | State::Exited
+            )
         {
             gobby_agents::remote_stop::hold_in(tx, row.run_id, &terminal).await?;
         }
@@ -318,7 +329,16 @@ pub async fn apply_fence_stopped(
     let Some(proof_epoch) = fence_stop_epoch(reply) else {
         return Ok(None);
     };
-    settle_exact_stop(pool, sessions, row, attempt_generation, inputs, proof_epoch).await
+    settle_exact_stop(
+        pool,
+        sessions,
+        row,
+        attempt_generation,
+        inputs,
+        proof_epoch,
+        WorkspaceAuthority::Uncertain,
+    )
+    .await
 }
 
 /// What `complete_agent_run` reads for a clean exit, built by the caller once the absence
@@ -528,6 +548,23 @@ async fn completion_unsettled(tx: &Transaction<'_>, run_id: Uuid) -> Result<bool
         .get(0))
 }
 
+#[derive(Clone, Copy)]
+enum WorkspaceAuthority {
+    Uncertain,
+    #[cfg(test)]
+    Confirmed,
+}
+
+impl WorkspaceAuthority {
+    const fn permits_release(self) -> bool {
+        match self {
+            Self::Uncertain => false,
+            #[cfg(test)]
+            Self::Confirmed => true,
+        }
+    }
+}
+
 /// Check the attempt and host epoch under the run and terminal locks.
 async fn settle_exact_stop(
     pool: &Pool,
@@ -536,6 +573,7 @@ async fn settle_exact_stop(
     attempt_generation: i32,
     inputs: DeadReasonInputs,
     proof_epoch: &str,
+    authority: WorkspaceAuthority,
 ) -> Result<Option<AbsentSettled>, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
         let Some(run) = lock_run(tx, row.run_id).await? else {
@@ -554,18 +592,17 @@ async fn settle_exact_stop(
         {
             return Ok(None);
         }
-        if run_workspace_held_in(tx, row.run_id).await? {
-            return Ok(None);
-        }
-        let terminal_changed = fail_pending_in(tx, row.terminal_id).await?;
-        // The run moved to another terminal: it is left alone (#27047).
+        // A stop for an old terminal cannot settle its run after replacement (#27047).
         if moved_off(&run, row) {
             tracing::debug!(run_id = %row.run_id, terminal_id = %row.terminal_id, "run moved off");
-            return Ok(terminal_changed.then_some(AbsentSettled {
-                terminal_changed,
-                dead: None,
-                run_failed: false,
-            }));
+            return Ok(None);
+        }
+        let held = run_workspace_held_in(tx, row.run_id).await?;
+        if held {
+            let matched = record_terminal_stopped_in(tx, row.run_id, &terminal).await?;
+            if !matched || !authority.permits_release() {
+                return Ok(None);
+            }
         }
         let (dead, run_state) = if run.active {
             let dead_run = dead_terminal_run(tx, row.run_id, &inputs).await?;
@@ -581,11 +618,23 @@ async fn settle_exact_stop(
             Some(reason) => fail_run_in(tx, sessions, row.run_id, reason).await?,
             None => false,
         };
-        if !terminal_changed && dead.is_none() {
+        if held && run_failed {
+            // The matching hold was checked under this run lock before settlement.
+            tx.execute(
+                "UPDATE agent_runs SET resume_metadata_json = (CASE
+                     WHEN jsonb_typeof(resume_metadata_json) = 'string'
+                     THEN (resume_metadata_json #>> '{}')::jsonb
+                     ELSE resume_metadata_json END) - 'remote_stop'
+                 WHERE id = $1",
+                &[&row.run_id],
+            )
+            .await?;
+        }
+        if dead.is_none() {
             return Ok(None);
         }
         Ok(Some(AbsentSettled {
-            terminal_changed,
+            terminal_changed: false,
             dead,
             run_failed,
         }))

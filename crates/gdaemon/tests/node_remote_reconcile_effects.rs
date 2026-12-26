@@ -1867,6 +1867,7 @@ async fn absence_holds_before_sweep(state: &str) -> Result<()> {
     assert_eq!(marker["attempt_generation"], attempt);
     assert_eq!(marker["expected_host_epoch"], "reconcile-effects-host");
     assert_eq!(marker["workspace_held"], true);
+    assert_eq!(marker["terminal_stop_pending"], true);
     assert!(!swept);
     assert_eq!(fixture.rows().await?, before);
     Ok(())
