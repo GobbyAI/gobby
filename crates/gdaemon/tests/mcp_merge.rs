@@ -727,19 +727,81 @@ fn merge_start_uses_the_hunk_tier_for_a_new_conflict() -> Result<()> {
 
     let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
     assert_eq!(model.prompts.lock().unwrap().len(), 1, "{started}");
-    assert_eq!(started["success"], true, "{started}");
+    assert_eq!(started["success"], false, "{started}");
     assert_eq!(started["tier"], "conflict_only_ai");
     assert_eq!(started["needs_human_review"], false);
     assert_eq!(started["resolved_files"], json!(["README.md"]));
+    assert_eq!(started["next_step"], "merge_apply", "{started}");
     let status = runtime.block_on(gateway.call(
         "merge_status",
         &json!({"resolution_id": started["resolution_id"], "include_content": true}),
     ));
     assert_eq!(status["pending_count"], 0, "{status}");
+    assert_eq!(status["resolution"]["status"], "pending", "{status}");
     assert_eq!(status["conflicts"][0]["resolved_content"], combined);
+    assert_eq!(
+        git(&gateway.root, &["diff", "--name-only", "--diff-filter=U"])?,
+        "README.md"
+    );
+    let unmerged = fs::read_to_string(gateway.root.join("README.md"))?;
+    assert!(unmerged.contains("<<<<<<<") && unmerged.contains("trunk"));
+    assert!(unmerged.contains(">>>>>>>") && unmerged.contains("incoming"));
+    assert!(!unmerged.contains(combined));
     let prompts = model.prompts.lock().unwrap();
     assert!(prompts[0].contains("trunk") && prompts[0].contains("incoming"));
     assert!(!prompts[0].contains("synthetic/other.txt"));
+    Ok(())
+}
+
+#[test]
+fn merge_apply_refuses_a_conflict_changed_after_model_resolution() -> Result<()> {
+    let answer = "Synthetic combined content.\n";
+    let model = Arc::new(Model::default());
+    let gateway = Gateway::with_model(Some(model.clone()))?;
+    incoming(&gateway, true)?;
+    let root = &gateway.root;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
+    let id = json!({"resolution_id": started["resolution_id"]});
+    let status = runtime.block_on(gateway.call("merge_status", &id));
+    assert_eq!(status["pending_count"], 1, "{status}");
+    let file = root.join("README.md");
+    let original = fs::read_to_string(&file)?;
+    let changed = original.replacen("trunk", "edited fixture", 1);
+    assert_ne!(original, changed);
+    model.answers.lock().unwrap().push(Some(answer.into()));
+    let resolved = runtime.block_on(gateway.call(
+        "merge_resolve",
+        &json!({"conflict_id": status["conflicts"][0]["id"], "use_ai": true}),
+    ));
+    assert_eq!(resolved["success"], true, "{resolved}");
+    assert_eq!(resolved["conflict"]["resolved_content"], answer);
+    assert_eq!(fs::read_to_string(&file)?, original);
+
+    let index = fs::read(root.join(".git/index"))?;
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    let target = git(root, &["rev-parse", "MERGE_HEAD"])?;
+    let mut db = connect_readwrite_without_grant(gateway._database.url())?;
+    let snapshot = |db: &mut postgres::Client| -> Result<Value> {
+        Ok(db.query_one("SELECT jsonb_build_array(to_jsonb(r),to_jsonb(c)) FROM merge_resolutions r JOIN merge_conflicts c ON c.resolution_id=r.id", &[])?.get(0))
+    };
+    let before = snapshot(&mut db)?;
+    fs::write(&file, &changed)?;
+    let refused = runtime.block_on(gateway.call("merge_apply", &id));
+    assert_eq!(refused["success"], false, "{refused}");
+    assert!(refused["error_code"].is_string(), "{refused}");
+    assert_eq!(fs::read_to_string(&file)?, changed);
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(git(root, &["rev-parse", "MERGE_HEAD"])?, target);
+    assert_eq!(snapshot(&mut db)?, before);
+
+    fs::write(&file, original)?;
+    let applied = runtime.block_on(gateway.call("merge_apply", &id));
+    assert_eq!(applied["success"], true, "{applied}");
+    assert_eq!(fs::read_to_string(&file)?, answer);
     Ok(())
 }
 
