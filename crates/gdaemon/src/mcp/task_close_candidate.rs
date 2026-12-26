@@ -95,3 +95,23 @@ pub fn fragments(
     fragments.push(attestation_fragment(pool));
     fragments
 }
+
+/// Mailbox binding for the dormant landing candidate.
+pub struct LandingMailbox;
+
+impl LandingMailbox {
+    pub fn new(_pool: Arc<Pool>) -> Self {
+        Self
+    }
+}
+
+impl gobby_tasks::landing::LandingMessages for LandingMailbox {
+    fn store<'a>(
+        &'a self,
+        _from: Uuid,
+        _to: Uuid,
+        _content: &'a str,
+    ) -> BoxFut<'a, Result<(), gobby_tasks::landing::MessageNotStored>> {
+        Box::pin(async { Err(gobby_tasks::landing::MessageNotStored) })
+    }
+}
