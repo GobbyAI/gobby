@@ -497,7 +497,7 @@ async fn replay_claim(
                     value
                 })
                 .collect::<Vec<_>>();
-            equal &= compare(side, index, &actual, expected);
+            equal &= compare(case, side, index, &actual, expected);
         }
     }
     if let Some((registry, snapshot)) = before {
@@ -575,7 +575,7 @@ async fn replay_browser(case: &Recording, context: Arc<FamilyContext>) -> bool {
             }
             actual.push(serde_json::from_str(&text).unwrap());
         }
-        equal &= compare("sender", index, &actual, &case.replies[index]);
+        equal &= compare(case, "sender", index, &actual, &case.replies[index]);
         assert!(case.peer_replies.get(index).is_none_or(Vec::is_empty));
     }
     equal
@@ -609,15 +609,47 @@ fn normalize(value: &mut Value, attachment: &str, peer: &str, epoch: Option<&str
     }
 }
 
-fn compare(side: &str, index: usize, actual: &[Value], expected: &[String]) -> bool {
-    let expected: Vec<Value> = expected
+fn compare(
+    case: &Recording,
+    side: &str,
+    index: usize,
+    actual: &[Value],
+    recorded: &[String],
+) -> bool {
+    let recorded: Vec<Value> = recorded
         .iter()
         .map(|frame| serde_json::from_str(frame).unwrap())
         .collect();
+    let expected = match (case.name.as_str(), side, index) {
+        // Accepted TERM-1 difference in docs/port/record.md. An unbound
+        // native lease cannot supply a daemon epoch for the empty page.
+        ("list_no_manager", "sender", 0) => vec![json!({
+            "type": "terminal_list",
+            "request_id": "r1",
+            "items": [],
+            "next_cursor": null,
+            "snapshot": null,
+        })],
+        // Accepted TERM-1 difference in docs/port/record.md. Native uses the
+        // failed-spawn envelope when runtime resolution returns a refusal.
+        ("create_runtime_unavailable", "sender", 0) => vec![json!({
+            "type": "terminal_create_result",
+            "request_id": "r1",
+            "success": false,
+            "code": "runtime_unavailable",
+            "reason": "synthetic runtime missing",
+            "terminal_id": null,
+            "backend": "native",
+        })],
+        _ => recorded.clone(),
+    };
     if actual == expected {
         true
     } else {
         eprintln!("frame {index} {side}: expected {expected:?}, got {actual:?}");
+        if expected != recorded {
+            eprintln!("Python recording for the named difference: {recorded:?}");
+        }
         false
     }
 }
