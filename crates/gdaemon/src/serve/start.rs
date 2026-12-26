@@ -357,6 +357,7 @@ where
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         #[cfg(unix)]
         crate::agent_spawn::production::Binding::install(&mut extensions, &path);
+        crate::agent_spawn_http::install(&mut extensions);
         #[cfg(unix)]
         let composer_release = if terminals.mode() == gobby_terminals::family::SupervisorMode::Owner {
             let gate = crate::terminal_tools::target_gate::NativeTargetGate::new(
