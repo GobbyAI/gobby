@@ -41,12 +41,12 @@ impl<C: WorkerChannel + Send + Sync + 'static> ProviderResumeWake for WorkerResu
     /// Logs nothing: the caller raises the seat's attention on a failure.
     fn resume<'a>(&'a self, resume: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome> {
         Box::pin(async move {
+            let ops = self.ops.under_lease(&self.pool);
             let queued = self.mailbox.write_provider_error_resume(resume).await;
             if !matches!(queued, Ok(Some(_))) {
                 return WakeOutcome::Failed;
             }
-            let Ok(outcomes) = dispatch_live_wakes(&self.ops, &[resume.session_id], false).await
-            else {
+            let Ok(outcomes) = dispatch_live_wakes(&ops, &[resume.session_id], false).await else {
                 return WakeOutcome::Failed;
             };
             let Some(outcome) = outcomes.first() else {

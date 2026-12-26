@@ -254,6 +254,7 @@ pub(crate) async fn monitor_pass<C>(
 where
     C: WorkerChannel + Send + 'static,
 {
+    let ops = ops.map(|ops| ops.under_lease(pool));
     let pass = match pass.await {
         // The op ends runs of its own, so a pass that lost its lease must not call it.
         Ok(_) if FenceCapture::current_refused() => return run_lease::lost(),
@@ -277,7 +278,7 @@ where
             "the unhealthy-run sweep could not check a run"
         );
     }
-    let cleaned = match ops {
+    let cleaned = match &ops {
         Some(ops) => reconcile(ops).await,
         None => {
             tracing::warn!(

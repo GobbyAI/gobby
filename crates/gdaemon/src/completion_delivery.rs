@@ -431,7 +431,7 @@ fn run_of(handoff: &CompletionHandoff) -> Uuid {
 /// One call and its reread; true when the run leaves the set.
 async fn attempt<C: WorkerChannel + Send + 'static>(
     ops: &WorkerOps<C>,
-    _pool: &Pool,
+    pool: &Pool,
     pending: &PendingRead,
     handoff: &CompletionHandoff,
 ) -> bool {
@@ -455,7 +455,11 @@ async fn attempt<C: WorkerChannel + Send + 'static>(
             }),
         ),
     };
-    match ops.invoke(op, params, Instant::now() + OP_DEADLINE).await {
+    match ops
+        .under_lease(pool)
+        .invoke(op, params, Instant::now() + OP_DEADLINE)
+        .await
+    {
         Ok(Value::Bool(false)) if op == EXISTING_OP => {
             tracing::warn!(
                 target: "gobby.agents",

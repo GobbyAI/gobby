@@ -500,6 +500,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> ComposerRelease for WorkerCompose
             let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
             let reply = self
                 .worker
+                .under_lease(&self.pool)
                 .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
                 .await
                 .map_err(|_| {

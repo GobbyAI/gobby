@@ -28,7 +28,8 @@ impl<C: WorkerChannel + Send + Sync + 'static> WakeDispatcher for WorkerWake<C> 
         &'a self,
         messages: &'a [Message],
     ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>> {
-        Box::pin(async move {
+        // One lease for the whole dispatch: the wake below is refused once this one was lost.
+        Box::pin(self.pool.effective_capture().scope(async move {
             let recipients: Vec<_> = messages.iter().map(|message| message.to_session).collect();
             let rows = self
                 .pool
@@ -84,7 +85,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WakeDispatcher for WorkerWake<C> 
                     details,
                 }
             }).collect())
-        })
+        }))
     }
 }
 
@@ -95,7 +96,8 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerWake<C> {
         }
         #[cfg(unix)]
         {
-            dispatch_live_wakes(&self.worker_ops, recipients, self.notice).await
+            let ops = self.worker_ops.under_lease(&self.pool);
+            dispatch_live_wakes(&ops, recipients, self.notice).await
         }
         #[cfg(not(unix))]
         Err("wake_dispatch_unavailable")

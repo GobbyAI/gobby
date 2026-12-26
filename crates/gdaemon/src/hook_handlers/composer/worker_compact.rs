@@ -39,6 +39,7 @@ impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
         };
         let result = self
             .worker
+            .under_lease(self.pool)
             .invoke(
                 "consume_and_schedule_handoff_compact_continuation",
                 json!({

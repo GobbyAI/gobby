@@ -99,6 +99,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpsHandoff<'_, C> {
         });
         let answered = self
             .worker
+            .under_lease(self.pool)
             .invoke(HANDOFF_DELIVERY_OP, params, deadline)
             .await
             .is_ok_and(|reply| reply.is_boolean());

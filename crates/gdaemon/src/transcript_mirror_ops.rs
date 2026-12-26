@@ -45,6 +45,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTranscriptMirror<C> {
         Box::pin(async move {
             match self
                 .ops
+                .under_lease(&self.pool)
                 .invoke(op, params, Instant::now() + INVOKE_DEADLINE)
                 .await
             {

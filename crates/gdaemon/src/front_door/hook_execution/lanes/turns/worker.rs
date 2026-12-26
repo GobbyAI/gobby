@@ -242,8 +242,9 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         if let Some((key, value)) = extra {
             params[key] = value;
         }
+        let ops = self.ops.under_lease(&self.pool);
         let (reply, client) = loop {
-            let client = self.ops.current();
+            let client = ops.current();
             let reply = match &client {
                 Some(client) if attempt.skips && self.is_hung(client) => {
                     break (Err(OpError::Unwritten), None);
@@ -253,8 +254,9 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
                         .invoke_composer(op, params.clone(), attempt.deadline)
                         .await
                 }
-                // Only a provider-limit hold waits for a worker (COORD-26902-N1).
-                None if op == ComposerOp::Block => Err(OpError::Unwritten),
+                // Only a provider-limit hold waits for a worker (COORD-26902-N1), and only
+                // while its lease holds.
+                None if op == ComposerOp::Block && !ops.lease_lost() => Err(OpError::Unwritten),
                 None => Err(OpError::NotServing),
             };
             let again = reply == Err(OpError::Unwritten)
