@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
 use gobby_obs::feedback::{
@@ -23,6 +24,7 @@ use crate::obs_periodic::lease_writer;
 
 const PROJECT: &str = "0b5f0000-0000-4000-8000-000000000d00";
 const SESSION: &str = "0b5f0000-0000-4000-8000-000000000d01";
+const OTHER_SESSION: &str = "0b5f0000-0000-4000-8000-000000000d02";
 const FIRST: &str = "0b5f0000-0000-4000-8000-000000000d11";
 const SECOND: &str = "0b5f0000-0000-4000-8000-000000000d12";
 const REVIEWER: &str = "0b5f0000-0000-4000-8000-000000000d31";
@@ -33,6 +35,12 @@ const COMPLETED: &str =
 const ACCEPTED: &str = include_str!(
     "../../../tests/contracts/feedback_inprocess/feedback_submit_review_accepted.json"
 );
+
+fn started_at() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0)
+        .single()
+        .expect("fixed review timestamp")
+}
 
 struct Fixture {
     _database: RunDatabase,
@@ -62,7 +70,10 @@ impl Fixture {
                  INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
                  VALUES ('0b5f0000-0000-4000-8000-000000000d01', 'fixture-feedback',
                          '21000000-0000-4000-8000-000000000002', 'claude',
-                         '0b5f0000-0000-4000-8000-000000000d00', 'active', 7);
+                         '0b5f0000-0000-4000-8000-000000000d00', 'active', 7),
+                        ('0b5f0000-0000-4000-8000-000000000d02', 'fixture-other',
+                         '21000000-0000-4000-8000-000000000002', 'claude',
+                         '0b5f0000-0000-4000-8000-000000000d00', 'active', 8);
                  INSERT INTO session_feedback (id, session_id, source, kind, evidence, impact,
                     frequency, created_at) VALUES
                     ('0b5f0000-0000-4000-8000-000000000d11',
@@ -83,6 +94,17 @@ impl Fixture {
 
     fn service(&self) -> FeedbackReviewService {
         self.service_with_timeout(Duration::from_secs(5))
+    }
+
+    fn report_path(&self, dry_run: bool) -> PathBuf {
+        let mut directory = self.root.path().join(".gobby/reports/feedback");
+        if dry_run {
+            directory.push("dry-run");
+        }
+        directory.join(format!(
+            "gobby-feedback-{}.md",
+            started_at().with_timezone(&Local).format("%Y%m%d")
+        ))
     }
 
     fn service_with_timeout(&self, timeout: Duration) -> FeedbackReviewService {
@@ -216,7 +238,7 @@ fn findings() -> Result<Value> {
     )?)
 }
 
-fn answer(report_path: PathBuf) -> Result<ReviewerResult> {
+fn answer() -> Result<ReviewerResult> {
     let case = recorded(ACCEPTED)?;
     Ok(ReviewerResult {
         agent_run_id: Some(Uuid::parse_str(REVIEWER)?),
@@ -227,7 +249,6 @@ fn answer(report_path: PathBuf) -> Result<ReviewerResult> {
                 .context("summary")?
                 .into(),
         ),
-        report_path: Some(report_path),
     })
 }
 
@@ -278,9 +299,12 @@ async fn obs_feedback_review_replays_python_completion() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
-    let report_path = fixture.root.path().join("report.md");
-    let reviewer = FakeReviewer::new(Ok(answer(report_path.clone())?));
-    let mut result = fixture.service().run_review(&reviewer, RUN, false).await?;
+    let report_path = fixture.report_path(false);
+    let reviewer = FakeReviewer::new(Ok(answer()?));
+    let mut result = fixture
+        .service()
+        .run_review(&reviewer, RUN, false, started_at())
+        .await?;
     result["success"] = json!(true);
     let expected = recorded(COMPLETED)?;
     assert_eq!(result["status"], expected["response"]["body"]["status"]);
@@ -323,20 +347,23 @@ async fn obs_feedback_submit_replays_python_acceptance() -> Result<()> {
         return Ok(());
     };
     let service = fixture.service();
-    let report_path = fixture.root.path().join("report.md");
+    let report_path = fixture.report_path(false);
     fixture.seed_reviewer().await?;
-    service.freeze_batch(RUN, false).await?;
+    service.freeze_batch(RUN, false, started_at()).await?;
     service
-        .assign_reviewer(RUN, Uuid::parse_str(REVIEWER)?, &report_path)
+        .assign_reviewer(RUN, Uuid::parse_str(REVIEWER)?)
         .await?;
     let expected = recorded(ACCEPTED)?;
     let summary = expected["request"]["arguments"]["summary_md"]
         .as_str()
         .context("summary")?;
+    let before = fixture.rows(RUN).await?;
     let denied = service
-        .submit_review(RUN, Uuid::nil(), findings()?, summary)
+        .submit_review(RUN, Uuid::parse_str(OTHER_SESSION)?, findings()?, summary)
         .await;
     assert!(denied.is_err());
+    assert_eq!(fixture.rows(RUN).await?, before);
+    assert_eq!(fixture.tasks().await?, json!([]));
     assert!(!report_path.exists());
     let result = service
         .submit_review(RUN, Uuid::parse_str(SESSION)?, findings()?, summary)
@@ -360,16 +387,18 @@ async fn obs_feedback_concurrent_admission_has_one_reviewer_and_one_effect_set()
         return Ok(());
     };
     let service = fixture.service();
-    let path = fixture.root.path().join("winner.md");
-    let winner = FakeReviewer::paused(answer(path.clone())?);
-    let loser = FakeReviewer::new(Ok(answer(fixture.root.path().join("loser.md"))?));
-    let owner = service.run_review(&winner, RUN, false);
+    let path = fixture.report_path(false);
+    let winner = FakeReviewer::paused(answer()?);
+    let loser = FakeReviewer::new(Ok(answer()?));
+    let owner = service.run_review(&winner, RUN, false, started_at());
     tokio::pin!(owner);
     tokio::select! {
         () = winner.entered.notified() => {},
         result = &mut owner => panic!("owner finished before reviewer entry: {result:?}"),
     }
-    let rejected = service.run_review(&loser, RETRY, false).await?;
+    let rejected = service
+        .run_review(&loser, RETRY, false, started_at())
+        .await?;
     assert_eq!(
         rejected,
         json!({"status":"no_rows","run_id":null,"rows_considered":0})
@@ -380,45 +409,71 @@ async fn obs_feedback_concurrent_admission_has_one_reviewer_and_one_effect_set()
         .context("reviewer gate")?
         .notify_one();
     let completed = owner.await?;
-    let retry = service.run_review(&loser, RUN, false).await?;
+    let retry = service.run_review(&loser, RUN, false, started_at()).await?;
     assert_eq!(completed, retry);
     assert_eq!(winner.calls.load(Ordering::SeqCst), 1);
     assert_eq!(loser.calls.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.count_runs().await?, 1);
     assert_eq!(fixture.tasks().await?.as_array().context("tasks")?.len(), 2);
     assert!(path.is_file());
-    assert!(!fixture.root.path().join("loser.md").exists());
+    assert!(fixture.rows(RETRY).await?["run"].is_null());
     Ok(())
 }
 
 #[tokio::test]
-async fn obs_feedback_reviewer_failure_and_timeout_preserve_retryable_rows() -> Result<()> {
+async fn obs_feedback_reviewer_failure_preserves_retryable_rows() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
-    let path = fixture.root.path().join("report.md");
+    let path = fixture.report_path(false);
     let failure = FakeReviewer::new(Err(ReviewerError::failed("synthetic failure")));
-    let timeout = FakeReviewer::paused(answer(path.clone())?);
-    let service = fixture.service_with_timeout(Duration::from_millis(20));
-    let failed = service.run_review(&failure, RUN, false).await;
+    let service = fixture.service();
+    let failed = service.run_review(&failure, RUN, false, started_at()).await;
     assert!(failed.is_err());
-    let timed_out = service.run_review(&timeout, RETRY, false).await;
-    assert!(timed_out.is_err());
-    for (id, expected) in [(RUN, "synthetic failure"), (RETRY, "timed out")] {
-        let db = fixture.rows(id).await?;
-        assert_eq!(db["run"]["status"], "failed");
-        assert!(
-            db["run"]["error"]
-                .as_str()
-                .context("run error")?
-                .contains(expected)
-        );
-        assert_eq!(db["feedback"][0]["reviewed"], false);
-        assert_eq!(db["feedback"][1]["reviewed"], false);
-    }
-    assert_eq!(timeout.calls.load(Ordering::SeqCst), 1);
+    let db = fixture.rows(RUN).await?;
+    assert_eq!(db["run"]["status"], "failed");
+    assert_eq!(db["run"]["error"], "synthetic failure");
+    assert_eq!(db["feedback"][0]["reviewed"], false);
+    assert_eq!(db["feedback"][1]["reviewed"], false);
     assert_eq!(fixture.tasks().await?, json!([]));
     assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn obs_feedback_reviewer_timeout_leaves_failed_run_and_retries_same_batch() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let path = fixture.report_path(false);
+    let timeout = FakeReviewer::paused(answer()?);
+    let service = fixture.service_with_timeout(Duration::from_millis(20));
+    let timed_out = service.run_review(&timeout, RUN, false, started_at()).await;
+    assert_eq!(timeout.calls.load(Ordering::SeqCst), 1);
+    assert!(timed_out.is_err());
+    let db = fixture.rows(RUN).await?;
+    assert_eq!(db["run"]["status"], "failed");
+    assert!(
+        db["run"]["error"]
+            .as_str()
+            .context("run error")?
+            .contains("timed out")
+    );
+    assert_eq!(db["feedback"][0]["reviewed"], false);
+    assert_eq!(db["feedback"][1]["reviewed"], false);
+    assert_eq!(fixture.tasks().await?, json!([]));
+    assert!(!path.exists());
+    let reviewer = FakeReviewer::new(Ok(answer()?));
+    let result = fixture
+        .service()
+        .run_review(&reviewer, RETRY, false, started_at())
+        .await?;
+    assert_eq!(result["status"], "completed");
+    let retried = fixture.rows(RETRY).await?;
+    assert_eq!(db["run"]["observations"], retried["run"]["observations"]);
+    assert_eq!(retried["feedback"][0]["review_run_id"], json!(RETRY));
+    assert_eq!(retried["feedback"][1]["review_run_id"], json!(RETRY));
+    assert!(path.is_file());
     Ok(())
 }
 
@@ -427,11 +482,14 @@ async fn obs_feedback_unknown_observation_rejects_entire_submission() -> Result<
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
-    let path = fixture.root.path().join("report.md");
-    let mut result = answer(path.clone())?;
+    let path = fixture.report_path(false);
+    let mut result = answer()?;
     result.findings["clusters"][1]["observation_ids"] = json!([Uuid::nil()]);
     let reviewer = FakeReviewer::new(Ok(result));
-    let rejected = fixture.service().run_review(&reviewer, RUN, false).await;
+    let rejected = fixture
+        .service()
+        .run_review(&reviewer, RUN, false, started_at())
+        .await;
     let error = rejected.expect_err("unknown observation must reject the result");
     assert!(error.to_string().contains("unknown"));
     let db = fixture.rows(RUN).await?;
@@ -448,8 +506,11 @@ async fn obs_feedback_missing_cited_path_marks_the_premise_unverified() -> Resul
         return Ok(());
     };
     let root = fixture.root.path();
+    fs::write(root.join("-option.rs"), "// tracked option-like name\n")?;
+    fs::write(root.join("escape.rs"), "// tracked normalized target\n")?;
     for args in [
         vec!["init", "-q"],
+        vec!["add", "--", "-option.rs", "escape.rs"],
         vec![
             "-c",
             "user.name=Fixture",
@@ -470,10 +531,19 @@ async fn obs_feedback_missing_cited_path_marks_the_premise_unverified() -> Resul
         );
     }
     fs::write(root.join("working-tree-only.rs"), "// outside HEAD\n")?;
-    let mut result = answer(root.join("report.md"))?;
-    result.findings["clusters"][0]["cited_paths"] = json!(["working-tree-only.rs"]);
+    let mut result = answer()?;
+    let paths = [
+        "working-tree-only.rs",
+        "/absolute.rs",
+        "src/../escape.rs",
+        "-option.rs",
+    ];
+    result.findings["clusters"][0]["cited_paths"] = json!(paths);
     let reviewer = FakeReviewer::new(Ok(result));
-    let run = fixture.service().run_review(&reviewer, RUN, false).await?;
+    let run = fixture
+        .service()
+        .run_review(&reviewer, RUN, false, started_at())
+        .await?;
     let tasks = fixture.tasks().await?;
     assert_eq!(run["status"], "completed");
     assert_eq!(tasks[1]["priority"], 3);
@@ -483,12 +553,16 @@ async fn obs_feedback_missing_cited_path_marks_the_premise_unverified() -> Resul
             .context("task labels")?
             .contains(&json!("unverified-premise"))
     );
-    assert!(
-        tasks[1]["description"]
-            .as_str()
-            .context("task description")?
-            .contains("working-tree-only.rs")
-    );
+    let description = tasks[1]["description"]
+        .as_str()
+        .context("task description")?;
+    let missing = description
+        .lines()
+        .find_map(|line| line.strip_prefix("Premise verification: missing at HEAD: "))
+        .context("missing premise evidence")?;
+    for path in paths {
+        assert!(missing.split(", ").any(|candidate| candidate == path));
+    }
     Ok(())
 }
 
@@ -497,10 +571,10 @@ async fn obs_feedback_open_task_duplicate_updates_observations_in_place() -> Res
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
-    let path = fixture.root.path().join("report.md");
-    let first = FakeReviewer::new(Ok(answer(path.clone())?));
+    let path = fixture.report_path(false);
+    let first = FakeReviewer::new(Ok(answer()?));
     let service = fixture.service();
-    service.run_review(&first, RUN, false).await?;
+    service.run_review(&first, RUN, false, started_at()).await?;
     let before = fixture.tasks().await?;
     fixture
         .client
@@ -509,14 +583,16 @@ async fn obs_feedback_open_task_duplicate_updates_observations_in_place() -> Res
             &[&Uuid::parse_str(SECOND)?],
         )
         .await?;
-    let mut result = answer(path.clone())?;
+    let mut result = answer()?;
     result.findings["clusters"][0]["observation_ids"] = json!([SECOND]);
     result.findings["clusters"]
         .as_array_mut()
         .context("clusters")?
         .truncate(1);
     let duplicate = FakeReviewer::new(Ok(result));
-    let retried = service.run_review(&duplicate, RETRY, false).await?;
+    let retried = service
+        .run_review(&duplicate, RETRY, false, started_at())
+        .await?;
     let after = fixture.tasks().await?;
     assert_eq!(retried["deduplicated"], 1);
     assert_eq!(retried["tasks_filed"], 0);
@@ -539,8 +615,8 @@ async fn obs_feedback_partial_retry_preserves_success_and_one_daily_report() -> 
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
-    let path = fixture.root.path().join("report.md");
-    let mut result = answer(path.clone())?;
+    let path = fixture.report_path(false);
+    let mut result = answer()?;
     result.findings["clusters"][1]["classification"] = json!("defect");
     result.findings["clusters"][1]["theme"] = json!("scheduler clock drift");
     result.findings["clusters"][1]["proposed_task"] = json!({
@@ -559,7 +635,9 @@ async fn obs_feedback_partial_retry_preserves_success_and_one_daily_report() -> 
     ).await?;
     let service = fixture.service();
     let reviewer = FakeReviewer::new(Ok(result.clone()));
-    let partial = service.run_review(&reviewer, RUN, false).await?;
+    let partial = service
+        .run_review(&reviewer, RUN, false, started_at())
+        .await?;
     let before = fixture.rows(RUN).await?;
     assert_eq!(partial["status"], "partial");
     assert_eq!(before["feedback"][0]["reviewed"], true);
@@ -584,7 +662,9 @@ async fn obs_feedback_partial_retry_preserves_success_and_one_daily_report() -> 
         .context("clusters")?
         .remove(0);
     let reviewer = FakeReviewer::new(Ok(result));
-    let retried = service.run_review(&reviewer, RETRY, false).await?;
+    let retried = service
+        .run_review(&reviewer, RETRY, false, started_at())
+        .await?;
     let after = fixture.rows(RETRY).await?;
     assert_eq!(retried["status"], "completed");
     assert_eq!(after["feedback"][0]["review_run_id"], json!(RUN));
@@ -608,12 +688,12 @@ async fn obs_feedback_dry_run_keeps_tasks_and_observations_unmodified() -> Resul
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
-    let path = fixture
-        .root
-        .path()
-        .join(".gobby/reports/feedback/dry-run/report.md");
-    let reviewer = FakeReviewer::new(Ok(answer(path.clone())?));
-    let outcome = fixture.service().run_review(&reviewer, RUN, true).await?;
+    let path = fixture.report_path(true);
+    let reviewer = FakeReviewer::new(Ok(answer()?));
+    let outcome = fixture
+        .service()
+        .run_review(&reviewer, RUN, true, started_at())
+        .await?;
     let db = fixture.rows(RUN).await?;
     assert_eq!(outcome["status"], "completed");
     assert_eq!(outcome["dry_run"], true);
@@ -625,41 +705,126 @@ async fn obs_feedback_dry_run_keeps_tasks_and_observations_unmodified() -> Resul
     assert_eq!(db["feedback"][1]["reviewed"], false);
     assert_eq!(fixture.tasks().await?, json!([]));
     assert!(path.is_file());
+    assert!(!fixture.report_path(false).exists());
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn obs_feedback_report_refuses_external_destination_and_symlink_escapes() -> Result<()> {
+async fn obs_feedback_report_refuses_external_destination() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
     let outside = tempfile::tempdir()?;
     let external = outside.path().join("external.md");
-    let redirected = fixture.root.path().join("redirected");
-    let final_link = fixture.root.path().join("target.md");
-    std::os::unix::fs::symlink(outside.path(), &redirected)?;
-    std::os::unix::fs::symlink(&external, &final_link)?;
-    let service = fixture.service();
-    for (id, path) in [
-        (RUN, external.clone()),
-        (RETRY, redirected.join("external.md")),
-        (
-            Uuid::from_u128(0xb5f0000000040008000000000000d43),
-            final_link,
-        ),
-    ] {
-        let mut result = answer(path)?;
-        result.findings["clusters"][0]["proposed_task"] = Value::Null;
-        let reviewer = FakeReviewer::new(Ok(result));
-        let refused = service.run_review(&reviewer, id, false).await;
-        assert!(refused.is_err(), "external report path was accepted");
-        assert!(!external.exists());
-        let db = fixture.rows(id).await?;
-        assert_eq!(db["run"]["status"], "failed");
-        assert_eq!(db["feedback"][0]["reviewed"], false);
-    }
+    let (refused, before, after) = submit_with_forged_report_path(&fixture, &external).await?;
+    assert!(refused, "external report path was accepted");
+    assert!(!external.exists());
+    assert_eq!(after, before);
+    assert!(!fixture.report_path(false).exists());
     Ok(())
+}
+
+#[tokio::test]
+async fn obs_feedback_report_refuses_other_paths_inside_project() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let source = fixture.root.path().join("source.md");
+    fs::write(&source, "original source\n")?;
+    let (refused, before, after) = submit_with_forged_report_path(&fixture, &source).await?;
+    assert!(refused, "report accepted an in-project source path");
+    assert_eq!(fs::read_to_string(source)?, "original source\n");
+    assert_eq!(after, before);
+    assert!(!fixture.report_path(false).exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn obs_feedback_report_refuses_symlinked_parent_inside_project() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let outside = tempfile::tempdir()?;
+    let path = fixture.report_path(false);
+    let external = outside
+        .path()
+        .join(path.file_name().context("report name")?);
+    let redirected = path.parent().context("report directory")?;
+    fs::create_dir_all(redirected.parent().context("reports directory")?)?;
+    std::os::unix::fs::symlink(outside.path(), redirected)?;
+    let (refused, rows) = review_report_without_tasks(&fixture).await?;
+    assert!(
+        refused,
+        "report followed the project-internal parent symlink"
+    );
+    assert!(!external.exists());
+    assert_eq!(rows["run"]["status"], "failed");
+    assert_eq!(rows["feedback"][0]["reviewed"], false);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn obs_feedback_report_refuses_symlinked_leaf_inside_project() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let outside = tempfile::tempdir()?;
+    let external = outside.path().join("external.md");
+    let final_link = fixture.report_path(false);
+    fs::create_dir_all(final_link.parent().context("report directory")?)?;
+    std::os::unix::fs::symlink(&external, &final_link)?;
+    let (refused, rows) = review_report_without_tasks(&fixture).await?;
+    assert!(refused, "report accepted the project-internal leaf symlink");
+    assert!(!external.exists());
+    assert_eq!(rows["run"]["status"], "failed");
+    assert_eq!(rows["feedback"][0]["reviewed"], false);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn review_report_without_tasks(fixture: &Fixture) -> Result<(bool, Value)> {
+    let mut result = answer()?;
+    result.findings["clusters"][0]["proposed_task"] = Value::Null;
+    let reviewer = FakeReviewer::new(Ok(result));
+    let outcome = fixture
+        .service()
+        .run_review(&reviewer, RUN, false, started_at())
+        .await;
+    Ok((outcome.is_err(), fixture.rows(RUN).await?))
+}
+
+async fn submit_with_forged_report_path(
+    fixture: &Fixture,
+    destination: &Path,
+) -> Result<(bool, Value, Value)> {
+    let service = fixture.service();
+    fixture.seed_reviewer().await?;
+    service.freeze_batch(RUN, false, started_at()).await?;
+    service
+        .assign_reviewer(RUN, Uuid::parse_str(REVIEWER)?)
+        .await?;
+    let destination = destination.to_str().context("forged report path")?;
+    fixture
+        .client
+        .execute(
+            "UPDATE feedback_review_runs
+                SET actions = jsonb_set(actions, '{report_path}', to_jsonb($2::text))
+              WHERE id = $1",
+            &[&RUN, &destination],
+        )
+        .await?;
+    let before = fixture.rows(RUN).await?;
+    let outcome = service
+        .submit_review(
+            RUN,
+            Uuid::parse_str(SESSION)?,
+            findings()?,
+            "Synthetic summary.",
+        )
+        .await;
+    Ok((outcome.is_err(), before, fixture.rows(RUN).await?))
 }
 
 #[tokio::test]
@@ -668,16 +833,18 @@ async fn obs_feedback_revoked_lease_admits_no_run_or_submission() -> Result<()> 
         return Ok(());
     };
     let service = fixture.service();
-    let path = fixture.root.path().join("report.md");
+    let path = fixture.report_path(false);
     fixture.seed_reviewer().await?;
-    service.freeze_batch(RUN, false).await?;
+    service.freeze_batch(RUN, false, started_at()).await?;
     service
-        .assign_reviewer(RUN, Uuid::parse_str(REVIEWER)?, &path)
+        .assign_reviewer(RUN, Uuid::parse_str(REVIEWER)?)
         .await?;
     let before = fixture.rows(RUN).await?;
     fixture.pool.revoke_fence();
-    let reviewer = FakeReviewer::new(Ok(answer(path.clone())?));
-    let rejected_run = service.run_review(&reviewer, RETRY, false).await;
+    let reviewer = FakeReviewer::new(Ok(answer()?));
+    let rejected_run = service
+        .run_review(&reviewer, RETRY, false, started_at())
+        .await;
     assert!(rejected_run.is_err());
     let rejected_submit = service
         .submit_review(
@@ -701,9 +868,9 @@ async fn obs_feedback_replaced_lease_refuses_every_effect_after_reviewer() -> Re
         return Ok(());
     };
     let service = fixture.service();
-    let path = fixture.root.path().join("report.md");
-    let reviewer = FakeReviewer::paused(answer(path.clone())?);
-    let run = service.run_review(&reviewer, RUN, false);
+    let path = fixture.report_path(false);
+    let reviewer = FakeReviewer::paused(answer()?);
+    let run = service.run_review(&reviewer, RUN, false, started_at());
     tokio::pin!(run);
     tokio::select! {
         () = reviewer.entered.notified() => {},
@@ -727,5 +894,70 @@ async fn obs_feedback_replaced_lease_refuses_every_effect_after_reviewer() -> Re
     assert_eq!(fixture.rows(RUN).await?, before);
     assert_eq!(fixture.tasks().await?, json!([]));
     assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn obs_feedback_successor_interrupts_abandoned_run_and_retries_once() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let retired = fixture.service();
+    let mut stale_answer = answer()?;
+    stale_answer.summary_md = Some("Stale synthesis".into());
+    let stale_reviewer = FakeReviewer::paused(stale_answer);
+    let stale = retired.run_review(&stale_reviewer, RUN, false, started_at());
+    tokio::pin!(stale);
+    tokio::select! {
+        () = stale_reviewer.entered.notified() => {},
+        result = &mut stale => panic!("old run finished before reviewer entry: {result:?}"),
+    }
+    let frozen = fixture.rows(RUN).await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE deployment_runtime SET deployment_token = 'successor', fencing_epoch = 2",
+            &[],
+        )
+        .await?;
+    fixture.pool.rebind_fence(WriteFence::new("successor", 2));
+    let successor = fixture.service();
+    let reviewer = FakeReviewer::new(Ok(answer()?));
+    let blocked = successor
+        .run_review(&reviewer, RETRY, false, started_at())
+        .await?;
+    assert_eq!(blocked["status"], "no_rows");
+    assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(successor.interrupt_running_reviews().await?, 1);
+    assert_eq!(successor.interrupt_running_reviews().await?, 0);
+    let recovered = fixture.rows(RUN).await?;
+    assert_eq!(recovered["run"]["status"], "interrupted");
+    assert_eq!(recovered["feedback"], frozen["feedback"]);
+    let replay = successor
+        .run_review(&reviewer, RETRY, false, started_at())
+        .await?;
+    assert_eq!(replay["status"], "completed");
+    assert_eq!(reviewer.calls.load(Ordering::SeqCst), 1);
+    let retried = fixture.rows(RETRY).await?;
+    assert_eq!(
+        retried["run"]["observations"],
+        frozen["run"]["observations"]
+    );
+    assert_eq!(retried["feedback"][0]["review_run_id"], json!(RETRY));
+    assert_eq!(retried["feedback"][1]["review_run_id"], json!(RETRY));
+    let path = fixture.report_path(false);
+    let report = fs::read_to_string(&path)?;
+    let tasks = fixture.tasks().await?;
+    stale_reviewer
+        .proceed
+        .as_ref()
+        .context("reviewer gate")?
+        .notify_one();
+    assert!(stale.await.is_err());
+    assert_eq!(fixture.rows(RETRY).await?, retried);
+    assert_eq!(fixture.rows(RUN).await?["run"], recovered["run"]);
+    assert_eq!(fixture.tasks().await?, tasks);
+    assert_eq!(fs::read_to_string(path)?, report);
+    assert!(!report.contains("Stale synthesis"));
     Ok(())
 }
