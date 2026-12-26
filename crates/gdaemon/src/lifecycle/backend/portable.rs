@@ -1,9 +1,15 @@
 //! Shared supervisor dispatch and bounded waits on the lease lock.
 
-use super::{BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal};
-use crate::lease::{NamedGuard, NamedLock};
+use super::{
+    BackendStatus, BackendSupervisor, SupervisorExit, crash_delay, monitor::Pulse, shutdown_signal,
+};
+use crate::lease::{LeaseState, NamedGuard, NamedLock};
+use crate::lifecycle::recovery::driver::NoWorkerRecoveryOutcome;
 use crate::lifecycle::worker_handshake::RunnerMode;
+use crate::startup::progress::shared;
 use anyhow::{Context, Result, bail, ensure};
+use gobby_core::family::lifecycle::StartFailure;
+use gobby_core::write_fence::WriteFence;
 use std::time::Duration;
 use tokio::{
     sync::watch,
@@ -56,6 +62,8 @@ impl BackendSupervisor {
         let mut requests = (self.stop_requests.try_lock())
             .context("another supervise loop holds the stop requests")?;
         self.state.send_replace(BackendStatus::Stopped);
+        let mut recovery = std::pin::pin!(self.recover_without_worker(shutdown.clone()));
+        let mut recovering = true;
         loop {
             tokio::select! { biased;
                 Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
@@ -68,8 +76,82 @@ impl BackendSupervisor {
                         return Ok(SupervisorExit::LeaseLost);
                     }
                 }
+                result = &mut recovery, if recovering => {
+                    recovering = false;
+                    match result {
+                        Ok(Some(outcome)) => {
+                            // Native work admission takes the final outcome at this boundary.
+                            tracing::debug!(target: "gobby.lifecycle", ?outcome, "no-worker recovery finished");
+                        }
+                        Ok(None) => {}
+                        Err(failure) => {
+                            tracing::error!(target: "gobby.lifecycle", family = failure.family, "native recovery failed");
+                            if failure.relaunch_could_clear {
+                                bail!("native recovery failed for {}", failure.family);
+                            }
+                            self.refuse(failure.public_reason.map_or_else(
+                                || format!("{} refused native recovery", failure.family),
+                                |reason| reason.0,
+                            ));
+                            return Ok(SupervisorExit::Refused);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    async fn recover_without_worker(
+        &self,
+        shutdown: watch::Receiver<bool>,
+    ) -> std::result::Result<Option<NoWorkerRecoveryOutcome>, StartFailure> {
+        let Some(driver) = self.recovery_driver() else {
+            return Ok(None);
+        };
+        let epoch = self.fence.as_ref().map(WriteFence::epoch);
+        let lease = self.loss.as_ref().map(crate::lease::LeaseLoss::watch);
+        let stop = self.stop.exit_intent();
+        let current = || {
+            !*shutdown.borrow()
+                && stop.borrow().is_none()
+                && match (&lease, epoch) {
+                    (Some(lease), Some(_)) => *lease.borrow() == LeaseState::Active,
+                    (None, None) => self.lease.is_none(),
+                    _ => false,
+                }
+        };
+        let mut retries = 0u32;
+        while current() {
+            let generation = self.generations.next_generation();
+            let Some(outcome) = driver
+                .run_native_round(&**shared(), generation, epoch, current)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if !current() {
+                return Ok(None);
+            }
+            if !outcome.retryable() {
+                return Ok(Some(outcome));
+            }
+            let delay = crash_delay(retries);
+            retries = retries.saturating_add(1);
+            tracing::warn!(target: "gobby.lifecycle", ?outcome, ?delay, "retrying native hook recovery");
+            tokio::select! { biased;
+                _ = leave_active(lease.clone()) => return Ok(None),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+async fn leave_active(lease: Option<watch::Receiver<LeaseState>>) {
+    if let Some(mut lease) = lease {
+        let _ = lease.wait_for(|state| *state != LeaseState::Active).await;
+    } else {
+        std::future::pending().await
     }
 }
 

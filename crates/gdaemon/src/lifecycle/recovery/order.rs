@@ -13,6 +13,9 @@ mod barrier;
 #[path = "driver/cron_slot.rs"]
 mod cron_slot;
 
+#[path = "driver/no_worker.rs"]
+mod no_worker;
+
 pub use barrier::reclassify_fenced_runs;
 
 use std::sync::PoisonError;

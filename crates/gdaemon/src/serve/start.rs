@@ -87,6 +87,35 @@ pub(super) fn raise_nofile_limit(
     Ok((before, raised))
 }
 
+pub(super) enum ServeFixture {
+    #[cfg(unix)]
+    PublishTemplates(fn() -> Result<()>),
+    #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+    MemoryRecords,
+}
+
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
+fn memory_recovery_fixture_owners() -> Vec<crate::lifecycle::ownership::OwnerRow> {
+    use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey, OwnerRow};
+    use gobby_core::recovery_step::RecoverySlot;
+
+    OWNER_TABLE
+        .iter()
+        .map(|row| OwnerRow {
+            keys: row.keys,
+            family: row.family,
+            cut: if row
+                .keys
+                .contains(&OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile))
+            {
+                |_| true
+            } else {
+                row.cut
+            },
+        })
+        .collect()
+}
+
 /// The serve body. `inherited` is the handoff tuple `main` captured; it is adopted before any
 /// startup effect, and a refusal ends the start before anything is written. `native_tools`
 /// are compiled Native.
@@ -97,7 +126,7 @@ pub(super) fn run_adopting<P, F>(
     native_tools: &[ToolKey],
     probes: F,
     inherited: Option<InheritedClaimInput>,
-    template_fixture: Option<fn() -> Result<()>>,
+    fixture: Option<ServeFixture>,
 ) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
@@ -271,11 +300,9 @@ where
             );
             return Ok(ServeExit::Exit);
         };
-        // The recovery order runs only for a worker served by the Rust runner.
         let (writer, admission) = crate::state::worker_admission(form, runner).unzip();
-        let recovery = writer
-            .as_ref()
-            .map(|_| (RecoveryRegistry::default(), RecoveryProgress::new()));
+        let recovery = (runner == RunnerMode::Rust)
+            .then(|| (RecoveryRegistry::default(), RecoveryProgress::new()));
         let pool = pool.context("backend requires database_url")?;
         let database_url = bootstrap
             .database_url
@@ -401,9 +428,9 @@ where
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
             extensions.insert(crate::hook_inbox_drain::HookRecoveryPool::default());
-            extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
-        let delivery = recovery.as_ref().map(|(_, progress)| {
+        let delivery = recovery.as_ref().filter(|_| writer.is_some()).map(|(_, progress)| {
+            extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
             let url = bootstrap.database_url.as_deref();
             let ports = crate::completion_delivery::hub_ports(&pool, home, url);
             let (ops, progress) = (supervisor.worker_ops(), progress.clone());
@@ -422,6 +449,11 @@ where
             &pool,
         );
         supervisor = wired;
+        let template_fixture = match fixture {
+            #[cfg(unix)]
+            Some(ServeFixture::PublishTemplates(published)) => Some(published),
+            _ => None,
+        };
         if (NATIVE_BUNDLED_CONTENT || template_fixture.is_some()) && runner == RunnerMode::Rust {
             match form {
                 StartForm::Worker => {
@@ -481,10 +513,23 @@ where
             &bootstrap,
             mount,
         )?;
+        #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+        let families = if matches!(fixture, Some(ServeFixture::MemoryRecords)) {
+            let mut families = families.to_vec();
+            let memory = families
+                .iter_mut()
+                .find(|family| family.name() == "memory")
+                .context("memory fixture requires a memory family slot")?;
+            *memory = Box::leak(Box::new(gobby_memory::MemoryFamily::record_fixture()));
+            Box::leak(families.into_boxed_slice())
+        } else {
+            families
+        };
         #[cfg(unix)]
-        if recovery.is_some() {
+        if writer.is_some() {
             let activation = crate::front_door::registry::activation_plan(
-                families, &bootstrap.front_door.routes,
+                families,
+                &bootstrap.front_door.routes,
             );
             crate::cron_runtime::install_output_files(&mut extensions, home, &activation);
         }
@@ -601,14 +646,26 @@ where
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
             #[cfg(unix)]
-            if recovery.is_some() {
+            if writer.is_some() {
                 crate::cron_runtime::check_output_schema(&started.ctx, &started.activation).await;
             }
-            supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
+            #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+            let fixture_owners = matches!(fixture, Some(ServeFixture::MemoryRecords))
+                .then(memory_recovery_fixture_owners);
+            #[cfg(not(all(unix, feature = "memory-recovery-fixture")))]
+            let fixture_owners: Option<Vec<crate::lifecycle::ownership::OwnerRow>> = None;
+            supervisor = if let Some(rows) = fixture_owners.as_deref() {
+                supervisor.with_owner_table(rows, &started.activation, &started.ctx)?
+            } else {
+                supervisor.with_worker_owners(&started.ctx, &started.activation)?
+            };
             #[cfg(unix)]
-            if recovery.is_some() {
+            if writer.is_some() {
                 supervisor = crate::cron_runtime::bind_production(
-                    supervisor, &started.ctx, &started.activation, machine_id.as_deref().ok(),
+                    supervisor,
+                    &started.ctx,
+                    &started.activation,
+                    machine_id.as_deref().ok(),
                     state.lease_state.clone(),
                 );
             }
@@ -628,21 +685,22 @@ where
                 }
             }
         }
-        if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
-            (recovery, started.as_ref(), writer)
+        if let (Some((native, progress, start_horizon_ms)), Ok(started)) =
+            (recovery, started.as_ref())
         {
-            let driver = Arc::new(
-                RecoveryDriver::new(
-                    RECOVERY_ORDER,
-                    native,
-                    started.activation.clone(),
-                    started.ctx.clone(),
-                    progress,
-                    bootstrap.mode,
-                    start_horizon_ms,
-                )
-                .with_admission(writer),
+            let driver = RecoveryDriver::new(
+                RECOVERY_ORDER,
+                native,
+                started.activation.clone(),
+                started.ctx.clone(),
+                progress,
+                bootstrap.mode,
+                start_horizon_ms,
             );
+            let driver = Arc::new(match writer {
+                Some(writer) => driver.with_admission(writer),
+                None => driver,
+            });
             let _ = cron_owner.set(Arc::downgrade(&driver));
             supervisor = supervisor.with_recovery(driver);
         }
