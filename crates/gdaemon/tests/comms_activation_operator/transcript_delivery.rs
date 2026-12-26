@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{
     BuilderAdmission, CHAT, OperatorIoInputs, Rig, TelegramAdapter, TelegramLoopback, bind_session,
-    binding_context, binding_registry, sink_failure, telegram_channel,
+    binding_context, binding_registry, fixture_schema_change, sink_failure, telegram_channel,
 };
 
 #[tokio::test]
@@ -112,6 +112,86 @@ async fn later_block_waits_after_a_refused_send() -> Result<()> {
     assert_eq!(second.status, "failed");
     assert_eq!(second.metadata_json["transcript_delivery_attempt"], 0);
     assert_eq!(telegram.calls("sendMessage").len(), 1);
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rejected_managed_detach_preserves_the_target_and_transcript_queue() -> Result<()> {
+    let (rig, telegram, session) = rig_with_channel(true).await?;
+    let channel = store::channel_by_name(&rig.pool, "native-transcript")
+        .await?
+        .context("stored transcript channel")?;
+    let project = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
+    let operator = rig.activation.operator_io().context("native operator")?;
+    let tools = binding_registry(operator)?;
+    let conversation = format!("dm:{CHAT}");
+    let before = rig.config(&channel).await?;
+    assert_eq!(
+        before["telegram_agent_targets"][&conversation],
+        json!(session)
+    );
+    let expected = [(Uuid::new_v4(), "pending"), (Uuid::new_v4(), "failed")];
+    for (id, status) in expected {
+        let metadata = json!({"transcript_message_id": format!("retain-{status}")});
+        rig.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO comms_messages \
+                 (id, channel_id, direction, content, content_type, session_id, status, metadata_json) \
+                 VALUES ($1, $2, 'outbound', 'queued transcript', 'text', $3, $4, $5)",
+                &[&id, &channel.id, &session, &status, &metadata],
+            )
+            .await?;
+    }
+    fixture_schema_change(
+        &rig,
+        format!(
+            "ALTER TABLE comms_channels ADD CONSTRAINT keep_transcript_target CHECK \
+             (id <> '{}'::uuid OR config_json #>> \
+                 '{{telegram_agent_targets,{conversation}}}' IS NOT DISTINCT FROM '{session}')",
+            channel.id,
+        ),
+    )
+    .await?;
+
+    let detach = || {
+        tools.call(
+            "gobby-communications",
+            "detach_conversation",
+            binding_context(&rig, project, session),
+            json!({"channel": channel.name, "conversation_id": conversation}),
+        )
+    };
+    let rejected = detach().await?;
+    assert_eq!(rejected["success"], json!(false));
+    assert_eq!(rig.config(&channel).await?, before);
+    for (id, status) in expected {
+        let queued = store::get_message(&rig.pool, id)
+            .await?
+            .context("preexisting transcript row")?;
+        assert_eq!(queued.status, status, "rollback preserves the queued row");
+    }
+
+    fixture_schema_change(
+        &rig,
+        "ALTER TABLE comms_channels DROP CONSTRAINT keep_transcript_target".to_owned(),
+    )
+    .await?;
+    let detached = detach().await?;
+    assert_ne!(detached["success"], json!(false));
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"],
+        json!({})
+    );
+    for (id, _) in expected {
+        let queued = store::get_message(&rig.pool, id)
+            .await?
+            .context("cancelled transcript row")?;
+        assert_eq!(queued.status, "cancelled");
+    }
+    assert!(telegram.calls("sendMessage").is_empty());
     rig.activation.runtime().stop().await;
     Ok(())
 }
