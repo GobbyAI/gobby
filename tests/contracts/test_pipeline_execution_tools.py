@@ -530,6 +530,31 @@ async def _routes(rig: _Rig) -> dict[str, Any]:
     return recorded
 
 
+async def _sessions(rig: _Rig) -> dict[str, Any]:
+    """Record the child session under which each kind of tool files its run."""
+    recorded: dict[str, Any] = {}
+    for tool, arguments in (
+        ("run_pipeline", {"name": "synthetic-not-exposed"}),
+        ("pipeline:synthetic-exposed-plain", {}),
+    ):
+        execution = (await rig.call(tool, arguments))["execution_id"]
+        row = rig.db.fetchone(
+            "SELECT e.project_id AS run_project, s.project_id, s.parent_session_id, s.source, "
+            "s.external_id FROM pipeline_executions e JOIN sessions s ON s.id = e.session_id "
+            "WHERE e.id = %s",
+            (execution,),
+        )
+        assert row is not None
+        recorded[tool] = {
+            "source": row["source"],
+            "external_id": row["external_id"].replace(execution, "<execution>"),
+            "parent_is_caller": str(row["parent_session_id"]) == rig.session,
+            "run_in_callers_project": str(row["run_project"]) == PROJECT,
+            "session_in_callers_project": str(row["project_id"]) == PROJECT,
+        }
+    return recorded
+
+
 def _normalized(observed: dict[str, Any]) -> str:
     payload = json.dumps(jsonable_encoder(observed), indent=2, sort_keys=True)
     fixed = {PROJECT, OTHER_PROJECT, MACHINE, MISSING}
@@ -569,6 +594,7 @@ async def test_python_pipeline_execution_tools(
         "history": await _history(rig),
         "coercion": await _coercion(rig),
         "routes": await _routes(rig),
+        "sessions": await _sessions(rig),
     }
     payload = _normalized(observed)
     override = os.environ.get("GOBBY_PIPELINE_TOOLS_CORPUS")

@@ -1301,21 +1301,33 @@ fn a_run_belongs_to_the_calling_session() {
         "{refused:?}"
     );
     assert_eq!(rig.count(), 0);
-    for (tool, arguments) in [
-        ("run_pipeline", json!({"name": "synthetic-runtime-success"})),
+    let recorded = tools()["sessions"].take();
+    for (tool, recorded_as, arguments) in [
+        (
+            "run_pipeline",
+            "run_pipeline",
+            json!({"name": "synthetic-runtime-success"}),
+        ),
         (
             "pipeline:synthetic-owned",
+            "pipeline:synthetic-exposed-plain",
             json!({"session_id": ORIGIN, "project_id": OTHER_PROJECT}),
         ),
     ] {
         let run = rig.call(tool, arguments);
-        let row = rig.execution(rig.finish(&run)).expect("run");
-        assert_eq!(row.project_id, PROJECT, "{tool}");
+        let id = rig.finish(&run);
+        let row = rig.execution(id).expect("run");
         // The run is recorded under its own child session, registered below the caller.
         assert_eq!(row.session_id, Some(CHILD), "{tool}");
         let child = rig.sessions.registered().pop().expect("child session");
-        assert_eq!(child.parent_session_id, CALLER, "{tool}");
-        assert_eq!(child.project_id, PROJECT, "{tool}");
+        let filed = json!({
+            "source": child.source,
+            "external_id": child.external_id.replace(&id.to_string(), "<execution>"),
+            "parent_is_caller": child.parent_session_id == CALLER,
+            "run_in_callers_project": row.project_id == PROJECT,
+            "session_in_callers_project": child.project_id == PROJECT,
+        });
+        assert_eq!(filed, recorded[recorded_as], "{tool}");
     }
     assert_eq!(rig.sessions.registered().len(), 2);
 }

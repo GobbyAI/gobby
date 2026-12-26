@@ -2055,6 +2055,22 @@
       }
     }
   },
+  "sessions": {
+    "pipeline:synthetic-exposed-plain": {
+      "external_id": "pipeline-<execution>",
+      "parent_is_caller": true,
+      "run_in_callers_project": true,
+      "session_in_callers_project": true,
+      "source": "pipeline"
+    },
+    "run_pipeline": {
+      "external_id": "pipeline-<execution>",
+      "parent_is_caller": true,
+      "run_in_callers_project": true,
+      "session_in_callers_project": true,
+      "source": "pipeline"
+    }
+  },
   "tools": {
     "approve_pipeline": {
       "brief": "Approve a pipeline execution that is waiting for approval. Requires: token",

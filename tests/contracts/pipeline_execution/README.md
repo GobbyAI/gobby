@@ -115,6 +115,9 @@ against the listed schema and refuse a text for a number; the WebSocket route
 calls the registry directly, which converts it and checks nothing else. The
 other sections call the registry directly too.
 
+`sessions` records the child session of a run started by `run_pipeline` and by an
+exposed tool, and whether its parent and project are the caller's.
+
 Replay with the protected test hub configured:
 
 ```sh
