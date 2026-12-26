@@ -3,11 +3,11 @@
 //! and only an adapter's own derivation sets them. The same boundary strips the internal keys
 //! that normalization computes, which Python lets a sender preset.
 
+use std::error::Error;
 use std::io::Cursor;
 use std::path::Path;
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_ingress::adapters::Adapter;
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission};
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::{
@@ -17,6 +17,7 @@ use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::git::GitAdapter;
 use gobby_ingress::adapters::grok::GrokAdapter;
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
+use gobby_ingress::adapters::{Adapter, unparsable_shell};
 use gobby_ingress::envelope::Envelope;
 use gobby_workflows::event::HookEvent;
 use gobby_workflows::seams::memory::ScriptedCheckout;
@@ -379,6 +380,68 @@ fn droid_internal_keys_never_come_from_the_sender() {
             .expect("a Droid tool call becomes an event")
     });
     assert!(changed.is_empty(), "{changed:?}");
+}
+
+type Translated = Result<Option<HookEvent>, Box<dyn Error + Send + Sync>>;
+
+/// One shell call through a provider's own adapter.
+fn shell_call(provider: &str, command: &str) -> Translated {
+    let args = json!({"command": command});
+    let input = match provider {
+        "agy" => json!({
+            "conversationId": "s1",
+            "workspacePaths": ["/srv/app"],
+            "toolCall": {"name": "Bash", "args": args},
+        }),
+        _ => flat_call("Bash", &args),
+    };
+    let hook_type = match provider {
+        "claude" => "pre-tool-use",
+        "grok" => "pre_tool_use",
+        _ => "PreToolUse",
+    };
+    let wire = envelope(provider, hook_type, input);
+    let delivery = wire.delivery(None, None, None);
+    let scope = EpochScope::Local;
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(scope, "/srv/app", &local, &mut backend);
+    let transcript = None::<&mut Cursor<Vec<u8>>>;
+    match provider {
+        "claude" => {
+            ClaudeAdapter::new(hook_type, scope, &mut reads).translate_to_hook_event(&delivery)
+        }
+        "codex" => CodexAdapter::new(hook_type, scope, &mut reads, &NoObservations)
+            .translate_to_hook_event(&delivery),
+        "droid" => {
+            Ok(DroidAdapter::new(scope, &NoHelp)
+                .translate_event(&delivery, &mut reads, transcript)?)
+        }
+        "grok" => Ok(GrokAdapter::new(scope).translate_event(&delivery, &mut reads, None)?),
+        _ => Ok(AgyAdapter::new(scope, AgyAdmission::default(), &NoHelp)
+            .translate_event(&delivery, &mut reads, transcript)?),
+    }
+}
+
+/// Only a command that never parses is final. A checkout read can succeed later.
+#[cfg(unix)]
+#[test]
+fn every_adapter_keeps_the_type_of_a_shell_error() {
+    let home = tempfile::tempdir().unwrap();
+    let looping = home.path().join("looping");
+    std::os::unix::fs::symlink(&looping, &looping).unwrap();
+    let unreadable = format!("git -C {} merge x", looping.display());
+    for provider in ["claude", "codex", "droid", "grok", "agy"] {
+        assert!(shell_call(provider, "echo ready").is_ok(), "{provider}");
+        for (command, never_parses) in [("cat <(( )", true), (unreadable.as_str(), false)] {
+            let error = shell_call(provider, command).expect_err(provider);
+            assert_eq!(
+                unparsable_shell(error.as_ref()),
+                never_parses,
+                "{provider}: {error}"
+            );
+        }
+    }
 }
 
 #[test]

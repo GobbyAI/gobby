@@ -24,7 +24,7 @@ use gobby_ingress::adapters::degradation::{
 use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader};
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
-use gobby_ingress::adapters::{Adapter, AdapterKind};
+use gobby_ingress::adapters::{Adapter, AdapterKind, unparsable_shell};
 use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::{AdapterDelivery, Envelope};
 use gobby_ingress::pipeline::response::count_adapter_degradation;
@@ -42,6 +42,9 @@ use super::replay_evidence::DeliveryCaller;
 use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 use crate::nodes::hooks::codex_observations::held_read::{ReadWindow, read_held};
+
+/// The hook's shell command can never be parsed, so no later try translates it.
+pub(super) struct Unparsable;
 
 type NativeError = Box<dyn Error + Send + Sync>;
 type ContextEffects<'a> = dyn FnMut(ContextEffect) -> Result<(), String> + 'a;
@@ -197,17 +200,26 @@ impl Translator {
     }
 
     /// `read` is the permit of a Grok delivery's overflow read or of a Droid or AGY
-    /// delivery's transcript read.
+    /// delivery's transcript read. A hook that `closes_archived` learns that its command never
+    /// parses; every other failure, and every other hook, gets the adapter's error.
     pub(super) async fn translate(
         self: &Arc<Self>,
         read: Option<OwnedSemaphorePermit>,
-    ) -> Result<Option<HookEvent>, AdapterExecutionError> {
+        closes_archived: bool,
+    ) -> Result<Result<Option<HookEvent>, Unparsable>, AdapterExecutionError> {
         let permit = match read {
             None => self.codex_permit().await?,
             held => held,
         };
-        self.step(permit, |native, delivery, _| native.to_event(delivery))
-            .await
+        self.step(permit, move |native, delivery, _| {
+            match native.to_event(delivery) {
+                Err(error) if closes_archived && unparsable_shell(error.as_ref()) => {
+                    Ok(Err(Unparsable))
+                }
+                event => event.map(Ok),
+            }
+        })
+        .await
     }
 
     /// The passes the event dispatches: AGY's own (agy.py:146-204), else the event once.
