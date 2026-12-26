@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{self, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
 };
 
@@ -57,6 +58,8 @@ impl StagedArchive {
         let directory = tempfile::Builder::new()
             .prefix(".files-archive.")
             .suffix(".tmp")
+            // Without this, the directory follows the umask.
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
         let staging = open_root(directory.path())?;
         let flags =
