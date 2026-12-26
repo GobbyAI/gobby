@@ -1,5 +1,7 @@
 //! Native plan registry tests through the production MCP composition.
 
+mod review_rounds;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
