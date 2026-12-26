@@ -190,7 +190,6 @@ pub(super) async fn reset(
             &[&project, &server, &tool],
         )
         .await
-        .map_err(TransactionError::from)
     })
     .await
 }

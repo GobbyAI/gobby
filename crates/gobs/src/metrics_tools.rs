@@ -154,9 +154,8 @@ impl ToolFamily for MetricsTools {
         );
         add(
             "get_metrics_timeseries",
-            concat!(
-                "Get time-bucketed metrics for dashboard charts. Supports 1h/6h/12h/24h/7d/30d/all ranges."
-            ),
+            "Get time-bucketed metrics for dashboard charts. Supports \
+             1h/6h/12h/24h/7d/30d/all ranges.",
             json!({"event_type": {"type": "string", "default": "tool_call"},
             "time_range": {"type": "string", "default": "24h"}, "name": string,
             "session_id": string}),
