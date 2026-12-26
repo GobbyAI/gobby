@@ -114,7 +114,7 @@ fn search_path() -> OsString {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
+    use std::fs::{self, File};
 
     use super::*;
 
@@ -144,5 +144,48 @@ mod tests {
         );
         assert!(run("printf 12345").is_err(), "stdout past the cap");
         assert!(run("printf 12345 >&2").is_err(), "stderr past the cap");
+    }
+
+    #[test]
+    fn held_runner_reaps_before_reporting_timeout() {
+        let result = held_failure("printf '%s' \"$$\" > leader; exec sleep 20");
+        assert_eq!(result, (io::ErrorKind::TimedOut, -1, Some(libc::ESRCH)));
+    }
+
+    #[test]
+    fn held_runner_reaps_before_reporting_output_limit() {
+        let result = held_failure("printf '%s' \"$$\" > leader; printf 12345; exec sleep 20");
+        assert_eq!(result, (io::ErrorKind::FileTooLarge, -1, Some(libc::ESRCH)));
+    }
+
+    fn held_failure(script: &str) -> (io::ErrorKind, libc::c_int, Option<i32>) {
+        let directory = tempfile::tempdir().expect("held directory");
+        let root = OwnedFd::from(File::open(directory.path()).expect("open held directory"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("held run runtime");
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let error = runtime
+            .block_on(run_git_in_held_directory_capped(
+                &root,
+                command,
+                Duration::from_secs(3),
+                4,
+            ))
+            .expect_err("held run must fail");
+        let pid: libc::pid_t = fs::read_to_string(directory.path().join("leader"))
+            .expect("child wrote its pid")
+            .parse()
+            .expect("child pid");
+        assert!(pid > 0);
+        // SAFETY: Signal zero checks for this positive PID without sending a signal.
+        let exists = unsafe { libc::kill(pid, 0) };
+        (
+            error.kind(),
+            exists,
+            io::Error::last_os_error().raw_os_error(),
+        )
     }
 }
