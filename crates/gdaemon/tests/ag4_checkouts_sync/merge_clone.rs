@@ -979,8 +979,7 @@ async fn unchanged_head_alone_does_not_authorize_retry_after_index_changes() -> 
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_stash_reports_and_retains_its_exact_oid_before_retry() -> Result<()> {
+async fn interrupted_stash(effect: Effect) -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
     let target = fixture.root.join("checkout");
     let source = commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
@@ -989,10 +988,18 @@ async fn interrupted_stash_reports_and_retains_its_exact_oid_before_retry() -> R
     let metadata = target.join(".gobby/synthetic-sync.txt");
     std::fs::write(&metadata, "retain these changes\n")?;
     let rows = fixture.rows().await?;
-    let (mut operation, mut observer) = observe_effect(&fixture, Effect::Merge);
-    observed(&mut operation, &mut observer, Effect::Merge).await?;
+    let (mut operation, mut observer) = observe_effect(&fixture, effect);
+    observed(&mut operation, &mut observer, effect).await?;
     let reference = temporary_ref(&target)?;
     let stash = git(&target, &["rev-parse", "refs/stash"])?;
+    let head = git(&target, &["rev-parse", "HEAD"])?;
+    if effect == Effect::Restore {
+        assert_ne!(head, target_head);
+        assert_eq!(git(&target, &["rev-parse", "HEAD^1"])?, target_head);
+        assert_eq!(git(&target, &["rev-parse", "HEAD^2"])?, source);
+    } else {
+        assert_eq!(head, target_head);
+    }
     assert_eq!(git(&target, &["rev-parse", &reference])?, source);
     assert_eq!(std::fs::read_to_string(&metadata)?, "clean sync\n");
     assert_eq!(
@@ -1008,16 +1015,35 @@ async fn interrupted_stash_reports_and_retains_its_exact_oid_before_retry() -> R
 
     let retry = merge(&fixture).await;
     assert_recovery(&retry, &operation_record(&fixture), &reference);
+    assert_ne!(retry["success"], true, "{retry}");
     assert_eq!(retry["stash_sha"], stash, "{retry}");
     assert_eq!(git(&target, &["rev-parse", "refs/stash"])?, stash);
-    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, target_head);
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(std::fs::read_to_string(&metadata)?, "clean sync\n");
     assert_eq!(fixture.rows().await?, rows);
+    if effect == Effect::Restore {
+        assert_eq!(retry["merge_sha"], head, "{retry}");
+    }
 
     git(&target, &["stash", "apply", "--index", &stash])?;
     let recovered = merge(&fixture).await;
     assert_eq!(recovered["success"], true, "{recovered}");
+    if effect == Effect::Restore {
+        assert_eq!(recovered["merge_sha"], head, "{recovered}");
+        assert_eq!(git(&target, &["rev-parse", "HEAD"])?, head);
+    }
     assert_eq!(std::fs::read_to_string(metadata)?, "retain these changes\n");
     assert_eq!(git(&target, &["rev-parse", "refs/stash"])?, stash);
     assert_no_temporary_refs(&target)?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_stash_reports_and_retains_its_exact_oid_before_retry() -> Result<()> {
+    interrupted_stash(Effect::Merge).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interruption_after_landing_reports_exact_stash_and_commit_until_restored() -> Result<()> {
+    interrupted_stash(Effect::Restore).await
 }

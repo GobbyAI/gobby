@@ -14,6 +14,7 @@ pub fn inherit_mutation_locks(_command: &mut std::process::Command, _locks: &[&s
 pub enum Effect {
     Fetch,
     Merge,
+    Restore,
     DeleteTemporaryRef,
     Settle,
 }
