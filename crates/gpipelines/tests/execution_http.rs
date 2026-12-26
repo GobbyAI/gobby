@@ -1,0 +1,530 @@
+//! PIPE-2 HTTP replay against the recorded Python execution runtime.
+
+mod executor_support;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use chrono::DateTime;
+use executor_support::{Fixture, PROJECT};
+use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::route_family::RouteFamily;
+use gobby_pipelines::executions::ExecutionStatus;
+use gobby_pipelines::http::PipelineDefinitions;
+use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const ROOT: &str = "/api/pipelines";
+const SUCCESS: &str = "synthetic-runtime-success";
+const APPROVAL: &str = "synthetic-runtime-approval";
+const FOREIGN: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0099);
+
+struct Surface {
+    fx: Fixture,
+    family: PipelineDefinitions,
+    oracle: Value,
+}
+
+impl Surface {
+    fn new() -> Option<Self> {
+        let fx = Fixture::new()?;
+        let family = PipelineDefinitions::new(
+            Arc::new(PipelineStore::from_shared_pool(fx.pool())),
+            Arc::new(|_, _| {}),
+        );
+        let oracle = serde_json::from_str(include_str!(
+            "../../../tests/contracts/pipeline_execution/runtime.json"
+        ))
+        .expect("parse the Python execution recording");
+        Some(Self { fx, family, oracle })
+    }
+
+    fn seed_definition(&self, case: &Value) {
+        let definition = json_text(&case["definition_json"]);
+        let store = PipelineStore::from_shared_pool(self.fx.pool());
+        self.fx
+            .run(store.create(CreateDefinition {
+                project_id: Some(PROJECT),
+                name: definition["name"].as_str().unwrap().to_owned(),
+                description: None,
+                enabled: true,
+                version: "1.0".into(),
+                definition_json: definition,
+                canvas_json: None,
+                source: DefinitionSource::Custom,
+                tags: None,
+            }))
+            .expect("seed recorded pipeline definition");
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        admission: Admission,
+        body: Body,
+    ) -> (StatusCode, Value) {
+        let uri = format!("{ROOT}{path}");
+        let request = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(admission)
+            .body(body)
+            .unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 41000));
+        let response = match self.family.serve_claim(&(), peer, request).await {
+            Err(response) => response,
+            Ok(request) => panic!(
+                "native pipeline family declined {} {}",
+                request.method(),
+                request.uri()
+            ),
+        };
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+        assert_eq!(
+            parts.headers[header::CONTENT_TYPE],
+            "application/json",
+            "{uri}"
+        );
+        (
+            parts.status,
+            serde_json::from_slice(&bytes).expect("JSON response"),
+        )
+    }
+
+    fn request(&self, method: Method, path: &str, body: Body) -> (StatusCode, Value) {
+        self.fx.run(self.send(method, path, operator(), body))
+    }
+
+    fn start(&self, name: &str, inputs: Value) -> (StatusCode, Value) {
+        self.request(
+            Method::POST,
+            "/run",
+            Body::from(json!({"name": name, "project_id": PROJECT, "inputs": inputs}).to_string()),
+        )
+    }
+
+    fn assert_persisted(&self, id: Uuid, expected: &Value) {
+        let run = self.fx.execution(id).expect("execution persisted");
+        let row = &expected["execution"];
+        assert_eq!(run.status.as_str(), row["status"]);
+        assert_eq!(run.pipeline_name.as_str(), row["pipeline_name"]);
+        assert_eq!(run.project_id, PROJECT);
+        assert_eq!(run.completed_at.is_some(), row["completed_at"].is_string());
+        assert_eq!(
+            run.inputs_json.unwrap_or(Value::Null),
+            json_text(&row["inputs_json"])
+        );
+        assert_eq!(
+            run.outputs_json.unwrap_or(Value::Null),
+            json_text(&row["outputs_json"])
+        );
+        let steps = self.fx.steps(id);
+        let recorded = expected["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), recorded.len());
+        for (step, recorded) in steps.iter().zip(recorded) {
+            assert_eq!(step.step_id.as_str(), recorded["step_id"]);
+            assert_eq!(step.status.as_str(), recorded["status"]);
+            assert_eq!(json!(step.error), recorded["error"]);
+            assert_eq!(
+                step.approval_token.is_some(),
+                recorded["approval_token"].is_string()
+            );
+            assert_eq!(
+                step.approved_at.is_some(),
+                recorded["approved_at"].is_string()
+            );
+            assert_eq!(
+                step.output_json.as_ref().unwrap_or(&Value::Null),
+                &json_text(&recorded["output_json"])
+            );
+        }
+    }
+}
+
+fn operator() -> Admission {
+    Admission::Admitted(Caller::Browser {
+        user_id: "operator".into(),
+    })
+}
+
+fn confined() -> Admission {
+    Admission::Admitted(Caller::BrowserConfined(Confinement {
+        user_id: "operator".into(),
+        project_id: PROJECT.to_string(),
+        session_id: None,
+        run_id: None,
+        expires_at: i64::MAX,
+    }))
+}
+
+fn json_text(value: &Value) -> Value {
+    value
+        .as_str()
+        .map_or(Value::Null, |text| serde_json::from_str(text).unwrap())
+}
+
+fn execution_id(value: &Value) -> Uuid {
+    Uuid::parse_str(value["execution_id"].as_str().expect("execution_id")).unwrap()
+}
+
+fn replay((status, body): (StatusCode, Value), expected: &Value) {
+    assert_eq!(
+        u64::from(status.as_u16()),
+        expected["status_code"].as_u64().unwrap()
+    );
+    let mut body = body;
+    let mut recorded = expected["body"].clone();
+    normalize(&mut body, &mut recorded);
+    assert_eq!(body, recorded);
+}
+
+fn normalize(actual: &mut Value, expected: &mut Value) {
+    match (&mut *actual, &mut *expected) {
+        (Value::Object(fields), Value::Object(recorded)) => {
+            for (key, value) in fields {
+                if let Some(recorded) = recorded.get_mut(key) {
+                    if key.ends_with("_json") && value.is_string() && recorded.is_string() {
+                        *value = json_text(value);
+                        *recorded = json_text(recorded);
+                    } else {
+                        normalize(value, recorded);
+                    }
+                }
+            }
+        }
+        (Value::Array(items), Value::Array(recorded)) => {
+            for (value, recorded) in items.iter_mut().zip(recorded) {
+                normalize(value, recorded);
+            }
+        }
+        (value, Value::String(marker)) if marker.starts_with("<id-") => {
+            Uuid::parse_str(value.as_str().expect("UUID string")).expect("valid UUID");
+            *value = json!(marker);
+        }
+        (value, Value::String(marker)) if marker.starts_with("<step-row-") => {
+            assert!(value.as_i64().is_some_and(|id| id > 0));
+            *value = json!(marker);
+        }
+        (Value::String(value), Value::String(marker)) if marker == "<timestamp>" => {
+            DateTime::parse_from_rfc3339(value).expect("RFC 3339 timestamp");
+            value.clone_from(marker);
+        }
+        (Value::String(value), Value::String(marker)) if marker.starts_with("<approval-") => {
+            assert!(!value.is_empty());
+            value.clone_from(marker);
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn execution_http_run_list_search_and_detail_replay_recorded_success() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let case = &surface.oracle["success"];
+    surface.seed_definition(&case["http_database"]["execution"]);
+    let (status, reply) = surface.start(SUCCESS, json!({"label": "synthetic-label"}));
+    assert_eq!(status, StatusCode::OK);
+    let first = execution_id(&reply);
+    let response = surface.start(SUCCESS, json!({"label": "http-label"}));
+    let second = execution_id(&response.1);
+    assert_ne!(first, second);
+    replay(response, &case["http_run"]);
+
+    let list = format!("/executions?project_id={PROJECT}&pipeline_name={SUCCESS}");
+    let search = format!("/executions/search?project_id={PROJECT}&q={SUCCESS}");
+    let detail = surface.request(Method::GET, &format!("/{second}"), Body::empty());
+    assert_eq!(detail.1["id"], second.to_string());
+    replay(detail, &case["http_detail"]);
+    for (path, key) in [(&list, "http_list"), (&search, "http_search")] {
+        let response = surface.request(Method::GET, path, Body::empty());
+        assert_eq!(response.1["executions"][0]["id"], second.to_string());
+        assert_eq!(response.1["executions"][1]["id"], first.to_string());
+        replay(response, &case[key]);
+    }
+    for path in [list, search] {
+        let (status, page) = surface.request(
+            Method::GET,
+            &format!("{path}&limit=1&offset=1"),
+            Body::empty(),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["limit"], 1);
+        assert_eq!(page["offset"], 1);
+        assert_eq!(page["executions"].as_array().unwrap().len(), 1);
+        assert_eq!(page["executions"][0]["id"], first.to_string());
+    }
+    surface.assert_persisted(second, &case["http_database"]);
+    assert_eq!(surface.fx.execution_count(), 2);
+}
+
+fn approval(surface: &Surface, decision: &str) -> (Uuid, String) {
+    let case = &surface.oracle["approvals"][format!("http_{decision}")];
+    let reply = surface.start(APPROVAL, json!({}));
+    let id = execution_id(&reply.1);
+    let token = reply.1["token"]
+        .as_str()
+        .expect("approval token")
+        .to_owned();
+    replay(reply, &case["run"]);
+    surface.assert_persisted(id, &case["waiting_database"]);
+    (id, token)
+}
+
+#[test]
+fn execution_http_approve_and_reject_replay_recorded_decisions_and_reuse() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let cases = &surface.oracle["approvals"];
+    surface.seed_definition(&cases["http_approve"]["waiting_database"]["execution"]);
+    for decision in ["approve", "reject"] {
+        let case = &cases[format!("http_{decision}")];
+        let (id, token) = approval(&surface, decision);
+        let path = format!("/{decision}/{token}");
+        replay(
+            surface.request(Method::POST, &path, Body::empty()),
+            &case["decision"],
+        );
+        surface.assert_persisted(id, &case["decided_database"]);
+        let before = (surface.fx.execution(id), surface.fx.steps(id));
+        replay(
+            surface.request(Method::POST, &path, Body::empty()),
+            &case["reused_token"],
+        );
+        replay(
+            surface.request(
+                Method::POST,
+                &format!("/{decision}/unknown-token"),
+                Body::empty(),
+            ),
+            &case["reused_token"],
+        );
+        assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
+        surface.assert_persisted(id, &case["reused_database"]);
+    }
+}
+
+#[test]
+fn execution_http_concurrent_approvals_have_one_effect() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let case = &surface.oracle["approvals"]["http_approve"];
+    surface.seed_definition(&case["waiting_database"]["execution"]);
+    let (id, token) = approval(&surface, "approve");
+    let path = format!("/approve/{token}");
+    let (first, second) = surface.fx.run(async {
+        tokio::join!(
+            surface.send(Method::POST, &path, operator(), Body::empty()),
+            surface.send(Method::POST, &path, operator(), Body::empty()),
+        )
+    });
+    let (won, lost) = if first.0 == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    replay(won, &case["decision"]);
+    replay(lost, &case["reused_token"]);
+    surface.assert_persisted(id, &case["decided_database"]);
+    assert_eq!(surface.fx.execution_count(), 1);
+}
+
+#[test]
+fn execution_http_rejects_invalid_requests_without_creating_runs() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let cases = [
+        (
+            Method::GET,
+            "/executions?limit=0",
+            Body::empty(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Method::GET,
+            "/executions?status=broken",
+            Body::empty(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::GET,
+            "/executions/search?q=%20",
+            Body::empty(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::GET,
+            "/executions/search?q=x&offset=-1",
+            Body::empty(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Method::GET,
+            "/ad4188cb-83e0-4770-83a9-4085a8a4ab40",
+            Body::empty(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/run",
+            Body::from("{"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Method::POST,
+            "/run",
+            Body::from(json!({"name": "unknown", "project_id": PROJECT}).to_string()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/run",
+            Body::from(vec![b' '; 16 * 1024 * 1024 + 1]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ];
+    for (method, path, body, expected) in cases {
+        let (status, message) = surface.request(method, path, body);
+        assert_eq!(status, expected, "{path}: {message}");
+    }
+    assert_eq!(surface.fx.execution_count(), 0);
+}
+
+#[test]
+fn execution_http_expired_decisions_preserve_settled_rows() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let case = &surface.oracle["approvals"];
+    surface.seed_definition(&case["http_approve"]["waiting_database"]["execution"]);
+    let (id, token) = approval(&surface, "approve");
+    let step = surface.fx.steps(id)[0].id;
+    surface.fx.sql(&format!(
+        "UPDATE step_executions
+            SET started_at = statement_timestamp() - interval '1 hour'
+          WHERE id = {step}"
+    ));
+    let before = (surface.fx.execution(id), surface.fx.steps(id));
+    for decision in ["approve", "reject"] {
+        replay(
+            surface.request(Method::POST, &format!("/{decision}/{token}"), Body::empty()),
+            &case[format!("http_{decision}")]["reused_token"],
+        );
+        assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
+    }
+    surface
+        .fx
+        .run(surface.fx.store().expire_approval_timeout(step, id))
+        .expect("settle the expired approval before testing its token");
+    surface.assert_persisted(id, &surface.oracle["approval_expiry"]["expired_database"]);
+    let before = (surface.fx.execution(id), surface.fx.steps(id));
+    for decision in ["approve", "reject"] {
+        replay(
+            surface.request(Method::POST, &format!("/{decision}/{token}"), Body::empty()),
+            &case[format!("http_{decision}")]["reused_token"],
+        );
+        assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
+    }
+}
+
+#[test]
+fn execution_http_claims_the_six_execution_routes() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let family: &dyn RouteFamily<()> = &surface.family;
+    assert_eq!(family.default_backend(), RouteBackend::Proxy);
+    let mut missing = Vec::new();
+    for (method, suffix) in [
+        (Method::GET, "/executions"),
+        (Method::GET, "/executions/search"),
+        (Method::GET, "/ad4188cb-83e0-4770-83a9-4085a8a4ab40"),
+        (Method::POST, "/run"),
+        (Method::POST, "/approve/synthetic-token"),
+        (Method::POST, "/reject/synthetic-token"),
+    ] {
+        let (parts, ()) = Request::builder()
+            .method(method)
+            .uri(format!("{ROOT}{suffix}"))
+            .body(())
+            .unwrap()
+            .into_parts();
+        if !family.claims(&parts) {
+            missing.push(format!("{} {}", parts.method, parts.uri));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "unclaimed execution routes: {missing:?}"
+    );
+}
+
+#[test]
+fn execution_http_admission_confines_reads_and_denies_mutations() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    surface.fx.sql(&format!(
+        "INSERT INTO projects (id, name) VALUES ('{FOREIGN}', 'foreign')"
+    ));
+    let foreign = surface.fx.seed_run(FOREIGN, SUCCESS, None, &json!({}));
+    let local = surface.fx.seed_execution(SUCCESS, ExecutionStatus::Running);
+    let (status, list) =
+        surface
+            .fx
+            .run(surface.send(Method::GET, "/executions", confined(), Body::empty()));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["executions"][0]["id"], local.to_string());
+
+    for (method, path, admission, expected) in [
+        (
+            Method::GET,
+            format!("/{foreign}"),
+            confined(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::GET,
+            format!("/executions/search?q=x&project_id={FOREIGN}"),
+            confined(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::POST,
+            "/run".into(),
+            confined(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::GET,
+            format!("/{local}"),
+            Admission::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Method::POST,
+            "/reject/unknown".into(),
+            Admission::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let (status, body) = surface
+            .fx
+            .run(surface.send(method, &path, admission, Body::empty()));
+        assert_eq!(status, expected, "{path}: {body}");
+    }
+    assert_eq!(surface.fx.execution_count(), 2);
+}

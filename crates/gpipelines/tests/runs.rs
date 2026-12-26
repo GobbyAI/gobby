@@ -5,11 +5,17 @@
 mod executor_support;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::mcp::LauncherScope;
+use gobby_core::route_family::RouteFamily;
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::{
     CompletionSubscriberStore, CreateExecution, ExecutionFilter, ExecutionStatus, StepStatus,
@@ -17,10 +23,14 @@ use gobby_pipelines::executions::{
 use gobby_pipelines::executor::{
     BoxFuture, MemoryWrite, ToolCall, ToolCallFailure, ToolHost, ToolReply,
 };
+use gobby_pipelines::http::PipelineDefinitions;
 use gobby_pipelines::runs::{
     ChildRun, MachineOwner, ResumeRequest, RunControl, RunHost, RunPorts, RunRequest, fail,
 };
+use gobby_pipelines::store::PipelineStore;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use executor_support::{
@@ -569,6 +579,89 @@ fn held_by(fx: &Fixture, host: Host, act: Act) -> (Rig, Uuid) {
     (rig, id)
 }
 
+fn foreground_http(fx: &Fixture) -> (Rig, Uuid, Arc<AtomicUsize>, JoinHandle<StatusCode>) {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let tools = acting("hold", stuck(dropped.clone()));
+    let definition = steps(NAME, json!([tool_step("hold", "hold")]));
+    let rig = rig_with(fx, &[definition], Runner::new(), tools.clone(), local());
+    let family = PipelineDefinitions::new(
+        Arc::new(PipelineStore::from_shared_pool(fx.pool())),
+        Arc::new(|_, _| {}),
+    );
+    let request = Request::post("/api/pipelines/run")
+        .header("content-type", "application/json")
+        .extension(Admission::Admitted(Caller::Browser {
+            user_id: "operator".into(),
+        }))
+        .body(Body::from(
+            json!({"name": NAME, "project_id": PROJECT}).to_string(),
+        ))
+        .unwrap();
+    let peer = SocketAddr::from(([127, 0, 0, 1], 41000));
+    let request = fx.spawn(async move {
+        match family.serve_claim(&(), peer, request).await {
+            Err(response) => response.status(),
+            Ok(_) => panic!("foreground pipeline route was declined"),
+        }
+    });
+    until(fx, "the foreground call", || {
+        request.is_finished() || !tools.called.lock().unwrap().is_empty()
+    });
+    assert!(
+        !request.is_finished(),
+        "foreground request ended while its step was pending"
+    );
+    let id = fx.executions()[0].id;
+    assert!(rig.control.is_active(id));
+    (rig, id, dropped, request)
+}
+
+#[test]
+fn foreground_http_run_is_cancellable_through_shared_control() {
+    let Some(fx) = Fixture::new() else { return };
+    let (rig, id, dropped, reply) = foreground_http(&fx);
+    let cancelled = fx
+        .run(rig.control.cancel(id, Some(&Owner)))
+        .expect("cancel reply");
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(!rig.control.is_active(id));
+    assert_eq!(fx.execution(id).unwrap().status, ExecutionStatus::Cancelled);
+    let status = fx.run(async { tokio::time::timeout(Duration::from_secs(5), reply).await });
+    assert_eq!(
+        status.expect("request finished").expect("HTTP response"),
+        StatusCode::OK
+    );
+}
+
+#[test]
+fn foreground_http_run_is_stopped_with_shared_control() {
+    let Some(fx) = Fixture::new() else { return };
+    let (rig, id, dropped, reply) = foreground_http(&fx);
+    fx.run(rig.control.stop());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(!rig.control.is_active(id));
+    let status = fx.run(async { tokio::time::timeout(Duration::from_secs(5), reply).await });
+    assert!(status.expect("request finished").is_ok());
+}
+
+#[test]
+fn dropped_foreground_http_request_preserves_shared_control() {
+    let Some(fx) = Fixture::new() else { return };
+    let (rig, id, dropped, reply) = foreground_http(&fx);
+    reply.abort();
+    assert!(
+        fx.run(reply)
+            .expect_err("aborted HTTP request")
+            .is_cancelled()
+    );
+    assert!(rig.control.is_active(id));
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    fx.run(rig.control.stop());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(!rig.control.is_active(id));
+}
+
 /// Agents that appear between the first listing and the run's stop: the caller's own are killed
 /// too, one on a machine the caller does not own is left alone. The reply counts
 /// that one and names an own agent whose kill failed.
@@ -642,16 +735,18 @@ fn two_cancels_at_once_settle_and_sweep_once() {
         return;
     };
     let host = local();
-    let (stopping, answered) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let stopping = Arc::new(Notify::new());
+    let (release, stopped) = mpsc::channel();
+    let stopped = Mutex::new(stopped);
     let slow_stop = {
-        let (agents, stopping, answered) =
-            (host.agents.clone(), stopping.clone(), answered.clone());
+        let (agents, stopping) = (host.agents.clone(), stopping.clone());
         Arc::new(move || {
-            stopping.store(1, Ordering::SeqCst);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while answered.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            stopping.notify_one();
+            stopped
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
             agents.lock().unwrap().push(ChildRun {
                 id: LATE,
                 machine_id: MACHINE,
@@ -664,12 +759,17 @@ fn two_cancels_at_once_settle_and_sweep_once() {
             let control = rig.control.clone();
             async move { control.cancel(id, None).await.expect("reply") }
         });
-        while stopping.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let second = rig.control.cancel(id, None).await.expect("reply");
-        answered.store(1, Ordering::SeqCst);
-        [first.await.expect("join"), second]
+        tokio::time::timeout(Duration::from_secs(5), stopping.notified())
+            .await
+            .expect("the first cancel reached the running step");
+        let mut second = pin!(rig.control.cancel(id, None));
+        let blocked = tokio::time::timeout(Duration::from_secs(2), second.as_mut()).await;
+        release.send(()).expect("release the first cancellation");
+        assert!(
+            blocked.is_err(),
+            "the second cancel answered before the first settled"
+        );
+        [first.await.expect("join"), second.await.expect("reply")]
     });
     assert_eq!(first["success"], true, "{first}");
     assert_eq!(
@@ -702,17 +802,16 @@ fn a_cancel_during_a_launch_is_followed_by_no_step() {
     let id = rows()[0].id;
     assert!(!rig.control.is_active(id), "the launch is held before it");
     let (control, seen) = (rig.control.clone(), tools.clone());
-    let cancelled = fx.spawn(async move {
+    let mut cancelled = pin!(async move {
         let reply = control.cancel(id, None).await;
         (reply, seen.called.lock().unwrap().len())
     });
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !cancelled.is_finished() && Instant::now() < deadline {
-        fx.run(async { tokio::time::sleep(Duration::from_millis(5)).await });
-    }
+    let blocked =
+        fx.run(async { tokio::time::timeout(Duration::from_secs(1), cancelled.as_mut()).await });
+    assert!(blocked.is_err(), "cancel waits for launch");
     fx.sql("COMMIT");
     let launched = fx.run(launched).expect("join").expect("reply");
-    let (cancelled, calls) = fx.run(cancelled).expect("join");
+    let (cancelled, calls) = fx.run(cancelled);
     let cancelled = cancelled.expect("reply");
     assert_eq!(id_of(&launched), id);
     assert_eq!(cancelled["success"], true, "{cancelled}");
@@ -749,14 +848,13 @@ fn a_cancel_during_a_resume_leaves_nothing_to_run() {
         fx.execution(id).unwrap().status == ExecutionStatus::Running
     });
     let control = rig.control.clone();
-    let cancelled = fx.spawn(async move { control.cancel(id, None).await });
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !cancelled.is_finished() && Instant::now() < deadline {
-        fx.run(async { tokio::time::sleep(Duration::from_millis(5)).await });
-    }
+    let mut cancelled = pin!(async move { control.cancel(id, None).await });
+    let blocked =
+        fx.run(async { tokio::time::timeout(Duration::from_secs(1), cancelled.as_mut()).await });
+    assert!(blocked.is_err(), "cancel waits for resume");
     fx.sql("COMMIT");
     let resumed = fx.run(resumed).expect("join").expect("reply");
-    let cancelled = fx.run(cancelled).expect("join").expect("reply");
+    let cancelled = fx.run(cancelled).expect("reply");
     assert_eq!(resumed["success"], true, "{resumed}");
     assert_eq!(cancelled["success"], true, "{cancelled}");
     until(&fx, "the run to end", || !rig.control.is_active(id));

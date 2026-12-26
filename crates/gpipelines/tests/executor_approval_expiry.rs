@@ -312,6 +312,44 @@ fn expired_token_cannot_be_approved() {
     assert_eq!((fx.steps(run), fx.execution(run)), before);
 }
 
+#[test]
+fn overdue_unswept_token_cannot_resume_execution() {
+    let Some(fx) = Fixture::new() else { return };
+    let (run, _) = overdue(&fx, PROJECT, "gated", TOKEN, 60);
+    let before = (fx.steps(run), fx.execution(run));
+    let approved = fx.run(approve_step(&fx.store(), TOKEN, None));
+    assert_eq!(outcome_without(&approved, TOKEN), TOKEN_REFUSED);
+    assert_eq!((fx.steps(run), fx.execution(run)), before);
+}
+
+#[test]
+fn overdue_unswept_token_cannot_cancel_execution() {
+    let Some(fx) = Fixture::new() else { return };
+    let (run, _) = overdue(&fx, PROJECT, "gated", TOKEN, 60);
+    let before = (fx.steps(run), fx.execution(run));
+    let sessions = Sessions::with_live_child();
+    let rejected = fx.run(reject_step(
+        &fx.store(),
+        Some(sessions.as_ref()),
+        TOKEN,
+        None,
+    ));
+    assert_eq!(outcome_without(&rejected, TOKEN), TOKEN_REFUSED);
+    assert_eq!((fx.steps(run), fx.execution(run)), before);
+    assert!(sessions.active_lookups().is_empty());
+    assert!(sessions.closed().is_empty());
+}
+
+#[test]
+fn token_can_be_consumed_before_the_deadline() {
+    let Some(fx) = Fixture::new() else { return };
+    let (run, _) = overdue(&fx, PROJECT, "gated", TOKEN, 0);
+    let approved = fx.run(approve_step(&fx.store(), TOKEN, None));
+    assert_eq!(outcome_without(&approved, TOKEN), "ok:waiting_approval");
+    assert_eq!(only_step(&fx, run).status, StepStatus::Pending);
+    assert!(only_step(&fx, run).approval_token.is_none());
+}
+
 /// Port rule, narrower than storage/pipelines.py:42-56: an external id and source can name a
 /// session of another owner, so a live session is closed only when the stored execution row
 /// names it. Another live session and a row without a session are looked up and left open, and
