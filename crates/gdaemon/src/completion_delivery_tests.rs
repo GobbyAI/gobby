@@ -25,6 +25,8 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 use uuid::Uuid;
 
+#[path = "completion_delivery_tests/late_reply.rs"]
+mod late_reply;
 #[path = "completion_delivery_tests/revoke.rs"]
 mod revoke;
 #[path = "completion_delivery_tests/revoke_hub.rs"]

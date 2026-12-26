@@ -247,3 +247,49 @@ async fn each_short_writer_refuses_queued_work_after_lease_replacement() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn stale_begin_does_not_replace_a_running_start_proof() {
+    let rig = rig([
+        Answer::Reply(json!({"proof_id": "older"})),
+        Answer::Held(json!({"done": false})),
+        Answer::Reply(json!({"done": true, "refusal": null})),
+    ]);
+    let (_attached, current) = watch::channel(Some(rig.ops.clone()));
+    let ops = WorkerOps::new(current);
+    let (_pool, fence) = authority();
+    let older_proof = WorkerStartProof::new(ops.clone());
+    let mut older = std::pin::pin!(older_proof.refusal());
+    let older_poll_written = async {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while rig.worker.frames().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("older proof wrote a poll");
+    };
+    tokio::select! {
+        () = older_poll_written => {}
+        answer = &mut older => panic!("older proof returned before the held poll: {answer:?}"),
+    }
+    let before = rig.worker.frames();
+    let older_ticket = json!({"action": "poll", "proof_id": "older"});
+    assert_eq!(before[1].1, older_ticket);
+
+    let stale_proof = WorkerStartProof::new(ops);
+    let mut stale = std::pin::pin!(stale_proof.refusal());
+    assert!(futures_util::poll!(&mut stale).is_pending());
+    assert_eq!(rig.queued_requests(), 1);
+    fence.mark_lost();
+    rig.worker.release();
+    assert_ne!(stale.await, Ok(None), "stale begin should refuse");
+
+    assert_eq!(
+        rig.worker.frames(),
+        before,
+        "stale begin replaced the older proof"
+    );
+    assert_eq!(older.await, Ok(None), "the older ticket still completes");
+    assert_eq!(rig.worker.frames()[2].1, older_ticket);
+}
