@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_sessions::chat_rows::lock_turn_row;
+use gobby_sessions::model::SessionRow;
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -218,8 +219,8 @@ impl Session {
     }
 
     pub async fn wait_for_writes(&self) {
-        // Revocation prevents new writes. Each write has its own deadline and
-        // releases its guard even when the task is dropped.
+        // Only the turn's owner can add a write, including a final write after
+        // provider stop. Each write has a deadline and releases its guard on drop.
         while self.state().writes != 0 {
             self.writes_finished.notified().await;
         }
@@ -335,6 +336,29 @@ impl StorageOwner {
         content: &str,
         content_blocks: Option<&Value>,
     ) -> anyhow::Result<Option<Uuid>> {
+        self.write(pool, async |tx, row| {
+            let message = NewMessage {
+                conversation_id: &row.id.to_string(),
+                role: match role {
+                    StorageRole::User => "user",
+                    StorageRole::Assistant => "assistant",
+                },
+                content,
+                seq: None,
+                tool_calls: None,
+                content_blocks,
+                metadata: None,
+            };
+            Ok(save_in(tx, &message).await?)
+        })
+        .await
+    }
+
+    pub(crate) async fn write<T>(
+        &self,
+        pool: &Pool,
+        operation: impl AsyncFnOnce(&Transaction<'_>, SessionRow) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
         let session = &self.session;
         let write = {
             let mut state = session.state();
@@ -365,19 +389,7 @@ impl StorageOwner {
                     if !self.owns_generation(&registry.storage_generations()) {
                         return Ok(None);
                     }
-                    let message = NewMessage {
-                        conversation_id: &row.id.to_string(),
-                        role: match role {
-                            StorageRole::User => "user",
-                            StorageRole::Assistant => "assistant",
-                        },
-                        content,
-                        seq: None,
-                        tool_calls: None,
-                        content_blocks,
-                        metadata: None,
-                    };
-                    Ok(Some(save_in(tx, &message).await?))
+                    Ok(Some(operation(tx, row).await?))
                 },
             )
             .await;

@@ -4,7 +4,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use gobby_core::project_metadata::MetadataRefusal;
@@ -350,7 +350,7 @@ struct Owed {
 }
 
 struct Turn {
-    state: Arc<Mutex<ChatState>>,
+    state: Weak<Mutex<ChatState>>,
     host: Arc<dyn TurnHost>,
     port: Option<Arc<dyn LifecyclePort>>,
     target: TurnIdentity,
@@ -395,7 +395,7 @@ impl TurnHooks {
     ) -> Self {
         Self {
             turn: Arc::new(Turn {
-                state,
+                state: Arc::downgrade(&state),
                 host,
                 port,
                 target,
@@ -411,7 +411,10 @@ impl TurnHooks {
 
     pub(crate) fn provider_mode(&self, mode: ChatMode, provider_mode_id: &str) -> bool {
         let target = &self.turn.target;
-        let mut state = locked(&self.turn.state);
+        let Some(state) = self.turn.state.upgrade() else {
+            return false;
+        };
+        let mut state = locked(&state);
         let Some((live, config)) = state.conversations.get(&target.conversation_id) else {
             return false;
         };
@@ -435,7 +438,10 @@ impl TurnHooks {
     }
 
     pub(crate) fn plan_approved(&self) {
-        let mut state = locked(&self.turn.state);
+        let Some(state) = self.turn.state.upgrade() else {
+            return;
+        };
+        let mut state = locked(&state);
         state
             .provider_modes
             .remove(&self.turn.target.conversation_id);
@@ -579,7 +585,8 @@ impl TurnHooks {
     /// conversation is gone or belongs to another identity.
     fn mode(&self) -> Option<(ChatMode, bool)> {
         let target = &self.turn.target;
-        let state = locked(&self.turn.state);
+        let state = self.turn.state.upgrade()?;
+        let state = locked(&state);
         let (live, config) = state.conversations.get(&target.conversation_id)?;
         (live.project_id == target.project_id && live.session_id == target.session_id).then(|| {
             (

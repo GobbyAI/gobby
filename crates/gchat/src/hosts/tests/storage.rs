@@ -216,7 +216,8 @@ async fn hold_cleanup_fence(
     locker
         .execute(
             "INSERT INTO chat_attachment_cleanup_fences (scope_kind, scope_id, state)
-             VALUES ('conversation', $1, 'idle')",
+             VALUES ('conversation', $1, 'idle')
+             ON CONFLICT (scope_kind, scope_id) DO NOTHING",
             &[&SESSION],
         )
         .await?;
@@ -387,5 +388,53 @@ async fn runtime_saves_partial_once_before_the_successor_after_failed_interrupt(
         "the stopped turn must finish its partial save before the successor writes"
     );
     assert_eq!(history.max_seq, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_holds_the_successor_until_the_old_partial_write_settles() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new();
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    rig.send("chat_message", lifecycle::ORPHAN_CANCEL).await;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    rig.receive_frames(&mut Vec::new(), |frame| frame["content"] == "ready to stop")
+        .await?;
+
+    let mut locker = pool.get().await?;
+    let fence = hold_cleanup_fence(&mut locker).await?;
+    let successor = rig.send("chat_message", TURN);
+    tokio::pin!(successor);
+    tokio::select! {
+        biased;
+        () = &mut successor => panic!("successor was admitted before the old partial settled"),
+        result = wait_for_postgres_waiter(&fence) => result?,
+    }
+    tokio::select! {
+        biased;
+        () = &mut successor => panic!("successor was admitted while the old write was blocked"),
+        () = tokio::task::yield_now() => {}
+    }
+    fence.commit().await?;
+    successor.await;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+
+    let history = store::history(&pool, SESSION, 0, 10).await?;
+    let messages: Vec<_> = history
+        .messages
+        .iter()
+        .map(|message| (message.role.as_str(), message.content.as_str()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            ("user", "hello"),
+            ("assistant", "ready to stop"),
+            ("user", "hello")
+        ]
+    );
     Ok(())
 }

@@ -1,12 +1,15 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use chrono::Utc;
 use gobby_core::family::websocket::{WsHandlerError, WsSender};
+use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
 use super::{SessionUsage, ToolCallEvent, ToolResultEvent, TurnEvent, blocks::AssistantBlocks};
 use crate::hosts::state::Callbacks;
 use crate::turn_hooks::TurnHooks;
+use crate::turn_storage::TurnStorage;
 use crate::ws_turn::{TurnChunk, TurnCompletion, TurnRequest, TurnSession, send};
 
 /// The ordered output of one provider turn.
@@ -17,6 +20,8 @@ pub struct TurnOutput<'a> {
     hooks: &'a TurnHooks,
     blocks: AssistantBlocks,
     segments: Vec<AssistantBlocks>,
+    storage: Option<Arc<TurnStorage>>,
+    pending_write: Option<BoxFut<'static, ()>>,
     callbacks: Option<Callbacks>,
     calls: HashSet<String>,
     early_results: Vec<ToolResultEvent>,
@@ -42,8 +47,39 @@ impl<'a> TurnOutput<'a> {
             after_result: false,
             sent_text: false,
             segments: Vec::new(),
+            storage: None,
+            pending_write: None,
             callbacks: None,
         }
+    }
+
+    pub(crate) fn set_storage(&mut self, storage: Option<Arc<TurnStorage>>) {
+        self.storage = storage;
+    }
+
+    pub(crate) async fn settle_write(&mut self) {
+        if let Some(write) = &mut self.pending_write {
+            // The turn owns this future even when cancellation drops provider polling.
+            write.await;
+            self.pending_write = None;
+        }
+    }
+
+    pub(crate) async fn save_segment(&mut self) {
+        self.settle_write().await;
+        let segment = std::mem::take(&mut self.blocks);
+        if let Some(storage) = &self.storage
+            && !segment.blocks().is_empty()
+        {
+            let storage = storage.clone();
+            let text = segment.visible_text().to_owned();
+            let blocks = segment.blocks().to_vec();
+            self.pending_write = Some(Box::pin(async move {
+                storage.assistant(text, blocks).await;
+            }));
+        }
+        self.segments.push(segment);
+        self.settle_write().await;
     }
 
     pub fn hooks(&self) -> TurnHooks {
@@ -131,7 +167,7 @@ impl<'a> TurnOutput<'a> {
 
     pub async fn chunk(&mut self, mut chunk: TurnChunk) -> Result<(), WsHandlerError> {
         if self.hooks.notifications().split_if_approved() {
-            self.segments.push(std::mem::take(&mut self.blocks));
+            self.save_segment().await;
             self.sent_text = false;
             self.after_result = false;
         }
@@ -150,7 +186,7 @@ impl<'a> TurnOutput<'a> {
         .await
     }
 
-    async fn usage(&self, usage: SessionUsage) -> Result<(), WsHandlerError> {
+    async fn usage(&mut self, usage: SessionUsage) -> Result<(), WsHandlerError> {
         let mut fields = json!({
             "session_id": self.request.target.session_id,
             "project_id": self.request.target.project_id,
@@ -271,6 +307,7 @@ impl<'a> TurnOutput<'a> {
             })).await?;
             self.emit_result(&result).await?;
         }
+        self.save_segment().await;
         let mut fields =
             json!({"content": "", "done": true, "tool_calls_count": completion.tool_calls_count});
         if !self.session.session_ref.is_empty() {
@@ -296,7 +333,7 @@ impl<'a> TurnOutput<'a> {
         self.emit("chat_stream", fields).await
     }
 
-    async fn emit(&self, kind: &str, fields: Value) -> Result<(), WsHandlerError> {
+    async fn emit(&mut self, kind: &str, fields: Value) -> Result<(), WsHandlerError> {
         let frame = self.hooks.notifications().frame(kind, fields);
         send(self.sender, frame).await
     }
