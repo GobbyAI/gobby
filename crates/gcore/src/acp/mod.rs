@@ -47,6 +47,14 @@ pub struct PreToolRequest {
     pub tool_name: String,
     pub tool_input: Value,
     pub tool_use_id: Option<String>,
+    pub permission: Option<PermissionRequest>,
+}
+
+/// Original wire data for an ACP permission request scoped to a prompt.
+pub struct PermissionRequest {
+    pub tool_call: Value,
+    pub provider_session_id: String,
+    pub prompt_session_id: String,
 }
 
 pub enum PreToolDecision {

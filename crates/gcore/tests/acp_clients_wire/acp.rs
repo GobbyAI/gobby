@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gobby_core::acp::{
-    AcpCallbacks, AcpClient, AcpEvent, CallbackError, PreToolDecision, SandboxLaunch,
-    SandboxOptions,
+    AcpCallbacks, AcpClient, AcpEvent, CallbackError, PreToolCallback, PreToolDecision,
+    PromptInput, SandboxLaunch, SandboxOptions,
 };
 use serde_json::{Value, json};
 
 use crate::fixtures::{
-    Fixture, IDENTITY_KEYS, allow, deny, document, prompt, python, replay, repo, response,
+    Fixture, IDENTITY_KEYS, PROMPT, allow, deny, document, prompt, python, replay, repo, response,
     with_requests,
 };
 
@@ -1000,15 +1000,150 @@ async fn permission_prefers_allow_once_and_cancels_without_authorization_or_opti
         } else {
             cancelled.clone()
         };
-        let second = if allowed {
-            json!({"outcome":"selected","optionId":"always"})
-        } else {
-            cancelled.clone()
-        };
         assert_eq!(response(&capture, 301)["result"]["outcome"], first);
-        assert_eq!(response(&capture, 302)["result"]["outcome"], second);
+        assert_eq!(response(&capture, 302)["result"]["outcome"], cancelled);
         assert_eq!(response(&capture, 303)["result"]["outcome"], cancelled);
     }
+}
+
+async fn scoped_permission_dialogue(params: Vec<Value>, callback: PreToolCallback) -> Vec<Value> {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let requests: Vec<_> = (401..)
+        .zip(params)
+        .map(|(id, params)| (id, "session/request_permission", params))
+        .collect();
+    with_requests(&fixture, &requests);
+    let mut client = AcpClient::start(fixture.options(), AcpCallbacks::default())
+        .await
+        .expect("start local ACP fixture");
+    let mut turn = client
+        .send_with_scoped_permissions(PromptInput::Text(PROMPT.into()), callback)
+        .await
+        .expect("start scoped prompt");
+    while let Some(event) = turn.next().await {
+        event.expect("read scoped prompt event");
+    }
+    drop(turn);
+    client.stop().await;
+    let capture = fixture.capture();
+    requests
+        .into_iter()
+        .map(|(id, _, _)| response(&capture, id)["result"]["outcome"].clone())
+        .collect()
+}
+
+fn scoped_permission_request() -> Value {
+    json!({
+        "sessionId": "session-1",
+        "toolCall": {
+            "toolCallId": "write-1",
+            "name": "write_file",
+            "title": "Write fixture",
+            "rawInput": {"path": "fixture.txt"},
+        },
+        "options": [
+            {"kind":"allow_always","optionId":"always"},
+            {"kind":"allow_once","optionId":"once"},
+        ],
+    })
+}
+
+#[tokio::test]
+async fn scoped_permission_passes_original_call_and_both_session_ids() {
+    let params = scoped_permission_request();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |request| {
+            calls.lock().unwrap().push(request);
+            Box::pin(async {
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let outcomes = scoped_permission_dialogue(vec![params.clone()], callback).await;
+    assert_eq!(outcomes, [json!({"outcome":"selected","optionId":"once"})]);
+    let calls = calls.lock().unwrap();
+    let [request] = calls.as_slice() else {
+        panic!("expected one pre-tool callback, got {}", calls.len());
+    };
+    let permission = request
+        .permission
+        .as_ref()
+        .expect("original permission envelope");
+    assert_eq!(permission.tool_call, params["toolCall"]);
+    assert_eq!(permission.provider_session_id, "session-1");
+    assert_eq!(permission.prompt_session_id, "session-1");
+    assert_eq!(request.tool_name, "write_file");
+    assert_eq!(request.tool_use_id.as_deref(), Some("write-1"));
+    assert_eq!(request.tool_input, json!({"path":"fixture.txt"}));
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_invalid_requests_before_calling_the_gate() {
+    let params = scoped_permission_request();
+    let mut missing_session = params.clone();
+    missing_session.as_object_mut().unwrap().remove("sessionId");
+    let mut stale_session = params.clone();
+    stale_session["sessionId"] = json!("other-prompt");
+    let mut missing_call = params.clone();
+    missing_call.as_object_mut().unwrap().remove("toolCall");
+    let mut missing_call_id = params.clone();
+    missing_call_id["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("toolCallId");
+    let mut blank_call_id = params.clone();
+    blank_call_id["toolCall"]["toolCallId"] = json!(" ");
+    let mut guessed_name = params.clone();
+    guessed_name["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("name");
+    let mut invalid_input = params.clone();
+    invalid_input["toolCall"]["rawInput"] = json!("not structured");
+    let mut missing_input = params.clone();
+    missing_input["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rawInput");
+    let mut always_only = params.clone();
+    always_only["options"] = json!([{"kind":"allow_always","optionId":"always"}]);
+    let mut blank_option = params;
+    blank_option["options"] = json!([{"kind":"allow_once","optionId":" "}]);
+    let requests = vec![
+        missing_session,
+        stale_session,
+        missing_call,
+        missing_call_id,
+        blank_call_id,
+        guessed_name,
+        invalid_input,
+        missing_input,
+        always_only,
+        blank_option,
+    ];
+    let request_count = requests.len();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let outcomes = scoped_permission_dialogue(requests, callback).await;
+    assert_eq!(
+        outcomes,
+        vec![json!({"outcome":"cancelled"}); request_count]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

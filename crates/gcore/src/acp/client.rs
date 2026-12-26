@@ -427,6 +427,15 @@ impl AcpClient {
         })
     }
 
+    /// Send a prompt with permission requests bound to its session.
+    pub async fn send_with_scoped_permissions(
+        &mut self,
+        input: PromptInput,
+        pre_tool: PreToolCallback,
+    ) -> Result<AcpPrompt, ClientError> {
+        self.send(input, Some(pre_tool)).await
+    }
+
     /// Notify `session/cancel` for the active prompt's session, if any.
     pub async fn cancel(&mut self) -> Result<(), ClientError> {
         let active = self.conn.active_prompt().clone();

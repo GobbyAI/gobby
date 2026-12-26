@@ -33,6 +33,7 @@ async fn gate(
         tool_name: tool_name.into(),
         tool_input: tool_input.clone(),
         tool_use_id,
+        permission: None,
     };
     match callback(request).await {
         Ok(Some(PreToolDecision::Allow { private_payload })) => Gate::Allow(private_payload),
