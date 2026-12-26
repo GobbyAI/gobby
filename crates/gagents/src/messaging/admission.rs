@@ -172,7 +172,12 @@ pub trait SendFacts: Send + Sync {
         project_id: Option<Uuid>,
     ) -> BoxFut<'a, Result<Resolution, DomainError>>;
 
-    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>>;
+    /// Load the seats needed for admission. `ids` includes the sender.
+    fn seats<'a>(
+        &'a self,
+        sender: Uuid,
+        ids: &'a [Uuid],
+    ) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>>;
 }
 
 /// Evaluate recipient admission using the same installed seat facts for sends and wakes.
@@ -187,7 +192,7 @@ pub async fn recipient_policy(
     let ids: Vec<Uuid> = std::iter::once(sender_id)
         .chain(recipients.iter().copied())
         .collect();
-    let seats = facts.seats(&ids).await?;
+    let seats = facts.seats(sender_id, &ids).await?;
     Ok(withheld_recipients(sender, &seats, recipients))
 }
 
@@ -695,15 +700,27 @@ pub(crate) async fn seat_rows_in(
     Ok(seats)
 }
 
-/// The seat facts of `ids`, each derived from that session's [`SeatRow`] whatever the
-/// caller variant (Python `_definition`, `agents/team_communications.py:43-51`). An id with
-/// no row is omitted, so it stays an unknown seat; the order is unspecified.
+/// Load durable facts for recipient admission. A missing sender yields no facts and an
+/// operator sender yields only its seat fact. Other senders require installed definitions
+/// for the known sessions in `ids`, including the sender. The order is unspecified.
 pub async fn durable_seats(
     pool: &Pool,
     definitions: &dyn DefinitionSource,
+    sender: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<SeatFacts>, DomainError> {
     let rows = seat_rows(pool, ids).await?;
+    let Some(sender_row) = rows.iter().find(|row| row.session_id == sender) else {
+        return Ok(Vec::new());
+    };
+    // An unspawned operator sender needs no installed definitions to establish admission.
+    if sender_row.operator_terminal {
+        return Ok(vec![SeatFacts {
+            session_id: sender,
+            operator_terminal: true,
+            definition: None,
+        }]);
+    }
     let mut seats = Vec::with_capacity(rows.len());
     for row in rows {
         seats.push(SeatFacts {

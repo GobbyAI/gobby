@@ -124,8 +124,12 @@ impl SendFacts for MailboxFacts {
         })
     }
 
-    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
-        Box::pin(durable_seats(&self.0, self, ids))
+    fn seats<'a>(
+        &'a self,
+        sender: Uuid,
+        ids: &'a [Uuid],
+    ) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
+        Box::pin(durable_seats(&self.0, self, sender, ids))
     }
 }
 

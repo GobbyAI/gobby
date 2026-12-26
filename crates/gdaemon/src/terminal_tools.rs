@@ -464,6 +464,16 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 "send_keys requires current MCP SessionContext",
             );
         };
+        if wake
+            && let ToolCaller::Session { session_id, .. } | ToolCaller::Agent { session_id, .. } =
+                caller
+            && !Uuid::parse_str(sender).is_ok_and(|id| Uuid::parse_str(session_id).ok() == Some(id))
+        {
+            return refused(
+                "send_keys_caller_mismatch",
+                "The verified caller session must match the send_wake dispatch session.",
+            );
+        }
         let target = match self.session(reference, ctx.project_id.as_deref()).await {
             Ok(Some(target)) => target,
             Ok(None) => {
