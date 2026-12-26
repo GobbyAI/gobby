@@ -7,7 +7,7 @@ use super::{
     serve_completion,
 };
 use crate::lifecycle::worker_ops::WorkerOps;
-use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
+use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, leased_pool, rig};
 use anyhow::Result;
 use gobby_agents::runs::completion::{
     CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult,
@@ -24,6 +24,8 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 use uuid::Uuid;
 
+#[path = "completion_delivery_tests/lost_lease.rs"]
+mod lost_lease;
 #[path = "completion_delivery_tests/revoke.rs"]
 mod revoke;
 #[path = "completion_delivery_tests/revoke_hub.rs"]
@@ -50,6 +52,7 @@ impl Rereads {
     fn read(&self) -> HubPorts {
         let rereads = self.clone();
         HubPorts {
+            pool: leased_pool().0,
             pending: Arc::new(move |run_id| {
                 let rereads = rereads.clone();
                 Box::pin(async move {

@@ -1,0 +1,148 @@
+//! A live wake whose lease is lost before its frame: the seat is not typed into, and the sender is
+//! told.
+
+use anyhow::ensure;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use super::*;
+use crate::lifecycle::worker_ops::tests::{
+    Answer, Loss, call_around_loss, call_blocked_on, leased_pool, rig,
+};
+
+const SESSION: Uuid = Uuid::from_u128(0x2724_2000_0000_4000_8000_0000_0000_0001);
+const JOB: Uuid = Uuid::from_u128(0x2724_2000_0000_4000_8000_0000_0000_0002);
+
+fn submitted() -> Answer {
+    Answer::Reply(json!({"status": "submitted", "job_id": JOB}))
+}
+
+fn delivered() -> Answer {
+    Answer::Reply(json!({
+        "status": "complete",
+        "outcomes": [{"session_id": SESSION, "delivered": true}],
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_or_notice_wake_sends_no_frame_after_the_lease_is_lost() {
+    for notice in [false, true] {
+        for loss in [None].into_iter().chain(Loss::ALL.map(Some)) {
+            let rig = rig([Answer::Held(Value::Null), submitted(), delivered()]);
+            let (pool, fence) = leased_pool();
+            let wake = WorkerWake {
+                pool: Arc::clone(&pool),
+                worker_ops: WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
+                notice,
+            };
+
+            let recipients = [SESSION];
+            let call = wake.dispatch_live(&recipients);
+            let (woken, sent) = call_around_loss(&rig, (&pool, &fence), loss, call).await;
+
+            if loss.is_none() {
+                assert_eq!(woken.map(|outcomes| outcomes.len()), Ok(1));
+                assert_eq!(sent.len(), 2, "a submit and a poll: {sent:?}");
+            } else {
+                assert_eq!(sent, Vec::<String>::new(), "{loss:?}, notice {notice}");
+                assert_eq!(woken, Err("wake_dispatch_unavailable"));
+            }
+        }
+    }
+}
+
+fn database() -> anyhow::Result<RunDatabase> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+    ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let owner = Uuid::from_u128(0x2724_2000_0000_4000_8000_0000_0000_0003);
+    connect_readwrite_without_grant(database.url())?.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash) VALUES
+            ('{owner}', 'live-wake@example.invalid', 'Fixture', 'unused');
+         INSERT INTO machines (id, owner_user_id) VALUES ('{owner}', '{owner}');
+         INSERT INTO projects (id, name) VALUES ('{owner}', 'live-wake-fixture');
+         INSERT INTO sessions
+            (id, external_id, machine_id, source, project_id, status, session_type, created_at)
+         VALUES ('{SESSION}', 'live-wake', '{owner}', 'claude', '{owner}', 'idle', 'terminal',
+                 now());"
+    ))?;
+    Ok(database)
+}
+
+/// The lease is lost, and the pool then revoked, while the wake reads its recipients.
+#[test]
+fn a_wake_keeps_the_lease_it_started_under() -> anyhow::Result<()> {
+    let database = database()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    for lost in [false, true] {
+        runtime.block_on(async {
+            let fence = WriteFence::new("livewakefixture1", 1);
+            let pool = Arc::new(
+                Pool::build(
+                    database.url(),
+                    PoolSettings {
+                        max_size: 3,
+                        application_name: "gobby-gdaemon-live-wake-test".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )?
+                .with_fence(fence.clone()),
+            );
+            let rig = rig([submitted(), delivered()]);
+            let wake = WorkerWake {
+                pool: Arc::clone(&pool),
+                worker_ops: WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
+                notice: false,
+            };
+            let messages = [Message {
+                id: JOB,
+                from_session: SESSION,
+                to_session: SESSION,
+                content: "fixture".into(),
+                priority: "normal".into(),
+                sent_at: chrono::Utc::now(),
+                message_type: "message".into(),
+                metadata: None,
+                delivered_at: None,
+            }];
+
+            let lose = || {
+                if lost {
+                    fence.mark_lost();
+                    pool.revoke_fence();
+                }
+            };
+            let outcomes = call_blocked_on(&pool, "sessions", lose, wake.dispatch(&messages))
+                .await?
+                .map_err(|error| anyhow::anyhow!("the wake answers: {error:?}"))?;
+
+            assert_eq!(outcomes[0].delivered, !lost);
+            let frames = rig.worker.frames().len();
+            assert_eq!(frames, if lost { 0 } else { 2 }, "lost {lost}");
+            anyhow::Ok(())
+        })?;
+    }
+    Ok(())
+}

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gobby_core::postgres_pool::Pool;
 use gobby_ingress::seams::HandlerError;
 use tokio::time::Instant;
 
@@ -19,6 +20,7 @@ const CONTINUATION: Duration = Duration::from_secs(5);
 
 /// The daemon's terminal owners, shared by every delivery.
 pub(super) struct TerminalOwners {
+    pub(super) pool: Arc<Pool>,
     pub(super) turns: Arc<dyn TurnComposer>,
     pub(super) handoff: Arc<dyn WorkerHandoff>,
     pub(super) worker: Arc<WorkerOps>,
@@ -68,6 +70,7 @@ impl CompactionTerminal for BoundTerminal<'_> {
     ) -> CompactionEffect<'a> {
         Box::pin(async move {
             let continuation = CompactContinuation {
+                pool: &self.owners.pool,
                 worker: &self.owners.worker,
                 deadline: Instant::now() + CONTINUATION,
             };

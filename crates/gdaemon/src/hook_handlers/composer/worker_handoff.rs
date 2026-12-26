@@ -5,11 +5,13 @@
 //! Every hop is infallible: a failed or lost hop logs one fixed warning, and the hook
 //! still answers.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::event::HookEvent;
 
@@ -39,6 +41,7 @@ const OUTCOME_KEYS: [&str; 3] = ["status", "exit_code", "provenance"];
 const HOP_DEADLINE: Duration = Duration::from_secs(5);
 
 pub struct WorkerOpsHandoff<'a, C> {
+    pub pool: &'a Pool,
     pub worker: &'a WorkerOps<C>,
     pub deadline: Instant,
 }
@@ -127,12 +130,14 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerHandoff for WorkerOpsHandof
 /// The owned lanes port, built once and held as `Arc<dyn WorkerHandoff>`. Each hop
 /// takes its deadline when it starts, from the same budget as the borrowed form.
 pub struct OwnedWorkerHandoff<C> {
+    pub pool: Arc<Pool>,
     pub worker: WorkerOps<C>,
 }
 
 impl<C: WorkerChannel + Send + Sync + 'static> OwnedWorkerHandoff<C> {
     fn hop(&self) -> WorkerOpsHandoff<'_, C> {
         WorkerOpsHandoff {
+            pool: &self.pool,
             worker: &self.worker,
             deadline: Instant::now() + HOP_DEADLINE,
         }

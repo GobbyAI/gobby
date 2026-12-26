@@ -32,7 +32,9 @@ use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 use super::*;
-use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, rig};
+use crate::lifecycle::worker_ops::tests::{
+    Answer, FakeWorker, Loss, call_around_loss, leased_pool, rig,
+};
 
 const MACHINE: &str = "21000000-0000-4000-8000-0000000000a1";
 const CHILD: &str = "21000000-0000-4000-8000-0000000000a2";
@@ -528,4 +530,31 @@ async fn assert_hub_run_metadata(pool: &Pool) -> anyhow::Result<()> {
         [finalize_frame(), finalize_frame()]
     );
     Ok(())
+}
+
+/// The gate answers a refused finalization as retryable, and the run stays provisional.
+#[tokio::test(start_paused = true)]
+async fn a_resume_is_not_finalized_after_the_lease_is_lost() {
+    let provisional = run(Some(json!({
+        "daemon_stop_resume_phase": "launch_requested",
+        "resumed_from_run_id": ORIGINAL,
+    })));
+    for loss in [None].into_iter().chain(Loss::ALL.map(Some)) {
+        let rig = rig([Answer::Held(Value::Null), Answer::Reply(Value::Null)]);
+        let (pool, fence) = leased_pool();
+        let worker = WorkerOps::new(watch::channel(Some(rig.ops.clone())).1);
+        let owner = ManagedResumeOwner::new(&pool, &provisional, &worker);
+
+        let call = owner.finalize_resume(ORIGINAL, RUN, CHILD);
+        let (finalized, sent) = call_around_loss(&rig, (&pool, &fence), loss, call).await;
+
+        if loss.is_none() {
+            assert!(finalized.is_ok());
+            assert_eq!(sent, [FINALIZE_OP]);
+        } else {
+            assert_eq!(sent, Vec::<String>::new(), "{loss:?}");
+            let refused = finalized.expect_err("a lost lease refuses the finalization");
+            assert_eq!(refused.error_class, "worker_unavailable", "{loss:?}");
+        }
+    }
 }

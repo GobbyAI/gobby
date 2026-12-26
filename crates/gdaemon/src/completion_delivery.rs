@@ -128,6 +128,8 @@ pub type RevokeRun = Arc<dyn Fn(Uuid) -> BoxFut<'static, Result<(), RevokeFailur
 
 /// What the deliverer asks of the hub itself.
 pub struct HubPorts {
+    /// The pool whose lease each delivery attempt runs under.
+    pub pool: Arc<Pool>,
     pub pending: PendingRead,
     pub revoke: RevokeRun,
 }
@@ -136,6 +138,7 @@ pub struct HubPorts {
 /// delivery still starts.
 pub fn hub_ports(pool: &Arc<Pool>, home: &Path, database_url: Option<&str>) -> HubPorts {
     HubPorts {
+        pool: Arc::clone(pool),
         pending: hub_pending(Arc::clone(pool)),
         revoke: hub_revoke(pool, home, database_url)
             .unwrap_or_else(|| Arc::new(|_| Box::pin(async { Err(RevokeFailure::Unavailable) }))),
@@ -243,7 +246,14 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
     let admission: Admission = Arc::new(Mutex::new(Some(Queues { handoffs, revokes })));
     let (halt, halted) = watch::channel(false);
     let revoking = tokio::spawn(revoke_each(ports.revoke, ended, halted.clone()));
-    let task = tokio::spawn(deliver(ops, ports.pending, progress, received, halted));
+    let task = tokio::spawn(deliver(
+        ops,
+        ports.pool,
+        ports.pending,
+        progress,
+        received,
+        halted,
+    ));
     let stop = DeliveryStop {
         admission: Arc::clone(&admission),
         halt,
@@ -353,6 +363,7 @@ fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, handoff: CompletionH
 /// and before each call, and a call whose hand-off was replaced meanwhile settles nothing.
 async fn deliver<C: WorkerChannel + Send + 'static>(
     ops: WorkerOps<C>,
+    pool: Arc<Pool>,
     pending: PendingRead,
     progress: RecoveryProgress,
     mut received: mpsc::UnboundedReceiver<CompletionHandoff>,
@@ -390,7 +401,7 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
             let settled = tokio::select! {
                 biased;
                 () = halted(&mut halt) => return,
-                settled = attempt(&ops, &pending, &entry.handoff) => settled,
+                settled = attempt(&ops, &pool, &pending, &entry.handoff) => settled,
             };
             while let Ok(handoff) = received.try_recv() {
                 keep(&mut kept, &mut admitted, handoff);
@@ -420,6 +431,7 @@ fn run_of(handoff: &CompletionHandoff) -> Uuid {
 /// One call and its reread; true when the run leaves the set.
 async fn attempt<C: WorkerChannel + Send + 'static>(
     ops: &WorkerOps<C>,
+    _pool: &Pool,
     pending: &PendingRead,
     handoff: &CompletionHandoff,
 ) -> bool {

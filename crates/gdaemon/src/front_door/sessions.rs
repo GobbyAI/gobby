@@ -43,7 +43,9 @@ use uuid::Uuid;
 use super::admission::local::{BreakGlassRequest, break_glass_admits};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
+use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
+use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::periodic::driver::Backoff;
 use crate::sessions_ports::{
@@ -476,7 +478,10 @@ impl TaskRead for PoolTaskRead {
     }
 }
 
-struct WorkerComposer(WorkerOps);
+struct WorkerComposer<C = WorkerLink> {
+    pool: Arc<Pool>,
+    worker: WorkerOps<C>,
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -485,7 +490,7 @@ enum WorkerComposerResult {
     Refused { error_code: String, error: String },
 }
 
-impl ComposerRelease for WorkerComposer {
+impl<C: WorkerChannel + Send + Sync + 'static> ComposerRelease for WorkerComposer<C> {
     fn release<'a>(
         &'a self,
         session_id: &'a str,
@@ -494,7 +499,7 @@ impl ComposerRelease for WorkerComposer {
         Box::pin(async move {
             let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
             let reply = self
-                .0
+                .worker
                 .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
                 .await
                 .map_err(|_| {
@@ -520,6 +525,10 @@ impl ComposerRelease for WorkerComposer {
     }
 }
 
-pub(crate) fn composer_worker(worker: WorkerOps) -> ComposerReleasePort {
-    ComposerReleasePort(Arc::new(WorkerComposer(worker)))
+pub(crate) fn composer_worker(pool: Arc<Pool>, worker: WorkerOps) -> ComposerReleasePort {
+    ComposerReleasePort(Arc::new(WorkerComposer { pool, worker }))
 }
+
+#[cfg(test)]
+#[path = "sessions/lost_lease_tests.rs"]
+mod lost_lease_tests;

@@ -9,18 +9,21 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
+use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{MIN_WRITE_BUDGET, NoticeWakeOp, OpError, WorkerOps};
 
-pub(super) struct WorkerWake {
+pub(super) struct WorkerWake<C = WorkerLink> {
     pub(super) pool: Arc<Pool>,
     #[cfg(unix)]
-    pub(super) worker_ops: WorkerOps,
+    pub(super) worker_ops: WorkerOps<C>,
+    #[cfg(not(unix))]
+    pub(super) worker_ops: std::marker::PhantomData<C>,
     #[cfg(unix)]
     pub(super) notice: bool,
 }
 
-impl WakeDispatcher for WorkerWake {
+impl<C: WorkerChannel + Send + Sync + 'static> WakeDispatcher for WorkerWake<C> {
     fn dispatch<'a>(
         &'a self,
         messages: &'a [Message],
@@ -85,7 +88,7 @@ impl WakeDispatcher for WorkerWake {
     }
 }
 
-impl WorkerWake {
+impl<C: WorkerChannel + Send + Sync + 'static> WorkerWake<C> {
     async fn dispatch_live(&self, recipients: &[uuid::Uuid]) -> Result<Vec<Value>, &'static str> {
         if recipients.is_empty() {
             return Ok(Vec::new());
@@ -196,3 +199,6 @@ fn outcomes_match(outcomes: &[Value], recipients: &[uuid::Uuid]) -> bool {
                     == Some(*recipient)
         })
 }
+
+#[cfg(all(test, unix))]
+mod lost_lease_tests;

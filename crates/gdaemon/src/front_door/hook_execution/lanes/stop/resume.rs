@@ -22,6 +22,7 @@ use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 
 pub(super) struct WorkerResume<C> {
+    pool: Arc<Pool>,
     mailbox: Mailbox,
     ops: WorkerOps<C>,
 }
@@ -29,7 +30,8 @@ pub(super) struct WorkerResume<C> {
 impl<C> WorkerResume<C> {
     pub(super) fn new(pool: Arc<Pool>, ops: WorkerOps<C>) -> Self {
         Self {
-            mailbox: Mailbox::new(pool, Arc::new(NoMailboxWake)),
+            mailbox: Mailbox::new(Arc::clone(&pool), Arc::new(NoMailboxWake)),
+            pool,
             ops,
         }
     }

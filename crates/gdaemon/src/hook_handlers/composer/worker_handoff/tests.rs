@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use gobby_core::postgres_pool::Pool;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::event::{HookEvent, HookEventType};
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use crate::front_door::hook_execution::lanes::WorkerHandoff;
 use crate::hook_handlers::{composer::provider_recovery::WakeBinding, test_support::event};
 use crate::lifecycle::worker_ops::{
     WorkerOpClient, WorkerOps,
-    tests::{Answer, FakeWorker, Rig, rig},
+    tests::{Answer, FakeWorker, Loss, Rig, call_around_loss, leased_pool, rig},
 };
 
 const SESSION: Uuid = Uuid::from_u128(26905);
@@ -81,6 +82,7 @@ fn after_tool_event(tool_output: Value, tool_outcome: Option<Value>) -> HookEven
 }
 
 struct Harness {
+    pool: Arc<Pool>,
     worker: FakeWorker,
     ops: WorkerOps<FakeWorker>,
     _attached: watch::Sender<Option<WorkerOpClient<FakeWorker>>>,
@@ -91,6 +93,7 @@ fn harness(answers: impl IntoIterator<Item = Answer>) -> Harness {
     let rig = rig(answers);
     let (attached, current) = watch::channel(Some(rig.ops.clone()));
     Harness {
+        pool: leased_pool().0,
         worker: rig.worker.clone(),
         ops: WorkerOps::new(current),
         _attached: attached,
@@ -98,9 +101,10 @@ fn harness(answers: impl IntoIterator<Item = Answer>) -> Harness {
     }
 }
 
-fn hop(ops: &WorkerOps<FakeWorker>) -> WorkerOpsHandoff<'_, FakeWorker> {
+fn hop(harness: &Harness) -> WorkerOpsHandoff<'_, FakeWorker> {
     WorkerOpsHandoff {
-        worker: ops,
+        pool: &harness.pool,
+        worker: &harness.ops,
         deadline: Instant::now() + Duration::from_secs(30),
     }
 }
@@ -125,7 +129,7 @@ async fn after_tool_forwards_only_what_the_python_classifier_reads() {
         Some(json!({"status": "succeeded", "exit_code": 0, "provenance": "fixture", "extra": 1})),
     );
 
-    hop(&h.ops).after_tool(binding(), &delivery).await;
+    hop(&h).after_tool(binding(), &delivery).await;
 
     assert_eq!(
         h.worker.frames(),
@@ -159,8 +163,8 @@ async fn after_tool_projects_a_bare_result_and_a_non_object_output() {
     );
     let text = after_tool_event(json!("plain text output"), Some(json!("succeeded")));
 
-    hop(&h.ops).after_tool(binding(), &bare).await;
-    hop(&h.ops).after_tool(binding(), &text).await;
+    hop(&h).after_tool(binding(), &bare).await;
+    hop(&h).after_tool(binding(), &text).await;
 
     let tool = |output: Value| {
         [
@@ -187,7 +191,7 @@ async fn after_tool_without_tool_names_sends_empty_names() {
     let h = harness([Answer::Reply(json!(false))]);
     let delivery = event(HookEventType::AfterTool);
 
-    hop(&h.ops).after_tool(binding(), &delivery).await;
+    hop(&h).after_tool(binding(), &delivery).await;
 
     assert_eq!(
         h.worker.frames(),
@@ -205,7 +209,7 @@ async fn each_other_entry_sends_one_frame_with_its_entry_and_no_tool_fields() {
         Answer::Reply(json!(true)),
         Answer::Reply(json!(false)),
     ]);
-    let handoff = hop(&h.ops);
+    let handoff = hop(&h);
 
     handoff.stop(binding()).await;
     handoff.compact_boundary(binding()).await;
@@ -229,7 +233,7 @@ async fn the_lanes_port_sends_each_entry_as_one_hop() {
         Answer::Reply(json!(true)),
         Answer::Reply(json!(true)),
     ]);
-    let handoff = hop(&h.ops);
+    let handoff = hop(&h);
     let port: &dyn WorkerHandoff = &handoff;
     let delivery = event(HookEventType::AfterTool);
 
@@ -259,6 +263,7 @@ async fn the_owned_port_takes_each_deadline_when_its_hop_starts() {
         Answer::Reply(json!(false)),
     ]);
     let port: Arc<dyn WorkerHandoff> = Arc::new(OwnedWorkerHandoff {
+        pool: Arc::clone(&h.pool),
         worker: h.ops.clone(),
     });
     let delivery = event(HookEventType::AfterTool);
@@ -294,8 +299,8 @@ async fn the_owned_port_takes_each_deadline_when_its_hop_starts() {
 async fn a_repeated_trigger_sends_again_because_dedup_is_pythons_claim() {
     let h = harness([Answer::Reply(json!(true)), Answer::Reply(json!(false))]);
 
-    hop(&h.ops).stop(binding()).await;
-    hop(&h.ops).stop(binding()).await;
+    hop(&h).stop(binding()).await;
+    hop(&h).stop(binding()).await;
 
     assert_eq!(
         h.worker.frames(),
@@ -362,7 +367,7 @@ async fn a_failed_or_lost_hop_logs_one_fixed_warning_and_never_retries() {
         let records = Records::default();
         let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
 
-        hop(&h.ops).compact_boundary(binding()).await;
+        hop(&h).compact_boundary(binding()).await;
 
         assert_eq!(
             h.worker.frames(),
@@ -398,7 +403,7 @@ async fn a_bool_reply_logs_nothing() {
         let records = Records::default();
         let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
 
-        hop(&h.ops).codex_compact_watch(binding()).await;
+        hop(&h).codex_compact_watch(binding()).await;
 
         assert_eq!(h.worker.frames().len(), 1);
         assert!(
@@ -409,5 +414,26 @@ async fn a_bool_reply_logs_nothing() {
             "{:?}",
             records.all()
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hop_sends_no_frame_after_the_lease_is_lost() {
+    for loss in [None].into_iter().chain(Loss::ALL.map(Some)) {
+        let rig = rig([Answer::Held(Value::Null), Answer::Reply(json!(true))]);
+        let (pool, fence) = leased_pool();
+        let port: Arc<dyn WorkerHandoff> = Arc::new(OwnedWorkerHandoff {
+            pool: Arc::clone(&pool),
+            worker: WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
+        });
+
+        let ((), sent) = call_around_loss(&rig, (&pool, &fence), loss, port.stop(binding())).await;
+
+        let expected: &[&str] = if loss.is_none() {
+            &[HANDOFF_DELIVERY_OP]
+        } else {
+            &[]
+        };
+        assert_eq!(sent, expected, "{loss:?}");
     }
 }

@@ -322,7 +322,10 @@ where
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
-            .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
+            .then(|| {
+                let ops = supervisor.worker_ops();
+                crate::front_door::sessions::composer_worker(Arc::clone(&pool), ops)
+            });
         if let Some(port) = composer_release.clone() {
             extensions.insert(port);
         }
