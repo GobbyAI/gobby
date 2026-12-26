@@ -418,6 +418,10 @@ impl FakeGterm {
             .clear();
     }
 
+    pub fn set_inventory(&self, terminals: Vec<Value>) {
+        self.script.lock().expect("fixture script").inventory = terminals;
+    }
+
     pub fn refuse_writes(&self) {
         self.script.lock().expect("fixture script").refuse_write = true;
     }
@@ -517,11 +521,14 @@ impl HostScript {
                 }
             }
             "kill" => {
+                let before = self.inventory.len() + self.pending.len();
                 self.inventory
                     .retain(|item| item["host_terminal_id"] != request["host_terminal_id"]);
                 self.pending
                     .retain(|_, item| item["host_terminal_id"] != request["host_terminal_id"]);
-                self.ack()
+                let mut reply = self.ack();
+                reply["killed"] = json!(self.inventory.len() + self.pending.len() < before);
+                reply
             }
             "snapshot" if self.refuse_snapshot => json!({"ok":false,"error":"snapshot_refused"}),
             "snapshot" => json!({"ok":true,"mode":"text","text":self.pane,

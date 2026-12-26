@@ -1432,16 +1432,39 @@ async fn runtime_binding_read_includes_the_same_run_under_another_execution_id()
 }
 
 #[tokio::test]
-async fn absent_started_keeps_pending_when_an_empty_canonical_read_cannot_prove_cutoff()
--> Result<()> {
-    for authority_history in [None, Some(false), Some(true)] {
-        let Some(fixture) = Fixture::new("running", r#"{"fixture":true}"#, "live").await? else {
-            return Ok(());
-        };
-        let client = fixture.pool.get().await?;
-        if let Some(revoked) = authority_history {
-            client
-                .execute(
+async fn absent_started_without_full_authority_proof_stays_pending() -> Result<()> {
+    if let Some(marker) = absent_started_without_authority_proof(None).await? {
+        assert_eq!(marker["workspace_held"], true);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn absent_started_with_a_roleless_alternate_binding_stays_pending() -> Result<()> {
+    if let Some(marker) = absent_started_without_authority_proof(Some(false)).await? {
+        assert_eq!(marker["workspace_held"], true);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn absent_started_with_recoverable_alternate_history_stays_pending() -> Result<()> {
+    if let Some(marker) = absent_started_without_authority_proof(Some(true)).await? {
+        assert_eq!(marker["workspace_held"], true);
+    }
+    Ok(())
+}
+
+async fn absent_started_without_authority_proof(
+    alternate_binding_revoked: Option<bool>,
+) -> Result<Option<serde_json::Value>> {
+    let Some(fixture) = Fixture::new("running", r#"{"fixture":true}"#, "live").await? else {
+        return Ok(None);
+    };
+    let client = fixture.pool.get().await?;
+    if let Some(revoked) = alternate_binding_revoked {
+        client
+            .execute(
                     "INSERT INTO gobby_agent_auth.principal_bindings (
                         role_name, owner_kind, managed_execution_id, agent_run_id, session_id,
                         project_id, issuing_machine_id, expires_at, revoked_at, credential_generation
@@ -1451,50 +1474,49 @@ async fn absent_started_keeps_pending_when_an_empty_canonical_read_cannot_prove_
                         CASE WHEN $6 THEN clock_timestamp() END, 1
                      )",
                     &[&Uuid::new_v4(), &RUN, &CHILD, &PROJECT, &NODE, &revoked],
-                )
-                .await?;
-        }
-        let canonical_rows = client
-            .query_one(
-                "SELECT count(*) FROM gobby_agent_auth.list_active_principals()
-                 WHERE managed_execution_id = $1",
-                &[&RUN],
             )
             .await?;
-        assert_eq!(canonical_rows.get::<_, i64>(0), 0);
-        drop(client);
-        let attempt = fixture.attempt_generation().await?;
-
-        for _ in 0..2 {
-            let effect = apply_absent_started(
-                &fixture.pool,
-                sink(),
-                absent(NODE, RUN, TERM),
-                attempt,
-                died_inputs(),
-            )
-            .await?;
-            assert_eq!(effect, None, "authority history {authority_history:?}");
-            let rows = fixture.rows().await?;
-            assert_eq!(rows.run_status, "running");
-            assert!(!rows.run_completed);
-            assert_eq!(rows.session_status, "active");
-            assert_untouched_sibling(&rows);
-        }
-
-        let client = fixture.pool.get().await?;
-        let row = client
-            .query_one(
-                "SELECT resume_metadata_json::text FROM agent_runs WHERE id = $1",
-                &[&RUN],
-            )
-            .await?;
-        let metadata: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0))?;
-        assert_eq!(metadata["fixture"], true);
-        assert_eq!(metadata["remote_stop"]["workspace_held"], true);
-        assert_eq!(metadata["remote_stop"]["run_id"], RUN.to_string());
     }
-    Ok(())
+    let canonical_rows = client
+        .query_one(
+            "SELECT count(*) FROM gobby_agent_auth.list_active_principals()
+             WHERE managed_execution_id = $1",
+            &[&RUN],
+        )
+        .await?;
+    assert_eq!(canonical_rows.get::<_, i64>(0), 0);
+    drop(client);
+    let attempt = fixture.attempt_generation().await?;
+
+    for _ in 0..2 {
+        let effect = apply_absent_started(
+            &fixture.pool,
+            sink(),
+            absent(NODE, RUN, TERM),
+            attempt,
+            died_inputs(),
+        )
+        .await?;
+        assert_eq!(effect, None);
+        let rows = fixture.rows().await?;
+        assert_eq!(rows.run_status, "running");
+        assert!(!rows.run_completed);
+        assert_eq!(rows.session_status, "active");
+        assert_untouched_sibling(&rows);
+    }
+
+    let client = fixture.pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT resume_metadata_json::text FROM agent_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    let metadata: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0))?;
+    assert_eq!(metadata["fixture"], true);
+    let marker = &metadata["remote_stop"];
+    assert_eq!(marker["run_id"], RUN.to_string());
+    Ok(Some(marker.clone()))
 }
 
 /// Ruling 6032d3d7 (B): a proof taken before a respawn must not fail the new attempt.

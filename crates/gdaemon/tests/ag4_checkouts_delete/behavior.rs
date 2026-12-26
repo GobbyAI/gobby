@@ -1046,6 +1046,72 @@ async fn remote_http_clone_delete_dispatches_to_owner() -> Result<()> {
     remote_http(Kind::Clone, "delete-node-clone-removed-deletes-the-row").await
 }
 
+#[tokio::test]
+async fn remote_http_worktree_delete_refuses_a_durable_stop_hold_before_dispatch() -> Result<()> {
+    let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let remote = Uuid::new_v4();
+    let recorded = materialize_remote(
+        &remote_case("delete-node-worktree-removed-deletes-the-row"),
+        &fixture,
+        remote,
+    )?;
+    let payload = &recorded["expect"]["frames"][0]["payload"];
+    fixture.relocate_to_remote(remote, payload).await?;
+
+    let run = Uuid::new_v4();
+    let terminal = Uuid::new_v4();
+    let metadata = json!({
+        "remote_stop": {
+            "run_id": run,
+            "terminal_id": terminal,
+            "machine_id": remote,
+            "attempt_generation": 1,
+            "expected_host_epoch": "remote-hold-host",
+            "workspace_held": true,
+        },
+    });
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                provider, prompt, status, worktree_id, resume_metadata_json)
+             VALUES ($1, $2, $3, $3, 'codex', 'fixture', 'error', $4, $5::text::jsonb)",
+            &[
+                &run,
+                &remote,
+                &fixture.session,
+                &fixture.id,
+                &metadata.to_string(),
+            ],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
+                session_id, agent_run_id, locator, locator_key, host_epoch)
+             VALUES ($1, 'native', 'gobby', 'exited', $2, $3, $4, $5, $6,
+                '{\"host_terminal_id\":\"held-slot\"}'::jsonb,
+                'native:remote-hold-host:held-slot', 'remote-hold-host')",
+            &[&terminal, &run.to_string(), &remote, &fixture.project, &fixture.session, &run],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_id = $1 WHERE id = $2",
+            &[&terminal, &run],
+        )
+        .await?;
+    drop(client);
+
+    let (status, body) = fixture.http_delete().await?;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+    assert!(effects.frames.lock().unwrap().is_empty());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn local_delete_obeys_existing_node_removal_lock() -> Result<()> {
