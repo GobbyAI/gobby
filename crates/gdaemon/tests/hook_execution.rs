@@ -2694,11 +2694,17 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
         ),
     ] {
         let receipts = Receipts::new(no_receipt);
+        let pass = Recorder::new(reply);
+        let has_queue_carrier = source == "droid";
         let execution = binding(
             &hub,
             Parts {
                 codex: Some(codex_port(&Built::default())),
-                ..with_receipts(&Recorder::new(reply), &receipts)
+                ..if has_queue_carrier {
+                    with_receipts(&pass, &receipts)
+                } else {
+                    Parts::with(&pass)
+                }
             },
         );
         let door = scripted_door(&home.path, Arc::new(execution), json!({}));
@@ -2719,18 +2725,11 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             "droid prompt" => droid_prompt_effects.clone(),
             _ => json!(StagedEffects::default()),
         };
-        // A call without a header still reaches its source's row by the body's external id
-        // (session_lookup.py:602), and its denial is asked for that session.
-        let resolved = session.or(match source {
-            "claude" => claude,
-            "codex" => codex,
-            _ => droid,
-        });
-        let asks = resolved
-            .filter(|_| want != proceeds)
-            .map(|session| {
+        // Droid can still bind by the body's external id when the header is absent.
+        let asks = has_queue_carrier
+            .then(|| {
                 asked(
-                    session,
+                    DROID_SESSION,
                     &envelope_id,
                     effects,
                     event_name != "UserPromptSubmit",
@@ -2885,10 +2884,16 @@ fn bound(source: &'static str, hook_type: &'static str, session: &str, cwd: &str
 fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Result<()> {
     const CODEX_SESSION: &str = "22222222-3333-4444-8555-666666666666";
     const AGY_SESSION: &str = "55555555-6666-4777-8888-999999999999";
+    const OTHER_CLAUDE: &str = "55555555-6666-4777-8888-999999999998";
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     hub.session(CODEX_SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
     hub.session(AGY_SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    hub.session(OTHER_CLAUDE, "other-claude", HUB, "claude", PROJECT)?;
+    hub.variables(
+        OTHER_CLAUDE,
+        &json!({"_carried_context": [["fixture", "other session queue"]]}),
+    )?;
     let mut failures = Vec::new();
     for (source, hook, session, channel) in [
         ("claude", "pre-tool-use", SESSION, "additionalContext"),
@@ -2902,7 +2907,16 @@ fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Res
         ("agy", "PostInvocation", AGY_SESSION, "injectSteps"),
     ] {
         let variable = carried_context_variable(channel).context("a carried queue")?;
-        hub.variables(session, &json!({}))?;
+        let other_channel = match (source, channel) {
+            ("codex", "systemMessage") => Some("_carried_context"),
+            ("codex", "additionalContext") => Some("_carried_context_systemMessage"),
+            _ => None,
+        };
+        let vars = other_channel.map_or_else(
+            || json!({}),
+            |key| json!({ key: [["fixture", "other channel queue"]] }),
+        );
+        hub.variables(session, &vars)?;
         let pass = Recorder::new(|| carrying(staging(), two_pages()));
         let receipts = Receipts::new(prepared);
         let execution = binding(
@@ -2956,6 +2970,13 @@ fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Res
         }) || delivered_lines == 0
             || queued_lines == 0
             || delivered_lines + queued_lines != two_pages().lines().count()
+            || delivered.is_some_and(|text| {
+                text.contains("other session queue") || text.contains("other channel queue")
+            })
+            || other_channel.is_some_and(|key| {
+                asks.first()
+                    .is_some_and(|ask| ask.staged_effects["session_variables"].get(key).is_some())
+            })
             || asks.len() != 1
             || asks.first().is_none_or(|ask| ask.session_id != session)
         {
@@ -2992,19 +3013,27 @@ fn acknowledging_a_context_page_drains_the_queue_once() -> Result<()> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
-         VALUES ($1, 1, 'synthetic')",
+         VALUES ($1, 2, 'synthetic')",
         &[&FENCE],
     )?;
-    let pool = Pool::build(
-        hub.database.url(),
-        PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-carried-context-test".into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )?
-    .with_fence(WriteFence::new(FENCE, 1));
-    let ack = HubReceiptAck::new(Arc::new(pool));
+    let fenced_pool = |epoch| -> Result<Arc<Pool>> {
+        Ok(Arc::new(
+            Pool::build(
+                hub.database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-carried-context-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?
+            .with_fence(WriteFence::new(FENCE, epoch)),
+        ))
+    };
+    let ack = HubReceiptAck::new(fenced_pool(2)?);
+    let superseded = HubReceiptAck::new(fenced_pool(1)?);
+    let revoked = fenced_pool(2)?;
+    revoked.revoke_fence();
+    let revoked = HubReceiptAck::new(revoked);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -3070,6 +3099,15 @@ fn acknowledging_a_context_page_drains_the_queue_once() -> Result<()> {
                 "an unissued receipt generation cannot commit: {refusal:?}"
             );
             assert_eq!(queue()?, before, "refused acknowledgment loses nothing");
+            for (label, stale) in [("superseded", &superseded), ("revoked", &revoked)] {
+                let refusal =
+                    runtime.block_on(stale.acknowledge(hub_id, id, generation, &envelope));
+                ensure!(
+                    matches!(refusal, ReceiptAckOutcome::Failed),
+                    "{label} authority cannot commit: {refusal:?}"
+                );
+                assert_eq!(queue()?, before, "{label} authority writes nothing");
+            }
         }
         let outcome = runtime.block_on(ack.acknowledge(hub_id, id, generation, &envelope));
         ensure!(
@@ -3078,7 +3116,23 @@ fn acknowledging_a_context_page_drains_the_queue_once() -> Result<()> {
         );
         if page == 0 {
             first_receipt = Some((id, generation, envelope));
-            ensure!(queue()?.is_array(), "page one leaves a remainder");
+            let remainder = queue()?;
+            ensure!(remainder.is_array(), "page one leaves a remainder");
+            let receipts = Receipts::new(prepared);
+            let pass = Recorder::new(allow);
+            let replay = binding(&hub, with_receipts(&pass, &receipts));
+            let mut admitted = delivery.admitted();
+            admitted.replayed = true;
+            let _ = runtime.block_on(replay.execute(admitted));
+            ensure!(
+                receipts.seen().iter().all(|ask| {
+                    ask.staged_effects["session_variables"]
+                        .get(VARIABLE)
+                        .is_none()
+                }),
+                "replay does not stage a change to the queue"
+            );
+            assert_eq!(queue()?, remainder, "replay leaves the remainder intact");
         }
         if queue()?.is_null() {
             break;
