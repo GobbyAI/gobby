@@ -175,7 +175,11 @@ async fn set(
     {
         return Err(validation_error(details));
     }
-    render_applied(&reply_json(reply)?, json_format)
+    let result = reply_json(reply)?;
+    if !is_commit_receipt(&result) {
+        return Err(unknown_patch("invalid configuration acknowledgement"));
+    }
+    render_applied(&result, json_format)
 }
 
 async fn patch(
@@ -197,6 +201,22 @@ fn unknown_patch(reason: &str) -> CommandError {
     failure(format!(
         "{reason}; outcome unknown; re-read before retrying"
     ))
+}
+
+fn is_commit_receipt(result: &Value) -> bool {
+    let is_string_array = |value: &Value| {
+        value
+            .as_array()
+            .is_some_and(|values| values.iter().all(Value::is_string))
+    };
+    result["committed"] == true
+        && result["revision"].is_u64()
+        && result["apply_status"]
+            .as_str()
+            .is_some_and(|status| !status.is_empty())
+        && is_string_array(&result["changed_keys"])
+        && is_string_array(&result["pending_restart_keys"])
+        && result["failed_live_keys"].is_object()
 }
 
 fn render_applied(result: &Value, json_format: bool) -> Result<OperatorOutput, CommandError> {

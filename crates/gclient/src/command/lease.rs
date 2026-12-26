@@ -75,10 +75,8 @@ async fn execute(
     let (command, json_format) = parse(arguments)?;
     let client = context.client()?;
     let result = request(&client, command).await?;
-    if json_format {
-        return OperatorOutput::json(&result);
-    }
     let stdout = match command {
+        LeaseCommand::Status if json_format => return OperatorOutput::json(&result),
         LeaseCommand::Status => render_status(&result),
         LeaseCommand::Promote if result["promoting"] == true => "promoting daemon\n".into(),
         LeaseCommand::Promote if result["mode"] == "active" && result["promoting"] == false => {
@@ -89,6 +87,9 @@ async fn execute(
         }
         _ => return Err(unknown_outcome("unexpected lease response")),
     };
+    if json_format {
+        return OperatorOutput::json(&result);
+    }
     Ok(OperatorOutput {
         stdout,
         ..OperatorOutput::default()
