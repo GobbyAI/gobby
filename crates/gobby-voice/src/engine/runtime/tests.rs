@@ -100,12 +100,12 @@ async fn assert_retry(
 
     repair(&fixture).await;
     pause();
-    advance(Duration::from_secs(59)).await;
+    advance(Duration::from_secs(50)).await;
     assert!(
         initial(runtime.status(&settings)),
         "do not retry before backoff"
     );
-    advance(Duration::from_secs(2)).await;
+    advance(Duration::from_secs(12)).await;
     resume();
     let ready = wait_for_status(&runtime, &settings, |status| {
         matches!(status, Some(SpeechStatus::Ready))
@@ -143,4 +143,84 @@ async fn warmup_retries_after_late_local_provisioning() {
         async |fixture| fixture.provision_weights(),
     )
     .await;
+}
+
+#[tokio::test]
+async fn warmup_doubles_the_second_failure_delay() {
+    let fixture = Fixture::new();
+    fixture.provision_weights();
+    write_executable(&fixture.paths.executable, "#!/bin/sh\nexit 1\n");
+    let settings = SpeechSettings::from_epoch(&fixture.epoch);
+    let runtime = Arc::new(SpeechRuntime::new(fixture.paths.clone()));
+    let (_config, updates) = watch::channel(fixture.epoch.clone());
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.run(updates, shutdown).await }
+    });
+    wait_for_status(&runtime, &settings, |status| {
+        matches!(status, Some(SpeechStatus::Failed(_)))
+    })
+    .await
+    .expect("the initial attempt must fail");
+    let first = runtime.engine(&fixture.epoch).unwrap();
+
+    pause();
+    advance(Duration::from_secs(62)).await;
+    resume();
+    wait_for_status(&runtime, &settings, |status| {
+        matches!(status, Some(SpeechStatus::Failed(_)))
+            && runtime
+                .engine(&fixture.epoch)
+                .is_some_and(|engine| !Arc::ptr_eq(&engine, &first))
+    })
+    .await
+    .expect("the first retry must fail");
+    let second = runtime.engine(&fixture.epoch).unwrap();
+    fixture.install_ready_child().await;
+
+    pause();
+    advance(Duration::from_secs(100)).await;
+    assert!(
+        runtime
+            .engine(&fixture.epoch)
+            .is_some_and(|engine| Arc::ptr_eq(&engine, &second)),
+        "the second delay must exceed the first delay"
+    );
+    advance(Duration::from_secs(22)).await;
+    resume();
+    let ready = wait_for_status(&runtime, &settings, |status| {
+        matches!(status, Some(SpeechStatus::Ready))
+    })
+    .await;
+
+    stop.send(()).unwrap();
+    timeout(BOUND, task).await.unwrap().unwrap();
+    assert!(ready.is_ok(), "warmup should retry after the doubled delay");
+}
+
+#[tokio::test]
+async fn warmup_shutdown_interrupts_a_retry_wait() {
+    let fixture = Fixture::new();
+    let settings = SpeechSettings::from_epoch(&fixture.epoch);
+    let runtime = Arc::new(SpeechRuntime::new(fixture.paths.clone()));
+    let (_config, updates) = watch::channel(fixture.epoch.clone());
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.run(updates, shutdown).await }
+    });
+    wait_for_status(&runtime, &settings, |status| {
+        matches!(status, Some(SpeechStatus::Refused(_)))
+    })
+    .await
+    .expect("the missing local assets must be reported before shutdown");
+
+    pause();
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(1), task)
+        .await
+        .expect("shutdown must interrupt the retry delay")
+        .unwrap();
+    assert!(runtime.status(&settings).is_none());
 }

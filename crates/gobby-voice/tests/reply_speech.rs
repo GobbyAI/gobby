@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -328,7 +329,33 @@ async fn selected_local_speech_starts_once_and_streams_pcm() {
 
 #[tokio::test]
 async fn selected_local_speech_cancels_one_reply_and_reuses_the_child() {
+    let starts = cancel_during_reply([Event::Failed {
+        id: 1,
+        class: FailureClass::Cancelled,
+    }])
+    .await;
+    assert_eq!(starts, "start\n");
+}
+
+#[tokio::test]
+async fn selected_local_speech_discards_pcm_racing_with_cancel() {
+    let starts = cancel_during_reply([
+        Event::Pcm {
+            id: 1,
+            samples: FIRST_PCM.to_vec(),
+        },
+        Event::Done { id: 1 },
+    ])
+    .await;
+    assert_eq!(starts, "start\n");
+}
+
+async fn cancel_during_reply(terminal: impl IntoIterator<Item = Event>) -> String {
     let cancel = Command::Cancel { id: 1 };
+    let mut after_cancel = String::new();
+    for event in terminal {
+        after_cancel.push_str(&send_frame(event).await);
+    }
     let script = ready().await
         + &read_frame(&speak(1, "First sentence."), "one.frame").await
         + &send_frame(Event::Pcm {
@@ -337,11 +364,7 @@ async fn selected_local_speech_cancels_one_reply_and_reuses_the_child() {
         })
         .await
         + &read_frame(&cancel, "cancel.frame").await
-        + &send_frame(Event::Failed {
-            id: 1,
-            class: FailureClass::Cancelled,
-        })
-        .await
+        + &after_cancel
         + &spoken(2, "Next sentence.", "two.frame", SECOND_PCM).await
         + &shutdown().await;
     let fake = FakeEngine::new(&script);
@@ -365,9 +388,59 @@ async fn selected_local_speech_cancels_one_reply_and_reuses_the_child() {
         fake.command("two.frame").await,
         Some(speak(2, "Next sentence."))
     );
+    timeout(TEST_BOUND, engine.unload()).await.unwrap();
+    fake.wait_reaped().await;
+    std::fs::read_to_string(fake.dir.path().join("starts")).unwrap()
+}
+
+#[tokio::test]
+async fn selected_local_speech_reaps_and_restarts_after_unacknowledged_cancel() {
+    let cancel = Command::Cancel { id: 1 };
+    let usable_child = spoken(1, "Next sentence.", "two.frame", SECOND_PCM).await;
+    let script = ready().await
+        + "if [ -f first-start ]; then\n"
+        + &usable_child
+        + &shutdown().await
+        + "exit 0\nfi\n: > first-start\n"
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &send_frame(Event::Pcm {
+            id: 1,
+            samples: FIRST_PCM.to_vec(),
+        })
+        .await
+        + &read_frame(&cancel, "cancel.frame").await
+        + HANG;
+    let fake = FakeEngine::new(&script);
+    let engine = fake
+        .speech_paths(true, true)
+        .select("local", selection_settings())
+        .expect("fixture paths select local speech");
+    let mut first = engine.synthesize("First sentence.").await.unwrap();
+    let chunk = timeout(TEST_BOUND, first.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.pcm.as_ref(), FIRST_PCM);
+    let first_pid = std::fs::read_to_string(fake.dir.path().join("child.pid")).unwrap();
+
+    drop(first);
+    expect_local_pcm(&*engine, "Next sentence.", SECOND_PCM).await;
+
+    assert_ne!(
+        std::fs::read_to_string(fake.dir.path().join("child.pid")).unwrap(),
+        first_pid
+    );
+    let still_running = ProcessCommand::new("/bin/kill")
+        .args(["-0", &first_pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!still_running, "the unresponsive child must be reaped");
     assert_eq!(
         std::fs::read_to_string(fake.dir.path().join("starts")).unwrap(),
-        "start\n"
+        "start\nstart\n"
     );
     timeout(TEST_BOUND, engine.unload()).await.unwrap();
     fake.wait_reaped().await;
@@ -445,19 +518,93 @@ async fn selected_local_speech_bounds_a_stalled_listener() {
         .unwrap();
     assert_eq!(chunk.pcm.as_ref(), FIRST_PCM);
 
-    pause();
-    advance(Duration::from_secs(121)).await;
-    resume();
+    let observed = advance_until_command(&fake.dir.path().join("cancel.frame")).await;
+    assert_eq!(observed, Some(cancel), "backpressure must trigger cancel");
 
     expect_local_pcm(&*engine, "Next sentence.", SECOND_PCM).await;
-    assert_eq!(fake.command("cancel.frame").await, Some(cancel));
     assert_eq!(
         fake.command("two.frame").await,
         Some(speak(2, "Next sentence."))
     );
+    let terminal = timeout(TEST_BOUND, async {
+        loop {
+            match stalled.next().await {
+                Some(Ok(chunk)) => assert_eq!(chunk.pcm.as_ref(), FIRST_PCM),
+                terminal => break terminal,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(terminal, Some(Err(_))),
+        "truncated speech must report a terminal stream error"
+    );
+    assert!(timeout(TEST_BOUND, stalled.next()).await.unwrap().is_none());
     drop(stalled);
     timeout(TEST_BOUND, engine.unload()).await.unwrap();
     fake.wait_reaped().await;
+}
+
+async fn advance_clock(duration: Duration) {
+    pause();
+    advance(duration).await;
+    resume();
+}
+
+async fn advance_until_command(path: &Path) -> Option<Command> {
+    let deadline = std::time::Instant::now() + TEST_BOUND;
+    while std::time::Instant::now() < deadline {
+        advance_clock(Duration::from_secs(1)).await;
+        sleep(Duration::from_millis(10)).await;
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(Some(command)) = read_command(&mut bytes.as_slice()).await
+        {
+            return Some(command);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn selected_local_speech_keeps_a_slow_active_listener() {
+    let mut chunks = String::new();
+    for sample in 1..=7_u8 {
+        chunks.push_str(
+            &send_frame(Event::Pcm {
+                id: 1,
+                samples: vec![sample, 0],
+            })
+            .await,
+        );
+    }
+    let script = ready().await
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &chunks
+        + &send_frame(Event::Done { id: 1 }).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let engine = fake
+        .speech_paths(true, true)
+        .select("local", selection_settings())
+        .expect("fixture paths select local speech");
+    let mut stream = engine.synthesize("First sentence.").await.unwrap();
+    for sample in 1..=7_u8 {
+        let chunk = timeout(TEST_BOUND, stream.next())
+            .await
+            .expect("an active reader receives PCM within the test bound")
+            .expect("the engine sends every chunk")
+            .expect("the stall budget resets while the reader progresses");
+        assert_eq!(chunk.pcm.as_ref(), &[sample, 0]);
+        advance_clock(Duration::from_secs(30)).await;
+    }
+    assert!(timeout(TEST_BOUND, stream.next()).await.unwrap().is_none());
+    timeout(TEST_BOUND, engine.unload()).await.unwrap();
+    fake.wait_reaped().await;
+    assert_eq!(
+        fake.command("shutdown.frame").await,
+        Some(Command::Shutdown)
+    );
 }
 
 #[tokio::test]
