@@ -1317,7 +1317,7 @@ fn agy_chat_pre_tool_use_denies_when_daemon_times_out() -> TestResult {
     let url = format!("http://{}", listener.local_addr()?);
     let daemon = thread::spawn(move || -> io::Result<String> {
         let (mut stream, _) = listener.accept()?;
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(40)))?;
         let request = read_http_request(&mut stream)?;
         stream.read_to_end(&mut Vec::new())?;
         Ok(request)
@@ -2429,6 +2429,7 @@ fn run_ghook_with_dirs_and_args(
         .env_remove("GOBBY_DAEMON_PORT")
         .env_remove("GOBBY_HOOKS_DISABLED")
         .env_remove("GOBBY_IS_SPAWNED_AGENT")
+        .env_remove("GOBBY_WEB_CHAT_CHILD")
         .env_remove("GOBBY_PROJECT_ID")
         .env_remove("GOBBY_SESSION_ID")
         .env_remove("GOBBY_AGENT_RUN_ID")
