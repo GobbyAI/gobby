@@ -141,6 +141,47 @@ async fn a_resize_queued_before_the_loss_sends_no_frame() {
     assert!(resized.is_err());
 }
 
+/// The terminal tools' keys, held-text clear and termination, queued behind another call.
+#[tokio::test(start_paused = true)]
+async fn terminal_tool_effects_queued_before_the_loss_send_no_frame() {
+    let (_, terminal, request) = fixture();
+    let rig = rig([
+        Answer::Held(json!({"outcome": "delivered", "reason": null})),
+        Answer::Reply(json!({"_type": "Delivered"})),
+        Answer::Reply(json!({"_type": "ComposerCleared"})),
+        Answer::Reply(json!({"killed": true, "error": null})),
+    ]);
+    let fence = WriteFence::new("terminallost0004", 1);
+    let effects = effects(&fence, &rig);
+    let tools = TerminalToolEffects {
+        ops: WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
+        invoke_budget: INVOKE_DEADLINE,
+    }
+    .under_lease(&effects.pool);
+    let mut in_flight = effects.operator_write(&terminal, &request);
+    assert!(futures_util::poll!(in_flight.as_mut()).is_pending());
+    tokio::task::yield_now().await;
+    assert_eq!(rig.worker.ops(), [OP]);
+    let session = Uuid::from_u128(1).to_string();
+    let mut typed = Box::pin(tools.write_terminal(json!({"terminal_id": terminal.id})));
+    let mut cleared = Box::pin(tools.send_keys_target_refusal(&session, None, true, false));
+    let mut ended = Box::pin(tools.terminate_terminal(terminal.id));
+    assert!(futures_util::poll!(typed.as_mut()).is_pending());
+    assert!(futures_util::poll!(cleared.as_mut()).is_pending());
+    assert!(futures_util::poll!(ended.as_mut()).is_pending());
+
+    fence.mark_lost();
+    rig.worker.release();
+    let written = in_flight.await;
+    let (typed, cleared, ended) = tokio::join!(typed, cleared, ended);
+
+    assert_eq!(rig.worker.ops(), [OP], "a queued tool call sent a frame");
+    assert!(matches!(written, Ok(OperatorWriteOutcome::Delivered)));
+    assert!(matches!(typed, Err(OpError::NotServing)));
+    assert!(matches!(cleared, Err(OpError::NotServing)));
+    assert!(matches!(ended, Err(OpError::NotServing)));
+}
+
 #[tokio::test]
 async fn terminal_reads_still_answer_after_the_loss() -> anyhow::Result<()> {
     let Some(db) = TestDb::open().await? else {

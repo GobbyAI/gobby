@@ -192,6 +192,15 @@ pub struct WriteFailure {
     pub detail: String,
 }
 
+/// The refusal of a write whose daemon lost its lease before it was dispatched.
+fn authority_lost(stage: Stage) -> WriteFailure {
+    WriteFailure {
+        stage,
+        code: "authority_lost".into(),
+        detail: "the daemon lease was lost before the effect was dispatched".into(),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Refusal {
     #[error("terminal {0} was not found")]
@@ -475,6 +484,17 @@ impl Coordinator {
                     .stop(id, key, !dispatched, index, Refusal::RetiredToken)
                     .await);
             }
+            let stage = if dispatched {
+                Stage::Partial
+            } else {
+                Stage::None
+            };
+            if let Err(failure) = self.check_authority(stage) {
+                // The latch stays: a lost lease cannot clear it.
+                return Err(self
+                    .stop(id, key, false, index, Refusal::Write(failure))
+                    .await);
+            }
             let result = runtime.write(&terminal, step).await;
             let earlier = dispatched;
             dispatched = true;
@@ -644,7 +664,8 @@ impl Coordinator {
                 }
                 return Err(Refusal::RetiredToken);
             }
-            let dispatched = dispatch_wake(batch, &prepared).await;
+            let lease = self.pool.effective_capture();
+            let dispatched = dispatch_wake(batch, &prepared, &lease).await;
             for (prepared, (step, outcome)) in prepared.iter().zip(dispatched) {
                 let request = &requests[prepared.index];
                 let settled = match &outcome {
@@ -746,6 +767,17 @@ impl Coordinator {
         self.leases.lock(terminal_id).await
     }
 
+    /// Refuses a write right before the runtime once this daemon's lease was lost. Nothing
+    /// later checks it: the bytes go to a host, which knows no lease.
+    fn check_authority(&self, stage: Stage) -> Result<(), WriteFailure> {
+        if self.pool.authority_lost() {
+            return Err(authority_lost(stage));
+        }
+        Ok(())
+    }
+
+    /// Reads on the fenced transaction although it writes nothing: what it returns decides
+    /// what is typed, so a daemon without its lease must not get that far.
     async fn load(&self, terminal_id: Uuid) -> Result<Option<Terminal>, Refusal> {
         Ok(self
             .pool
