@@ -76,6 +76,7 @@ impl PreparedComms {
 
 /// The daemon's composed native communications owner.
 pub struct CommsActivation {
+    sender: NativeSend,
     inbound: PreparedComms,
     runtime: Arc<ChannelRuntime>,
     store: Arc<HubInboundStore>,
@@ -180,8 +181,14 @@ impl CommsActivation {
             context,
             locks,
         ));
-        let (operator, transcriber) =
-            NativeOperator::new(&inputs, view.clone(), sender, operator, files_home, &config);
+        let (operator, transcriber) = NativeOperator::new(
+            &inputs,
+            view.clone(),
+            sender.clone(),
+            operator,
+            files_home,
+            &config,
+        );
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
@@ -219,6 +226,7 @@ impl CommsActivation {
         ));
         view.bind(&runtime)?;
         Ok(Some(Self {
+            sender,
             inbound,
             runtime,
             store,
@@ -278,6 +286,11 @@ impl CommsActivation {
     /// The single active-channel registry and lifecycle owner for the daemon's composed sink.
     pub fn runtime(&self) -> &ChannelRuntime {
         &self.runtime
+    }
+
+    /// Returns the native sender composed with this channel runtime.
+    pub fn sender(&self) -> &NativeSend {
+        &self.sender
     }
 
     /// The provider webhook router, unmounted: `providers` must be this activation's factory.
