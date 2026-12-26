@@ -609,8 +609,7 @@ fn db_error_503() {
 #[test]
 fn db_errors_are_logged_with_fixed_error_classes() {
     const UNHANDLED: &str = "ERROR gobby_daemon::auth_family::status: \
-         Unhandled exception in HTTP server method=\"POST\" path=\"/api/auth/login\" \
-         error_class=\"database\"";
+         Unhandled exception in HTTP server method=\"POST\" path=\"/api/auth/login\"";
     const OUTAGE: &str = "WARN gobby_daemon::auth_family::status: \
          Hub temporarily unavailable for HTTP request method=\"POST\" path=\"/api/auth/login\" \
          error_class=\"pool\"";
@@ -628,12 +627,16 @@ fn db_errors_are_logged_with_fixed_error_classes() {
     let _subscriber = tracing::subscriber::set_default(subscriber);
 
     let login = fx.login(Arc::new(StandInKdf::default()), TestClock::new());
-    for table in ["users", "auth_sessions"] {
+    for (table, class) in [("users", "database"), ("auth_sessions", "statement")] {
         fx.execute(&format!("ALTER TABLE {table} RENAME TO {table}_moved"));
         let reply = fx.on(post(&login, credentials(EMAIL, PASSWORD, false)));
         fx.execute(&format!("ALTER TABLE {table}_moved RENAME TO {table}"));
         assert_eq!(reply.status, 503, "no {table}: {}", reply.body);
-        assert_eq!(logs.take(), [UNHANDLED], "no {table}");
+        assert_eq!(
+            logs.take(),
+            [format!("{UNHANDLED} error_class=\"{class}\"")],
+            "no {table}"
+        );
     }
 
     // Nothing listens on this port.
