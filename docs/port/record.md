@@ -10577,6 +10577,26 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   Confine that frame to people authorized to approve in its project and exclude
   agent connections, per security review `e3849011`.
 
+- **Dormant pipeline execution HTTP (#27446).** The six execution routes use the
+  composed runtime's shared run control. With code defaults they go to Python.
+  Native `POST /api/pipelines/run` accepts a JSON body up to 16 MiB. Once admitted,
+  the mutation runs under the captured daemon lease even if its HTTP waiter goes
+  away during the execution insert or afterward. A confined browser may read the
+  project's runs and cannot start or decide one.
+  - Python accepts overdue approval decisions until the sweep settles the step and
+    returns 409 for a token retained on a swept step. Native checks the database
+    clock after taking the step row lock. Both decision routes answer overdue and
+    swept tokens with the same 404 status and endpoint-specific body as unknown
+    and reused tokens. The sweep still owns expiry settlement.
+  - Activation requires quiescing new starts before stopping the shared run
+    control. Recovery already covers stale `pending` runs that committed before
+    dispatch. For a crash or lease loss after a durable approval but before
+    dispatch, #27448 must recover the `waiting_approval` run with its consumed
+    token or surface it for attention. The activation test must preserve the
+    recorded decision and rule out duplicate dispatch, including after retrying
+    the spent token. The old request keeps its original lease across the body
+    read and continuation dispatch, so it cannot resume under the successor.
+
 <!-- gport:end found:PIPE-2 -->
 
 ### AG-5

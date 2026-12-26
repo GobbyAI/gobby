@@ -23,11 +23,10 @@ use gobby_pipelines::executions::{
 use gobby_pipelines::executor::{
     BoxFuture, MemoryWrite, ToolCall, ToolCallFailure, ToolHost, ToolReply,
 };
-use gobby_pipelines::http::PipelineDefinitions;
+use gobby_pipelines::http::executions::PipelineExecutions;
 use gobby_pipelines::runs::{
     ChildRun, MachineOwner, ResumeRequest, RunControl, RunHost, RunPorts, RunRequest, fail,
 };
-use gobby_pipelines::store::PipelineStore;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -584,10 +583,7 @@ fn foreground_http(fx: &Fixture) -> (Rig, Uuid, Arc<AtomicUsize>, JoinHandle<Sta
     let tools = acting("hold", stuck(dropped.clone()));
     let definition = steps(NAME, json!([tool_step("hold", "hold")]));
     let rig = rig_with(fx, &[definition], Runner::new(), tools.clone(), local());
-    let family = PipelineDefinitions::new(
-        Arc::new(PipelineStore::from_shared_pool(fx.pool())),
-        Arc::new(|_, _| {}),
-    );
+    let family = PipelineExecutions::new(fx.pool(), Arc::clone(&rig.control));
     let request = Request::post("/api/pipelines/run")
         .header("content-type", "application/json")
         .extension(Admission::Admitted(Caller::Browser {

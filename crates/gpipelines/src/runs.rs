@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::LauncherScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_runtime::pystr;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as TurnMutex, OwnedMutexGuard, oneshot, watch};
@@ -426,6 +426,15 @@ impl RunControl {
         self.wait_for_run(id, finished).await
     }
 
+    /// Rejects a waiting approval under the same execution turn as approve and cancel.
+    pub(crate) async fn reject(&self, token: &str, rejected_by: &str) -> RunResult {
+        let Some(step) = self.store.get_step_by_approval_token(token).await? else {
+            return Err(token_refused(token));
+        };
+        let _turn = self.turn(step.execution_id).await;
+        self.executor.reject(token, Some(rejected_by)).await
+    }
+
     async fn wait_for_run(&self, id: Uuid, finished: oneshot::Receiver<RunResult>) -> RunResult {
         if let Ok(result) = finished.await {
             return result;
@@ -653,7 +662,9 @@ impl RunControl {
             let _leave = leave;
             work.await;
         };
-        let task = tokio::spawn(self.pool.capture_fence().scope(work)).abort_handle();
+        let fence =
+            FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+        let task = tokio::spawn(fence.scope(work)).abort_handle();
         // Not locked across the spawn: a runtime that is shutting down drops the run in it.
         let mut active = lock(&self.active);
         if ended.has_changed().is_ok() {
