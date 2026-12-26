@@ -4,6 +4,7 @@ use gobby_core::checkout_admission::{
     removal::{Receipt, ReceiptIntent, Reservation, Witness},
 };
 use gobby_core::route_family::RouteFamily;
+use postgres::fallible_iterator::FallibleIterator;
 
 use super::*;
 
@@ -76,6 +77,25 @@ async fn startup_recovers_only_captured_checkout_versions() -> Result<()> {
     for (kind, branch, path, id) in checkouts.iter().take(2).chain(checkouts.iter().skip(4)) {
         initial.push(reserve(&fixture, *kind, *id, path, branch).await?);
     }
+    let url = fixture.database.url().to_owned();
+    let listener = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut listener = connect_readwrite_without_grant(&url)?;
+        listener.batch_execute(
+            "CREATE FUNCTION fixture_recovery_deleted() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM pg_notify('fixture_recovery_deleted', OLD.id::text);
+                 RETURN OLD;
+             END;
+             $$;
+             CREATE TRIGGER fixture_recovery_deleted AFTER DELETE ON worktrees
+             FOR EACH ROW EXECUTE FUNCTION fixture_recovery_deleted();
+             CREATE TRIGGER fixture_recovery_deleted AFTER DELETE ON clones
+             FOR EACH ROW EXECUTE FUNCTION fixture_recovery_deleted();
+             LISTEN fixture_recovery_deleted;",
+        )?;
+        Ok(listener)
+    })
+    .await??;
     let family = CheckoutsFamily::new();
     let starting = tokio::time::Instant::now();
     <CheckoutsFamily as RouteFamily<()>>::start(&family, &fixture.family)
@@ -91,21 +111,24 @@ async fn startup_recovers_only_captured_checkout_versions() -> Result<()> {
     );
     assert_ne!(&initial[2..], &after_start[2..], "fresh deleting versions");
 
-    // The two positives were created first. Once both are gone, the pass has
-    // traversed the younger candidates of either checkout kind.
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while fixture
-            .rows(Kind::Worktree)
-            .await?
-            .contains(&checkouts[0].3)
-            || fixture.rows(Kind::Clone).await?.contains(&checkouts[1].3)
-        {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    // The two expected deletions are the oldest candidates. The notifications
+    // arrive after commit, once the pass has visited the younger candidates.
+    let deleted = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut listener = listener;
+        let mut notifications = listener.notifications();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut deleted = BTreeSet::new();
+        for _ in 0..2 {
+            let notification = notifications
+                .timeout_iter(deadline.saturating_duration_since(std::time::Instant::now()))
+                .next()?
+                .context("captured worktree and clone must both finish")?;
+            deleted.insert(notification.payload().parse::<Uuid>()?);
         }
-        Ok::<_, anyhow::Error>(())
+        Ok(deleted)
     })
-    .await
-    .context("captured worktree and clone must both finish")??;
+    .await??;
+    assert_eq!(deleted, BTreeSet::from([checkouts[0].3, checkouts[1].3]));
 
     let worktrees = fixture.rows(Kind::Worktree).await?;
     let clones = fixture.rows(Kind::Clone).await?;
