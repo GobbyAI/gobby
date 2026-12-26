@@ -161,15 +161,22 @@ fn obs_periodic_bindings_replay_recorded_effects_and_refuse_lost_lease() {
         .map(|(group, step)| registration(group, step))
         .collect();
     let database = ready_database().expect("OBS bindings need the isolated hub");
-    tokio::runtime::Builder::new_current_thread()
+    let (before_rejected_save, after_rejected_save) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("isolated OBS runtime")
         .block_on(replay_bindings(&database, &bindings));
     database.teardown().expect("drop isolated fixture database");
+    assert_eq!(
+        after_rejected_save, before_rejected_save,
+        "a failed snapshot save skips the trim"
+    );
 }
 
-async fn replay_bindings(database: &RunDatabase, bindings: &[&NativeEntry]) {
+async fn replay_bindings(
+    database: &RunDatabase,
+    bindings: &[&NativeEntry],
+) -> (Vec<String>, Vec<String>) {
     let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
         .await
         .expect("connect to the migrated fixture");
@@ -267,11 +274,7 @@ async fn replay_bindings(database: &RunDatabase, bindings: &[&NativeEntry]) {
         .run_attempt(NativeStop(stop.clone()), Some(&current))
         .await;
     assert!(!rejected.ok, "the snapshot save was rejected");
-    assert_eq!(
-        stored_rows(&client).await,
-        before_rejected_save,
-        "a failed snapshot save skips the trim"
-    );
+    let after_rejected_save = stored_rows(&client).await;
     execute(
         &client,
         "ALTER TABLE metric_snapshots DROP CONSTRAINT reject_native_capture",
@@ -310,6 +313,7 @@ async fn replay_bindings(database: &RunDatabase, bindings: &[&NativeEntry]) {
         .await
         .expect("fixture connection task")
         .expect("fixture connection");
+    (before_rejected_save, after_rejected_save)
 }
 
 #[tokio::test]
