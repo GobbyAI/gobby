@@ -290,37 +290,30 @@ mod tests {
     use super::*;
     use chrono::TimeDelta;
     use gobby_core::postgres::connect_readwrite_without_grant;
-    use gobby_core::postgres_pool::PoolSettings;
     use gobby_core::schema::SchemaRunner;
-    use std::time::Duration;
     use test_support::{SESSION, with_fixture};
 
-    async fn progress_rows_read(pool: &Pool) -> anyhow::Result<i64> {
+    async fn progress_rows_read(pool: &Pool) -> anyhow::Result<(i32, i64)> {
         let client = pool.get().await?;
         client
             .simple_query("SELECT pg_stat_force_next_flush()")
             .await?;
-        Ok(client
+        let stats = client
             .query_one(
-                "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables
+                "SELECT pg_backend_pid(), seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables
                  WHERE schemaname = 'public' AND relname = 'loop_progress'",
                 &[],
             )
-            .await?
-            .try_get(0)?)
+            .await?;
+        Ok((stats.try_get(0)?, stats.try_get(1)?))
     }
 
     #[test]
     fn records_tool_calls_without_reading_old_history() -> anyhow::Result<()> {
-        with_fixture("active", async |_, url| {
-            let pool = Pool::build(
-                url,
-                PoolSettings {
-                    max_size: 1,
-                    application_name: "progress-read-budget".into(),
-                    acquire_timeout: Duration::from_secs(10),
-                },
-            )?;
+        with_fixture("active", async |pool, _| {
+            // Reserve one slot of the two-connection fixture so the lookup
+            // and statistics flush use the same PostgreSQL backend.
+            let _reserved = pool.get().await?;
             let now = Utc::now();
             let tool_call = |at| classify_tool_call("Read", &json!({}), &json!("ok"), at);
             let old = tool_call(now - TimeDelta::days(6));
@@ -337,9 +330,11 @@ mod tests {
             client.batch_execute("ANALYZE loop_progress").await?;
             drop(client);
 
-            let before = progress_rows_read(&pool).await?;
+            let (backend, before) = progress_rows_read(&pool).await?;
             record_event(&pool, SESSION, Some("new-call"), tool_call(now)).await?;
-            let rows_read = progress_rows_read(&pool).await? - before;
+            let (after_backend, after) = progress_rows_read(&pool).await?;
+            assert_eq!(backend, after_backend, "read sample changed PostgreSQL backends");
+            let rows_read = after - before;
             let replay = record_event(&pool, SESSION, Some("old-call"), tool_call(now)).await?;
 
             assert_eq!(replay.recorded_at, stored.recorded_at);
@@ -380,13 +375,16 @@ mod tests {
     #[test]
     fn progress_call_index_upgrades_existing_rows_and_accepts_new_rows() -> anyhow::Result<()> {
         with_fixture("active", async |pool, url| {
-            pool.get()
-                .await?
-                .batch_execute(
+            let setup_url = url.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let mut client = connect_readwrite_without_grant(&setup_url)?;
+                client.batch_execute(
                     "DROP INDEX IF EXISTS idx_loop_progress_call;
                      DELETE FROM schema_migrations WHERE version = 517;",
-                )
-                .await?;
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
             insert_progress_details(&pool).await?;
             let tool_call = |at| classify_tool_call("Read", &json!({}), &json!("ok"), at);
             let now = Utc::now();
