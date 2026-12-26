@@ -16,6 +16,9 @@ use serde_json::json;
 use super::FrontDoorState;
 use super::proxy;
 
+#[cfg(all(test, any(unix, windows)))]
+mod port_tests;
+
 /// Response header naming the gdaemon handler that answered a native route.
 pub const SERVED_BY_HEADER: &str = "x-gobby-served-by";
 
