@@ -215,9 +215,31 @@ pub(crate) async fn lock_existing(
     tx: &Transaction<'_>,
     tasks: &[String],
 ) -> Result<(), WriteError> {
-    tx.query(
-        "SELECT 1 FROM tasks t WHERE t.id = ANY($1::text[]::uuid[])
-         ORDER BY (
+    task_rows_by_depth(tx, tasks, None, TaskRowLock::Update).await?;
+    Ok(())
+}
+
+pub(crate) enum TaskRowLock {
+    Read,
+    Update,
+    NoKeyUpdate,
+}
+
+pub(crate) async fn task_rows_by_depth(
+    tx: &Transaction<'_>,
+    tasks: &[String],
+    project: Option<&str>,
+    lock: TaskRowLock,
+) -> Result<Vec<(Uuid, i32)>, TransactionError> {
+    let clause = match lock {
+        TaskRowLock::Read => "",
+        TaskRowLock::Update => "FOR UPDATE OF t",
+        TaskRowLock::NoKeyUpdate => "FOR NO KEY UPDATE OF t",
+    };
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT t.id, (
              WITH RECURSIVE up(parent, depth) AS (
                  SELECT t.parent_task_id, 0
                  UNION ALL
@@ -225,12 +247,25 @@ pub(crate) async fn lock_existing(
                  FROM up JOIN tasks p ON p.id = up.parent WHERE up.depth < $2
              )
              SELECT MAX(depth) FROM up
-         ) DESC, t.id
-         FOR UPDATE OF t",
-        &[&tasks, &(MAX_DEPTH as i32)],
-    )
-    .await?;
-    Ok(())
+         ) AS depth FROM tasks t WHERE t.id = ANY($1::text[]::uuid[])
+         AND ($3::text IS NULL OR t.project_id = $3::text::uuid)
+         ORDER BY depth DESC, t.id
+         {clause}"
+            ),
+            &[&tasks, &(MAX_DEPTH as i32), &project],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let id = row
+                .try_get(0)
+                .map_err(gobby_core::postgres_pool::RowError::from)?;
+            let depth = row
+                .try_get(1)
+                .map_err(gobby_core::postgres_pool::RowError::from)?;
+            Ok((id, depth))
+        })
+        .collect()
 }
 
 /// `_lock_open_parent` (`_creation.py:110-131`). A missing parent is left to the

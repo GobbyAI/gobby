@@ -7,10 +7,12 @@
 //! proxied to Python until their shared contracts land (plan sections 2 and 8).
 
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
 
-use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, RowError, Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableError;
+use gobby_core::write_fence::StaleAuthority;
 use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
@@ -34,6 +36,46 @@ pub mod sweep;
 pub(crate) mod task_history;
 pub mod transitions;
 pub mod update;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static GRAPH_RETRY: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
+}
+
+/// Restart a rolled-back graph read under the authority that admitted the original write.
+async fn retry_task_graph<T, E, F>(
+    pool: &Pool,
+    attempt: impl Fn() -> F + Send,
+    changed: impl Fn(&E) -> bool + Send,
+) -> Result<T, E>
+where
+    E: From<TransactionError>,
+    F: Future<Output = Result<T, E>> + Send,
+{
+    let fence = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
+    let armed = fence.is_armed_for(pool);
+    fence
+        .scope(async {
+            for _ in 0..2 {
+                match attempt().await {
+                    Err(error) if changed(&error) => {}
+                    result => return result,
+                }
+                #[cfg(test)]
+                if let Ok(observer) = GRAPH_RETRY.try_with(Clone::clone) {
+                    let (resume, wait) = tokio::sync::oneshot::channel();
+                    if observer.send(resume).await.is_ok() {
+                        let _ = wait.await;
+                    }
+                }
+                if armed && !pool.capture_fence().is_armed_for(pool) {
+                    return Err(TransactionError::from(StaleAuthority::revoked()).into());
+                }
+            }
+            attempt().await
+        })
+        .await
+}
 
 pub(crate) use crate::model::isoformat;
 pub use crate::policy::{ProtectionRefusal, protection_refusal};

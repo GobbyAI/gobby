@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 
 use crate::closure::{ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot};
 use crate::policy::ProtectionRefusal;
+use crate::write::create::{TaskRowLock, task_rows_by_depth};
 
 pub(crate) use definition::task_scope_refusal;
 pub(crate) use landing::{Admission, admit, version_transform};
@@ -322,7 +323,7 @@ async fn commit_close_on(
         .await?;
     recheck().await?;
     pool.fenced_transaction(None, async |tx| {
-        let held = walk.replay(tx, true).await?;
+        let held = walk.replay(tx, true, None).await?;
         let stamp = walk.stamp.take().ok_or(CloseRefusal::SnapshotUnavailable(
             "missing committed closure time",
         ))?;
@@ -365,7 +366,7 @@ pub(crate) async fn close_vacated_parent(
         return Ok(None);
     }
     pool.fenced_transaction(None, async |tx| {
-        let held = walk.replay(tx, false).await?;
+        let held = walk.replay(tx, false, None).await?;
         // A prospective replay can leave a stamp behind when this one closes nothing.
         Ok(walk
             .stamp
@@ -468,12 +469,25 @@ impl Walk {
     /// still matches. A changed leaf refuses `Stale`; a missing, closed or changed ancestor
     /// ends the walk there. Returns how many levels it closed. `fence` marks the final replay,
     /// whose explicit level holds its scope's assignment until the close commits.
-    async fn replay(&mut self, tx: &Transaction<'_>, fence: bool) -> Result<usize, CloseRefusal> {
+    async fn replay(
+        &mut self,
+        tx: &Transaction<'_>,
+        fence: bool,
+        prospective: Option<&CloseRequest>,
+    ) -> Result<usize, CloseRefusal> {
         if let Some(leaf) = self.levels.first().filter(|level| level.explicit)
             && persisted_session(tx, leaf.request.session_id.as_deref()).await? != self.session
         {
             return Err(CloseRefusal::Stale(leaf.request.task_id.clone()));
         }
+        // Capture takes session and ledger shares. Lock the entire walk before its first capture.
+        let tasks: Vec<_> = self
+            .levels
+            .iter()
+            .map(|level| level.request.task_id.clone())
+            .chain(prospective.map(|ancestor| ancestor.task_id.clone()))
+            .collect();
+        task_rows_by_depth(tx, &tasks, None, TaskRowLock::NoKeyUpdate).await?;
         for (index, level) in self.levels.iter().enumerate() {
             let task_id = &level.request.task_id;
             let matches = is_open(tx, task_id).await? == Some(true)
@@ -536,7 +550,7 @@ async fn prospective(
 ) -> Result<Option<(PreparedClosure, Option<String>)>, CloseRefusal> {
     let outcome = pool
         .fenced_transaction(None, async |tx| -> Result<std::convert::Infallible, Pass> {
-            if walk.replay(tx, false).await? < walk.levels.len()
+            if walk.replay(tx, false, Some(ancestor)).await? < walk.levels.len()
                 || is_open(tx, &ancestor.task_id).await? != Some(true)
             {
                 return Err(Pass::Stop);

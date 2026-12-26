@@ -2,7 +2,7 @@
 //! (src/gobby/storage/tasks/_lifecycle.py:403-554). Update lives in [`super::update`] and is
 //! re-exported here for existing callers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -14,7 +14,9 @@ use uuid::Uuid;
 use super::claims::{
     ClaimAuthorityRefusal, ClaimedTransition, release_projection, require_claim_authority_locked,
 };
-use super::{WriteError, column};
+use super::create::{TaskRowLock, task_rows_by_depth};
+use super::dependencies::TaskDependencyMutation;
+use super::{WriteError, column, retry_task_graph};
 use crate::close::{CloseRefusal, VacatedClose, close_vacated_parent};
 use crate::closure::ClosureEvaluator;
 
@@ -104,8 +106,32 @@ pub async fn delete_task(
     task_id: &str,
     mode: DeleteMode,
 ) -> Result<Deleted, WriteError> {
-    pool.transaction(None, async |tx| delete_in(tx, task_id, mode, None).await)
-        .await
+    retry_task_graph(
+        pool,
+        || async {
+            pool.transaction(None, async |tx| {
+                let Some(graph) = lock_delete_graph(tx, task_id, mode).await? else {
+                    return Ok(Deleted {
+                        found: false,
+                        closure_intent: None,
+                    });
+                };
+                let tasks = graph.task_ids();
+                let holders = claim_holders(tx, &tasks.iter().cloned().collect::<Vec<_>>()).await?;
+                lock_holders(tx, &holders).await?;
+                delete_in(
+                    tx,
+                    &graph.origin.to_string(),
+                    mode,
+                    &Checked { tasks, holders },
+                )
+                .await
+            })
+            .await
+        },
+        graph_changed,
+    )
+    .await
 }
 
 /// The refusal of a delete that would remove a task outside the set it checked.
@@ -123,13 +149,17 @@ struct Checked {
     holders: Vec<Uuid>,
 }
 
-/// [`delete_task`] inside the caller's transaction. With `checked`, a task the walk reaches
+fn graph_changed(error: &WriteError) -> bool {
+    matches!(error, WriteError::Invalid(message) if message == GRAPH_CHANGED)
+}
+
+/// [`delete_task`] inside the caller's transaction. A task the walk reaches
 /// outside its set, or a claim holder outside its locked holders, refuses the whole delete.
 async fn delete_in(
     tx: &Transaction<'_>,
     task_id: &str,
     mode: DeleteMode,
-    checked: Option<&Checked>,
+    checked: &Checked,
 ) -> Result<Deleted, WriteError> {
     let Some(origin) = tx
         .query_opt(
@@ -155,23 +185,18 @@ async fn delete_in(
     let walk = Walk {
         mode,
         origin_path: &origin_path,
-        checked: checked.map(|checked| &checked.tasks),
+        checked: &checked.tasks,
     };
     // Only rows this transaction removed are released; a visited id whose row was already gone
     // releases nothing.
     let mut deleted = Vec::new();
     delete_one(tx, task_id.to_owned(), walk, &mut visited, &mut deleted).await?;
     let holders = claim_holders(tx, &deleted).await?;
-    match checked {
-        Some(checked)
-            if holders
-                .iter()
-                .any(|holder| !checked.holders.contains(holder)) =>
-        {
-            return Err(WriteError::Invalid(HOLDERS_CHANGED.to_owned()));
-        }
-        Some(_) => {}
-        None => lock_holders(tx, &holders).await?,
+    if holders
+        .iter()
+        .any(|holder| !checked.holders.contains(holder))
+    {
+        return Err(WriteError::Invalid(HOLDERS_CHANGED.to_owned()));
     }
     for holder in holders {
         release_projection(tx, holder, &deleted).await?;
@@ -207,6 +232,11 @@ async fn lock_holders(tx: &Transaction<'_>, holders: &[Uuid]) -> Result<(), Writ
     }
     tx.acquire_lock(&SessionVariableTransfer::new(holders.iter().copied()))
         .await?;
+    tx.query(
+        "SELECT id FROM sessions WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
+        &[&holders],
+    )
+    .await?;
     // Python's handoff writers lock this row FOR UPDATE without the transfer lock
     // (src/gobby/sessions/handoff.py:491, 515, 679, 755, 800).
     tx.query(
@@ -282,9 +312,15 @@ pub(crate) async fn delete_claimed(
     delete: &TaskDelete,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<(DeleteOutcome, Option<VacatedClose>), WriteWithCloseError> {
-    let deleted = pool
-        .transaction(None, async |tx| authorized_delete_in(tx, delete).await)
-        .await;
+    let deleted = retry_task_graph(
+        pool,
+        || async {
+            pool.transaction(None, async |tx| authorized_delete_in(tx, delete).await)
+                .await
+        },
+        |error| matches!(error, DeleteRefusal::Write(error) if graph_changed(error)),
+    )
+    .await;
     let (seq, deleted) = match deleted {
         Ok(deleted) => deleted,
         Err(DeleteRefusal::Stopped(outcome)) => return Ok((outcome, None)),
@@ -309,58 +345,26 @@ async fn authorized_delete_in(
 ) -> Result<(Option<i32>, Deleted), DeleteRefusal> {
     // First, before any row: the authority check may hold session_variables SHARE.
     tx.acquire_lock(&ClaimedTransition).await?;
-    let Some(origin) = tx
-        .query_opt(
-            "SELECT seq_num, path_cache FROM tasks WHERE id = $1 FOR UPDATE",
-            &[&delete.task_id],
-        )
-        .await?
-    else {
+    let Some(graph) = lock_delete_graph(tx, &delete.task_id.to_string(), delete.mode).await? else {
         return Err(WriteError::NotFound(delete.task_id.to_string()).into());
     };
-    let seq: Option<i32> = column(&origin, 0)?;
+    let seq = graph.origin_seq;
     let stopped = |kind| DeleteRefusal::Stopped(DeleteOutcome { seq, kind });
-    let mut seqs = HashMap::from([(delete.task_id, seq)]);
-    let mut members = vec![delete.task_id];
-    if delete.mode.cascade {
-        let origin_path: String = column::<Option<String>>(&origin, 1)?.unwrap_or_default();
-        let mut locked = HashSet::from([delete.task_id]);
-        // A walk read before its rows are locked can miss a task linked in meanwhile, so walk
-        // again under the locks until the walk holds nothing new.
-        let walked = loop {
-            let walked = cascade_members(tx, delete.task_id, &origin_path).await?;
-            let unlocked: Vec<Uuid> = walked.difference(&locked).copied().collect();
-            if unlocked.is_empty() {
-                break walked;
-            }
-            let rows = tx
-                .query(
-                    "SELECT id, seq_num FROM tasks
-                     WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-                    &[&unlocked],
-                )
-                .await?;
-            for row in &rows {
-                let id: Uuid = column(row, 0)?;
-                seqs.insert(id, column(row, 1)?);
-                locked.insert(id);
-            }
-        };
-        let mut others: Vec<Uuid> = walked
-            .into_iter()
-            .filter(|id| *id != delete.task_id)
-            .collect();
-        others.sort_unstable();
-        members.extend(others);
-    }
-    let tasks: HashSet<String> = members.iter().map(Uuid::to_string).collect();
+    let tasks = graph.task_ids();
     // The grant read below may hold session_variables in SHARE mode, which a holder's variable
     // write waits on while it holds that holder's mutation lock. Every holder is therefore
     // locked first, in reopen_claimed's order, and the release takes no lock after the grant.
     let holders = claim_holders(tx, &tasks.iter().cloned().collect::<Vec<_>>()).await?;
     lock_holders(tx, &holders).await?;
     let checked_set = Checked { tasks, holders };
-    for task in members {
+    // Preserve origin-first refusal, then the remaining members in ID order.
+    let members = graph
+        .members
+        .iter()
+        .filter(|member| member.id != graph.origin);
+    for (task, member_seq) in
+        std::iter::once((graph.origin, seq)).chain(members.map(|member| (member.id, member.seq)))
+    {
         let checked = require_claim_authority_locked(
             tx,
             delete.project_id,
@@ -372,21 +376,14 @@ async fn authorized_delete_in(
         if let Err(refusal) = checked {
             return Err(stopped(DeleteOutcomeKind::Refused {
                 task,
-                seq: seqs.get(&task).copied().flatten(),
+                seq: member_seq,
                 refusal,
             }));
         }
     }
     // The delete walks again; it may remove only the tasks checked above. A path_cache change
     // on an unlocked ancestor could otherwise let it reach one that was never checked.
-    match delete_in(
-        tx,
-        &delete.task_id.to_string(),
-        delete.mode,
-        Some(&checked_set),
-    )
-    .await
-    {
+    match delete_in(tx, &delete.task_id.to_string(), delete.mode, &checked_set).await {
         Ok(deleted) => Ok((seq, deleted)),
         Err(WriteError::HasChildren(message)) => {
             Err(stopped(DeleteOutcomeKind::HasChildren(message)))
@@ -396,6 +393,106 @@ async fn authorized_delete_in(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+#[derive(PartialEq)]
+struct DeleteGraph {
+    origin: Uuid,
+    origin_seq: Option<i32>,
+    members: Vec<DeleteMember>,
+}
+
+impl DeleteGraph {
+    fn task_ids(&self) -> HashSet<String> {
+        self.members
+            .iter()
+            .map(|member| member.id.to_string())
+            .collect()
+    }
+}
+
+#[derive(PartialEq)]
+struct DeleteMember {
+    id: Uuid,
+    seq: Option<i32>,
+    parent: Option<Uuid>,
+    path: Option<String>,
+}
+
+async fn lock_delete_graph(
+    tx: &Transaction<'_>,
+    task: &str,
+    mode: DeleteMode,
+) -> Result<Option<DeleteGraph>, WriteError> {
+    if mode.cascade {
+        // The request can follow blocks edges. Take their key before locking any task rows.
+        tx.acquire_lock(&TaskDependencyMutation).await?;
+    }
+    let Some(before) = read_delete_graph(tx, task, mode.cascade).await? else {
+        return Ok(None);
+    };
+    if mode.cascade {
+        let ids: Vec<_> = before
+            .members
+            .iter()
+            .map(|member| member.id.to_string())
+            .collect();
+        let locked = task_rows_by_depth(tx, &ids, None, TaskRowLock::Update).await?;
+        // A descendant can arrive while a parent is unlocked. Never take its row out of order.
+        if locked.len() != ids.len()
+            || read_delete_graph(tx, task, true).await?.as_ref() != Some(&before)
+            || task_rows_by_depth(tx, &ids, None, TaskRowLock::Read).await? != locked
+        {
+            return Err(WriteError::Invalid(GRAPH_CHANGED.to_owned()));
+        }
+    }
+    Ok(Some(before))
+}
+
+async fn read_delete_graph(
+    tx: &Transaction<'_>,
+    task: &str,
+    cascade: bool,
+) -> Result<Option<DeleteGraph>, WriteError> {
+    let query = if cascade {
+        "SELECT id, seq_num, parent_task_id, path_cache FROM tasks WHERE id = $1::text::uuid"
+    } else {
+        "SELECT id, seq_num, parent_task_id, path_cache FROM tasks WHERE id = $1::text::uuid FOR UPDATE"
+    };
+    let Some(row) = tx.query_opt(query, &[&task]).await? else {
+        return Ok(None);
+    };
+    let origin = delete_member(&row)?;
+    let (origin_id, origin_seq) = (origin.id, origin.seq);
+    let members = if cascade {
+        let walked =
+            cascade_members(tx, origin_id, origin.path.as_deref().unwrap_or_default()).await?;
+        let ids: Vec<_> = walked.iter().copied().collect();
+        let rows = tx.query(
+            "SELECT id, seq_num, parent_task_id, path_cache FROM tasks WHERE id = ANY($1) ORDER BY id",
+            &[&ids],
+        ).await?;
+        if rows.len() != ids.len() {
+            return Err(WriteError::Invalid(GRAPH_CHANGED.to_owned()));
+        }
+        rows.iter().map(delete_member).collect::<Result<_, _>>()?
+    } else {
+        vec![origin]
+    };
+    Ok(Some(DeleteGraph {
+        origin: origin_id,
+        origin_seq,
+        members,
+    }))
+}
+
+fn delete_member(row: &tokio_postgres::Row) -> Result<DeleteMember, WriteError> {
+    Ok(DeleteMember {
+        id: column(row, 0)?,
+        seq: column(row, 1)?,
+        parent: column(row, 2)?,
+        path: column(row, 3)?,
+    })
 }
 
 /// The tasks a cascade from `origin` deletes, walked as [`delete_one`] walks them: children
@@ -450,7 +547,7 @@ struct Walk<'a> {
     mode: DeleteMode,
     origin_path: &'a str,
     /// The only tasks the walk may delete, when the caller checked a set.
-    checked: Option<&'a HashSet<String>>,
+    checked: &'a HashSet<String>,
 }
 
 /// One node of Python's recursive delete (src/gobby/storage/tasks/_lifecycle.py:441-540).
@@ -474,10 +571,7 @@ fn delete_one<'a>(
         if exists.is_none() {
             return Ok(());
         }
-        if walk
-            .checked
-            .is_some_and(|checked| !checked.contains(&task_id))
-        {
+        if !walk.checked.contains(&task_id) {
             return Err(WriteError::Invalid(GRAPH_CHANGED.to_owned()));
         }
         if !mode.cascade {

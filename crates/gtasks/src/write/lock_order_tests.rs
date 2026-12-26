@@ -6,9 +6,9 @@ use anyhow::{Context, Result};
 use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
-use gobby_core::write_fence::WriteFence;
+use gobby_core::write_fence::{StaleAuthority, WriteFence};
 use serde_json::{Map, Value};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_postgres::{Client, Transaction, error::SqlState};
 use uuid::Uuid;
 
@@ -18,11 +18,11 @@ use crate::closure::{ClosureDecision, ClosureEvaluationError, ClosureEvaluator, 
 use crate::commits::test_support::{
     BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, PROJECT, ROOT, with_database_url,
 };
-use crate::write::WriteError;
 use crate::write::claims::{AgentTaskClaimMutation, Claim, ClaimMode, ClaimPath, claim_task};
 use crate::write::create::{Extras, NewTask, TaskSeqAllocation, checked, create_in, lock_existing};
 use crate::write::dependencies::TaskDependencyMutation;
 use crate::write::update::{TaskPatch, UpdateCheck, update_checked};
+use crate::write::{GRAPH_RETRY, WriteError};
 
 const LIMIT: Duration = Duration::from_secs(8);
 const FENCE: &str = "native-lock-order-test";
@@ -628,24 +628,32 @@ fn claimed_cascade_and_final_close_use_one_task_row_order() -> Result<()> {
 #[test]
 fn claimed_cascade_catches_a_child_committed_during_row_admission() -> Result<()> {
     with_lock_fixture(async |mut client, pool| {
-        let gate = client.transaction().await?;
-        // The foreign key locks the parent before the child becomes visible to the cascade walk.
-        gate.execute(
-            "INSERT INTO tasks (id, project_id, parent_task_id, title, seq_num, path_cache)
-             VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, 'late child', 6, '1.2.6')",
-            &[&LATE_CHILD, &PROJECT, &CHILD],
-        )
-        .await?;
-        let gate_pid: i32 = gate.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+        let gate = pending_child(&mut client, LATE_CHILD, 6).await?;
+        let (observe, mut retries) = mpsc::channel::<oneshot::Sender<()>>(1);
         let delete = cascade_root_as_holder()?;
         let evaluator = GatedEvaluator::new(0);
         let release = async {
-            waiter(&gate, gate_pid).await?;
-            gate.commit().await?;
+            release_child(gate).await?;
+            let resume = retries.recv().await.context("cascade did not retry")?;
+            // The first attempt must release every old row before reading the wider set.
+            let verify = client.transaction().await?;
+            verify
+                .query_one(
+                    "SELECT id FROM tasks WHERE id = $1::text::uuid FOR UPDATE NOWAIT",
+                    &[&CHILD],
+                )
+                .await?;
+            verify.rollback().await?;
+            resume
+                .send(())
+                .map_err(|_| anyhow::anyhow!("cascade retry stopped"))?;
             Ok::<_, anyhow::Error>(())
         };
         let (deleted, released) = tokio::time::timeout(LIMIT, async {
-            tokio::join!(delete_claimed(&pool, &delete, &evaluator), release)
+            tokio::join!(
+                GRAPH_RETRY.scope(observe, delete_claimed(&pool, &delete, &evaluator)),
+                release
+            )
         })
         .await
         .context("claimed cascade and late child did not finish")?;
@@ -661,8 +669,178 @@ fn claimed_cascade_catches_a_child_committed_during_row_admission() -> Result<()
             )
             .await?;
         assert_eq!(remaining.get::<_, i64>(0), 0);
+        assert!(
+            retries.try_recv().is_err(),
+            "the cascade needed more than one retry"
+        );
         Ok(())
     })
+}
+
+async fn pending_child<'a>(client: &'a mut Client, id: &str, seq: i32) -> Result<Transaction<'a>> {
+    let gate = client.transaction().await?;
+    // The foreign key locks the parent before the child becomes visible to another transaction.
+    gate.execute(
+        "INSERT INTO tasks (id, project_id, parent_task_id, title, seq_num, path_cache)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, 'late child', $4, $5)",
+        &[&id, &PROJECT, &CHILD, &seq, &format!("1.2.{seq}")],
+    )
+    .await?;
+    Ok(gate)
+}
+
+async fn release_child(gate: Transaction<'_>) -> Result<()> {
+    let pid: i32 = gate.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+    waiter(&gate, pid).await?;
+    gate.commit().await?;
+    Ok(())
+}
+
+#[test]
+fn reparent_retries_with_the_child_committed_during_row_admission() -> Result<()> {
+    with_lock_fixture(async |mut client, pool| {
+        let gate = pending_child(&mut client, LATE_CHILD, 6).await?;
+        let (observe, mut retries) = mpsc::channel::<oneshot::Sender<()>>(1);
+        let patch = TaskPatch {
+            parent_task_id: Some(Some(BLOCKED_CHILD.into())),
+            ..TaskPatch::default()
+        };
+        let check = UpdateCheck::default();
+        let release = async {
+            release_child(gate).await?;
+            let resume = retries.recv().await.context("reparent did not retry")?;
+            resume
+                .send(())
+                .map_err(|_| anyhow::anyhow!("reparent retry stopped"))?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (updated, released) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(
+                GRAPH_RETRY.scope(observe, update_checked(&pool, ROOT, &patch, &check)),
+                release
+            )
+        })
+        .await?;
+        released?;
+        updated?;
+        assert!(
+            retries.try_recv().is_err(),
+            "the reparent needed more than one retry"
+        );
+        let row = client
+            .query_one(
+                "SELECT parent_task_id::text, path_cache FROM tasks WHERE id = $1::text::uuid",
+                &[&LATE_CHILD],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), CHILD);
+        assert_eq!(row.get::<_, String>(1), "3.4.1.2.6");
+        Ok(())
+    })
+}
+
+#[test]
+fn cascade_graph_retry_exhaustion_keeps_every_task() -> Result<()> {
+    with_lock_fixture(async |mut client, pool| {
+        let first = pending_child(&mut client, LATE_CHILD, 6).await?;
+        let (observe, mut retries) = mpsc::channel::<oneshot::Sender<()>>(1);
+        let delete = cascade_root_as_holder()?;
+        let evaluator = GatedEvaluator::new(0);
+        let arrivals = async {
+            release_child(first).await?;
+            for seq in [61, 62] {
+                let resume = retries
+                    .recv()
+                    .await
+                    .context("cascade exhausted too early")?;
+                let child = Uuid::new_v4().to_string();
+                let gate = pending_child(&mut client, &child, seq).await?;
+                resume
+                    .send(())
+                    .map_err(|_| anyhow::anyhow!("cascade retry stopped"))?;
+                release_child(gate).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (deleted, arrivals) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(
+                GRAPH_RETRY.scope(observe, delete_claimed(&pool, &delete, &evaluator)),
+                arrivals
+            )
+        })
+        .await?;
+        arrivals?;
+        assert!(
+            matches!(deleted, Err(WriteWithCloseError::Write(WriteError::Invalid(message))) if message == super::GRAPH_CHANGED)
+        );
+        let remaining = client
+            .query_one(
+                "SELECT count(*) FROM tasks WHERE id IN ($1::text::uuid, $2::text::uuid)
+               OR parent_task_id = $2::text::uuid",
+                &[&ROOT, &CHILD],
+            )
+            .await?;
+        assert_eq!(remaining.get::<_, i64>(0), 5);
+        Ok(())
+    })
+}
+
+fn cascade_rejects_changed_fence(revoke: bool) -> Result<()> {
+    with_lock_fixture(async |mut client, pool| {
+        let gate = pending_child(&mut client, LATE_CHILD, 6).await?;
+        let (observe, mut retries) = mpsc::channel::<oneshot::Sender<()>>(1);
+        let delete = cascade_root_as_holder()?;
+        let evaluator = GatedEvaluator::new(0);
+        let change = async {
+            release_child(gate).await?;
+            let resume = retries.recv().await.context("cascade did not retry")?;
+            let expected = if revoke {
+                pool.revoke_fence();
+                StaleAuthority::revoked()
+            } else {
+                client.execute(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                    &[&FENCE],
+                ).await?;
+                pool.rebind_fence(WriteFence::new(FENCE, 2));
+                StaleAuthority {
+                    expected: Some(1),
+                    found: Some(2),
+                }
+            };
+            resume
+                .send(())
+                .map_err(|_| anyhow::anyhow!("cascade retry stopped"))?;
+            Ok::<_, anyhow::Error>(expected)
+        };
+        let (deleted, expected) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(
+                GRAPH_RETRY.scope(observe, delete_claimed(&pool, &delete, &evaluator)),
+                change
+            )
+        })
+        .await?;
+        let expected = expected?;
+        assert!(
+            matches!(deleted, Err(WriteWithCloseError::Write(WriteError::Transaction(TransactionError::Stale(stale)))) if stale == expected)
+        );
+        let remaining = client.query_one(
+            "SELECT count(*) FROM tasks WHERE id IN ($1::text::uuid, $2::text::uuid, $3::text::uuid)",
+            &[&ROOT, &CHILD, &LATE_CHILD],
+        ).await?;
+        assert_eq!(remaining.get::<_, i64>(0), 3);
+        Ok(())
+    })
+}
+
+#[test]
+fn cascade_retry_refuses_a_superseded_lease() -> Result<()> {
+    cascade_rejects_changed_fence(false)
+}
+
+#[test]
+fn cascade_retry_refuses_a_revoked_lease() -> Result<()> {
+    cascade_rejects_changed_fence(true)
 }
 
 #[test]

@@ -13,6 +13,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_sessions::variables::StepInstanceMutation;
 use gobby_tasks::commits::{AutoLinkRequest, auto_link_commits};
 use gobby_terminals::repository::mark_exited_in;
 use tokio::sync::watch;
@@ -146,8 +147,9 @@ impl LaneEnd {
     }
 
     async fn delete_step_instances(&self, owner: WakeBinding<'_>) -> anyhow::Result<()> {
+        let lock = StepInstanceMutation::new(owner.session);
         self.pool
-            .transaction(None, async |txn| {
+            .transaction(Some(&lock), async |txn| {
                 require_scope(txn, owner).await?;
                 delete_step_instances(txn, owner.session).await?;
                 Ok(())
