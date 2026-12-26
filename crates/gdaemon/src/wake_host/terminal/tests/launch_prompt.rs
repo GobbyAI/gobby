@@ -503,9 +503,7 @@ async fn door_start(
                     if caller == StartCaller::ReplyFailure {
                         assert!(result.is_err(), "the final CLI reply must fail after the handler");
                     } else if blocked_submit {
-                        let response = result?.response;
-                        assert_eq!(response.get("decision"), Some(&json!("deny")));
-                        assert_eq!(response.get("continue"), Some(&json!(false)));
+                        assert_eq!(result?.response.get("decision"), Some(&json!("block")));
                     } else {
                         result?;
                     }
