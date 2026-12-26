@@ -38,6 +38,8 @@ use crate::{
 
 const LOCAL_EXPIRY_LIMIT: i64 = 50;
 const REGISTRY_SCAN_LIMIT: i64 = 1_000;
+// Durable deleting worktree rows belong to startup recovery, even if Git already removed the path.
+const MISSING_WORKTREE_STATUS: &str = "AND w.status IS DISTINCT FROM 'deleting'";
 type ExpiryCursor = (DateTime<Utc>, Uuid);
 
 /// One operation in the hourly isolation pass, in worker order.
@@ -172,13 +174,16 @@ async fn candidates(
     let table = kind.table();
     let path = kind.path_column();
     let (predicate, order) = match selection {
-        Selection::Missing => (
-            String::new(),
-            match kind {
-                Kind::Worktree => "w.created_at DESC, w.id",
-                Kind::Clone => "(w.status='cleanup') DESC, w.created_at DESC, w.id",
-            },
-        ),
+        Selection::Missing => match kind {
+            Kind::Worktree => (
+                MISSING_WORKTREE_STATUS.to_owned(),
+                "w.created_at DESC, w.id",
+            ),
+            Kind::Clone => (
+                String::new(),
+                "(w.status='cleanup') DESC, w.created_at DESC, w.id",
+            ),
+        },
         Selection::LocalExpiry => (
             format!(
                 "AND w.status='merged' AND w.agent_session_id IS NULL
@@ -354,6 +359,7 @@ async fn last_candidate_recheck(
     let path = candidate.kind.path_column();
     let expiry = match expected {
         Expected::Expired => "AND w.status='merged' AND w.cleanup_after < now()",
+        Expected::Missing if matches!(candidate.kind, Kind::Worktree) => MISSING_WORKTREE_STATUS,
         Expected::Missing => "",
     };
     let eligible = tx
