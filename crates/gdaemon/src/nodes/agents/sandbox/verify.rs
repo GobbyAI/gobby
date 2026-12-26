@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) mod restage;
+
 /// Upper bound on the `node --version` probe. The probe runs under the shared install lock.
 const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_VERSION_OUTPUT_LIMIT: usize = 4096;
@@ -154,20 +156,7 @@ fn verify_locked(root: &Path) -> Result<SrtInstallation, SandboxError> {
     }
     let manifest = string_map(&manifest_value)
         .ok_or_else(|| lockout("managed SRT content manifest is invalid"))?;
-    let expected_receipt = [
-        ("package", SRT_RELEASE.package),
-        ("version", SRT_RELEASE.version),
-        ("tarball_url", SRT_RELEASE.tarball_url),
-        ("tarball_sha256", SRT_RELEASE.tarball_sha256),
-        ("npm_integrity", SRT_RELEASE.npm_integrity),
-        ("lockfile_sha256", SRT_RELEASE.lockfile_sha256),
-        ("runner_sha256", SRT_RELEASE.runner_sha256),
-        ("http_proxy_sha256", SRT_RELEASE.http_proxy_sha256),
-        ("mux_proxy_sha256", SRT_RELEASE.mux_proxy_sha256),
-        ("macos_profile_sha256", SRT_RELEASE.macos_profile_sha256),
-        ("which_sha256", SRT_RELEASE.which_sha256),
-    ];
-    if expected_receipt
+    if receipt_fields()
         .iter()
         .any(|(key, value)| receipt.get(*key).and_then(Value::as_str) != Some(*value))
     {
@@ -204,6 +193,22 @@ fn verify_locked(root: &Path) -> Result<SrtInstallation, SandboxError> {
         node,
         runner: fs::canonicalize(&runner).unwrap_or(runner),
     })
+}
+
+fn receipt_fields() -> [(&'static str, &'static str); 11] {
+    [
+        ("package", SRT_RELEASE.package),
+        ("version", SRT_RELEASE.version),
+        ("tarball_url", SRT_RELEASE.tarball_url),
+        ("tarball_sha256", SRT_RELEASE.tarball_sha256),
+        ("npm_integrity", SRT_RELEASE.npm_integrity),
+        ("lockfile_sha256", SRT_RELEASE.lockfile_sha256),
+        ("runner_sha256", SRT_RELEASE.runner_sha256),
+        ("http_proxy_sha256", SRT_RELEASE.http_proxy_sha256),
+        ("mux_proxy_sha256", SRT_RELEASE.mux_proxy_sha256),
+        ("macos_profile_sha256", SRT_RELEASE.macos_profile_sha256),
+        ("which_sha256", SRT_RELEASE.which_sha256),
+    ]
 }
 
 /// `verify_srt_proxy_patch`: every patched upstream file has its pinned digest.

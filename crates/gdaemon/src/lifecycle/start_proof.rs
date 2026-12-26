@@ -1,9 +1,8 @@
 //! The Rust start proof: the start half of a restart, proven before anything stops, as Python's
 //! `restart_start_refusal` proves it (`src/gobby/cli/daemon_preflight.py:38-116`).
 //!
-//! `schema_apply_refusal` is left out: both of its conditions compare with the Python checkout.
-//! The installed binary's own `schema plan` refuses a hub that is ahead of it. Nothing is
-//! restaged either: a drifted SRT runner fails its verification, under the same wrapper text.
+//! The route proves the installed set without a checkout pin or runner restage.
+//! The operator one-shot also supports checkout pins, candidate binaries and runner restaging.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -13,12 +12,15 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use gobby_core::agent_build::validate_build_root;
-use gobby_core::bootstrap::{RunMode, read_hub_database_bootstrap_file};
+use gobby_core::bootstrap::{RunMode, bootstrap_path, read_hub_database_bootstrap_file};
 use gobby_core::installed_set::{self, OUTPUT_LIMIT, exit_code, native_bin_name};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::admin_lifecycle::ports::{PortUnavailable, StartProofPort};
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
+
+mod candidate;
+mod config;
 
 const DATABASE_URL_ENV: &str = "GOBBY_DATABASE_URL";
 const EXPECTED_IDENTITY_ENV: &str = "GOBBY_EXPECTED_SCHEMA_IDENTITY";
@@ -126,10 +128,104 @@ impl RustStartProof {
             .ok_or(NO_HUB_URL)?;
         let gdaemon = self.bin_dir.join(native_bin_name("gdaemon"));
         for command in ["plan", "preflight"] {
-            run_schema(&gdaemon, command, &url).await?;
+            run_schema(&gdaemon, command, &url, false).await?;
         }
         Ok(())
     }
+}
+
+/// Runs after local operator admission. The admin restart port keeps its own proof.
+pub(crate) async fn prove_oneshot(
+    checkout: Option<PathBuf>,
+    candidate_binary: Option<PathBuf>,
+    expected_identity: Option<String>,
+) -> Result<(), String> {
+    let candidate_mode = candidate_binary.is_some();
+    let (binary, url) = blocking(move || {
+        prepare_oneshot(
+            checkout.as_deref(),
+            candidate_binary,
+            expected_identity.as_deref(),
+        )
+    })
+    .await??;
+    for command in ["plan", "preflight"] {
+        run_schema(&binary, command, &url, true).await?;
+    }
+    if candidate_mode {
+        blocking(move || config::verify_catalog_cluster(&url)).await??;
+    }
+    Ok(())
+}
+
+fn prepare_oneshot(
+    checkout: Option<&Path>,
+    candidate_binary: Option<PathBuf>,
+    expected_identity: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let no_url = if candidate_binary.is_some() {
+        "Candidate catalog preflight requires a readable hub URL; refusing cutover"
+    } else {
+        NO_HUB_URL
+    };
+    let bootstrap_path = bootstrap_path().ok_or(no_url)?;
+    let bootstrap = read_hub_database_bootstrap_file(&bootstrap_path).unwrap_or_default();
+    if bootstrap
+        .as_ref()
+        .is_some_and(|bootstrap| bootstrap.mode == RunMode::Node)
+    {
+        return Err(NODE_REFUSAL.to_owned());
+    }
+    if let Some(checkout) = checkout {
+        candidate::check_worktree(checkout)?;
+    }
+
+    let (binary, identity) = match candidate_binary {
+        Some(binary) => {
+            let identity = candidate::candidate_identity(&binary, expected_identity)?;
+            (binary, Some(identity))
+        }
+        None => {
+            let bin_dir = installed_set::native_bin_dir()
+                .ok_or("the native binary installation directory is unavailable")?;
+            let installed = installed_set::collect(&bin_dir);
+            if let Some(refusal) = installed.refusal() {
+                return Err(refusal);
+            }
+            (
+                bin_dir.join(native_bin_name("gdaemon")),
+                installed.pin_identity,
+            )
+        }
+    };
+    if let Some(checkout) = checkout {
+        candidate::check_checkout_pin(checkout, identity.as_ref())?;
+    }
+
+    let url = bootstrap
+        .and_then(|bootstrap| bootstrap.database_url)
+        .filter(|url| !url.is_empty())
+        .ok_or(no_url)?;
+    let config = config::read(&url)?;
+    validate_build_root(config.build_root.as_deref())
+        .map_err(|error| format!("agent_build.build_root is invalid: {error}"))?;
+    if config.sandbox_enabled {
+        let home = bootstrap_path
+            .parent()
+            .ok_or("the Gobby home is unavailable")?;
+        restage_and_verify(home)
+            .map_err(|error| format!("Managed SRT sandbox preflight failed: {error}"))?;
+    }
+    Ok((binary, url))
+}
+
+fn restage_and_verify(
+    home: &Path,
+) -> Result<(), crate::nodes::agents::sandbox::runtime::SandboxError> {
+    #[cfg(unix)]
+    return crate::nodes::agents::sandbox::runtime::restage_srt_installation(home);
+    #[cfg(not(unix))]
+    verify_srt_installation(home).map(|_| ())
 }
 
 /// Runs `step` on a blocking thread.
@@ -142,13 +238,24 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// `gdaemon schema {command}` on the hub, with Python's texts (`schema_contract.py:97-200`).
-async fn run_schema(gdaemon: &Path, command: &str, url: &str) -> Result<(), String> {
+async fn run_schema(
+    gdaemon: &Path,
+    command: &str,
+    url: &str,
+    fixed_errors: bool,
+) -> Result<(), String> {
     if !gdaemon.is_file() {
         return Err(format!(
             "gdaemon is required to schema {command}; run `gobby install` to install it"
         ));
     }
-    let launch_failed = |error: std::io::Error| format!("Failed to launch gdaemon: {error}");
+    let launch_failed = |error: std::io::Error| {
+        if fixed_errors {
+            "Failed to launch gdaemon: schema subprocess error".to_owned()
+        } else {
+            format!("Failed to launch gdaemon: {error}")
+        }
+    };
     let mut child = tokio::process::Command::new(gdaemon)
         .args(["schema", command])
         .env_clear()
@@ -166,10 +273,14 @@ async fn run_schema(gdaemon: &Path, command: &str, url: &str) -> Result<(), Stri
         return Ok(());
     }
     let code = exit_code(status);
-    let detail = [stderr.trim(), stdout.trim()]
-        .into_iter()
-        .find(|text| !text.is_empty())
-        .map_or_else(|| format!("exit status {code}"), str::to_owned);
+    let detail = if fixed_errors {
+        format!("exit status {code}")
+    } else {
+        [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .map_or_else(|| format!("exit status {code}"), str::to_owned)
+    };
     Err(if code == TEMPORARY_EXIT {
         format!("gdaemon schema {command} temporarily unavailable: {detail}")
     } else {
