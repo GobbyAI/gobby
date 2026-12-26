@@ -706,28 +706,54 @@ async fn saved_hook_replies_only_strip_agy_continuations() {
         {"ephemeralMessage": "synthetic denial"},
     ]});
     let refusal = json!({"decision": "deny", "reason": "synthetic tool refusal"});
-    for (name, source, kind, original, expected) in [
-        ("agy-stop", "agy", "Stop", reason.clone(), json!({})),
+    for (name, source, kind, original, expected, with_receipt) in [
+        ("agy-stop", "agy", "Stop", reason.clone(), json!({}), true),
         (
             "agy-post",
             "agy",
             "PostInvocation",
             post.clone(),
             json!({"injectSteps": post["injectSteps"]}),
+            true,
         ),
-        ("claude-stop", "claude", "Stop", reason.clone(), reason),
-        ("agy-tool", "agy", "PreToolUse", refusal.clone(), refusal),
+        (
+            "agy-post-without-receipt",
+            "agy",
+            "PostInvocation",
+            post.clone(),
+            json!({"injectSteps": post["injectSteps"]}),
+            false,
+        ),
+        (
+            "claude-stop",
+            "claude",
+            "Stop",
+            reason.clone(),
+            reason,
+            true,
+        ),
+        (
+            "agy-tool",
+            "agy",
+            "PreToolUse",
+            refusal.clone(),
+            refusal,
+            true,
+        ),
     ] {
         let id = format!("n-1767225600000-fixture-{name}");
         let mut original = original;
         let mut expected = expected;
-        let receipt = json!({
-            "receipt_id": "ec684b63-171e-4966-98f4-de5bb2084dbf",
-            "original_envelope_id": id,
-            "delivery_generation": 1,
-        });
-        original["_gobby_delivery_receipt"] = receipt.clone();
-        expected["_gobby_delivery_receipt"] = receipt;
+        if with_receipt {
+            // The door in this test has no receipt store. It can only return the saved field.
+            let receipt = json!({
+                "receipt_id": "ec684b63-171e-4966-98f4-de5bb2084dbf",
+                "original_envelope_id": id,
+                "delivery_generation": 1,
+            });
+            original["_gobby_delivery_receipt"] = receipt.clone();
+            expected["_gobby_delivery_receipt"] = receipt;
+        }
         ledger
             .mark_processed(&id, Some(original.clone()), Some(kind))
             .await
