@@ -4,6 +4,7 @@
 use std::cell::Cell;
 
 use futures_util::future::{join, join_all};
+use gobby_core::write_fence::WriteFence;
 
 use super::*;
 use crate::hook_handlers::after_tool::after_tool;
@@ -233,8 +234,20 @@ fn many_waiters_on_one_checkout_all_finish() -> anyhow::Result<()> {
     })
 }
 
-/// The session moves to another machine while its hook waits for the checkout.
-fn a_lost_session_writes_nothing(call: Call) -> anyhow::Result<()> {
+/// What a hook loses between two tries of the checkout lock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Loss {
+    /// The session moves to another machine.
+    Session,
+    /// Another daemon takes the lease over, and this pool is armed with the new one.
+    Superseded,
+    /// The daemon gives its lease up. The hook runs under its request's capture, as at the door.
+    Revoked,
+}
+
+const LEASE: &str = "checkout-waits";
+
+fn a_loss_while_waiting_writes_nothing(call: Call, loss: Loss) -> anyhow::Result<()> {
     let (_checkout, root) = shell_checkout()?;
     let calls = named(&[call]);
     with_pool(open_calls(&root, &calls), async |pool| {
@@ -242,24 +255,54 @@ fn a_lost_session_writes_nothing(call: Call) -> anyhow::Result<()> {
         add_checkout(pool, &root).await?;
         let before = variables(pool).await?;
         let mut client = pool.get().await?;
+        if loss != Loss::Session {
+            let seed = client.build_transaction().start().await?;
+            seed.batch_execute("SET LOCAL ROLE NONE").await?;
+            seed.execute(
+                "INSERT INTO deployment_runtime
+                     (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&LEASE],
+            )
+            .await?;
+            seed.commit().await?;
+            pool.rebind_fence(WriteFence::new(LEASE, 1));
+        }
         let holder = client.build_transaction().start().await?;
         ShellWait::Checkout.hold(&holder, &root).await?;
         let limits = (Instant::now() + SPARE, None);
         let ended = Cell::new(false);
         let waiting = async {
-            let outcome = call.run(pool, owner(), &calls[0].1, &root, limits).await;
+            let hook = call.run(pool, owner(), &calls[0].1, &root, limits);
+            let outcome = match loss {
+                Loss::Revoked => pool.capture_fence().scope(hook).await,
+                Loss::Session | Loss::Superseded => hook.await,
+            };
             ended.set(true);
             outcome
         };
         let losing = async {
             tokio::time::sleep(SETTLED_IN).await;
             let early = ended.get();
-            holder
-                .execute(
-                    "UPDATE sessions SET machine_id = $2 WHERE id = $1",
-                    &[&SESSION, &NODE],
-                )
-                .await?;
+            match loss {
+                Loss::Session => {
+                    holder
+                        .execute(
+                            "UPDATE sessions SET machine_id = $2 WHERE id = $1",
+                            &[&SESSION, &NODE],
+                        )
+                        .await?;
+                }
+                Loss::Superseded => {
+                    holder
+                        .batch_execute(
+                            "SET LOCAL ROLE NONE; UPDATE deployment_runtime SET fencing_epoch = 2",
+                        )
+                        .await?;
+                    pool.rebind_fence(WriteFence::new(LEASE, 2));
+                }
+                Loss::Revoked => pool.revoke_fence(),
+            }
             holder.commit().await.map(|()| early)
         };
         let (outcome, early) = join(waiting, losing).await;
@@ -277,12 +320,23 @@ fn a_lost_session_writes_nothing(call: Call) -> anyhow::Result<()> {
 
 #[test]
 fn an_edit_release_whose_session_is_lost_while_waiting_writes_nothing() -> anyhow::Result<()> {
-    a_lost_session_writes_nothing(Call::Edit)
+    a_loss_while_waiting_writes_nothing(Call::Edit, Loss::Session)
 }
 
 #[test]
 fn a_registration_whose_session_is_lost_while_waiting_writes_nothing() -> anyhow::Result<()> {
-    a_lost_session_writes_nothing(Call::Register)
+    a_loss_while_waiting_writes_nothing(Call::Register, Loss::Session)
+}
+
+/// Every try keeps the lease of the first, so the new lease does not let the old hook write.
+#[test]
+fn a_registration_whose_lease_is_superseded_while_waiting_writes_nothing() -> anyhow::Result<()> {
+    a_loss_while_waiting_writes_nothing(Call::Register, Loss::Superseded)
+}
+
+#[test]
+fn an_edit_release_whose_lease_is_revoked_while_waiting_writes_nothing() -> anyhow::Result<()> {
+    a_loss_while_waiting_writes_nothing(Call::Edit, Loss::Revoked)
 }
 
 /// The checkout stays held past the work cutoff. Then, with `replay`, it is freed and the same

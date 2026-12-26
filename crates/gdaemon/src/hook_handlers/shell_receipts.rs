@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod checkout_calls;
+mod formatter_proof;
 mod job_tree;
 mod registration;
 mod store;
@@ -42,7 +43,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use checkout_calls::{lock_checkout, overlaps};
+pub(crate) use checkout_calls::{CheckoutTries, lock_checkout, overlaps};
 pub use job_tree::JobTree;
 pub(crate) use registration::HOLD_REGISTRATION;
 pub use store::OwnedPath;
@@ -177,12 +178,22 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                             self.ledger.claimed_paths(txn, store.checkout(&root)).await
                         })
                         .await?;
-                    Some(store::FormatterStart::new(key, task, owned, before))
+                    Some(formatter_proof::FormatterStart::new(
+                        key, task, owned, before,
+                    ))
                 } else {
                     None
                 };
                 store
-                    .register(&root, call_id, before, binding, now(), formatter)
+                    .register_until(
+                        &root,
+                        call_id,
+                        before,
+                        binding,
+                        now(),
+                        formatter,
+                        self.cutoff,
+                    )
                     .await
             }
         }

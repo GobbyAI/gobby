@@ -1050,24 +1050,21 @@ impl ShellWait {
         Ok(())
     }
 
-    fn waiting_lock(self) -> (&'static str, &'static str) {
+    /// The lock type, mode and statement a backend waits with. `None`: the hook tries the lock
+    /// again and again, and no backend waits.
+    fn waits_with(self) -> Option<(&'static str, &'static str, &'static str)> {
         match self {
-            Self::Registration => ("transactionid", "ShareLock"),
-            Self::Checkout | Self::Defer | Self::Adoption | Self::Binding => {
-                ("advisory", "ExclusiveLock")
-            }
-        }
-    }
-
-    fn statement(self) -> &'static str {
-        match self {
-            Self::Checkout => "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            Self::Registration => {
-                "SELECT EXISTS (%FROM worktrees%FROM project_checkouts%FOR SHARE%FROM clones%"
-            }
-            Self::Defer | Self::Adoption | Self::Binding => {
-                "SELECT pg_advisory_xact_lock(hashtext($1))"
-            }
+            Self::Checkout => None,
+            Self::Registration => Some((
+                "transactionid",
+                "ShareLock",
+                "SELECT EXISTS (%FROM worktrees%FROM project_checkouts%FOR SHARE%FROM clones%",
+            )),
+            Self::Defer | Self::Adoption | Self::Binding => Some((
+                "advisory",
+                "ExclusiveLock",
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+            )),
         }
     }
 
@@ -1130,7 +1127,19 @@ async fn shell_lock_witness(
         .query_one("SELECT pg_backend_pid()", &[])
         .await?
         .get(0);
-    let (lock_type, mode) = phase.waiting_lock();
+    let Some((lock_type, mode, statement)) = phase.waits_with() else {
+        tokio::time::sleep(SHELL_TEST_CUTOFF / 2).await;
+        let waiting: bool = holder
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                &[&holder_pid],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(!waiting, "a backend waits for the held checkout");
+        return Ok(());
+    };
     let blocked_pid: i32 = loop {
         anyhow::ensure!(
             Instant::now() < deadline,
@@ -1159,7 +1168,7 @@ async fn shell_lock_witness(
         .query_opt(
             "SELECT query LIKE $2 FROM pg_stat_activity
          WHERE pid = $1 AND datname = current_database()",
-            &[&blocked_pid, &phase.statement()],
+            &[&blocked_pid, &statement],
         )
         .await?;
     anyhow::ensure!(
@@ -1213,6 +1222,7 @@ fn shell_wait_respects_cutoff(phase: ShellWait) -> anyhow::Result<()> {
         let mut contender =
             tokio::spawn(async move { phase.invoke(&pool_for_call, deadline).await });
         let witness = shell_lock_witness(&holder, phase, deadline).await;
+        let early = contender.is_finished();
         // Taking a timeout on the join handle leaves the actual hook and its transaction alive.
         let observed = tokio::time::timeout_at(
             (deadline + Duration::from_millis(500)).into(),
@@ -1237,6 +1247,7 @@ fn shell_wait_respects_cutoff(phase: ShellWait) -> anyhow::Result<()> {
         };
         released?;
         witness?;
+        assert!(!early, "the hook ended before its cutoff: {outcome:?}");
         assert!(
             matches!(&outcome, Ok(Err(HandlerError::SeamUnavailable { message })) if message == "Scoped tool hook owner unavailable"),
             "the witnessed shell operation must return unavailable while its lock remains held: {outcome:?}"

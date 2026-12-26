@@ -251,8 +251,21 @@ async fn settle(
         {
             tracing::warn!(session_id, "Failed to adopt shell writes to claimed tasks");
         }
-    } else if !bash && edit {
-        ports.release_worktree_edit_calls(event, session_id).await?;
+    }
+    // A failed release fails the hook after the completion: the call is closed, and a replay
+    // releases the checkout entry that stays.
+    let released = if !bash && edit {
+        ports.release_worktree_edit_calls(event, session_id).await
+    } else {
+        Ok(())
+    };
+    if released.is_err() {
+        let execution_id = execution_id(event);
+        tracing::warn!(
+            session_id,
+            execution_id,
+            "Edit call closes with its checkout entry unreleased"
+        );
     }
 
     // Only a replay can still record the job tree or the deferral of a background call, so either
@@ -289,7 +302,7 @@ async fn settle(
         }
     }
     ports.complete_task_bindings(event, session_id).await?;
-    outcome
+    outcome.and(released)
 }
 
 /// `tool_execution_id` (`events.py:193`): the wrapped verification id, else the request id.
