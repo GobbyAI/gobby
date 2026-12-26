@@ -30,6 +30,8 @@ pub(crate) mod marker_oracle;
 pub(crate) mod support;
 use support::{Script, context, native_door, peer, ports, request, state};
 
+mod checked_shutdown;
+
 const FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[&AdminLifecycleFamily];
 const ROWS: [&str; 3] = [RESTART_PATH, SHUTDOWN_PATH, LEASE_HANDOFF_PATH];
 
