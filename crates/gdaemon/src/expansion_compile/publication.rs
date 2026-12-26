@@ -16,10 +16,21 @@ enum PublicationAction {
 }
 
 fn publication_action(
-    _status: ExpansionStatus,
-    _file: PlanFileState,
+    status: ExpansionStatus,
+    file: PlanFileState,
 ) -> Result<PublicationAction, &'static str> {
-    Err("publication has not been prepared")
+    use ExpansionStatus::{Cancelled, Failed, Running};
+    use PlanFileState::{Candidate, Changed, Original};
+    use PublicationAction::{Abandon, CompilePublished, PublishAndCompile, ReconcilePublished};
+
+    match (status, file) {
+        (Running, Original) => Ok(PublishAndCompile),
+        (Running, Candidate) => Ok(CompilePublished),
+        (Cancelled | Failed, Original) => Ok(Abandon),
+        (Cancelled | Failed, Candidate) => Ok(ReconcilePublished),
+        (_, Changed) => Err("plan file changed after compile preparation"),
+        _ => Err("run status does not admit prepared compile publication"),
+    }
 }
 
 #[cfg(test)]
