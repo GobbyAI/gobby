@@ -1,6 +1,8 @@
 //! Machine-scoped maintenance for worktree and clone registrations.
 
 mod reconciliation;
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::HashSet,
