@@ -1,10 +1,30 @@
 use super::*;
 
-async fn replay(name: &str) -> Result<()> {
-    let case = Case::load(format!("obs_usage_ledger_{name}"))?;
+enum ScopeProbe {
+    ConfinedBrowser,
+    Agent,
+}
+
+async fn replay(name: &str, probe: Option<ScopeProbe>) -> Result<()> {
+    let mut case = Case::load(format!("obs_usage_ledger_{name}"))?;
+    let holder_session = case.fixture["request"]["query"]["session_id"] == "@session_id:holder@";
+    if holder_session {
+        case.fixture["request"]["query"]["session_id"] = json!(SESSION);
+    }
     let db = open_db().await?;
     if case.fixture["seed"].is_array() {
-        case.seed(&db).await?;
+        case.seed_identity(&db).await?;
+        if holder_session {
+            let external_id = format!("obs_usage_ledger_{name}/holder");
+            db.client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, project_id, source)
+                     VALUES ($1, $2, $3, $4, 'codex')",
+                    &[&SESSION, &external_id, &MACHINE, &case.project],
+                )
+                .await?;
+        }
+        case.seed_rows(&db).await?;
         seed_operator_session(&db).await?;
     } else if case.fixture["credential"] == "operator" {
         seed_operator(&db).await?;
@@ -29,7 +49,39 @@ async fn replay(name: &str) -> Result<()> {
             value.as_str().context("recorded header value")?,
         );
     }
-    let reply = door.request(request.body(Body::empty())?).await?;
+    if probe.is_some() {
+        request = request.header("X-Gobby-Project-Id", Uuid::from_u128(99).to_string());
+    }
+    let mut request = request.body(Body::empty())?;
+    let reply = if matches!(probe, Some(ScopeProbe::Agent)) {
+        use gobby_core::admission::{Admission, Caller};
+
+        request
+            .extensions_mut()
+            .insert(Admission::Admitted(Caller::Agent(AgentClaims {
+                kind: "session".into(),
+                session_id: SESSION.to_string(),
+                project_id: case.project.to_string(),
+                machine_id: MACHINE.to_string(),
+                agent_run_id: None,
+                managed_execution_id: None,
+                iat: 1_700_000_000,
+                exp: 1_700_003_600,
+            })));
+        let Err(response) =
+            RouteFamily::<()>::serve_claim(&gobby_obs::OBS, &(), PEER.parse()?, request).await
+        else {
+            anyhow::bail!("OBS did not handle the usage ledger claim");
+        };
+        let (parts, body) = response.into_parts();
+        Reply {
+            status: parts.status,
+            headers: parts.headers,
+            bytes: to_bytes(body, 1 << 20).await?,
+        }
+    } else {
+        door.request(request).await?
+    };
     case.assert_status(&reply);
     case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
     Ok(())
@@ -40,7 +92,7 @@ macro_rules! ledger_cases {
         $(
             #[tokio::test]
             async fn $name() -> Result<()> {
-                replay(stringify!($name)).await
+                replay(stringify!($name), None).await
             }
         )+
     };
@@ -62,3 +114,13 @@ ledger_cases!(
     browser_own_session,
     none,
 );
+
+#[tokio::test]
+async fn conflicting_selector_keeps_confined_browser_project() -> Result<()> {
+    replay("browser_own_session", Some(ScopeProbe::ConfinedBrowser)).await
+}
+
+#[tokio::test]
+async fn conflicting_selector_keeps_agent_project() -> Result<()> {
+    replay("browser_own_session", Some(ScopeProbe::Agent)).await
+}

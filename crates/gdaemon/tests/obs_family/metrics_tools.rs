@@ -380,3 +380,37 @@ metrics_cases!(
     usage_ledger_foreign_session,
     usage_ledger_no_project,
 );
+
+#[tokio::test]
+async fn all_metrics_reads_require_a_verified_caller() -> Result<()> {
+    let db = open_db().await?;
+    let registry = metric_registry(&db)?;
+    let reads = [
+        ("get_tool_metrics", json!({})),
+        ("get_provider_capacity", json!({"provider": "claude"})),
+        ("get_top_tools", json!({})),
+        ("get_failing_tools", json!({})),
+        (
+            "get_tool_success_rate",
+            json!({"server_name": "synthetic", "tool_name": "lookup"}),
+        ),
+        ("get_retention_stats", json!({})),
+        ("get_usage_report", json!({})),
+        ("get_usage_ledger", json!({"session_id": SESSION})),
+        ("get_session_tools", json!({"session_id": SESSION})),
+        ("get_rule_metrics", json!({})),
+        ("get_skill_metrics", json!({})),
+        ("get_metrics_timeseries", json!({})),
+    ];
+    for (tool, args) in reads {
+        let error = registry
+            .call("gobby-metrics", tool, ToolContext::default(), args)
+            .await;
+        assert!(
+            matches!(&error, Err(ToolError::Failed { message, .. })
+                if message == "A verified caller is required to read metrics"),
+            "expected caller refusal from {tool}, got {error:?}"
+        );
+    }
+    Ok(())
+}
