@@ -603,3 +603,66 @@ fn verified_cache() -> io::Result<(TempDir, PathBuf)> {
     fs::write(cache.join(VAD.filename), b"hello")?;
     Ok((root, cache))
 }
+
+// The existing opener is the tests-first baseline for cache creation.
+fn open_daemon_cache(path: &Path) -> io::Result<()> {
+    crate::stt::artifact::hold_artifact_cache(path).map(|_| ())
+}
+
+#[test]
+fn first_request_can_create_the_private_daemon_cache() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    DirBuilder::new().mode(0o700).create(&home)?;
+    let cache = home.join("models/whisper");
+
+    open_daemon_cache(&cache)?;
+
+    assert!(
+        crate::stt::artifact::hold_artifact_cache(&cache)?
+            .names()
+            .unwrap()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn cache_creation_reuses_an_owner_writable_models_parent() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let models = home.join("models");
+    DirBuilder::new().mode(0o700).create(&home)?;
+    fs::create_dir(&models)?;
+    fs::set_permissions(&models, fs::Permissions::from_mode(0o755))?;
+    let cache = models.join("whisper");
+
+    open_daemon_cache(&cache)?;
+
+    assert_eq!(fs::metadata(&models)?.permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::metadata(cache)?.permissions().mode() & 0o777, 0o700);
+    Ok(())
+}
+
+#[test]
+fn cache_creation_refuses_a_shared_writable_models_parent() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let models = home.join("models");
+    DirBuilder::new().mode(0o700).create(&home)?;
+    fs::create_dir(&models)?;
+    fs::set_permissions(&models, fs::Permissions::from_mode(0o777))?;
+
+    assert_eq!(
+        open_daemon_cache(&models.join("whisper"))
+            .expect_err("shared writable parent must be refused")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs::read_dir(models)?.count(), 0);
+    Ok(())
+}
