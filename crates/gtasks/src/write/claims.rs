@@ -283,7 +283,9 @@ pub(super) async fn claim_locked(
     task_json(tx, claim.task_id).await
 }
 
-async fn record_successful_claim(
+/// Project a committed-to-be claim transition in its caller's transaction.
+/// The caller holds the task row and the previous and new owners' variable locks.
+pub async fn record_successful_claim(
     tx: &Transaction<'_>,
     task_id: &str,
     claimant: Uuid,

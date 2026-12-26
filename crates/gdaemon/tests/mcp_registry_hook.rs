@@ -282,6 +282,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "get_inter_session_messages".to_owned(),
             "can_spawn_agent".to_owned(),
             "evaluate_spawn".to_owned(),
+            "spawn_agent".to_owned(),
         ],
     ));
     expected.push((

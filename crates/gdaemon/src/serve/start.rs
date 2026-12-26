@@ -355,6 +355,8 @@ where
             Arc::clone(&pool),
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        #[cfg(unix)]
+        crate::agent_spawn::production::Binding::install(&mut extensions, &path);
         let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
             .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
         if let Some(port) = composer_release.clone() {
