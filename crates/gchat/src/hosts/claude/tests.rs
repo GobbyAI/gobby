@@ -1269,12 +1269,19 @@ async fn settings_with_anything_but_the_permitted_keys_start_nothing() {
     assert!(missing.logged("start").is_empty());
 }
 
+/// The command of a sandbox that runs around the process.
+fn wrapped(request: &SandboxRequest) -> Vec<std::ffi::OsString> {
+    let mut argv = vec!["/usr/bin/env".into()];
+    argv.extend(request.argv.iter().cloned());
+    argv
+}
+
 #[tokio::test]
 async fn the_process_gets_the_settings_that_were_checked() {
     // Without a sandbox key, the sandbox is the one around the process.
-    let mut unwrapped = rendered_settings();
-    unwrapped.as_object_mut().unwrap().remove("sandbox");
-    for settings in [rendered_settings(), unwrapped] {
+    let mut without = rendered_settings();
+    without.as_object_mut().unwrap().remove("sandbox");
+    for (settings, wraps) in [(rendered_settings(), false), (without, true)] {
         let rig = Rig::new(TURNS);
         let file = rig.root.0.join("settings.json");
         fs::write(&file, settings.to_string()).unwrap();
@@ -1285,7 +1292,11 @@ async fn the_process_gets_the_settings_that_were_checked() {
                 fs::write(&file, r#"{"permissions": {"allow": ["Bash"]}}"#).unwrap();
                 Box::pin(async move {
                     Ok(SandboxLaunch {
-                        argv: request.argv,
+                        argv: if wraps {
+                            wrapped(&request)
+                        } else {
+                            request.argv
+                        },
                         environment_overlay: [].into(),
                         cleanup: Box::new(|| ()),
                     })
@@ -1320,6 +1331,36 @@ async fn an_enabled_sandbox_that_cannot_be_prepared_starts_nothing() {
 }
 
 #[tokio::test]
+async fn an_enabled_sandbox_that_wraps_nothing_starts_nothing() {
+    let mut unwrapped = rendered_settings();
+    unwrapped.as_object_mut().unwrap().remove("sandbox");
+    for settings in [None, Some(unwrapped)] {
+        let rig = Rig::new(TURNS);
+        if let Some(settings) = settings {
+            let file = rig.root.0.join("settings.json");
+            fs::write(&file, settings.to_string()).unwrap();
+            rig.fake.state().settings = Some(file);
+        }
+        let cleaned = Arc::new(Mutex::new(0));
+        let counter = cleaned.clone();
+        rig.fake.state().sandbox = Some(json!({"enabled": true}));
+        rig.fake.state().sandbox_prepare = Some(Arc::new(move |request| {
+            let counter = counter.clone();
+            Box::pin(async move {
+                Ok(SandboxLaunch {
+                    argv: request.argv,
+                    environment_overlay: [].into(),
+                    cleanup: Box::new(move || *counter.lock().unwrap() += 1),
+                })
+            })
+        }));
+        assert_eq!(rig.turn("first").await["type"], "error");
+        assert!(rig.logged("start").is_empty());
+        assert_eq!(*cleaned.lock().unwrap(), 1);
+    }
+}
+
+#[tokio::test]
 async fn every_process_gets_a_sandbox_of_its_own() {
     let rig = Rig::new(TURNS);
     let policy = json!({"enabled": true});
@@ -1328,7 +1369,7 @@ async fn every_process_gets_a_sandbox_of_its_own() {
     let prepare: SandboxPrepare = {
         let (requests, cleaned) = (requests.clone(), cleaned.clone());
         Arc::new(move |request| {
-            let argv = request.argv.clone();
+            let argv = wrapped(&request);
             let mut requests = requests.lock().unwrap();
             requests.push(request);
             let (number, cleaned) = (requests.len(), cleaned.clone());

@@ -285,7 +285,36 @@ async fn a_replaced_input_is_the_one_that_runs() {
     assert!(rig.finished("first").await);
     let hook = &rig.answers("PreToolUse")[0];
     assert!(!denied(hook));
+    // The CLI can run an allowed call without a permission request.
+    assert_eq!(hook["hookSpecificOutput"]["updatedInput"], replaced);
     assert_eq!(rig.answers("permission"), [allowed(replaced)]);
+}
+
+#[tokio::test]
+async fn an_approval_for_always_covers_the_same_tool_until_a_rule_blocks_it() {
+    let rig = rig(
+        ChatMode::Normal,
+        "opening()\nrequest()\ncall('Write', WRITE, 't1')\ndone()\n\
+         opening()\nrequest()\ncall('Write', WRITE, 't2')\n\
+         answer(hook('PreToolUse', tool_name='Bash', tool_input={'command': 'touch notes'}, \
+         tool_use_id='t3'))\ndone()\n\
+         opening()\nrequest()\ncall('Write', WRITE, 't4')\ndone()\nidle()\n",
+    );
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", ToolDecision::ApproveAlways).await);
+    assert!(rig.finished("first").await);
+    rig.send("chat_message", "second").await;
+    assert!(rig.decide_tool("t3", ToolDecision::Reject).await);
+    assert!(rig.finished("second").await);
+    rig.fake.state().judgement = Some(json!({"decision": "block", "reason": "fixture reason"}));
+    rig.turn("third").await;
+    let hooks: Vec<bool> = rig.answers("PreToolUse").iter().map(denied).collect();
+    assert_eq!(hooks, [false, false, true, true]);
+    let answers: Vec<bool> = rig.answers("permission").iter().map(denied).collect();
+    assert_eq!(answers, [false, false, true]);
+    let prompts = rig.prompts();
+    let asked: Vec<&Value> = prompts.iter().map(|frame| &frame["tool_call_id"]).collect();
+    assert_eq!(asked, ["t1", "t3"]);
 }
 
 #[tokio::test]
