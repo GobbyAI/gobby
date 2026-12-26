@@ -720,6 +720,69 @@ async fn lease_lost_after_open_refuses_the_committed_turn_end() -> Result<()> {
 }
 
 #[tokio::test]
+async fn revoking_while_the_reservation_is_uncommitted_rolls_it_back() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let session = id(32);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    replay.open(fence).await?;
+    let at = Utc::now();
+    set_status(&hub, session, "idle", at).await?;
+    message(&hub, session, at - TimeDelta::seconds(1)).await?;
+    let variables = hub.stored_variables(session).await?;
+
+    let mut connection = hub.pool.get().await?;
+    connection
+        .batch_execute(
+            "CREATE FUNCTION hold_replay_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_advisory_xact_lock(27405::bigint);
+                    RETURN NEW;
+                END;
+             $$;
+             CREATE TRIGGER hold_replay_reservation AFTER INSERT OR UPDATE ON session_variables
+                 FOR EACH ROW EXECUTE FUNCTION hold_replay_reservation();",
+        )
+        .await?;
+    let barrier = connection.transaction().await?;
+    barrier
+        .query_one("SELECT pg_advisory_xact_lock(27405::bigint)", &[])
+        .await?;
+    let (attempt, revoked) = tokio::join!(replay.transition(effects(session, "idle", at)), async {
+        let waiting = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let reached: bool = barrier
+                    .query_one(
+                        "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
+                         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                         AND classid = 0 AND objid = 27405 AND objsubid = 1 AND NOT granted)",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if reached {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if matches!(waiting, Ok(Ok(()))) {
+            hub.pool.revoke_fence();
+        }
+        barrier.commit().await?;
+        waiting.context("wait for the uncommitted replay reservation")??;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    revoked?;
+    assert!(attempt.is_err());
+    assert!(sends.lock().unwrap().is_empty());
+    assert_eq!(hub.stored_variables(session).await?, variables);
+    Ok(())
+}
+
+#[tokio::test]
 async fn replacement_lease_after_open_does_not_authorize_an_old_replay() -> Result<()> {
     let (hub, fence) = fixture().await?;
     let (replay, sends) = recorder(&hub);
