@@ -426,6 +426,49 @@ async fn registered_receipts_persist_and_overlap_only_on_the_bound_machine() -> 
     Ok(())
 }
 
+/// RED: a new command drops the entry of a long call that still waits for its file credit, and
+/// takes a completed call for one in flight.
+#[tokio::test]
+async fn a_new_command_keeps_an_uncredited_call_and_meets_no_completed_one() -> anyhow::Result<()> {
+    let (_database, pool) = ledger_fixture().await?;
+    let store = Store {
+        pool: &pool,
+        session: OWNER,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+    };
+    let root = "/fixture/worktree";
+    let uncredited = json!({"started_at": 1.0, "completed_at": 690.0, "root": root,
+        "overlapped": false});
+    let completed = json!({"started_at": 680.0, "completed_at": 690.0, "root": root,
+        "overlapped": false});
+    for (session, call) in [(OWNER, &uncredited), (PEER, &completed)] {
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+                &[&session, &json!({"worktree_shell_calls": {"done": call}})],
+            )
+            .await?;
+    }
+    let binding = Binding {
+        started_at: 30.0,
+        attributable: true,
+    };
+    store
+        .register(root, "next", &digests(&[]), binding, 700.0, None)
+        .await?;
+
+    let own = variables(&pool, OWNER).await?;
+    assert_eq!(own["worktree_shell_calls"]["done"], uncredited, "{own}");
+    assert_eq!(own["worktree_shell_calls"]["next"]["overlapped"], false);
+    let peer = variables(&pool, PEER).await?;
+    assert_eq!(peer["worktree_shell_calls"]["done"], completed, "{peer}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn peer_that_moves_while_registration_waits_stays_out_of_scope() -> anyhow::Result<()> {
     let (_database, pool) = ledger_fixture().await?;
