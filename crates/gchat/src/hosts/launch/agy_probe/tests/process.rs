@@ -51,7 +51,7 @@ fi
 
 const WRAPPER: &str = r#"#!/bin/sh
 printf '%s\n' child >> children
-test "$1" = "$PWD/runner.mjs" || exit 2
+test "$1" = "$PWD/srt-install/runner.mjs" || exit 2
 shift
 test "$1" = --settings && test "$2" = "$PWD/srt.json" && test -f "$2" &&
 test "$3" = --violations && test "$5" = -- || exit 2
@@ -59,7 +59,8 @@ shift 5
 exec "$@"
 "#;
 
-const RUNTIME_PACKAGE: &str = "node_modules/@anthropic-ai/sandbox-runtime/package.json";
+const RUNTIME_PACKAGE: &str = "srt-install/node_modules/@anthropic-ai/sandbox-runtime/package.json";
+const RUNTIME_DIST: &str = "srt-install/node_modules/@anthropic-ai/sandbox-runtime/dist";
 
 struct Fixture {
     _directory: TempDir,
@@ -76,9 +77,9 @@ impl Fixture {
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             .expect("fixture executable timestamp");
         script(&root.join("srt"), WRAPPER);
-        fs::write(root.join("runner.mjs"), "// fixture runner\n").expect("fixture runner");
-        fs::create_dir_all(root.join("node_modules/@anthropic-ai/sandbox-runtime"))
-            .expect("fixture package directory");
+        fs::create_dir_all(root.join(RUNTIME_DIST)).expect("fixture package directory");
+        fs::write(root.join("srt-install/runner.mjs"), "// fixture runner\n")
+            .expect("fixture runner");
         fs::write(
             root.join(RUNTIME_PACKAGE),
             r#"{"name":"@anthropic-ai/sandbox-runtime","version":"0.0.79"}"#,
@@ -128,7 +129,7 @@ impl Fixture {
             executable_hash: hash(&executable),
             sandbox_argv: vec![
                 self.root.join("srt").into_os_string(),
-                self.root.join("runner.mjs").into_os_string(),
+                self.root.join("srt-install/runner.mjs").into_os_string(),
                 "--settings".into(),
                 srt_config.as_os_str().into(),
                 "--violations".into(),
@@ -214,7 +215,7 @@ fn protected_files(fixture: &Fixture) -> [PathBuf; 7] {
         fixture.root.join("ghook"),
         fixture.root.join("srt.json"),
         fixture.root.join("srt"),
-        fixture.root.join("runner.mjs"),
+        fixture.root.join("srt-install/runner.mjs"),
         fixture.root.join("agy"),
         fixture.root.join(RUNTIME_PACKAGE),
     ]
@@ -436,7 +437,10 @@ async fn agy_probe_accepts_denies_under_grant_and_files_outside_grants() {
         let (allow, deny) = if granted {
             (
                 vec![fixture.root.clone()],
-                protected_files(&fixture).to_vec(),
+                protected_files(&fixture)
+                    .into_iter()
+                    .chain([fixture.root.join("srt-install")])
+                    .collect(),
             )
         } else {
             let grant = fixture.root.join("hooks");
@@ -456,17 +460,34 @@ async fn agy_probe_accepts_denies_under_grant_and_files_outside_grants() {
 }
 
 #[tokio::test]
-async fn agy_probe_refuses_unreadable_write_arrays_and_noncanonical_denies() {
+async fn agy_probe_refuses_unreadable_write_arrays() {
     let fixture = Fixture::new();
-    let alias = fixture.root.join("registration-alias");
-    std::os::unix::fs::symlink(fixture.root.join("hooks.json"), &alias).expect("deny alias");
     for filesystem in [
         json!({"denyWrite": []}),
         json!({"allowWrite": []}),
         json!({"allowWrite": "*", "denyWrite": []}),
         json!({"allowWrite": [], "denyWrite": "*"}),
-        json!({"allowWrite": [], "denyWrite": [alias]}),
     ] {
+        let mut prepared = fixture.prepared();
+        let config = json!({"filesystem": filesystem});
+        fs::write(&prepared.srt_config, config.to_string()).expect("fixture sandbox");
+        prepared.srt_config_hash = hash(&prepared.srt_config);
+        assert_eq!(
+            issue_agy_hook_proof(prepared).await.err(),
+            Some(ProbeError::UnpinnedSandbox)
+        );
+        assert_eq!(fixture.probe_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_disabled_or_unknown_filesystem_policy() {
+    for filesystem in [
+        json!({"allowWrite": [], "denyWrite": [], "disabled": true}),
+        json!({"allowWrite": [], "denyWrite": [], "disabled": "false"}),
+        json!({"allowWrite": [], "denyWrite": [], "unknown": true}),
+    ] {
+        let fixture = Fixture::new();
         let mut prepared = fixture.prepared();
         let config = json!({"filesystem": filesystem});
         fs::write(&prepared.srt_config, config.to_string()).expect("fixture sandbox");
@@ -488,7 +509,6 @@ async fn agy_probe_refuses_unverifiable_grants_and_canonical_aliases() {
         PathBuf::from("/"),
         PathBuf::from("relative"),
         fixture.root.join("*"),
-        fixture.root.join("not-present"),
         alias,
     ] {
         let mut prepared = fixture.prepared();
@@ -506,6 +526,84 @@ async fn agy_probe_refuses_unverifiable_grants_and_canonical_aliases() {
         );
         assert_eq!(fixture.probe_count(), 0);
     }
+}
+
+fn write_policy(fixture: &Fixture, allow: &[PathBuf], deny: &[PathBuf]) -> PreparedAgyProbe {
+    let mut prepared = fixture.prepared();
+    let config = json!({"filesystem": {"allowWrite": allow, "denyWrite": deny}});
+    fs::write(&prepared.srt_config, config.to_string()).expect("fixture sandbox");
+    prepared.srt_config_hash = hash(&prepared.srt_config);
+    prepared
+}
+
+#[tokio::test]
+async fn agy_probe_requires_whole_install_tree_denied_when_grants_overlap() {
+    let fixture = Fixture::new();
+    let install = fixture.root.join("srt-install");
+    let alias = fixture.root.join("install-alias");
+    std::os::unix::fs::symlink(&install, &alias).expect("grant alias");
+    for grant in [
+        fixture.root.clone(),
+        fixture.root.join(RUNTIME_DIST),
+        alias.join("uncreated"),
+        install.join("dist*"),
+    ] {
+        let prepared = write_policy(&fixture, &[grant], &protected_files(&fixture));
+        assert_eq!(
+            issue_agy_hook_proof(prepared).await.err(),
+            Some(ProbeError::UnpinnedSandbox)
+        );
+        assert_eq!(fixture.probe_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_runtime_symlink_outside_install_tree() {
+    let fixture = Fixture::new();
+    let outside = fixture.root.join("outside.mjs");
+    fs::write(&outside, "// outside runtime code\n").expect("fixture file");
+    std::os::unix::fs::symlink(&outside, fixture.root.join(RUNTIME_DIST).join("link.mjs"))
+        .expect("escaping runtime symlink");
+    assert_eq!(
+        issue_agy_hook_proof(fixture.prepared()).await.err(),
+        Some(ProbeError::UnpinnedSandbox)
+    );
+    assert_eq!(fixture.probe_count(), 0);
+}
+
+#[tokio::test]
+async fn agy_probe_accepts_missing_grant_and_ignores_ineffective_denies() {
+    let fixture = Fixture::new();
+    let alias = fixture.root.join("registration-alias");
+    std::os::unix::fs::symlink(fixture.root.join("hooks.json"), &alias).expect("deny alias");
+    let prepared = write_policy(
+        &fixture,
+        &[
+            fixture.root.join("cache/missing"),
+            fixture.root.join("cache/*.log"),
+        ],
+        &[
+            alias,
+            fixture.root.join("missing-deny"),
+            fixture.root.join("cache/*.txt"),
+        ],
+    );
+    assert!(issue_agy_hook_proof(prepared).await.is_ok());
+    assert_eq!(fixture.probe_count(), 1);
+}
+
+#[tokio::test]
+async fn agy_probe_does_not_credit_alias_deny_for_writable_gate() {
+    let fixture = Fixture::new();
+    let alias = fixture.root.join("registration-alias");
+    let registration = fixture.root.join("hooks.json");
+    std::os::unix::fs::symlink(&registration, &alias).expect("deny alias");
+    let prepared = write_policy(&fixture, &[registration], &[alias]);
+    assert_eq!(
+        issue_agy_hook_proof(prepared).await.err(),
+        Some(ProbeError::UnpinnedSandbox)
+    );
+    assert_eq!(fixture.probe_count(), 0);
 }
 
 #[tokio::test]
