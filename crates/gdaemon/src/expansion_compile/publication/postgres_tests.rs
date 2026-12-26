@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
 use gobby_plans::document::decode_plan;
 use gobby_plans::expansion::{ContractManifest, prepare_contract_manifest};
-use gobby_plans::expansion_runs::ExpansionStatus;
-use gobby_plans::guarded_files::PlanFolder;
+use gobby_plans::expansion_runs::{ExpansionStatus, cleanup_stale_runs};
+use gobby_plans::guarded_files::{FileError, PlanFolder};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -26,6 +26,12 @@ const PLAN: Uuid = Uuid::from_u128(0x79204);
 const PLAN_ID: &str = "task-1-synthetic";
 const PLAN_PATH: &str = ".gobby/plans/task-1-synthetic.md";
 const TOKEN: &str = "fixture-compile";
+const DELAY_COMPILE_UPDATE: &str =
+    "CREATE FUNCTION delay_compiled_update() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN PERFORM pg_advisory_xact_lock(27392); RETURN NEW; END $$;
+     CREATE TRIGGER delay_compiled_update BEFORE UPDATE ON expansion_runs
+     FOR EACH ROW WHEN (NEW.status = 'compiled')
+     EXECUTE FUNCTION delay_compiled_update();";
 const ORIGINAL: &str = "> **Plan ID:** task-1-synthetic\n\n\
     ## P1 Work\n`kind: framing`\n\n\
     ### 1.1 Write docs [category: docs]\n`kind: deliverable`\n\n\
@@ -33,10 +39,10 @@ const ORIGINAL: &str = "> **Plan ID:** task-1-synthetic\n\n\
     - 1.1.1 — Docs exist. file: `docs/example.md`\n";
 
 struct Fixture {
-    _database: RunDatabase,
     root: tempfile::TempDir,
     pool: Pool,
     prepared: PreparedPlan,
+    database: RunDatabase,
 }
 
 impl Fixture {
@@ -117,10 +123,10 @@ impl Fixture {
         ).await?;
         drop(client);
         Ok(Self {
-            _database: database,
             root,
             pool: pool.with_fence(WriteFence::new(TOKEN, 1)),
             prepared,
+            database,
         })
     }
 
@@ -136,6 +142,15 @@ impl Fixture {
             .query_one("SELECT plan_hash FROM plans WHERE id = $1", &[&PLAN])
             .await?;
         Ok(row.try_get(0)?)
+    }
+
+    async fn ddl(&self, statements: &'static str) -> Result<()> {
+        let url = self.database.url().to_owned();
+        tokio::task::spawn_blocking(move || {
+            connect_readwrite_without_grant(&url)?.batch_execute(statements)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 
     async fn finish(&self) -> Result<(ExpansionStatus, Option<Value>)> {
@@ -197,7 +212,14 @@ async fn superseded_epoch_refuses_without_writing_plan_or_registry() -> Result<(
         1
     );
 
-    assert!(fixture.finish().await.is_err());
+    let error = fixture
+        .finish()
+        .await
+        .expect_err("the old epoch must refuse");
+    assert!(matches!(
+        error.downcast_ref::<TransactionError>(),
+        Some(TransactionError::Stale(_))
+    ));
     assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
     assert_eq!(
         fixture.registry_hash().await?,
@@ -247,9 +269,8 @@ async fn cancelled_run_reconciles_a_file_written_before_lost_commit() -> Result<
 #[tokio::test]
 async fn rejected_commit_recovers_published_bytes_without_renaming_again() -> Result<()> {
     let fixture = Fixture::new("running").await?;
-    let client = fixture.pool.get().await?;
-    client
-        .batch_execute(
+    fixture
+        .ddl(
             "CREATE FUNCTION reject_compiled() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN RAISE EXCEPTION 'fixture rejected the compiled commit'; END $$;
              CREATE CONSTRAINT TRIGGER reject_compiled AFTER UPDATE ON expansion_runs
@@ -267,11 +288,118 @@ async fn rejected_commit_recovers_published_bytes_without_renaming_again() -> Re
         fixture.prepared.candidate
     );
     let inode = fs::metadata(fixture.plan_path())?.ino();
-    client
-        .batch_execute("DROP TRIGGER reject_compiled ON expansion_runs")
+    fixture
+        .ddl("DROP TRIGGER reject_compiled ON expansion_runs")
         .await?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
     assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    Ok(())
+}
+
+#[tokio::test]
+async fn aborted_finalize_recovers_a_rename_without_doing_it_again() -> Result<()> {
+    let fixture = std::sync::Arc::new(Fixture::new("running").await?);
+    fixture.ddl(DELAY_COMPILE_UPDATE).await?;
+    let mut client = fixture.pool.get().await?;
+    let lock = client.transaction().await?;
+    lock.batch_execute("SELECT pg_advisory_xact_lock(27392)")
+        .await?;
+    let publishing = {
+        let fixture = fixture.clone();
+        tokio::spawn(async move { fixture.finish().await })
+    };
+    let renamed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if fs::read_to_string(fixture.plan_path())? == fixture.prepared.candidate {
+                return Ok::<_, std::io::Error>(());
+            }
+            if publishing.is_finished() {
+                return Err(std::io::Error::other(
+                    "publication finished before renaming",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    publishing.abort();
+    let aborted = publishing.await;
+    lock.rollback().await?;
+    renamed.context("publication did not reach the guarded rename")??;
+    assert!(aborted.is_err_and(|error| error.is_cancelled()));
+
+    let row = client
+        .query_one(
+            "SELECT status, checkpoints_json, compiled_spec_json FROM expansion_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    assert_eq!(row.get::<_, &str>(0), "running");
+    assert!(row.get::<_, Value>(1).get("compile_prepare").is_some());
+    assert_eq!(row.get::<_, Option<Value>>(2), None);
+    assert_eq!(
+        fixture.registry_hash().await?,
+        fixture.prepared.original_hash
+    );
+    let inode = fs::metadata(fixture.plan_path())?.ino();
+    assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
+    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row() -> Result<()> {
+    let fixture = Fixture::new("running").await?;
+    fixture.ddl(DELAY_COMPILE_UPDATE).await?;
+    let mut client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE expansion_runs SET updated_at = now() - INTERVAL '5 minutes' WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    let lock = client.transaction().await?;
+    lock.batch_execute("SELECT pg_advisory_xact_lock(27392)")
+        .await?;
+    let observer = fixture.pool.get().await?;
+    let cleanup = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fs::read_to_string(fixture.plan_path())? != fixture.prepared.candidate {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        Ok::<_, anyhow::Error>(cleanup_stale_runs(&fixture.pool, 1, Some(TASK)).await?)
+    };
+    let release_when_blocked = async move {
+        let blocked = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let row = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'
+                           AND wait_event IN ('transactionid', 'tuple')
+                           AND query LIKE 'UPDATE expansion_runs%')",
+                        &[],
+                    )
+                    .await?;
+                if row.get::<_, bool>(0) {
+                    return Ok::<_, tokio_postgres::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        lock.rollback().await?;
+        blocked.context("cleanup should wait on the publisher's run row")??;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (published, cleaned, witness) =
+        tokio::join!(fixture.finish(), cleanup, release_when_blocked);
+    witness?;
+    assert_eq!(published?.0, ExpansionStatus::Compiled);
+    assert!(cleaned?.is_empty());
     Ok(())
 }
 
@@ -281,11 +409,14 @@ async fn revoked_capture_refuses_without_writing_plan_or_registry() -> Result<()
     let folder = PlanFolder::open(fixture.root.path().to_path_buf(), &PROJECT.to_string())?;
     let capture = fixture.pool.capture_fence();
     fixture.pool.revoke_fence();
-    assert!(
-        finish_prepared_plan(&fixture.pool, capture, folder, RUN)
-            .await
-            .is_err()
-    );
+    let error = finish_prepared_plan(&fixture.pool, capture, folder, RUN)
+        .await
+        .err()
+        .context("the revoked capture must refuse")?;
+    assert!(matches!(
+        error.downcast_ref::<TransactionError>(),
+        Some(TransactionError::Stale(_))
+    ));
     assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
     assert_eq!(
         fixture.registry_hash().await?,
@@ -302,7 +433,14 @@ async fn pending_metadata_and_symlink_refuse_before_publication() -> Result<()> 
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o700))?;
     let pending = journal.join("fixture.pending");
     fs::write(&pending, b"pending")?;
-    assert!(fixture.finish().await.is_err());
+    let error = fixture
+        .finish()
+        .await
+        .expect_err("pending metadata must refuse");
+    assert!(matches!(
+        error.downcast_ref::<FileError>(),
+        Some(FileError::Metadata(_))
+    ));
     assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
     assert_eq!(
         fixture.registry_hash().await?,
@@ -314,7 +452,11 @@ async fn pending_metadata_and_symlink_refuse_before_publication() -> Result<()> 
     let external_plan = external.path().join("synthetic.md");
     fs::rename(fixture.plan_path(), &external_plan)?;
     symlink(&external_plan, fixture.plan_path())?;
-    assert!(fixture.finish().await.is_err());
+    let error = fixture.finish().await.expect_err("a symlink must refuse");
+    assert!(matches!(
+        error.downcast_ref::<FileError>(),
+        Some(FileError::Symlink)
+    ));
     assert!(fs::symlink_metadata(fixture.plan_path())?.is_symlink());
     assert_eq!(fs::read_to_string(external_plan)?, ORIGINAL);
     assert_eq!(

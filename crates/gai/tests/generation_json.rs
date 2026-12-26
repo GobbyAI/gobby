@@ -428,6 +428,42 @@ async fn checked_json_accepts_the_first_passing_object() {
     assert_eq!(host.requests.lock().expect("requests").len(), 1);
 }
 
+#[tokio::test]
+async fn checked_json_cancels_admitted_model_without_trying_a_fallback() {
+    let (generation, host) = fixture_with_replies(vec![
+        Reply::Pending,
+        Reply::Content(r#"{"actions":[{"type":"keep"}]}"#),
+    ]);
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let result = generation.generate_json_checked_with_cancellation(
+        fallback_request(),
+        cancelled,
+        needs_actions,
+    );
+    tokio::pin!(result);
+
+    let admit = async {
+        while host.requests.lock().expect("requests").is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            _ = admit => {},
+            outcome = &mut result => panic!("generation finished before admission: {outcome:?}"),
+        }
+    })
+    .await
+    .expect("fake model should be admitted");
+    cancel.send_replace(true);
+    let error = tokio::time::timeout(Duration::from_secs(2), result)
+        .await
+        .expect("cancellation should finish the fake model attempt")
+        .expect_err("cancelled generation should refuse");
+    assert!(error.to_string().contains("cancelled"));
+    assert_eq!(host.requests.lock().expect("requests").len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn json_outcome_preserves_the_total_deadline_error() {
     let (service, host) = fixture(Reply::Pending);

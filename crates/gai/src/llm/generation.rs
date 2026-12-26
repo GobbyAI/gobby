@@ -325,6 +325,15 @@ impl TextGenerationService {
         .map_err(|failure| failure.error)
     }
 
+    pub async fn generate_json_checked_with_cancellation(
+        &self,
+        request: TextGenerationRequest,
+        _cancelled: watch::Receiver<bool>,
+        check: impl Fn(&Map<String, Value>) -> Result<(), String>,
+    ) -> Result<Map<String, Value>, GenerationError> {
+        self.generate_json_checked(request, check).await
+    }
+
     /// Return the first valid JSON outcome or a body-free exhaustion classification.
     /// Non-object replies retain only their kind. Malformed replies follow ordinary fallback.
     pub async fn generate_json_outcome(
