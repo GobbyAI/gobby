@@ -22,6 +22,9 @@ const CASES: &str = include_str!(
     "../../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-clones-create-clone.json"
 );
 
+#[path = "clone_defense.rs"]
+mod defense;
+
 async fn create(fixture: &Fixture, arguments: &Value) -> Value {
     let mut result = call_with_session(
         &fixture.context,
