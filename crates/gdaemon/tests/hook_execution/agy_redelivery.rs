@@ -382,37 +382,49 @@ fn a_new_charge_renews_the_budget_prune_age() -> Result<()> {
 }
 
 #[test]
-fn a_turn_start_marker_is_invisible_to_current_envelope_lookup() -> Result<()> {
+fn an_empty_turn_start_keeps_its_delivery_receipt_and_resets_once() -> Result<()> {
     let hub = agy_hub()?;
     let store = receipt_store(&hub)?;
-    let original = envelope(1);
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    assert!(forces(&post_invocation(&hub, &store, 1, 7)?));
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+
+    let original = envelope(2);
     let start = agy(&hub, "PreInvocation", invocation_fields(0)).envelope(&original);
     let response = invoke_delivery(&hub, &store, &start, allow)?;
-    assert!(response.get("_gobby_delivery_receipt").is_none());
+    let receipt = &response["_gobby_delivery_receipt"];
+    assert_eq!(receipt["original_envelope_id"], original);
+    let receipt_id = receipt["receipt_id"]
+        .as_str()
+        .context("turn start receipt")?;
+    let after_start = budget(&mut admin, SESSION)?;
 
-    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
-    let marker = admin
-        .query_opt(
-            "SELECT current_envelope_id, state FROM hook_receipt_effects
-             WHERE session_id = $1::text::uuid AND original_envelope_id = $2",
-            &[&SESSION, &original],
-        )?
-        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)));
+    let rows = admin.query(
+        "SELECT receipt_id::text FROM hook_receipt_effects
+         WHERE session_id = $1::text::uuid AND original_envelope_id = $2",
+        &[&SESSION, &original],
+    )?;
+    assert_eq!(rows.len(), 1, "only the ordinary receipt proves the start");
+    assert_eq!(rows[0].get::<_, String>(0), receipt_id);
     // Same delivery predicates as Python's prepare_hook_receipt lookup.
     let current = admin
         .query_one(
-            "SELECT EXISTS (
-                SELECT receipt_id FROM hook_receipt_effects
-                WHERE current_envelope_id = $1 AND state IN ('prepared', 'acknowledged')
-                ORDER BY created_at ASC LIMIT 1
-             )",
+            "SELECT receipt_id::text FROM hook_receipt_effects
+             WHERE current_envelope_id = $1 AND state IN ('prepared', 'acknowledged')
+             ORDER BY created_at ASC LIMIT 1",
             &[&original],
         )?
-        .get::<_, bool>(0);
+        .get::<_, String>(0);
+    assert_eq!(current, receipt_id);
+
+    assert!(forces(&post_invocation(&hub, &store, 3, 7)?));
+    let after_charge = budget(&mut admin, SESSION)?;
+    let repeated = invoke_delivery(&hub, &store, &start, allow)?;
+    assert_eq!(repeated["_gobby_delivery_receipt"], *receipt);
     assert_eq!(
-        (marker, current),
-        (Some((String::new(), "acknowledged".to_owned())), false),
-        "the durable start marker must never be read as an admitted envelope's receipt",
+        (after_start, after_charge, budget(&mut admin, SESSION)?),
+        (0, 1, 1),
+        "the original start resets the budget exactly once",
     );
     Ok(())
 }
