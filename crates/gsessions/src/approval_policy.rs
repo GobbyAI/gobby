@@ -457,6 +457,15 @@ pub fn resolved_write_targets(
     (is_structured_write(tool_name) && !targets.is_empty()).then_some(targets)
 }
 
+/// A write that a rule let through in plan mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedWrite {
+    /// Where every file of the write lands.
+    pub targets: Vec<PathBuf>,
+    /// The plan write check itself said yes, so the write can be the plan.
+    pub is_plan: bool,
+}
+
 /// The first written path outside the repository (`find_out_of_repo_write_path`,
 /// tool_approvals.py:485). A path that cannot be resolved counts as outside.
 pub fn find_out_of_repo_write_path(

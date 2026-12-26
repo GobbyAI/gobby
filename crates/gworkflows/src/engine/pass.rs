@@ -566,7 +566,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
     fn finish(mut self, gates: Vec<BlockGate>, matched: Vec<Uuid>) -> PassOutcome {
         let context = std::mem::take(&mut self.context);
         self.response.add_context(context, false);
-        self.response.plan_write = self.plan.into_targets().filter(|_| gates.is_empty());
+        self.response.plan_write = self.plan.into_write().filter(|_| gates.is_empty());
         let outcome = if !gates.is_empty() {
             self.response.decision = HookDecision::Block;
             // The lifecycle renders the aggregate from `gates`; each gate keeps its own text here.

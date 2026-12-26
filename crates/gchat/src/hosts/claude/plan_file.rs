@@ -1,9 +1,9 @@
 //! The plan file this chat wrote, for a model that leaves plan mode without the plan's text.
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use gobby_sessions::approval_policy::resolved_write_targets;
+use gobby_sessions::approval_policy::{AdmittedWrite, resolved_write_targets};
 use serde_json::Value;
 
 use super::Chat;
@@ -21,7 +21,7 @@ impl Chat {
         turn: &Turn,
         tool: &str,
         input: &Value,
-        admitted: Option<Vec<PathBuf>>,
+        admitted: Option<AdmittedWrite>,
     ) {
         let mode = turn.callbacks.permission_state(&turn.request_id);
         let (Ok((ChatMode::Plan, _)), "Write" | "Edit") = (mode, tool) else {
@@ -35,7 +35,8 @@ impl Chat {
         let Some([path]) = written.as_deref() else {
             return;
         };
-        if !admitted.contains(path) || path.extension().is_none_or(|suffix| suffix != "md") {
+        if !admitted.targets.contains(path) || path.extension().is_none_or(|suffix| suffix != "md")
+        {
             return;
         }
         // Plan mode also admits writes in temporary directories. No plan is taken from there,

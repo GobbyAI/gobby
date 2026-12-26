@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use gobby_sessions::approval_policy::AdmittedWrite;
+
 use super::{PassError, PassMode, PassScope, Run, is_block};
 use crate::condition::helpers::{self, PLAN_WRITE_CHECK, WRITE_PATHS_WITHIN};
 use crate::condition::value::{Value, py_eq, truthy};
@@ -32,8 +34,12 @@ impl PlanNote {
         self.admitted = Some(targets);
     }
 
-    pub(super) fn into_targets(self) -> Option<Vec<PathBuf>> {
-        self.admitted.filter(|_| !self.spoiled)
+    pub(super) fn into_write(self) -> Option<AdmittedWrite> {
+        let targets = self.admitted.filter(|_| !self.spoiled)?;
+        Some(AdmittedWrite {
+            targets,
+            is_plan: true,
+        })
     }
 }
 

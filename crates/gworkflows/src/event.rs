@@ -1,7 +1,6 @@
 //! Shared, in-memory hook events and responses.
 
-use std::path::PathBuf;
-
+use gobby_sessions::approval_policy::AdmittedWrite;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
@@ -230,7 +229,7 @@ pub struct HookResponse {
     /// The resolved targets of this call that a blocking rule's plan write check let through,
     /// when no rule of the pass failed or blocked. The rule pass alone sets it. It is never
     /// read from an event, a variable or a rule, and never stored or sent out.
-    pub plan_write: Option<Vec<PathBuf>>,
+    pub plan_write: Option<AdmittedWrite>,
 }
 
 impl PartialEq for HookResponse {

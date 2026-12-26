@@ -1,7 +1,8 @@
 //! Dormant lifecycle boundary for the native web-chat runtime.
 
-use std::{future::Future, path::PathBuf, pin::Pin, time::Instant};
+use std::{future::Future, pin::Pin, time::Instant};
 
+use gobby_sessions::approval_policy::AdmittedWrite;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -65,7 +66,7 @@ pub struct LifecyclePass {
     pub prompt_delivery: Option<PromptDelivery>,
     /// The resolved targets a blocking rule's plan write check let through for this call. Only
     /// the rule engine sets it: no payload, tool input, variable or reply field reaches it.
-    pub plan_write: Option<Vec<PathBuf>>,
+    pub plan_write: Option<AdmittedWrite>,
 }
 
 /// Owned by one prompt attempt. Dropping it discards the reservation on a context reset.

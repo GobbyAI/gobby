@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use gobby_core::project_metadata::MetadataRefusal;
 use gobby_sessions::approval_policy::{
-    canonicalize_shell_tool_name, find_out_of_repo_write_path, has_readable_write_targets,
-    is_gcode_shell_command, is_structured_write, is_write_mcp_call, load_project_approval_rules,
-    matches_bash_write_pattern, resolved_write_targets,
+    AdmittedWrite, canonicalize_shell_tool_name, find_out_of_repo_write_path,
+    has_readable_write_targets, is_gcode_shell_command, is_structured_write, is_write_mcp_call,
+    load_project_approval_rules, matches_bash_write_pattern, resolved_write_targets,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
@@ -147,8 +147,8 @@ enum PlanWrite {
     Refused,
     /// No rule judged the write, so a person decides about this call.
     Ask,
-    /// A rule let the write through to these resolved files.
-    Admitted(Vec<PathBuf>),
+    /// A rule let the write through.
+    Admitted(AdmittedWrite),
 }
 
 /// `None` when no hook judges the call.
@@ -451,8 +451,8 @@ impl TurnHooks {
             .map(|(mode, unsettled)| if unsettled { ChatMode::Plan } else { mode })
     }
 
-    /// The resolved files a rule let the write `id` through to in plan mode.
-    pub(crate) fn admitted_write(&self, id: &str) -> Option<Vec<PathBuf>> {
+    /// What a rule let through for the write `id` in plan mode.
+    pub(crate) fn admitted_write(&self, id: &str) -> Option<AdmittedWrite> {
         let answers = locked(&self.turn.answers);
         answers
             .iter()
@@ -460,7 +460,7 @@ impl TurnHooks {
             .filter(|stored| stored.id == id)
             .find_map(|stored| match stored.cell.get() {
                 Some(Ok(Some(answer))) => match &answer.plan_write {
-                    PlanWrite::Admitted(targets) => Some(targets.clone()),
+                    PlanWrite::Admitted(write) => Some(write.clone()),
                     _ => None,
                 },
                 _ => None,
@@ -659,9 +659,9 @@ impl TurnHooks {
         let root = policy.project_root.as_deref();
         // The rules may have seen another input, so the one that runs is compared.
         let admitted = match (plan_write, root) {
-            (PlanWrite::Admitted(targets), Some(root)) if planning => {
+            (PlanWrite::Admitted(write), Some(root)) if planning => {
                 resolved_write_targets(name, fields, root)
-                    .is_some_and(|own| own.iter().all(|target| targets.contains(target)))
+                    .is_some_and(|own| own.iter().all(|target| write.targets.contains(target)))
             }
             _ => false,
         };

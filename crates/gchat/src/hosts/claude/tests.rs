@@ -12,6 +12,7 @@ use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::approval_policy::AdmittedWrite;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -222,6 +223,8 @@ struct State {
     /// Files below the root whose write the plan write rule admits. It blocks every other
     /// write. `None` stands for a pass without that rule.
     admitted: Option<Vec<&'static str>>,
+    /// Files below the root that the same rule admits as workspace files, not as plans.
+    workspace: Vec<&'static str>,
     /// The pinned policy, when it is enabled.
     sandbox: Option<Value>,
     sandbox_prepare: Option<SandboxPrepare>,
@@ -461,8 +464,13 @@ impl LifecyclePort for Fake {
                 .get("tool_input")
                 .and_then(|input| input["file_path"].as_str());
             if let (Some(path), Some(admitted)) = (written, admitted) {
-                let named = admitted.iter().find(|name| Path::new(path).ends_with(name));
-                let Some(name) = named else {
+                let workspace = self.state().workspace.clone();
+                let named = |names: &[&'static str]| {
+                    let mut names = names.iter().copied();
+                    names.find(|name| Path::new(path).ends_with(name))
+                };
+                let plan = named(&admitted);
+                let Some(name) = plan.or_else(|| named(&workspace)) else {
                     return LifecyclePass {
                         decision: LifecycleDecision::Response(Map::from_iter([
                             ("decision".into(), "block".into()),
@@ -472,7 +480,10 @@ impl LifecyclePort for Fake {
                         plan_write: None,
                     };
                 };
-                plan_write = Some(vec![self.root.canonicalize().unwrap().join(name)]);
+                plan_write = Some(AdmittedWrite {
+                    targets: vec![self.root.canonicalize().unwrap().join(name)],
+                    is_plan: plan.is_some(),
+                });
             }
             let (context, judgement, hold) = {
                 let mut state = self.state();
@@ -639,6 +650,7 @@ impl Rig {
                 hold_transcript: false,
                 judgement: None,
                 admitted: None,
+                workspace: Vec::new(),
                 sandbox: None,
                 sandbox_prepare: None,
                 settings: None,

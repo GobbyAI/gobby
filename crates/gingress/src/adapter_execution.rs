@@ -5,7 +5,6 @@
 //! the adapter deadline and late finalization, so a binding never reports a timeout.
 
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,6 +12,7 @@ use gobby_core::admission::{AgentClaims, VerifiedSocketPeer};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_credential::SessionCredential;
+use gobby_sessions::approval_policy::AdmittedWrite;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use serde_json::{Map, Value};
@@ -264,7 +264,7 @@ pub struct LifecycleRun {
     pub staged: Option<StagedEffects>,
     /// The rule pass's `HookResponse::plan_write`. It stays apart from the answer, so nothing
     /// stores it or sends it out.
-    pub plan_write: Option<Vec<PathBuf>>,
+    pub plan_write: Option<AdmittedWrite>,
 }
 
 /// Runs one admitted delivery through its CLI adapter and returns its outcome.

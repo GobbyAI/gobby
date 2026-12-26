@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_sessions::approval_policy::AdmittedWrite;
 use gobby_workflows::condition::helpers::paths::{PathHost, PlanConversation};
 use gobby_workflows::condition::helpers::read_path_patterns::HostEnvironment;
 use gobby_workflows::definitions::StoredRule;
@@ -723,19 +724,60 @@ async fn an_admitted_plan_write_is_noted_with_its_resolved_target() {
     let project_plan = format!("{CHECKOUT}/.gobby/plans/a.md");
     let provider_plan = format!("{USER_HOME}/.claude/plans/a.md");
     let workspace = format!("{WORKSPACE}/a.txt");
-    for (written, target) in [
-        (project_plan.as_str(), project_plan.as_str()),
-        (".gobby/plans/a.md", &project_plan),
-        ("~/.claude/plans/a.md", &provider_plan),
-        // The whole condition counts, so a write its other part admits is noted too.
-        (&workspace, &workspace),
+    for (written, target, is_plan) in [
+        (project_plan.as_str(), project_plan.as_str(), true),
+        (".gobby/plans/a.md", &project_plan, true),
+        ("~/.claude/plans/a.md", &provider_plan, true),
+        // The whole condition counts, so a write its other part admits is noted too. It is no
+        // plan.
+        (&workspace, &workspace, false),
     ] {
         let response = plan_delivery(vec![plan_writes(PLAN_CHECK)], written, true).await;
         assert_eq!(response.decision, HookDecision::Allow, "{written}");
         assert_eq!(
             response.plan_write,
-            Some(vec![PathBuf::from(target)]),
+            Some(AdmittedWrite {
+                targets: vec![PathBuf::from(target)],
+                is_plan,
+            }),
             "{written}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_write_is_a_plan_only_when_every_check_that_ran_said_yes() {
+    let block = json!({"type": "block", "reason": "Fixture refusal"});
+    let narrow = "plan_write_paths_allowed(tool_input, source, \
+                  plan_files={'claude': ['~/.claude/own/*.md']})";
+    let within = format!("write_paths_within(event.data, tool_input, ['{USER_HOME}/.claude'])");
+    let blocks = |id: u128, check: &str| {
+        let when = format!("not {check} and not {within}");
+        other(id, &when, block.clone())
+    };
+    let yes = || blocks(931, PLAN_CHECK);
+    let no = || blocks(932, narrow);
+    for (case, rules, is_plan) in [
+        ("yes alone", vec![yes()], true),
+        ("no alone", vec![no()], false),
+        ("yes, then no", vec![yes(), no()], false),
+        ("no, then yes", vec![no(), yes()], false),
+        (
+            "both answers in one rule",
+            vec![denial(&format!("not {narrow} and not {PLAN_CHECK}"))],
+            false,
+        ),
+    ] {
+        let written = format!("{USER_HOME}/.claude/plans/a.md");
+        let response = plan_delivery(rules, &written, true).await;
+        assert_eq!(response.decision, HookDecision::Allow, "{case}");
+        assert_eq!(
+            response.plan_write,
+            Some(AdmittedWrite {
+                targets: vec![PathBuf::from(written)],
+                is_plan,
+            }),
+            "{case}"
         );
     }
 }

@@ -36,6 +36,7 @@ use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::approval_policy::AdmittedWrite;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
@@ -86,7 +87,7 @@ struct Port {
     /// Answers in order, per event. An event with none left gets no decision.
     answers: Mutex<Vec<(LifecycleEvent, LifecycleDecision)>>,
     /// What the rule engine let through in the next BeforeTool evaluation.
-    plan_write: Mutex<Option<Vec<PathBuf>>>,
+    plan_write: Mutex<Option<AdmittedWrite>>,
     hold: Mutex<Option<(LifecycleEvent, Arc<Hold>)>>,
     reserve: AtomicBool,
     /// One entry per acknowledgement call.
@@ -114,10 +115,14 @@ impl Port {
         self.respond(LifecycleEvent::BeforeTool, response);
     }
 
-    /// The next BeforeTool pass answers `response`, and its plan write check admits `targets`.
+    /// The next BeforeTool pass answers `response`, and a rule admits `targets`. They are no
+    /// plan, because the gate runs every admitted write alike.
     fn admit(&self, response: Value, targets: &[PathBuf]) {
         self.before_tool(response);
-        *self.plan_write.lock().expect("plan write") = Some(targets.to_vec());
+        *self.plan_write.lock().expect("plan write") = Some(AdmittedWrite {
+            targets: targets.to_vec(),
+            is_plan: false,
+        });
     }
 
     fn hold(&self, event: LifecycleEvent) -> Arc<Hold> {

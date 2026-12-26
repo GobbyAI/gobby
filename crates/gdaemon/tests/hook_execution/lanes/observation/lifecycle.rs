@@ -7,7 +7,6 @@
 //! door where the row is about the pass's own answer. Acknowledgement rows seed the hub's
 //! `session_variables` and `inter_session_messages` rows and read them back.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +25,7 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
     UnboundAdapterExecution,
 };
+use gobby_sessions::approval_policy::AdmittedWrite;
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::HookResponse;
@@ -658,9 +658,16 @@ fn the_door_admits_the_trusted_lifecycle_identity_over_payload_fields() -> Resul
 
 const PLAN_FILE: &str = "/fixture/project/.gobby/plans/a.md";
 
+fn plan_write() -> AdmittedWrite {
+    AdmittedWrite {
+        targets: vec![PLAN_FILE.into()],
+        is_plan: true,
+    }
+}
+
 fn admitting() -> Result<DriverOutcome, DriverError> {
     Ok(decided(HookResponse {
-        plan_write: Some(vec![PLAN_FILE.into()]),
+        plan_write: Some(plan_write()),
         ..HookResponse::default()
     }))
 }
@@ -671,10 +678,7 @@ fn admitting() -> Result<DriverOutcome, DriverError> {
 fn a_tool_call_carries_the_chats_mode_in_and_the_plan_write_note_out() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
-    for (reply, noted) in [
-        (admitting as fn() -> _, Some(vec![PathBuf::from(PLAN_FILE)])),
-        (allow, None),
-    ] {
+    for (reply, noted) in [(admitting as fn() -> _, Some(plan_write())), (allow, None)] {
         let pass = Recorder::new(reply);
         let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
         let mut session = chat_session("claude")?;

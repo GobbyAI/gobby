@@ -789,6 +789,47 @@ async fn only_a_plan_file_the_chat_wrote_itself_is_read() {
     assert!(shown.is_empty(), "{shown:?}");
 }
 
+/// The rules let a workspace write through like a plan write. It is no plan.
+#[tokio::test]
+async fn a_workspace_file_is_never_shown_as_the_plan() {
+    for (case, body, expected) in [
+        (
+            "notes after the plan",
+            "wrote(PLAN, 'the plan')\nwrote(NOTES, 'notes')\n",
+            Some("the plan"),
+        ),
+        ("notes alone", "wrote(NOTES, 'notes')\n", None),
+        (
+            "the plan after notes",
+            "wrote(NOTES, 'notes')\nwrote(PLAN, 'the plan')\n",
+            Some("the plan"),
+        ),
+    ] {
+        let rig = one_turn(
+            ChatMode::Plan,
+            &format!("{WROTE}NOTES = inside('notes.md')\n{body}call('ExitPlanMode', {{}}, 'p1')"),
+        );
+        {
+            let mut state = rig.fake.state();
+            state.admitted = Some(vec![PLAN_FILE]);
+            state.workspace = vec!["notes.md"];
+        }
+        let shown = || {
+            let mut frames = rig.frames();
+            frames.retain(|frame| frame["type"] == "plan_pending_approval");
+            let plans = frames.iter().map(|frame| frame["plan_content"].clone());
+            plans.collect::<Vec<Value>>()
+        };
+        rig.send("chat_message", "first").await;
+        assert!(
+            eventually(|| !shown().is_empty() || rig.answers("permission").len() == 1).await,
+            "{case}"
+        );
+        let expected: Vec<Value> = expected.map(Value::from).into_iter().collect();
+        assert_eq!(shown(), expected, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_plan_file_changed_while_the_user_decides_is_shown_again() {
     let rig = one_turn(
