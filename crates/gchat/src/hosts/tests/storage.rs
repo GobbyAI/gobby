@@ -496,6 +496,6 @@ async fn runtime_stop_settles_while_the_storage_refusal_send_is_blocked() -> Res
     tokio::time::timeout(WAIT, rig.send("stop_chat", TURN))
         .await
         .context("stop did not settle while the storage refusal send was blocked")?;
-    assert!(!rig.runtime.active_target_matches(&target()));
+    assert!(!rig.runtime.state().active_turns.contains_key(ID));
     assert_empty_history(&pool).await
 }

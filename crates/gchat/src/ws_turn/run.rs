@@ -83,9 +83,13 @@ pub(super) async fn run_turn(
         match storage.user(&request).await {
             WriteResult::Written => {}
             WriteResult::Refused => {
-                return Some(
-                    error(sender, &request.request_id, "Chat target is unavailable").await,
-                );
+                return control
+                    .while_running(error(
+                        sender,
+                        &request.request_id,
+                        "Chat target is unavailable",
+                    ))
+                    .await;
             }
             WriteResult::Failed => {
                 let _ = control.while_running(send(sender, json!({
@@ -99,7 +103,13 @@ pub(super) async fn run_turn(
             return None;
         }
         if storage.status(true).await == WriteResult::Refused {
-            return Some(error(sender, &request.request_id, "Chat target is unavailable").await);
+            return control
+                .while_running(error(
+                    sender,
+                    &request.request_id,
+                    "Chat target is unavailable",
+                ))
+                .await;
         }
     }
 
