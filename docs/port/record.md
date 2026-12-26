@@ -10837,3 +10837,9 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 <!-- gport:kept found:POST-CLEAN -->
 <!-- gport:end found:POST-CLEAN -->
+
+### #27388 Keyed requests during startup recovery
+
+- **Found Work** `crates/gdaemon/src/state_services.rs` publishes the existing fenced active pool for hook barrier classification after service startup, and clears the binding before service teardown. `crates/gdaemon/src/native_pools.rs` shares the existing two-second database wait bound with front-door authentication.
+- A latched Notification waited for a session row while barrier classification waited for an agent run row. Both operations used the serve pool. Classification now uses the lease-scoped active pool and the Notification drain keeps its serve connection. A fresh key lookup can reach the existing admission gate while both recovery operations are waiting.
+- If the serve pool is occupied anyway, the key lookup returns the existing typed unavailable response within the CLI deadline. Key usage bookkeeping runs separately with the captured write fence. Shutdown after admission opens still has the protected-runs wait in `crates/gdaemon/src/admin_lifecycle/bindings.rs` and the handoff guard in `crates/gdaemon/src/admin_lifecycle/handlers.rs`.

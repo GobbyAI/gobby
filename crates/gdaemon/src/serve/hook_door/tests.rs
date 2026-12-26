@@ -57,7 +57,7 @@ async fn inbox_registration_fixture(
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: Some(pool),
+        serve_pool: Some(Arc::clone(&pool)),
         config,
         home,
         degraded: Default::default(),
@@ -66,6 +66,9 @@ async fn inbox_registration_fixture(
         extensions,
     };
     parts.extensions.insert(registry.clone());
+    let recovery_pool = crate::hook_inbox_drain::HookRecoveryPool::default();
+    recovery_pool.publish(Some(pool));
+    parts.extensions.insert(recovery_pool);
     let mut lane_drain = None;
     let served = bind_drain_consumers(&ctx, &mut parts, door, |_, _, drain| {
         lane_drain = drain;

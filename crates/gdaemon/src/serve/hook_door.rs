@@ -185,7 +185,11 @@ fn bind_drain_consumers(
                         tracing::warn!(target: TARGET, ?error, "native inbox recovery registration refused")
                     }
                 }
-                if let Err(error) = drain.register_classification(&registry) {
+                let pool = parts
+                    .extensions
+                    .get::<crate::hook_inbox_drain::HookRecoveryPool>()
+                    .unwrap_or_default();
+                if let Err(error) = HubInboxDrain::register_classification(&registry, pool) {
                     tracing::warn!(target: TARGET, ?error, "native hook barrier classification registration refused");
                 }
             }

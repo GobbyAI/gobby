@@ -400,6 +400,7 @@ where
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
+            extensions.insert(crate::hook_inbox_drain::HookRecoveryPool::default());
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
         let delivery = recovery.as_ref().map(|(_, progress)| {
