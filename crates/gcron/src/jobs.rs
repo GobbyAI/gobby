@@ -8,6 +8,7 @@ use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 use uuid::Uuid;
@@ -17,7 +18,7 @@ use crate::output_files::OutputFiles;
 use crate::schedule::{ScheduleType, compute_next_run, valid_cron_expression};
 use crate::write::write;
 
-use self::deletion::{delete_locked_jobs, delete_selected_jobs};
+use self::deletion::{Selection, delete_jobs};
 
 const MIN_INTERVAL_SECONDS: i64 = 60;
 const DEFAULT_LIMIT: u32 = 50;
@@ -254,17 +255,9 @@ impl Jobs {
         id: Uuid,
         files: Option<&OutputFiles>,
     ) -> Result<bool, DomainError> {
-        delete_locked_jobs(db, files, async |tx| {
-            let Some(job) = lock_job(tx, Some(project_id), id).await? else {
-                return Ok(Vec::new());
-            };
-            if job.is_system {
-                return Err(forbidden("System-managed cron jobs cannot be deleted"));
-            }
-            Ok(vec![id])
-        })
-        .await
-        .map(|deleted| deleted != 0)
+        delete_jobs(db, Selection::Job { project_id, id }, files, None)
+            .await
+            .map(|deleted| deleted != 0)
     }
 
     pub async fn park(db: &Pool, id: Uuid, now: DateTime<Utc>) -> Result<CronJob, DomainError> {
@@ -347,13 +340,17 @@ impl Jobs {
     pub async fn delete_removed_automation_jobs(
         db: &Pool,
         files: Option<&OutputFiles>,
+        stop: Option<&watch::Sender<bool>>,
     ) -> Result<u64, DomainError> {
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE is_system = TRUE AND name = ANY($1::text[])
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE is_system = TRUE AND name = ANY($1::text[])
                     AND name <> 'synthesis-reports' FOR UPDATE",
-            &[&REMOVED_NAMES],
+                &[&REMOVED_NAMES],
+            ),
             files,
+            stop,
         )
         .await
     }
@@ -384,11 +381,14 @@ impl Jobs {
         ids: &[Uuid],
         files: Option<&OutputFiles>,
     ) -> Result<u64, DomainError> {
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE project_id = $1 AND id = ANY($2::uuid[]) FOR UPDATE",
-            &[&project_id, &ids],
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE project_id = $1 AND id = ANY($2::uuid[]) FOR UPDATE",
+                &[&project_id, &ids],
+            ),
             files,
+            None,
         )
         .await
     }
@@ -402,12 +402,16 @@ impl Jobs {
         if prefix.is_empty() {
             return Err(validation("Cron job prefix must not be empty"));
         }
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE project_id = $1 AND is_system = TRUE AND starts_with(name, $2) FOR UPDATE",
-            &[&project_id, &prefix],
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE project_id = $1 AND is_system = TRUE AND starts_with(name, $2) FOR UPDATE",
+                &[&project_id, &prefix],
+            ),
             files,
-        ).await
+            None,
+        )
+        .await
     }
 }
 

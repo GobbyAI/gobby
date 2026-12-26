@@ -229,8 +229,12 @@ impl Scheduler {
         }
         self.authority(db)?
             .scope(async {
-                let removed =
-                    Jobs::delete_removed_automation_jobs(db, self.output_files.as_ref()).await;
+                let removed = Jobs::delete_removed_automation_jobs(
+                    db,
+                    self.output_files.as_ref(),
+                    Some(&self.lease.stop),
+                )
+                .await;
                 let removal_waits = match removed {
                     Ok(_) => false,
                     Err(error) if is_write_timeout(&error) => {

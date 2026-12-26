@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 const TOKEN: &str = "cron-job-fence";
 const ADMISSION: &str = "SELECT pg_advisory_xact_lock(hashtext('cron_run_admission'))";
+const RUN_OF_THE_SECOND_PAGE: &str = "SELECT 1 FROM cron_runs WHERE id =
+    (SELECT id FROM cron_runs ORDER BY created_at, id OFFSET 700 LIMIT 1) FOR UPDATE";
 /// The 2 s a write has, and plenty for a loaded machine: the held locks never end by themselves.
 const WITHIN: Duration = Duration::from_secs(10);
 /// How long one takeover attempt waits.
@@ -196,8 +198,7 @@ async fn a_takeover_waits_no_longer_than_the_write() -> Result<()> {
     taken
 }
 
-/// Not a check but a measurement: a job and its runs must go in one write, so this is the size
-/// at which a deletion no longer fits the limit.
+/// Not a check but a measurement: how long the pages of a long history take together.
 #[tokio::test]
 #[ignore = "measures the deletion of a job with 50,000 runs"]
 async fn deleting_a_job_with_a_long_history() -> Result<()> {
@@ -208,10 +209,7 @@ async fn deleting_a_job_with_a_long_history() -> Result<()> {
         .query_one("SELECT id FROM cron_jobs WHERE name = 'history'", &[])
         .await?
         .get(0);
-    let root = tempfile::tempdir()?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
-    let files = OutputFiles::hold(root.path())?;
+    let (_root, files) = output_files()?;
     let started = Instant::now();
     let deleted = Jobs::delete(&db.pool, db.project, job, Some(&files)).await;
     println!("50,000 runs: {deleted:?} after {:?}", started.elapsed());
@@ -246,8 +244,26 @@ async fn a_held_removed_job_does_not_stop_the_tick() -> Result<()> {
 
 /// `total` finished runs of one job, the first the oldest, and a log of each delete's size.
 async fn history(db: &TestDb, owner: AdmissionOwner, total: i32) -> Result<()> {
-    let now = fixed_now();
-    let job = job(db, "history", false, now + TimeDelta::days(1)).await?;
+    let job = job(db, "history", false, fixed_now() + TimeDelta::days(1)).await?;
+    runs(db, owner, job, total).await?;
+    log_deletes(db).await
+}
+
+/// Two jobs of 600 finished runs each: pages of 500, 500 and 200 runs.
+async fn long_jobs(db: &TestDb, owner: AdmissionOwner) -> Result<[Uuid; 2]> {
+    let later = fixed_now() + TimeDelta::days(1);
+    let jobs = [
+        job(db, "long-1", false, later).await?,
+        job(db, "long-2", false, later).await?,
+    ];
+    for job in jobs {
+        runs(db, owner, job, 600).await?;
+    }
+    log_deletes(db).await?;
+    Ok(jobs)
+}
+
+async fn runs(db: &TestDb, owner: AdmissionOwner, job: Uuid, total: i32) -> Result<()> {
     db.client
         .execute(
             "INSERT INTO cron_runs
@@ -259,11 +275,15 @@ async fn history(db: &TestDb, owner: AdmissionOwner, total: i32) -> Result<()> {
                 &job,
                 &owner.machine_id,
                 &owner.scheduler_owner.to_string(),
-                &(now - TimeDelta::days(30)),
+                &(fixed_now() - TimeDelta::days(30)),
                 &total,
             ],
         )
         .await?;
+    Ok(())
+}
+
+async fn log_deletes(db: &TestDb) -> Result<()> {
     db.client
         .batch_execute(
             "CREATE TABLE deletes (n BIGSERIAL, size BIGINT);
@@ -291,36 +311,47 @@ async fn deletes(db: &TestDb) -> Result<Vec<i64>> {
 
 #[tokio::test]
 async fn cleanup_deletes_expired_runs_in_pages() -> Result<()> {
-    for with_files in [false, true] {
-        let (db, owner) = open().await?;
-        history(&db, owner, 1_200).await?;
-        let root = tempfile::tempdir()?;
-        let mut scheduler = Scheduler::new(owner.machine_id, owner.scheduler_owner);
-        if with_files {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
-            scheduler.set_output_files(OutputFiles::hold(root.path())?);
-            // A receipt of the first page that cannot be read holds back no later page.
-            let oldest: Uuid = db
-                .client
-                .query_one("SELECT id FROM cron_runs ORDER BY created_at LIMIT 1", &[])
-                .await?
-                .get(0);
-            let directory = root.path().join("cron").join(oldest.to_string());
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&directory)?;
-            std::fs::write(directory.join("output.identity"), "not a receipt")?;
-        }
-        let now = fixed_now();
-        scheduler.reconcile(&db.pool, now).await?;
-        scheduler
-            .cleanup(&db.pool, &SchedulerConfig::default(), 7, now)
-            .await?;
-        assert_eq!(deletes(&db).await?, [500, 500, 200], "files: {with_files}");
-        assert_eq!(count(&db, "cron_runs").await?, 0);
+    let (db, owner) = open().await?;
+    history(&db, owner, 1_200).await?;
+    cleans_up_in_pages(&db, owner, None).await
+}
+
+#[tokio::test]
+async fn an_unreadable_receipt_holds_back_no_later_page() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let (db, owner) = open().await?;
+    history(&db, owner, 1_200).await?;
+    let (root, files) = output_files()?;
+    let oldest: Uuid = db
+        .client
+        .query_one("SELECT id FROM cron_runs ORDER BY created_at LIMIT 1", &[])
+        .await?
+        .get(0);
+    let directory = root.path().join("cron").join(oldest.to_string());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    std::fs::write(directory.join("output.identity"), "not a receipt")?;
+    cleans_up_in_pages(&db, owner, Some(files)).await
+}
+
+async fn cleans_up_in_pages(
+    db: &TestDb,
+    owner: AdmissionOwner,
+    files: Option<OutputFiles>,
+) -> Result<()> {
+    let mut scheduler = Scheduler::new(owner.machine_id, owner.scheduler_owner);
+    if let Some(files) = files {
+        scheduler.set_output_files(files);
     }
+    let now = fixed_now();
+    scheduler.reconcile(&db.pool, now).await?;
+    scheduler
+        .cleanup(&db.pool, &SchedulerConfig::default(), 7, now)
+        .await?;
+    assert_eq!(deletes(db).await?, [500, 500, 200]);
+    assert_eq!(count(db, "cron_runs").await?, 0);
     Ok(())
 }
 
@@ -331,28 +362,249 @@ async fn a_lease_lost_between_pages_ends_the_cleanup() -> Result<()> {
     let mut scheduler = Scheduler::new(owner.machine_id, owner.scheduler_owner);
     let now = fixed_now();
     scheduler.reconcile(&db.pool, now).await?;
-    db.client
-        .batch_execute(&format!(
-            "CREATE FUNCTION rotate_epoch() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
-             BEGIN
-                 UPDATE deployment_runtime SET fencing_epoch = 2
-                  WHERE deployment_token = '{TOKEN}';
-                 RETURN NULL;
-             END $$;
-             CREATE TRIGGER rotate_epoch AFTER INSERT ON deletes
-                 FOR EACH STATEMENT EXECUTE FUNCTION rotate_epoch();"
-        ))
-        .await?;
+    lose_the_lease_with_a_page(&db).await?;
     let ended = scheduler
         .cleanup(&db.pool, &SchedulerConfig::default(), 7, now)
         .await;
     assert_eq!(count(&db, "cron_runs").await?, 700);
-    let error = ended.expect_err("the second page has no lease");
+    lost_lease(ended)
+}
+
+/// Runs `sql` in the same transaction as every deleted page.
+async fn with_each_page(db: &TestDb, sql: &str) -> Result<()> {
+    db.client
+        .batch_execute(&format!(
+            "CREATE FUNCTION with_page() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+             BEGIN
+                 {sql};
+                 RETURN NULL;
+             END $$;
+             CREATE TRIGGER with_page AFTER INSERT ON deletes
+                 FOR EACH STATEMENT EXECUTE FUNCTION with_page();"
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn lose_the_lease_with_a_page(db: &TestDb) -> Result<()> {
+    let rotate = format!(
+        "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = '{TOKEN}'"
+    );
+    with_each_page(db, &rotate).await
+}
+
+fn lost_lease<T>(ended: Result<T, DomainError>) -> Result<()> {
+    let error = ended.err().context("the second page has no lease")?;
     assert_eq!(
         error.detail().context("refusal detail")?["code"],
         "stale_epoch"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn jobs_with_long_histories_are_deleted_in_pages() -> Result<()> {
+    let (db, owner) = open().await?;
+    let jobs = long_jobs(&db, owner).await?;
+
+    let deleted = Jobs::delete_project_jobs(&db.pool, db.project, &jobs, None).await?;
+    assert_eq!(deleted, 2);
+    assert_eq!(deletes(&db).await?, [500, 500, 200]);
+    assert_eq!(count(&db, "cron_jobs").await?, 0);
+    assert_eq!(count(&db, "cron_runs").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_deletion_keeps_the_history() -> Result<()> {
+    let (db, owner) = open().await?;
+    let later = fixed_now() + TimeDelta::days(1);
+    let system = job(&db, "system", true, later).await?;
+    runs(&db, owner, system, 600).await?;
+
+    let refused = Jobs::delete(&db.pool, db.project, system, None).await;
+    let error = refused.err().context("a system job was deleted")?;
+    assert_eq!(error.class(), DomainErrorClass::Forbidden);
+    assert_eq!(count(&db, "cron_runs").await?, 600);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deletion_that_times_out_keeps_every_job_and_a_repeat_finishes() -> Result<()> {
+    let (db, owner) = open().await?;
+    let jobs = long_jobs(&db, owner).await?;
+    let holder = hold(&db, RUN_OF_THE_SECOND_PAGE).await?;
+
+    gives_up(Jobs::delete_project_jobs(&db.pool, db.project, &jobs, None)).await?;
+    assert_eq!(count(&db, "cron_jobs").await?, 2);
+    assert_eq!(count(&db, "cron_runs").await?, 700);
+
+    holder.batch_execute("ROLLBACK").await?;
+    let deleted = Jobs::delete_project_jobs(&db.pool, db.project, &jobs, None).await?;
+    assert_eq!(deleted, 2);
+    assert_eq!(count(&db, "cron_runs").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lease_lost_between_pages_ends_the_deletion() -> Result<()> {
+    let (db, owner) = open().await?;
+    let jobs = long_jobs(&db, owner).await?;
+    lose_the_lease_with_a_page(&db).await?;
+
+    let ended = Jobs::delete_project_jobs(&db.pool, db.project, &jobs, None).await;
+    assert_eq!(count(&db, "cron_jobs").await?, 2);
+    assert_eq!(count(&db, "cron_runs").await?, 700);
+    lost_lease(ended)
+}
+
+/// The job becomes a system job and starts a run while its history is deleted.
+#[tokio::test]
+async fn the_last_write_decides_about_the_job_and_its_open_runs() -> Result<()> {
+    let (db, owner) = open().await?;
+    let now = fixed_now();
+    let changed = job(&db, "changed", false, now + TimeDelta::days(1)).await?;
+    runs(&db, owner, changed, 600).await?;
+    db.client
+        .execute(
+            "UPDATE cron_runs SET status = 'dispatched'
+              WHERE id = (SELECT id FROM cron_runs ORDER BY created_at LIMIT 1)",
+            &[],
+        )
+        .await?;
+    log_deletes(&db).await?;
+    let change = format!(
+        "UPDATE cron_jobs SET is_system = TRUE WHERE id = '{changed}';
+         INSERT INTO cron_runs
+           (id, cron_job_id, machine_id, status, scheduler_owner, triggered_at, created_at)
+         VALUES (gen_random_uuid(), '{changed}', '{}', 'pending', '{}', '{now}', '{now}')
+         ON CONFLICT DO NOTHING",
+        owner.machine_id, owner.scheduler_owner
+    );
+    with_each_page(&db, &change).await?;
+
+    // Pages that took the open run too would never end: each of them starts a new one.
+    let refused = timeout(
+        WITHIN * 2,
+        Jobs::delete(&db.pool, db.project, changed, None),
+    )
+    .await
+    .context("the pages delete open runs")?;
+    let error = refused.err().context("a system job was deleted")?;
+    assert_eq!(error.class(), DomainErrorClass::Forbidden);
+    assert_eq!(deletes(&db).await?, [500, 99]);
+    assert_eq!(count(&db, "cron_jobs").await?, 1);
+    let open: Vec<String> = db
+        .client
+        .query("SELECT status FROM cron_runs ORDER BY status", &[])
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(open, ["dispatched", "pending"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_between_pages_keeps_a_removed_job() -> Result<()> {
+    let (db, owner) = open().await?;
+    let now = fixed_now();
+    let mut scheduler = Scheduler::new(owner.machine_id, owner.scheduler_owner);
+    scheduler.reconcile(&db.pool, now).await?;
+    let removed = job(&db, "gobby:dispatcher", true, now).await?;
+    runs(&db, owner, removed, 1_200).await?;
+    let stop = scheduler.stop_signal();
+    let holder = hold(&db, RUN_OF_THE_SECOND_PAGE).await?;
+    let config = SchedulerConfig::default();
+    let stopping = async {
+        blocked(&db).await?;
+        stop.request();
+        holder.batch_execute("ROLLBACK").await?;
+        anyhow::Ok(())
+    };
+    // Whether the rest of a stopped tick is refused is not this test's matter.
+    let (_, stopped) = tokio::join!(scheduler.tick(&db.pool, &config, now), stopping);
+    stopped?;
+    assert_eq!(count(&db, "cron_jobs").await?, 1);
+    assert_eq!(count(&db, "cron_runs").await?, 200);
+    Ok(())
+}
+
+/// Recovery's report is stored when the check for orphaned output times out. The report still
+/// comes back, the scheduler opens and the next cleanup removes the orphan.
+#[tokio::test]
+async fn a_late_orphan_check_does_not_lose_the_recovery_report() -> Result<()> {
+    let (db, owner) = open().await?;
+    let now = fixed_now();
+    let interrupted = job(&db, "interrupted", false, now + TimeDelta::days(1)).await?;
+    runs(&db, owner, interrupted, 1).await?;
+    db.client
+        .execute("UPDATE cron_runs SET status = 'running'", &[])
+        .await?;
+    let (root, files) = output_files()?;
+    let orphan = files.capture(Uuid::new_v4(), &b"orphan"[..])?;
+    let orphan = root.path().join(orphan.facts.reference);
+    let mut scheduler = Scheduler::new(owner.machine_id, owner.scheduler_owner);
+    scheduler.set_output_files(files);
+
+    // The table lock queues behind recovery's write, which waits for the job, so it is granted
+    // once that write has committed and holds up only the check.
+    let holder = hold(&db, &job_row(interrupted)).await?;
+    let table = db.connect().await?;
+    let locking = async {
+        blocked(&db).await?;
+        table.batch_execute("BEGIN; LOCK TABLE cron_runs").await?;
+        anyhow::Ok(())
+    };
+    let releasing = async {
+        table_lock_queued(&db).await?;
+        holder.batch_execute("ROLLBACK").await?;
+        anyhow::Ok(())
+    };
+    let (report, locked, released) =
+        tokio::join!(scheduler.reconcile(&db.pool, now), locking, releasing);
+    locked?;
+    released?;
+    assert_eq!(report?.interrupted, 1);
+    assert!(orphan.exists(), "the check did not time out");
+    scheduler.require_reconciled()?;
+
+    table.batch_execute("ROLLBACK").await?;
+    let config = SchedulerConfig::default();
+    scheduler.cleanup(&db.pool, &config, 90, now).await?;
+    assert!(!orphan.exists());
+    Ok(())
+}
+
+async fn table_lock_queued(db: &TestDb) -> Result<()> {
+    timeout(WITHIN, async {
+        loop {
+            let queued: bool = db
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                      WHERE relation = 'cron_runs'::regclass
+                        AND mode = 'AccessExclusiveLock' AND NOT granted)",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if queued {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the table lock is not queued")?
+}
+
+fn output_files() -> Result<(tempfile::TempDir, OutputFiles)> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+    let files = OutputFiles::hold(root.path())?;
+    Ok((root, files))
 }
 
 #[tokio::test]
@@ -363,12 +615,7 @@ async fn a_stop_between_pages_ends_the_cleanup() -> Result<()> {
     let now = fixed_now();
     scheduler.reconcile(&db.pool, now).await?;
     let stop = scheduler.stop_signal();
-    let holder = hold(
-        &db,
-        "SELECT 1 FROM cron_runs WHERE id =
-             (SELECT id FROM cron_runs ORDER BY created_at OFFSET 700 LIMIT 1) FOR UPDATE",
-    )
-    .await?;
+    let holder = hold(&db, RUN_OF_THE_SECOND_PAGE).await?;
     let config = SchedulerConfig::default();
     let stopping = async {
         blocked(&db).await?;

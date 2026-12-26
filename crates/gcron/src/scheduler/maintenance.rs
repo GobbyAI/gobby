@@ -11,13 +11,10 @@ use crate::executor::{ActionResult, ShellResult};
 use crate::jobs::{lock_job, storage_error};
 use crate::model::RunStatus;
 use crate::output_files::{OutputFiles, remove_outputs};
+use crate::runs::delete_history;
 use crate::write::write;
 
 use super::RunOutcome;
-
-/// The runs one cleanup write deletes at most, so that it fits its time limit however long the
-/// history is.
-const CLEANUP_PAGE: i64 = 500;
 
 /// Deletes expired runs page by page. No page is started once `stop` is set.
 pub(super) async fn cleanup(
@@ -31,35 +28,8 @@ pub(super) async fn cleanup(
         .filter(|age| *age > TimeDelta::zero())
         .and_then(|age| now.checked_sub_signed(age))
         .ok_or_else(|| DomainError::new(DomainErrorClass::Validation, "invalid cron retention"))?;
-    while !*stop.borrow() {
-        let deleted = write(db, async |tx| {
-            let ids = tx
-                .query(
-                    "SELECT id FROM cron_runs
-                      WHERE created_at < $1 AND status NOT IN ('pending', 'running')
-                      ORDER BY created_at, id LIMIT $2 FOR UPDATE",
-                    &[&cutoff, &CLEANUP_PAGE],
-                )
-                .await
-                .map_err(storage_error)?
-                .into_iter()
-                .map(|row| row.try_get(0).map_err(storage_error))
-                .collect::<Result<Vec<Uuid>, _>>()?;
-            if !ids.is_empty() {
-                tx.execute("DELETE FROM cron_runs WHERE id = ANY($1::uuid[])", &[&ids])
-                    .await
-                    .map_err(storage_error)?;
-            }
-            Ok(ids)
-        })
-        .await?;
-        if deleted.is_empty() {
-            break;
-        }
-        if let Some(files) = files {
-            remove_outputs(files, deleted).await;
-        }
-    }
+    let expired = "created_at < $1 AND status NOT IN ('pending', 'running')";
+    delete_history(db, files, expired, &cutoff, Some(stop)).await?;
     Ok(())
 }
 
