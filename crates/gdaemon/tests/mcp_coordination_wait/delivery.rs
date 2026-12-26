@@ -177,16 +177,25 @@ fn shutdown_then_restart_recovers_backlog_once() -> Result<()> {
 
 #[test]
 fn lost_lease_stops_worker_before_completion_writes_or_wake() -> Result<()> {
+    assert_safe_diagnostic(
+        "Coordination wait delivery stopped after lease loss",
+        verify_lease_loss,
+    )
+}
+
+fn assert_safe_diagnostic(expected: &str, exercise: impl FnOnce() -> Result<()>) -> Result<()> {
     let logs = CapturedLog::default();
     let by_writer = logs.clone();
+    let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
         .with_writer(move || by_writer.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, verify_lease_loss)?;
+    tracing::subscriber::with_default(subscriber, exercise)?;
     let logs = logs.0.lock().expect("log buffer");
     let text = std::str::from_utf8(&logs)?;
-    assert!(text.contains("Coordination wait delivery stopped after lease loss"));
+    assert!(text.contains(expected), "expected diagnostic was absent");
     assert!(!text.contains(KEY_MARKER));
     assert!(!text.contains(MESSAGE_MARKER));
     Ok(())
@@ -224,10 +233,7 @@ fn verify_lease_loss() -> Result<()> {
                 wait_for_delivery(&pool, &pending).await?;
                 wait_for_wakes(&wakes, 2).await?;
                 successor.shutdown().await?;
-                assert_eq!(
-                    stored(&pool, &pending).await?,
-                    ("released".into(), true, 1)
-                );
+                assert_eq!(stored(&pool, &pending).await?, ("released".into(), true, 1));
             }
             Ok(())
         })?;
@@ -244,18 +250,25 @@ fn live_worker_delivers_deadline_and_status_once() -> Result<()> {
         deliver_message(&pool, OWNER, WAITER, Some("ready")).await?;
         wait_for_delivery(&pool, &barrier).await?;
 
-        let deadline = register_condition(&pool, WAITER, WaitCondition::Key("deadline"), 0.25).await?;
-        let status = register_condition(&pool, WAITER, WaitCondition::Statuses(&["paused"]), 900.0)
-            .await?;
+        let deadline =
+            register_condition(&pool, WAITER, WaitCondition::Key("deadline"), 0.25).await?;
+        let status =
+            register_condition(&pool, WAITER, WaitCondition::Statuses(&["paused"]), 900.0).await?;
         pool.get()
             .await?
-            .execute("UPDATE sessions SET status = 'paused' WHERE id = $1", &[&OWNER])
+            .execute(
+                "UPDATE sessions SET status = 'paused' WHERE id = $1",
+                &[&OWNER],
+            )
             .await?;
         wait_for_delivery(&pool, &deadline).await?;
         wait_for_delivery(&pool, &status).await?;
         worker.shutdown().await?;
         assert_eq!(stored(&pool, &deadline).await?, ("timeout".into(), true, 1));
-        assert_eq!(stored(&pool, &status).await?, ("status_matched".into(), true, 1));
+        assert_eq!(
+            stored(&pool, &status).await?,
+            ("status_matched".into(), true, 1)
+        );
         assert_eq!(wakes.count(), 3);
         Ok(())
     })
@@ -263,15 +276,23 @@ fn live_worker_delivers_deadline_and_status_once() -> Result<()> {
 
 #[test]
 fn dispatcher_failure_preserves_durable_receipt_and_keeps_consuming() -> Result<()> {
+    assert_safe_diagnostic(
+        "Live wake failed after the coordination notice was persisted",
+        verify_failed_dispatch,
+    )
+}
+
+fn verify_failed_dispatch() -> Result<()> {
     fixture(async |pool| {
         let wakes = Arc::new(Wakes::default());
         wakes.fail_next.store(true, Ordering::Relaxed);
         let worker = DeliveryWorker::start(Arc::clone(&pool), MACHINE, wakes.clone())?;
-        let failed = register(&pool, "failed-wake").await?;
-        deliver_message(&pool, OWNER, WAITER, Some("failed-wake")).await?;
+        let failed = register(&pool, KEY_MARKER).await?;
+        deliver_message(&pool, OWNER, WAITER, Some(KEY_MARKER)).await?;
         wait_for_delivery(&pool, &failed).await?;
-        let next = register(&pool, "next-wake").await?;
-        deliver_message(&pool, OWNER, WAITER, Some("next-wake")).await?;
+        let next_key = format!("{KEY_MARKER}-next");
+        let next = register(&pool, &next_key).await?;
+        deliver_message(&pool, OWNER, WAITER, Some(&next_key)).await?;
         wait_for_delivery(&pool, &next).await?;
         worker.shutdown().await?;
         assert_eq!(stored(&pool, &failed).await?, ("released".into(), true, 1));
@@ -286,11 +307,18 @@ fn worker_does_not_deliver_a_wait_for_another_machine() -> Result<()> {
     fixture(async |pool| {
         let other_machine = Uuid::from_u128(9);
         let client = pool.get().await?;
-        client.execute(
-            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
-            &[&other_machine, &USER],
-        ).await?;
-        client.execute("UPDATE sessions SET machine_id = $1 WHERE id = $2", &[&other_machine, &OTHER]).await?;
+        client
+            .execute(
+                "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                &[&other_machine, &USER],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                &[&other_machine, &OTHER],
+            )
+            .await?;
         drop(client);
         let remote = register_condition(&pool, OTHER, WaitCondition::Key("remote"), 900.0).await?;
         deliver_message(&pool, OWNER, OTHER, Some("remote")).await?;
