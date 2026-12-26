@@ -17,7 +17,11 @@ const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contra
 
 /// The recorded tools with no native handler yet; `create_worktree` is handled
 /// (`ag4_checkouts_create`).
-const UNHANDLED: &[&str] = &["create_clone", "merge_clone"];
+const UNHANDLED: &[&str] = &[
+    "create_clone",
+    #[cfg(not(unix))]
+    "merge_clone",
+];
 
 /// The tools Python registers with `read_only=True`; every other tool mutates.
 const READ_ONLY: &[&str] = &[
@@ -59,6 +63,23 @@ async fn merge_and_push_dispatch_to_native_caller_admission() {
             .expect("the native handler answers an unowned caller");
         assert_eq!(answer["error_code"], "machine_not_owned", "{tool}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn merge_clone_dispatches_to_native_caller_admission() {
+    let registry =
+        ToolRegistry::new(families(FamilyContext::unconfigured())).expect("descriptors register");
+    let answer = registry
+        .call(
+            "gobby-clones",
+            "merge_clone",
+            ToolContext::default(),
+            json!({"clone_id": ID}),
+        )
+        .await
+        .expect("the native handler answers an unowned caller");
+    assert_eq!(answer["error_code"], "machine_not_owned");
 }
 
 #[tokio::test]

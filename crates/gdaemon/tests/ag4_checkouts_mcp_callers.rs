@@ -1,7 +1,7 @@
 //! A verified MCP caller reaches the gobby-worktrees and gobby-clones handlers with the
 //! admission Python gives it (agents-family 9.2 and 9.3).
 //!
-//! Each of the 26 tools with a native handler is called through the registry under every
+//! Each tool with a native handler is called through the registry under every
 //! caller context below, and must answer exactly as `gobby_agents::mcp` answers the route
 //! caller Python's binding makes of it:
 //! - an API key, browser, session or agent caller, or daemon-owned work bound to a user,
@@ -62,9 +62,11 @@ const CLONE: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a0d";
 /// Fills every required string argument, naming no row.
 const MISSING: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7aff";
 
-/// The recorded tools Python serves that have no native handler yet.
-const UNHANDLED: &[&str] = &[
+/// Tools whose native handlers are unavailable on this platform or still pending.
+const WITHOUT_NATIVE_HANDLER: &[&str] = &[
+    #[cfg(not(unix))]
     "merge_worktree",
+    #[cfg(not(unix))]
     "push_branch",
     "create_clone",
     "merge_clone",
@@ -273,7 +275,9 @@ impl Fixture {
             for tool in self.registry.tools(server) {
                 // create_worktree needs `CreateEffects` and has no no-project answer here;
                 // its callers are pinned by `ag4_checkouts_create`.
-                if !UNHANDLED.contains(&tool.name()) && tool.name() != "create_worktree" {
+                if !WITHOUT_NATIVE_HANDLER.contains(&tool.name())
+                    && tool.name() != "create_worktree"
+                {
                     tools.push((
                         server.to_owned(),
                         tool.name().to_owned(),
