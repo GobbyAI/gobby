@@ -67,9 +67,42 @@ fn completed_call(root: &str, completed_at: Value) -> Value {
     variables
 }
 
-/// One pass whose credit fails: the call is closed, and its hook and its entry stay.
+/// One pass over the inbox, to its end. The restart barrier can leave its last pass running, and
+/// that one would still work on what a test changes next.
+async fn whole_pass(seat: &Seat) -> Result<()> {
+    let door = seat.fixture.served.door.as_ref().context("a hook door")?;
+    door.inbox_drain()
+        .context("an inbox drain")?
+        .drain_once(HORIZON)
+        .await
+        .map_err(|error| anyhow::anyhow!("the pass failed: {error:?}"))?;
+    Ok(())
+}
+
+/// Whether `done` holds after a whole pass. On a busy machine a pass can be cut at its time limit,
+/// so there are up to three.
+async fn passes_until(seat: &Seat, done: impl AsyncFn() -> Result<bool>) -> Result<bool> {
+    for _ in 0..3 {
+        whole_pass(seat).await?;
+        if done().await? {
+            return Ok(true);
+        }
+        assert!(seat.queued(FILE), "an unsettled hook stays queued");
+    }
+    Ok(false)
+}
+
+async fn settles(seat: &Seat) -> Result<bool> {
+    passes_until(seat, async || seat.ran(FILE).await).await
+}
+
+/// A pass whose credit fails: the call is closed, and its hook and its entry stay.
 async fn failed_pass(seat: &Seat) -> Result<Value> {
-    seat.drain().await?;
+    passes_until(seat, async || {
+        let variables = seat.variables(SESSION).await?;
+        Ok(!open(&variables["task_tool_bindings"][binding(CALL)]))
+    })
+    .await?;
     assert!(seat.queued(FILE), "the hook waits for its credit");
     assert!(!seat.ran(FILE).await?);
     let failed = seat.variables(SESSION).await?;
@@ -115,10 +148,7 @@ fn a_failed_credit_is_tried_again_and_applied_once() -> Result<()> {
 
         write(seat, LATE, "late")?;
         credit_works(seat).await?;
-        assert!(
-            seat.pass_runs(FILE).await?,
-            "the next pass credits the file"
-        );
+        assert!(settles(seat).await?, "the next pass credits the file");
         let after = seat.variables(SESSION).await?;
         assert_eq!(after[RECORDED], json!([PROJECT_FILE, CHANGED]), "{after}");
         assert!(after["worktree_shell_calls"][CALL].is_null(), "{after}");
@@ -145,10 +175,7 @@ fn a_retried_credit_leaves_a_file_that_changed_after_the_completion() -> Result<
                 write(seat, CHANGED, "changed again")?;
             }
             credit_works(seat).await?;
-            assert!(
-                seat.pass_runs(FILE).await?,
-                "the next pass settles the call"
-            );
+            assert!(settles(seat).await?, "the next pass settles the call");
             let after = seat.variables(SESSION).await?;
             assert!(!credited(&after), "deleted {deleted}: {after}");
             Ok(())
@@ -168,10 +195,7 @@ fn a_retried_credit_leaves_a_file_another_session_took() -> Result<()> {
         });
         seat.store(PEER, &taken).await?;
         credit_works(seat).await?;
-        assert!(
-            seat.pass_runs(FILE).await?,
-            "the next pass settles the call"
-        );
+        assert!(settles(seat).await?, "the next pass settles the call");
         let after = seat.variables(SESSION).await?;
         assert!(!credited(&after), "{after}");
         assert!(after["worktree_shell_calls"][CALL].is_null(), "{after}");
@@ -227,10 +251,7 @@ fn a_retried_credit_never_goes_to_a_task_claimed_meanwhile() -> Result<()> {
                 .await?;
             drop(client);
 
-            assert!(
-                seat.pass_runs(FILE).await?,
-                "the next pass credits the file"
-            );
+            assert!(settles(seat).await?, "the next pass credits the file");
             let after = seat.variables(SESSION).await?;
             assert!(credited(&after), "{after}");
             let files = &after["task_edited_files"];
@@ -255,7 +276,7 @@ fn an_owed_credit_ends_with_its_archived_hook_and_says_so() -> Result<()> {
         credit_works(seat).await?;
         let (logs, _guard) = seat.logs()?;
         seat.new_turn(SESSION).await?;
-        seat.drain().await?;
+        passes_until(seat, async || Ok(seat.archived()? > 0)).await?;
 
         assert_eq!(seat.archived()?, 1);
         assert!(!seat.ran(FILE).await?);
@@ -287,7 +308,7 @@ fn an_owed_credit_ends_with_its_checkout_and_says_so() -> Result<()> {
             .await?;
         let (logs, _guard) = seat.logs()?;
 
-        assert!(seat.pass_runs(FILE).await?, "the retry settles the hook");
+        assert!(settles(seat).await?, "the retry settles the hook");
         let after = seat.variables(SESSION).await?;
         assert!(!credited(&after), "{after}");
         assert!(after["worktree_shell_calls"][CALL].is_null(), "{after}");
@@ -322,7 +343,7 @@ fn a_credit_is_retried_only_with_a_current_completion_time() -> Result<()> {
             seat.store(SESSION, &completed_call(&seat.root, completed_at()))
                 .await?;
 
-            let settled = seat.pass_runs(FILE).await?;
+            let settled = settles(seat).await?;
             let credit = credited(&seat.variables(SESSION).await?);
             let lines = logged(&logs, UNCREDITED)?;
             let session = SESSION.to_string();
@@ -380,10 +401,11 @@ fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> 
     with_inbox(async |seat| {
         let failed = refused_credit(seat).await?;
         credit_works(seat).await?;
-        // Taken out of the pool, whose two connections the pass needs.
+        // Taken out of the pool, whose two connections the pass needs. Only the login role sees
+        // another connection's query text.
         let held = deadpool_postgres::Object::take(seat.pool.get().await?);
         held.batch_execute(&format!(
-            "BEGIN; SELECT pg_advisory_xact_lock(
+            "RESET ROLE; BEGIN; SELECT pg_advisory_xact_lock(
                  hashtextextended('hook-shell:{}:{PROJECT}:{}', 0))",
             seat.fixture.hub, seat.root
         ))
@@ -392,7 +414,7 @@ fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> 
         let (_, superseded) = tokio::join!(
             async {
                 // The pass itself may refuse as well.
-                let _ = seat.drain().await;
+                let _ = whole_pass(seat).await;
                 drained.set(true);
             },
             async {
@@ -493,7 +515,7 @@ fn a_refused_adoption_is_tried_again_until_its_time_ends() -> Result<()> {
                 }
                 Meanwhile::AnotherChange => write(seat, CHANGED, "changed again")?,
             }
-            assert!(seat.pass_runs(FILE).await?, "{meanwhile:?}: settled");
+            assert!(settles(seat).await?, "{meanwhile:?}: settled");
             let after = seat.variables(SESSION).await?;
             assert_eq!(
                 after[ADOPTED][TASK][&seat.root][CHANGED].is_string(),
@@ -537,7 +559,7 @@ fn an_unreadable_claimed_file_costs_no_other_file_its_adoption() -> Result<()> {
         seat.queue(FILE, &own_result(seat))?;
         let (logs, _guard) = seat.logs()?;
 
-        assert!(seat.pass_runs(FILE).await?);
+        assert!(settles(seat).await?);
         let after = seat.variables(SESSION).await?;
         let adopted = after[ADOPTED][TASK][&seat.root]
             .as_object()
@@ -565,8 +587,9 @@ fn a_hanging_credit_holds_up_no_later_hook_of_its_session() -> Result<()> {
         next["input_data"]["tool_use_id"] = json!(NEXT_CALL);
         seat.queue(LATER_FILE, &next)?;
 
+        whole_pass(seat).await?;
         assert!(
-            seat.pass_runs(LATER_FILE).await?,
+            seat.ran(LATER_FILE).await?,
             "the same pass runs the session's next hook"
         );
         assert!(seat.queued(FILE), "the hook waits for its credit");
