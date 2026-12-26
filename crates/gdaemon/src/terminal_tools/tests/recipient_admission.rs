@@ -192,3 +192,55 @@ fn send_wake_leaves_the_message_queued_when_the_definition_read_fails() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn send_wake_admits_the_operator_when_definitions_are_unavailable() -> Result<()> {
+    let Some(response) = workerless_wake(
+        None,
+        |db| {
+            db.batch_execute(
+                "ALTER TABLE agent_definitions RENAME TO unavailable_agent_definitions",
+            )?;
+            Ok(())
+        },
+        |_| {},
+        TARGET,
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(response["error_code"], NO_LIVE_TERMINAL, "{response}");
+    Ok(())
+}
+
+#[test]
+fn send_wake_refuses_a_bearer_with_another_dispatch_session() -> Result<()> {
+    for caller in [
+        ToolCaller::Session {
+            session_id: TARGET.into(),
+            user_id: Some(USER.into()),
+            project_id: PROJECT.into(),
+        },
+        ToolCaller::Agent {
+            session_id: TARGET.into(),
+            user_id: Some(USER.into()),
+            project_id: PROJECT.into(),
+            agent_run_id: None,
+        },
+    ] {
+        let Some(response) = workerless_wake(
+            None,
+            |_| Ok(()),
+            |context| context.caller = Some(caller),
+            TARGET,
+        )?
+        else {
+            return Ok(());
+        };
+        assert_eq!(
+            response["error_code"], "send_keys_caller_mismatch",
+            "{response}"
+        );
+    }
+    Ok(())
+}
