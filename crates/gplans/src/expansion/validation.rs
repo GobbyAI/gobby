@@ -55,12 +55,53 @@ pub fn validate_compiled_spec(spec: &Value) -> Value {
 
 /// Verifies the compiled leaves against the task mapping inside the caller's transaction.
 pub async fn validate_applied_run(
-    _tx: &Transaction<'_>,
-    _project_id: Uuid,
-    _compiled_spec: &Value,
-    _task_id_map: &Map<String, Value>,
+    tx: &Transaction<'_>,
+    project_id: Uuid,
+    compiled_spec: &Value,
+    task_id_map: &Map<String, Value>,
 ) -> Result<Value, TransactionError> {
-    Ok(Value::Null)
+    let mut errors = Vec::new();
+    let tasks = members(&mut errors, compiled_spec, "tasks");
+    let mapped_ids: HashMap<_, _> = tasks
+        .iter()
+        .filter_map(|task| {
+            let id = task.get("id")?.as_str()?;
+            let uuid = Uuid::parse_str(task_id_map.get(id)?.as_str()?).ok()?;
+            Some((id, uuid))
+        })
+        .collect();
+    let ids: Vec<_> = mapped_ids.values().copied().collect();
+    let existing: HashSet<Uuid> = if ids.is_empty() {
+        HashSet::new()
+    } else {
+        tx.query(
+            "SELECT id FROM tasks WHERE project_id = $1 AND id = ANY($2)",
+            &[&project_id, &ids],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?
+    };
+
+    for task in tasks {
+        let id = label(task.get("id"));
+        match task_id_map.get(id.as_ref()) {
+            None => errors.push(format!("Missing created task mapping for {id}")),
+            Some(value)
+                if !mapped_ids
+                    .get(id.as_ref())
+                    .is_some_and(|uuid| existing.contains(uuid)) =>
+            {
+                errors.push(format!(
+                    "Created task {} for {id} no longer exists",
+                    label(Some(value))
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(json!({"valid": errors.is_empty(), "errors": errors}))
 }
 
 fn members<'a>(errors: &mut Vec<String>, value: &'a Value, key: &str) -> &'a [Value] {
