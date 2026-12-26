@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -17,6 +18,7 @@ use crate::hosts::launch::{
 };
 
 const EXECUTABLE: &str = r#"#!/bin/sh
+printf '%s\n' child >> agy-children
 if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
   /bin/cat version
   if [ -f replace-at-version ]; then
@@ -32,8 +34,16 @@ trap './ghook exit' EXIT
 test "$GOBBY_HOOKS_DISABLED" = 1 || exit 3
 test "$HOME" = "$PWD" && test "$GOBBY_PROJECT_ID" = fixture-project || exit 4
 printf '%s\n' "$GOBBY_AGY_LAUNCH_NONCE" > probe-nonce
-if [ -f slow ]; then /bin/sleep 5; fi
+if [ -f slow ]; then
+  /bin/sleep 45 &
+  sleep_pid=$!
+  printf '%s\n' "$$" "$sleep_pid" > probe-pids
+  wait "$sleep_pid"
+fi
 /bin/cat listing.json
+if [ -f change-config-at-probe ]; then
+  printf '\n' >> srt.json
+fi
 if [ -f replace-at-probe ]; then
   exec /bin/sh -c '/bin/cp replacement agy && /usr/bin/touch -r stamp agy'
 fi
@@ -244,6 +254,26 @@ async fn agy_probe_preflight_refusals_run_zero_probes() {
     );
     assert_eq!(fixture.probe_count(), 0);
     assert!(!fixture.root.join("children").exists());
+    assert!(!fixture.root.join("agy-children").exists());
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_disabled_or_unwrapped_sandbox_before_spawn() {
+    let fixture = Fixture::new();
+    let mut disabled = fixture.prepared();
+    let mut unwrapped = fixture.prepared();
+    disabled.sandbox.policy = SandboxPolicy::Disabled;
+    disabled.sandbox_argv = vec![disabled.executable.as_os_str().into()];
+    unwrapped.sandbox_argv = vec![unwrapped.executable.as_os_str().into()];
+    for prepared in [disabled, unwrapped] {
+        assert_eq!(
+            issue_agy_hook_proof(prepared).await.err(),
+            Some(ProbeError::UnpinnedSandbox)
+        );
+        assert_eq!(fixture.probe_count(), 0);
+        assert!(!fixture.root.join("children").exists());
+        assert!(!fixture.root.join("agy-children").exists());
+    }
 }
 
 #[tokio::test]
@@ -266,6 +296,23 @@ async fn agy_probe_times_out_without_issuing_proof() {
         Some(ProbeError::TimedOut)
     );
     assert_eq!(fixture.probe_count(), 1);
+    let pids = fs::read_to_string(fixture.root.join("probe-pids")).expect("probe and sleeper PIDs");
+    let pids: Vec<_> = pids
+        .lines()
+        .map(|pid| pid.parse::<u32>().expect("fixture PID").to_string())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    for (index, pid) in pids.into_iter().enumerate() {
+        let status = Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .expect("inspect fixture process state");
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            state.trim().is_empty() || index == 1 && state.trim_start().starts_with('Z'),
+            "fixture process {index} remained in state {state}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -292,6 +339,22 @@ async fn agy_probe_refuses_changed_executable_bytes_before_probing() {
         Some(ProbeError::ExecutableChanged)
     );
     assert_eq!(fixture.probe_count(), 0);
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_srt_config_changed_during_probe() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepared();
+    let config_path = prepared.srt_config.clone();
+    let pinned_hash = prepared.srt_config_hash;
+    fs::write(fixture.root.join("change-config-at-probe"), "").expect("config change marker");
+
+    assert_eq!(
+        issue_agy_hook_proof(prepared).await.err(),
+        Some(ProbeError::UnpinnedSandbox)
+    );
+    assert_eq!(fixture.probe_count(), 1);
+    assert_ne!(hash(&config_path), pinned_hash);
 }
 
 #[tokio::test]
