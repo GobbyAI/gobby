@@ -56,6 +56,9 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     let tool_fails_closed = !matches!(
         spawn_marker.as_deref(),
         Ok("0") | Err(std::env::VarError::NotPresent)
+    ) || !matches!(
+        std::env::var("GOBBY_WEB_CHAT_CHILD").as_deref(),
+        Ok("0") | Err(std::env::VarError::NotPresent)
     );
 
     // Daemon-spawned ACP subprocesses (for example grok --acp) set
