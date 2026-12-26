@@ -5460,6 +5460,16 @@
           "default": "~/.gobby",
           "description": "Directory for gterm sockets, pidfile, and control token."
         },
+        "terminal_host.write_ack_timeout_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 6.0,
+          "description": "Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay."
+        },
         "terminals.attach_history_lines": {
           "type": "integer",
           "namespace": "terminals",
