@@ -10,7 +10,7 @@ use gobby_core::{
     api_key_format,
     bootstrap::{RouteBackend, RunMode},
     family::{
-        BackendStatus, ConfigEpoch, ContextParts, FamilyContext, LeaseState, StartForm,
+        BackendStatus, ConfigEpoch, ContextParts, Extensions, FamilyContext, LeaseState, StartForm,
         config_channel,
     },
 };
@@ -88,6 +88,8 @@ impl Fixture {
         }));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let startup = Arc::new(StartupProgress::new());
+        let mut extensions = Extensions::new();
+        extensions.insert_shared(startup.clone());
         state.context = Arc::new(FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: Some(backend_rx),
@@ -99,7 +101,7 @@ impl Fixture {
             degraded: Default::default(),
             config_publisher,
             startup: Some(startup.clone()),
-            extensions: Default::default(),
+            extensions,
         }));
         Self {
             home,
@@ -195,6 +197,27 @@ async fn native_health_port_answers_startup_with_recovery_pending_and_no_worker(
     assert_eq!(body["install_dir"], Value::Null);
     assert_eq!(body["gdaemon"]["admission"]["state"], "unbound");
     assert!(body.get("gterm_host").is_none());
+
+    fixture.startup.finish();
+    let ready = fixture.health(&door, false, StatusCode::OK).await;
+    assert_eq!(ready["restart_recovery_pending"], false);
+    assert_eq!(ready["install_dir"], Value::Null);
+}
+
+#[tokio::test]
+async fn native_health_port_reads_worker_recovery_without_contacting_the_worker() {
+    let mut fixture = Fixture::new();
+    fixture.state.client = client_for(StartForm::Worker);
+    fixture.writer.bound(1);
+    fixture.startup.finish();
+    let door = fixture.door(Some(RouteBackend::Native));
+
+    let pending = fixture.health(&door, false, StatusCode::OK).await;
+    assert_eq!(pending["restart_recovery_pending"], true);
+
+    fixture.startup.mark_recovery_ready();
+    let ready = fixture.health(&door, false, StatusCode::OK).await;
+    assert_eq!(ready["restart_recovery_pending"], false);
 }
 
 #[tokio::test]
@@ -253,6 +276,31 @@ async fn native_health_port_matches_ready_and_degraded_python_fields_for_each_ca
     expected["degraded_services"] = json!(["a-service", "z-service"]);
     expected["gdaemon"]["degraded"] = expected["degraded_services"].clone();
     assert_eq!(fixture.health(&door, false, StatusCode::OK).await, expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_health_port_reports_a_read_error_without_publishing_the_io_cause() {
+    let fixture = Fixture::new();
+    let stamp = fixture.stamp_path();
+    std::fs::create_dir_all(&stamp).expect("directory instead of a stamp file");
+    let raw_error = std::fs::read(stamp)
+        .expect_err("reading the fixture stamp fails")
+        .to_string();
+    let door = fixture.door(Some(RouteBackend::Native));
+
+    let body = fixture.health(&door, false, StatusCode::OK).await;
+
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(
+        body["hook_runtime"],
+        fixture.diagnostics(json!({
+            "state": "malformed",
+            "detail": "Runtime stamp could not be read (IsADirectoryError).",
+            "compatible": false,
+        }))
+    );
+    assert!(!body.to_string().contains(&raw_error));
 }
 
 #[tokio::test]
