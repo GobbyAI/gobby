@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gobby_core::acp::SandboxPrepare;
 use gobby_core::admission::Caller;
 use gobby_core::child::fake::Record;
 use gobby_core::family::websocket::{
@@ -45,19 +46,30 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new(script: &str, mode: ChatMode) -> Self {
+        Self::with_sandbox(script, mode, None, None)
+    }
+
+    pub(super) fn with_sandbox(
+        script: &str,
+        mode: ChatMode,
+        policy: Option<Value>,
+        prepare: Option<SandboxPrepare>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("isolated provider directory");
+        let cwd = dir.path().canonicalize().expect("fixture cwd is canonical");
         let driver = std::env::var_os("GOBBY_TEST_FAKE_CHILD").expect("fake-child harness binary");
-        let program = dir.path().join(Path::new(&driver).file_name().unwrap());
+        let program = cwd.join(Path::new(&driver).file_name().unwrap());
         std::fs::copy(driver, &program).expect("copy fixture executable");
         std::fs::write(dir.path().join(".fake-child-script"), script)
             .expect("write fixture script");
 
         let ports = Arc::new(Ports {
-            cwd: dir.path().canonicalize().expect("fixture cwd is canonical"),
+            cwd,
             mode,
             reject_launch: AtomicBool::new(false),
+            sandbox_policy: policy,
         });
-        let provider: Arc<dyn ProviderHost> = Arc::new(Host::fixture(program));
+        let provider: Arc<dyn ProviderHost> = Arc::new(Host::fixture(program, prepare));
         let hosts = Arc::new(ChatHosts::with_providers(
             ports.clone(),
             HashMap::from([("droid", provider)]),
@@ -260,6 +272,7 @@ struct Ports {
     cwd: PathBuf,
     mode: ChatMode,
     reject_launch: AtomicBool,
+    sandbox_policy: Option<Value>,
 }
 
 impl HostPorts for Ports {
@@ -305,7 +318,10 @@ impl HostPorts for Ports {
                 permission_mode: row.config.mode,
                 sandbox: SandboxSnapshot {
                     policy_hash: "fixture-policy".into(),
-                    policy: SandboxPolicy::Disabled,
+                    policy: self
+                        .sandbox_policy
+                        .clone()
+                        .map_or(SandboxPolicy::Disabled, SandboxPolicy::Enabled),
                 },
                 daemon_port: 1,
                 websocket_port: 2,
