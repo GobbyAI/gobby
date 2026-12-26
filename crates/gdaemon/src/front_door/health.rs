@@ -229,7 +229,7 @@ fn native_body(state: &FrontDoorState) -> Option<Response<Body>> {
         .map(|progress| progress.health_snapshot())
         .unwrap_or_default();
     let services = state.context.degraded().names();
-    let hook = gobby_obs::hook_runtime::read(state.context.home());
+    let hook = gobby_obs::hook_runtime::snapshot(&state.context);
     let status = if hook.is_degraded() || !services.is_empty() {
         "degraded"
     } else {
