@@ -593,8 +593,21 @@ async fn settle_exact_stop(
             return Ok(None);
         }
         // A stop for an old terminal cannot settle its run after replacement (#27047).
-        if run.terminal_id != Some(row.terminal_id) {
+        if moved_off(&run, row) {
             tracing::debug!(run_id = %row.run_id, terminal_id = %row.terminal_id, "run moved off");
+            return Ok(None);
+        }
+        // A reverse binding takes a foreign-key lock on the run. Read in a fresh
+        // statement after taking the run lock so earlier committed bindings are visible.
+        if run.terminal_id.is_none()
+            && tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM terminals WHERE agent_run_id = $1 AND id <> $2)",
+                    &[&row.run_id, &row.terminal_id],
+                )
+                .await?
+                .get::<_, bool>(0)
+        {
             return Ok(None);
         }
         let held = run_workspace_held_in(tx, row.run_id).await?;

@@ -1286,10 +1286,38 @@ async fn exact_stop_refuses_two_reverse_bindings_without_forward_pointer() -> Re
     let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
         return Ok(());
     };
+    assert_refuses_two_reverse_bindings_without_forward_pointer(&fixture, "pending", NODE).await?;
+    assert_eq!(
+        fixture.other_terminal().await?,
+        ("pending".to_owned(), Some(RUN))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_stop_refuses_exited_foreign_second_binding_without_forward_pointer() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    assert_refuses_two_reverse_bindings_without_forward_pointer(&fixture, "exited", HUB).await?;
+    assert_eq!(
+        fixture.other_terminal().await?,
+        ("exited".to_owned(), Some(RUN))
+    );
+    Ok(())
+}
+
+async fn assert_refuses_two_reverse_bindings_without_forward_pointer(
+    fixture: &Fixture,
+    other_state: &str,
+    other_machine: Uuid,
+) -> Result<()> {
     fixture.move_run_to_other_terminal().await?;
     fixture
         .setup(&format!(
-            "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}'"
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}';
+             UPDATE terminals SET state = '{other_state}', machine_id = '{other_machine}'
+             WHERE id = '{OTHER_TERM}'"
         ))
         .await?;
     let before = fixture.rows().await?;
@@ -1304,10 +1332,6 @@ async fn exact_stop_refuses_two_reverse_bindings_without_forward_pointer() -> Re
     .await?;
     assert_eq!(applied, None);
     assert_eq!(fixture.rows().await?, before);
-    assert_eq!(
-        fixture.other_terminal().await?,
-        ("pending".to_owned(), Some(RUN))
-    );
     Ok(())
 }
 

@@ -5219,6 +5219,17 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:NODEHUB -->
+- NODEHUB A lands dormant. Before activation, wire fenced hold replay into
+  startup and the live worker, and require a real `RevokeRun` at composition.
+  Prove changed-epoch handover and correlate authenticated stop evidence with
+  the original request, exact terminal and spawn key, host epoch, and attempt.
+- #27386 supplies the authoritative runtime binding read, shared run fence,
+  and first-issuance status predicate. Releasing a hold requires independent
+  workspace authority and must also end the held terminal row. A known CLI exit
+  without process-group proof leaves the hold in place.
+- Before activation, cover prompt failure with unreadable or non-object resume
+  metadata both with and without a terminal. Both paths must preserve the
+  workspace hold.
 <!-- gport:end debt:NODEHUB -->
 
 ### CP-WAVE4-REVIEW: Checkpoint review: Stage 2 wave 4 (hot path, pipelines, node endpoints)
