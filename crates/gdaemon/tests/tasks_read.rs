@@ -266,6 +266,11 @@ const CASE_PROJECTS: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "tasks_http_close_preflight",
+        "08c871fb-2676-526e-8386-1c93a12a21f2",
+        None,
+    ),
+    (
         "tasks_http_preflight_disallowed_origin",
         "f3a97c5f-f584-5b61-8cdf-428a616261f9",
         None,
@@ -2549,6 +2554,26 @@ fn tasks_http_refs_and_methods_match_python() {
             "task references and methods answer as Python does, with no handler for 405s",
         );
     });
+    run.teardown().expect("drop the run database");
+}
+
+#[test]
+fn tasks_http_close_preflight_replays_without_a_database_delta() {
+    let case = "tasks_http_close_preflight";
+    let run = seeded(&[case]);
+    let before = database_contents(run.url());
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let door = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        let exchange = Exchange::recorded(case);
+        refused_leg(&harness, &door, &exchange, &[])
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+    });
+    let changed = changed_entries(&before, &database_contents(run.url()));
+    assert!(changed.is_empty(), "{case} changed tables: {changed:?}");
     run.teardown().expect("drop the run database");
 }
 
