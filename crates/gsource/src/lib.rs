@@ -22,6 +22,8 @@ pub use http::status::get_local_status;
 pub use http::status_route::{
     RemoteGitStatus, StatusDispatcher, StatusPort, StatusScope, StatusTarget, WorkspaceCounts,
 };
+#[cfg(unix)]
+pub use merge::checkout_guard;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
