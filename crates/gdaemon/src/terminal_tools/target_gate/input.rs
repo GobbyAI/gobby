@@ -24,10 +24,7 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
-use super::super::{
-    SendKeysArgs, caller_scope::RELATED_SESSIONS_SQL, indeterminate, named_key, refused,
-    unconfirmed,
-};
+use super::super::{SendKeysArgs, indeterminate, named_key, refused, unconfirmed};
 use super::foreground::{self, Foreground};
 use super::{
     BindingCaller, LockedBinding, NativeTargetGate, VerifiedComposerCaller, lock_binding,
@@ -116,6 +113,54 @@ impl InputCaller {
     }
 }
 
+/// The `parent_session_id` path between two sessions, both ends included, whichever is the
+/// ancestor. A repeated id ends the walk, so a cycle cannot loop.
+const ANCESTRY_PATH_SQL: &str = "WITH RECURSIVE chain(id, parent, path) AS (
+    SELECT id, parent_session_id, ARRAY[id] FROM sessions WHERE id IN ($1, $2)
+    UNION ALL
+    SELECT sessions.id, sessions.parent_session_id, chain.path || sessions.id
+    FROM chain JOIN sessions ON sessions.id = chain.parent
+    WHERE sessions.id <> ALL(chain.path)
+)
+SELECT path FROM chain
+WHERE (path[1] = $1 AND id = $2) OR (path[1] = $2 AND id = $1)
+ORDER BY path LIMIT 1";
+
+async fn ancestry_path(
+    tx: &Transaction<'_>,
+    one: Uuid,
+    other: Uuid,
+) -> Result<Option<Vec<Uuid>>, repository::RepositoryError> {
+    let row = tx.query_opt(ANCESTRY_PATH_SQL, &[&one, &other]).await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+/// Lock every session on the path between two sessions in id order, then read the path again.
+/// False when they are unrelated or a link changed before its lock was held. The ends take
+/// `lock_binding`'s lock strength; the sessions between them only need their links kept.
+async fn lock_ancestry(
+    tx: &Transaction<'_>,
+    one: Uuid,
+    other: Uuid,
+) -> Result<bool, repository::RepositoryError> {
+    let Some(path) = ancestry_path(tx, one, other).await? else {
+        return Ok(false);
+    };
+    let mut ordered = path.clone();
+    ordered.sort_unstable();
+    for id in ordered {
+        let lock = if id == one || id == other {
+            "SELECT id FROM sessions WHERE id = $1 FOR UPDATE"
+        } else {
+            "SELECT id FROM sessions WHERE id = $1 FOR SHARE"
+        };
+        if tx.query_opt(lock, &[&id]).await?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(ancestry_path(tx, one, other).await? == Some(path))
+}
+
 async fn lock_input_authority(
     tx: &Transaction<'_>,
     target: Uuid,
@@ -132,6 +177,13 @@ async fn lock_input_authority(
             caller.user,
         ),
     };
+    // Cross-project authority comes from the agent tree, so its locks precede the terminal row.
+    let related = match caller {
+        InputCaller::ApiKey(caller) if caller.project != Some(bound.project_id) => {
+            lock_ancestry(tx, caller.session, target).await?
+        }
+        _ => false,
+    };
     let Ok(binding) = lock_binding(tx, target, Some(principal), bound).await? else {
         return Ok(None);
     };
@@ -143,12 +195,7 @@ async fn lock_input_authority(
         let Some(caller_machine) = owner.machine else {
             return Ok(None);
         };
-        if owner.project != Some(bound.project_id)
-            && !tx
-                .query_one(RELATED_SESSIONS_SQL, &[&caller.session, &target])
-                .await?
-                .get::<_, bool>(0)
-        {
+        if owner.project != Some(bound.project_id) && !related {
             return Ok(None);
         }
         if caller_machine != bound.machine_id {
