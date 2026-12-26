@@ -11,6 +11,7 @@ use gobby_ingress::adapter_execution::AdapterExecution;
 use tokio::sync::{mpsc, watch};
 
 use super::super::super::live_message;
+use super::super::decision::seed_step;
 use super::super::sweep::hook_delivery;
 use super::*;
 use crate::lifecycle::worker_exchange::ExchangeDriver;
@@ -89,9 +90,14 @@ async fn lifetime(
 /// A managed run whose end has everything to clean up. `activity` is what its rows count.
 async fn seed(fixture: &Fixture, activity: bool, text: Option<&str>) -> anyhow::Result<()> {
     seed_dead_run(fixture).await?;
-    fixture.seed_steps().await?;
+    // A finished step workflow: one that cannot be read or is unfinished decides the run by itself.
+    seed_step(
+        fixture,
+        r#"{"steps": [{"name": "polish"}], "exit_condition": "vars.finished"}"#,
+    )
+    .await?;
     fixture
-        .seed_variables(json!({EPIC: "/end-lane/epic"}))
+        .seed_variables(json!({EPIC: "/end-lane/epic", "finished": true}))
         .await?;
     let label = format!("interactive:planning-in-progress:{SESSION}");
     fixture.seed_task(json!([label, "retained"])).await?;
@@ -130,6 +136,13 @@ fn logs() -> anyhow::Result<tempfile::NamedTempFile> {
     Ok(logs)
 }
 
+/// The log so far, also printed: an end only logs the step that failed.
+fn logged(logs: &tempfile::NamedTempFile) -> anyhow::Result<String> {
+    let logs = std::fs::read_to_string(logs.path())?;
+    eprintln!("{logs}");
+    Ok(logs)
+}
+
 /// One pass settles the queued end whole, with one warning for each wait that was cut. Answers the
 /// run's row.
 async fn settles_in_one_pass(
@@ -141,8 +154,8 @@ async fn settles_in_one_pass(
     let queued = spool(fixture)?;
     let (lifetime, _driver) = lifetime(fixture, hangs, reserve).await?;
     let pass = lifetime.pass().await?;
-    let logs = std::fs::read_to_string(logs.path())?;
-    assert_eq!(pass, (1, 0), "one pass settles the end: {logs}");
+    let logs = logged(&logs)?;
+    assert_eq!(pass, (1, 0), "one pass settles the end");
     assert!(!queued.exists());
     assert!(
         !inbox(fixture).join("quarantine").exists(),
@@ -166,7 +179,7 @@ async fn settles_in_one_pass(
         assert_eq!(
             logs.matches(warning).count(),
             usize::from(hung),
-            "{warning}: {logs}"
+            "{warning}"
         );
     }
     Ok(settled["run"].clone())
@@ -296,9 +309,12 @@ fn an_unreadable_transcript_still_fails_a_replayed_run() -> anyhow::Result<()> {
             &fixture.homes.transcript,
             std::fs::Permissions::from_mode(0o000),
         )?;
+        let logs = logs()?;
         spool(&fixture)?;
         let (lifetime, _driver) = lifetime(&fixture, Hangs::default(), None).await?;
-        assert_eq!(lifetime.pass().await?, (1, 0));
+        let pass = lifetime.pass().await?;
+        logged(&logs)?;
+        assert_eq!(pass, (1, 0));
         let run = rows(&fixture).await?["run"].clone();
         assert_eq!(run["status"], "error", "{run}");
         assert!(error(&run).starts_with(NO_ACTIVITY), "{run}");
@@ -315,6 +331,7 @@ fn a_direct_end_keeps_both_waits_and_the_rule() -> anyhow::Result<()> {
         let (lifetime, _driver) = lifetime(&fixture, BOTH, None).await?;
         let own = handles(Arc::clone(&fixture.pool), &fixture.homes);
         let (_, delivery) = hook_delivery(&fixture, own, None, &lifetime.deliveries)?;
+        let logs = logs()?;
         let started = Instant::now();
         lifetime
             .door
@@ -322,6 +339,7 @@ fn a_direct_end_keeps_both_waits_and_the_rule() -> anyhow::Result<()> {
             .await
             .map_err(|error| anyhow::anyhow!("the managed end was refused: {error:?}"))?;
         let took = started.elapsed();
+        logged(&logs)?;
         assert!(took >= Duration::from_secs(10), "{took:?}");
         let run = rows(&fixture).await?["run"].clone();
         assert_eq!(run["status"], "error", "{run}");
