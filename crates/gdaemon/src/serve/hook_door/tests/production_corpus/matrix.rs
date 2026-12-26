@@ -639,12 +639,12 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         [] => {}
         _ => anyhow::bail!("multiple broadcasts for one target delivery"),
     }
-    if let Some(count) = calls {
-        if count != 1 {
-            differences.push(format!(
-                "webhook requests expected 1, observed {count} (native HookWebhooks)"
-            ));
-        }
+    if let Some(count) = calls
+        && count != 1
+    {
+        differences.push(format!(
+            "webhook requests expected 1, observed {count} (native HookWebhooks)"
+        ));
     }
     if case_kind(row)? == CaseKind::Failure {
         if !witnessed {
