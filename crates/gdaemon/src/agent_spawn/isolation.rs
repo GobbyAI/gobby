@@ -57,6 +57,17 @@ pub(super) async fn prepare(
         .map_err(|_| anyhow::anyhow!("agent isolation could not be created"))?;
     record.created = true;
     pool.transaction(None, async |tx| {
+        let owned = serde_json::to_value(&record)?;
+        let updated = tx.execute(
+            "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json || $4, updated_at = now()
+             WHERE id = $1 AND child_session_id = $2 AND machine_id = $3 AND status = 'pending'
+               AND resume_metadata_json ? 'owned_isolation'",
+            &[&run, &child, &machine, &json!({"owned_isolation": owned})],
+        ).await?;
+        ensure!(updated == 1, "agent isolation changed during creation");
+        Ok::<_, anyhow::Error>(())
+    }).await?;
+    pool.transaction(None, async |tx| {
         bind(tx, run, project, child, machine, &record).await
     })
     .await?;
@@ -152,7 +163,8 @@ pub(super) async fn compensate(pool: &Pool, machine: Uuid, run: Uuid) -> anyhow:
             .execute(
                 "UPDATE agent_runs SET worktree_id = NULL, clone_id = NULL,
              resume_metadata_json = resume_metadata_json - 'owned_isolation', updated_at = now()
-             WHERE id = $1 AND machine_id = $2 AND status = 'error' AND started_at IS NULL",
+             WHERE id = $1 AND machine_id = $2 AND status IN ('error', 'cancelled', 'timeout')
+               AND started_at IS NULL",
                 &[&run, &machine],
             )
             .await?;
@@ -181,7 +193,8 @@ async fn reserve_removal(
     pool.transaction(None, async |tx| {
         let Some(row) = tx.query_opt(
             "SELECT resume_metadata_json->'owned_isolation', child_session_id FROM agent_runs
-             WHERE id = $1 AND machine_id = $2 AND status = 'error' AND started_at IS NULL FOR UPDATE",
+             WHERE id = $1 AND machine_id = $2 AND status IN ('error', 'cancelled', 'timeout')
+               AND started_at IS NULL FOR UPDATE",
             &[&run, &machine],
         ).await? else {
             return Ok(None);
@@ -198,12 +211,23 @@ async fn reserve_removal(
         let update = match record.mode {
             WorkspaceMode::Worktree => "UPDATE worktrees SET status = 'deleting', updated_at = now()
                  WHERE id = $1 AND machine_id = $2 AND worktree_path = $3
-                   AND agent_session_id = $4 AND status = 'active'",
+                   AND agent_session_id = $4 AND status IN ('active', 'deleting')",
             WorkspaceMode::Clone => "UPDATE clones SET status = 'deleting', updated_at = now()
                  WHERE id = $1 AND machine_id = $2 AND clone_path = $3
-                   AND agent_session_id = $4 AND status = 'active'",
+                   AND agent_session_id = $4 AND status IN ('active', 'deleting')",
         };
         let updated = tx.execute(update, &[&run, &machine, &path, &child]).await?;
-        Ok((updated == 1).then_some(record))
+        if updated == 1 {
+            return Ok(Some(record));
+        }
+        // Creation was recorded before binding; no registration may have been published.
+        let unbound: bool = tx.query_one(
+            "SELECT NOT EXISTS(SELECT 1 FROM worktrees WHERE id = $1 OR (machine_id = $2 AND worktree_path = $3))
+                AND NOT EXISTS(SELECT 1 FROM clones WHERE id = $1 OR (machine_id = $2 AND clone_path = $3))
+                AND NOT EXISTS(SELECT 1 FROM sessions WHERE id <> $4 AND machine_id = $2
+                               AND workspace_path = $3 AND status NOT IN ('expired', 'completed'))",
+            &[&run, &machine, &path, &child],
+        ).await?.try_get(0)?;
+        Ok(unbound.then_some(record))
     }).await
 }
