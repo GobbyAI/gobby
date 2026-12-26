@@ -399,6 +399,59 @@ async fn fresh_launch_uses_the_stricter_live_mode() {
 }
 
 #[tokio::test]
+async fn mode_change_on_relaunch_resets_plan_approval_and_feedback() {
+    let (provider, rig) = rig();
+    let session = prepare_with_feedback(&rig).await;
+    session.state().plan.approved = true;
+    provider.needed.store(true, Ordering::SeqCst);
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    let mut request = request("agy");
+    request.live_config = Some(LiveConfig {
+        mode: ChatMode::Plan,
+        ..LiveConfig::default()
+    });
+
+    rig.hosts.prepare(&request).await.unwrap();
+
+    assert_retained(&rig, &session);
+    let state = session.state();
+    assert!(
+        !state.plan.approved,
+        "the old plan approval must be cleared"
+    );
+    assert!(state.plan.feedback.is_none());
+    assert!(state.approved.iter().any(|key| key == "live-only"));
+}
+
+#[tokio::test]
+async fn mode_change_on_relaunch_resets_plan_only_after_retry_succeeds() {
+    let (provider, rig) = rig();
+    let session = prepare_with_feedback(&rig).await;
+    session.state().plan.approved = true;
+    provider.needed.store(true, Ordering::SeqCst);
+    provider.fail_start.store(true, Ordering::SeqCst);
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    let mut request = request("agy");
+    request.live_config = Some(LiveConfig {
+        mode: ChatMode::Plan,
+        ..LiveConfig::default()
+    });
+
+    assert!(rig.hosts.prepare(&request).await.is_err());
+    assert!(session.state().plan.approved);
+    assert_retained_feedback(&session);
+
+    provider.fail_start.store(false, Ordering::SeqCst);
+    rig.hosts.prepare(&request).await.unwrap();
+
+    assert_retained(&rig, &session);
+    let state = session.state();
+    assert!(!state.plan.approved, "the retry must still clear approval");
+    assert!(state.plan.feedback.is_none());
+    assert!(state.approved.iter().any(|key| key == "live-only"));
+}
+
+#[tokio::test]
 async fn default_provider_reuses_the_prepared_host() {
     let (provider, rig) = rig();
     let original = prepare(&rig, "claude").await;
