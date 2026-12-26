@@ -316,8 +316,9 @@ impl NativeSendParts {
             }
         }
         let result = if self.wait_for_turn(&channel.config).await {
-            // The stored binding and lease both have to survive the limiter wait.
-            // Nothing may await between these checks and the adapter call.
+            // The final guarded read admits the stored binding after the limiter wait.
+            // An edit committed before that read is visible; a later edit may overlap the send.
+            // After the transaction, check the lease and active adapter before calling the provider.
             let checked = self
                 .pool
                 .transaction(None, async |tx| {

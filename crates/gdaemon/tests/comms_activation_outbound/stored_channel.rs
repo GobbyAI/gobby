@@ -86,3 +86,37 @@ async fn a_name_reused_during_the_wait_settles_pending_sends_without_calling() -
     report(&wrong);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_disable_committed_during_the_wait_withholds_the_pending_send() -> Result<()> {
+    let rig = Rig::open(WAIT).await?;
+    let channel = rig
+        .channel("disable-during-wait", "slack", json!({}))
+        .await?;
+    rig.limiter.set_backoff(channel.id, BACKOFF);
+    let send = rig.start(Kind::Text, &channel.name, None, chat());
+    rig.until(&channel, "pending", Some(&send)).await?;
+    let editor = rig.pool.get().await?;
+    assert_eq!(
+        editor
+            .execute(
+                "UPDATE comms_channels SET enabled = false WHERE id = $1",
+                &[&channel.id],
+            )
+            .await?,
+        1,
+    );
+    assert!(
+        !rig.limiter.backoff_remaining(channel.id).is_zero(),
+        "disable must commit before the limiter releases the send",
+    );
+    assert!(matches!(
+        send.await?.outcome,
+        Ok(SendOutcome::Failed { .. })
+    ));
+    let row = rig.message(&channel).await?;
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["error"], "channel is no longer active");
+    assert_eq!(rig.peer.count(), 0);
+    Ok(())
+}
