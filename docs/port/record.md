@@ -10513,6 +10513,8 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **MCP server aliases resolve once in the native gateway for every caller (#26798, landing 1198).** Candidate `5cfb25528e4bbe42acd4a60276fa894fe18b0f5a` (GREEN `dad5d755` merged with `0.9.0` at `b3f290a0`) landed at `2a7d507082b844deae87512c94b95ed679b5a048`; activation at cutover. Named differences from Python (ruling `4de94094`): (1) Postgres lower() and Python str.lower() fold non-ASCII server names differently. (2) The tie order between case-variant config server names in one scope differs. idx_mcp_servers_name_project is a case-sensitive (name, project_id) index, so only the writers' lowercasing keeps the case-only tie unreachable. Orders 4735 RED and 4736 GREEN; runs on gobby#23382 matched 159/159 (GREEN) and 177/177 (merge, including the gw2 replay). Readers: GREEN static gobby#23329 `33b5fb24`, security `R23319-4736R3-fdb4702c`; merge static gobby#23407 `1cac4a13`, security `R23319-4736M-a5e49ee4`.
 
+- **Native MCP OAuth activation condition (#27426).** Before exposing native `mcp-auth` through normal routing, use the shared operator admission in `gobby_core::activation` from the landed fourth base (`63372a7e18f149b958cac0f7e18f1683bbbc86f6`). The activation test must show that an agent seat is refused before any OAuth network request. Registration and token dispatch check the lease immediately before sending. The fenced save refuses lost authority if a request already sent completes at the provider.
+
 <!-- gport:end found:MUX-1 -->
 
 ### MUX-2
