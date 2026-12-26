@@ -89,12 +89,12 @@ fn transaction_failure(error: TransactionError) -> ToolError {
     }
 }
 
-fn parse_run_id(run_id: &str) -> Result<Uuid, ToolError> {
+pub(super) fn parse_run_id(run_id: &str) -> Result<Uuid, ToolError> {
     Uuid::parse_str(run_id)
         .map_err(|_| raised(format!("invalid input syntax for type uuid: {run_id:?}")))
 }
 
-async fn get_run(pool: &Pool, run_id: &str) -> Result<Option<ExpansionRun>, ToolError> {
+pub(super) async fn get_run(pool: &Pool, run_id: &str) -> Result<Option<ExpansionRun>, ToolError> {
     let id = parse_run_id(run_id)?;
     pool.transaction(None, async |tx| expansion_runs::get(tx, id).await)
         .await
@@ -153,7 +153,7 @@ async fn latest(
     Ok(json!({"run": run.map(|run| run.summarize())}))
 }
 
-fn missing_run(run_id: &str) -> Value {
+pub(super) fn missing_run(run_id: &str) -> Value {
     json!({"error": format!("Expansion run {run_id} not found")})
 }
 
