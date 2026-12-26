@@ -12,7 +12,7 @@ use crate::periodic::registry::{BoundStep, GroupOrigin, GroupSpec, Registry, Seg
 pub(crate) fn native_schedule(
     registry: &Registry,
     succeeded: &BTreeSet<RecoverySlot>,
-    epoch: &ConfigEpoch,
+    epoch: Option<&ConfigEpoch>,
     authority: &NoWorkerAuthority,
     deps: AdmissionDeps,
     unsettled: &BTreeSet<usize>,
@@ -40,6 +40,10 @@ pub(crate) fn native_schedule(
             }
             Some(None) => continue,
         }
+        let Some(epoch) = epoch else {
+            withhold("withheld:config_unavailable".to_owned());
+            continue;
+        };
         let Some(first_run) = spec.native_first_run(epoch) else {
             withhold("withheld:not_built".to_owned());
             continue;
@@ -72,31 +76,38 @@ pub(crate) fn native_schedule(
         );
     }
 
-    // A row with a gap cannot prove any part of a mapped cohort.
-    let eligible: BTreeSet<_> = specs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, spec)| {
-            (!unsettled.contains(&index)
-                && missing_slot(spec, succeeded, deps).is_none()
-                && (spec.origin != GroupOrigin::WorkerRow || rows.contains_key(&index)))
-            .then_some(spec.group.as_str())
-        })
-        .collect();
-    rows.retain(|&index, _| {
-        let spec = &specs[index];
-        if registry.mapped_steps(spec).is_empty()
-            || mapped_receipts(registry, spec, succeeded, generation, |member| {
-                eligible.contains(member.group.as_str())
+    // A withheld row cannot prove a cohort. A row may link two cohorts, so rebuild
+    // eligibility after removing any rows until the admitted set stops shrinking.
+    while !rows.is_empty() {
+        let previous_count = rows.len();
+        let eligible: BTreeSet<_> = specs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, spec)| {
+                (!unsettled.contains(&index)
+                    && missing_slot(spec, succeeded, deps).is_none()
+                    && (spec.origin != GroupOrigin::WorkerRow || rows.contains_key(&index)))
+                .then_some(spec.group.as_str())
             })
-        {
-            return true;
-        }
-        registry.update(index, Some(generation), |status| {
-            status.withheld = Some("withheld:owner_binding_unproven".to_owned());
+            .collect();
+        rows.retain(|&index, _| {
+            let spec = &specs[index];
+            if registry.mapped_steps(spec).is_empty()
+                || mapped_receipts(registry, spec, succeeded, generation, |member| {
+                    eligible.contains(member.group.as_str())
+                })
+            {
+                return true;
+            }
+            registry.update(index, Some(generation), |status| {
+                status.withheld = Some("withheld:owner_binding_unproven".to_owned());
+            });
+            false
         });
-        false
-    });
+        if rows.len() == previous_count {
+            break;
+        }
+    }
     rows
 }
 

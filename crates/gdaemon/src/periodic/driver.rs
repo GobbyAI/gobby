@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gobby_core::family::ConfigEpoch;
 use gobby_core::recovery_step::RecoverySlot;
 use gobby_core::write_fence::WriteFence;
 use serde_json::Value;
@@ -543,14 +542,11 @@ impl Lease {
         let generation = current.id;
         let mut scheduled = match &current.owner {
             GenerationOwner::Native(proof) => {
-                let epoch = self
-                    .registry
-                    .capture_attempt()
-                    .map_or_else(ConfigEpoch::unpublished, |attempt| attempt.epoch);
+                let captured = self.registry.capture_attempt();
                 native_schedule(
                     &self.registry,
                     &current.succeeded,
-                    &epoch,
+                    captured.as_ref().map(|attempt| &attempt.epoch),
                     proof,
                     self.deps,
                     &current.withheld,
