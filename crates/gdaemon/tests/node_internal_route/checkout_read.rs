@@ -329,12 +329,56 @@ async fn checkout_read_effect_refuses_invalid_limits_without_sending() -> Result
                     query,
                 },
             );
-            let failure = timeout(TIMEOUT, read)
-                .await?
-                .expect_err("invalid limits accepted");
+            tokio::pin!(read);
+            let result = tokio::select! {
+                result = &mut read => result,
+                _ = command_frame(&mut peer) => anyhow::bail!("invalid limits sent a frame"),
+            };
+            let failure = result.expect_err("invalid limits accepted");
             assert_eq!(failure.code, "invalid_payload");
         }
         no_frame(&mut peer).await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn checkout_read_effect_refuses_oversized_and_invalid_content() -> Result<()> {
+    channel_database(async |db| {
+        let (hub, mut peer) = live(db).await?;
+        let effects = sender(&hub);
+        let project = Uuid::new_v4();
+        for (description, data) in [("oversized data", "YWJjZA=="), ("invalid base64", "%%%%")] {
+            let read = effects.checkout_read(
+                db.machine,
+                CheckoutRead {
+                    cwd: ROOT.into(),
+                    query: CheckoutQuery::Files {
+                        paths: vec![FILE.into()],
+                        read_limit: Some(3),
+                    },
+                },
+            );
+            tokio::pin!(read);
+            let frame = tokio::select! {
+                result = &mut read => anyhow::bail!("files read completed before sending: {result:?}"),
+                frame = command_frame(&mut peer) => frame,
+            };
+            let result = json!({
+                "root": ROOT, "project_id": project, "home": "/srv", "temp_dir": "/tmp",
+                "files": [{
+                    "path": FILE, "resolved": FILE, "kind": "file", "checkout_root": ROOT,
+                    "git_common_dir": "/srv/fixture/.git", "project_root": ROOT,
+                    "project_id": project, "data": data, "truncated": false,
+                }], "git": null,
+            });
+            peer.send(success(&frame, result)).await?;
+            let failure = timeout(TIMEOUT, read)
+                .await?
+                .expect_err(description);
+            assert_eq!(failure.code, "invalid_reply");
+        }
         Ok(())
     })
     .await
