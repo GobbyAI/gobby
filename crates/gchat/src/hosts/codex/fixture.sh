@@ -3,6 +3,9 @@
 wire="$0.wire"
 root="${0%/*}"
 printf 'start\n' >> "$wire"
+if [ "${PATH+x}" = x ]; then printf 'fixture-env PATH\n' >> "$wire"; fi
+if [ "${FIXTURE_PARENT_ONLY+x}" = x ]; then printf 'fixture-env FIXTURE_PARENT_ONLY\n' >> "$wire"; fi
+if [ "${GOBBY_AGENT_API_TOKEN+x}" = x ]; then printf 'fixture-env GOBBY_AGENT_API_TOKEN\n' >> "$wire"; fi
 trap 'printf "stop\n" >> "$wire"' EXIT
 trap 'exit 0' TERM
 
@@ -29,9 +32,20 @@ while IFS= read -r input; do
     id=$(printf '%s\n' "$input" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
     case "$input" in
         *'"method":"initialize"'*) reply '{}' ;;
+        *'"method":"model/list"'*)
+            reply '{"data":[{"id":"fixture-model","model":"fixture-model"},{"id":"fixture-next-model","model":"fixture-next-model"}],"nextCursor":null}'
+            ;;
         *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
             # BEFORE_THREAD_REPLY
-            reply "{\"thread\":{\"id\":\"thread-a\"},\"cwd\":\"$root\",\"model\":\"fixture-model\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"workspaceWrite\",\"networkAccess\":false,\"writableRoots\":[]}}"
+            transcript=
+            if [ -f "$root/fixture-transcript.jsonl" ]; then
+                transcript=",\"path\":\"$root/fixture-transcript.jsonl\""
+            fi
+            sandbox='{"type":"workspaceWrite","networkAccess":false,"writableRoots":[]}'
+            if [ "${FIXTURE_WRAPPED:-}" = 1 ]; then
+                sandbox='{"type":"dangerFullAccess"}'
+            fi
+            reply "{\"thread\":{\"id\":\"thread-a\"$transcript},\"cwd\":\"$root\",\"model\":\"fixture-model\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"sandbox\":$sandbox}"
             ;;
         *'"method":"turn/start"'*)
             # BEFORE_TURN_REPLY

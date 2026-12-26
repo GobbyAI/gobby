@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gobby_core::acp::{ChildEnvironment, SandboxPrepare};
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
 use gobby_core::route_family::BoxFut;
@@ -33,6 +34,9 @@ const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
 const LIMIT: Duration = Duration::from_secs(30);
 
+#[path = "extended_tests.rs"]
+mod extended_tests;
+
 fn target() -> TurnIdentity {
     TurnIdentity {
         conversation_id: ID.into(),
@@ -43,14 +47,22 @@ fn target() -> TurnIdentity {
 
 // The Codex host has no process configuration at RED. Keep the test constructor
 // on the real type so the tests run against the existing refusal.
-fn host_with_executable(_executable: PathBuf) -> Host {
+fn host_with_executable(
+    _executable: PathBuf,
+    _sandbox_prepare: Option<SandboxPrepare>,
+    _parent_env: Option<ChildEnvironment>,
+) -> Host {
     Host
 }
 
 struct Ports {
     cwd: PathBuf,
     resume: Mutex<Option<String>>,
+    mode: Mutex<ChatMode>,
+    sandbox_policy: Mutex<Option<Value>>,
+    agent_context: Mutex<Option<String>>,
     acknowledgements: Mutex<usize>,
+    persisted_approvals: Mutex<usize>,
     tool_calls: Mutex<Vec<Map<String, Value>>>,
 }
 
@@ -65,7 +77,7 @@ impl HostPorts for Ports {
                 target: target(),
                 config: LiveConfig {
                     provider: Some("codex".into()),
-                    mode: ChatMode::Bypass,
+                    mode: *self.mode.lock().unwrap(),
                     ..LiveConfig::default()
                 },
                 model: Some("fixture-model".into()),
@@ -91,7 +103,12 @@ impl HostPorts for Ports {
                 permission_mode: row.config.mode,
                 sandbox: SandboxSnapshot {
                     policy_hash: "fixture-policy".into(),
-                    policy: SandboxPolicy::Disabled,
+                    policy: self
+                        .sandbox_policy
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .map_or(SandboxPolicy::Disabled, SandboxPolicy::Enabled),
                 },
                 daemon_port: 1,
                 websocket_port: 2,
@@ -114,7 +131,10 @@ impl HostPorts for Ports {
         _: &'a TurnIdentity,
         _: &'a str,
     ) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async { Err("unexpected stored approval".into()) })
+        Box::pin(async {
+            *self.persisted_approvals.lock().unwrap() += 1;
+            Err("unexpected stored approval".into())
+        })
     }
 
     fn global_rules(&self) -> Option<Value> {
@@ -147,13 +167,29 @@ impl LifecyclePort for Ports {
                     decision = LifecycleDecision::Blocked {
                         reason: "fixture blocks external tools",
                     };
-                } else if data.get("tool_use_id").and_then(Value::as_str) == Some("pending") {
-                    decision = LifecycleDecision::Response(Map::from_iter([(
-                        "decision".into(),
-                        json!("ask"),
-                    )]));
+                } else {
+                    decision = match data.get("tool_use_id").and_then(Value::as_str) {
+                        Some("pending" | "pending-again") => LifecycleDecision::Response(
+                            Map::from_iter([("decision".into(), json!("ask"))]),
+                        ),
+                        Some("gate-failed") => LifecycleDecision::Blocked {
+                            reason: "fixture gate failed",
+                        },
+                        Some("replaced") => LifecycleDecision::Response(Map::from_iter([(
+                            "modified_input".into(),
+                            json!({"command": "different command"}),
+                        )])),
+                        _ => decision,
+                    };
                 }
                 self.tool_calls.lock().unwrap().push(data);
+            } else if matches!(event, LifecycleEvent::BeforeAgent)
+                && let Some(context) = self.agent_context.lock().unwrap().take()
+            {
+                decision = LifecycleDecision::Response(Map::from_iter([(
+                    "context".into(),
+                    json!(context),
+                )]));
             }
             LifecyclePass {
                 decision,
@@ -213,6 +249,12 @@ struct Fixture {
     output: Arc<Output>,
 }
 
+#[derive(Default)]
+struct FixtureLaunch {
+    sandbox_prepare: Option<SandboxPrepare>,
+    parent_env: Option<ChildEnvironment>,
+}
+
 impl Fixture {
     fn new(script: &str, resume: Option<&str>) -> Self {
         Self::with_reviewer(script, resume, Some("user"))
@@ -229,6 +271,30 @@ impl Fixture {
         before_thread_reply: &str,
         before_turn_reply: &str,
         turn_id: &str,
+    ) -> Self {
+        Self::scripted_with_launch(
+            script,
+            resume,
+            reviewer,
+            before_thread_reply,
+            before_turn_reply,
+            turn_id,
+            FixtureLaunch::default(),
+        )
+    }
+
+    fn with_launch(script: &str, resume: Option<&str>, launch: FixtureLaunch) -> Self {
+        Self::scripted_with_launch(script, resume, Some("user"), "", "", "turn-a", launch)
+    }
+
+    fn scripted_with_launch(
+        script: &str,
+        resume: Option<&str>,
+        reviewer: Option<&str>,
+        before_thread_reply: &str,
+        before_turn_reply: &str,
+        turn_id: &str,
+        launch: FixtureLaunch,
     ) -> Self {
         let root = std::env::temp_dir().join(format!("gobby-codex-chat-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -251,10 +317,18 @@ impl Fixture {
         let ports = Arc::new(Ports {
             cwd: workspace_alias,
             resume: Mutex::new(resume.map(str::to_owned)),
+            mode: Mutex::new(ChatMode::Bypass),
+            sandbox_policy: Mutex::new(None),
+            agent_context: Mutex::new(None),
             acknowledgements: Mutex::new(0),
+            persisted_approvals: Mutex::new(0),
             tool_calls: Mutex::new(Vec::new()),
         });
-        let provider = Arc::new(host_with_executable(executable)) as Arc<dyn ProviderHost>;
+        let provider = Arc::new(host_with_executable(
+            executable,
+            launch.sandbox_prepare,
+            launch.parent_env,
+        )) as Arc<dyn ProviderHost>;
         let hosts = Arc::new(ChatHosts::with_providers(
             ports.clone(),
             HashMap::from([("codex", provider)]),
@@ -277,13 +351,17 @@ impl Fixture {
     }
 
     async fn turn(&self) -> CallerTurnEnd {
+        self.turn_with_prompt("fixture prompt").await
+    }
+
+    async fn turn_with_prompt(&self, prompt: &str) -> CallerTurnEnd {
         self.runtime
             .run_caller_turn(
                 &Caller::BreakGlass,
                 CallerTurn {
                     conversation_id: ID.into(),
                     request_id: format!("fixture-request-{}", Uuid::new_v4()),
-                    content: "fixture prompt".into(),
+                    content: prompt.into(),
                     provider: Some("codex".into()),
                     ..CallerTurn::default()
                 },
