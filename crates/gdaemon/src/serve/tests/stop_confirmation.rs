@@ -14,8 +14,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{
-    ConfigEpoch, ConfigEpochPublisher, ConfigEpochSource, ContextParts, Extensions, FamilyContext,
-    config_channel,
+    ConfigEpoch, ConfigEpochPublisher, ContextParts, Extensions, FamilyContext, config_channel,
 };
 use gobby_core::grant::deployment_token;
 use gobby_core::hook_ledger::EpochScope;
@@ -30,6 +29,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::serving_owner::with_hub;
+use crate::family_start::ConfigEpochSource;
 use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions_for_backend,
