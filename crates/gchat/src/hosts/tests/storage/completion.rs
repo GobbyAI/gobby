@@ -104,11 +104,19 @@ async fn completion_omits_colliding_sdk_id_without_changing_either_row() -> Resu
         )
         .await?;
 
-    let done = finish(&pool, completion("claimed-sdk")).await?;
+    let done = finish(
+        &pool,
+        TurnCompletion {
+            context_window: Some(4096),
+            ..completion("claimed-sdk")
+        },
+    )
+    .await?;
     assert!(done.get("sdk_session_id").is_none());
     let rows = client
         .query(
-            "SELECT external_id, status FROM sessions WHERE id IN ($1, $2) ORDER BY seq_num",
+            "SELECT external_id, status, context_window FROM sessions
+             WHERE id IN ($1, $2) ORDER BY seq_num",
             &[&session, &other],
         )
         .await?;
@@ -117,6 +125,9 @@ async fn completion_omits_colliding_sdk_id_without_changing_either_row() -> Resu
     assert_eq!(rows[1].try_get::<_, &str>(0)?, "claimed-sdk");
     assert_eq!(rows[0].try_get::<_, &str>(1)?, "idle");
     assert_eq!(rows[1].try_get::<_, &str>(1)?, "idle");
+    assert_eq!(rows[0].try_get::<_, Option<i32>>(2)?, Some(4096));
+    assert_eq!(rows[1].try_get::<_, Option<i32>>(2)?, None);
+    assert_history(&pool, SECRET).await?;
     Ok(())
 }
 

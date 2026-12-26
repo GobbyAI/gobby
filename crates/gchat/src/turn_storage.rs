@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_sessions::hook_rows::{HookRows, HookSessionPatch, HookUsage};
 use gobby_sessions::mutate::{StatusSink, update_status_in};
+use gobby_sessions::usage_ledger::write_session_usage_in;
 use serde_json::{Value, json};
 
 use crate::hosts::state::{StorageOwner, StorageRole};
-use crate::ws_turn::{TurnHost, TurnRequest};
+use crate::ws_turn::{TurnCompletion, TurnHost, TurnRequest, TurnUsage};
 
 pub(crate) struct TurnStore {
     pool: Arc<Pool>,
@@ -97,6 +99,53 @@ impl TurnStorage {
         )
     }
 
+    pub(crate) async fn patch(&self, patch: HookSessionPatch<'_>) -> WriteResult {
+        self.result(
+            self.owner
+                .write(&self.pool, async |tx, row| {
+                    if patch.external_id.is_none_or(|id| id == row.external_id)
+                        && patch
+                            .model
+                            .is_none_or(|model| row.model.as_deref() == Some(model))
+                        && patch
+                            .reasoning_effort
+                            .is_none_or(|effort| row.reasoning_effort.as_deref() == effort)
+                    {
+                        return Ok(());
+                    }
+                    HookRows::new(&self.pool, &self.status_sink, None, row.machine_id)
+                        .update_in(tx, &row, patch)
+                        .await?;
+                    Ok(())
+                })
+                .await,
+            "chat session metadata",
+        )
+    }
+
+    pub(crate) async fn finish_usage(&self, completion: &TurnCompletion) {
+        let context_window = completion.context_window.map(i32::try_from).transpose();
+        let usage = completion.usage.as_ref().map(absolute_usage).transpose();
+        let (Ok(usage), Ok(context_window)) = (usage, context_window) else {
+            tracing::warn!(session_id = %self.session_id, "Chat completion usage is out of range");
+            return;
+        };
+        let usage = usage.flatten();
+        if usage.is_none() && context_window.is_none() {
+            return;
+        }
+        self.result(
+            self.owner
+                .write(&self.pool, async |tx, row| {
+                    write_session_usage_in(tx, row.id, usage.as_ref(), context_window, None)
+                        .await?;
+                    Ok(())
+                })
+                .await,
+            "chat completion usage",
+        );
+    }
+
     fn result<T>(&self, result: anyhow::Result<Option<T>>, operation: &'static str) -> WriteResult {
         match result {
             Ok(Some(_)) => WriteResult::Written,
@@ -114,6 +163,21 @@ impl TurnStorage {
             }
         }
     }
+}
+
+fn absolute_usage(usage: &TurnUsage) -> Result<Option<HookUsage<'_>>, std::num::TryFromIntError> {
+    if usage.total_input_tokens.is_none() && usage.output_tokens.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(HookUsage {
+        input_tokens: i64::try_from(usage.total_input_tokens.unwrap_or_default())?,
+        output_tokens: i64::try_from(usage.output_tokens.unwrap_or_default())?,
+        cache_creation_tokens: i64::try_from(
+            usage.cache_creation_input_tokens.unwrap_or_default(),
+        )?,
+        cache_read_tokens: i64::try_from(usage.cache_read_input_tokens.unwrap_or_default())?,
+        ..HookUsage::default()
+    }))
 }
 
 fn normalize_history_value(value: &mut Value) {

@@ -2,6 +2,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use gobby_core::family::websocket::{WsHandlerError, WsSender};
+use gobby_sessions::hook_rows::HookSessionPatch;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
@@ -154,7 +155,29 @@ pub(super) async fn run_turn(
                         .await;
                 }
             }
-            let done = control.while_running(output.done(completion)).await;
+            let done = match control.while_running(output.flush_final_segment()).await {
+                Some(Ok(())) => {
+                    let id = completion.sdk_session_id.as_str();
+                    let mut sdk_id = valid_sdk_id(id).then_some(id);
+                    if let (Some(storage), Some(id)) = (&control.storage, sdk_id)
+                        && control.cancellation.borrow().is_none()
+                        && storage
+                            .patch(HookSessionPatch {
+                                external_id: Some(id),
+                                ..HookSessionPatch::default()
+                            })
+                            .await
+                            != WriteResult::Written
+                    {
+                        sdk_id = None;
+                    }
+                    control
+                        .while_running(output.done(&completion, sdk_id))
+                        .await
+                }
+                Some(Err(error)) => Some(Err(error)),
+                None => None,
+            };
             if done.is_some()
                 && let Some(lifecycle) = lifecycle
             {
@@ -164,6 +187,11 @@ pub(super) async fn run_turn(
                         lifecycle.evaluate(LifecycleEvent::Stop, json!({"reason": "completed"})),
                     ))
                     .await;
+            }
+            if !control.shutting_down()
+                && let Some(storage) = &control.storage
+            {
+                storage.finish_usage(&completion).await;
             }
             done
         }
@@ -183,6 +211,10 @@ pub(super) async fn run_turn(
     }
     control.idle().await;
     result
+}
+
+fn valid_sdk_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 async fn announce(

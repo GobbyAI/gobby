@@ -287,7 +287,7 @@ impl<'a> TurnOutput<'a> {
         .await
     }
 
-    pub(crate) async fn done(&mut self, completion: TurnCompletion) -> Result<(), WsHandlerError> {
+    pub(crate) async fn flush_final_segment(&mut self) -> Result<(), WsHandlerError> {
         for result in std::mem::take(&mut self.early_results) {
             let call = ToolCallEvent {
                 tool_call_id: result.tool_call_id.clone(),
@@ -308,24 +308,26 @@ impl<'a> TurnOutput<'a> {
             self.emit_result(&result).await?;
         }
         self.save_segment().await;
+        Ok(())
+    }
+
+    pub(crate) async fn done(
+        &mut self,
+        completion: &TurnCompletion,
+        sdk_id: Option<&str>,
+    ) -> Result<(), WsHandlerError> {
         let mut fields =
             json!({"content": "", "done": true, "tool_calls_count": completion.tool_calls_count});
         if !self.session.session_ref.is_empty() {
             fields["session_ref"] = json!(self.session.session_ref);
         }
-        let sdk_id = &completion.sdk_session_id;
-        if !sdk_id.is_empty()
-            && sdk_id.len() <= 256
-            && !sdk_id
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control())
-        {
+        if let Some(sdk_id) = sdk_id {
             fields["sdk_session_id"] = json!(sdk_id);
         }
         if let Some(window) = completion.context_window {
             fields["context_window"] = json!(window);
         }
-        if let Some(usage) = completion.usage
+        if let Some(usage) = &completion.usage
             && (usage.total_input_tokens.is_some() || usage.input_tokens.is_some())
         {
             fields["usage"] = json!(usage);
