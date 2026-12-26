@@ -382,6 +382,38 @@ fn provider_changes(frames: &[Value]) -> Vec<(&str, &str)> {
         .collect()
 }
 
+#[test]
+fn provider_mode_change_reaches_both_live_sockets_before_done() {
+    // A synchronous lock inversion would also stall a Tokio timer on the same thread.
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let frames = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let rig = Rig::new();
+                rig.fake.normal_mode.store(true, Ordering::SeqCst);
+                rig.send("chat_message", "bind-mode-peer").await;
+                finish_probe(&rig).await;
+                let peer = rig.bind_peer().await;
+
+                rig.send("chat_message", TIGHTEN).await;
+                let owner_frames = finish_probe(&rig).await;
+                let peer_frames = std::mem::take(&mut *peer.0.lock().unwrap());
+                (owner_frames, peer_frames)
+            });
+        send.send(frames).unwrap();
+    });
+    let (owner_frames, peer_frames) = receive
+        .recv_timeout(WAIT * 3)
+        .expect("mode delivery and stream completion must finish without a lock inversion");
+    worker.join().unwrap();
+    assert_eq!(provider_changes(&owner_frames), [("plan", "plan")]);
+    assert_eq!(provider_changes(&peer_frames), [("plan", "plan")]);
+    assert_eq!(peer_frames.last().unwrap()["done"], true);
+}
+
 #[tokio::test]
 async fn provider_mode_never_exceeds_stored_ceiling_and_tool_gate_uses_effective_mode() {
     let rig = Rig::new();

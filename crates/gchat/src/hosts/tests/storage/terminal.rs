@@ -1,3 +1,5 @@
+use gobby_core::family::websocket::{WsDisconnectReason, WsLifecyclePort};
+
 use super::*;
 use crate::ws_turn::{TurnOwner, TurnUsage};
 
@@ -84,6 +86,116 @@ async fn pending_web_done_receipt_does_not_delay_history_usage_or_idle() -> Resu
         .await?;
     assert_eq!(row.try_get::<_, String>(0)?, "idle");
     assert_eq!(row.try_get::<_, i64>(1)?, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn completion_after_last_socket_rebinds_still_saves_history_usage_and_idle() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new();
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    *rig.fake.completion.lock().unwrap() = Some(TurnCompletion {
+        sdk_session_id: "finished-without-recipients".into(),
+        tool_calls_count: 0,
+        usage: Some(TurnUsage {
+            input_tokens: None,
+            output_tokens: Some(3),
+            total_input_tokens: None,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        }),
+        context_window: None,
+        duration_ms: None,
+    });
+    let host: Arc<dyn TurnHost> = rig.hosts.clone();
+    let mut request = request("claude");
+    request.request_id = lifecycle::ORPHAN_CANCEL.into();
+    let receipt = rig
+        .runtime
+        .launch_turn(
+            &host,
+            ID.into(),
+            request,
+            rig.connection.sender.clone(),
+            TurnOwner::Connection(rig.connection.id),
+        )
+        .await
+        .expect("fixture turn starts");
+    rig.receive_frames(&mut Vec::new(), |frame| frame["content"] == "ready to stop")
+        .await?;
+    let mut other = rig.runtime.conversation(ID).context("live conversation")?;
+    other.session_id = "22222222-0000-4000-8000-000000000099".into();
+    rig.runtime.register_conversation("other".into(), other);
+    rig.runtime
+        .handle(
+            &rig.connection,
+            "heartbeat",
+            json!({"conversation_id": "other"}),
+        )
+        .await
+        .expect("peer can bind its new conversation");
+    assert_eq!(
+        rig.runtime
+            .connection_conversation_id(rig.connection.id)
+            .as_deref(),
+        Some("other")
+    );
+    rig.fake.finish.notify_one();
+    assert!(tokio::time::timeout(WAIT, receipt).await??.is_ok());
+
+    let history = store::history(&pool, SESSION, 0, 10).await?;
+    assert_eq!(history.messages.len(), 2);
+    assert_eq!(history.messages[1].content, "ready to stop");
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT status, external_id, usage_output_tokens::bigint FROM sessions WHERE id = $1",
+            &[&Uuid::parse_str(SESSION)?],
+        )
+        .await?;
+    assert_eq!(row.try_get::<_, &str>(0)?, "idle");
+    assert_eq!(row.try_get::<_, &str>(1)?, "finished-without-recipients");
+    assert_eq!(row.try_get::<_, i64>(2)?, 3);
+    assert!(rig.frames().is_empty());
+    rig.start().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnect_during_stream_saves_partial_before_the_successor() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new();
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    rig.send("chat_message", lifecycle::ORPHAN_CANCEL).await;
+    rig.receive_frames(&mut Vec::new(), |frame| frame["content"] == "ready to stop")
+        .await?;
+    rig.runtime
+        .disconnected(&rig.connection, WsDisconnectReason::SocketClose)
+        .await
+        .expect("disconnect settles the old turn");
+    assert!(
+        rig.runtime
+            .connection_conversation_id(rig.connection.id)
+            .is_none()
+    );
+    assert!(rig.frames().is_empty());
+    rig.connection.id = WsConnectionId::new(2);
+    rig.start().await;
+
+    let history = store::history(&pool, SESSION, 0, 10).await?;
+    let contents: Vec<_> = history
+        .messages
+        .iter()
+        .map(|row| row.content.as_str())
+        .collect();
+    assert_eq!(contents, ["hello", "ready to stop", "hello"]);
     Ok(())
 }
 

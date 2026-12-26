@@ -548,6 +548,24 @@ impl Rig {
         std::mem::take(&mut *self.output.0.lock().unwrap())
     }
 
+    async fn bind_peer(&self) -> Arc<Output> {
+        let output = Arc::new(Output::default());
+        let connection = WsConnection {
+            id: WsConnectionId::new(2),
+            caller: Caller::BreakGlass,
+            sender: output.clone(),
+        };
+        self.runtime
+            .handle(&connection, "heartbeat", json!({"conversation_id": ID}))
+            .await
+            .unwrap();
+        assert_eq!(
+            self.runtime.connection_conversation(connection.id),
+            Some((ID.into(), PROJECT.into()))
+        );
+        output
+    }
+
     async fn receive_frames(
         &self,
         frames: &mut Vec<Value>,

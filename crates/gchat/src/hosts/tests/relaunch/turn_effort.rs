@@ -70,6 +70,7 @@ async fn combined_model_and_effort_change_restarts_once_and_commits_after_start(
 
     provider.fail_start.store(false, Ordering::SeqCst);
     complete(&rig, "restore-old", None).await?;
+    let peer = rig.bind_peer().await;
     assert_eq!(provider.launch_count(), 3);
     send_effort_and_model(&rig, "changed-combined", Some("low"), Some("new-model")).await;
     tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
@@ -111,6 +112,13 @@ async fn combined_model_and_effort_change_restarts_once_and_commits_after_start(
     assert_eq!(switched.len(), 1);
     assert_eq!(switched[0]["old_model"], "old");
     assert_eq!(switched[0]["new_model"], "new-model");
+    assert!(
+        peer.0
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|frame| frame["type"] != "model_switched")
+    );
     Ok(())
 }
 

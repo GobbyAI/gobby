@@ -75,7 +75,7 @@ async fn startup_failure_has_fixed_text_and_no_provider_details() {
     assert!(error.get("error_detail").is_none());
 }
 
-async fn wait_for_terminal(output: &Output) -> Value {
+pub(super) async fn wait_for_terminal(output: &Output) -> Value {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let notified = output.1.notified();

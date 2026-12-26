@@ -25,6 +25,8 @@ const MESSAGE_ID: &str = "fixture-message";
 
 #[path = "ws_turn/output_events.rs"]
 mod output_events;
+#[path = "ws_turn/recipients.rs"]
+mod recipients;
 #[path = "ws_turn/terminal_events.rs"]
 mod terminal_events;
 
@@ -33,16 +35,14 @@ struct Output(Mutex<Vec<Value>>, Notify);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                self.0
-                    .lock()
-                    .expect("replies")
-                    .push(serde_json::from_str(&text).expect("JSON reply"));
-                self.1.notify_one();
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            self.0
+                .lock()
+                .expect("replies")
+                .push(serde_json::from_str(&text).expect("JSON reply"));
+            self.1.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -200,6 +200,7 @@ struct FakeHost {
     events: Mutex<Vec<Event>>,
     started: Notify,
     resume_configuration: Notify,
+    resume_recipients: Notify,
 }
 
 struct BlockedStream<'a>(&'a FakeHost, &'a str);
@@ -280,6 +281,9 @@ impl TurnHost for FakeHost {
         output: &'a mut TurnOutput<'_>,
     ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
+            if request.content == recipients::STAGED_STREAM {
+                return recipients::staged_stream(self, output).await;
+            }
             if request.content == "block" {
                 let _stream = BlockedStream(self, &request.request_id);
                 self.started.notify_one();
