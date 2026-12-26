@@ -34,6 +34,10 @@ const VERSION_LIMIT: usize = 128;
 #[cfg(unix)]
 const WITNESSED_VERSION: &str = "1.1.21";
 #[cfg(unix)]
+const WITNESSED_SRT_VERSION: &str = "0.0.79";
+#[cfg(unix)]
+const SRT_PACKAGE: &str = "@anthropic-ai/sandbox-runtime";
+#[cfg(unix)]
 pub const AGY_LAUNCH_NONCE_ENV: &str = "GOBBY_AGY_LAUNCH_NONCE";
 #[cfg(unix)]
 const HOOKS_DISABLED_ENV: &str = "GOBBY_HOOKS_DISABLED";
@@ -183,7 +187,8 @@ struct ProbeFiles {
     registration: [u8; 32],
     ghook: [u8; 32],
     wrapper: [u8; 32],
-    runner: Option<[u8; 32]>,
+    runner: [u8; 32],
+    runtime_manifest: [u8; 32],
     command: String,
 }
 
@@ -221,25 +226,51 @@ impl PreparedAgyProbe {
         }
 
         let config = read_bounded(&self.srt_config).map_err(|_| ProbeError::UnpinnedSandbox)?;
-        if <[u8; 32]>::from(Sha256::digest(&config)) != self.srt_config_hash
-            || !config_denies_own_write(&config, &self.srt_config)
-        {
+        if <[u8; 32]>::from(Sha256::digest(&config)) != self.srt_config_hash {
             return Err(ProbeError::UnpinnedSandbox);
         }
-        let (wrapper, runner) = self.sandbox_files()?;
+        let (wrapper_path, runner_path) = self.sandbox_paths()?;
+        let wrapper = canonical_file(wrapper_path, true)
+            .and_then(file_hash)
+            .map_err(|_| ProbeError::UnpinnedSandbox)?;
+        let runner = canonical_file(runner_path, false)
+            .and_then(file_hash)
+            .map_err(|_| ProbeError::UnpinnedSandbox)?;
+        let manifest_path = runner_path
+            .parent()
+            .ok_or(ProbeError::UnpinnedSandbox)?
+            .join("node_modules")
+            .join(SRT_PACKAGE)
+            .join("package.json");
+        let runtime_manifest = read_runtime_manifest(&manifest_path)?;
+        verify_write_policy(
+            &config,
+            &self.chat_environment,
+            &[
+                &self.hook_registration,
+                &self.installed_ghook,
+                &self.srt_config,
+                wrapper_path,
+                runner_path,
+                &self.executable,
+                &manifest_path,
+            ],
+        )?;
         Ok(ProbeFiles {
             executable,
             registration: hook_registration_hash(&registration),
             ghook,
             wrapper,
             runner,
+            runtime_manifest,
             command,
         })
     }
 
-    fn sandbox_files(&self) -> Result<([u8; 32], Option<[u8; 32]>), ProbeError> {
+    fn sandbox_paths(&self) -> Result<(&Path, &Path), ProbeError> {
         let [
-            prefix @ ..,
+            wrapper,
+            runner,
             settings,
             config,
             violations,
@@ -250,11 +281,6 @@ impl PreparedAgyProbe {
         else {
             return Err(ProbeError::UnpinnedSandbox);
         };
-        let (wrapper, runner) = match prefix {
-            [wrapper] => (wrapper, None),
-            [wrapper, runner] => (wrapper, Some(runner)),
-            _ => return Err(ProbeError::UnpinnedSandbox),
-        };
         if settings != "--settings"
             || config != self.srt_config.as_os_str()
             || violations != "--violations"
@@ -264,14 +290,7 @@ impl PreparedAgyProbe {
         {
             return Err(ProbeError::UnpinnedSandbox);
         }
-        let wrapper = canonical_file(Path::new(wrapper), true)
-            .and_then(file_hash)
-            .map_err(|_| ProbeError::UnpinnedSandbox)?;
-        let runner = runner
-            .map(|path| canonical_file(Path::new(path), false).and_then(file_hash))
-            .transpose()
-            .map_err(|_| ProbeError::UnpinnedSandbox)?;
-        Ok((wrapper, runner))
+        Ok((Path::new(wrapper), Path::new(runner)))
     }
 }
 
@@ -373,18 +392,111 @@ fn contains_managed_registration(bytes: &[u8], command: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn config_denies_own_write(bytes: &[u8], path: &Path) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|config| {
-        config
-            .pointer("/filesystem/denyWrite")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|entries| {
-                entries
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .any(|entry| Path::new(entry) == path)
-            })
-    })
+fn read_runtime_manifest(path: &Path) -> Result<[u8; 32], ProbeError> {
+    #[derive(Deserialize)]
+    struct Package<'a> {
+        name: &'a str,
+        version: &'a str,
+    }
+
+    let bytes = read_bounded(path).map_err(|_| ProbeError::UnpinnedSandbox)?;
+    let package: Package<'_> =
+        serde_json::from_slice(&bytes).map_err(|_| ProbeError::UnpinnedSandbox)?;
+    if package.name != SRT_PACKAGE || package.version != WITNESSED_SRT_VERSION {
+        return Err(ProbeError::UnpinnedSandbox);
+    }
+    Ok(Sha256::digest(&bytes).into())
+}
+
+#[cfg(unix)]
+fn verify_write_policy(
+    bytes: &[u8],
+    environment: &ProviderEnvironment,
+    protected: &[&Path],
+) -> Result<(), ProbeError> {
+    #[derive(Deserialize)]
+    struct Config {
+        filesystem: Filesystem,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Filesystem {
+        allow_write: Vec<String>,
+        deny_write: Vec<String>,
+    }
+
+    let Config { filesystem } =
+        serde_json::from_slice(bytes).map_err(|_| ProbeError::UnpinnedSandbox)?;
+    let mut allowed = filesystem
+        .allow_write
+        .iter()
+        .map(|entry| resolve_write_entry(entry, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    let denied = filesystem
+        .deny_write
+        .iter()
+        .map(|entry| resolve_write_entry(entry, true))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let home = environment
+        .get(OsStr::new("HOME"))
+        .map(Path::new)
+        .filter(|home| home.is_absolute() && home.is_dir())
+        .ok_or(ProbeError::UnpinnedSandbox)?;
+    // SRT 0.0.79 adds these writable defaults to the rendered allowWrite list.
+    // Model /dev as writable because some of its default entries are process-local aliases.
+    for path in [
+        PathBuf::from("/dev"),
+        PathBuf::from("/tmp/claude"),
+        PathBuf::from("/private/tmp/claude"),
+        home.join(".npm/_logs"),
+        home.join(".claude/debug"),
+    ] {
+        allowed.push(resolve_default_grant(&path).map_err(|_| ProbeError::UnpinnedSandbox)?);
+    }
+
+    for file in protected {
+        if allowed.iter().any(|grant| file.starts_with(grant))
+            && !denied.iter().any(|deny| file.starts_with(deny))
+        {
+            return Err(ProbeError::UnpinnedSandbox);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn resolve_write_entry(entry: &str, require_canonical: bool) -> Result<PathBuf, ProbeError> {
+    let path = Path::new(entry);
+    if !path.is_absolute()
+        || entry.contains(['*', '?', '[', ']', '{', '}'])
+        || entry.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(ProbeError::UnpinnedSandbox);
+    }
+    let resolved = fs::canonicalize(path).map_err(|_| ProbeError::UnpinnedSandbox)?;
+    if require_canonical && resolved.as_os_str() != path.as_os_str() {
+        return Err(ProbeError::UnpinnedSandbox);
+    }
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+fn resolve_default_grant(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Resolve aliases in the existing prefix of a default SRT may create later.
+            match fs::symlink_metadata(path) {
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+                    let parent = path.parent().ok_or(error)?;
+                    let name = path.file_name().ok_or(missing)?;
+                    Ok(resolve_default_grant(parent)?.join(name))
+                }
+                _ => Err(error),
+            }
+        }
+        resolved => resolved,
+    }
 }
 
 #[cfg(unix)]
@@ -403,7 +515,10 @@ fn check_same_files(before: &ProbeFiles, after: &ProbeFiles) -> Result<(), Probe
     if before.registration != after.registration || before.ghook != after.ghook {
         return Err(ProbeError::MissingRegistration);
     }
-    if before.wrapper != after.wrapper || before.runner != after.runner {
+    if before.wrapper != after.wrapper
+        || before.runner != after.runner
+        || before.runtime_manifest != after.runtime_manifest
+    {
         return Err(ProbeError::UnpinnedSandbox);
     }
     Ok(())
@@ -466,7 +581,7 @@ pub async fn issue_agy_hook_proof(prepared: PreparedAgyProbe) -> Result<AgyHookP
     {
         return Err(ProbeError::DisabledHookEnvironment);
     }
-    if !matches!(prepared.sandbox.policy, SandboxPolicy::Enabled(_)) {
+    if !cfg!(target_os = "macos") || !matches!(prepared.sandbox.policy, SandboxPolicy::Enabled(_)) {
         return Err(ProbeError::UnpinnedSandbox);
     }
     if prepared
