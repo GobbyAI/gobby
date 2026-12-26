@@ -10,13 +10,24 @@ use super::{Interrupt, LOCAL, PROJECT, Rig, UNSETTLED, active_seat, before_resta
 
 const DEPLOYMENT: &str = "restart-reconcile-test";
 
-// These entry points are bound to the native steps after the tests-first commit.
-async fn reconcile_runs(_: &Rig, _: Option<&[Uuid]>, _: &[Uuid]) -> Result<(), RunReadError> {
-    Ok(())
+async fn reconcile_runs(
+    rig: &Rig,
+    selected: Option<&[Uuid]>,
+    excluded: &[Uuid],
+) -> Result<(), RunReadError> {
+    rig.hub
+        .host
+        .reconcile_restart_runs(selected, excluded)
+        .await
+        .map(|_| ())
 }
 
-async fn reconcile_sessions(_: &Rig, _: i64, _: &[Uuid]) -> Result<(), TransactionError> {
-    Ok(())
+async fn reconcile_sessions(
+    rig: &Rig,
+    horizon: i64,
+    excluded: &[Uuid],
+) -> Result<(), TransactionError> {
+    rig.hub.host.sweep_restart_sessions(horizon, excluded).await
 }
 
 async fn fenced_rig() -> Result<Rig> {

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use gobby_agents::host::{ComposerActivity, ComposerState};
-use gobby_core::postgres_pool::TransactionError;
+use gobby_core::postgres_pool::{FenceCapture, TransactionError};
 use gobby_sessions::wake_idle::{idle_prompt, idle_restart_stale};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -94,6 +94,84 @@ fn precedes(facts: &Facts, horizon_ms: i64) -> bool {
 }
 
 impl NativeAttentionHost {
+    /// Sweep the local stale terminal sessions carried by a safe restart barrier.
+    /// Host probes run before any write transaction or row lock.
+    pub(crate) async fn sweep_restart_sessions(
+        &self,
+        horizon_ms: i64,
+        excluded: &[Uuid],
+    ) -> Result<(), TransactionError> {
+        let pool = &self.pool;
+        let fence = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
+        fence.with_current_binding(pool, || ())?;
+        fence
+            .clone()
+            .scope(async {
+                let policy = self.restart.snapshot().await;
+                let client = pool.get().await?;
+                let rows = client
+                    .query(
+                        "SELECT id FROM sessions
+                 WHERE machine_id = $1 AND session_type = 'terminal' AND status = 'active'
+                   AND NOT id = ANY($2) AND last_activity IS NOT NULL
+                   AND FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint <= $3
+                   AND FLOOR(EXTRACT(EPOCH FROM last_activity) * 1000)::bigint <= $3
+                 ORDER BY updated_at DESC, id LIMIT 10000",
+                        &[&self.machine_id, &excluded, &horizon_ms],
+                    )
+                    .await?;
+                drop(client);
+                for row in rows {
+                    fence.with_current_binding(pool, || ())?;
+                    let id: Uuid = row.get(0);
+                    let Some(observed) = self.facts(id).await else {
+                        continue;
+                    };
+                    let Some(terminal) = observed.terminal else {
+                        continue;
+                    };
+                    if !precedes(&observed, horizon_ms)
+                        || self
+                            .confirm_restart_stale(&observed, horizon_ms)
+                            .await
+                            .is_err()
+                    {
+                        continue;
+                    }
+                    let held = self.restart.state.read().await;
+                    if *held != policy {
+                        break;
+                    }
+                    pool.fenced_transaction(None, async |tx| {
+                        fence.with_current_binding(pool, || ())?;
+                        let bound = tx
+                            .query_opt(
+                                "SELECT id FROM terminals WHERE id = $1 AND session_id = $2
+                         AND machine_id = $3 AND state IN ('pending', 'live') FOR SHARE",
+                                &[&terminal, &id, &self.machine_id],
+                            )
+                            .await?;
+                        let local = tx
+                            .query_opt(
+                                "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2
+                         AND session_type = 'terminal' FOR UPDATE",
+                                &[&id, &self.machine_id],
+                            )
+                            .await?;
+                        if bound.is_some() && local.is_some() {
+                            fence.with_current_binding(pool, || ())?;
+                            idle_restart_stale(tx, id, observed.updated_at, horizon_ms, &self.sink)
+                                .await?;
+                        }
+                        fence.with_current_binding(pool, || ())
+                    })
+                    .await?;
+                }
+                fence.with_current_binding(pool, || ())
+            })
+            .await
+    }
+
     /// Runs the restart reconcile while armed, then the idle-prompt reconcile, on an active
     /// row. Returns `idle` or why the row stayed active.
     pub(super) async fn reconcile(&self, session: Uuid) -> &'static str {
@@ -134,16 +212,8 @@ impl NativeAttentionHost {
         {
             return "not_stale";
         }
-        for _ in 0..2 {
-            if !restart_allows(&self.probe(observed).await) {
-                return "activity_unconfirmed";
-            }
-        }
-        let Some(current) = self.facts(observed.id).await else {
-            return "row_changed";
-        };
-        if current.updated_at != observed.updated_at || !precedes(&current, armed.horizon_ms) {
-            return "row_changed";
+        if let Err(reason) = self.confirm_restart_stale(observed, armed.horizon_ms).await {
+            return reason;
         }
         // A round that begins or arms meanwhile waits for this commit, or wins and stops it.
         let held = self.restart.state.read().await;
@@ -165,6 +235,28 @@ impl NativeAttentionHost {
             .await;
         drop(held);
         outcome(observed.id, idled)
+    }
+
+    async fn confirm_restart_stale(
+        &self,
+        observed: &Facts,
+        horizon_ms: i64,
+    ) -> Result<(), &'static str> {
+        for _ in 0..2 {
+            if !restart_allows(&self.probe(observed).await) {
+                return Err("activity_unconfirmed");
+            }
+        }
+        let Some(current) = self.facts(observed.id).await else {
+            return Err("row_changed");
+        };
+        if current.updated_at != observed.updated_at
+            || current.terminal != observed.terminal
+            || !precedes(&current, horizon_ms)
+        {
+            return Err("row_changed");
+        }
+        Ok(())
     }
 
     /// Python's `reconcile_idle_prompt_session`.

@@ -25,6 +25,7 @@ mod node;
 mod production;
 mod reconcile;
 mod record;
+mod recovery_steps;
 pub(crate) mod replay;
 mod response;
 mod state;
@@ -36,6 +37,7 @@ pub use production::{
     LedgerProbe, SeatForeground, SlotRoute, TranscriptTurn, focus_observer, load_ledger,
 };
 pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
+pub(crate) use recovery_steps::{install_restart_reconciliation, restart_reconciliation_cut};
 pub(crate) use subscription::ComposerFeed;
 use terminal::PaneIdentity;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
