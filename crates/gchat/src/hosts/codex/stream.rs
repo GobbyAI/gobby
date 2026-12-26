@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gobby_core::acp::ClientError;
 use gobby_core::acp::codex::{CodexNotification, CodexTurnOptions};
@@ -7,6 +7,7 @@ use tokio::sync::watch;
 
 use super::projection::Projection;
 use super::session_launch::Connection;
+use super::tool_projection::{Outcome, Tools};
 use super::transcript::Transcript;
 use crate::hosts::Callbacks;
 use crate::turn_output::TurnStreamError;
@@ -31,6 +32,18 @@ pub(super) async fn run(
     if !connection.authority.valid() || *interrupted.borrow() {
         return Err(TurnStreamError::Internal);
     }
+    let hooks = callbacks
+        .hooks(&request.request_id)
+        .map_err(|_| TurnStreamError::Internal)?;
+    let approvals = connection
+        .approvals
+        .begin(
+            connection.authority.clone(),
+            thread.0.clone(),
+            request.request_id.clone(),
+            callbacks.clone(),
+        )
+        .ok_or(TurnStreamError::Internal)?;
     let mut run = connection
         .client
         .run_turn(thread, options)
@@ -44,14 +57,19 @@ pub(super) async fn run(
         .prompt_delivered(&request.request_id)
         .await
         .map_err(|_| TurnStreamError::OutputClosed)?;
+    approvals.accept(&turn);
 
     let mut projection = Projection::default();
+    let mut tools = Tools::default();
     let mut revoked = connection.authority.revocations();
     let mut completed = false;
     loop {
         let event = tokio::select! {
             biased;
             () = wait_for_signal(&mut revoked) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1), connection.client.flush_request_replies(),
+                ).await;
                 let _ = run.cancel().await;
                 let _ = connection.client.stop().await;
                 return Err(TurnStreamError::Internal);
@@ -67,6 +85,10 @@ pub(super) async fn run(
         if !owns(&event, &thread.0, &turn) {
             continue;
         }
+        if let Outcome::Refused = tools.event(&event, &approvals, &hooks, output).await? {
+            let _ = run.cancel().await;
+            return Err(TurnStreamError::Internal);
+        }
         if event.method == "turn/completed" {
             let status = event.params["turn"]["status"]
                 .as_str()
@@ -80,13 +102,19 @@ pub(super) async fn run(
     }
     projection.finish_wire_text(output).await?;
     if let Some(transcript) = transcript {
-        projection
-            .recover_transcript(&transcript.appended(turn).await, output)
-            .await?;
+        let records = transcript.appended(turn).await;
+        if let Outcome::Refused = tools
+            .recover_transcript(&records, &approvals, &hooks, output)
+            .await?
+        {
+            return Err(TurnStreamError::Internal);
+        }
+        projection.recover_transcript(&records, output).await?;
     }
+    tools.finish_fallbacks(&hooks, output).await?;
     Ok(TurnCompletion {
         sdk_session_id: thread.0.clone(),
-        tool_calls_count: 0,
+        tool_calls_count: tools.count,
         usage: projection.usage,
         context_window: projection.context_window,
         duration_ms: u64::try_from(started.elapsed().as_millis()).ok(),

@@ -9,7 +9,7 @@ use crate::ws_turn::{TurnRequest, TurnSession};
 const MARKER_PATH: &str = "GOBBY_CODEX_TEST_DORMANCY_MARKER";
 
 #[tokio::test]
-async fn default_registry_and_empty_executable_refuse_without_launching_codex() {
+async fn default_registry_and_nonabsolute_executable_refuse_without_launching_codex() {
     let Some(marker_path) = std::env::var_os(MARKER_PATH) else {
         let fixture = Fixture::new(":", None);
         let fake_codex = fixture.root.join("codex");
@@ -22,7 +22,7 @@ async fn default_registry_and_empty_executable_refuse_without_launching_codex() 
         .unwrap();
         let (_, module) = module_path!().split_once("::").unwrap();
         let test = format!(
-            "{module}::default_registry_and_empty_executable_refuse_without_launching_codex"
+            "{module}::default_registry_and_nonabsolute_executable_refuse_without_launching_codex"
         );
         let child = Command::new(std::env::current_exe().unwrap())
             .env("PATH", path)
@@ -41,16 +41,18 @@ async fn default_registry_and_empty_executable_refuse_without_launching_codex() 
     };
 
     let marker_path = PathBuf::from(marker_path);
-    for use_default_registry in [true, false] {
+    for executable in [None, Some(""), Some("codex")] {
         let mut fixture = Fixture::new(":", Some("thread-a"));
         let ports = fixture.output.ports.clone();
-        let hosts = if use_default_registry {
-            ChatHosts::new(ports.clone())
-        } else {
-            ChatHosts::with_providers(
+        let hosts = match executable {
+            None => ChatHosts::new(ports.clone()),
+            Some(executable) => ChatHosts::with_providers(
                 ports.clone(),
-                HashMap::from([("codex", Arc::new(Host::default()) as Arc<dyn ProviderHost>)]),
-            )
+                HashMap::from([(
+                    "codex",
+                    Arc::new(Host::new(executable.into(), None)) as Arc<dyn ProviderHost>,
+                )]),
+            ),
         };
         fixture.runtime = ChatRuntime::default()
             .with_turn_host(Arc::new(hosts))

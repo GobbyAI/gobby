@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gobby_core::acp::SandboxPrepare;
-use gobby_core::acp::codex::{CodexCallbacks, CodexConnectionState, CodexTurnOptions};
+use gobby_core::acp::codex::{CodexConnectionState, CodexTurnOptions};
 use gobby_core::route_family::BoxFut;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use uuid::Uuid;
 
@@ -17,6 +17,10 @@ use crate::turn_output::TurnStreamError;
 use crate::ws_config::LiveConfig;
 use crate::ws_turn::{TurnCompletion, TurnIdentity, TurnOutput, TurnRequest, TurnSession};
 
+#[path = "approval_input.rs"]
+mod approval_input;
+#[path = "approvals.rs"]
+mod approvals;
 #[path = "authority.rs"]
 mod authority;
 #[path = "projection.rs"]
@@ -25,6 +29,8 @@ mod projection;
 mod session_launch;
 #[path = "stream.rs"]
 mod stream;
+#[path = "tool_projection.rs"]
+mod tool_projection;
 #[path = "transcript.rs"]
 mod transcript;
 
@@ -40,6 +46,7 @@ pub struct Host {
 
 type Sessions = Mutex<HashMap<TurnIdentity, Option<Arc<Session>>>>;
 
+// Cancelling launch releases this slot while CodexClient reaps its disconnected, unprompted child.
 struct Starting<'a> {
     sessions: &'a Sessions,
     target: &'a TurnIdentity,
@@ -130,7 +137,6 @@ impl Host {
                         &session.launch,
                         Some(&connection.thread.id.0),
                         state.model.clone(),
-                        refusing_callbacks(),
                     )
                     .await
                     .map_err(|_| TurnStreamError::Connection)?,
@@ -168,7 +174,6 @@ impl ProviderHost for Host {
                     &launch,
                     launch.provider_resume_id.as_deref(),
                     model.clone(),
-                    refusing_callbacks(),
                 )
                 .await?;
             let info = TurnSession {
@@ -341,37 +346,6 @@ fn turn_options(
         config_overrides,
         ..CodexTurnOptions::default()
     }
-}
-
-fn refusing_callbacks() -> CodexCallbacks {
-    let mut callbacks = CodexCallbacks::default();
-    for (method, reply) in [
-        (
-            "item/commandExecution/requestApproval",
-            json!({"decision":"decline"}),
-        ),
-        (
-            "item/fileChange/requestApproval",
-            json!({"decision":"decline"}),
-        ),
-        (
-            "item/permissions/requestApproval",
-            json!({"permissions":{},"scope":"turn"}),
-        ),
-        (
-            "mcpServer/elicitation/request",
-            json!({"action":"decline","content":null}),
-        ),
-    ] {
-        callbacks.requests.insert(
-            method.into(),
-            Arc::new(move |_| {
-                let reply = reply.clone();
-                Box::pin(async move { Ok(reply) })
-            }),
-        );
-    }
-    callbacks
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

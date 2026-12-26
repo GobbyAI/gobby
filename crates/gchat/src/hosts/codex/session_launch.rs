@@ -6,8 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use gobby_core::acp::codex::{
-    CodexCallbacks, CodexClient, CodexLaunchOptions, CodexSandboxAuthority, CodexThread,
-    CodexThreadOptions,
+    CodexClient, CodexLaunchOptions, CodexSandboxAuthority, CodexThread, CodexThreadOptions,
 };
 use gobby_core::acp::{
     ChildEnvironment, ClientError, SandboxOptions, SandboxPrepare, SandboxRequest, SessionId,
@@ -16,6 +15,7 @@ use gobby_core::child::{BASE_ENV_ALLOW, EnvPolicy, compose_env};
 use serde_json::json;
 
 use super::Authority;
+use super::approvals::Approvals;
 use crate::hosts::UNAVAILABLE;
 use crate::hosts::launch::{ProviderLaunch, SandboxPolicy};
 use crate::ws_turn::TurnIdentity;
@@ -31,6 +31,7 @@ pub(super) struct Connection {
     pub(super) client: CodexClient,
     pub(super) thread: CodexThread,
     pub(super) authority: Arc<Authority>,
+    pub(super) approvals: Arc<Approvals>,
     pub(super) retired: AtomicBool,
     pub(super) transcript_root: Option<PathBuf>,
     #[cfg(test)]
@@ -56,9 +57,8 @@ impl ProcessConfig {
         launch: &ProviderLaunch,
         resume: Option<&str>,
         model: Option<String>,
-        callbacks: CodexCallbacks,
     ) -> Result<Connection, String> {
-        if self.executable.as_os_str().is_empty() {
+        if !self.executable.is_absolute() {
             return Err(UNAVAILABLE.into());
         }
         let cwd = tokio::fs::canonicalize(&launch.cwd)
@@ -137,10 +137,13 @@ impl ProcessConfig {
         }
         let resume = resume.map(|id| SessionId(id.into()));
         let authority = Authority::new(cwd_text.into(), resume.clone(), sandbox);
-        let client = CodexClient::connect(options, callbacks)
+        let approvals = Arc::new(Approvals::default());
+        // Permit approval decisions in fake-provider tests until the live wire is verified.
+        let client = CodexClient::connect(options, approvals.callbacks(cfg!(all(test, unix))))
             .await
             .map_err(|_| UNAVAILABLE)?;
         client.register_notification_observer("thread/settings/updated", authority.observer());
+        client.register_notification_observer("item/started", approvals.file_observer());
         let thread_options = CodexThreadOptions {
             cwd: Some(cwd),
             terminal_context: Some(json!({
@@ -166,6 +169,7 @@ impl ProcessConfig {
                 client,
                 thread,
                 authority,
+                approvals,
                 retired: AtomicBool::new(false),
                 transcript_root,
                 #[cfg(test)]

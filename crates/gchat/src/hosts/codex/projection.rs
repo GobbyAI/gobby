@@ -143,10 +143,10 @@ impl Projection {
                         text = Some(assistant);
                     }
                 }
-                Some("event_msg") if payload["type"] == "token_count" => {
-                    if !payload["info"].is_null() {
-                        counts = Some(&payload["info"]);
-                    }
+                Some("event_msg")
+                    if payload["type"] == "token_count" && !payload["info"].is_null() =>
+                {
+                    counts = Some(&payload["info"]);
                 }
                 _ => {}
             }
@@ -189,7 +189,7 @@ impl Projection {
         if input.is_none() && output.is_none() && cached.is_none() && total_input.is_none() {
             return;
         }
-        let usage = self.usage.get_or_insert_with(|| TurnUsage {
+        let usage = self.usage.get_or_insert(TurnUsage {
             cache_creation_input_tokens: None,
             cache_read_input_tokens: None,
             input_tokens: None,

@@ -117,14 +117,13 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
     for choice in [ToolDecision::Approve, ToolDecision::Reject] {
         let wait = tokio::time::timeout(LIMIT, async {
             loop {
-                if let Some(snapshot) = ReconnectHost::pending(&*fixture.hosts, &target).await {
-                    if let Some(id) = snapshot
+                if let Some(snapshot) = ReconnectHost::pending(&*fixture.hosts, &target).await
+                    && let Some(id) = snapshot
                         .interactions
                         .first()
                         .and_then(|value| value["interaction_id"].as_str())
-                    {
-                        break id.to_owned();
-                    }
+                {
+                    break id.to_owned();
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

@@ -52,7 +52,7 @@ impl Transcript {
         file.seek(SeekFrom::Start(offset.checked_sub(1)?)).ok()?;
         let mut last = [0];
         file.read_exact(&mut last).ok()?;
-        (last == [b'\n']).then_some(Self { file, offset })
+        (last == *b"\n").then_some(Self { file, offset })
     }
 
     pub(super) async fn appended(self, turn_id: String) -> Vec<Value> {

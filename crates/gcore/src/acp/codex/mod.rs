@@ -572,6 +572,12 @@ impl CodexClient {
         self.shared.request("account/status", json!({})).await
     }
 
+    /// Wait for dispatched app-server requests to finish writing their replies.
+    pub async fn flush_request_replies(&self) {
+        let mut pending = self.shared.pending_answers.subscribe();
+        let _ = pending.wait_for(|count| *count == 0).await;
+    }
+
     /// Stop the connection and reap the child (`client_lifecycle.py:109-165`). The
     /// teardown runs on its own task, so it finishes even if this call is cancelled,
     /// and every caller waits for the same one. It cancels running callbacks and

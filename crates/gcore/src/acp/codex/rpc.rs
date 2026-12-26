@@ -8,7 +8,7 @@ use std::thread::ThreadId;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::super::ClientError;
@@ -74,6 +74,7 @@ pub(super) struct Shared {
     link: Mutex<Link>,
     /// Frame writes, request handlers and abandoned-turn interrupts; `None` once stopped.
     tasks: Mutex<Option<JoinSet<()>>>,
+    pub(super) pending_answers: watch::Sender<usize>,
     pub(super) handlers: Mutex<Handlers>,
     /// Held while a notification callback starts, so that `unsubscribe` can wait for it.
     starting: Mutex<()>,
@@ -98,6 +99,7 @@ impl Shared {
                 pending: HashMap::new(),
             }),
             tasks: Mutex::new(Some(JoinSet::new())),
+            pending_answers: watch::channel(0).0,
             handlers: Mutex::new(Handlers {
                 requests: callbacks.requests,
                 approval: callbacks.approval,
@@ -307,7 +309,13 @@ impl Shared {
         match (method, id) {
             // The app-server numbers its requests independently of ours.
             (Some(method), Some(id)) => {
-                self.spawn(self.clone().answer(id, method, take_params(&mut message)));
+                self.pending_answers.send_modify(|count| *count += 1);
+                let pending = PendingAnswer(self.pending_answers.clone());
+                let answer = self.clone().answer(id, method, take_params(&mut message));
+                self.spawn(async move {
+                    answer.await;
+                    drop(pending);
+                });
             }
             (None, Some(id)) => self.resolve(&id, message),
             (Some(method), None) => {
@@ -402,6 +410,14 @@ impl Shared {
                 && (!queued_for_thread(&notification, &run.thread_id)
                     || run.events.send(notification.clone()).is_ok())
         });
+    }
+}
+
+struct PendingAnswer(watch::Sender<usize>);
+
+impl Drop for PendingAnswer {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
