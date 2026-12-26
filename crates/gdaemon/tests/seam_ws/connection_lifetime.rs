@@ -53,6 +53,14 @@ fn no_period() -> ChannelTiming {
     }
 }
 
+/// [`no_period`] for a test in which a check may get no answer at all.
+fn no_period_silent() -> ChannelTiming {
+    ChannelTiming {
+        recheck_deadline: channel_timing().recheck_deadline,
+        ..no_period()
+    }
+}
+
 /// The limit lies well past a short outage of two periods, also on a loaded host.
 fn outage_timing() -> ChannelTiming {
     ChannelTiming {
@@ -138,6 +146,8 @@ impl KeyResolver for Keys {
 struct Runs {
     ended: Mutex<HashSet<String>>,
     unreadable: AtomicBool,
+    /// The next check is the last one that gets an answer.
+    last: AtomicBool,
 }
 
 impl Runs {
@@ -163,6 +173,9 @@ impl CapabilityLiveness for Runs {
         Box::pin(async move {
             if self.unreadable.load(Ordering::SeqCst) {
                 return Err(AuthorityUnavailable);
+            }
+            if self.last.swap(false, Ordering::SeqCst) {
+                self.outage(true);
             }
             Ok(self.live(claims))
         })
@@ -482,6 +495,18 @@ impl Fixture {
             assert_eq!(close.reason.as_str(), "Authentication required");
         }
         self.settled(open, &context).await;
+    }
+
+    /// Waits until the key store was asked more than `before` times.
+    async fn asked_past(&self, before: usize) {
+        let asked = async {
+            while self.keys.asked() <= before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), asked)
+            .await
+            .expect("another check");
     }
 
     async fn settled(&mut self, open: &mut Open, context: &str) {
@@ -1118,5 +1143,85 @@ async fn a_revoked_key_row_and_a_deleted_user_end_their_sockets() {
         .await;
     for (mut fixture, mut open, context) in opened {
         fixture.ended(&mut open, 4401, context).await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_check_after_a_logout_is_repeated_soon() {
+    for mode in MODES {
+        for outage in [Answer::Failing, Answer::Silent] {
+            let mut fixture = Setup::new(mode, no_period_silent()).start().await;
+            let mut open = fixture.open(&bearer(1), false).await;
+            fixture.alive(&mut open, "before the logout").await;
+            let before = fixture.keys.asked();
+            fixture.keys.answer(outage);
+            fixture.keys.forget(1);
+            fixture.call(LOGOUT).await;
+            fixture.asked_past(before).await;
+            fixture.keys.answer(Answer::Known);
+            fixture.ended(&mut open, 4401, "repeated check").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_first_check_is_repeated_soon_and_finds_the_expiry() {
+    for mode in MODES {
+        // The login lasts one hour and was made 3597 s ago.
+        let mut setup = Setup::new(mode, no_period());
+        setup.behind = Duration::from_secs(3597);
+        let mut fixture = setup.start().await;
+        let token = fixture.confined_login(SESSION);
+        // The upgrade gets the last answer, so the socket's first check fails.
+        fixture.runs.last.store(true, Ordering::SeqCst);
+        let mut open = fixture.open(&login(&token), true).await;
+        fixture.runs.outage(false);
+        fixture.ended(&mut open, 4401, "expiry").await;
+    }
+}
+
+#[tokio::test]
+async fn an_outage_after_a_logout_is_tolerated_no_longer_than_any_other() {
+    for mode in MODES {
+        for outage in [Answer::Failing, Answer::Silent] {
+            let timing = ChannelTiming {
+                idle_timeout: outage_timing().idle_timeout,
+                ..no_period_silent()
+            };
+            let mut fixture = Setup::new(mode, timing).start().await;
+            let mut open = fixture.open(&bearer(1), false).await;
+            fixture.alive(&mut open, "before the logout").await;
+            let before = fixture.keys.asked();
+            fixture.keys.answer(outage);
+            fixture.call(LOGOUT).await;
+            fixture.ended(&mut open, 1013, "long outage").await;
+            assert!(
+                fixture.keys.asked() > before + 1,
+                "{mode:?}: the check was not repeated"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_periodic_check_waits_for_the_next_period() {
+    for mode in MODES {
+        let timing = ChannelTiming {
+            key_recheck: Duration::from_secs(4),
+            ..no_period()
+        };
+        let mut fixture = Setup::new(mode, timing).start().await;
+        let mut open = fixture.open(&bearer(1), false).await;
+        fixture.alive(&mut open, "before the logout").await;
+        // An answered logout check owes nothing any more.
+        let before = fixture.keys.asked();
+        fixture.call(LOGOUT).await;
+        fixture.asked_past(before).await;
+        let before = fixture.keys.asked();
+        fixture.keys.answer(Answer::Failing);
+        fixture.asked_past(before).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(fixture.keys.asked(), before + 1, "{mode:?}");
+        fixture.alive(&mut open, "after a failed check").await;
     }
 }

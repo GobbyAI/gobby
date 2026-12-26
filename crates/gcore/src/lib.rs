@@ -24,6 +24,7 @@ pub mod protocol_text;
 // Always available - lightweight foundation modules.
 #[cfg(feature = "acp-client")]
 pub mod acp;
+pub mod activation;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
@@ -34,9 +35,11 @@ pub mod checkout_paths;
 pub mod child;
 pub mod config;
 pub mod degradation;
+pub mod dependencies;
 pub mod deployment;
 #[cfg(unix)]
 pub mod descriptor_seal;
+pub mod distribution;
 pub mod durable_file;
 #[cfg(feature = "postgres-pool")]
 pub mod embedding_generation;
@@ -50,6 +53,7 @@ pub mod hub_identity;
 pub mod installed_set;
 pub mod invisible_unicode;
 pub mod json;
+pub mod landing_freeze;
 #[cfg(feature = "postgres")]
 mod libpq;
 #[cfg(feature = "postgres")]
@@ -64,6 +68,7 @@ pub mod mcp_canonical;
 pub mod mermaid;
 #[cfg(all(test, unix))]
 pub(crate) mod mid_spawn;
+pub mod pid_file;
 pub mod posix_glob;
 pub mod presence;
 pub mod progress;

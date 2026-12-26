@@ -17,6 +17,7 @@ use gobby_daemon::front_door::waivers::WaiverManifest;
 use gobby_daemon::lifecycle::pid_file::{InheritedClaimError, InheritedClaimInput};
 use gobby_daemon::lifecycle::reexec::{ReexecTarget, reexec_self};
 use gobby_daemon::logging;
+use gobby_daemon::oneshot::{Caller, Oneshot};
 use gobby_daemon::periodic::sweep::run_sweep_cli;
 use gobby_daemon::serve::ServeExit;
 use gobby_daemon::startup::hub::{
@@ -57,6 +58,8 @@ enum Command {
         #[command(subcommand)]
         command: TranscriptsCommand,
     },
+    #[command(flatten)]
+    Oneshot(Oneshot),
 }
 
 #[derive(Debug, Subcommand)]
@@ -121,6 +124,8 @@ fn main() -> Result<()> {
     // SAFETY: only the watchdog dispatch, which starts no thread when it returns, runs before
     // this, so no other thread reads the environment.
     let inherited = unsafe { InheritedClaimInput::capture() };
+    // Before the loop below removes the agent token that marks a spawned caller.
+    let caller = Caller::capture();
     for name in INHERITED_IDENTITY {
         // SAFETY: still before any thread, logging, runtime or subprocess exists.
         unsafe { std::env::remove_var(name) };
@@ -173,6 +178,7 @@ fn main() -> Result<()> {
         Command::Transcripts {
             command: TranscriptsCommand::Check { format },
         } => check_transcripts(format),
+        Command::Oneshot(oneshot) => std::process::exit(oneshot.run(caller)),
     };
     if let Err(error) = &result
         && verifying

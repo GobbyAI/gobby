@@ -519,12 +519,12 @@ impl Mailbox {
         let persisted = self
             .pool
             .transaction(None, async |tx| {
-                if back_fence.is_some() {
-                    // Acquire the sender row once, near commit, without upgrading a
-                    // foreign-key key-share lock held by this BACK during fanout.
-                    tx.execute(
-                        "SET CONSTRAINTS inter_session_messages_from_session_fkey DEFERRED",
-                        &[],
+                if let Some(fence) = &back_fence {
+                    // Fence HOLD before our inserts take the trigger's NO KEY UPDATE lock.
+                    // Upgrading afterward could deadlock with HOLD's foreign-key KEY SHARE.
+                    tx.query_one(
+                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+                        &[&fence.sender],
                     )
                     .await?;
                 }
@@ -535,11 +535,6 @@ impl Mailbox {
                     }
                 }
                 if let Some(fence) = back_fence {
-                    tx.query_one(
-                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
-                        &[&fence.sender],
-                    )
-                    .await?;
                     // Python HOLD takes key-share on the same sender through its FK.
                     // A HOLD that won that lock is visible to this fresh statement.
                     let held = tx

@@ -1,0 +1,1 @@
+//! `gdaemon postgres-admin`.
