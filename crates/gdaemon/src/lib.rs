@@ -30,6 +30,7 @@ pub mod completion_delivery;
 pub mod cron_runtime;
 pub mod cwd_marker_checkouts;
 pub mod expansion_compile;
+pub mod expansion_runtime;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;

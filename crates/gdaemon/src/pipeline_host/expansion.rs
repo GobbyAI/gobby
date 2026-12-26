@@ -47,6 +47,14 @@ pub struct ExpansionCleanup {
 }
 
 impl ExpansionCleanup {
+    /// Startup entry while prepared recovery is still unavailable.
+    pub async fn recover_and_run(
+        &self,
+        _compiler: &crate::expansion_compile::ExpansionCompiler,
+    ) -> Result<usize, TransactionError> {
+        self.run().await
+    }
+
     /// Build the dormant cleanup with the startup lease pool and pipeline waiter.
     pub fn new(pool: Arc<Pool>, waiter: Arc<CompletionWaiter>) -> Self {
         Self { pool, waiter }
