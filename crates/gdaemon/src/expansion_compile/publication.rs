@@ -222,7 +222,7 @@ pub(super) async fn recover(
                             ensure_running(signal)?;
                         }
                         locked.checkout.verify(folder, &root)?;
-                        publish_coverage(folder, &path, candidate, &record, coverage)?;
+                        publish_coverage(folder, &path, candidate, &record, coverage, true)?;
                         Ok(())
                     })??;
                 }
