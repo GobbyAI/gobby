@@ -710,6 +710,7 @@ fn merge_verification_looks_up_bare_names_only_in_absolute_path_entries() -> Res
     assert_eq!(
         json!([found["exit_code"], found["stdout"], refused["error_code"]]),
         json!([0, "expected", "verification_executable_not_found"]),
+        "found: {found}, refused: {refused}",
     );
     Ok(())
 }
@@ -763,6 +764,7 @@ fn merge_verification_checks_checkout_relative_executable_paths() -> Result<()> 
             ["verification_executable_outside_checkout", null],
             ["verification_executable_outside_checkout", null],
         ]),
+        "direct: {direct}, within: {within}, parent: {parent}, escaping: {escaping}",
     );
     Ok(())
 }

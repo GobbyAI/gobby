@@ -1,15 +1,17 @@
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gobby_core::child::{
-    self, CancelSignal, Capture, ChildSpec, Cleanup, EnvPolicy, LeaderExit, ProviderEnvironment,
-    RunOutcome, RunSpec,
+    self, CancelSignal, Capture, Captured, ChildSpec, Cleanup, EnvPolicy, LeaderExit, LookupMode,
+    ProviderEnvironment, RunOutcome, RunSpec, resolve_executable,
 };
 use gobby_core::git_child::run_git_in_held_directory_capped;
+use gobby_core::held_directory;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project_metadata::{self, Metadata};
 use gobby_core::validation_detection::ValidationDetectionConfig;
@@ -226,42 +228,140 @@ fn unscoped_test(
 }
 
 fn has_test_scope(argv: &[String]) -> bool {
-    const SCOPE_FLAGS: &[&str] = &[
-        "--filter",
-        "--grep",
-        "--include",
-        "--package",
-        "--run",
-        "--test",
-        "--test-name-pattern",
-        "--test-path-pattern",
-        "--testNamePattern",
-        "--testPathPattern",
-        "-k",
-        "-m",
-        "-p",
-        "-t",
-    ];
-    const WIDE: &[&str] = &[".", "./", "...", "./...", "all"];
-    const COMMAND_WORDS: &[&str] = &[
-        "exec", "jest", "nextest", "phpunit", "pytest", "rspec", "run", "test", "tests", "vitest",
-    ];
-    let scoped = |arg: &str| !arg.is_empty() && !arg.starts_with('-') && !WIDE.contains(&arg);
-    for (index, token) in argv.iter().enumerate().skip(1) {
-        if SCOPE_FLAGS.contains(&token.as_str()) {
-            return argv.get(index + 1).is_some_and(|arg| scoped(arg));
-        }
-        if let Some((flag, value)) = token.split_once('=')
-            && SCOPE_FLAGS.contains(&flag)
+    let Some((executable, args)) = argv.split_first() else {
+        return false;
+    };
+    let executable = Path::new(executable)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(executable);
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let (runner, args) = match (executable, args.as_slice()) {
+        ("python" | "python3", ["-m", "pytest", rest @ ..])
+        | ("python" | "python3", ["-m", "coverage", "run", "-m", "pytest", rest @ ..])
+        | ("coverage", ["run", "-m", "pytest", rest @ ..]) => ("pytest", rest),
+        ("cargo", ["nextest", "run", rest @ ..]) => ("nextest", rest),
+        ("python" | "python3", ["-m", "coverage", "run", rest @ ..])
+        | ("coverage", ["run", rest @ ..]) => ("coverage", rest),
+        (runner @ ("npm" | "pnpm" | "yarn" | "bun"), ["run", _, rest @ ..]) => (runner, rest),
+        ("bundle", ["exec", "rspec", rest @ ..]) => ("rspec", rest),
+        (runner, ["test" | "tests" | "verify" | "check", rest @ ..])
+            if !matches!(
+                runner,
+                "pytest" | "jest" | "vitest" | "phpunit" | "rspec" | "bats"
+            ) =>
         {
-            return scoped(value);
+            (runner, rest)
+        }
+        (runner, rest) => (runner, rest),
+    };
+
+    let scoped = |arg: &str| {
+        !arg.is_empty()
+            && !arg.starts_with('-')
+            && !matches!(arg, "." | "./" | "..." | "./..." | "all")
+    };
+    let mut args = args.iter().copied();
+    let mut has_scope = false;
+    while let Some(token) = args.next() {
+        if token == "--" {
+            continue;
+        }
+        if !token.starts_with('-') {
+            if !scoped(token) {
+                return false;
+            }
+            has_scope = true;
+            continue;
+        }
+        let (flag, inline) = token
+            .split_once('=')
+            .map_or((token, None), |(flag, value)| (flag, Some(value)));
+        let scope_flag = match runner {
+            "pytest" => matches!(flag, "-k" | "-m"),
+            "cargo" => matches!(flag, "-p" | "--package" | "--test"),
+            "nextest" => matches!(flag, "-p" | "--package" | "--test" | "-E" | "--filter"),
+            "go" => matches!(flag, "-run" | "-test.run"),
+            _ => matches!(
+                flag,
+                "--filter"
+                    | "--grep"
+                    | "--include"
+                    | "--test-name-pattern"
+                    | "--test-path-pattern"
+                    | "--testNamePattern"
+                    | "--testPathPattern"
+                    | "-t"
+            ),
+        };
+        let takes_value = match runner {
+            "pytest" => matches!(
+                flag,
+                "--maxfail"
+                    | "-c"
+                    | "--tb"
+                    | "--rootdir"
+                    | "-o"
+                    | "--override-ini"
+                    | "-p"
+                    | "-n"
+                    | "--dist"
+                    | "--junitxml"
+                    | "--deselect"
+                    | "--ignore"
+                    | "--ignore-glob"
+            ),
+            "cargo" | "nextest" => matches!(
+                flag,
+                "-F" | "--features"
+                    | "-j"
+                    | "--jobs"
+                    | "--manifest-path"
+                    | "--target"
+                    | "--target-dir"
+                    | "--profile"
+                    | "--test-threads"
+                    | "--config"
+                    | "--exclude"
+            ),
+            "go" => matches!(flag, "-count" | "-timeout" | "-parallel" | "-p" | "-tags"),
+            _ => false,
+        };
+        if scope_flag || takes_value {
+            let Some(value) = inline
+                .or_else(|| args.next())
+                .filter(|value| !value.starts_with('-'))
+            else {
+                return false;
+            };
+            has_scope |= scope_flag && scoped(value);
+        } else if inline.is_none()
+            && !matches!(
+                flag,
+                "-q" | "-qq"
+                    | "-v"
+                    | "-vv"
+                    | "-s"
+                    | "-x"
+                    | "--quiet"
+                    | "--verbose"
+                    | "--locked"
+                    | "--offline"
+                    | "--release"
+                    | "--workspace"
+                    | "--all-features"
+                    | "--no-default-features"
+                    | "--exact"
+                    | "--nocapture"
+                    | "--ignored"
+                    | "--pyargs"
+            )
+        {
+            // A separate value after an unknown flag is ambiguous, including plugin options.
+            return false;
         }
     }
-    argv.iter()
-        .skip(1)
-        .map(String::as_str)
-        .find(|arg| !arg.starts_with('-') && !COMMAND_WORDS.contains(arg))
-        .is_some_and(scoped)
+    has_scope
 }
 
 fn direct_argv(command: &str) -> std::result::Result<Vec<String>, Value> {
@@ -367,10 +467,18 @@ async fn run_configured(
         .iter()
         .filter_map(|name| std::env::var_os(name).map(|value| ((*name).into(), value)))
         .collect();
-    environment
+    let path = environment
         .entry("PATH".into())
         .or_insert_with(|| "/usr/bin:/bin".into());
-    let child = ChildSpec::new(argv[0].as_str(), root).args(&argv[1..]).env(
+    let program = match verification_program(&argv[0], root, path) {
+        Ok(program) => program,
+        Err(refusal) => return refusal,
+    };
+    let directory = File::from(directory);
+    if !held_directory::still_names(root, &directory) {
+        return environment_failure("verification checkout directory changed");
+    }
+    let child = ChildSpec::new(program, root).args(&argv[1..]).env(
         environment,
         EnvPolicy::Clear {
             allow: SAFE_ENV,
@@ -384,18 +492,18 @@ async fn run_configured(
         stderr: Capture::Head(OUTPUT_LIMIT),
         leader_exit: LeaderExit::AwaitEof,
     }
-    .with_working_directory(Arc::new(File::from(directory)));
+    .with_working_directory(Arc::new(directory));
     match child::run(spec, Instant::now() + timeout, CancelSignal::new()).await {
         RunOutcome::Exited {
             code,
             capture,
             cleanup: Cleanup::Confirmed,
-        } if capture.io.is_none() => completed(code, &capture.stdout, &capture.stderr),
+        } if capture.io.is_none() => completed_configured(code, &capture),
         RunOutcome::Signaled {
             signal,
             capture,
             cleanup: Cleanup::Confirmed,
-        } if capture.io.is_none() => completed(-signal, &capture.stdout, &capture.stderr),
+        } if capture.io.is_none() => completed_configured(-signal, &capture),
         RunOutcome::TimedOut {
             cleanup: Cleanup::Confirmed,
             ..
@@ -405,6 +513,52 @@ async fn run_configured(
         }
         _ => environment_failure("verification process did not finish with confirmed cleanup"),
     }
+}
+
+fn verification_program(
+    program: &str,
+    root: &Path,
+    path: &OsStr,
+) -> std::result::Result<OsString, Value> {
+    let missing = || {
+        let mut reply = environment_failure("verification executable not found");
+        reply["error_code"] = json!("verification_executable_not_found");
+        reply
+    };
+    let refused = || {
+        let mut reply = rejected(
+            "verification executable path must stay in the checkout without parent traversal",
+        );
+        reply["error_code"] = json!("verification_executable_outside_checkout");
+        reply
+    };
+    let file = Path::new(program);
+    let candidate = if !file.is_absolute() && program.contains('/') {
+        if file.components().any(|part| part == Component::ParentDir) {
+            return Err(refused());
+        }
+        let joined = root.join(file);
+        let destination = joined.canonicalize().map_err(|_| missing())?;
+        if !destination.starts_with(root) {
+            return Err(refused());
+        }
+        joined.into_os_string()
+    } else {
+        file.as_os_str().to_owned()
+    };
+    resolve_executable(&candidate, root, Some(path), LookupMode::AbsolutePathOnly)
+        .ok_or_else(missing)
+}
+
+fn completed_configured(code: i32, capture: &Captured) -> Value {
+    let mut result = completed(code, &capture.stdout, &capture.stderr);
+    if capture.stdout_total > capture.stdout.len() as u64 {
+        result["stdout_truncated"] = json!(true);
+    }
+    if capture.stderr_total > capture.stderr.len() as u64 {
+        result["stderr_truncated"] = json!(true);
+    }
+    result
 }
 
 fn completed(code: i32, stdout: &[u8], stderr: &[u8]) -> Value {

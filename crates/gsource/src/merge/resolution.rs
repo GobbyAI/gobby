@@ -9,6 +9,7 @@ use super::operation::{Checkout, Error, Owner, Result, for_resolution, string};
 use super::repository::{FILE_MAX, stdout};
 use super::tools::{MergeResolver, text};
 
+// Use the daemon MergeModel's generation timeout as the total across all tiers.
 const MODEL_BUDGET: Duration = Duration::from_secs(90);
 const HUNK_SEPARATOR: &str = "---HUNK SEPARATOR---";
 const EMPTY_HUNK: &str = "__GOBBY_EMPTY_HUNK__";

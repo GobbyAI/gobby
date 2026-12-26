@@ -11006,14 +11006,28 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - A declared program runs directly in the held checkout directory. Its build or
   test recipes can evaluate files from that checkout. The daemon releases its
   transaction and metadata locks before launch, passes only the six permitted
-  environment keys, caps each configured-command output stream at 64 KiB, and
-  uses the shared child runner for time limits and process cleanup.
+  environment keys, and uses the shared child runner for time limits and process
+  cleanup. Python returns whole output. Native caps each configured-command stream
+  at 64 KiB and adds `stdout_truncated` or `stderr_truncated` only for a cut stream.
+- Native verification requires a test target or filter. Values of runner options
+  such as pytest `--maxfail` do not count as targets. Bare executable lookup uses
+  absolute entries from the allowed `PATH`. A declared checkout-relative path
+  must have no `..` component and its canonical destination must stay in the
+  checkout. A `.venv/bin/python` link to an external interpreter is refused,
+  unlike Python verification. A checkout-local `.venv/bin/pytest` script can run.
+  The path check and launch are separate operations, so a concurrent checkout
+  writer can change a file between them.
 - Python's start handler drops the AI result when Git still reports conflicts.
   Native start stores an entire validated tier under the original invocation's
   fence, leaves the parent resolution pending, and directs the caller to
-  `merge_apply`. Failed tiers leave the pending conflicts as they were. Apply
+  `merge_apply`. Failed tiers leave the pending conflicts as they were. If storing
+  suggestions fails after Git starts, the typed error carries the existing
+  resolution ID and directs the caller to `merge_status`. Apply
   checks the same worktree, index, merge identity, and original conflict bytes
   before writing the stored content. Resolve tries a whole-file answer when
-  hunk resolution fails.
+  hunk resolution fails. The aggregate model budget for the tiers of one call
+  matches the existing daemon `MergeModel` generation timeout of 90 seconds.
 - Default merge routing stays on Proxy. A live model check remains an activation
-  condition. The native test witnesses use a fake model.
+  condition. Before native merge routing is enabled, a sandboxed caller's declared
+  verification command must run inside that caller's sandbox or be refused. The
+  native test witnesses use a fake model.

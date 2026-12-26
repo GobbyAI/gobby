@@ -538,14 +538,24 @@ pub(super) async fn start(
                 "conflicts":paths.iter().map(|file|json!({"file":file})).collect::<Vec<_>>(),"resolved_files":[]}),
                 (!success).then_some(op)))
         }).await?;
-        if let (Some(op), Some(model)) = (op, resolver)
-            && let Some((tier, paths)) = super::resolution::suggest_at_start(checkout, resolution, &op, strategy, model).await?
-        {
-            reply["tier"] = json!(tier);
-            reply["needs_human_review"] = json!(false);
-            reply["conflicts"] = json!([]);
-            reply["resolved_files"] = json!(paths);
-            pending_apply(&mut reply);
+        if let (Some(op), Some(model)) = (op, resolver) {
+            match super::resolution::suggest_at_start(checkout, resolution, &op, strategy, model).await {
+                Ok(Some((tier, paths))) => {
+                    reply["tier"] = json!(tier);
+                    reply["needs_human_review"] = json!(false);
+                    reply["conflicts"] = json!([]);
+                    reply["resolved_files"] = json!(paths);
+                    pending_apply(&mut reply);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let mut recovery = error.reply("Could not store merge suggestions");
+                    recovery["resolution_id"] = json!(resolution);
+                    recovery["next_step"] = json!("merge_status");
+                    recovery["message"] = json!("The merge started. Inspect it with merge_status or end it with merge_abort.");
+                    return Ok(recovery);
+                }
+            }
         }
         Ok(reply)
     }.await;
