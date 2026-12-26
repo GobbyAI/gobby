@@ -28,6 +28,8 @@ mod interactions;
 mod lifecycle;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
+#[path = "tests/relaunch.rs"]
+mod relaunch;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
@@ -740,7 +742,15 @@ async fn missing_and_unknown_provider_refuse_without_starting_another() {
 
 #[tokio::test]
 async fn incomplete_providers_refuse_without_disclosing_the_request() {
-    let hosts = ChatHosts::new(Arc::new(Fake::default()));
+    struct RefusingProvider;
+    impl ProviderHost for RefusingProvider {}
+
+    let provider: Arc<dyn ProviderHost> = Arc::new(RefusingProvider);
+    let providers = crate::ws_turn::PROVIDERS
+        .into_iter()
+        .map(|name| (name, Arc::clone(&provider)))
+        .collect();
+    let hosts = ChatHosts::with_providers(Arc::new(Fake::default()), providers);
     for name in crate::ws_turn::PROVIDERS {
         let request = request(name);
         let Err(error) = hosts.prepare(&request).await else {
