@@ -335,6 +335,9 @@ mod mcp_completion;
 #[cfg(unix)]
 mod mcp_confined_lists;
 
+#[cfg(unix)]
+mod mcp_coordination_wait;
+
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
 mod mcp_discovery;
