@@ -323,7 +323,7 @@ impl RunControl {
     }
 
     /// Cancels an execution and kills the agents it spawned. A bound caller that does not own the
-    /// execution and every one of those agents is refused before anything changes.
+    /// execution and every agent listed before the stop is refused before anything changes.
     pub async fn cancel(
         &self,
         execution_id: Uuid,
@@ -335,7 +335,7 @@ impl RunControl {
         if terminal(execution.status) {
             return Ok(already_ended(execution.status));
         }
-        let (child, agents) = match self.targets(execution_id).await {
+        let (child, mut agents) = match self.targets(execution_id).await {
             Ok(targets) => targets,
             Err(error) if caller.is_some() => return Err(internal(error)),
             Err(_) => (None, Vec::new()),
@@ -389,8 +389,19 @@ impl RunControl {
                 )));
             }
         }
-        // Read again: the run may have registered its child session after the first read.
+        // Read again: the run may have registered its child session, or spawned an agent, after the
+        // first read. It is too late to refuse, so an agent the caller does not own is left alone.
         if let Ok(Some(child)) = self.child_session(execution_id).await {
+            for late in self.host.child_runs(child).await.unwrap_or_default() {
+                let known = agents.iter().any(|agent| agent.id == late.id);
+                let owned = match caller {
+                    Some(caller) => caller.require_owned(late.machine_id).await.is_ok(),
+                    None => true,
+                };
+                if !known && owned {
+                    agents.push(late);
+                }
+            }
             let _ = self.sessions.close(child).await;
         }
         for agent in agents {

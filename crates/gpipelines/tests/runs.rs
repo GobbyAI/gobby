@@ -31,11 +31,13 @@ use executor_support::{
 const NAME: &str = "synthetic-alpha";
 const AGENT: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0031);
 const FOREIGN: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0032);
+const LATE: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0033);
+const LATE_FOREIGN: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0034);
 const MEMORY: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0041);
 
 struct Host {
     machine: Option<Uuid>,
-    agents: Vec<ChildRun>,
+    agents: Arc<Mutex<Vec<ChildRun>>>,
     killed: Mutex<Vec<Uuid>>,
 }
 
@@ -49,7 +51,7 @@ impl RunHost for Host {
     }
     fn child_runs(&self, session: Uuid) -> BoxFuture<'_, Result<Vec<ChildRun>, String>> {
         assert_eq!(session, LIVE_CHILD.id, "only the pipeline's child session");
-        let agents = self.agents.clone();
+        let agents = self.agents.lock().unwrap().clone();
         Box::pin(async move { Ok(agents) })
     }
     fn kill(&self, run: Uuid) -> BoxFuture<'_, Result<(), String>> {
@@ -127,10 +129,17 @@ fn acting(tool: &'static str, act: Act) -> Arc<Tools> {
 
 /// A tool that never answers; the counter rises when its call is dropped.
 fn stuck(dropped: Arc<AtomicUsize>) -> Act {
-    struct OnDrop(Arc<AtomicUsize>);
+    stuck_until(Arc::new(move || {
+        dropped.fetch_add(1, Ordering::SeqCst);
+    }))
+}
+
+/// A tool that never answers, and what happens when its call is dropped.
+fn stuck_until(dropped: Arc<dyn Fn() + Send + Sync>) -> Act {
+    struct OnDrop(Arc<dyn Fn() + Send + Sync>);
     impl Drop for OnDrop {
         fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            (self.0)();
         }
     }
     Arc::new(move |_| {
@@ -185,10 +194,10 @@ fn rig_with(
 fn local() -> Host {
     Host {
         machine: Some(MACHINE),
-        agents: vec![ChildRun {
+        agents: Arc::new(Mutex::new(vec![ChildRun {
             id: AGENT,
             machine_id: MACHINE,
-        }],
+        }])),
         killed: Mutex::default(),
     }
 }
@@ -500,7 +509,12 @@ fn every_tool_call_carries_the_launcher_nested_runs_included() {
 /// A run held open in a tool call, and the counter of its drop.
 fn held(fx: &Fixture, host: Host) -> (Rig, Uuid, Arc<AtomicUsize>) {
     let dropped = Arc::new(AtomicUsize::new(0));
-    let tools = acting("hold", stuck(dropped.clone()));
+    let (rig, id) = held_by(fx, host, stuck(dropped.clone()));
+    (rig, id, dropped)
+}
+
+fn held_by(fx: &Fixture, host: Host, act: Act) -> (Rig, Uuid) {
+    let tools = acting("hold", act);
     let definition = steps(
         NAME,
         json!([tool_step("hold", "hold"), tool_step("next", "plain")]),
@@ -510,7 +524,64 @@ fn held(fx: &Fixture, host: Host) -> (Rig, Uuid, Arc<AtomicUsize>) {
     until(fx, "the held call", || {
         !tools.called.lock().unwrap().is_empty()
     });
-    (rig, id, dropped)
+    (rig, id)
+}
+
+/// Agents that appear between the first listing and the run's stop: the caller's own is killed
+/// too, one on a machine the caller does not own is left alone.
+#[test]
+fn a_cancel_stops_an_agent_spawned_while_the_run_was_stopping() {
+    let Some(fx) = Fixture::new() else { return };
+    let host = local();
+    let agents = host.agents.clone();
+    let spawn = Arc::new(move || {
+        agents.lock().unwrap().extend([
+            ChildRun {
+                id: LATE,
+                machine_id: MACHINE,
+            },
+            ChildRun {
+                id: LATE_FOREIGN,
+                machine_id: FOREIGN,
+            },
+        ]);
+    });
+    let (rig, id) = held_by(&fx, host, stuck_until(spawn));
+    let reply = fx.run(rig.control.cancel(id, Some(&Owner))).expect("reply");
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(*rig.host.killed.lock().unwrap(), vec![AGENT, LATE]);
+}
+
+/// The run is stopped but its row could not be written: the row reads running until a second
+/// cancel settles it.
+#[test]
+fn a_second_cancel_settles_a_row_the_first_could_not_write() {
+    let Some(fx) = Fixture::new() else { return };
+    let (rig, id, dropped) = held(&fx, local());
+    fx.sql(
+        "CREATE FUNCTION fixture_refuse() RETURNS trigger LANGUAGE plpgsql AS
+           'BEGIN RAISE EXCEPTION ''synthetic refusal''; END';
+         CREATE TRIGGER fixture_refuse BEFORE UPDATE ON pipeline_executions
+           FOR EACH ROW EXECUTE FUNCTION fixture_refuse();",
+    );
+    let first = fx.run(rig.control.cancel(id, Some(&Owner))).expect("reply");
+    assert_eq!(first["success"], false, "{first}");
+    let error = first["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("Failed to update execution status: "),
+        "{error}"
+    );
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(!rig.control.is_active(id));
+    assert_eq!(fx.execution(id).unwrap().status, ExecutionStatus::Running);
+    assert!(rig.host.killed.lock().unwrap().is_empty());
+
+    fx.sql("DROP TRIGGER fixture_refuse ON pipeline_executions");
+    let second = fx.run(rig.control.cancel(id, Some(&Owner))).expect("reply");
+    assert_eq!(second["success"], true, "{second}");
+    assert_eq!(fx.execution(id).unwrap().status, ExecutionStatus::Cancelled);
+    assert_eq!(*rig.host.killed.lock().unwrap(), vec![AGENT]);
+    assert_eq!(rig.sessions.closed(), vec![LIVE_CHILD.id]);
 }
 
 /// The recorded `owner_cancel` case, on a run that is going.
@@ -564,7 +635,7 @@ fn a_foreign_cancel_changes_nothing() {
         let Some(fx) = Fixture::new() else { return };
         let host = Host {
             machine,
-            agents,
+            agents: Arc::new(Mutex::new(agents)),
             killed: Mutex::default(),
         };
         let (rig, id, dropped) = held(&fx, host);
