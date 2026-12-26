@@ -269,6 +269,10 @@ def test_probe_reports_gdaemon_claim(tmp_path: Path, role: str) -> None:
         assert probe.role == role
         assert probe.generation == 1
         winner = pid_file.with_name("gobby.pid.lock").read_bytes()
+        if role == "daemon":
+            record = decode_record(winner)
+            assert record is not None
+            assert isinstance(record.get("birth_time_bits"), int)
         assert claim_pid_file(pid_file) is None
         assert pid_file.with_name("gobby.pid.lock").read_bytes() == winner
         output, errors = child.communicate("release\n", timeout=10)

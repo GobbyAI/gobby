@@ -14,6 +14,7 @@
 //!   malformed file names serde's error where Python names its decoder's.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -98,10 +99,10 @@ impl Tree {
         fs::set_permissions(self.marker(), fs::Permissions::from_mode(0o644)).expect("mode");
     }
 
-    fn env(&self, disabled: Option<&str>) -> HashMap<String, String> {
+    fn env(&self, disabled: Option<&str>) -> HashMap<String, OsString> {
         let mut env = HashMap::from([(
             "GOBBY_HOOKS_DIR".to_owned(),
-            self.hooks.display().to_string(),
+            self.hooks.as_os_str().to_owned(),
         )]);
         if let Some(value) = disabled {
             env.insert("GOBBY_HOOKS_DISABLED".into(), value.into());

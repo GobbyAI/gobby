@@ -81,13 +81,17 @@ enum Seed {
 struct Seeded {
     project: String,
     sessions: BTreeMap<String, String>,
-    target_guarded: bool,
+}
+
+#[derive(Deserialize)]
+struct StartupAgent {
+    name: String,
+    definition: Value,
 }
 
 fn case_seeds(client: &mut postgres::Client, corpus: &Path, case: &Case) -> Result<Seeded> {
     let project = Uuid::new_v5(&PILOT_NS, case.name.as_bytes()).to_string();
     let mut sessions = BTreeMap::new();
-    let mut target_guarded = false;
     for seed in &case.seed {
         match seed {
             Seed::Project {} => {
@@ -111,7 +115,6 @@ fn case_seeds(client: &mut postgres::Client, corpus: &Path, case: &Case) -> Resu
                     "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2::text::jsonb)",
                     &[&id, &json!({"_agent_type": agent}).to_string()],
                 )?;
-                target_guarded |= label == "target" && agent == "synthetic-wake-guarded";
                 ensure!(
                     sessions.insert(label.clone(), id).is_none(),
                     "duplicate principal {label}"
@@ -126,11 +129,7 @@ fn case_seeds(client: &mut postgres::Client, corpus: &Path, case: &Case) -> Resu
             }
         }
     }
-    Ok(Seeded {
-        project,
-        sessions,
-        target_guarded,
-    })
+    Ok(Seeded { project, sessions })
 }
 
 fn arguments(case: &Invocation, seeded: &Seeded) -> Result<Map<String, Value>> {
@@ -283,43 +282,9 @@ impl Upstream for ReplayPolicy {
     }
 }
 
-fn scripted_effects(case: &Case, seeded: &Seeded) -> Vec<Answer> {
+fn scripted_effects(case: &Case) -> Vec<Answer> {
     // Worker edges implied by the recorded seeds. No final tool responses are scripted here.
     let mut effects = Vec::new();
-    let bound_target = case.credential == "session:caller"
-        && case
-            .invocation
-            .arguments
-            .get("session_id")
-            .and_then(Value::as_str)
-            == Some("@session_id:target@");
-    // terminal_gap_wake_no_terminal admits the target; terminal_gap_wake_not_admitted's
-    // guarded target is withheld.
-    if bound_target && case.invocation.tool == "send_wake" {
-        let withheld = seeded
-            .sessions
-            .get("target")
-            .filter(|_| seeded.target_guarded)
-            .into_iter()
-            .collect::<Vec<_>>();
-        effects.push(Answer::Reply(
-            json!({"_type": "RecipientPolicy", "withheld": withheld}),
-        ));
-    }
-    // terminal_gap_keys_no_terminal and terminal_gap_wake_no_terminal: the gate finds no
-    // live terminal. terminal_gap_keys_speed_command refuses before the gate.
-    if bound_target
-        && !seeded.target_guarded
-        && !case
-            .invocation
-            .arguments
-            .get("keys")
-            .and_then(Value::as_str)
-            .is_some_and(|keys| keys.trim().eq_ignore_ascii_case("/fast"))
-    {
-        effects.push(Answer::Reply(json!({"_type": "SendKeysRefusal", "code": "send_keys_no_live_terminal",
-            "message": "send_keys refused: the target has no live terminal. Use gobby-agents:send_message for cross-session communication.", "recovery": null})));
-    }
     // terminal_gap_terminate_seeded_live: the worker kills the seeded live terminal.
     if case.invocation.tool == "terminate_terminal" && case.seed.iter().any(|seed| matches!(seed, Seed::Sql(file) if file == "terminal_gap_terminate_seeded_live.sql")) {
         effects.push(Answer::Reply(json!({"killed": true, "error": null})));
@@ -327,7 +292,12 @@ fn scripted_effects(case: &Case, seeded: &Seeded) -> Vec<Answer> {
     effects
 }
 
-fn replay_case(corpus: &Path, case: &Case, served: Served) -> Result<Option<Value>> {
+fn replay_case(
+    corpus: &Path,
+    case: &Case,
+    served: Served,
+    agents: &[StartupAgent],
+) -> Result<Option<Value>> {
     let Some(run) = open_database()? else {
         return Ok(None);
     };
@@ -335,6 +305,13 @@ fn replay_case(corpus: &Path, case: &Case, served: Served) -> Result<Option<Valu
     let key = api_key_format::generate();
     seed_api_key(&mut client, &key, CORPUS_MACHINE)?;
     let seeded = case_seeds(&mut client, corpus, case)?;
+    for agent in agents {
+        client.execute(
+            "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+             VALUES ($1, $2, true, $3, 'custom')",
+            &[&Uuid::new_v4(), &agent.name, &agent.definition],
+        )?;
+    }
     drop(client);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -342,7 +319,7 @@ fn replay_case(corpus: &Path, case: &Case, served: Served) -> Result<Option<Valu
     runtime.block_on(async {
         let pool = pool_for(&run)?;
         let (inbound, context) = replay_context(case, &seeded, &key, Arc::clone(&pool)).await?;
-        let answers = scripted_effects(case, &seeded);
+        let answers = scripted_effects(case);
         let script = rig(answers);
         let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
         let registry = ToolRegistry::new(vec![family(
@@ -414,6 +391,10 @@ fn replay_case(corpus: &Path, case: &Case, served: Served) -> Result<Option<Valu
 #[test]
 fn recorded_terminal_tools_replay_through_native_registry() -> Result<()> {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/v3");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(corpus.join("manifest.json"))?)?;
+    let agents: Vec<StartupAgent> = serde_json::from_value(
+        manifest["startup"]["terminal_gap"]["definitions"]["agents"].clone(),
+    )?;
     let mut cases = Vec::new();
     for entry in std::fs::read_dir(&corpus)? {
         let path = entry?.path();
@@ -448,8 +429,8 @@ fn recorded_terminal_tools_replay_through_native_registry() -> Result<()> {
             "unexpected tool in {}",
             case.name
         );
-        let Some(actual) =
-            replay_case(&corpus, &case, Served::RestPerTool).with_context(|| case.name.clone())?
+        let Some(actual) = replay_case(&corpus, &case, Served::RestPerTool, &agents)
+            .with_context(|| case.name.clone())?
         else {
             return Ok(());
         };
@@ -470,7 +451,7 @@ fn rest_call_wraps_the_normalized_terminal_success() -> Result<()> {
     let case: Case = serde_json::from_str(&std::fs::read_to_string(
         corpus.join("terminal_gap_terminate_seeded_live.json"),
     )?)?;
-    let Some(actual) = replay_case(&corpus, &case, Served::RestCall)? else {
+    let Some(actual) = replay_case(&corpus, &case, Served::RestCall, &[])? else {
         return Ok(());
     };
     assert_eq!(actual, case.response);

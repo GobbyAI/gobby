@@ -89,8 +89,38 @@ impl FenceCapture {
         Ok(effect())
     }
 
+    /// Long-lived workers must stop admitting writes after local revocation,
+    /// even when the database epoch has not advanced yet.
+    pub fn is_current(&self) -> bool {
+        match (&self.binding, self.slot.current()) {
+            (Binding::Dormant, Binding::Dormant) => true,
+            (Binding::Armed(original), Binding::Armed(current)) => Arc::ptr_eq(original, &current),
+            _ => false,
+        }
+    }
+
     pub fn is_armed_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
+    }
+
+    /// Whether the pool still hands out the fence this capture holds: armed, and neither revoked
+    /// nor rebound to another lease since.
+    pub fn is_current_for(&self, pool: &Pool) -> bool {
+        Arc::ptr_eq(&self.slot, &pool.fence)
+            && matches!(
+                (&self.binding, pool.fence.current()),
+                (Binding::Armed(captured), Binding::Armed(live)) if *captured == live
+            )
+    }
+
+    /// Whether both captures took the same armed binding of the same pool. A lease that was lost
+    /// and won again in between is another binding, whatever its epoch.
+    pub fn same_lease(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+            && matches!(
+                (&self.binding, &other.binding),
+                (Binding::Armed(mine), Binding::Armed(theirs)) if Arc::ptr_eq(mine, theirs)
+            )
     }
 
     /// Runs `work` with this capture in force: the captured pool's transactions inside it use

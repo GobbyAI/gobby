@@ -627,6 +627,140 @@ fn a_degraded_zero_exit_child_is_a_command_failure() {
 }
 
 #[cfg(unix)]
+// test-quality: allow NO_ASSERTION -- stop_child checks child exit and that the released child cannot persist a write.
+#[test]
+fn stopped_sync_reaps_its_child_before_returning() {
+    stop_child(false, End::Stop);
+}
+
+#[cfg(unix)]
+// test-quality: allow NO_ASSERTION -- stop_child checks child exit and that the released child cannot persist a write.
+#[test]
+fn stopped_maintenance_reaps_its_child_before_returning() {
+    stop_child(true, End::Stop);
+}
+
+#[cfg(unix)]
+// test-quality: allow NO_ASSERTION -- stop_child checks child exit and that the released child cannot persist a write.
+#[test]
+fn dropping_the_driver_future_cancels_the_sync_child() {
+    stop_child(false, End::Drop);
+}
+
+#[cfg(unix)]
+// test-quality: allow NO_ASSERTION -- stop_child checks child exit and that the released child cannot persist a write.
+#[test]
+fn a_maintenance_child_cannot_write_after_the_pass_deadline_and_stop() {
+    stop_child(true, End::Deadline);
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Stop,
+    Drop,
+    Deadline,
+}
+
+#[cfg(unix)]
+fn stop_child(maintenance: bool, end: End) {
+    use gobby_codeindex::jobs::maintenance::{GcodeCliReindexer, Reindexer};
+    use gobby_codeindex::jobs::{JobOutcome, JobSlot, JobSpec, run_blocking};
+    use gobby_core::periodic::NativeStop;
+
+    let dir = tempfile::tempdir().expect("isolated child");
+    let root = dir.path().to_owned();
+    let started = root.join("started");
+    let release = root.join("release");
+    let committed = root.join("committed");
+    let binary = fake_gcode(
+        &root,
+        r#"cd "$(dirname "$0")" || exit 1
+touch started
+while [ ! -e release ]; do sleep 0.02; done
+touch committed
+echo '{}'"#,
+    );
+    let spec = JobSpec {
+        name: "code-index-stop-test",
+        timeout_key: "code_index.test_timeout_seconds",
+    };
+    let slot = JobSlot::default();
+    let (stopper, stop) = tokio::sync::watch::channel(false);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("test runtime");
+    let deadline = if end == End::Deadline {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(30)
+    };
+    let run = run_blocking(&spec, &slot, deadline, NativeStop(stop), move |_| {
+        let timeout = Duration::from_secs(20);
+        let env = ProviderEnvironment::new();
+        if maintenance {
+            GcodeCliReindexer::new(binary).reindex(&root, &env, timeout);
+        } else {
+            let _ = GcodeCliProjector::new(binary, env).sync_graph(&root, "src/a.rs", timeout);
+        }
+        Ok(())
+    });
+    let outcome = rt.block_on(async {
+        tokio::pin!(run);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !started.exists() {
+            assert!(Instant::now() < until, "child did not start");
+            tokio::select! {
+                result = &mut run => panic!("child returned before the stop: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        match end {
+            End::Stop => {
+                stopper.send(true).expect("stop the step");
+                Some(tokio::time::timeout(Duration::from_secs(5), run).await)
+            }
+            End::Drop => None,
+            End::Deadline => Some(tokio::time::timeout(Duration::from_secs(5), run).await),
+        }
+    });
+    if end == End::Deadline {
+        // The driver has already returned. A later daemon stop cannot rely on a
+        // receiver still being polled to protect the job's remaining work.
+        let _ = stopper.send(true);
+    }
+    let returned_early = slot.is_busy();
+    if end != End::Stop {
+        let until = Instant::now() + Duration::from_secs(5);
+        while slot.is_busy() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    std::fs::write(release, "").expect("release a surviving child");
+    let until = Instant::now() + Duration::from_secs(5);
+    while slot.is_busy() {
+        assert!(Instant::now() < until, "worker did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !committed.exists(),
+        "child wrote after stop, maintenance={maintenance}"
+    );
+    if end == End::Stop {
+        assert!(!returned_early, "step returned before the child was reaped");
+    }
+    if let Some(outcome) = outcome {
+        let expected = if end == End::Deadline {
+            JobOutcome::DeadlineExceeded(deadline)
+        } else {
+            JobOutcome::Stopped
+        };
+        assert_eq!(outcome.expect("step exceeded its stop budget"), expected);
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn a_child_past_its_timeout_is_stopped_as_a_timeout() {
     let dir = tempfile::tempdir().expect("tempdir");

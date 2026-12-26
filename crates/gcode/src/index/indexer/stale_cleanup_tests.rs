@@ -271,6 +271,7 @@ fn test_context(database_url: String, project_root: PathBuf, project_id: String)
         code_vectors: crate::config::CodeVectorSettings::default(),
         machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,

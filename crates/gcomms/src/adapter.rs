@@ -9,6 +9,8 @@
 //! added after 1.0 without a contract change.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -42,6 +44,29 @@ pub enum AdapterError {
 
 /// An adapter call.
 pub type AdapterCall<'a, T> = BoxFut<'a, Result<T, AdapterError>>;
+
+/// Publishes the wait from an adapter's rate-limited request.
+pub type RateLimitSink = Arc<dyn Fn(Duration) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct RateLimitReporter(Mutex<Option<RateLimitSink>>);
+
+impl RateLimitReporter {
+    pub(crate) fn bind(&self, sink: RateLimitSink) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    pub(crate) fn report(&self, wait: Duration) {
+        let sink = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink(wait);
+        }
+    }
+}
 
 /// Resolves a `$secret:<name>` reference in channel configuration (Python's `secret_resolver`).
 pub trait SecretLookup: Send + Sync {
@@ -139,6 +164,9 @@ pub struct OutboundMessage {
 
 /// A platform's adapter. One value serves one configured channel.
 pub trait ChannelAdapter: Send + Sync {
+    /// Bind the active channel's rate-limit sink if the transport reports HTTP 429s.
+    fn bind_rate_limit(&self, _sink: RateLimitSink) {}
+
     /// Whether the platform pushes inbound messages to a webhook (Python's
     /// `supports_webhooks`).
     fn supports_webhooks(&self) -> bool;

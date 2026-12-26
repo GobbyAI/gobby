@@ -103,7 +103,10 @@ pub async fn session_detail(
 /// A count its owner could not answer is zero, and the others still answer.
 fn counted(name: &'static str, count: Result<i64, DomainError>) -> i64 {
     count.unwrap_or_else(|error| {
-        tracing::warn!(%error, "session {name} count failed");
+        tracing::warn!(
+            error_class = error.class().as_str(),
+            "session {name} count failed"
+        );
         0
     })
 }
@@ -186,7 +189,10 @@ async fn event_window(pool: &Pool, session_id: Uuid) -> Option<i32> {
         })
         .await;
     read.unwrap_or_else(|error: TransactionError| {
-        tracing::warn!(%error, "token event context window read failed");
+        tracing::warn!(
+            error_class = error.log_class(),
+            "token event context window read failed"
+        );
         None
     })
 }

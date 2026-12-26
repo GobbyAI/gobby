@@ -267,7 +267,12 @@ fn agy_argv(payload: &SpawnPayload, cwd: &Path) -> Vec<String> {
     push_optional(&mut argv, "--model", &payload.model);
     push_optional(&mut argv, "--effort", &payload.reasoning_effort);
     if !payload.prompt.is_empty() {
-        push_pair(&mut argv, "--print", &payload.prompt);
+        let prompt_flag = if payload.execution_mode.as_deref() == Some("interactive") {
+            "--prompt-interactive"
+        } else {
+            "--print"
+        };
+        push_pair(&mut argv, prompt_flag, &payload.prompt);
     }
     argv.push("--sandbox=false".into());
     argv

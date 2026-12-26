@@ -72,6 +72,7 @@ pub mod confined_lists;
 pub mod discovery;
 pub mod dispatch;
 mod error_code;
+pub mod external;
 pub mod guards;
 pub mod in_process;
 pub mod intercept;

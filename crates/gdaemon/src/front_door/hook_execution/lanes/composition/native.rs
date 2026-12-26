@@ -309,6 +309,7 @@ impl DoorHandlers<'_> {
                 owner_context: &owner_context,
                 caller: local_caller,
                 clear,
+                scan: &caller.scan,
             })
             .await?;
 
@@ -569,6 +570,7 @@ impl HookHandlers for DoorHandlers<'_> {
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
                 BeforeTool | AfterTool => {
                     let delivery = ToolDelivery {
+                        edit_trigger: self.delivery.edit_trigger.as_ref(),
                         binding: self.row().map(wake_binding),
                         project: self.project,
                         scope: self.scope,

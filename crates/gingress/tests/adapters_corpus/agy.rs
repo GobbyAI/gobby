@@ -629,3 +629,102 @@ fn agy_outcome_ignores_provider_claims() {
     });
     assert_eq!(observed, expected);
 }
+
+fn recorded_file_calls() -> Vec<Value> {
+    // Field names are from the supervised AGY 1.6.4 run. Values are synthetic.
+    serde_json::from_str(include_str!("agy_file_tools_1_6_4.json")).unwrap()
+}
+
+#[test]
+fn agy_current_write_resolves_path_and_content() {
+    let calls = recorded_file_calls();
+    let write = &calls[0];
+    let native = delivery("PreToolUse", json!({"toolCall": write}));
+    let event = translate_without_transcript(EpochScope::Local, &native).unwrap();
+
+    assert_eq!(event.data["tool_name"], "Write");
+    assert_eq!(event.data["canonical_tool_kind"], "write");
+    assert_eq!(
+        event.data["canonical_file_paths"],
+        json!(["src/example.rs"])
+    );
+    assert_eq!(event.data["tool_input"]["file_path"], "src/example.rs");
+    assert_eq!(event.data["tool_input"]["content"], "fn example() {}\n");
+    assert_eq!(event.data["_raw_tool_input"], write["args"]);
+}
+
+#[test]
+fn agy_current_read_resolves_path_with_or_without_line_bounds() {
+    let calls = recorded_file_calls();
+    for read in &calls[1..] {
+        let native = delivery("PreToolUse", json!({"toolCall": read}));
+        let event = translate_without_transcript(EpochScope::Local, &native).unwrap();
+
+        assert_eq!(event.data["tool_name"], "Read");
+        assert_eq!(event.data["canonical_tool_kind"], "read");
+        assert_eq!(
+            event.data["canonical_file_paths"],
+            json!(["src/example.rs"])
+        );
+        assert_eq!(event.data["tool_input"]["file_path"], "src/example.rs");
+        assert_eq!(event.data["_raw_tool_input"], read["args"]);
+    }
+}
+
+#[test]
+fn agy_current_write_keeps_every_path_in_the_normalized_input() {
+    for (args, expected) in [
+        (
+            json!({"Path": "notes.rs", "file_path": "Dockerfile"}),
+            vec!["notes.rs", "Dockerfile"],
+        ),
+        (
+            json!({"Path": "Dockerfile", "file_path": "notes.rs", "file_paths": ["extra.rs"]}),
+            vec!["Dockerfile", "notes.rs", "extra.rs"],
+        ),
+        (
+            json!({"Path": "notes.rs", "TargetFile": "Dockerfile", "file_paths": ["extra.rs"]}),
+            vec!["notes.rs", "Dockerfile", "extra.rs"],
+        ),
+    ] {
+        let native = delivery(
+            "PreToolUse",
+            json!({"toolCall": {"name": "write_file", "args": args}}),
+        );
+        let event = translate_without_transcript(EpochScope::Local, &native).unwrap();
+        let paths = event.data["tool_input"]["file_paths"].as_array().unwrap();
+        assert_eq!(paths.len(), expected.len(), "{args}: {paths:?}");
+        for path in expected {
+            assert!(
+                paths.contains(&json!(path)),
+                "{path} missing from {paths:?}"
+            );
+        }
+        assert_eq!(event.data["_raw_tool_input"], args);
+    }
+}
+
+#[test]
+fn agy_legacy_file_tools_share_canonical_path_tracking() {
+    for (name, field, canonical) in [
+        ("write_to_file", "TargetFile", "Write"),
+        ("view_file", "AbsolutePath", "Read"),
+        ("replace_file_content", "TargetFile", "Edit"),
+        ("list_dir", "DirectoryPath", "Ls"),
+    ] {
+        let native = delivery(
+            "PreToolUse",
+            json!({"toolCall": {"name": name, "args": {field: "src/example.rs"}}}),
+        );
+        let event = translate_without_transcript(EpochScope::Local, &native).unwrap();
+        assert_eq!(event.data["tool_name"], canonical, "{name}");
+        assert_eq!(
+            event.data["tool_input"]["file_path"], "src/example.rs",
+            "{name}"
+        );
+        assert_eq!(
+            event.data["canonical_file_path"], "src/example.rs",
+            "{name}"
+        );
+    }
+}

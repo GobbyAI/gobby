@@ -57,6 +57,8 @@ use crate::hook_execution::lane_handles;
 
 #[path = "hooks_ingress/answer_hold.rs"]
 mod answer_hold;
+#[path = "hooks_ingress/answer_notice.rs"]
+mod answer_notice;
 #[path = "hooks_ingress/delivery_facts.rs"]
 mod delivery_facts;
 #[path = "hooks_ingress/door_composition.rs"]
@@ -1293,6 +1295,7 @@ fn continue_answer() -> AdapterOutcome {
         evaluated: true,
         credential: None,
         hold: None,
+        notice: None,
     }
 }
 
@@ -2342,6 +2345,7 @@ fn outcome(response: Value, evaluated: bool) -> Step {
         evaluated,
         credential: None,
         hold: None,
+        notice: None,
     })
 }
 

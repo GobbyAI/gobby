@@ -5,24 +5,50 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute, insert_with_attachments,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute, insert_with_attachments,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::store::{self, StoreError};
-use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
+use gobby_comms::telegram_actions::{
+    ActionSession, OperatorConversation, TelegramActionController,
+};
 use gobby_comms::threads::ThreadMap;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
 
+use super::native_actions::{NativeActions, action_session};
 use super::operator_io::{NativeOperator, is_agent_menu};
 use super::telegram::TelegramComms;
+
+/// The native owner has no question controller, so a stored answer stays pending.
+const NO_QUESTIONS: &str = "native question answers are unavailable";
+
+/// Who answers the calls the store does not answer itself.
+pub(super) enum Answers {
+    Supplied(Arc<dyn InboundComms>),
+    Native {
+        actions: Arc<NativeActions>,
+        controller: TelegramActionController,
+    },
+}
+
+impl Answers {
+    pub(super) fn native(actions: NativeActions) -> Self {
+        let actions = Arc::new(actions);
+        let controller = TelegramActionController::new(actions.clone(), actions.sender());
+        Self::Native {
+            actions,
+            controller,
+        }
+    }
+}
 
 /// Persistence uses the daemon's hub and machine. Action ports retain their policy.
 pub(super) struct HubInboundStore {
     pool: Arc<Pool>,
     machine_id: Uuid,
-    actions: Arc<dyn InboundComms>,
+    answers: Answers,
     telegram: Arc<TelegramComms>,
     operator: Arc<NativeOperator>,
     threads: Arc<Mutex<ThreadMap>>,
@@ -32,7 +58,7 @@ impl HubInboundStore {
     pub(super) fn new(
         pool: Arc<Pool>,
         machine_id: Uuid,
-        actions: Arc<dyn InboundComms>,
+        answers: Answers,
         telegram: Arc<TelegramComms>,
         operator: Arc<NativeOperator>,
         threads: Arc<Mutex<ThreadMap>>,
@@ -40,10 +66,18 @@ impl HubInboundStore {
         Self {
             pool,
             machine_id,
-            actions,
+            answers,
             telegram,
             operator,
             threads,
+        }
+    }
+
+    /// The caller-supplied actions; `None` when the daemon answers natively.
+    fn supplied(&self) -> Option<&dyn InboundComms> {
+        match &self.answers {
+            Answers::Supplied(actions) => Some(actions.as_ref()),
+            Answers::Native { .. } => None,
         }
     }
 
@@ -119,29 +153,14 @@ impl InboundComms for HubInboundStore {
     }
 
     fn session(&self, id: Uuid) -> InboundCall<'_, Option<ActionSession>> {
-        Box::pin(async move {
-            let client = self.pool.get().await?;
-            let row = client
-                .query_opt(
-                    "SELECT seq_num, status, session_type FROM sessions WHERE id = $1 AND machine_id = $2",
-                    &[&id, &self.machine_id],
-                )
-                .await?;
-            Ok(row
-                .map(|row| -> Result<ActionSession, tokio_postgres::Error> {
-                    Ok(ActionSession {
-                        id,
-                        seq_num: row.try_get::<_, Option<i32>>("seq_num")?.map(i64::from),
-                        status: row.try_get("status")?,
-                        terminal: row.try_get::<_, String>("session_type")? == "terminal",
-                    })
-                })
-                .transpose()?)
-        })
+        Box::pin(async move { Ok(action_session(&self.pool, self.machine_id, id).await?) })
     }
 
     fn register_session<'a>(&'a self, external_id: &'a str) -> InboundCall<'a, Uuid> {
-        self.actions.register_session(external_id)
+        match self.supplied() {
+            Some(actions) => actions.register_session(external_id),
+            None => Box::pin(async { Err("comms session registration is unavailable".into()) }),
+        }
     }
 
     fn attached_session<'a>(
@@ -149,7 +168,15 @@ impl InboundComms for HubInboundStore {
         channel: Uuid,
         conversation: &'a str,
     ) -> InboundCall<'a, Option<Uuid>> {
-        self.actions.attached_session(channel, conversation)
+        match self.supplied() {
+            Some(actions) => actions.attached_session(channel, conversation),
+            None => Box::pin(async move {
+                Ok(self
+                    .operator
+                    .attached_session(channel, conversation)
+                    .await?)
+            }),
+        }
     }
 
     fn track_thread<'a>(
@@ -185,8 +212,10 @@ impl InboundComms for HubInboundStore {
         if is_agent_menu(channel, message) {
             return Box::pin(self.operator.agent_menu(channel, message, false));
         }
-        self.telegram
-            .settle_callback(self.actions.as_ref(), channel, message)
+        match self.supplied() {
+            Some(actions) => self.telegram.settle_callback(actions, channel, message),
+            None => Box::pin(async { Ok(false) }),
+        }
     }
 
     fn accept_callback<'a>(
@@ -194,8 +223,10 @@ impl InboundComms for HubInboundStore {
         channel: &'a ChannelConfig,
         message: &'a mut CommsMessage,
     ) -> InboundCall<'a, Option<CommsMessage>> {
-        self.telegram
-            .accept_callback(self.actions.as_ref(), channel, message)
+        match self.supplied() {
+            Some(actions) => self.telegram.accept_callback(actions, channel, message),
+            None => Box::pin(async { Ok(None) }),
+        }
     }
 
     fn handle_session_action<'a>(
@@ -208,7 +239,15 @@ impl InboundComms for HubInboundStore {
                 self.operator.agent_menu(channel, message, true).await?;
                 return Ok(true);
             }
-            if self.actions.handle_session_action(channel, message).await? {
+            let handled = match &self.answers {
+                Answers::Supplied(actions) => {
+                    actions.handle_session_action(channel, message).await?
+                }
+                Answers::Native { controller, .. } => {
+                    controller.handle(&channel.name, message).await?
+                }
+            };
+            if handled {
                 return Ok(true);
             }
             self.telegram.dispatch_chat(channel, message).await
@@ -220,27 +259,59 @@ impl InboundComms for HubInboundStore {
     }
 
     fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()> {
-        self.actions.emit_message_received(message)
+        match self.supplied() {
+            Some(actions) => actions.emit_message_received(message),
+            None => Box::pin(async { Ok(()) }),
+        }
     }
 
     fn operator_conversation<'a>(
         &'a self,
         channel_name: &'a str,
     ) -> BoxFut<'a, Result<Option<OperatorConversation>, StoreError>> {
-        self.actions.operator_conversation(channel_name)
+        match self.supplied() {
+            Some(actions) => actions.operator_conversation(channel_name),
+            None => Box::pin(self.operator.operator_conversation(channel_name)),
+        }
     }
 
     fn reconcile_operator_target<'a>(
         &'a self,
         channel: &'a ChannelConfig,
         conversation_id: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
-        self.actions
-            .reconcile_operator_target(channel, conversation_id)
+    ) -> InboundCall<'a, OperatorTarget> {
+        match self.supplied() {
+            Some(actions) => actions.reconcile_operator_target(channel, conversation_id),
+            None => Box::pin(async move {
+                Ok(self
+                    .operator
+                    .reconcile_operator_target(channel, conversation_id)
+                    .await?)
+            }),
+        }
+    }
+
+    fn claim_offline_notice<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        message_id: Uuid,
+    ) -> InboundCall<'a, bool> {
+        Box::pin(async move {
+            Ok(
+                store::claim_offline_notice(&self.pool, channel_id, conversation_id, message_id)
+                    .await?,
+            )
+        })
     }
 
     fn recover_operator_messages(&self, channel_id: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
-        Box::pin(async move { Ok(store::recover_operator_messages(&self.pool, channel_id).await?) })
+        match &self.answers {
+            Answers::Supplied(_) => Box::pin(async move {
+                Ok(store::recover_operator_messages(&self.pool, channel_id).await?)
+            }),
+            Answers::Native { actions, .. } => Box::pin(actions.recover(channel_id)),
+        }
     }
 
     fn get_message(&self, message_id: Uuid) -> InboundCall<'_, Option<CommsMessage>> {
@@ -252,7 +323,12 @@ impl InboundComms for HubInboundStore {
         channel: &'a ChannelConfig,
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool> {
-        self.actions.handle_operator_action(channel, message)
+        match &self.answers {
+            Answers::Supplied(actions) => actions.handle_operator_action(channel, message),
+            Answers::Native { controller, .. } => {
+                Box::pin(async move { Ok(controller.handle(&channel.name, message).await?) })
+            }
+        }
     }
 
     fn classify_operator_question<'a>(
@@ -260,14 +336,20 @@ impl InboundComms for HubInboundStore {
         channel: &'a ChannelConfig,
         message: &'a CommsMessage,
     ) -> InboundCall<'a, QuestionRoute> {
-        self.actions.classify_operator_question(channel, message)
+        match self.supplied() {
+            Some(actions) => actions.classify_operator_question(channel, message),
+            None => Box::pin(async { Ok(QuestionRoute::NoMatch) }),
+        }
     }
 
     fn claim_operator_question<'a>(
         &'a self,
         claim: &'a OperatorQuestionClaim,
     ) -> InboundCall<'a, bool> {
-        self.actions.claim_operator_question(claim)
+        match self.supplied() {
+            Some(actions) => actions.claim_operator_question(claim),
+            None => Box::pin(async { Err(NO_QUESTIONS.into()) }),
+        }
     }
 
     fn apply_operator_question<'a>(
@@ -276,8 +358,10 @@ impl InboundComms for HubInboundStore {
         message: &'a CommsMessage,
         claim: &'a OperatorQuestionClaim,
     ) -> InboundCall<'a, AppliedQuestion> {
-        self.actions
-            .apply_operator_question(channel, message, claim)
+        match self.supplied() {
+            Some(actions) => actions.apply_operator_question(channel, message, claim),
+            None => Box::pin(async { Err(NO_QUESTIONS.into()) }),
+        }
     }
 
     fn complete_operator_message(&self, message_id: Uuid, session_id: Uuid) -> InboundCall<'_, ()> {
@@ -293,7 +377,13 @@ impl InboundComms for HubInboundStore {
         thread_id: Option<&'a str>,
         feedback: OperatorQuestionFeedback,
     ) -> BoxFut<'a, ()> {
-        self.actions
-            .operator_question_feedback(channel, chat_id, thread_id, feedback)
+        match &self.answers {
+            Answers::Supplied(actions) => {
+                actions.operator_question_feedback(channel, chat_id, thread_id, feedback)
+            }
+            Answers::Native { actions, .. } => {
+                Box::pin(actions.question_feedback(channel, chat_id, thread_id, feedback))
+            }
+        }
     }
 }

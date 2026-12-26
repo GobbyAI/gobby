@@ -24,10 +24,14 @@ use crate::json::{CANONICAL, Json, dumps};
 pub struct ToolContext {
     pub session_id: Option<String>,
     pub project_id: Option<String>,
+    /// The machine the caller's verified session or agent token names. It says nothing about
+    /// the machine of the daemon that dispatches the call.
+    pub caller_machine: Option<String>,
     pub principal: Option<String>,
     /// The verified caller. A handler that decides by caller refuses a call without one.
     pub caller: Option<ToolCaller>,
     pub agent_run_id: Option<String>,
+    /// The machine of the daemon that dispatches the call, not the one a caller's token names.
     pub machine_id: Option<String>,
     pub intent: Option<String>,
     pub origin: Option<String>,

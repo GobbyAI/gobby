@@ -17,7 +17,7 @@ use super::preparation_reads::{CompactSelection, compact_selection_in, matches_p
 use super::{HookRows, cacheable, locked_row};
 use crate::model::SessionRow;
 use crate::mutate::SessionLock;
-use crate::store::session_row;
+use crate::store::{RowLock, SessionSelector, session_row, session_rows};
 
 const TERMINAL: &str = "terminal";
 
@@ -196,7 +196,14 @@ pub(crate) async fn may_register(
 ) -> Result<bool, TransactionError> {
     let child = child_of(tx, reported.by).await?;
     if let Some(child) = child {
-        locked_row(tx, child).await?;
+        // Registration reads the child's identity here. Its existing-session path already
+        // holds FOR UPDATE on the row it can change, and the create path inserts a new row.
+        session_rows(
+            tx,
+            SessionSelector::SessionIds(&[child]),
+            RowLock::ForNoKeyUpdate,
+        )
+        .await?;
     }
     may_use(tx, reported, child).await
 }

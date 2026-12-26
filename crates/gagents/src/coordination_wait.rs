@@ -185,11 +185,11 @@ impl CoordinationWaits<'_> {
                 };
                 let owner: Uuid = row.try_get(0)?;
                 let waiter: Uuid = row.try_get(1)?;
-                // Lock in session-store order so reciprocal waits cannot reverse the order.
+                // Preserve session ID order while admitting message foreign-key checks.
                 let sessions = session_rows(
                     tx,
                     SessionSelector::SessionIds(&[owner, waiter]),
-                    RowLock::ForUpdate,
+                    RowLock::ForNoKeyUpdate,
                 )
                 .await?;
                 if !sessions

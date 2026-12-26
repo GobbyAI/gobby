@@ -117,6 +117,28 @@ pub enum TransactionError {
     DeadlinePassed,
 }
 
+impl TransactionError {
+    /// Classify a transaction failure without formatting database or pool error payloads.
+    pub fn log_class(&self) -> &'static str {
+        match self {
+            Self::Pool(_) => "pool",
+            Self::Server(_) => "statement",
+            Self::IndeterminateCommit(_) | Self::IndeterminateCommitTimeout => {
+                "indeterminate_commit"
+            }
+            Self::RollbackUnconfirmed(_) => "rollback_unconfirmed",
+            Self::Aborted => "aborted",
+            Self::SnapshotCallbackRegistered => "snapshot_callback",
+            Self::LockOrder { .. } => "lock_order",
+            Self::EmptyLockTarget => "empty_lock_target",
+            Self::Row(_) => "row",
+            Self::Stale(_) => "stale_authority",
+            Self::Unfenced => "unfenced",
+            Self::DeadlinePassed => "deadline_passed",
+        }
+    }
+}
+
 /// One open transaction, lent to the `Pool::transaction` closure.
 pub struct Transaction<'c> {
     inner: deadpool_postgres::Transaction<'c>,
@@ -612,6 +634,26 @@ impl Pool {
         E: From<TransactionError>,
     {
         self.transaction_inner(None, Some(deadline), None, lock, false, async |txn| {
+            txn.statement_deadline = Some(deadline);
+            f(&*txn).await
+        })
+        .await
+    }
+
+    /// [`Self::transaction_until`] for writes that must hold the write fence: a pool that was
+    /// never armed refuses before its checkout, with [`TransactionError::Unfenced`]. Unlike
+    /// [`Self::fenced_transaction_until`], every wait inside `f` ends by `deadline` too.
+    pub async fn fenced_transaction_bounded<T, E, F>(
+        &self,
+        deadline: Instant,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction_inner(None, Some(deadline), None, lock, true, async |txn| {
             txn.statement_deadline = Some(deadline);
             f(&*txn).await
         })

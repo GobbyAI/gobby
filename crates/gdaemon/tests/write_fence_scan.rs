@@ -220,12 +220,13 @@ fn dml_constants(patterns: &Patterns, path: &Path, lines: &[&str]) -> BTreeSet<S
 /// whose statements run under the fence. A raw client's argument-less `.transaction()` stays,
 /// since it opens an unguarded transaction.
 fn outside_guarded(body: &str) -> String {
-    const CALLS: [&str; 5] = [
+    const CALLS: [&str; 6] = [
         ".transaction(",
         ".transaction_with_local(",
         ".fenced_transaction(",
         ".fenced_transaction_on(",
         ".fenced_transaction_until(",
+        ".fenced_transaction_bounded(",
     ];
     let mut kept = String::new();
     let mut rest = body;
