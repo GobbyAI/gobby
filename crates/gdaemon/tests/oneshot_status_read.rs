@@ -16,6 +16,7 @@ use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::fixture_database::migrated_database;
 
@@ -181,6 +182,140 @@ fn no_credential_is_printed() -> anyhow::Result<()> {
 }
 
 #[test]
+fn falkor_authenticates_and_only_checks_for_an_absent_key() -> anyhow::Result<()> {
+    let database = status_database()?;
+    let home = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-status-read-falkor-fixture".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
+    let secrets = SecretStore::new(pool, home.path().to_path_buf());
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.batch_execute(
+        "INSERT INTO config_store (key, value, is_secret) VALUES \
+         ('databases.falkordb.host', '127.0.0.1', false), \
+         ('databases.falkordb.password', '$secret:status_read_falkor', true)",
+    )?;
+
+    for (password, authorized) in [("fixture-falkor-password", true), ("wrong-password", false)] {
+        runtime.block_on(secrets.set_in(
+            "status_read_falkor",
+            password,
+            "integration",
+            None,
+            None,
+        ))?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port().to_string();
+        client.execute(
+            "INSERT INTO config_store (key, value, is_secret) VALUES \
+             ('databases.falkordb.port', $1, false) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&port],
+        )?;
+        let (observed, output) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            let home = home.path().to_path_buf();
+            let url = database.url().to_owned();
+            let child = tokio::task::spawn_blocking(move || status_read(&home, &url));
+            let (observed, output) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(15), falkor_fixture(listener)),
+                child,
+            );
+            anyhow::Ok((observed??, output??))
+        })?;
+
+        assert_eq!(observed, authorized, "unexpected EXISTS command");
+        let report = read_report(&output)?;
+        let falkor = &report["falkordb"];
+        if authorized {
+            assert_eq!(falkor["healthy"], true);
+        } else {
+            assert_eq!(falkor["error"]["class"], "falkor_unavailable");
+        }
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!std::str::from_utf8(bytes)?.contains(password));
+        }
+    }
+    drop(secrets);
+    drop(runtime);
+    drop(client);
+    database.teardown()?;
+    Ok(())
+}
+
+async fn falkor_fixture(listener: tokio::net::TcpListener) -> anyhow::Result<bool> {
+    let (stream, _) = listener.accept().await?;
+    let mut stream = BufReader::new(stream);
+    let mut observed_auth = false;
+    let mut authenticated = false;
+    let mut observed_exists = false;
+    let mut line = String::new();
+    while stream.read_line(&mut line).await? != 0 {
+        let count: usize = line
+            .trim_end()
+            .strip_prefix('*')
+            .context("RESP array")?
+            .parse()?;
+        let mut arguments = Vec::new();
+        for _ in 0..count {
+            line.clear();
+            stream.read_line(&mut line).await?;
+            let length: usize = line
+                .trim_end()
+                .strip_prefix('$')
+                .context("RESP bulk string")?
+                .parse()?;
+            line.clear();
+            stream.read_line(&mut line).await?;
+            let argument = line.strip_suffix("\r\n").context("RESP line ending")?;
+            anyhow::ensure!(argument.len() == length, "invalid RESP argument length");
+            arguments.push(argument.to_owned());
+        }
+        let reply = match arguments
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["AUTH", password] if !observed_auth => {
+                observed_auth = true;
+                authenticated = *password == "fixture-falkor-password";
+                if authenticated {
+                    "+OK\r\n"
+                } else {
+                    "-WRONGPASS invalid password\r\n"
+                }
+            }
+            ["CLIENT", "SETINFO", "LIB-NAME" | "LIB-VER", _] => {
+                if authenticated {
+                    "+OK\r\n"
+                } else {
+                    "-NOAUTH authentication required\r\n"
+                }
+            }
+            ["EXISTS", "gobby-status-read"] if authenticated && !observed_exists => {
+                observed_exists = true;
+                ":0\r\n"
+            }
+            _ => anyhow::bail!("unexpected command sent to the read-only Falkor fixture"),
+        };
+        stream.get_mut().write_all(reply.as_bytes()).await?;
+        line.clear();
+    }
+    anyhow::ensure!(observed_auth, "Falkor connection skipped authentication");
+    Ok(observed_exists)
+}
+
+#[test]
 fn errors_are_fixed_classes() -> anyhow::Result<()> {
     let database = status_database()?;
     let home = tempfile::tempdir()?;
@@ -241,6 +376,7 @@ fn srt_needs_no_hub() -> anyhow::Result<()> {
     if cfg!(unix) {
         assert_eq!(srt.state, DependencyState::Missing);
         assert_eq!(srt.error.as_deref(), Some("SRT installation is missing"));
+        assert!(srt.expected_version.is_some());
     } else {
         assert_eq!(srt.state, DependencyState::Unavailable);
         assert_eq!(
@@ -249,7 +385,6 @@ fn srt_needs_no_hub() -> anyhow::Result<()> {
         );
     }
     assert!(srt.path.is_none());
-    assert!(srt.expected_version.is_some());
     assert!(!home.path().join("tools/srt").exists());
     Ok(())
 }
