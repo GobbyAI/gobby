@@ -1,5 +1,6 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::time::Duration;
 
 use futures_util::StreamExt;

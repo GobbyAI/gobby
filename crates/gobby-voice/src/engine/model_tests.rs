@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::{body::Body as HttpBody, extract::State, http::Request};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use gobby_core::route_family::{
+use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
     PublishRefused, config_channel,
 };
