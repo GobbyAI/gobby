@@ -87,6 +87,34 @@ async fn plan_callbacks_refuse_stale_token_wrong_request_and_unsettled_mode() {
     finish_probe(&rig).await;
 }
 
+#[tokio::test]
+async fn entering_plan_preserves_stored_mode_across_provider_restart() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    let calls_before = rig.fake.calls();
+    callbacks.enter_plan(TURN).expect("tighten to Plan");
+    assert_eq!(rig.fake.calls(), calls_before);
+    assert_eq!(rig.fake.mode(), ChatMode::Normal);
+    assert_eq!(
+        rig.runtime.state().conversations[ID].1.mode,
+        ChatMode::Normal
+    );
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, false))
+    );
+    finish_probe(&rig).await;
+
+    rig.hosts.end(&target(), TurnEnd::Reset).await.unwrap();
+    let restarted = rig.start().await;
+    assert_eq!(
+        restarted.permission_state(TURN).ok(),
+        Some((ChatMode::Normal, false))
+    );
+    finish_probe(&rig).await;
+}
+
 async fn stale_mode_observations(reason: TurnEnd) -> Vec<(bool, ObservedGate)> {
     let mut observations = Vec::new();
     for (old_id, current_id) in [(STALE_SET, CURRENT_NORMAL), (STALE_CLEAR, CURRENT_PLAN)] {
