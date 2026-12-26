@@ -116,6 +116,14 @@ impl WakeReplay {
             .scope(storage::recipients(&self.pool, self.machine))
             .await
             .map_err(DomainError::internal)?;
+        self.open_snapshot(fence, stored).await
+    }
+
+    pub(super) async fn open_snapshot(
+        &self,
+        fence: FenceCapture,
+        stored: Vec<Uuid>,
+    ) -> Result<(), DomainError> {
         let recipients = {
             let mut state = self.state();
             let Gate::Pending(pending) = &mut state.gate else {

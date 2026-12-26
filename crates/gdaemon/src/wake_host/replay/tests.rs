@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
-use gobby_agents::messaging::wake::LiveWake;
+use gobby_agents::messaging::mailbox::{Message, WakeDispatcher};
+use gobby_agents::messaging::wake::{LiveWake, WakeMethod};
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::FenceCapture;
@@ -16,7 +18,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::{Dispatch, WakeReplay};
+use super::{Dispatch, WakeReplay, storage};
 use crate::lifecycle::recovery::RECOVERY_ORDER;
 use crate::wake_host::record::record_wake;
 use crate::wake_host::tests::{Hub, LOCAL, NODE, PROJECT, id};
@@ -106,6 +108,21 @@ fn recorder(hub: &Hub) -> (WakeReplay, Arc<Mutex<Vec<Uuid>>>) {
         WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch),
         sends,
     )
+}
+
+async fn notice(hub: &Hub, session: Uuid) -> Result<Message> {
+    let sent_at = Utc::now();
+    Ok(Message {
+        id: message(hub, session, sent_at).await?,
+        from_session: session,
+        to_session: session,
+        content: "fixture".into(),
+        priority: "normal".into(),
+        message_type: "message".into(),
+        metadata: None,
+        sent_at,
+        delivered_at: None,
+    })
 }
 
 #[tokio::test]
@@ -210,7 +227,20 @@ async fn startup_and_committed_notification_share_one_turn_end() -> Result<()> {
 #[tokio::test]
 async fn metadata_update_does_not_make_a_new_turn_end() -> Result<()> {
     let (hub, fence) = fixture().await?;
-    let (replay, sends) = recorder(&hub);
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let pool = Arc::clone(&hub.pool);
+        let sends = Arc::clone(&sends);
+        move |session| -> BoxFut<'static, _> {
+            sends.lock().unwrap().push(session);
+            let pool = Arc::clone(&pool);
+            Box::pin(async move {
+                record_wake(&pool, session, Utc::now()).await;
+                Ok(LiveWake::Delivered(WakeMethod::Terminal))
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch);
     let session = id(21);
     hub.session(session, "active", 0, "terminal", None).await?;
     replay.open(fence).await?;
@@ -225,7 +255,7 @@ async fn metadata_update_does_not_make_a_new_turn_end() -> Result<()> {
         .await?
         .execute(
             "UPDATE sessions SET terminal_context = '{}'::jsonb, updated_at = $2 WHERE id = $1",
-            &[&session, &(at + TimeDelta::seconds(1))],
+            &[&session, &(at + TimeDelta::minutes(10))],
         )
         .await?;
     assert_eq!(replay.transition(transition).await?, None);
@@ -234,6 +264,231 @@ async fn metadata_update_does_not_make_a_new_turn_end() -> Result<()> {
     let (restarted, sends) = recorder(&hub);
     restarted.open(hub.pool.capture_fence()).await?;
     assert!(sends.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_retries_deferral_and_notices_committed_after_an_earlier_wake() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (first, first_sends) = recorder(&hub);
+    let at = Utc::now() - TimeDelta::seconds(5);
+    for session in [id(22), id(23), id(24)] {
+        hub.session(session, "idle", 0, "terminal", None).await?;
+        set_status(&hub, session, "idle", at).await?;
+        message(&hub, session, at - TimeDelta::seconds(1)).await?;
+    }
+    first.open(fence.clone()).await?;
+    assert_eq!(first_sends.lock().unwrap().len(), 3);
+    first.close().await?;
+    record_wake(&hub.pool, id(23), Utc::now()).await;
+    record_wake(&hub.pool, id(24), Utc::now()).await;
+    notice(&hub, id(23)).await?;
+    let (restarted, sends) = recorder(&hub);
+
+    restarted.open(fence).await?;
+
+    let mut sent = sends.lock().unwrap().clone();
+    sent.sort_unstable();
+    assert_eq!(sent, [id(22), id(23)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_notice_offered_after_the_startup_scan_is_replayed_once() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let session = id(25);
+    hub.session(session, "idle", 0, "terminal", None).await?;
+    let (replay, sends) = recorder(&hub);
+    let snapshot = fence
+        .clone()
+        .scope(storage::recipients(&hub.pool, LOCAL))
+        .await?;
+    assert!(snapshot.is_empty());
+    let notice = notice(&hub, session).await?;
+    let offered = replay.dispatch(std::slice::from_ref(&notice)).await?;
+    assert!(!offered[0].delivered);
+    assert!(sends.lock().unwrap().is_empty());
+
+    replay.open_snapshot(fence, snapshot).await?;
+    assert_eq!(*sends.lock().unwrap(), [session]);
+    let repeated = replay.dispatch(std::slice::from_ref(&notice)).await?;
+
+    assert!(!repeated[0].delivered);
+    assert_eq!(*sends.lock().unwrap(), [session]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_replays_a_session_with_no_last_activity() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let session = id(26);
+    hub.session(session, "idle", 0, "terminal", None).await?;
+    hub.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET last_activity = NULL WHERE id = $1",
+            &[&session],
+        )
+        .await?;
+    notice(&hub, session).await?;
+
+    replay.open(fence).await?;
+
+    assert_eq!(*sends.lock().unwrap(), [session]);
+    assert_eq!(hub.state(session).await?.status, "idle");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_end_during_dispatch_gets_one_follow_up() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let sends = Arc::new(AtomicUsize::new(0));
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let (started, release, sends) = (started.clone(), release.clone(), sends.clone());
+        move |_| -> BoxFut<'static, _> {
+            let first = sends.fetch_add(1, Ordering::SeqCst) == 0;
+            let (started, release) = (started.clone(), release.clone());
+            Box::pin(async move {
+                if first {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(LiveWake::Deferred(None, "fixture"))
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch);
+    let session = id(27);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    replay.open(fence).await?;
+    notice(&hub, session).await?;
+
+    let (first, follow_up) = tokio::join!(replay.request(session), async {
+        let result = async {
+            tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+            let at = Utc::now();
+            set_status(&hub, session, "idle", at).await?;
+            let transition = effects(session, "idle", at);
+            assert_eq!(replay.transition(transition.clone()).await?, None);
+            assert_eq!(replay.transition(transition).await?, None);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        release.notify_one();
+        result
+    });
+
+    assert!(first?.is_some());
+    follow_up?;
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_round_retries_a_paused_replay_and_admits_live_turn_ends() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let started = Arc::new(Notify::new());
+    let sends = Arc::new(AtomicUsize::new(0));
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let (started, sends) = (started.clone(), sends.clone());
+        move |_| -> BoxFut<'static, _> {
+            if sends.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.notify_one();
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async { Ok(LiveWake::Deferred(None, "fixture")) })
+            }
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch);
+    let session = id(28);
+    hub.session(session, "idle", 0, "terminal", None).await?;
+    replay.open(fence.clone()).await?;
+    notice(&hub, session).await?;
+
+    let (first, paused) = tokio::join!(replay.request(session), async {
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+        replay.pause().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    assert_eq!(first?, None);
+    paused?;
+    replay.open(fence).await?;
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
+
+    let at = Utc::now();
+    set_status(&hub, session, "paused", at).await?;
+    assert!(
+        replay
+            .transition(effects(session, "paused", at))
+            .await?
+            .is_some()
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+fn one_failing_recipient(hub: &Hub, bad: Uuid) -> (WakeReplay, Arc<Mutex<Vec<Uuid>>>) {
+    let tried = Arc::new(Mutex::new(Vec::new()));
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let tried = tried.clone();
+        move |session| -> BoxFut<'static, _> {
+            tried.lock().unwrap().push(session);
+            Box::pin(async move {
+                if session == bad {
+                    return Err(DomainError::internal(std::io::Error::other(
+                        "fixture refusal",
+                    )));
+                }
+                Ok(LiveWake::Delivered(WakeMethod::Terminal))
+            })
+        }
+    });
+    (
+        WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch),
+        tried,
+    )
+}
+
+#[tokio::test]
+async fn a_failed_recipient_does_not_fail_startup() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, tried) = one_failing_recipient(&hub, id(29));
+    for session in [id(29), id(30)] {
+        hub.session(session, "idle", 0, "terminal", None).await?;
+        notice(&hub, session).await?;
+    }
+
+    replay.open(fence).await?;
+
+    let mut recipients = tried.lock().unwrap().clone();
+    recipients.sort_unstable();
+    assert_eq!(recipients, [id(29), id(30)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn notice_batch_keeps_other_outcomes_after_a_dispatch_error() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, tried) = one_failing_recipient(&hub, id(31));
+    for session in [id(31), id(32)] {
+        hub.session(session, "idle", 0, "terminal", None).await?;
+    }
+    replay.open(fence).await?;
+    let notices = [notice(&hub, id(31)).await?, notice(&hub, id(32)).await?];
+
+    let outcomes = replay.dispatch(&notices).await?;
+
+    assert_eq!(outcomes.len(), notices.len());
+    assert_eq!(outcomes[0].message_id, notices[0].id);
+    assert!(!outcomes[0].delivered);
+    assert_eq!(outcomes[1].message_id, notices[1].id);
+    assert!(outcomes[1].delivered);
+    assert_eq!(*tried.lock().unwrap(), [id(31), id(32)]);
     Ok(())
 }
 
