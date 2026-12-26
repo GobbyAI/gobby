@@ -156,6 +156,37 @@ fn release_gcore_uses_workspace_validation() {
     );
 }
 
+/// Rows that need a store fail without one, so a release starts both before its first test.
+#[test]
+fn release_tests_start_their_stores_first() {
+    for (name, workflow) in [
+        (
+            "release-gcore",
+            include_str!("../../../.github/workflows/release-gcore.yml"),
+        ),
+        (
+            "release-gdaemon",
+            include_str!("../../../.github/workflows/release-gdaemon.yml"),
+        ),
+        (
+            "release-gcode",
+            include_str!("../../../.github/workflows/release-gcode.yml"),
+        ),
+    ] {
+        let before_tests: Vec<_> = workflow
+            .lines()
+            .map(str::trim)
+            .take_while(|line| !line.starts_with("run: cargo nextest run"))
+            .collect();
+        for action in ["test-postgres", "test-falkordb"] {
+            assert!(
+                before_tests.contains(&format!("uses: ./.github/actions/{action}").as_str()),
+                "{name}.yml runs its tests without {action}"
+            );
+        }
+    }
+}
+
 #[test]
 fn release_workflows_use_github_cli_release_creation() {
     for (tool, workflow) in RELEASE_WORKFLOWS {

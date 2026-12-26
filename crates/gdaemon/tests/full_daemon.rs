@@ -253,15 +253,6 @@ fn verdict(url: &str, profile: Option<&Path>) -> String {
 }
 
 #[test]
-fn unset_database_url_prints_the_skip_line_and_returns() {
-    assert_eq!(test_hub_url_or_skip(&|_| None), None);
-    assert_eq!(
-        gobby_test_support::full_daemon::SKIP_LINE,
-        "skipped: DATABASE_URL is unset (P0-HARNESS needs the isolated test hub)"
-    );
-}
-
-#[test]
 fn refused_database_url_fails_before_any_override_is_set() {
     let live = "postgresql://gobby:gobby@localhost:60891/gobby";
     // A missing gdaemon path would fail at spawn; the guard must refuse first.
