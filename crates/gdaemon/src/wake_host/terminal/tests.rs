@@ -43,7 +43,7 @@ use gobby_terminals::write::{
 use gobby_terminals::write_api::{Route, TokenSlot};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::unconstrained;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
@@ -102,6 +102,11 @@ enum Interrupt {
     Touch(Uuid),
 }
 
+struct PausedReceipt {
+    text_written: oneshot::Sender<()>,
+    settle: oneshot::Receiver<()>,
+}
+
 /// The test pane: the terminal runtime, its screen, the transcript turn and the foreground.
 struct Pane {
     pool: Arc<Pool>,
@@ -127,6 +132,7 @@ struct Pane {
     turn_held: Notify,
     turn_resumed: Notify,
     uncertain_paste: AtomicBool,
+    paused_receipt: StdMutex<Option<PausedReceipt>>,
     viewers: Mutex<HashMap<Uuid, (Attachment, Requester)>>,
 }
 
@@ -290,6 +296,19 @@ impl Runtime for Pane {
                         .observe_write(&id, Origin::Daemon, step, true, 0.0);
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
                     self.take_and_fire(&self.after_paste).await;
+                    let paused_receipt = self.paused_receipt.lock().unwrap().take();
+                    if let Some(PausedReceipt {
+                        text_written,
+                        settle,
+                    }) = paused_receipt
+                    {
+                        text_written.send(()).unwrap();
+                        settle.await.unwrap();
+                        self.ledger.lock().await.block(&id, BlockReason::Gap);
+                        return Ok(Delivery::Uncertain {
+                            detail: "fixture lost the acknowledgement".into(),
+                        });
+                    }
                     if self.uncertain_paste.load(Ordering::SeqCst) {
                         return Ok(Delivery::Uncertain {
                             detail: "fixture lost the acknowledgement".into(),
@@ -415,6 +434,7 @@ impl Rig {
                 turn_held: Notify::new(),
                 turn_resumed: Notify::new(),
                 uncertain_paste: AtomicBool::new(false),
+                paused_receipt: StdMutex::default(),
                 viewers: Mutex::default(),
             });
             let runtime: Arc<dyn Runtime> = pane.clone();
@@ -1139,6 +1159,74 @@ async fn a_partial_write_is_indeterminate() -> Result<()> {
         .await?
         .get(0);
     assert_ne!(unresolved, json!({}), "the write latch is kept");
+    assert!(rig.sent_at(session).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wake_cannot_submit_or_repeat_text_after_an_uncertain_receipt_gap() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, terminal) = rig.seat(100).await?;
+    rig.pane.uncertain_paste.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.dispatch(session).await?,
+        LiveWake::Indeterminate(WakeMethod::Terminal)
+    );
+    assert_eq!(rig.ledger(terminal).await, held_wake());
+    rig.pane
+        .ledger
+        .lock()
+        .await
+        .block(&terminal.to_string(), BlockReason::Gap);
+    rig.pane.uncertain_paste.store(false, Ordering::SeqCst);
+    assert_eq!(
+        rig.dispatch(session).await?,
+        skipped("composer_unconfirmed")
+    );
+    assert_eq!(rig.pane.kinds(), [Kind::Text]);
+    assert!(rig.sent_at(session).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_wake_keeps_the_writer_until_an_uncertain_receipt_settles() -> Result<()> {
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    rig.publish()?;
+    let (session, terminal) = rig.seat(105).await?;
+    let (text_written, written) = oneshot::channel();
+    let (settle, wait_to_settle) = oneshot::channel();
+    *rig.pane.paused_receipt.lock().unwrap() = Some(PausedReceipt {
+        text_written,
+        settle: wait_to_settle,
+    });
+    let mut wake = Box::pin(rig.dispatch(session));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            written = written => written.expect("wake wrote the text"),
+            result = &mut wake => panic!("wake returned before receipt settlement: {result:?}"),
+        }
+    })
+    .await?;
+    drop(wake);
+
+    let published = rig.published.as_ref().context("a published rig")?;
+    let mut competing = pin!(published.coordinator.lock_verified_submit_shared(terminal));
+    assert!(
+        poll_fn(|cx| Poll::Ready(competing.as_mut().poll(cx).is_pending())).await,
+        "the cancelled wake must retain the terminal writer through receipt settlement"
+    );
+    settle.send(()).unwrap();
+    drop(tokio::time::timeout(Duration::from_secs(5), competing).await?);
+
+    assert_eq!(
+        rig.ledger(terminal).await,
+        ComposerRead::Blocked(BlockReason::Gap)
+    );
+    assert_eq!(
+        rig.dispatch(session).await?,
+        skipped("composer_unconfirmed")
+    );
+    assert_eq!(rig.pane.kinds(), [Kind::Text]);
     assert!(rig.sent_at(session).await?.is_none());
     Ok(())
 }
