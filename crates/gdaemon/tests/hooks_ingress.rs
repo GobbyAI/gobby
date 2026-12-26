@@ -765,11 +765,12 @@ async fn saved_hook_replies_only_strip_agy_continuations() {
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .expect("saved reply bytes");
-        assert_eq!(
-            bytes.as_ref(),
-            serde_json::to_vec(&expected).expect("expected saved reply"),
-            "{name}"
-        );
+        if expected == original {
+            assert_eq!(bytes.as_ref(), expected.to_string().as_bytes(), "{name}");
+        } else {
+            let reply: Value = serde_json::from_slice(&bytes).expect("filtered saved reply");
+            assert_eq!(reply, expected, "{name}");
+        }
         assert_eq!(
             ledger
                 .terminal_response(&id, None)
