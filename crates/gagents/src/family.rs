@@ -8,7 +8,7 @@ use crate::{
     checkout_queries, checkout_sync,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
     effects::LocalRemovalSurface,
-    recovery::recover_deleting,
+    recovery::RecoveryBatch,
     run_list_route::list_runs,
     running_route::list_running,
 };
@@ -20,7 +20,7 @@ use axum::{
 use gobby_core::{
     family::{
         FamilyContext,
-        lifecycle::{HookError, StopFailure, StopMode},
+        lifecycle::{Activation, HookError, StopFailure, StopMode},
     },
     route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily},
 };
@@ -93,7 +93,26 @@ const fn read_claim(path: &'static str) -> RouteClaim {
 
 struct State {
     context: FamilyContext,
-    recovery: JoinHandle<()>,
+    pending_recovery: Option<RecoveryBatch>,
+    recovery: Option<JoinHandle<()>>,
+}
+
+impl State {
+    fn new(context: &FamilyContext) -> Self {
+        Self {
+            context: context.clone(),
+            pending_recovery: None,
+            recovery: None,
+        }
+    }
+
+    fn schedule_recovery(&mut self, batch: RecoveryBatch) {
+        let context = self.context.clone();
+        self.recovery = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            batch.run(&context).await;
+        }));
+    }
 }
 
 /// One stateful checkout family per daemon process.
@@ -118,13 +137,14 @@ impl Default for CheckoutsFamily {
 }
 impl Drop for CheckoutsFamily {
     fn drop(&mut self) {
-        if let Some(state) = self
+        if let Some(recovery) = self
             .state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take()
+            .and_then(|state| state.recovery)
         {
-            state.recovery.abort();
+            recovery.abort();
         }
     }
 }
@@ -256,17 +276,53 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CheckoutsFamily {
     }
     fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                return Ok(());
+            }
+            let batch = match RecoveryBatch::capture(ctx).await {
+                Ok(batch) => batch,
+                Err(_) => {
+                    tracing::warn!(
+                        target: "gobby",
+                        "Checkout startup recovery could not read pending deletions"
+                    );
+                    None
+                }
+            };
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.is_none() {
-                let recovery_ctx = ctx.clone();
-                let recovery = tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    recover_deleting(&recovery_ctx).await;
-                });
-                *state = Some(State {
-                    context: ctx.clone(),
-                    recovery,
-                });
+                let mut started = State::new(ctx);
+                if let Some(batch) = batch {
+                    if batch.awaits_first_lease(ctx) {
+                        started.pending_recovery = Some(batch);
+                    } else {
+                        started.schedule_recovery(batch);
+                    }
+                }
+                *state = Some(started);
+            }
+            Ok(())
+        })
+    }
+    fn activate<'a>(
+        &'a self,
+        activation: &'a mut Activation<'_>,
+    ) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            let ctx = activation.ctx();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let started = state.get_or_insert_with(|| State::new(ctx));
+            if let Some(batch) = started
+                .pending_recovery
+                .take()
+                .and_then(|batch| batch.admit(ctx))
+            {
+                started.schedule_recovery(batch);
             }
             Ok(())
         })
@@ -274,9 +330,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CheckoutsFamily {
     fn deactivate<'a>(&'a self, _mode: StopMode) -> BoxFut<'a, Result<(), StopFailure>> {
         Box::pin(async move {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(state) = state {
-                state.recovery.abort();
-                let _ = state.recovery.await;
+            if let Some(recovery) = state.and_then(|state| state.recovery) {
+                recovery.abort();
+                let _ = recovery.await;
             }
             Ok(())
         })

@@ -5,13 +5,14 @@ use crate::effects::{
     DeliveryStage, LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome,
     LocalWorkspaceRemove, MachineEffects, RemoveOutcome, WorkspaceMode, WorkspaceRemove,
 };
+use crate::recovery::{RecoveryReservation, require_current};
 use gobby_core::{
     admission::Caller,
     deployment::{resolve_links, resolve_user_path},
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     machine::read_machine_id_from_home,
-    postgres_pool::{Pool, TransactionError},
+    postgres_pool::{FenceCapture, Pool, TransactionError},
     project_metadata,
 };
 use serde_json::{Value, json};
@@ -164,7 +165,32 @@ pub(crate) async fn delete(
     options: Options,
     surface: LocalRemovalSurface,
 ) -> Result<Outcome, DomainError> {
-    remove(ctx, (kind, id), project, caller, options, surface, None).await
+    remove(
+        ctx,
+        (kind, id),
+        project,
+        caller,
+        options,
+        Removal::Direct(surface),
+    )
+    .await
+}
+
+pub(crate) async fn recover(
+    ctx: &FamilyContext,
+    id: Uuid,
+    version: &str,
+    authority: &FenceCapture,
+) -> Result<Outcome, DomainError> {
+    remove(
+        ctx,
+        (Kind::Worktree, id),
+        None,
+        None,
+        Options::default(),
+        Removal::Recovery { version, authority },
+    )
+    .await
 }
 
 pub(crate) async fn remove_cleanup(
@@ -185,8 +211,7 @@ pub(crate) async fn remove_cleanup(
         Some(project),
         Some(caller),
         options,
-        LocalRemovalSurface::Mcp,
-        Some(cleanup),
+        Removal::Cleanup(cleanup),
     )
     .await
 }
@@ -217,14 +242,22 @@ struct Reservation {
     version: Option<String>,
 }
 
+enum Removal<'a> {
+    Direct(LocalRemovalSurface),
+    Cleanup(Cleanup<'a>),
+    Recovery {
+        version: &'a str,
+        authority: &'a FenceCapture,
+    },
+}
+
 async fn remove(
     ctx: &FamilyContext,
     target: (Kind, Uuid),
     project: Option<Uuid>,
     caller: Option<&Principal>,
     options: Options,
-    surface: LocalRemovalSurface,
-    cleanup: Option<Cleanup<'_>>,
+    removal: Removal<'_>,
 ) -> Result<Outcome, DomainError> {
     let (kind, id) = target;
     let pool = ctx
@@ -237,7 +270,16 @@ async fn remove(
         .ok()
         .and_then(|id| id.parse::<Uuid>().ok())
         .ok_or_else(|| unavailable("machine identity unavailable"))?;
-    let recovery = surface == LocalRemovalSurface::Recovery;
+    let (surface, cleanup, captured) = match removal {
+        Removal::Direct(surface) => (surface, None, None),
+        Removal::Cleanup(cleanup) => (LocalRemovalSurface::Mcp, Some(cleanup), None),
+        Removal::Recovery { version, authority } => (
+            LocalRemovalSurface::Recovery,
+            None,
+            Some((version, authority)),
+        ),
+    };
+    let recovery = captured.is_some();
     let table = kind.table();
     let path_column = kind.path_column();
     let retained_removal = if matches!(cleanup, Some(Cleanup::StaleWorktree(_))) {
@@ -288,7 +330,9 @@ async fn remove(
                 return Err(forbidden().into());
             }
             let prior = require_status(row.get(5))?;
-            if recovery && (machine != local || prior != "deleting") {
+            if captured.is_some_and(|(version, _)| {
+                machine != local || prior != "deleting" || row.get::<_, &str>(9) != version
+            }) {
                 return Ok(Err(Outcome::Refused(refusal(
                     "worktree_removal_in_progress",
                 ))));
@@ -339,6 +383,9 @@ async fn remove(
             let Some(source) = source else {
                 return Ok(Err(Outcome::Refused(refusal("checkout_unresolved"))));
             };
+            if let Some((_, authority)) = captured {
+                require_current(authority)?;
+            }
             let version = if retain {
                 None
             } else {
@@ -381,6 +428,13 @@ async fn remove(
         Err(outcome) => return Ok(outcome),
     };
     let remote = machine != local;
+    let recovery_reservation = captured
+        .zip(version.as_ref())
+        .map(|((_, authority), version)| RecoveryReservation {
+            id,
+            version: version.clone(),
+            authority: authority.clone(),
+        });
     let local_request = || LocalWorkspaceRemove {
         project_id: row_project,
         mode: kind.mode(),
@@ -392,6 +446,7 @@ async fn remove(
         force_delete_branch: options.force_delete_branch,
         merged_into: options.merged_into.clone(),
         surface,
+        recovery: recovery_reservation,
     };
     let Some(reservation) = version else {
         let remove =
@@ -564,6 +619,9 @@ async fn remove(
                 "error_code": "worktree_removal_incomplete",
                 "error": "Checkout removal could not be finalized because its reservation changed",
             })));
+        }
+        if let Some((_, authority)) = captured {
+            require_current(authority)?;
         }
         let artifact_id = format!("{}_id", kind.name());
         if let Some(root) = index_root.as_deref().and_then(Path::to_str) {
