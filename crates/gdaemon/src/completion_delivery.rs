@@ -57,6 +57,9 @@ use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 #[path = "completion_delivery_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use tests::attempt_for_worker_test;
+
 /// The worker op that rereads a terminal run and delivers it.
 pub const EXISTING_OP: &str = "agents.deliver_existing_terminal_run";
 /// The worker op that delivers a composed result.

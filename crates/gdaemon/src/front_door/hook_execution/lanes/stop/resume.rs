@@ -21,6 +21,9 @@ use crate::hook_handlers::stop::WakeOutcome;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) struct WorkerResume<C> {
     mailbox: Mailbox,
     ops: WorkerOps<C>,

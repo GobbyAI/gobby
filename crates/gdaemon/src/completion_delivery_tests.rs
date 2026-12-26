@@ -86,6 +86,24 @@ fn existing(run_id: Uuid) -> CompletionHandoff {
     }
 }
 
+pub(crate) async fn attempt_for_worker_test<C: WorkerChannel + Send + 'static>(
+    ops: &WorkerOps<C>,
+    pending: &PendingRead,
+    composed: bool,
+) -> bool {
+    let run_id = Uuid::from_u128(4);
+    let handoff = if composed {
+        CompletionHandoff::Composed {
+            run_id,
+            result: None,
+            message: None,
+        }
+    } else {
+        existing(run_id)
+    };
+    attempt(ops, pending, &handoff).await
+}
+
 fn existing_frame(run_id: Uuid) -> (String, Value) {
     (
         EXISTING_OP.to_owned(),
@@ -137,6 +155,48 @@ async fn a_retained_row_brings_one_more_call_after_five_seconds() {
     sleep(Duration::from_secs(12)).await;
     assert_eq!(worker.worker.frames().len(), 2);
     assert_eq!(rereads.calls(), vec![RUN, RUN]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_completion_retry_keeps_the_authority_captured_at_admission() -> Result<()> {
+    use gobby_core::write_fence::WriteFence;
+
+    let mut crossed_authority = Vec::new();
+    for handoff in [
+        existing(RUN),
+        CompletionHandoff::Composed {
+            run_id: RUN,
+            result: None,
+            message: None,
+        },
+    ] {
+        let worker = rig([Answer::Reply(json!(true)), Answer::Reply(json!(true))]);
+        let rereads = Rereads::answering([Ok(1), Ok(0)]);
+        let lease_pool = pool("postgresql://unused@127.0.0.1/unused")?;
+        lease_pool.rebind_fence(WriteFence::new("completion-retry-fixture", 1));
+        let (delivery, stop) = completion_delivery(attached(&worker), rereads.read(), recovered());
+
+        assert_eq!(delivery.deliver_completion(handoff).await, Ok(()));
+        sleep(Duration::from_secs(1)).await;
+        let initial_frames = worker.worker.frames();
+        assert_eq!(initial_frames.len(), 1);
+        assert_eq!(rereads.calls(), [RUN]);
+
+        lease_pool.rebind_fence(WriteFence::new("completion-retry-replacement", 2));
+        sleep(Duration::from_secs(6)).await;
+
+        let frames = worker.worker.frames();
+        let calls = rereads.calls();
+        if frames != initial_frames || calls != [RUN] {
+            crossed_authority.push((initial_frames, frames, calls));
+        }
+        stop.stop().await;
+    }
+    assert!(
+        crossed_authority.is_empty(),
+        "stale completions dispatched or settled: {crossed_authority:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

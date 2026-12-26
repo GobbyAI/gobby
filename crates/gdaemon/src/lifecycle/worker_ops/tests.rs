@@ -18,6 +18,9 @@ use super::*;
 use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH, UNADMITTED_BOUND};
 use crate::lifecycle::worker_handshake::{ChannelError, WORKER_PROTOCOL_VERSION, WorkerSession};
 
+#[path = "tests/short_callers.rs"]
+mod short_callers;
+
 const GENERATION: u64 = 7;
 const PROBE_OP: &str = "probe.op";
 /// A deadline no test reaches.
@@ -147,6 +150,12 @@ pub(crate) struct Rig {
     pub(crate) ops: WorkerOpClient<FakeWorker>,
     pub(crate) stop: StopFlag,
     pub(crate) retires: mpsc::UnboundedReceiver<Retire>,
+}
+
+impl Rig {
+    pub(crate) fn queued_requests(&self) -> usize {
+        self.ops.client.queued_for_test()
+    }
 }
 
 pub(crate) fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
