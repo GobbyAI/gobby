@@ -487,12 +487,11 @@ impl HookExecution {
             broadcast(&door.lanes, scope, hub, row.as_ref(), &event, &exported).await;
         }
         let store = self.context.extension::<ReceiptStore>();
-        // A stale prompt leaves the queued context for the next admitted turn.
-        let carrier =
-            receipt_owner.filter(|_| !skipped_begin && delivery_id.is_some() && store.is_some());
+        // A stale prompt or detached replay leaves queued context for the next live turn.
+        let carrier = receipt_owner
+            .filter(|_| !replayed && !skipped_begin && delivery_id.is_some() && store.is_some());
         let recipient = carrier.zip(row.as_ref()).filter(|(session, row)| {
-            !replayed
-                && mode == SweepMode::Live
+            mode == SweepMode::Live
                 && scope == EpochScope::Local
                 && *session == row.id
                 && (verified_agent.as_ref().is_some_and(|agent| {

@@ -371,11 +371,21 @@ async fn captured_binding_survives_a_rebind() -> Result<()> {
     let scratch = Scratch::open(&url, true).await?;
     let pool = scratch.pool()?.with_fence(scratch.fence(1));
     let admitted = pool.capture_fence();
+    pool.rebind_fence(scratch.fence(1));
+    assert!(admitted.is_current_for(&pool), "the same fence, bound anew");
 
     scratch.rotate(2).await?;
     pool.rebind_fence(scratch.fence(2));
-    let old = admitted.scope(insert(&pool, "old-request")).await;
+    assert!(!admitted.is_current_for(&pool), "bound to a later epoch");
+    let old = admitted.clone().scope(insert(&pool, "old-request")).await;
     let new = insert(&pool, "new-request").await;
+    pool.rebind_fence(scratch.fence(1));
+    pool.revoke_fence();
+    assert!(!admitted.is_current_for(&pool), "revoked");
+    assert!(
+        !pool.capture_fence().is_current_for(&pool),
+        "a capture of a revoked binding is never current"
+    );
 
     assert_eq!(
         stale(old),

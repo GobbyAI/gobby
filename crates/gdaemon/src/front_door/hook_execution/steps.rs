@@ -223,8 +223,8 @@ impl Translator {
     /// observations again), and whether its context went with it. A denial whose
     /// context cannot be carried is rendered again without it, so the tool stays blocked; so
     /// is an AGY forced continuation, which is its denied turn end. Any other answer keeps
-    /// the error. A Grok or Droid answer pages through `carrier`'s session queue, read only
-    /// when a receipt can carry its remainder (degradation.py:168-221), and each paging is
+    /// the error. An adapter with a context channel reads `carrier`'s session queue only when a
+    /// receipt can carry its remainder (degradation.py:168-221), and each paging is
     /// counted under that queue's channel (degradation.py:201-213).
     pub(super) async fn render_decision(
         self: &Arc<Self>,
@@ -307,7 +307,7 @@ impl Translator {
         self.with_adapter(move |native, _, _| native.to_native(answer, None, &mut |_| Ok(())))
     }
 
-    /// The channel and variable of a Grok or Droid hook's carried queue and its rows: the queue
+    /// The channel and variable of the hook's carried queue and its rows: the queue
     /// is absent without a carrier or when it cannot be read (degradation.py:168-221), so
     /// context that needs a second page keeps today's typed error.
     async fn carried_queue(
@@ -316,11 +316,14 @@ impl Translator {
     ) -> Option<(&'static str, Cow<'static, str>, Option<Vec<ContextPiece>>)> {
         let hook_type = self.envelope.hook_type.as_str();
         let channel = match self.kind {
-            AdapterKind::Grok => provider_capabilities(&self.envelope.source)?
+            AdapterKind::ClaudeCode
+            | AdapterKind::CodexHooks
+            | AdapterKind::Agy
+            | AdapterKind::Grok => provider_capabilities(&self.envelope.source)?
                 .context_channel_for(hook_type)
                 .as_str(),
             AdapterKind::Droid => DroidAdapter::context_channel(hook_type)?,
-            _ => return None,
+            AdapterKind::Git => return None,
         };
         let variable = carried_context_variable(channel)?;
         let read = match carrier {

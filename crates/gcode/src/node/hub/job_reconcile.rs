@@ -48,8 +48,8 @@ pub struct NightlyReconcileReceipt {
     pub finished_at: String,
 }
 
-/// The gcode steps one attempt makes. Each error is the step's failure text.
-trait ReconcileGateway {
+/// The project-scoped gcode steps one reconciliation attempt makes.
+pub trait ReconcileGateway {
     /// The dry-run JSON report `gcode vector reconcile --format json` prints.
     fn dry_run(&mut self) -> Result<Value, String>;
     /// A forced full index of the project.
@@ -73,10 +73,29 @@ pub fn reconcile_project(
     step: &mut dyn FnMut() -> Result<(), String>,
 ) -> NightlyReconcileReceipt {
     let mut gateway = NativeGateway { ctx };
-    run_attempts(
+    reconcile_project_with_gateway(
         &mut gateway,
         run_id,
         &ctx.project_id,
+        apply_enabled,
+        receipt_dir,
+        step,
+    )
+}
+
+/// Reconcile through an already scoped gateway and return one receipt for the project.
+pub fn reconcile_project_with_gateway(
+    gateway: &mut dyn ReconcileGateway,
+    run_id: &str,
+    project_id: &str,
+    apply_enabled: bool,
+    receipt_dir: &Path,
+    step: &mut dyn FnMut() -> Result<(), String>,
+) -> NightlyReconcileReceipt {
+    run_attempts(
+        gateway,
+        run_id,
+        project_id,
         apply_enabled,
         receipt_dir,
         step,

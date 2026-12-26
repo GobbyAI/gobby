@@ -10,7 +10,7 @@
   ],
   "replies": [
     [
-      "{\"attachment_id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"granted\":false,\"lease_generation\":null,\"reason\":\"stale_attachment\",\"type\":\"terminal_control_result\"}\n"
+      "{\"attachment_id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"granted\":false,\"reason\":\"stale_attachment\",\"type\":\"terminal_control_result\"}\n"
     ]
   ],
   "op_calls": []
