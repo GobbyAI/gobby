@@ -10,7 +10,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
 use gobby_obs::feedback::{
-    FeedbackConfig, FeedbackReviewService, Reviewer, ReviewerError, ReviewerResult,
+    FeedbackConfig, FeedbackError, FeedbackReviewService, Reviewer, ReviewerError, ReviewerResult,
 };
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
@@ -571,6 +571,32 @@ async fn obs_feedback_task_priority_keeps_validated_whole_number_value() -> Resu
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
+    let service = fixture.service();
+    for (priority, error_class) in [
+        (json!(3.5), "invalid"),
+        (json!(0), "invalid"),
+        (json!(5), "invalid"),
+        (Value::Null, "type"),
+        (json!("3"), "type"),
+    ] {
+        let id = Uuid::new_v4();
+        let mut result = answer()?;
+        result.findings["clusters"][0]["proposed_task"]["priority"] = priority;
+        let reviewer = FakeReviewer::new(Ok(result));
+        let rejected = service.run_review(&reviewer, id, false, started_at()).await;
+        let error_class_observed = match rejected {
+            Err(FeedbackError::Invalid(_)) => "invalid",
+            Err(FeedbackError::Json(_)) => "type",
+            other => panic!("unexpected priority outcome: {other:?}"),
+        };
+        assert_eq!(error_class_observed, error_class);
+        let rows = fixture.rows(id).await?;
+        assert_eq!(rows["run"]["status"], "failed");
+        assert_eq!(rows["feedback"][0]["reviewed"], false);
+        assert_eq!(rows["feedback"][1]["reviewed"], false);
+        assert_eq!(fixture.tasks().await?, json!([]));
+        assert!(!fixture.report_path(false).exists());
+    }
     let mut result = answer()?;
     result.findings["clusters"][0]["proposed_task"]["priority"] = json!(3.0);
     result.findings["clusters"][1]["theme"] = json!("scheduler clock drift");
@@ -582,8 +608,7 @@ async fn obs_feedback_task_priority_keeps_validated_whole_number_value() -> Resu
         "priority": 3,
     });
     let reviewer = FakeReviewer::new(Ok(result));
-    let outcome = fixture
-        .service()
+    let outcome = service
         .run_review(&reviewer, RUN, false, started_at())
         .await?;
     let tasks = fixture.tasks().await?;

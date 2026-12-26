@@ -198,7 +198,7 @@ async fn apply_cluster(
         "llm-reviewed".into(),
         "awaiting-human-review".into(),
     ];
-    let mut priority = proposal.priority.unwrap_or(2);
+    let mut priority = proposal.filing_priority();
     if !verification.missing.is_empty() {
         labels.push("unverified-premise".into());
         priority = 3;

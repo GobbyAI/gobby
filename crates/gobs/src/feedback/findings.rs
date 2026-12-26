@@ -49,8 +49,8 @@ pub(super) struct Proposal {
     pub title: String,
     pub description: String,
     pub verification_evidence: String,
-    #[serde(default, deserialize_with = "whole_priority")]
-    pub priority: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    priority: Option<Number>,
     // Python validates reviewer-proposed labels and supplies its own filing labels.
     #[serde(rename = "labels", default, deserialize_with = "present")]
     _labels: Option<Vec<String>>,
@@ -62,19 +62,20 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(value).map(Some)
 }
 
-fn whole_priority<'de, D: Deserializer<'de>>(value: D) -> Result<Option<i64>, D::Error> {
-    let priority = match Number::deserialize(value)?.as_f64() {
-        Some(1.0) => 1,
-        Some(2.0) => 2,
-        Some(3.0) => 3,
-        Some(4.0) => 4,
-        _ => {
-            return Err(serde::de::Error::custom(
-                "priority must be a whole number between 1 and 4",
-            ));
-        }
-    };
-    Ok(Some(priority))
+fn whole_priority(number: &Number) -> Option<i64> {
+    match number.as_f64() {
+        Some(1.0) => Some(1),
+        Some(2.0) => Some(2),
+        Some(3.0) => Some(3),
+        Some(4.0) => Some(4),
+        _ => None,
+    }
+}
+
+impl Proposal {
+    pub fn filing_priority(&self) -> i64 {
+        self.priority.as_ref().and_then(whole_priority).unwrap_or(2)
+    }
 }
 
 impl Cluster {
@@ -101,10 +102,14 @@ impl Findings {
                 ));
             }
             if let Some(task) = &cluster.proposed_task
-                && task.verification_evidence.trim().is_empty()
+                && (task.verification_evidence.trim().is_empty()
+                    || task
+                        .priority
+                        .as_ref()
+                        .is_some_and(|value| whole_priority(value).is_none()))
             {
                 return Err(FeedbackError::Invalid(
-                    "invalid task verification evidence".into(),
+                    "invalid task verification evidence or priority".into(),
                 ));
             }
             for id in &cluster.observation_ids {
