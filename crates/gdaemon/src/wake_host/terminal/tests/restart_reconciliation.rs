@@ -211,6 +211,15 @@ async fn restart_rechecks_only_captured_runs_and_keeps_uncertain_evidence_fenced
 
 #[tokio::test]
 async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
+    check_parked_run_revocation(false).await
+}
+
+#[tokio::test]
+async fn restart_retries_failed_managed_revocation_for_an_already_parked_run() -> Result<()> {
+    check_parked_run_revocation(true).await
+}
+
+async fn check_parked_run_revocation(fail_first: bool) -> Result<()> {
     let rig = fenced_rig().await?;
     let (run, _) = terminal_run(&rig, "exited", false).await?;
     let client = rig.hub.pool.get().await?;
@@ -235,8 +244,28 @@ async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
     };
     let outcome = async {
         let before = can_login().await?;
+        let mut failed_attempt = None;
+        if fail_first {
+            client
+                .batch_execute(
+                    "ALTER TABLE gobby_agent_auth.principal_bindings
+                     ADD CONSTRAINT fixture_block_revoke CHECK (revoked_at IS NULL) NOT VALID",
+                )
+                .await?;
+            let _first_pass = reconcile_runs(&rig, None, &[]).await;
+            let while_blocked =
+                async { Ok::<_, anyhow::Error>((run_state(&rig, run).await?, can_login().await?)) }
+                    .await;
+            client
+                .batch_execute(
+                    "ALTER TABLE gobby_agent_auth.principal_bindings
+                     DROP CONSTRAINT fixture_block_revoke",
+                )
+                .await?;
+            failed_attempt = Some(while_blocked?);
+        }
         reconcile_runs(&rig, None, &[]).await?;
-        Ok::<_, anyhow::Error>((before, can_login().await?))
+        Ok::<_, anyhow::Error>((before, failed_attempt, can_login().await?))
     }
     .await;
     // The isolated database is dropped by the fixture, but login roles are cluster-wide.
@@ -246,11 +275,20 @@ async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
             &[&run],
         )
         .await?;
-    let (before, after) = outcome?;
+    let (before, failed_attempt, after) = outcome?;
     assert!(
         before,
         "the fixture database role must start with login access"
     );
+    if let Some((parked, login_still_live)) = failed_attempt {
+        assert_eq!(parked.status, "cancelled");
+        assert_eq!(parked.reason.as_deref(), Some("daemon_stop"));
+        assert!(parked.fenced());
+        assert!(
+            login_still_live,
+            "the fixture must prevent the first revoke"
+        );
+    }
     assert!(!after, "the parked run's database role can still log in");
     Ok(())
 }
