@@ -208,6 +208,8 @@ struct Inner {
     /// Serialize publication and retirement; connecting adapters do not hold this lock.
     transition: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    /// Counts the stops.
+    stops: watch::Sender<u64>,
 }
 
 /// A connected channel: its configuration at activation and its adapter.
@@ -354,6 +356,7 @@ impl ChannelRuntime {
                 polling,
                 transition: tokio::sync::Mutex::new(()),
                 state: Mutex::new(State::default()),
+                stops: watch::Sender::default(),
             }),
         }
     }
@@ -420,26 +423,39 @@ impl ChannelRuntime {
         Ok(())
     }
 
+    /// The backoff of a failed activation, for its owner's own retries. None once stopped.
+    pub fn retry_policy(&self) -> Option<RetryPolicy> {
+        (!self.state().stopping).then_some(self.inner.policy)
+    }
+
+    /// Changes with every later stop, also when a start follows it at once.
+    pub fn stops(&self) -> watch::Receiver<u64> {
+        self.inner.stops.subscribe()
+    }
+
     /// Connect the channel's adapter and publish it (Python's `activate_channel`). A failed
     /// connect disconnects the adapter; an activation that a deactivation or stop overtook
     /// disconnects it and answers [`ActivationError::Superseded`].
     pub async fn activate(&self, channel: &ChannelConfig) -> Result<(), ActivationError> {
-        self.activate_at(channel, self.generation(channel.id), None)
+        self.activate_at(channel, self.generation(channel.id), None, &|| true)
             .await
     }
 
     /// [`Self::activate`] bound to the channel's `generation` as its caller saw it and, for a
-    /// retry, to that retry still owning the channel: both are checked under the lock that
-    /// publishes the adapter, so a deactivation anywhere before that point supersedes it.
+    /// retry, to that retry still owning the channel: both are checked, and `allowed` is asked,
+    /// under the lock that publishes the adapter, so a deactivation or a no anywhere before that
+    /// point supersedes it.
     /// A retry's `cancel`, notified only after a supersession, ends its published hook too.
     async fn activate_at(
         &self,
         channel: &ChannelConfig,
         generation: u64,
         retry: Option<(u64, &Notify)>,
+        allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), ActivationError> {
         let eligible = |state: &State| {
             !state.stopping
+                && allowed()
                 && state.generation(channel.id) == generation
                 && retry.is_none_or(|(id, _)| {
                     state.retry_live(&channel.name, channel.id, generation, id)
@@ -597,6 +613,16 @@ impl ChannelRuntime {
     /// channel is active. Another channel's adapter or retry left under a reused name does
     /// not count as this channel's, and neither does its own superseded retry.
     pub async fn activate_or_retry(&self, channel: &ChannelConfig) -> bool {
+        self.activate_or_retry_while(channel, &|| true).await
+    }
+
+    /// [`Self::activate_or_retry`] for a caller whose right to it can end: `allowed` is asked
+    /// under the lock that each effect needs, and once it says no the activation is superseded.
+    pub async fn activate_or_retry_while(
+        &self,
+        channel: &ChannelConfig,
+        allowed: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
         {
             let state = self.state();
             let active = state.active.get(&channel.name);
@@ -609,13 +635,14 @@ impl ChannelRuntime {
             }
         }
         let generation = self.generation(channel.id);
-        let error = match self.activate(channel).await {
+        let error = match self.activate_at(channel, generation, None, allowed).await {
             Ok(()) => return true,
             Err(ActivationError::Superseded) => return false,
             Err(error) => error,
         };
         let mut state = self.state();
         if state.stopping
+            || !allowed()
             || state.generation(channel.id) != generation
             || state.selected.get(&channel.name) != Some(&channel.id)
         {
@@ -677,7 +704,7 @@ impl ChannelRuntime {
                         break;
                     }
                     match self
-                        .activate_at(&current, generation, Some((id, &cancel)))
+                        .activate_at(&current, generation, Some((id, &cancel)), &|| true)
                         .await
                     {
                         Ok(()) | Err(ActivationError::Superseded) => break,
@@ -727,10 +754,25 @@ impl ChannelRuntime {
     /// and another channel that took over `name` keeps running. Without it, everything under
     /// `name` ends.
     pub async fn deactivate(&self, name: &str, channel: Option<&ChannelConfig>) {
+        self.deactivate_while(name, channel, &|| true).await;
+    }
+
+    /// [`Self::deactivate`] for a caller whose right to it can end: `allowed` is asked once the
+    /// transition lock is held. False when it said no and nothing was touched; a teardown that
+    /// has begun runs to its end.
+    pub async fn deactivate_while(
+        &self,
+        name: &str,
+        channel: Option<&ChannelConfig>,
+        allowed: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
         let owned = |entry: &str, id: Uuid| {
             channel.map_or_else(|| entry == name, |channel| channel.id == id)
         };
         let transition = self.inner.transition.lock().await;
+        if !allowed() {
+            return false;
+        }
         // Publication needs the transition lock, so no poll starts for the channel after this.
         let polled: Vec<String> = if channel.is_some() {
             let state = self.state();
@@ -791,6 +833,7 @@ impl ChannelRuntime {
         for retry in retries {
             retry.drain().await;
         }
+        true
     }
 
     /// Cancel every retry, stop every poll, disconnect every adapter and clear the runtime
@@ -802,6 +845,7 @@ impl ChannelRuntime {
         let (retries, outcomes) = {
             let mut state = self.state();
             state.stopping = true;
+            self.inner.stops.send_modify(|stops| *stops += 1);
             state.selected.clear();
             state.connecting.clear();
             state.init_errors.clear();
