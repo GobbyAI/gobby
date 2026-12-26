@@ -18,8 +18,13 @@ use crate::lifecycle::{
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 
+mod recovery;
+mod titles;
+
 const PEER: &str = r#"
 set -eu
+printf '%s %s\n' "$$" "$*" >> launches
+trap 'printf "%s\n" "$$" >> exits' EXIT
 request_id() {
     printf '%s\n' "$1" | sed -n 's/.*"id":[[:space:]]*\([0-9][0-9]*\).*/\1/p'
 }
@@ -34,21 +39,42 @@ while IFS= read -r frame; do
     printf '%s\n' "$frame" >> provider-input.jsonl
     case "$frame" in
         *'"method":"initialize"'*)
-            capabilities='{}'
+            if [ -f hold-initialize ]; then
+                printf '%s\n' "$$" > initializing
+                wait_for_marker release-initialize
+            fi
+            if [ -f fail-initialize ]; then
+                if [ -f lose-watchdog ]; then
+                    [ "$PPID" -gt 1 ]
+                    kill -KILL "$PPID"
+                fi
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture refuses initialize"}}\n' "$(request_id "$frame")"
+                if [ -f lose-watchdog ]; then exit 23; fi
+                continue
+            fi
+            capabilities='{"sessionCapabilities":{"close":{},"delete":{}}}'
             if [ -f can-resume ]; then
-                capabilities='{"loadSession":true,"sessionCapabilities":{"resume":{}}}'
+                capabilities='{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{},"delete":{}}}'
             elif [ -f can-load ]; then
                 capabilities='{"loadSession":true}'
             fi
             printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s}}\n' "$(request_id "$frame")" "$capabilities"
             ;;
         *'"method":"session/new"'*|*'"method":"session/resume"'*|*'"method":"session/load"'*)
+            if [ -f fail-attach ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture refuses attach"}}\n' "$(request_id "$frame")"
+                continue
+            fi
             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"local-acp"}}\n' "$(request_id "$frame")"
+            ;;
+        *'"method":"session/close"'*|*'"method":"session/delete"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture refuses lifecycle RPC"}}\n' "$(request_id "$frame")"
             ;;
         *'"method":"session/prompt"'*)
             printf '%s\n' "$frame" > prompt.json
             printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local-acp","update":{"sessionUpdate":"session_info_update","sessionInfo":{"updatedAt":"2026-12-26T00:00:00Z"}}}}'
             wait_for_marker send-content
+            if [ -f die-after-prompt ]; then exit 23; fi
             if [ -f reject-prompt ]; then
                 printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"raw-private-peer-error"}}\n' "$(request_id "$frame")"
                 continue
@@ -156,7 +182,7 @@ fn fixture(plan_mode: bool) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>)
     (workspace, rig, host, port)
 }
 
-async fn begin_turn(rig: &Rig, workspace: &Path, request_id: &str) -> (Vec<Value>, Value) {
+async fn send_turn(rig: &Rig, request_id: &str) {
     let frame = json!({
         "type": "chat_message", "conversation_id": ID, "request_id": request_id,
         "content": "send once", "provider": "grok"
@@ -165,6 +191,10 @@ async fn begin_turn(rig: &Rig, workspace: &Path, request_id: &str) -> (Vec<Value
         .handle(&rig.connection, "chat_message", frame)
         .await
         .unwrap();
+}
+
+async fn begin_turn(rig: &Rig, workspace: &Path, request_id: &str) -> (Vec<Value>, Value) {
+    send_turn(rig, request_id).await;
     let mut frames = Vec::new();
     rig.receive_frames(&mut frames, |frame| {
         frame["updated_at"].is_string() || frame["type"] == "error"
@@ -350,14 +380,30 @@ struct ToolExchange {
 }
 
 async fn exchange_tool(name: &str, input: Value, plan_mode: bool, replay: bool) -> ToolExchange {
+    exchange_tool_shapes(
+        json!({"name":name,"kind":"edit","rawInput":input}),
+        json!({"name":name,"rawInput":input}),
+        json!([{"content":{"type":"text","text":"fixture result"}}]),
+        plan_mode,
+        replay,
+    )
+    .await
+}
+
+async fn exchange_tool_shapes(
+    mut requested: Value,
+    mut observed: Value,
+    result_content: Value,
+    plan_mode: bool,
+    replay: bool,
+) -> ToolExchange {
     let (workspace, rig, host, port) = fixture(plan_mode);
     let root = &workspace.0;
     fs::write(root.join("target.txt"), "fixture content").unwrap();
+    requested["toolCallId"] = "write-1".into();
     let request = json!({
         "jsonrpc": "2.0", "id": 401, "method": "session/request_permission",
-        "params": {"sessionId": "local-acp", "toolCall": {
-            "toolCallId": "write-1", "name": name, "kind": "edit", "rawInput": input
-        }, "options": [
+        "params": {"sessionId": "local-acp", "toolCall": requested, "options": [
             {"optionId": "always", "kind": "allow_always", "name": "Always"},
             {"optionId": "once", "kind": "allow_once", "name": "Once"}
         ]}
@@ -374,12 +420,12 @@ async fn exchange_tool(name: &str, input: Value, plan_mode: bool, replay: bool) 
             "params": {"sessionId": "local-acp", "update": update}
         })
     };
-    let call = notification(json!({
-        "sessionUpdate": "tool_call", "toolCallId": "write-1", "name": name, "rawInput": input
-    }));
+    observed["sessionUpdate"] = "tool_call".into();
+    observed["toolCallId"] = "write-1".into();
+    let call = notification(observed);
     let result = notification(json!({
         "sessionUpdate": "tool_call_update", "toolCallId": "write-1", "status": "completed",
-        "content": [{"content": {"type": "text", "text": "fixture result"}}]
+        "content": result_content,
     }));
     fs::write(
         root.join("tool-events.jsonl"),
@@ -504,7 +550,11 @@ async fn observe_without_permission(
     content: Option<Value>,
 ) -> (Vec<Value>, Arc<Port>) {
     let update = tool_update(Some(status), content);
-    play_tool_notifications(Some(name), [update.clone(), update]).await
+    play_tool_notifications(
+        Some(json!({"name":name,"rawInput":{"file_path":"target.txt"}})),
+        [update.clone(), update],
+    )
+    .await
 }
 
 fn tool_update(status: Option<&str>, content: Option<Value>) -> Value {
@@ -519,7 +569,7 @@ fn tool_update(status: Option<&str>, content: Option<Value>) -> Value {
 }
 
 async fn play_tool_notifications(
-    name: Option<&str>,
+    call: Option<Value>,
     updates: [Value; 2],
 ) -> (Vec<Value>, Arc<Port>) {
     let (workspace, rig, host, port) = fixture(false);
@@ -531,11 +581,10 @@ async fn play_tool_notifications(
         })
     };
     let mut notifications = String::new();
-    if let Some(name) = name {
-        let call = event(json!({
-            "sessionUpdate": "tool_call", "toolCallId": "observed-1", "name": name,
-            "rawInput": {"file_path":"target.txt"}
-        }));
+    if let Some(mut call) = call {
+        call["sessionUpdate"] = "tool_call".into();
+        call["toolCallId"] = "observed-1".into();
+        let call = event(call);
         notifications.push_str(&format!("{call}\n{call}\n"));
     }
     let [first, second] = updates.map(event);
@@ -674,7 +723,8 @@ async fn grok_terminal_update_without_admission_fails_closed() {
 #[tokio::test]
 async fn grok_tool_text_without_status_keeps_legacy_completion() {
     let update = tool_update(None, result_text());
-    let (frames, port) = play_tool_notifications(Some("Read"), [update.clone(), update]).await;
+    let call = json!({"name":"Read","rawInput":{"file_path":"target.txt"}});
+    let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
     let mut results = frames
         .iter()
         .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "completed");
@@ -694,7 +744,8 @@ async fn grok_tool_progress_cannot_replace_the_completed_output() {
         Some(json!([{"type":"content","content":{"type":"text","text":"partial"}}])),
     );
     let completed = tool_update(Some("completed"), result_text());
-    let (frames, port) = play_tool_notifications(Some("Read"), [update, completed]).await;
+    let call = json!({"name":"Read","rawInput":{"file_path":"target.txt"}});
+    let (frames, port) = play_tool_notifications(Some(call), [update, completed]).await;
     let mut results = frames
         .iter()
         .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "completed");

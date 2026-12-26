@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gobby_core::acp::{
-    AcpCallbacks, AcpClient, AcpEvent, CallbackError, PreToolCallback, PreToolDecision,
-    PromptInput, SandboxLaunch, SandboxOptions,
+    AcpCallbacks, AcpClient, AcpEvent, CallbackError, ClientError, PreToolCallback,
+    PreToolDecision, PromptInput, SandboxLaunch, SandboxOptions,
 };
 use serde_json::{Value, json};
 
@@ -358,6 +358,65 @@ select.select([sys.stdin], [], [], 20)
     }
     let starts = fs::read_to_string(fixture.cwd.join("checked-stop-starts")).unwrap();
     assert_eq!(starts.lines().count(), 1, "retry launched another provider");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_retains_only_an_unconfirmed_handshake_client() {
+    for lose_watchdog in [false, true] {
+        let fixture = Fixture::new("grok_handshake_prompt");
+        if lose_watchdog {
+            fs::write(fixture.cwd.join("lose-watchdog"), "").unwrap();
+        }
+        let options = crate::protocol::scripted_options(
+            &fixture,
+            r#"
+import json
+import os
+import select
+import signal
+import sys
+
+with open("checked-start-launches", "a") as starts:
+    starts.write(f"{os.getpid()}\n")
+request = json.loads(sys.stdin.readline())
+if os.path.exists("lose-watchdog"):
+    watchdog = os.getppid()
+    assert watchdog > 1
+    os.kill(watchdog, signal.SIGKILL)
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                  "error": {"code": -32603, "message": "fixture rejects initialize"}}), flush=True)
+select.select([sys.stdin], [], [], 5)
+"#,
+        );
+        let Err(failure) =
+            AcpClient::start_with_checked_cleanup(options, AcpCallbacks::default()).await
+        else {
+            panic!("the provider refuses the handshake");
+        };
+        assert!(matches!(
+            failure.error,
+            ClientError::Protocol { code: -32603, .. }
+        ));
+        if lose_watchdog {
+            let mut retained = failure
+                .unconfirmed
+                .expect("unconfirmed client must be retained");
+            for _ in 0..2 {
+                let stopped = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    retained.stop_checked(),
+                )
+                .await
+                .expect("checked stop returns without proof");
+                assert!(stopped.is_err());
+            }
+        } else {
+            assert!(failure.unconfirmed.is_none());
+        }
+        let starts = fs::read_to_string(fixture.cwd.join("checked-start-launches")).unwrap();
+        assert_eq!(starts.lines().count(), 1);
+    }
 }
 
 #[tokio::test]

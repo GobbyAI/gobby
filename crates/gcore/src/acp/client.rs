@@ -49,7 +49,26 @@ async fn admit_cwd(cwd: Option<String>) -> Result<Option<Root>, ClientError> {
     Ok(admit_roots(cwd.into_iter().collect()).await?.pop())
 }
 
+/// A provider startup failure and any client whose shutdown is unconfirmed.
+pub struct StartFailure {
+    pub error: ClientError,
+    pub unconfirmed: Option<Box<AcpClient>>,
+}
+
 impl AcpClient {
+    /// Start a provider and keep its client if a handshake failure leaves cleanup unconfirmed.
+    pub async fn start_with_checked_cleanup(
+        options: AcpLaunchOptions,
+        callbacks: AcpCallbacks,
+    ) -> Result<Self, StartFailure> {
+        Self::start(options, callbacks)
+            .await
+            .map_err(|error| StartFailure {
+                error,
+                unconfirmed: None,
+            })
+    }
+
     /// Launch the provider under the watchdog and complete the ACP handshake.
     pub async fn start(
         options: AcpLaunchOptions,

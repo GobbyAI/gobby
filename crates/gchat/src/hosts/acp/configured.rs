@@ -38,6 +38,8 @@ pub struct ConfiguredAcpHost {
     pub(crate) config: Arc<AcpProviderConfig>,
     clients: Arc<RunningClients>,
     operations: Arc<RunningClients>,
+    #[cfg(test)]
+    pub(crate) stop_failures: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ConfiguredAcpHost {
@@ -52,6 +54,8 @@ impl ConfiguredAcpHost {
             config: Arc::new(config),
             clients: Arc::new(RunningClients::default()),
             operations: Arc::new(RunningClients::default()),
+            #[cfg(test)]
+            stop_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
