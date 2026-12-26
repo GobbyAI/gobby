@@ -84,6 +84,9 @@ mod tool;
 mod tool_attribution;
 mod turns;
 mod webhooks;
+
+#[cfg(test)]
+pub(crate) mod replay_observation;
 mod worker_handoff;
 mod worktree;
 

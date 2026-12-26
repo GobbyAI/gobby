@@ -9908,6 +9908,45 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 ### HOOK-3
 
 <!-- gport:kept found:HOOK-3 -->
+- **Native hook corpus replay (#26379).** The tests pin 66 active cases and 123 ordered setups. They report 35 ordinary matches, eight ordinary differences, four witnessed fault response matches, and 18 unmeasured faults. The direct case reaches its two setups only. The two D44 retirements are outside the active totals. The ordinary differences preserve the allow or deny outcome. The replay grants no D18 allowance or full effect parity.
+
+| Ordinary case | Open difference | Owner |
+| --- | --- | --- |
+| `claude-node-session-missing-row` | Both sides refuse with HTTP 403. The native code is `claimant_unverified`, and the recorded code is `machine_ownership_mismatch`. | #27348 |
+| `claude-blocking-webhook-denies-tool` | Normalized tool name and session identity metadata. | #27348 |
+| `claude-rule-block-short-circuits-handler` | Normalized tool name and session identity metadata. | #27348 |
+| `claude-session-start-system-message` | Additional context and pre-created terminal metadata. | #27348 |
+| `claude-session-start` | External, machine and project identity metadata. | #27348 |
+| `claude-session-start-resumed` | Pre-created terminal metadata. | #27348 |
+| `claude-session-start-cleared` | Additional context and terminal parent metadata. | #27348 |
+| `codex-session-start-compacted` | Pre-created terminal metadata. | #27348 |
+
+| Unmeasured fault case | Open observation | Owner |
+| --- | --- | --- |
+| `failing-session-manager` | Shared reads lack an isolated handler failure. One tool-start row commits before broadcast. | #27348 |
+| `failing-workflow-handler` | The measured SessionEnd route bypasses the native cleanup owner. | #27348 |
+| `failing-session-task-manager` | Deferred prompt activation reached broadcast with zero hits on the task query. | #27348 |
+| `failing-task-manager` | The measured SessionEnd route does not witness the task listing or following status write. | #27348 |
+| `failing-session-end-auto-link-worker` | The measured SessionEnd route does not reach auto-link scheduling. | #27348 |
+| `failing-resolve-project-id` | No isolated resolver failure was witnessed at the admitted startup boundary. | #27348 |
+| `failing-attention-metadata-store` | Native compaction generates attention metadata from the session binding and absorbs publish errors. The recorded fault was not injected. | #27348 |
+| `failing-terminal-manager` | The measured SessionEnd route did not reach its terminal read. | #27348 |
+| `failing-terminal-runtime-registry` | The typed terminal repair has no fallible attribute read. The probe witnessed zero fresh context resets before broadcast. | #27348 |
+
+The following nine cases remain pinned as unmeasured. The hook lead accepted their dispositions in messages `0a1ccb09` and `f3b074db`. Source line references are from `9359b5d354faaa12f6185445d28ca8a0d005dfc7`.
+
+| Unmeasured fault case | Disposition and source |
+| --- | --- |
+| `failing-agent-run-manager` | Handled natively. The handler records progress, then invokes typed handoff delivery and logs errors. Fault not injected. `crates/gdaemon/src/hook_handlers/after_tool.rs:187-193`. |
+| `failing-memory-manager` | Handled natively. The handler schedules the summary through its typed port and logs errors. Fault not injected. `crates/gdaemon/src/hook_handlers/compaction.rs:149-154`. |
+| `failing-message-processor-resolver` | The processor is held by the lane, with no per-delivery resolver call. `crates/gdaemon/src/front_door/hook_execution/lanes/composition/chain.rs:654-657`. |
+| `failing-session-coordinator` | Registration is an in-memory set insertion returning unit. `crates/gingress/src/sessions/coordinator.rs:128-130`. |
+| `failing-call-tool` | The recorded call trace never reaches `call_tool`. `tests/contracts/pipeline/cases/failures.json`, `failing-call-tool.expect.collaborator_calls`. |
+| `failing-workflow-config-resolver` | The lane reads its configuration epoch directly. `crates/gdaemon/src/front_door/hook_execution/lanes/composition/chain.rs:650`. |
+| `failing-get-machine-id` | `origin::bind` reads the machine from the admitted delivery scope. A refused scope follows its own refusal path. `crates/gdaemon/src/front_door/hook_execution.rs:158` and `crates/gdaemon/src/front_door/hook_execution/origin.rs:16-29`. |
+| `failing-code-index-trigger` | The native callback returns unit and runs after the ledger commit. `crates/gdaemon/src/hook_edit_owners.rs:153,449-457`. |
+| `failing-broadcaster` | Handled natively, proven from source. The delivery selects its decision before broadcast. The publisher logs errors and returns unit, leaving the committed tool-start row and selected decision intact. Fault not injected. `crates/gdaemon/src/front_door/hook_execution.rs:396-401` and `crates/gdaemon/src/front_door/hook_execution/lanes/webhooks.rs:104-114`. |
+
 - **Native turn-end state-load failure (#27200).** The daemon allows Stop and StopFailure to finish on `StopLoadFailure` and records an allow audit for a bound session. Python blocks Stop when it cannot load session state. BeforeTool and PermissionRequest still block on the failure.
 - **Client hook stall policy (#27200, identity ruling r3 and RED ruling r4).** The hook client treats the byte-exact spawn marker `1` as spawned, and an absent marker or `0` as unspawned. Every other value, including empty and non-UTF-8 values, fails closed on a stalled PreToolUse. An unspawned client warns and continues on timeout or connection failure. An unspawned seat that switches definitions and a spawned process that loses the marker at launch both retain that behavior. Revisit the offline identity signal after the port. Python receives the envelope's critical bit (`src/gobby/servers/routes/mcp/hooks.py`) and has no offline classifier.
 - **Dormant native hold-open gate (#26511).** Candidate `5ba8419a0e8d7083bcbdc0dafbad10686069805e` landed at `5fc1b45040d5057784e70215065480226060406e`. RED 4120 and GREEN 4121 exercised six isolated cases. GREEN passed 6/6, including the approved stricter remote web-chat case, and strict Clippy. Both exact-tree reviews passed. Runtime composition remains dormant.
