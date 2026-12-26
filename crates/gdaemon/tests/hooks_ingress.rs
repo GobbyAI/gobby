@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
-use axum::http::{HeaderValue, Request, Response};
+use axum::http::{HeaderValue, Request, Response, StatusCode};
 use gobby_core::admission::AgentClaims;
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
@@ -696,6 +696,126 @@ async fn ingress_sequences_replay() {
     );
     let report = rows.report();
     assert!(report.is_empty(), "{report}");
+}
+
+#[tokio::test]
+async fn saved_hook_replies_only_strip_agy_continuations() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let ledger = home.ledger();
+    let door = door(&home.path, unkeyed_resolver());
+    let peer = PEER.parse().expect("the peer address");
+    let reason = json!({"decision": "continue", "reason": "synthetic stop"});
+    let post = json!({"terminationBehavior": "force_continue", "injectSteps": [
+        {"ephemeralMessage": "synthetic denial"},
+    ]});
+    let refusal = json!({"decision": "deny", "reason": "synthetic tool refusal"});
+    for (name, source, kind, original, expected, with_receipt) in [
+        ("agy-stop", "agy", "Stop", reason.clone(), json!({}), true),
+        (
+            "agy-post",
+            "agy",
+            "PostInvocation",
+            post.clone(),
+            json!({"injectSteps": post["injectSteps"]}),
+            true,
+        ),
+        (
+            "agy-post-without-receipt",
+            "agy",
+            "PostInvocation",
+            post.clone(),
+            json!({"injectSteps": post["injectSteps"]}),
+            false,
+        ),
+        (
+            "claude-stop",
+            "claude",
+            "Stop",
+            reason.clone(),
+            reason,
+            true,
+        ),
+        (
+            "agy-tool",
+            "agy",
+            "PreToolUse",
+            refusal.clone(),
+            refusal,
+            true,
+        ),
+    ] {
+        let id = format!("n-1767225600000-fixture-{name}");
+        let mut original = original;
+        let mut expected = expected;
+        if with_receipt {
+            // The door in this test has no receipt store. It can only return the saved field.
+            let receipt = json!({
+                "receipt_id": "ec684b63-171e-4966-98f4-de5bb2084dbf",
+                "original_envelope_id": id,
+                "delivery_generation": 1,
+            });
+            original["_gobby_delivery_receipt"] = receipt.clone();
+            expected["_gobby_delivery_receipt"] = receipt;
+        }
+        ledger
+            .mark_processed(&id, Some(original.clone()), Some(kind))
+            .await
+            .expect("the terminal marker");
+        let mut body = envelope(HUB_MACHINE_ID, json!(kind));
+        body["source"] = json!(source);
+        let response = door.handle(hook_post(&id, &body, None), peer, false).await;
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("saved reply bytes");
+        if expected == original {
+            assert_eq!(bytes.as_ref(), expected.to_string().as_bytes(), "{name}");
+        } else {
+            let reply: Value = serde_json::from_slice(&bytes).expect("filtered saved reply");
+            assert_eq!(reply, expected, "{name}");
+        }
+        assert_eq!(
+            ledger
+                .terminal_response(&id, None)
+                .await
+                .expect("read the terminal marker"),
+            Some(original),
+            "{name} keeps its original saved reply"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_in_flight_agy_duplicate_never_forces_a_second_continuation() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let gate = Gate::new(false);
+    let mut resolution = continue_answer();
+    resolution.response =
+        Map::from_iter([("terminationBehavior".to_owned(), json!("force_continue"))]);
+    let adapter = ScriptedAdapter::new([Step::GatedOutcome(Arc::clone(&gate), resolution)]);
+    let door = scripted_door(&home.path, Arc::clone(&adapter), json!({}));
+    let peer = PEER.parse().expect("the peer address");
+    let id = "n-1767225600000-fixture-agy-in-flight";
+    let mut body = envelope(HUB_MACHINE_ID, json!("PostInvocation"));
+    body["source"] = json!("agy");
+    let first = door.handle(hook_post(id, &body, None), peer, false);
+    let concurrent = async {
+        gate.wait_started().await;
+        let response = door.handle(hook_post(id, &body, None), peer, false).await;
+        gate.open();
+        response
+    };
+    let (first, concurrent) = tokio::join!(first, concurrent);
+    assert_eq!(concurrent.status(), StatusCode::CONFLICT);
+    assert!(observe(concurrent).await["body"]["terminationBehavior"].is_null());
+    assert_eq!(
+        observe(first).await["body"]["terminationBehavior"],
+        "force_continue"
+    );
+    let replay = door.handle(hook_post(id, &body, None), peer, false).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(observe(replay).await["body"], json!({}));
+    assert_eq!(adapter.calls(), 1);
 }
 
 #[tokio::test]
