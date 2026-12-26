@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use anyhow::Context as _;
 use tokio::sync::{Notify, watch};
 
 use super::*;
@@ -102,6 +103,7 @@ fn a_lease_keeps_an_uncertain_login_and_retries_proven_absence_after_restart() -
         async |pool, registry, _, binding, database_url| {
             let mut args = spawn_arguments();
             args["task_id"] = json!(TASK);
+            args["cleanup_isolation_on_failure"] = json!(true);
             let first = call(registry, PARENT, args.clone()).await?;
             let run = read_id(&first, "run_id");
             let child = read_id(&first, "child_session_id");
@@ -838,7 +840,9 @@ fn a_cancelled_run_after_launch_compensates_without_transferring_the_task() -> R
                 .get(0);
             launch.release.notify_one();
             notified(&launch.returned).await?;
-            notified(&io.compensation_finished).await?;
+            notified(&io.compensation_finished)
+                .await
+                .context("cancelled launch did not complete stop and revocation")?;
 
             assert_eq!(*io.stopped_terminal.lock().unwrap(), Some(terminal));
             assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
@@ -854,13 +858,13 @@ fn a_cancelled_run_after_launch_compensates_without_transferring_the_task() -> R
 #[test]
 fn unconfirmed_stop_keeps_owned_isolation_available_for_recovery() -> Result<()> {
     let launch = Arc::new(Pause::default());
-    fixture(
+    fixture_with_binding(
         FakeIo {
             launch_pause: Some(Arc::clone(&launch)),
             stop_unconfirmed: true,
             ..FakeIo::default()
         },
-        async |pool, registry, io| {
+        async |pool, registry, io, binding, _| {
             let mut args = spawn_arguments();
             args["task_id"] = json!(TASK);
             args["cleanup_isolation_on_failure"] = json!(true);
@@ -879,15 +883,49 @@ fn unconfirmed_stop_keeps_owned_isolation_available_for_recovery() -> Result<()>
                 .get(0);
             launch.release.notify_one();
             tokio::time::timeout(Duration::from_secs(3), async {
-                while *io.stopped_terminal.lock().unwrap() != Some(terminal) {
+                loop {
+                    let phase: Option<String> = pool
+                        .get()
+                        .await?
+                        .query_one(
+                            "SELECT resume_metadata_json->>'native_spawn_phase'
+                             FROM agent_runs WHERE id = $1",
+                            &[&run],
+                        )
+                        .await?
+                        .get(0);
+                    if phase.as_deref() == Some("stop_retry") {
+                        return Ok::<_, anyhow::Error>(());
+                    }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
-            .await?;
+            .await
+            .context("unconfirmed stop did not settle into the durable retry phase")??;
+            assert_eq!(*io.stopped_terminal.lock().unwrap(), Some(terminal));
             assert_eq!(io.cleanup_count.load(Ordering::SeqCst), 0);
             assert!(io.compensated_run.lock().unwrap().is_none());
             assert_eq!(task_owner(pool).await?.to_string(), PARENT);
             assert_eq!(receipt_count(pool, run).await?, 0);
+
+            binding.send_replace(None);
+            pool.revoke_fence();
+            store_epoch(pool, 2).await?;
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            let successor = Arc::new(FakeIo::default());
+            binding.send_replace(Some(test_host(pool, &successor)?));
+            let _ = call(registry, PARENT, spawn_arguments()).await?;
+            notified(&successor.compensation_finished)
+                .await
+                .context("the successor did not confirm the stop and remove the isolation")?;
+            assert_eq!(*successor.stopped_terminal.lock().unwrap(), Some(terminal));
+            assert_eq!(
+                *successor.compensated_run.lock().unwrap(),
+                Some((run, true))
+            );
+            assert_eq!(successor.cleanup_count.load(Ordering::SeqCst), 1);
+            let _ = call(registry, PARENT, spawn_arguments()).await?;
+            assert_eq!(successor.cleanup_count.load(Ordering::SeqCst), 1);
             Ok(())
         },
     )

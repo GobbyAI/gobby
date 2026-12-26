@@ -32,30 +32,6 @@ use crate::run_terminal::{GtermRunHost, RunTerminals};
 
 use super::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth, isolation};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn attaching_spawn_agent_does_not_install_a_workspace_occupancy_owner() {
-        let mut extensions = Extensions::new();
-        Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
-        assert!(extensions.get::<SpawnOccupancy>().is_none());
-    }
-
-    #[test]
-    fn attaching_spawn_agent_preserves_the_existing_workspace_occupancy_owner() {
-        let mut extensions = Extensions::new();
-        extensions.insert(SpawnOccupancy::default());
-        let owner = extensions.get::<SpawnOccupancy>().unwrap();
-        Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
-        assert!(Arc::ptr_eq(
-            &owner,
-            &extensions.get::<SpawnOccupancy>().unwrap()
-        ));
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Binding {
     slot: watch::Sender<Option<Arc<SpawnHost>>>,
@@ -343,3 +319,6 @@ impl SpawnIo for HostIo {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
