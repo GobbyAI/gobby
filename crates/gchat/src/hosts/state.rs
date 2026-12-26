@@ -43,7 +43,6 @@ pub(super) struct State {
     pub plan: PlanState,
     pub pending: HashMap<String, Pending>,
     pub writes: usize,
-    storage_generation: Option<Arc<()>>,
     active: Option<ActiveTurn>,
     interrupt: Option<watch::Receiver<Option<bool>>>,
 }
@@ -95,8 +94,8 @@ impl State {
 }
 
 impl Session {
-    pub fn begin_storage(self: &Arc<Self>) -> Option<StorageOwner> {
-        let mut state = self.state();
+    pub(super) fn begin_storage(self: &Arc<Self>, registry: &Registry) -> Option<StorageOwner> {
+        let state = self.state();
         if state.ending || state.must_stop {
             return None;
         }
@@ -104,9 +103,11 @@ impl Session {
         let session_id = self.target.session_id.parse().ok()?;
         let project_id = self.target.project_id.parse().ok()?;
         let generation = Arc::new(());
-        state.storage_generation = Some(generation.clone());
+        registry
+            .storage_generations()
+            .insert(self.target.clone(), generation.clone());
         Some(StorageOwner {
-            session: Arc::downgrade(self),
+            session: self.clone(),
             generation,
             provider,
             session_id,
@@ -136,7 +137,6 @@ impl Session {
                 plan: PlanState::default(),
                 pending: HashMap::new(),
                 writes: 0,
-                storage_generation: None,
                 active: None,
                 interrupt: None,
             }),
@@ -272,9 +272,6 @@ impl Session {
             return false;
         }
         state.ending = ending;
-        if ending {
-            state.storage_generation = None;
-        }
         if state.clear_active_turn() {
             self.interrupt(&mut state);
         }
@@ -315,7 +312,8 @@ impl Session {
 
 /// Storage authority for one turn on one prepared host instance.
 pub struct StorageOwner {
-    session: Weak<Session>,
+    // Keep an evicted provider's session alive for its turn's final writes.
+    session: Arc<Session>,
     generation: Arc<()>,
     provider: String,
     session_id: Uuid,
@@ -323,13 +321,10 @@ pub struct StorageOwner {
 }
 
 impl StorageOwner {
-    fn owns_generation(&self, state: &State) -> bool {
-        !state.ending
-            && !state.must_stop
-            && state
-                .storage_generation
-                .as_ref()
-                .is_some_and(|generation| Arc::ptr_eq(generation, &self.generation))
+    fn owns_generation(&self, generations: &HashMap<TurnIdentity, Arc<()>>) -> bool {
+        generations
+            .get(&self.session.target)
+            .is_some_and(|generation| Arc::ptr_eq(generation, &self.generation))
     }
 
     /// Append using the locked database identity and this turn's live authority.
@@ -340,14 +335,9 @@ impl StorageOwner {
         content: &str,
         content_blocks: Option<&Value>,
     ) -> anyhow::Result<Option<Uuid>> {
-        let Some(session) = self.session.upgrade() else {
-            return Ok(None);
-        };
+        let session = &self.session;
         let write = {
             let mut state = session.state();
-            if !self.owns_generation(&state) {
-                return Ok(None);
-            }
             state.writes += 1;
             SessionWrite(session.clone())
         };
@@ -360,6 +350,8 @@ impl StorageOwner {
                 async |tx| {
                     // Lock the session variables key, then the session row, then
                     // the attachment cleanup fence inside save_in.
+                    // A destructive end after provider eviction has no registered
+                    // session to drain. The row lock orders the durable changes.
                     let Some(row) =
                         lock_turn_row(tx, self.session_id, self.project_id, &self.provider).await?
                     else {
@@ -368,10 +360,9 @@ impl StorageOwner {
                     let Some(registry) = session.registry.upgrade() else {
                         return Ok(None);
                     };
-                    let current = registry.sessions().get(&session.target).cloned();
-                    if current.is_none_or(|current| !Arc::ptr_eq(&current, &session))
-                        || !self.owns_generation(&session.state())
-                    {
+                    // This comparison admits the write even if a new generation
+                    // arrives while save_in waits for the cleanup fence.
+                    if !self.owns_generation(&registry.storage_generations()) {
                         return Ok(None);
                     }
                     let message = NewMessage {
@@ -397,10 +388,10 @@ impl StorageOwner {
 
 impl Drop for StorageOwner {
     fn drop(&mut self) {
-        if let Some(session) = self.session.upgrade() {
-            let mut state = session.state();
-            if self.owns_generation(&state) {
-                state.storage_generation = None;
+        if let Some(registry) = self.session.registry.upgrade() {
+            let mut generations = registry.storage_generations();
+            if self.owns_generation(&generations) {
+                generations.remove(&self.session.target);
             }
         }
     }

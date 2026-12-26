@@ -90,12 +90,20 @@ pub struct ChatHosts {
 #[derive(Default)]
 struct Registry {
     sessions: Mutex<HashMap<TurnIdentity, Arc<Session>>>,
+    // A provider can be evicted while its turn still owns final writes.
+    storage_generations: Mutex<HashMap<TurnIdentity, Arc<()>>>,
     gates: Mutex<HashMap<TurnIdentity, Weak<AsyncMutex<()>>>>,
 }
 
 impl Registry {
     fn sessions(&self) -> MutexGuard<'_, HashMap<TurnIdentity, Arc<Session>>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn storage_generations(&self) -> MutexGuard<'_, HashMap<TurnIdentity, Arc<()>>> {
+        self.storage_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn lock(&self, target: &TurnIdentity) -> OwnedMutexGuard<()> {
@@ -132,14 +140,20 @@ impl Registry {
         turn: Option<Arc<()>>,
     ) -> Result<(), String> {
         let _gate = self.lock(target).await;
-        let session = self.sessions().get(target).cloned();
-        let Some(session) = session else {
-            return Ok(());
-        };
         let ending = !matches!(reason, TurnEnd::Stop | TurnEnd::Superseded);
-        if !session.revoke(ending, turn.as_ref()) {
-            return Ok(());
-        }
+        let session = {
+            let sessions = self.sessions();
+            if ending {
+                self.storage_generations().remove(target);
+            }
+            let Some(session) = sessions.get(target) else {
+                return Ok(());
+            };
+            if !session.revoke(ending, turn.as_ref()) {
+                return Ok(());
+            }
+            session.clone()
+        };
         session.join_interrupt().await;
         if ending || session.state().must_stop {
             self.stop(&session).await?;
@@ -248,7 +262,9 @@ impl ChatHosts {
 
 impl TurnHost for ChatHosts {
     fn storage_owner(&self, target: &TurnIdentity) -> Option<state::StorageOwner> {
-        self.session(target)?.begin_storage()
+        // Mint under the same lock that serializes replacement and explicit end.
+        let sessions = self.registry.sessions();
+        sessions.get(target)?.begin_storage(&self.registry)
     }
 
     fn resolve<'a>(
@@ -325,9 +341,11 @@ impl TurnHost for ChatHosts {
                 row,
                 Arc::downgrade(&self.registry),
             ));
-            self.registry
-                .sessions()
-                .insert(target.clone(), session.clone());
+            {
+                let mut sessions = self.registry.sessions();
+                self.registry.storage_generations().remove(target);
+                sessions.insert(target.clone(), session.clone());
+            }
             let mut starting = Starting {
                 registry: self.registry.clone(),
                 session: session.clone(),

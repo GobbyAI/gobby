@@ -51,7 +51,7 @@ async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
     let pool = Pool::build(
         database.url(),
         PoolSettings {
-            max_size: 2,
+            max_size: 3,
             application_name: "gobby-gdaemon-chat-owner-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
@@ -68,19 +68,18 @@ async fn storage_refuses_the_replaced_host_instance_for_an_equal_identity() -> R
     rig.hosts.prepare(&request("claude")).await.unwrap();
     let first = rig.hosts.session(&target()).unwrap();
     let old = rig.hosts.storage_owner(&target()).unwrap();
-    // Leave the first generation live so only the registry check can distinguish
-    // the retired host from the replacement with the same durable identity.
+    // Leave storage authority in place when evicting the provider. Preparing
+    // the replacement must retire it before that replacement starts a turn.
     rig.hosts.registry.sessions().remove(&target());
     rig.hosts.prepare(&request("claude")).await.unwrap();
     let second = rig.hosts.session(&target()).unwrap();
     assert_eq!(first.target, second.target);
     assert!(!Arc::ptr_eq(&first, &second));
-    let current = rig.hosts.storage_owner(&target()).unwrap();
-
     let stale = old
         .append(&pool, StorageRole::Assistant, "retired instance", None)
         .await?;
     assert!(stale.is_none(), "the retired host instance cannot append");
+    let current = rig.hosts.storage_owner(&target()).unwrap();
     let written = current
         .append(&pool, StorageRole::Assistant, "current instance", None)
         .await?;
@@ -108,25 +107,7 @@ async fn storage_refuses_an_earlier_generation_of_the_same_host_instance() -> Re
     )
     .await?;
     let replace_while_waiting = async {
-        tokio::time::timeout(Duration::from_secs(4), async {
-            let mut observations = tokio::time::interval(Duration::from_millis(20));
-            loop {
-                observations.tick().await;
-                let waiting: bool = lock
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_locks
-                        WHERE NOT granted AND pid IS NOT NULL
-                          AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                        &[],
-                    )
-                    .await?
-                    .try_get(0)?;
-                if waiting {
-                    return Ok::<_, tokio_postgres::Error>(());
-                }
-            }
-        })
-        .await??;
+        wait_for_postgres_waiter(&lock).await?;
         let current = rig.hosts.storage_owner(&target()).unwrap();
         assert!(Arc::ptr_eq(
             &session,
@@ -141,11 +122,136 @@ async fn storage_refuses_an_earlier_generation_of_the_same_host_instance() -> Re
         replace_while_waiting,
     )?;
     assert!(stale.is_none(), "the retired turn generation cannot append");
+    drop(old);
     let written = current
         .append(&pool, StorageRole::User, "current turn", None)
         .await?;
     assert!(written.is_some(), "only the new generation owns the append");
     assert_history(&pool, "current turn").await
+}
+
+#[tokio::test]
+async fn storage_settles_an_admitted_write_before_the_next_generation() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let rig = Rig::new();
+    rig.hosts.prepare(&request("claude")).await.unwrap();
+    let old = rig.hosts.storage_owner(&target()).unwrap();
+    let mut locker = pool.get().await?;
+    let fence = hold_cleanup_fence(&mut locker).await?;
+    let replace_after_admission = async {
+        wait_for_postgres_waiter(&fence).await?;
+        let current = rig.hosts.storage_owner(&target()).unwrap();
+        fence.commit().await?;
+        current
+            .append(&pool, StorageRole::User, "new turn", None)
+            .await
+    };
+
+    let (old_id, new_id) = tokio::try_join!(
+        old.append(&pool, StorageRole::Assistant, "admitted partial", None),
+        replace_after_admission,
+    )?;
+    assert!(
+        old_id.is_some(),
+        "a write admitted before the fence settles"
+    );
+    assert!(new_id.is_some(), "the new owner can append after it");
+    let history = store::history(&pool, SESSION, 0, 10).await?;
+    assert_eq!(history.max_seq, 2);
+    let messages: Vec<_> = history
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(messages, ["admitted partial", "new turn"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_lets_destructive_teardown_drain_an_admitted_write() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let rig = Rig::new();
+    let identity = target();
+    rig.hosts.prepare(&request("claude")).await.unwrap();
+    let owner = rig.hosts.storage_owner(&identity).unwrap();
+    let mut locker = pool.get().await?;
+    let fence = hold_cleanup_fence(&mut locker).await?;
+    let clear_while_waiting = async {
+        wait_for_postgres_waiter(&fence).await?;
+        let clear = rig.hosts.registry.end(&identity, TurnEnd::Clear, None);
+        tokio::pin!(clear);
+        tokio::select! {
+            biased;
+            _ = &mut clear => panic!("clear returned while an admitted write was blocked"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(!rig.fake.calls().iter().any(|call| call == "stop"));
+        fence.commit().await?;
+        clear.await.unwrap();
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let (saved, ()) = tokio::try_join!(
+        owner.append(&pool, StorageRole::Assistant, "cleared partial", None),
+        clear_while_waiting,
+    )?;
+    assert!(saved.is_some());
+    assert!(rig.hosts.session(&identity).is_none());
+    assert!(
+        owner
+            .append(&pool, StorageRole::Assistant, "retired partial", None)
+            .await?
+            .is_none()
+    );
+    assert_history(&pool, "cleared partial").await
+}
+
+async fn hold_cleanup_fence(
+    locker: &mut tokio_postgres::Client,
+) -> Result<tokio_postgres::Transaction<'_>> {
+    locker
+        .execute(
+            "INSERT INTO chat_attachment_cleanup_fences (scope_kind, scope_id, state)
+             VALUES ('conversation', $1, 'idle')",
+            &[&SESSION],
+        )
+        .await?;
+    let fence = locker.transaction().await?;
+    fence
+        .query_one(
+            "SELECT state FROM chat_attachment_cleanup_fences
+             WHERE scope_kind = 'conversation' AND scope_id = $1 FOR UPDATE",
+            &[&SESSION],
+        )
+        .await?;
+    Ok(fence)
+}
+
+async fn wait_for_postgres_waiter(lock: &tokio_postgres::Transaction<'_>) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut observations = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            observations.tick().await;
+            let waiting: bool = lock
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                    WHERE NOT granted AND pid IS NOT NULL
+                      AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
+            if waiting {
+                return Ok::<_, tokio_postgres::Error>(());
+            }
+        }
+    })
+    .await??;
+    Ok(())
 }
 
 async fn assert_history(pool: &Pool, text: &str) -> Result<()> {
