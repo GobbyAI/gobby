@@ -128,7 +128,11 @@ impl Translator {
 
     /// A failed Result is a typed error; the provider's text goes nowhere.
     pub fn finish(self, result: &Value) -> Result<Finished, TurnStreamError> {
-        if self.failed || result["is_error"] == true {
+        // The CLI can name an error in the subtype alone, as for a turn limit.
+        let named = result["subtype"]
+            .as_str()
+            .is_some_and(|subtype| subtype.starts_with("error"));
+        if self.failed || named || result["is_error"] == true {
             let status = result["api_error_status"]
                 .as_u64()
                 .and_then(|status| status.try_into().ok());

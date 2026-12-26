@@ -1,60 +1,435 @@
 //! Runs Claude Code as the provider of a web chat.
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use gobby_core::acp::PromptInput;
+use gobby_core::acp::claude::ClaudeEvent;
 use gobby_core::route_family::BoxFut;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::time::timeout;
 use uuid::Uuid;
 
-use super::launch::ProviderLaunch;
+use super::launch::{LaunchHistory, ProviderLaunch};
 use super::state::Callbacks;
-use super::{ProviderHost, StopOutcome};
-use crate::turn_output::TurnStreamError;
-use crate::ws_config::LiveConfig;
-use crate::ws_turn::{TurnCompletion, TurnIdentity, TurnOutput, TurnRequest, TurnSession};
+use super::{ProviderHost, StopOutcome, UNAVAILABLE};
+use crate::turn_output::{TurnEvent, TurnStreamError};
+use crate::ws_config::{ChatMode, LiveConfig};
+use crate::ws_turn::{
+    TurnChunk, TurnCompletion, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
+};
 
 mod context;
 mod delivery;
 mod events;
+mod hooks;
 pub mod ports;
+mod process;
 #[cfg(all(test, unix))]
 mod tests;
 
+use delivery::Delivery;
+use hooks::Turn;
 use ports::ClaudePort;
+use process::{Process, failure};
+
+/// Together they stay below the time the router gives an interrupt.
+const INTERRUPT_LIMIT: Duration = Duration::from_secs(2);
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 /// Stands in for `Host` where the daemon has no Claude port yet.
 pub(super) struct Unavailable;
 impl ProviderHost for Unavailable {}
 
 pub struct Host {
-    _port: Arc<dyn ClaudePort>,
+    port: Arc<dyn ClaudePort>,
+    chats: Mutex<HashMap<TurnIdentity, Arc<Chat>>>,
+}
+
+struct Chat {
+    target: TurnIdentity,
+    port: Arc<dyn ClaudePort>,
+    /// The inputs of the next process.
+    launch: AsyncMutex<ProviderLaunch>,
+    /// Held by whoever reads the CLI's events.
+    reading: AsyncMutex<()>,
+    state: Mutex<ChatState>,
+}
+
+struct ChatState {
+    process: Option<Arc<Process>>,
+    /// The next turn needs a new process.
+    stale: bool,
+    /// A prompt was sent and its Result has not been read.
+    busy: bool,
+    model: Option<String>,
+    resume: Option<String>,
+    /// History Claude does not have yet.
+    history: LaunchHistory,
+    transcript_reported: bool,
+    turn: Option<Arc<Turn>>,
 }
 
 impl Host {
     pub fn new(port: Arc<dyn ClaudePort>) -> Self {
-        Self { _port: port }
+        Self {
+            port,
+            chats: Mutex::default(),
+        }
+    }
+
+    fn chats(&self) -> MutexGuard<'_, HashMap<TurnIdentity, Arc<Chat>>> {
+        self.chats.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn chat(&self, target: &TurnIdentity) -> Option<Arc<Chat>> {
+        self.chats().get(target).cloned()
     }
 }
 
+/// Ends the authority of a turn's callbacks, also when its stream is dropped.
+struct Slot<'a>(&'a Chat);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.state().turn = None;
+    }
+}
+
+impl Chat {
+    fn new(target: TurnIdentity, port: Arc<dyn ClaudePort>, mut launch: ProviderLaunch) -> Self {
+        let history = std::mem::replace(&mut launch.history, LaunchHistory::None);
+        let state = ChatState {
+            process: None,
+            stale: false,
+            busy: false,
+            model: launch.model.clone(),
+            resume: launch.provider_resume_id.clone(),
+            history,
+            transcript_reported: false,
+            turn: None,
+        };
+        Self {
+            target,
+            port,
+            launch: AsyncMutex::new(launch),
+            reading: AsyncMutex::new(()),
+            state: Mutex::new(state),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, ChatState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The running process, or a new one that resumes the session. The old process has
+    /// ended before the new one starts.
+    async fn ready(
+        self: &Arc<Self>,
+        mode: Option<ChatMode>,
+    ) -> Result<Arc<Process>, TurnStreamError> {
+        let old = {
+            let mut state = self.state();
+            match &state.process {
+                Some(process) if !state.stale && !state.busy => return Ok(process.clone()),
+                _ => state.process.take(),
+            }
+        };
+        if let Some(old) = old {
+            let _ = old.client.read().await.disconnect().await;
+        }
+        let mut launch = self.launch.lock().await;
+        {
+            let state = self.state();
+            launch.model.clone_from(&state.model);
+            launch.provider_resume_id.clone_from(&state.resume);
+        }
+        if let Some(mode) = mode {
+            launch.permission_mode = mode;
+        }
+        let control = hooks::control(Arc::downgrade(self));
+        let process = Process::start(&*self.port, &self.target, &launch, control).await?;
+        let process = Arc::new(process);
+        let mut state = self.state();
+        state.process = Some(process.clone());
+        // The model can have changed while the process started.
+        state.stale = state.model != launch.model;
+        state.busy = false;
+        Ok(process)
+    }
+
+    /// History the next prompt owes. A failed read leaves it owed.
+    async fn owed_history(&self) -> Option<String> {
+        let unreadable = matches!(self.state().history, LaunchHistory::Unreadable);
+        if unreadable {
+            let source = self.launch.lock().await.source_session_id.clone();
+            let history = self.port.history(&self.target, source.as_deref()).await;
+            self.state().history = history;
+        }
+        match &self.state().history {
+            LaunchHistory::Loaded(messages) => context::history_text(messages),
+            LaunchHistory::None | LaunchHistory::Unreadable => None,
+        }
+    }
+
+    async fn stream(
+        self: &Arc<Self>,
+        request: &TurnRequest,
+        output: &mut TurnOutput<'_>,
+        callbacks: Callbacks,
+    ) -> Result<TurnCompletion, TurnStreamError> {
+        let _reading = self.reading.lock().await;
+        let mode = request.live_config.as_ref().map(|config| config.mode);
+        let process = self.ready(mode).await?;
+        let injected = request.injected_context.clone();
+        let mut parts: Vec<String> = injected
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect();
+        parts.extend(self.owed_history().await);
+        let turn = Arc::new(Turn {
+            callbacks,
+            request_id: request.request_id.clone(),
+            parts: Mutex::new(parts),
+            delivery: AsyncMutex::new(Delivery::new()),
+            failed: Notify::new(),
+        });
+        self.state().turn = Some(turn.clone());
+        let slot = Slot(self);
+        let result = self.follow(&process, &turn, request, output).await;
+        drop(slot);
+        let unfinished = result.is_err() && self.state().busy;
+        if unfinished {
+            self.request_interrupt(&process).await;
+            let ended = timeout(DRAIN_LIMIT, self.drain(&process)).await;
+            self.settle_interrupt(ended == Ok(true));
+        }
+        result
+    }
+
+    /// Send the prompt and pass on every event up to its Result.
+    async fn follow(
+        &self,
+        process: &Process,
+        turn: &Turn,
+        request: &TurnRequest,
+        output: &mut TurnOutput<'_>,
+    ) -> Result<TurnCompletion, TurnStreamError> {
+        let prompt = if request.content_blocks.is_empty() {
+            PromptInput::Text(request.content.clone())
+        } else {
+            PromptInput::Blocks(request.content_blocks.clone())
+        };
+        self.state().busy = true;
+        if let Err(error) = process.client.write().await.query(prompt).await {
+            self.lost();
+            return Err(failure(&error));
+        }
+        let client = process.client.read().await;
+        let mut translator = events::Translator::default();
+        let mut model = None;
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = turn.failed.notified() => return Err(TurnStreamError::Internal),
+                event = client.receive() => event,
+            };
+            let event = match event {
+                Some(Ok(event)) => event,
+                Some(Err(error)) => {
+                    self.lost();
+                    return Err(failure(&error));
+                }
+                None => {
+                    self.lost();
+                    return Err(TurnStreamError::Connection);
+                }
+            };
+            self.settle_delivery(turn, &event).await;
+            self.remember_session(&event);
+            if let ClaudeEvent::Assistant(message) = &event
+                && message["parent_tool_use_id"].is_null()
+                && let Some(name) = message["message"]["model"].as_str()
+            {
+                model = Some(name.to_owned());
+            }
+            for event in translator.translate(&event) {
+                emit(output, event).await?;
+            }
+            let ClaudeEvent::Result(result) = &event else {
+                continue;
+            };
+            self.state().busy = false;
+            let finished = translator.finish(result)?;
+            if let Some(content) = finished.text {
+                let chunk = TurnChunk {
+                    content,
+                    content_blocks: Vec::new(),
+                };
+                emit(output, TurnEvent::Text(chunk)).await?;
+            }
+            let (resume, configured) = {
+                let state = self.state();
+                (state.resume.clone(), state.model.clone())
+            };
+            return Ok(TurnCompletion {
+                sdk_session_id: finished.session_id.or(resume).unwrap_or_default(),
+                tool_calls_count: finished.tool_calls_count,
+                usage: finished.usage,
+                context_window: model
+                    .or(configured)
+                    .and_then(|model| self.port.context_window(&model)),
+                duration_ms: finished.duration_ms,
+            });
+        }
+    }
+
+    /// The process is gone or cannot be trusted. The next turn starts another one.
+    fn lost(&self) {
+        let mut state = self.state();
+        state.busy = false;
+        state.stale = true;
+    }
+
+    /// Keep the id that a new process has to resume.
+    fn remember_session(&self, event: &ClaudeEvent) {
+        let message = match event {
+            ClaudeEvent::System(message) if message["subtype"] == "init" => message,
+            ClaudeEvent::Result(message) => message,
+            _ => return,
+        };
+        if let Some(id) = message["session_id"].as_str().filter(|id| !id.is_empty()) {
+            self.state().resume = Some(id.into());
+        }
+    }
+
+    /// Store the queue once Claude has the answers. After a failure all of it stays owed,
+    /// so context can be repeated and is never lost.
+    async fn settle_delivery(&self, turn: &Turn, event: &ClaudeEvent) {
+        let mut delivery = turn.delivery.lock().await;
+        let Some(settled) = delivery.observe(event) else {
+            return;
+        };
+        if self.port.commit(&self.target, &settled.rest).await.is_err() {
+            return;
+        }
+        if settled.prompt {
+            {
+                let mut state = self.state();
+                if matches!(state.history, LaunchHistory::Loaded(_)) {
+                    state.history = LaunchHistory::None;
+                }
+            }
+            let _ = turn.callbacks.prompt_delivered(&turn.request_id).await;
+        }
+    }
+
+    async fn request_interrupt(&self, process: &Process) {
+        let interrupt = async { process.client.read().await.interrupt().await };
+        // The drain shows whether it worked.
+        let _ = timeout(INTERRUPT_LIMIT, interrupt).await;
+    }
+
+    /// Read to the Result of the interrupted answer, so the next turn cannot show it.
+    async fn drain(&self, process: &Process) -> bool {
+        let client = process.client.read().await;
+        while let Some(Ok(event)) = client.receive().await {
+            self.remember_session(&event);
+            if matches!(event, ClaudeEvent::Result(_)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn settle_interrupt(&self, ended: bool) {
+        if ended {
+            self.state().busy = false;
+        } else {
+            self.lost();
+        }
+    }
+
+    async fn interrupt(&self) {
+        let process = {
+            let state = self.state();
+            state.process.clone().filter(|_| state.busy)
+        };
+        let Some(process) = process else {
+            return;
+        };
+        self.request_interrupt(&process).await;
+        let ended = timeout(DRAIN_LIMIT, async {
+            // A stream that is still alive reads the Result itself.
+            let _reading = self.reading.lock().await;
+            let busy = self.state().busy;
+            !busy || self.drain(&process).await
+        })
+        .await;
+        self.settle_interrupt(ended == Ok(true));
+    }
+
+    async fn switch_model(&self, model: &str) {
+        let (process, from) = {
+            let mut state = self.state();
+            let from = state.model.replace(model.into());
+            (state.process.clone().filter(|_| !state.stale), from)
+        };
+        let switched = match process {
+            Some(process) if self.port.same_endpoint(from.as_deref(), model) => {
+                let client = process.client.read().await;
+                client.set_model(Some(model)).await.is_ok()
+            }
+            _ => false,
+        };
+        if !switched {
+            self.state().stale = true;
+        }
+    }
+}
+
+async fn emit(output: &mut TurnOutput<'_>, event: TurnEvent) -> Result<(), TurnStreamError> {
+    output
+        .event(event)
+        .await
+        .map_err(|_| TurnStreamError::OutputClosed)
+}
+
 impl ProviderHost for Host {
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        Some(context::mode_text(mode, approved, feedback))
+    }
+
     fn start<'a>(
         &'a self,
         request: &'a TurnRequest,
         launch: ProviderLaunch,
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
+            let config = LiveConfig {
+                mode: launch.permission_mode,
+                provider: Some("claude".into()),
+                workspace_generation: launch.workspace_generation,
+                ..request.live_config.clone().unwrap_or_default()
+            };
+            let session_ref = launch.session_ref.clone().unwrap_or_default();
+            let chat = Arc::new(Chat::new(request.target.clone(), self.port.clone(), launch));
+            let process = chat.ready(None).await.map_err(|_| UNAVAILABLE)?;
+            self.chats().insert(request.target.clone(), chat);
             Ok(TurnSession {
-                config: LiveConfig {
-                    mode: launch.permission_mode,
-                    provider: Some("claude".into()),
-                    workspace_generation: launch.workspace_generation,
-                    ..request.live_config.clone().unwrap_or_default()
-                },
+                config,
                 message_id: request
                     .message_id
                     .clone()
                     .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                session_ref: launch.session_ref.unwrap_or_default(),
-                current_branch: None,
-                worktree_path: None,
+                session_ref,
+                current_branch: process.current_branch.clone(),
+                worktree_path: process.worktree_path.clone(),
                 plan_auto_switch: true,
                 available_commands: None,
             })
@@ -63,34 +438,53 @@ impl ProviderHost for Host {
 
     fn stream<'a>(
         &'a self,
-        _request: &'a TurnRequest,
-        _output: &'a mut TurnOutput<'_>,
-        _callbacks: Callbacks,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+        callbacks: Callbacks,
     ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
-        Box::pin(async {
-            Ok(TurnCompletion {
-                sdk_session_id: String::new(),
-                tool_calls_count: 0,
-                usage: None,
-                context_window: None,
-                duration_ms: None,
-            })
+        Box::pin(async move {
+            let chat = self
+                .chat(&request.target)
+                .ok_or(TurnStreamError::Internal)?;
+            chat.stream(request, output, callbacks).await
         })
     }
 
-    fn interrupt<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    fn interrupt<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            if let Some(chat) = self.chat(target) {
+                chat.interrupt().await;
+            }
+            Ok(())
+        })
     }
 
     fn switch_model<'a>(
         &'a self,
-        _target: &'a TurnIdentity,
-        _model: &'a str,
+        target: &'a TurnIdentity,
+        model: &'a str,
     ) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.chat(target)
+                .ok_or(UNAVAILABLE)?
+                .switch_model(model)
+                .await;
+            Ok(())
+        })
     }
 
-    fn stop<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
-        Box::pin(async { Ok(StopOutcome::AlreadyGone) })
+    fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(async move {
+            let process = self.chats().remove(target).and_then(|chat| {
+                let mut state = chat.state();
+                state.turn = None;
+                state.process.take()
+            });
+            let Some(process) = process else {
+                return Ok(StopOutcome::AlreadyGone);
+            };
+            let _ = process.client.read().await.disconnect().await;
+            Ok(StopOutcome::Stopped)
+        })
     }
 }
