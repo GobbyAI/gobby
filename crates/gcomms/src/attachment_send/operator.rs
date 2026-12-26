@@ -74,6 +74,12 @@ pub struct DirectoryError;
 /// A directory lookup call.
 pub type DirectoryCall<'a, T> = BoxFut<'a, Result<T, DirectoryError>>;
 
+/// The enrolled operator's linked identity and stored conversation data.
+pub struct OperatorIdentity {
+    pub id: Uuid,
+    pub metadata: Map<String, Value>,
+}
+
 /// The lookups the operator gate makes. Nothing in this crate implements it; the daemon binds
 /// one over the hub and the installed definitions.
 pub trait OperatorDirectory: Send + Sync {
@@ -104,6 +110,24 @@ pub trait OperatorDirectory: Send + Sync {
         channel_id: Uuid,
         external_user_id: &'a str,
     ) -> DirectoryCall<'a, Option<Map<String, Value>>>;
+
+    /// The linked identity used by the conversation discovery tool.
+    fn identity<'a>(
+        &'a self,
+        _channel_id: Uuid,
+        _external_user_id: &'a str,
+    ) -> DirectoryCall<'a, Option<OperatorIdentity>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// The active session attached to a conversation, when one exists.
+    fn attached_session<'a>(
+        &'a self,
+        _channel_id: Uuid,
+        _conversation_id: &'a str,
+    ) -> DirectoryCall<'a, Option<Uuid>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Python's `operator_destination(channel, caller)` for a caller that is not daemon-run: the

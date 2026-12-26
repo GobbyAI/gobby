@@ -6,6 +6,8 @@
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
+pub mod surfaces;
+
 /// One send, as the op's `mode` selects it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SendRequest {

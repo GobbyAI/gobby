@@ -291,7 +291,7 @@ pub(super) struct Rig {
     pub(super) config: watch::Sender<ConfigEpoch>,
     pub(super) session: Uuid,
     pub(super) pool: Arc<Pool>,
-    sender: NativeSend,
+    pub(super) sender: NativeSend,
     files: Arc<DeliverySend>,
     home: tempfile::TempDir,
     database: RunDatabase,
