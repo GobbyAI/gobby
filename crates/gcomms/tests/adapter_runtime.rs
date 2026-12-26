@@ -241,6 +241,21 @@ impl Harness {
             .context("the inserted channel reads back")
     }
 
+    /// Rename the stored row only, as a change that has committed but not reached the runtime.
+    async fn rename(&self, channel: &ChannelConfig, name: &str) -> Result<ChannelConfig> {
+        self.db
+            .client
+            .execute(
+                "UPDATE comms_channels SET name = $1 WHERE id = $2",
+                &[&name, &channel.id],
+            )
+            .await
+            .context("rename a channel")?;
+        store::channel_by_name(&self.db.pool, name)
+            .await?
+            .context("the renamed channel reads back")
+    }
+
     fn asked(&self) -> Vec<String> {
         self.factory
             .asked
@@ -492,6 +507,170 @@ async fn late_deactivation_does_not_cancel_a_replacement_channels_retry() -> Res
     assert_eq!(replacement_retry["retry_pending"], true);
     assert_eq!(replacement_retry["retry_attempts"], 1);
     assert_eq!(stopped_retry["retry_pending"], false);
+    Ok(())
+}
+
+/// The old channel's retry is inside `connect` when the replacement schedules its own retry
+/// under the same name. Stopping still waits for the old attempt and shuts its adapter down.
+#[tokio::test]
+async fn stop_waits_for_a_replaced_channels_retry_still_connecting() -> Result<()> {
+    let gate = Arc::new(Notify::new());
+    let h = Harness::open(
+        policy(20, 40),
+        vec![
+            fail(AdapterError::Transient("original offline".into())),
+            (Some(Arc::clone(&gate)), Ok(())),
+            fail(AdapterError::Transient("replacement offline".into())),
+        ],
+    )
+    .await?
+    .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let original = h.channel("alerts", FAKE, Some(true)).await?;
+    assert!(!h.runtime.activate_or_retry(&original).await);
+    eventually("the original's retry to connect", || {
+        h.ledger.connects() == 2
+    })
+    .await?;
+    h.rename(&original, "renamed").await?;
+    let replacement = h.channel("alerts", FAKE, Some(true)).await?;
+    assert!(!h.runtime.activate_or_retry(&replacement).await);
+    assert!(
+        h.ledger.connects() >= 3,
+        "the replacement got its own first attempt"
+    );
+
+    let mut stopping = {
+        let runtime = h.runtime.clone();
+        tokio::spawn(async move { runtime.stop().await })
+    };
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut stopping)
+        .await
+        .is_err();
+    gate.notify_one();
+    assert!(waited, "the stop waits for the original's connect");
+    stopping.await?;
+    assert_eq!(
+        h.ledger.disconnects(),
+        h.ledger.connects(),
+        "every adapter that started to connect is shut down"
+    );
+    Ok(())
+}
+
+/// A renamed channel is deactivated under its new name while its runtime entries still sit
+/// under the old one. Its adapter, poll, retry and connect all end.
+#[tokio::test]
+async fn deactivation_under_the_new_name_ends_what_runs_under_the_old_name() -> Result<()> {
+    let gate = Arc::new(Notify::new());
+    let h = Harness::open(
+        slow(),
+        vec![
+            (None, Ok(())),
+            fail(AdapterError::Transient("offline".into())),
+            (Some(Arc::clone(&gate)), Ok(())),
+        ],
+    )
+    .await?
+    .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let active = h.channel("active", FAKE, Some(true)).await?;
+    h.runtime.activate(&active).await?;
+    let poller = Arc::new(FakeAdapter {
+        ledger: Arc::clone(&h.ledger),
+    });
+    assert!(h.polling.start_polling("active", poller, None));
+    let retrying = h.channel("retrying", FAKE, Some(true)).await?;
+    assert!(!h.runtime.activate_or_retry(&retrying).await);
+    let connecting = h.channel("connecting", FAKE, Some(true)).await?;
+    let connect = {
+        let (runtime, channel) = (h.runtime.clone(), connecting.clone());
+        tokio::spawn(async move { runtime.activate(&channel).await })
+    };
+    eventually("the connect to start", || h.ledger.connects() == 3).await?;
+
+    for channel in [&active, &retrying, &connecting] {
+        let renamed = h.rename(channel, &format!("{}-new", channel.name)).await?;
+        h.runtime.deactivate(&renamed.name, Some(&renamed)).await;
+    }
+    gate.notify_one();
+    let connected = connect.await?;
+    let still_active = h.runtime.is_active("active");
+    let still_polling = h.polling.is_polling("active");
+    let retry = h.runtime.runtime_fields("retrying");
+    h.runtime.stop().await;
+
+    assert!(!still_active, "the adapter under the old name is retired");
+    assert!(!still_polling, "the poll under the old name is stopped");
+    assert_eq!(retry["retry_pending"], json!(false));
+    assert_eq!(retry["init_error"], json!(null));
+    assert_eq!(connected, Err(ActivationError::Superseded));
+    Ok(())
+}
+
+/// The replacement failed under the reused name; the old channel's late deactivation leaves
+/// that error in place.
+#[tokio::test]
+async fn late_deactivation_keeps_the_replacements_init_error() -> Result<()> {
+    let h = Harness::open(
+        slow(),
+        vec![
+            (None, Ok(())),
+            fail(AdapterError::Config("replacement refused".into())),
+        ],
+    )
+    .await?
+    .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let original = h.channel("alerts", FAKE, Some(true)).await?;
+    h.runtime.activate(&original).await?;
+    h.rename(&original, "renamed").await?;
+    let replacement = h.channel("alerts", FAKE, Some(true)).await?;
+    h.runtime.activate_or_retry(&replacement).await;
+
+    h.runtime.deactivate("alerts", Some(&original)).await;
+    let late = h.runtime.runtime_fields("alerts");
+    h.runtime.deactivate("alerts", Some(&replacement)).await;
+    let own = h.runtime.runtime_fields("alerts");
+    h.runtime.stop().await;
+
+    assert_eq!(late["init_error"], json!("replacement refused"));
+    assert_eq!(late["active"], json!(false), "the old adapter is retired");
+    assert_eq!(own["init_error"], json!(null));
+    Ok(())
+}
+
+/// The old channel's late deactivation lands while the replacement is still connecting; the
+/// replacement goes on to become active.
+#[tokio::test]
+async fn late_deactivation_lets_a_replacement_finish_connecting() -> Result<()> {
+    let gate = Arc::new(Notify::new());
+    let h = Harness::open(
+        slow(),
+        vec![(None, Ok(())), (Some(Arc::clone(&gate)), Ok(()))],
+    )
+    .await?
+    .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let original = h.channel("alerts", FAKE, Some(true)).await?;
+    h.runtime.activate(&original).await?;
+    h.rename(&original, "renamed").await?;
+    let replacement = h.channel("alerts", FAKE, Some(true)).await?;
+    let connect = {
+        let (runtime, channel) = (h.runtime.clone(), replacement.clone());
+        tokio::spawn(async move { runtime.activate(&channel).await })
+    };
+    eventually("the replacement to connect", || h.ledger.connects() == 2).await?;
+
+    h.runtime.deactivate("alerts", Some(&original)).await;
+    let retired = !h.runtime.is_active("alerts");
+    gate.notify_one();
+    let connected = connect.await?;
+    let active = h
+        .runtime
+        .active_channel("alerts")
+        .map(|entry| entry.config.id);
+    h.runtime.stop().await;
+
+    assert!(retired, "the old adapter is retired at once");
+    assert_eq!(connected, Ok(()));
+    assert_eq!(active, Some(replacement.id));
     Ok(())
 }
 
