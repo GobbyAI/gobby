@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::DateTime;
-use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::periodic::{AttemptContext, NativeStop};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
@@ -15,6 +15,7 @@ use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_postgres::{Client, NoTls};
+use tracing::instrument::WithSubscriber;
 
 use super::{count, execute, lease_writer, ready_database, stored_rows};
 
@@ -100,6 +101,10 @@ fn obs_periodic_rows_keep_their_python_owner_and_order() {
 
 fn family(home: &Path, serve_pool: Option<Arc<Pool>>) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(gobby_obs::MetricsStarted(
+        Instant::now() - Duration::from_secs(45),
+    ));
     FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
@@ -111,7 +116,7 @@ fn family(home: &Path, serve_pool: Option<Arc<Pool>>) -> FamilyContext {
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Default::default(),
+        extensions,
     })
 }
 
@@ -239,7 +244,10 @@ async fn replay_bindings(database: &RunDatabase, bindings: &[&NativeEntry]) {
         ("SELECT count(*) FROM metric_snapshots WHERE id = 940001", 0),
         ("SELECT count(*) FROM metric_snapshots WHERE id = 940002", 1),
         (
-            "SELECT count(*) FROM metric_snapshots WHERE timestamp = '2026-08-01T12:00:00Z' AND metrics_json ?& ARRAY['counters', 'gauges', 'histograms', 'uptime_seconds']",
+            "SELECT count(*) FROM metric_snapshots
+             WHERE timestamp = '2026-08-01T12:00:00Z'
+               AND metrics_json ?& ARRAY['counters', 'gauges', 'histograms', 'uptime_seconds']
+               AND (metrics_json ->> 'uptime_seconds')::float8 >= 45",
             1,
         ),
     ] {
@@ -310,10 +318,21 @@ async fn obs_periodic_resource_binding_applies_each_captured_policy() {
     let home = tempfile::tempdir().expect("isolated daemon home");
     let logs = tempfile::tempdir().expect("isolated configured logs");
     let runtime_log = logs.path().join("runtime.log");
-    fs::File::create(&runtime_log)
-        .expect("temporary runtime log")
-        .set_len(2 * 1024 * 1024)
-        .expect("set runtime log size");
+    let private_content = "private contents of fixture runtime log";
+    fs::write(&runtime_log, private_content).expect("seed the temporary log file");
+    let runtime_file = fs::OpenOptions::new()
+        .write(true)
+        .open(&runtime_log)
+        .expect("open the temporary log for fixture growth");
+    let diagnostics = tempfile::NamedTempFile::new().expect("capture resource diagnostics");
+    let writer = diagnostics.reopen().expect("open diagnostics writer");
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().expect("clone diagnostics writer"))
+            .finish(),
+    );
     let family = family(home.path(), None);
     let fence = WriteFence::new("obs-fixture", 1);
     let context = NativeContext {
@@ -326,13 +345,21 @@ async fn obs_periodic_resource_binding_applies_each_captured_policy() {
     };
     let runner = (entry.construct)(&context).expect("bind resource monitor");
     let (_stop_tx, stop) = watch::channel(false);
-    for (revision, max_mb, over_limit) in [(1, 1, true), (2, 3, false)] {
+    for (revision, log_mb, max_mb, over_limit) in [(1, 2, 1, true), (2, 4, 5, false)] {
+        runtime_file
+            .set_len(log_mb * 1024 * 1024)
+            .expect("grow the runtime log between attempts");
         let current = attempt(
             revision,
-            json!({"logging.dir": logs.path(), "logging.runtime_max_size_mb": max_mb}),
+            json!({
+                "logging.dir": logs.path(),
+                "logging.runtime_max_size_mb": max_mb,
+                "logging.growth_warn_mb_per_interval": 1,
+            }),
         );
         let result = runner
             .run_attempt(NativeStop(stop.clone()), Some(&current))
+            .with_subscriber(subscriber.clone())
             .await;
         assert!(result.ok);
         assert_eq!(result.error, None);
@@ -341,4 +368,11 @@ async fn obs_periodic_resource_binding_applies_each_captured_policy() {
             over_limit
         );
     }
+    let output = fs::read_to_string(diagnostics.path()).expect("read resource diagnostics");
+    assert_eq!(output.matches("runtime output exceeded").count(), 1);
+    #[cfg(unix)]
+    assert_eq!(output.matches("growth_bytes=2097152").count(), 1);
+    assert!(!output.contains(private_content));
+    assert!(!output.contains(runtime_log.to_str().expect("temporary log path")));
+    assert!(!output.contains("runtime.log"));
 }
