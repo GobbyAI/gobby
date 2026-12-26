@@ -1,10 +1,11 @@
 //! Native send_keys uses the same bound route and ledger as composer release.
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use gobby_core::mcp::{ToolCaller, ToolContext};
+use gobby_core::postgres_pool::{FenceCapture, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead, HeldLineage};
 use gobby_terminals::host::{HostOptions, READY_DEADLINE, open_control};
@@ -19,13 +20,20 @@ use gobby_terminals::write::{
 use gobby_terminals::write_api::Route;
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
-use super::super::{SendKeysArgs, indeterminate, named_key, refused, unconfirmed};
+use super::super::{
+    SendKeysArgs, caller_scope::RELATED_SESSIONS_SQL, indeterminate, named_key, refused,
+    unconfirmed,
+};
 use super::foreground::{self, Foreground};
-use super::{NativeTargetGate, VerifiedComposerCaller, lock_binding, same_binding};
+use super::{
+    BindingCaller, LockedBinding, NativeTargetGate, VerifiedComposerCaller, lock_binding,
+    same_binding,
+};
+use crate::mcp::in_process::ApiKeyDispatchCaller;
 use crate::pane_detection::{
     ComposerState as FrameComposerState, DetectionState, IdleDetector, ManifestSet, plain_text,
 };
@@ -33,6 +41,128 @@ use crate::pane_detection::{
 const HELD_RECOVERY: &str = "The composer holds unsubmitted daemon text, such as a staged /compact. Clear all of it with one clear key, such as send_keys(keys='ctrl_u', literal=false), or rerun set_handoff to resubmit it.";
 const DRAFT_RECOVERY: &str = "Keys never clear an operator draft or an unconfirmed composer. Once the pane shows no draft, free it from another session with gobby-sessions:release_composer.";
 const NOT_IDLE: &str = "send_keys_composer_not_idle";
+
+// A single atomic orders caller cancellation against entry to each host write.
+const DISPATCHED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+#[derive(Default)]
+struct DispatchProgress(AtomicU8);
+
+impl DispatchProgress {
+    fn begin(&self) -> bool {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & CANCELLED == 0).then_some(state | DISPATCHED)
+            })
+            .is_ok()
+    }
+
+    fn started(&self) -> bool {
+        self.0.load(Ordering::Acquire) & DISPATCHED != 0
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) & CANCELLED != 0
+    }
+
+    fn cancel(&self) -> bool {
+        self.0.fetch_or(CANCELLED, Ordering::AcqRel) & DISPATCHED != 0
+    }
+}
+
+struct DispatchReply {
+    answer: oneshot::Receiver<Value>,
+    progress: Arc<DispatchProgress>,
+}
+
+impl Drop for DispatchReply {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
+enum InputCaller {
+    Session(VerifiedComposerCaller, Uuid),
+    ApiKey(ApiKeyDispatchCaller),
+}
+
+impl InputCaller {
+    fn from_context(ctx: &ToolContext) -> Option<Self> {
+        match ctx.caller.as_ref()? {
+            ToolCaller::ApiKey { .. } => {
+                Some(Self::ApiKey(ApiKeyDispatchCaller::from_context(ctx)?))
+            }
+            ToolCaller::Session {
+                user_id: Some(user),
+                ..
+            }
+            | ToolCaller::Agent {
+                user_id: Some(user),
+                ..
+            } => Some(Self::Session(
+                VerifiedComposerCaller::from_context(ctx)?,
+                Uuid::parse_str(user).ok()?,
+            )),
+            _ => None,
+        }
+    }
+
+    fn live(&self) -> bool {
+        match self {
+            Self::Session(..) => true,
+            Self::ApiKey(caller) => caller.is_live(),
+        }
+    }
+}
+
+async fn lock_input_authority(
+    tx: &Transaction<'_>,
+    target: Uuid,
+    caller: &InputCaller,
+    bound: &Terminal,
+) -> Result<Option<LockedBinding>, repository::RepositoryError> {
+    let (principal, user) = match caller {
+        InputCaller::Session(principal, user) => (BindingCaller::from(*principal), *user),
+        InputCaller::ApiKey(caller) => (
+            BindingCaller {
+                session: caller.session,
+                project: caller.project,
+            },
+            caller.user,
+        ),
+    };
+    let Ok(binding) = lock_binding(tx, target, Some(principal), bound).await? else {
+        return Ok(None);
+    };
+    let mut machines = vec![bound.machine_id];
+    if let InputCaller::ApiKey(caller) = caller {
+        let Some(owner) = &binding.caller else {
+            return Ok(None);
+        };
+        let Some(caller_machine) = owner.machine else {
+            return Ok(None);
+        };
+        if owner.project != Some(bound.project_id)
+            && !tx
+                .query_one(RELATED_SESSIONS_SQL, &[&caller.session, &target])
+                .await?
+                .get::<_, bool>(0)
+        {
+            return Ok(None);
+        }
+        if caller_machine != bound.machine_id {
+            machines.push(caller_machine);
+        }
+    }
+    let owned = tx
+        .query(
+            "SELECT id FROM machines WHERE id = ANY($1) AND owner_user_id = $2 ORDER BY id FOR SHARE",
+            &[&machines, &user],
+        )
+        .await?;
+    Ok((owned.len() == machines.len()).then_some(binding))
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +231,33 @@ impl GateIo for HostIo {
 }
 
 impl NativeTargetGate {
+    pub(in crate::terminal_tools) async fn api_key_admits(
+        &self,
+        ctx: &ToolContext,
+        bound: &Terminal,
+        budget: Duration,
+    ) -> bool {
+        let (Some(caller), Some(target)) =
+            (ApiKeyDispatchCaller::from_context(ctx), bound.session_id)
+        else {
+            return false;
+        };
+        let caller = InputCaller::ApiKey(caller);
+        timeout(
+            budget,
+            self.pool.transaction(None, async |tx| {
+                Ok::<_, repository::RepositoryError>(
+                    lock_input_authority(tx, target, &caller, bound)
+                        .await?
+                        .is_some()
+                        && caller.live(),
+                )
+            }),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok_and(|admitted| admitted))
+    }
+
     async fn input_io(&self, terminal: &Terminal) -> Option<Arc<dyn GateIo>> {
         #[cfg(test)]
         if let Some(io) = self.test_io.get() {
@@ -119,7 +276,7 @@ impl NativeTargetGate {
     }
 
     pub(in crate::terminal_tools) async fn deliver_keys(
-        &self,
+        self: &Arc<Self>,
         ctx: &ToolContext,
         bound: Terminal,
         args: &SendKeysArgs,
@@ -127,24 +284,11 @@ impl NativeTargetGate {
         key: &str,
         budget: Duration,
     ) -> Value {
-        let Some(caller) = VerifiedComposerCaller::from_context(ctx) else {
+        let Some(caller) = InputCaller::from_context(ctx) else {
             return unconfirmed();
         };
-        let user = match &ctx.caller {
-            Some(
-                ToolCaller::Session {
-                    user_id: Some(user),
-                    ..
-                }
-                | ToolCaller::Agent {
-                    user_id: Some(user),
-                    ..
-                },
-            ) => Uuid::parse_str(user).ok(),
-            _ => None,
-        };
-        let (Some(target_id), Some(user), Some(route), Some(ledger)) =
-            (bound.session_id, user, self.route(), self.ledger.get())
+        let (Some(target_id), Some(route), Some(ledger)) =
+            (bound.session_id, self.route(), self.ledger.get())
         else {
             return unconfirmed();
         };
@@ -161,27 +305,40 @@ impl NativeTargetGate {
         else {
             return unconfirmed();
         };
-        let attempt = Attempt {
-            gate: self,
-            route: &route,
-            ledger,
-            bound: &bound,
-            caller,
-            user,
-            target: target_id,
-            deadline,
-            io: &*io,
-            dispatched: AtomicBool::new(false),
+        let gate = Arc::clone(self);
+        let ledger = Arc::clone(ledger);
+        let args = args.clone();
+        let key = key.to_owned();
+        let progress = Arc::new(DispatchProgress::default());
+        let (mut response, answer) = oneshot::channel();
+        let mut reply = DispatchReply {
+            answer,
+            progress: Arc::clone(&progress),
         };
-        let flow = async {
-            let lease = route.coordinator().lock_verified_submit(bound.id).await;
-            attempt.deliver(&lease, args, wake, key).await
-        };
-        // The coordinator retains unresolved latches if transport is interrupted.
-        match timeout_at(deadline, flow).await {
-            Ok(answer) => answer,
-            Err(_) if attempt.dispatched.load(Ordering::Relaxed) => indeterminate(None),
-            Err(_) => unconfirmed(),
+        tokio::spawn(FenceCapture::carry(async move {
+            let attempt = Attempt {
+                gate: &gate,
+                route: &route,
+                ledger: &ledger,
+                bound: &bound,
+                caller,
+                target: target_id,
+                deadline,
+                io: &*io,
+                progress: &progress,
+            };
+            let lease = tokio::select! {
+                () = response.closed() => return,
+                lease = route.coordinator().lock_verified_submit(bound.id) => lease,
+            };
+            // The request can stop admitting effects while the owned attempt settles its write.
+            let answer = attempt.deliver(&lease, &args, wake, &key).await;
+            let _ = response.send(answer);
+        }));
+        match timeout_at(deadline, &mut reply.answer).await {
+            Ok(Ok(answer)) => answer,
+            _ if reply.progress.cancel() => indeterminate(None),
+            _ => unconfirmed(),
         }
     }
 }
@@ -191,12 +348,11 @@ struct Attempt<'a> {
     route: &'a Arc<Route>,
     ledger: &'a Arc<Mutex<ComposerLedger>>,
     bound: &'a Terminal,
-    caller: VerifiedComposerCaller,
-    user: Uuid,
+    caller: InputCaller,
     target: Uuid,
     deadline: Instant,
     io: &'a dyn GateIo,
-    dispatched: AtomicBool,
+    progress: &'a DispatchProgress,
 }
 
 impl Attempt<'_> {
@@ -207,19 +363,12 @@ impl Attempt<'_> {
         self.gate
             .pool
             .transaction(None, async |tx| {
-                let Ok(context) =
-                    lock_binding(tx, self.target, Some(self.caller), self.bound).await?
+                let Some(binding) =
+                    lock_input_authority(tx, self.target, &self.caller, self.bound).await?
                 else {
                     return Ok(None);
                 };
-                let owner = tx
-                    .query_opt(
-                        "SELECT id FROM machines WHERE id = $1 AND owner_user_id = $2 FOR SHARE",
-                        &[&self.bound.machine_id, &self.user],
-                    )
-                    .await?;
-                if owner.is_none()
-                    || Instant::now() >= self.deadline
+                if (!self.progress.started() && (self.dispatch_expired() || !self.caller.live()))
                     || !self.gate.route_is_current(self.route)
                 {
                     return Ok(None);
@@ -227,9 +376,13 @@ impl Attempt<'_> {
                 if !self.valid_ledger(&*self.ledger.lock().await) {
                     return Ok(None);
                 }
-                Ok(action(context).await)
+                Ok(action(binding.context).await)
             })
             .await
+    }
+
+    fn dispatch_expired(&self) -> bool {
+        self.progress.cancelled() || Instant::now() >= self.deadline
     }
 
     fn valid_ledger(&self, ledger: &ComposerLedger) -> bool {
@@ -487,7 +640,9 @@ impl Attempt<'_> {
             .flatten();
         for step in sized.into_iter().chain(tail) {
             match lease.composer_key(request, step, &probe, guard).await {
+                Ok(Some(Delivery::Delivered)) if self.dispatch_expired() => break,
                 Ok(Some(Delivery::Delivered)) => (),
+                Ok(None) if self.progress.started() && self.dispatch_expired() => break,
                 Ok(None) => return unconfirmed(),
                 Ok(Some(Delivery::Uncertain { .. })) => return indeterminate(None),
                 Err(Refusal::Write(WriteFailure {
@@ -587,11 +742,13 @@ impl VerifiedWriteGuard for Dispatch<'_> {
                     if &current != self.context
                         || !self.admits_ledger(&*attempt.ledger.lock().await)
                         || !attempt.gate.route_is_current(attempt.route)
+                        || !attempt.caller.live()
+                        || Instant::now() >= attempt.deadline
+                        || !attempt.progress.begin()
                     {
                         return None;
                     }
                     invoked = true;
-                    attempt.dispatched.store(true, Ordering::Relaxed);
                     if self.lineage.is_some() {
                         Some(
                             runtime

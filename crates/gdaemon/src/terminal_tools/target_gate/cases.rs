@@ -697,6 +697,40 @@ fn gate_held_drain() -> Result<()> {
 }
 
 #[test]
+fn owner_clear_keeps_its_admitted_fence_after_lease_rotation() -> Result<()> {
+    with_bound_terminal(|pool, context| async move {
+        change(
+            &pool,
+            &format!(
+                "INSERT INTO deployment_runtime
+                     (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ('{FENCE_DEPLOYMENT}', 1, 'fixture')"
+            ),
+        )
+        .await?;
+        pool.rebind_fence(WriteFence::new(FENCE_DEPLOYMENT, 1));
+        let captured = pool.capture_fence();
+        let id = "owner-fence-lost";
+        let mut request = RequestCase::new(composer(id, Composer::Held), false);
+        request.keys = "ctrl_u";
+        request.literal = false;
+        request.drain = true;
+        request.race = Some(Boundary::BeforeForeground);
+        let result = captured.scope(run(&pool, caller(context), request)).await?;
+        result.check(
+            id,
+            Expected {
+                code: UNCONFIRMED,
+                ..Expected::default()
+            },
+        )?;
+        ensure!(result.counts.fired == Some(Boundary::BeforeForeground));
+        ensure!(matches!(result.composer, ComposerRead::Held { .. }));
+        Ok(())
+    })
+}
+
+#[test]
 fn cancelled_owner_clear_holds_writer_and_binding_until_settlement() -> Result<()> {
     with_bound_terminal(|pool, context| async move {
         let id = "cancelled-owner-clear";

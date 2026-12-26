@@ -186,7 +186,9 @@ impl NativeTargetGate {
         let terminal_id = bound.id.to_string();
         self.pool
             .transaction(None, async |tx| {
-                if let Err(refused) = lock_binding(tx, target, caller, &bound).await? {
+                if let Err(refused) =
+                    lock_binding(tx, target, caller.map(BindingCaller::from), &bound).await?
+                {
                     return Ok::<_, repository::RepositoryError>(Err(refused));
                 }
                 let mut ledger = shared.lock().await;
@@ -212,21 +214,45 @@ impl NativeTargetGate {
     }
 }
 
-/// Take sorted session locks, then the terminal row. The caller already holds
-/// the terminal writer lease. Ledger reads follow the SQL locks.
+struct BindingCaller {
+    session: Uuid,
+    project: Option<Uuid>,
+}
+
+impl From<VerifiedComposerCaller> for BindingCaller {
+    fn from(caller: VerifiedComposerCaller) -> Self {
+        Self {
+            session: caller.session,
+            project: Some(caller.project),
+        }
+    }
+}
+
+struct CallerBinding {
+    project: Option<Uuid>,
+    machine: Option<Uuid>,
+}
+
+struct LockedBinding {
+    context: Option<Value>,
+    caller: Option<CallerBinding>,
+}
+
+/// Take sorted session locks, then the terminal row. Ledger and dispatch callers
+/// hold the terminal writer lease first. The policy precheck takes only SQL locks.
 async fn lock_binding(
     tx: &Transaction<'_>,
     target: Uuid,
-    caller: Option<VerifiedComposerCaller>,
+    caller: Option<BindingCaller>,
     bound: &Terminal,
-) -> Result<Result<Option<Value>, DomainError>, repository::RepositoryError> {
-    let caller_id = caller.map(|principal| principal.session);
-    let caller_project = caller.map(|principal| principal.project);
+) -> Result<Result<LockedBinding, DomainError>, repository::RepositoryError> {
+    let caller_id = caller.as_ref().map(|principal| principal.session);
+    let caller_project = caller.as_ref().and_then(|principal| principal.project);
     let sessions = tx
         .query(
             "SELECT id, project_id, machine_id, terminal_context FROM sessions
          WHERE ((id = $1 AND project_id = $2 AND machine_id = $3)
-                OR (id = $4 AND project_id = $5))
+                OR (id = $4 AND ($5::uuid IS NULL OR project_id = $5)))
            AND status = ANY($6)
          ORDER BY id FOR UPDATE",
             &[
@@ -239,13 +265,22 @@ async fn lock_binding(
             ],
         )
         .await?;
-    if caller.is_some_and(|caller| {
-        !sessions.iter().any(|row| {
-            row.get::<_, Uuid>(0) == caller.session && row.get::<_, Uuid>(1) == caller.project
+    let caller = if let Some(caller) = caller {
+        let Some(row) = sessions.iter().find(|row| {
+            row.get::<_, Uuid>(0) == caller.session
+                && caller
+                    .project
+                    .is_none_or(|project| row.get::<_, Uuid>(1) == project)
+        }) else {
+            return Ok(Err(forbidden()));
+        };
+        Some(CallerBinding {
+            project: row.get(1),
+            machine: row.get(2),
         })
-    }) {
-        return Ok(Err(forbidden()));
-    }
+    } else {
+        None
+    };
     let Some(session) = sessions.iter().find(|row| {
         row.get::<_, Uuid>(0) == target
             && row.get::<_, Uuid>(1) == bound.project_id
@@ -267,7 +302,10 @@ async fn lock_binding(
     {
         return Ok(Err(unavailable()));
     }
-    Ok(Ok(session.try_get(3).map_err(TransactionError::from)?))
+    Ok(Ok(LockedBinding {
+        context: session.try_get(3).map_err(TransactionError::from)?,
+        caller,
+    }))
 }
 
 fn no_live_terminal(session_id: &str) -> DomainError {

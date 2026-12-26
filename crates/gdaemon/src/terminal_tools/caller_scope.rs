@@ -96,25 +96,24 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
     /// Whether either session is an ancestor of the other through `parent_session_id`.
     pub(super) async fn related(&self, one: Uuid, other: Uuid) -> anyhow::Result<bool> {
         let client = self.pool.get().await?;
-        // UNION drops repeated rows, so a parent_session_id cycle ends the walk.
         let row = client
-            .query_one(
-                "WITH RECURSIVE chain(origin, id) AS (
-                     SELECT id, parent_session_id FROM sessions
-                     WHERE id IN ($1, $2) AND parent_session_id IS NOT NULL
-                     UNION
-                     SELECT chain.origin, sessions.parent_session_id
-                     FROM chain JOIN sessions ON sessions.id = chain.id
-                     WHERE sessions.parent_session_id IS NOT NULL
-                 )
-                 SELECT EXISTS (SELECT 1 FROM chain
-                     WHERE (origin = $1 AND id = $2) OR (origin = $2 AND id = $1))",
-                &[&one, &other],
-            )
+            .query_one(RELATED_SESSIONS_SQL, &[&one, &other])
             .await?;
         Ok(row.try_get::<_, bool>(0)?)
     }
 }
+
+// UNION drops repeated rows, so a parent_session_id cycle ends the walk.
+pub(super) const RELATED_SESSIONS_SQL: &str = "WITH RECURSIVE chain(origin, id) AS (
+    SELECT id, parent_session_id FROM sessions
+    WHERE id IN ($1, $2) AND parent_session_id IS NOT NULL
+    UNION
+    SELECT chain.origin, sessions.parent_session_id
+    FROM chain JOIN sessions ON sessions.id = chain.id
+    WHERE sessions.parent_session_id IS NOT NULL
+)
+SELECT EXISTS (SELECT 1 FROM chain
+    WHERE (origin = $1 AND id = $2) OR (origin = $2 AND id = $1))";
 
 fn unavailable() -> Value {
     refused(

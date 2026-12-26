@@ -106,7 +106,7 @@ fn capture_lines() -> i64 {
     50
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendKeysArgs {
     session_id: String,
@@ -469,6 +469,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
     ) -> Value {
         let reference = &args.session_id;
         let keys = args.keys.as_str();
+        let api_key_owner = self.effects.native_gate.is_some()
+            && matches!(&ctx.caller, Some(ToolCaller::ApiKey { .. }));
+        if api_key_owner
+            && crate::mcp::in_process::ApiKeyDispatchCaller::from_context(ctx).is_none()
+        {
+            return unconfirmed();
+        }
         // Only a verified caller with a dispatch session reaches the worker.
         let (Some(caller), Some(sender)) = (&ctx.caller, ctx.session_id.as_deref()) else {
             return refused(
@@ -478,6 +485,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         };
         let target = match self.session(reference, ctx.project_id.as_deref()).await {
             Ok(Some(target)) => target,
+            Ok(None) if api_key_owner => return unconfirmed(),
             Ok(None) => {
                 return refused(
                     "send_keys_target_not_found",
@@ -486,28 +494,20 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             Err(_) => return unconfirmed(),
         };
-        if !wake && speed_command(keys) {
-            return refused(
-                "send_keys_speed_command_forbidden",
-                "send_keys cannot toggle provider speed mode; ask the user to run it",
-            );
-        }
-        if wake {
-            match self.effects.recipient_policy(sender, &target.id).await {
-                Ok(RecipientPolicy::RecipientPolicy { withheld }) => {
-                    if withheld.contains(&target.id) {
-                        return refused("message_recipient_not_allowed", RECIPIENT_REFUSAL);
-                    }
-                }
-                // A failed policy read is a D84 divergence: Python's read cannot fail here.
-                Err(_) => return unconfirmed(),
-            }
+        let forbidden_speed_command = !wake && speed_command(keys);
+        if !api_key_owner
+            && let Some(response) = self
+                .send_policy_refusal(sender, &target.id, wake, forbidden_speed_command)
+                .await
+        {
+            return response;
         }
         // The gate and the write act only on the pane bound to the target. Python's gate falls
         // back to the pane the stored context names (storage/terminals.py:430); native never
         // gates, clears or types into that pane.
         let bound = match self.terminal_for_session(&target, false).await {
             Ok(Some(terminal)) => terminal,
+            Ok(None) if api_key_owner => return unconfirmed(),
             Ok(None) => {
                 return json!({"success": false, "error_code": "send_keys_no_live_terminal",
                     "error": NO_LIVE_TERMINAL, "recovery": null});
@@ -521,6 +521,20 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 || bound.machine_id != target.machine_id
             {
                 return unconfirmed();
+            }
+            if api_key_owner && (wake || forbidden_speed_command) {
+                if !gate
+                    .api_key_admits(ctx, &bound, self.effects.invoke_budget)
+                    .await
+                {
+                    return unconfirmed();
+                }
+                if let Some(response) = self
+                    .send_policy_refusal(sender, &target.id, wake, forbidden_speed_command)
+                    .await
+                {
+                    return response;
+                }
             }
             return gate
                 .deliver_keys(ctx, bound, args, wake, key, self.effects.invoke_budget)
@@ -585,6 +599,33 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             "submit": submit, "idempotency_key": key,
         });
         write_result(self.effects.write_terminal(request).await, &target.id)
+    }
+
+    async fn send_policy_refusal(
+        &self,
+        sender: &str,
+        target: &str,
+        wake: bool,
+        forbidden_speed_command: bool,
+    ) -> Option<Value> {
+        if forbidden_speed_command {
+            return Some(refused(
+                "send_keys_speed_command_forbidden",
+                "send_keys cannot toggle provider speed mode; ask the user to run it",
+            ));
+        }
+        if wake {
+            match self.effects.recipient_policy(sender, target).await {
+                Ok(RecipientPolicy::RecipientPolicy { withheld }) => {
+                    if withheld.iter().any(|session| session == target) {
+                        return Some(refused("message_recipient_not_allowed", RECIPIENT_REFUSAL));
+                    }
+                }
+                // A failed policy read is a D84 divergence: Python's read cannot fail here.
+                Err(_) => return Some(unconfirmed()),
+            }
+        }
+        None
     }
 
     /// Whether the caller may write to the terminal's machine. Python answers every

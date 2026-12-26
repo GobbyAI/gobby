@@ -5,6 +5,7 @@ use crate::terminal_tools::family_with_owner;
 use crate::terminal_tools::target_gate::input::{Boundary, GateIo};
 use crate::terminal_tools::target_gate::{NativeTargetGate, foreground};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_sessions::composer::{ComposerRelease, VerifiedComposerCaller};
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::leases::Registry;
@@ -23,6 +24,8 @@ mod cases;
 mod process_cases;
 use cases::{Case, Composer};
 use process_cases::Processes;
+
+const FENCE_DEPLOYMENT: &str = "owner-gate-fence";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Counts {
@@ -188,6 +191,18 @@ impl GateIo for Host {
             let prior = self.counts.lock().expect("host counters").fired.replace(at);
             assert!(prior.is_none(), "refused effect retried");
             match at {
+                Boundary::BeforeForeground if self.case.id == "owner-fence-lost" => {
+                    change(
+                        &self.pool,
+                        &format!(
+                            "UPDATE deployment_runtime SET fencing_epoch = 2
+                             WHERE deployment_token = '{FENCE_DEPLOYMENT}'"
+                        ),
+                    )
+                    .await
+                    .expect("fixture fence rotation");
+                    self.pool.rebind_fence(WriteFence::new(FENCE_DEPLOYMENT, 2));
+                }
                 Boundary::RouteBeforeWrite => {
                     *self
                         .routes
