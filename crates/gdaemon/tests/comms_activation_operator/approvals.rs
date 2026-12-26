@@ -612,6 +612,24 @@ async fn in_a_group_only_the_operator_answers_a_comms_session() -> Result<()> {
     Ok(())
 }
 
+/// A sender answers what their own private session asked only in their private chat, even when
+/// its decision is shown in a group that admits them.
+#[tokio::test]
+async fn a_sender_does_not_answer_their_own_session_in_a_group() -> Result<()> {
+    let native = chatting().await?;
+    let mut channel = shared_channel(&native, "press-shown").await?;
+    let group = json!({"allow_from": ["4200", "4999"], "require_mention": false});
+    let groups = json!({"groups": {GROUP.to_string(): group}});
+    configure(&native, &mut channel, groups).await?;
+    let session = stored_session(&native, &channel, 901).await?;
+    let (_, approve) = approval(&native, &channel, session, GROUP, TOPIC).await?;
+    let press = approve.pressed(&native, MEMBER, GROUP, TOPIC)?;
+    let log = refused(&native, &channel, &press).await?;
+    logged_once(&[(&press, log)]);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn two_presses_at_once_store_one_answer() -> Result<()> {
     for same in [true, false] {
