@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gobby_agents::capture::{Held, RunTerminal, TerminalIncarnation};
+use gobby_agents::capture::{Held, RunTerminal, StopOutcome, TerminalIncarnation};
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_core::bootstrap::HubDatabaseBootstrap;
@@ -150,9 +150,9 @@ impl Binding {
                 .as_deref()
                 .cloned();
             let occupancy = context.extension::<SpawnOccupancy>();
-            self.slot.send_replace(Some(Arc::new(
-                host.with_completion(completion).with_occupancy(occupancy),
-            )));
+            let host = Arc::new(host.with_completion(completion).with_occupancy(occupancy));
+            host.start_retirement_sweep();
+            self.slot.send_replace(Some(host));
         }
     }
 
@@ -225,11 +225,20 @@ async fn compensate_spawn(
     machine: Uuid,
     run: Uuid,
     clean_isolation: bool,
-) {
-    let _ = credentials.revoke(run, None, "native_spawn_failed").await;
-    if clean_isolation {
-        let _ = isolation::compensate(pool, machine, run).await;
+) -> bool {
+    let Ok(generations) = credentials.outstanding_agent_generations(run).await else {
+        return false;
+    };
+    for generation in generations {
+        if !credentials
+            .revoke(run, Some(generation), "native_spawn_failed")
+            .await
+            .is_ok_and(|revoke| revoke.completed)
+        {
+            return false;
+        }
     }
+    !clean_isolation || isolation::compensate(pool, machine, run).await.is_ok()
 }
 
 impl SpawnIo for HostIo {
@@ -304,7 +313,7 @@ impl SpawnIo for HostIo {
         })
     }
 
-    fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, ()> {
+    fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
         Box::pin(compensate_spawn(
             &self.pool,
             &self.credentials,
@@ -312,6 +321,27 @@ impl SpawnIo for HostIo {
             run,
             clean_isolation,
         ))
+    }
+
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: Uuid) -> BoxFut<'_, bool> {
+        Box::pin(async move {
+            let Ok(Some(row)) = self
+                .pool
+                .read_snapshot(async |tx| repository::get(tx, terminal).await)
+                .await
+            else {
+                return false;
+            };
+            if row.agent_run_id != Some(run) || row.machine_id != self.machine {
+                return false;
+            }
+            let port = self.terminals.terminal(run, terminal);
+            let bound = TerminalIncarnation::from(&row);
+            matches!(
+                port.stop(Some(&bound), Duration::from_secs(10)).await,
+                Ok(Held::Attempt(StopOutcome::Confirmed))
+            )
+        })
     }
 
     fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
