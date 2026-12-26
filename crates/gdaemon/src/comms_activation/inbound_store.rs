@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute, insert_with_attachments,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute, insert_with_attachments,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::store::{self, StoreError};
@@ -234,9 +234,23 @@ impl InboundComms for HubInboundStore {
         &'a self,
         channel: &'a ChannelConfig,
         conversation_id: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
+    ) -> InboundCall<'a, OperatorTarget> {
         self.actions
             .reconcile_operator_target(channel, conversation_id)
+    }
+
+    fn claim_offline_notice<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        message_id: Uuid,
+    ) -> InboundCall<'a, bool> {
+        Box::pin(async move {
+            Ok(
+                store::claim_offline_notice(&self.pool, channel_id, conversation_id, message_id)
+                    .await?,
+            )
+        })
     }
 
     fn recover_operator_messages(&self, channel_id: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {

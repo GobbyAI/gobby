@@ -17,7 +17,7 @@ use gobby_comms::adapter::{
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::InboundSink;
@@ -566,8 +566,12 @@ impl InboundComms for Actions {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
+    ) -> InboundCall<'a, OperatorTarget> {
+        Box::pin(async { Ok(OperatorTarget::Nobody) })
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
 
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {

@@ -40,6 +40,7 @@ const WINDOW_CLOSED: &str = "Telegram answer window closed. Answer in the termin
 const CHOOSE_PROMPT: &str = "Choose an option, or choose Other and reply with your answer.";
 const ALREADY_RESOLVED: &str = "This question is already resolved.";
 const CHOOSE_OTHER: &str = "Choose Other on the question to answer.";
+const AGENT_OFFLINE: &str = "The agent for this chat is offline. Your message is kept and will be delivered when the agent resumes. Use /agent to choose another agent.";
 const REPLY_WITH_ANSWER: &str = "Reply with your answer.";
 const SELECT_FIRST: &str = "Select an option first.";
 const ANSWERED: &str = "Answered.";
