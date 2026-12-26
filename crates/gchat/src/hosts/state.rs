@@ -36,6 +36,7 @@ pub(super) struct Session {
 pub(super) struct State {
     pub started: Option<TurnSession>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub root: Option<PathBuf>,
     pub approved: Vec<String>,
     pub ended_row: bool,
@@ -143,6 +144,7 @@ impl Session {
             state: Mutex::new(State {
                 started: None,
                 model: row.model,
+                reasoning_effort: None,
                 root: row.project_root,
                 approved: row.approved_tools,
                 ended_row: row.ended,

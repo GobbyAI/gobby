@@ -693,7 +693,13 @@ async fn queued_implicit_stop_leaves_successor_on_another_socket() {
         ]
     );
     dispatch(&runtime, &second, json!({"type":"stop_chat"})).await;
-    assert!(output.take().is_empty());
+    assert_eq!(
+        output.take(),
+        [json!({
+            "type": "chat_stream", "request_id": "after-switch", "conversation_id": "shared",
+            "message_id": MESSAGE_ID, "content": "", "done": true, "interrupted": true,
+        })]
+    );
     assert!(host.events.lock().expect("events").ends_with(&[
         Event::Dropped("after-switch".into()),
         Event::Ended(target("shared", SESSION), TurnEnd::Stop),

@@ -406,7 +406,7 @@ impl ProviderHost for Provider {
             }
             if request.request_id == storage::PANIC_AFTER_OUTPUT {
                 lifecycle::emit_orphan_before_stop(output).await?;
-                std::panic::resume_unwind(Box::new(SECRET));
+                std::panic::resume_unwind(Box::new(storage::PANIC_PAYLOAD));
             }
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
@@ -944,14 +944,11 @@ async fn failed_activation_never_sends_a_prompt() {
     rig.fake.activation_failed.store(true, Ordering::SeqCst);
     rig.send("chat_message", TURN).await;
     tokio::time::timeout(WAIT, async {
-        while !rig
-            .output
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|frame| frame["type"] == "error")
-        {
+        while !rig.output.0.lock().unwrap().iter().any(|frame| {
+            frame["type"] == "chat_error"
+                && frame["code"] == "INTERNAL_ERROR"
+                && frame["error"] == "An error occurred. Check daemon logs for details."
+        }) {
             tokio::task::yield_now().await;
         }
     })

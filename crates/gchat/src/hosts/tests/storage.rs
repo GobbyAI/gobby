@@ -13,7 +13,7 @@ mod completion;
 mod runtime_barriers;
 mod terminal;
 
-pub(super) use terminal::PANIC_AFTER_OUTPUT;
+pub(super) use terminal::{PANIC_AFTER_OUTPUT, PANIC_PAYLOAD};
 
 pub(super) async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
     let url = match database_url_for_tests() {
@@ -448,6 +448,7 @@ async fn runtime_holds_the_successor_until_the_old_partial_write_settles() -> Re
 #[derive(Default)]
 struct BlockedRefusal {
     waiting: Notify,
+    interrupted: AtomicBool,
 }
 
 impl WsSender for BlockedRefusal {
@@ -455,7 +456,12 @@ impl WsSender for BlockedRefusal {
         let refused = match frame {
             WsFrame::Text(text) => {
                 let frame: Value = serde_json::from_str(&text).expect("chat frame JSON");
-                frame["type"] == "error" && frame["message"] == "Chat target is unavailable"
+                if frame["interrupted"] == true {
+                    self.interrupted.store(true, Ordering::SeqCst);
+                }
+                frame["type"] == "chat_error"
+                    && frame["code"] == "INTERNAL_ERROR"
+                    && frame["error"] == "Chat target is unavailable"
             }
             _ => false,
         };
@@ -503,5 +509,6 @@ async fn runtime_stop_settles_while_the_storage_refusal_send_is_blocked() -> Res
         .await
         .context("stop did not settle while the storage refusal send was blocked")?;
     assert!(!rig.runtime.state().active_turns.contains_key(ID));
+    assert!(!sender.interrupted.load(Ordering::SeqCst));
     assert_empty_history(&pool).await
 }

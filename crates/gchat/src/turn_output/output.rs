@@ -311,11 +311,7 @@ impl<'a> TurnOutput<'a> {
         Ok(())
     }
 
-    pub(crate) async fn done(
-        &mut self,
-        completion: &TurnCompletion,
-        sdk_id: Option<&str>,
-    ) -> Result<(), WsHandlerError> {
+    pub(crate) fn done_frame(&self, completion: &TurnCompletion, sdk_id: Option<&str>) -> Value {
         let mut fields =
             json!({"content": "", "done": true, "tool_calls_count": completion.tool_calls_count});
         if !self.session.session_ref.is_empty() {
@@ -332,7 +328,7 @@ impl<'a> TurnOutput<'a> {
         {
             fields["usage"] = json!(usage);
         }
-        self.emit("chat_stream", fields).await
+        self.hooks.notifications().frame("chat_stream", fields)
     }
 
     async fn emit(&mut self, kind: &str, fields: Value) -> Result<(), WsHandlerError> {

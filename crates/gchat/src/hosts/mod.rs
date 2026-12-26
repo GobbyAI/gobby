@@ -228,6 +228,16 @@ struct Starting {
     retain_session: bool,
 }
 
+#[derive(Default)]
+struct RelaunchSelection<'a> {
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+}
+
+fn launch_effort(effort: &str) -> Option<&str> {
+    (effort != "auto").then_some(effort)
+}
+
 impl Drop for Starting {
     fn drop(&mut self) {
         if let Some(gate) = self.gate.take() {
@@ -298,6 +308,15 @@ impl ChatHosts {
     }
 
     pub async fn switch_model(&self, target: &TurnIdentity, model: &str) -> Result<(), String> {
+        self.switch_model_inner(target, model, false).await
+    }
+
+    async fn switch_model_inner(
+        &self,
+        target: &TurnIdentity,
+        model: &str,
+        defer_relaunch: bool,
+    ) -> Result<(), String> {
         let _gate = self.registry.lock(target).await;
         let session = self.registry.ready(target).await?.ok_or(UNAVAILABLE)?;
         session
@@ -305,6 +324,9 @@ impl ChatHosts {
             .switch_model(target, model)
             .await
             .map_err(|_| UNAVAILABLE)?;
+        if defer_relaunch && session.needs_relaunch() {
+            return Ok(());
+        }
         self.ports.set_context_route(target, model);
         session.state().model = Some(model.into());
         Ok(())
@@ -321,8 +343,9 @@ impl ChatHosts {
         name: &str,
         session: Arc<Session>,
         gate: OwnedMutexGuard<()>,
+        selection: RelaunchSelection<'_>,
     ) -> Result<TurnSession, String> {
-        let (needs_stop, model) = {
+        let (needs_stop, model, kept_effort) = {
             let state = session.state();
             if state.active_token().is_some() || state.ending {
                 return Err(UNAVAILABLE.into());
@@ -330,6 +353,7 @@ impl ChatHosts {
             (
                 !state.relaunch_pending || state.must_stop,
                 state.model.clone(),
+                state.reasoning_effort.clone(),
             )
         };
         let mut starting = Starting {
@@ -346,7 +370,12 @@ impl ChatHosts {
         // leaves the confirmed stop available to the next prepare.
         let gate = starting.gate.take();
         let mut request = request.clone();
-        row.model = model.or_else(|| request.model.clone()).or(row.model);
+        row.model = selection
+            .model
+            .map(str::to_owned)
+            .or(model)
+            .or_else(|| request.model.clone())
+            .or(row.model);
         request.model.clone_from(&row.model);
         let config = request
             .live_config
@@ -356,11 +385,17 @@ impl ChatHosts {
         } else {
             config.mode = row.config.mode;
         }
-        let launch = self
+        let mut launch = self
             .ports
             .launch(name, &request, &row)
             .await
             .map_err(|_| UNAVAILABLE)?;
+        let effort = selection
+            .effort
+            .map(str::to_owned)
+            .or(kept_effort)
+            .or(launch.reasoning_effort);
+        launch.reasoning_effort = effort.as_deref().and_then(launch_effort).map(str::to_owned);
         let effective_mode = launch.permission_mode;
         starting.gate = gate;
         let result = session.provider.start(&request, launch).await;
@@ -377,8 +412,15 @@ impl ChatHosts {
                     state.plan.set_mode(effective_mode);
                 }
                 state.ended_row = row.ended;
+                state.reasoning_effort = effort;
+                if selection.model.is_some() {
+                    state.model = row.model;
+                }
                 state.started = Some(started.clone());
                 state.relaunch_pending = false;
+            }
+            if let Some(model) = selection.model {
+                self.ports.set_context_route(&request.target, model);
             }
             starting.gate.take();
             return Ok(started);
@@ -387,6 +429,120 @@ impl ChatHosts {
         starting.gate.take();
         stopped?;
         Err(UNAVAILABLE.into())
+    }
+    async fn prepare_selected(
+        &self,
+        request: &TurnRequest,
+        web: bool,
+        effort: Option<&str>,
+    ) -> Result<(TurnSession, bool), String> {
+        let target = &request.target;
+        let gate = self.registry.lock(target).await;
+        let current = self.registry.current(target).await?;
+        let row = self
+            .read(&target.conversation_id, Some(&target.session_id))
+            .await?
+            .filter(|row| row.target == *target)
+            .ok_or(UNAVAILABLE)?;
+        let name = request
+            .provider
+            .as_deref()
+            .or_else(|| request.pending.as_ref()?.provider.as_deref())
+            .or_else(|| request.live_config.as_ref()?.provider.as_deref())
+            .or(row.config.provider.as_deref())
+            .ok_or(UNAVAILABLE)?;
+        let (&name, provider) = self.providers.get_key_value(name).ok_or(UNAVAILABLE)?;
+        if let Some(live) = current {
+            if !Arc::ptr_eq(&live.provider, provider) {
+                return Err(UNAVAILABLE.into());
+            }
+            let needs_relaunch = live.needs_relaunch();
+            let effort_changed = effort.is_some_and(|effort| {
+                live.state()
+                    .reasoning_effort
+                    .as_deref()
+                    .and_then(launch_effort)
+                    != launch_effort(effort)
+            });
+            if needs_relaunch || effort_changed {
+                let selection = RelaunchSelection {
+                    model: if web { request.model.as_deref() } else { None },
+                    effort,
+                };
+                return self
+                    .relaunch(request, row, name, live, gate, selection)
+                    .await
+                    .map(|started| (started, true));
+            }
+            let mut state = live.state();
+            if let Some(effort) = effort {
+                state.reasoning_effort = Some(effort.into());
+            }
+            state.ended_row = row.ended;
+            let mut started = state.started.clone().ok_or(UNAVAILABLE)?;
+            if let Some(config) = &request.live_config {
+                if config.mode != started.config.mode {
+                    state.plan.set_mode(config.mode);
+                }
+                started.config = config.clone();
+                started.config.provider = Some(name.into());
+            }
+            started.message_id = request
+                .message_id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            state.started = Some(started.clone());
+            return Ok((started, false));
+        }
+        let mut launch = self
+            .ports
+            .launch(name, request, &row)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let effort = effort.map(str::to_owned).or(launch.reasoning_effort);
+        launch.reasoning_effort = effort.as_deref().and_then(launch_effort).map(str::to_owned);
+        let session = Arc::new(Session::new(
+            provider.clone(),
+            self.ports.clone(),
+            row,
+            Arc::downgrade(&self.registry),
+        ));
+        {
+            let mut sessions = self.registry.sessions();
+            self.registry.storage_generations().remove(target);
+            sessions.insert(target.clone(), session.clone());
+        }
+        let mut starting = Starting {
+            registry: self.registry.clone(),
+            session: session.clone(),
+            gate: Some(gate),
+            retain_session: false,
+        };
+        let result = provider.start(request, launch).await;
+        let Ok(started) = result else {
+            self.registry.sessions().remove(target);
+            starting.gate.take();
+            return Err(UNAVAILABLE.into());
+        };
+        if started.config.provider.as_deref() != Some(name) {
+            let stopped = self.registry.stop(&session).await;
+            starting.gate.take();
+            stopped?;
+            return Err(UNAVAILABLE.into());
+        }
+        {
+            let mut state = session.state();
+            state.started = Some(started.clone());
+            state.reasoning_effort = effort;
+            if web && let Some(model) = &request.model {
+                state.model = Some(model.clone());
+            }
+        }
+        if web && let Some(model) = &request.model {
+            self.ports.set_context_route(target, model);
+        }
+        starting.gate.take();
+        Ok((started, true))
     }
 }
 
@@ -422,88 +578,23 @@ impl TurnHost for ChatHosts {
         &'a self,
         request: &'a TurnRequest,
     ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
-        Box::pin(async move {
-            let target = &request.target;
-            let gate = self.registry.lock(target).await;
-            let current = self.registry.current(target).await?;
-            let row = self
-                .read(&target.conversation_id, Some(&target.session_id))
-                .await?
-                .filter(|row| row.target == *target)
-                .ok_or(UNAVAILABLE)?;
-            let name = request
-                .provider
-                .as_deref()
-                .or_else(|| request.pending.as_ref()?.provider.as_deref())
-                .or_else(|| request.live_config.as_ref()?.provider.as_deref())
-                .or(row.config.provider.as_deref())
-                .ok_or(UNAVAILABLE)?;
-            let (&name, provider) = self.providers.get_key_value(name).ok_or(UNAVAILABLE)?;
-            if let Some(live) = current {
-                if !Arc::ptr_eq(&live.provider, provider) {
-                    return Err(UNAVAILABLE.into());
-                }
-                if live.needs_relaunch() {
-                    return self
-                        .relaunch(request, row, name, live, gate)
-                        .await
-                        .map(|started| (started, true));
-                }
-                let mut state = live.state();
-                state.ended_row = row.ended;
-                let mut started = state.started.clone().ok_or(UNAVAILABLE)?;
-                if let Some(config) = &request.live_config {
-                    if config.mode != started.config.mode {
-                        state.plan.set_mode(config.mode);
-                    }
-                    started.config = config.clone();
-                    started.config.provider = Some(name.into());
-                }
-                started.message_id = request
-                    .message_id
-                    .clone()
-                    .unwrap_or_else(|| Uuid::new_v4().to_string());
-                state.started = Some(started.clone());
-                return Ok((started, false));
-            }
-            let launch = self
-                .ports
-                .launch(name, request, &row)
-                .await
-                .map_err(|_| UNAVAILABLE)?;
-            let session = Arc::new(Session::new(
-                provider.clone(),
-                self.ports.clone(),
-                row,
-                Arc::downgrade(&self.registry),
-            ));
-            {
-                let mut sessions = self.registry.sessions();
-                self.registry.storage_generations().remove(target);
-                sessions.insert(target.clone(), session.clone());
-            }
-            let mut starting = Starting {
-                registry: self.registry.clone(),
-                session: session.clone(),
-                gate: Some(gate),
-                retain_session: false,
-            };
-            let result = provider.start(request, launch).await;
-            let Ok(started) = result else {
-                self.registry.sessions().remove(target);
-                starting.gate.take();
-                return Err(UNAVAILABLE.into());
-            };
-            if started.config.provider.as_deref() != Some(name) {
-                let stopped = self.registry.stop(&session).await;
-                starting.gate.take();
-                stopped?;
-                return Err(UNAVAILABLE.into());
-            }
-            session.state().started = Some(started.clone());
-            starting.gate.take();
-            Ok((started, true))
-        })
+        Box::pin(self.prepare_selected(request, false, None))
+    }
+
+    fn prepare_with_effort<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        effort: Option<&'a str>,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        Box::pin(self.prepare_selected(request, true, effort))
+    }
+
+    fn switch_turn_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.switch_model_inner(target, model, true))
     }
 
     fn stream<'a>(

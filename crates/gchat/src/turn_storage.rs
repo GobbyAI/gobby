@@ -43,6 +43,13 @@ pub(crate) struct TurnStorage {
     session_id: String,
 }
 
+#[derive(Default)]
+pub(crate) struct TurnMetadata<'a> {
+    pub external_id: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WriteResult {
     Written,
@@ -99,7 +106,7 @@ impl TurnStorage {
         )
     }
 
-    pub(crate) async fn patch(&self, patch: HookSessionPatch<'_>) -> WriteResult {
+    pub(crate) async fn patch(&self, patch: TurnMetadata<'_>) -> WriteResult {
         self.result(
             self.owner
                 .write(&self.pool, async |tx, row| {
@@ -109,12 +116,21 @@ impl TurnStorage {
                             .is_none_or(|model| row.model.as_deref() == Some(model))
                         && patch
                             .reasoning_effort
-                            .is_none_or(|effort| row.reasoning_effort.as_deref() == effort)
+                            .is_none_or(|effort| row.reasoning_effort.as_deref() == Some(effort))
                     {
                         return Ok(());
                     }
                     HookRows::new(&self.pool, &self.status_sink, None, row.machine_id)
-                        .update_in(tx, &row, patch)
+                        .update_in(
+                            tx,
+                            &row,
+                            HookSessionPatch {
+                                external_id: patch.external_id,
+                                model: patch.model,
+                                reasoning_effort: patch.reasoning_effort.map(Some),
+                                ..HookSessionPatch::default()
+                            },
+                        )
                         .await?;
                     Ok(())
                 })

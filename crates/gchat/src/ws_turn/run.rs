@@ -1,23 +1,25 @@
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::task::Poll;
 
 use gobby_core::family::websocket::{WsHandlerError, WsSender};
-use gobby_sessions::hook_rows::HookSessionPatch;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
-use super::{TurnHost, TurnRequest, TurnSession, error, send};
+use super::{TurnHost, TurnOwner, TurnRequest, TurnSession, chat_error_frame, error, send};
 use crate::lifecycle::{LifecycleDecision, LifecycleEvent};
 use crate::speech::ChatSpeech;
 use crate::turn_hooks::{TurnHooks, response_context};
-use crate::turn_output::{STREAM_UNAVAILABLE, TurnOutput};
-use crate::turn_storage::{TurnStorage, WriteResult};
+use crate::turn_output::{STREAM_UNAVAILABLE, TurnOutput, TurnStreamError};
+use crate::turn_storage::{TurnMetadata, TurnStorage, WriteResult};
 use crate::ws_lifecycle::{LIFECYCLE_DEADLINE, LifecycleCall, blocked_reason};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cancellation {
     Interrupted,
+    UserStop,
     Shutdown,
 }
 
@@ -26,7 +28,8 @@ pub(super) fn signal_cancellation(
     reason: Cancellation,
 ) {
     signal.send_if_modified(|cancelled| match (*cancelled, reason) {
-        (None, _) | (Some(Cancellation::Interrupted), Cancellation::Shutdown) => {
+        (None, _)
+        | (Some(Cancellation::Interrupted | Cancellation::UserStop), Cancellation::Shutdown) => {
             *cancelled = Some(reason);
             true
         }
@@ -35,6 +38,7 @@ pub(super) fn signal_cancellation(
 }
 
 pub(super) struct TurnControl {
+    pub owner: TurnOwner,
     pub lifecycle: Option<LifecycleCall>,
     pub speech: Option<Arc<dyn ChatSpeech>>,
     pub storage: Option<Arc<TurnStorage>>,
@@ -61,6 +65,28 @@ impl TurnControl {
             storage.status(false).await;
         }
     }
+
+    fn user_stopped(&self) -> bool {
+        *self.cancellation.borrow() == Some(Cancellation::UserStop)
+            && matches!(self.owner, TurnOwner::Connection(_))
+    }
+
+    async fn interrupted(
+        &self,
+        sender: &dyn WsSender,
+        request: &TurnRequest,
+        message_id: &str,
+    ) -> Option<Result<(), WsHandlerError>> {
+        if !self.user_stopped() {
+            return None;
+        }
+        let frame = json!({
+            "type": "chat_stream", "request_id": request.request_id,
+            "conversation_id": request.target.conversation_id, "message_id": message_id,
+            "content": "", "done": true, "interrupted": true,
+        });
+        Some(send_terminal(sender, frame).await)
+    }
 }
 
 pub(super) async fn run_turn(
@@ -74,10 +100,15 @@ pub(super) async fn run_turn(
     let _stop = hooks.stop_on_drop();
     match control
         .while_running(announce(sender, &hooks, &request, &session))
-        .await?
+        .await
     {
-        Ok(()) => {}
-        Err(error) => return Some(Err(error)),
+        Some(Ok(())) => {}
+        Some(Err(error)) => return Some(Err(error)),
+        None => {
+            return control
+                .interrupted(sender, &request, &session.message_id)
+                .await;
+        }
     }
 
     if let Some(storage) = control.storage.clone() {
@@ -85,9 +116,13 @@ pub(super) async fn run_turn(
             WriteResult::Written => {}
             WriteResult::Refused => {
                 return control
-                    .while_running(error(
+                    .while_running(terminal_error(
                         sender,
-                        &request.request_id,
+                        control.owner,
+                        &request,
+                        &session.message_id,
+                        "INTERNAL_ERROR",
+                        "Chat target is unavailable",
                         "Chat target is unavailable",
                     ))
                     .await;
@@ -101,13 +136,19 @@ pub(super) async fn run_turn(
         }
         if control.cancellation.borrow().is_some() {
             control.idle().await;
-            return None;
+            return control
+                .interrupted(sender, &request, &session.message_id)
+                .await;
         }
         if storage.status(true).await == WriteResult::Refused {
             return control
-                .while_running(error(
+                .while_running(terminal_error(
                     sender,
-                    &request.request_id,
+                    control.owner,
+                    &request,
+                    &session.message_id,
+                    "INTERNAL_ERROR",
+                    "Chat target is unavailable",
                     "Chat target is unavailable",
                 ))
                 .await;
@@ -119,24 +160,50 @@ pub(super) async fn run_turn(
         .while_running(before_agent(lifecycle.as_ref(), &hooks, &request))
         .await
     {
-        Some(Ok(context)) => request.injected_context = context,
+        Some(Ok(context)) => {
+            if let Some(context) = context {
+                if let Some(injected) = &mut request.injected_context {
+                    injected.push_str("\n\n");
+                    injected.push_str(&context);
+                } else {
+                    request.injected_context = Some(context);
+                }
+            }
+        }
         Some(Err(reason)) => {
             let result = control
-                .while_running(error(sender, &request.request_id, &reason))
+                .while_running(terminal_error(
+                    sender,
+                    control.owner,
+                    &request,
+                    &session.message_id,
+                    "INTERNAL_ERROR",
+                    &reason,
+                    &reason,
+                ))
                 .await;
             control.idle().await;
-            return result;
+            return match result {
+                Some(result) => Some(result),
+                None => {
+                    control
+                        .interrupted(sender, &request, &session.message_id)
+                        .await
+                }
+            };
         }
         None => {
             control.idle().await;
-            return None;
+            return control
+                .interrupted(sender, &request, &session.message_id)
+                .await;
         }
     }
 
     let mut output = TurnOutput::new(sender, &request, &session, &hooks);
     output.set_storage(control.storage.clone());
     let streamed = control
-        .while_running(host.stream(&request, &mut output))
+        .while_running(stream_catching_unwind(host, &request, &mut output))
         .await;
     hooks.stop();
 
@@ -162,18 +229,24 @@ pub(super) async fn run_turn(
                     if let (Some(storage), Some(id)) = (&control.storage, sdk_id)
                         && control.cancellation.borrow().is_none()
                         && storage
-                            .patch(HookSessionPatch {
+                            .patch(TurnMetadata {
                                 external_id: Some(id),
-                                ..HookSessionPatch::default()
+                                ..TurnMetadata::default()
                             })
                             .await
                             != WriteResult::Written
                     {
                         sdk_id = None;
                     }
-                    control
-                        .while_running(output.done(&completion, sdk_id))
-                        .await
+                    let frame = output.done_frame(&completion, sdk_id);
+                    let owner = control.owner;
+                    let delivery = async move {
+                        match owner {
+                            TurnOwner::Connection(_) => send_terminal(sender, frame).await,
+                            TurnOwner::Caller => send(sender, frame).await,
+                        }
+                    };
+                    control.while_running(delivery).await
                 }
                 Some(Err(error)) => Some(Err(error)),
                 None => None,
@@ -195,9 +268,18 @@ pub(super) async fn run_turn(
             }
             done
         }
-        Some(Err(_)) => {
+        Some(Err(failure)) => {
+            let (code, message) = failure.client_error();
             control
-                .while_running(error(sender, &request.request_id, STREAM_UNAVAILABLE))
+                .while_running(terminal_error(
+                    sender,
+                    control.owner,
+                    &request,
+                    &output.message_id(),
+                    code,
+                    message,
+                    STREAM_UNAVAILABLE,
+                ))
                 .await
         }
         None => None,
@@ -210,7 +292,59 @@ pub(super) async fn run_turn(
         output.save_segment().await;
     }
     control.idle().await;
-    result
+    match result {
+        Some(result) => Some(result),
+        None => {
+            control
+                .interrupted(sender, &request, &output.message_id())
+                .await
+        }
+    }
+}
+
+async fn send_terminal(
+    sender: &dyn WsSender,
+    frame: serde_json::Value,
+) -> Result<(), WsHandlerError> {
+    // WebSocket send enqueues on call. Poll once for an immediate refusal, then
+    // leave any pending write receipt to the socket broker.
+    tokio::select! {
+        biased;
+        result = send(sender, frame) => result,
+        () = std::future::ready(()) => Ok(()),
+    }
+}
+
+async fn terminal_error(
+    sender: &dyn WsSender,
+    owner: TurnOwner,
+    request: &TurnRequest,
+    message_id: &str,
+    code: &str,
+    message: &str,
+    caller_message: &str,
+) -> Result<(), WsHandlerError> {
+    match owner {
+        TurnOwner::Connection(_) => {
+            send_terminal(sender, chat_error_frame(request, message_id, code, message)).await
+        }
+        TurnOwner::Caller => error(sender, &request.request_id, caller_message).await,
+    }
+}
+
+async fn stream_catching_unwind(
+    host: &dyn TurnHost,
+    request: &TurnRequest,
+    output: &mut TurnOutput<'_>,
+) -> Result<super::TurnCompletion, TurnStreamError> {
+    let mut stream = std::pin::pin!(async { host.stream(request, output).await });
+    poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| stream.as_mut().poll(cx))) {
+            Ok(result) => result,
+            Err(_) => Poll::Ready(Err(TurnStreamError::Internal)),
+        },
+    )
+    .await
 }
 
 fn valid_sdk_id(id: &str) -> bool {
