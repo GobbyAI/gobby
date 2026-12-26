@@ -539,7 +539,14 @@ async fn build_and_connect_failures_are_typed() -> anyhow::Result<()> {
         std::error::Error::source(&error)
             .is_some_and(|source| source.is::<tokio_postgres::Error>())
     );
+    let direct_debug = format!("{error:?}");
     let unavailable = anyhow::Error::new(error);
+    for debug in [direct_debug, format!("{unavailable:?}")] {
+        assert!(
+            !debug.contains(&expected_endpoint),
+            "pool error Debug exposes the endpoint"
+        );
+    }
     let plain = format!("{unavailable}");
     let chain = format!("{unavailable:#}");
     assert!(
@@ -598,7 +605,14 @@ fn runtime_role_failure_retains_typed_source_without_printing_endpoint() {
         matches!(&error, PoolError::RuntimeRoleUnavailable { endpoint: actual, .. } if actual == endpoint)
     );
     assert!(std::error::Error::source(&error).is_some_and(|source| source.is::<HookError>()));
+    let direct_debug = format!("{error:?}");
     let unavailable = anyhow::Error::new(error);
+    for debug in [direct_debug, format!("{unavailable:?}")] {
+        assert!(
+            !debug.contains(endpoint),
+            "role error Debug exposes the endpoint"
+        );
+    }
     let plain = format!("{unavailable}");
     let chain = format!("{unavailable:#}");
     assert!(
