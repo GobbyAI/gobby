@@ -239,6 +239,55 @@ fn a_torn_stop_client_publication_can_never_clear_the_hold() -> anyhow::Result<(
 
 #[cfg(unix)]
 #[test]
+fn an_unproven_manager_route_is_never_queried_or_cleared() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        Role, ServiceStopRecovery, claim_pid_file, recover_service_stop_hold,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let lock = pid_file.with_extension("pid.lock");
+    for marker in ["stop-not-settled", "unrecognized-stop-hold"] {
+        let bytes = encode_record(&json!({
+            "state": "transitioning", "role": null, "generation": 7,
+            "reservation": {"backend": "systemd", "nonce": marker, "stopped": null},
+        }))?;
+        std::fs::write(&lock, &bytes)?;
+        let mut queried = false;
+        let result = recover_service_stop_hold(&pid_file, |_| {
+            queried = true;
+            Ok(true)
+        })?;
+        assert_eq!(result, ServiceStopRecovery::Unsettled);
+        assert!(!queried, "the original manager route was not proved");
+        assert!(claim_pid_file(&pid_file, Role::Daemon)?.is_none());
+        assert_eq!(std::fs::read(&lock)?, bytes);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_proved_route_can_recover_before_a_client_was_released() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{ServiceStopRecovery, recover_service_stop_hold};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let lock = pid_file.with_extension("pid.lock");
+    let bytes = encode_record(&json!({
+        "state": "transitioning", "role": null, "generation": 7,
+        "reservation": {"backend": "systemd", "nonce": "stop-not-settled-local", "stopped": null},
+    }))?;
+    std::fs::write(&lock, bytes)?;
+    let result = recover_service_stop_hold(&pid_file, |backend| Ok(backend == "systemd"))?;
+    assert_eq!(result, ServiceStopRecovery::Cleared);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn a_changed_boot_id_does_not_erase_an_unsettled_stop() -> anyhow::Result<()> {
     use gobby_core::pid_file::{
         Role, claim_pid_file, convert_or_acquire_service_claim, current_boot_id, encode_record,

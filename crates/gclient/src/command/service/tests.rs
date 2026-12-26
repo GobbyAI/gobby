@@ -1,6 +1,7 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -13,6 +14,7 @@ use gobby_core::pid_file::{
 use serde::Deserialize;
 use tempfile::TempDir;
 
+use super::manager_route::{check_runtime_directory, systemd_runtime_dir};
 use super::{
     admit, await_successor, check_loaded, check_unit, claim_stopped, control_with, execute, launch,
     manager_output as execute_manager, publish_unit, run_with, stop_client::gated_stop_output,
@@ -24,6 +26,86 @@ struct Fixture {
     directory: TempDir,
     paths: ServicePaths,
     context: OperatorContext,
+}
+
+#[test]
+fn systemd_accepts_the_standard_user_manager_environment() -> io::Result<()> {
+    let directory = systemd_runtime_dir(1234, |name| match name {
+        "XDG_RUNTIME_DIR" => Some("/run/user/1234".into()),
+        "DBUS_SESSION_BUS_ADDRESS" => Some("unix:path=/run/user/1234/bus".into()),
+        _ => None,
+    })?;
+    assert_eq!(directory, Path::new("/run/user/1234"));
+    Ok(())
+}
+
+#[test]
+fn systemd_resolves_the_local_user_manager_with_no_environment() -> io::Result<()> {
+    assert_eq!(
+        systemd_runtime_dir(1234, |_| None)?,
+        Path::new("/run/user/1234")
+    );
+    Ok(())
+}
+
+fn systemd_route_refusal(variable: &str, conflicting_value: &str) -> io::Error {
+    let route = systemd_runtime_dir(1234, |name| {
+        (name == variable).then(|| OsString::from(conflicting_value))
+    });
+    route.expect_err("the alternate manager route must refuse")
+}
+
+fn assert_safe_route_message(refusal: &io::Error, variable: &str, conflicting_value: &str) {
+    let message = refusal.to_string();
+    assert!(message.contains(variable));
+    assert!(message.contains("unset"));
+    assert!(!message.contains(conflicting_value));
+}
+
+#[test]
+fn systemd_refuses_an_alternate_runtime_directory() {
+    let refusal = systemd_route_refusal("XDG_RUNTIME_DIR", "/tmp/foreign-runtime");
+    assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
+    assert_safe_route_message(&refusal, "XDG_RUNTIME_DIR", "/tmp/foreign-runtime");
+}
+
+#[test]
+fn systemd_refuses_an_alternate_session_bus() {
+    let refusal = systemd_route_refusal("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/foreign-bus");
+    assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
+    assert_safe_route_message(
+        &refusal,
+        "DBUS_SESSION_BUS_ADDRESS",
+        "unix:path=/tmp/foreign-bus",
+    );
+}
+
+#[test]
+fn systemd_refuses_forced_bus_routing() {
+    let refusal = systemd_route_refusal("SYSTEMCTL_FORCE_BUS", "yes");
+    assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
+    assert_safe_route_message(&refusal, "SYSTEMCTL_FORCE_BUS", "yes");
+}
+
+#[test]
+fn systemd_runtime_directory_requires_the_right_owner_type_and_mode() -> io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let dir = fixture.path().join("runtime");
+    fs::create_dir(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let uid = fs::symlink_metadata(&dir)?.uid();
+    check_runtime_directory(&dir, uid)?;
+    assert!(check_runtime_directory(&dir, uid ^ 1).is_err());
+    let link = fixture.path().join("alias");
+    symlink(&dir, &link)?;
+    assert!(check_runtime_directory(&link, uid).is_err());
+    let file = fixture.path().join("file");
+    fs::write(&file, b"")?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+    assert!(check_runtime_directory(&file, uid).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+    assert!(check_runtime_directory(&dir, uid).is_err());
+    Ok(())
 }
 
 #[tokio::test]

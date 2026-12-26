@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod launchd;
+#[cfg(all(test, unix))]
+mod manager_route;
 #[cfg(unix)]
 mod stop_client;
 #[cfg(unix)]
