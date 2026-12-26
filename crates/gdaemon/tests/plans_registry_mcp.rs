@@ -431,6 +431,11 @@ fn plans_registry_path_and_metadata_refusals_have_no_effects() -> Result<()> {
         &call("regenerate_coverage_manifest", args.clone())?,
         "symlink",
     );
+    for tool in ["archive_plan", "update_plan_hash"] {
+        let reply = call(tool, args.clone())?;
+        assert_refused(&reply, tool);
+        assert_eq!(reply["message"], "Plan file path contains a symlink");
+    }
     assert_eq!(fs::read(&target)?, original);
     assert!(fs::symlink_metadata(&file)?.is_symlink());
     assert_eq!(fixture.rows(&hub.harness), before);
@@ -507,6 +512,86 @@ fn plans_registry_writes_refuse_superseded_and_revoked_leases() -> Result<()> {
             assert!(!fixture.root().join(COVERAGE).exists());
         }
     }
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn plans_registry_archive_commit_failure_leaves_the_source_available_for_retry() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("archive_plan_ok")?;
+    let args = case["invocation"]["arguments"].clone();
+    let project = args["project"].as_str().context("case project")?;
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    let source = fixture.root().join(FILE);
+    let destination = fixture
+        .root()
+        .join(".gobby/plans/completed/task-1-synthetic.md");
+    let original = fs::read(&source)?;
+    let before = fixture.rows(&hub.harness);
+    let mut db = postgres::Client::connect(hub.harness.database_url(), postgres::NoTls)?;
+    db.batch_execute(
+        "CREATE FUNCTION refuse_archive_for_test() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             RAISE EXCEPTION 'fixture refused archive commit';
+           END; $$;
+         CREATE CONSTRAINT TRIGGER refuse_archive_for_test
+           AFTER UPDATE ON plans DEFERRABLE INITIALLY DEFERRED
+           FOR EACH ROW WHEN (NEW.state = 'archived')
+           EXECUTE FUNCTION refuse_archive_for_test();",
+    )?;
+    let call = || {
+        hub.runtime.block_on(registry.call(
+            SERVER,
+            "archive_plan",
+            fixture.context.clone(),
+            args.clone(),
+        ))
+    };
+    assert_refused(&call()?, "deferred constraint rejected COMMIT");
+    assert_eq!(fixture.rows(&hub.harness), before);
+    assert_eq!(fs::read(&source)?, original);
+    assert!(!destination.exists());
+
+    db.batch_execute("DROP TRIGGER refuse_archive_for_test ON plans")?;
+    let answer = call()?;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(fixture.rows(&hub.harness)[0]["state"], "archived");
+    assert!(!source.exists());
+    assert_eq!(fs::read(destination)?, original);
+    drop(db);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn plans_registry_explicit_project_uses_that_projects_registered_checkout() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let caller_case = recording("get_plan_by_id")?;
+    let caller_project = caller_case["invocation"]["arguments"]["project"]
+        .as_str()
+        .context("caller project")?;
+    let caller = Fixture::seed(&hub.harness, caller_project, &caller_case)?;
+    let target_case = recording("archive_plan_ok")?;
+    let args = target_case["invocation"]["arguments"].clone();
+    let target_project = args["project"].as_str().context("target project")?;
+    let target = Fixture::seed(&hub.harness, target_project, &target_case)?;
+    let caller_before = caller.rows(&hub.harness);
+    let caller_bytes = fs::read(caller.root().join(FILE))?;
+    let answer = hub.runtime.block_on(registry.call(
+        SERVER,
+        "archive_plan",
+        caller.context.clone(),
+        args,
+    ))?;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["plan"]["project_id"], target_project);
+    assert_eq!(target.rows(&hub.harness)[0]["state"], "archived");
+    assert!(!target.root().join(FILE).exists());
+    assert_eq!(caller.rows(&hub.harness), caller_before);
+    assert_eq!(fs::read(caller.root().join(FILE))?, caller_bytes);
     hub.harness.teardown();
     Ok(())
 }
