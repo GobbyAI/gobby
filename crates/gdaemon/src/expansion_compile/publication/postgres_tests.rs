@@ -446,9 +446,17 @@ async fn checkpoint_cannot_redirect_the_run_to_another_file_or_registry_row() ->
             &[&other_id, &PROJECT, &other_path, &fixture.prepared.original_hash],
         )
         .await?;
-    for (key, replacement) in [
-        ("plan_path", json!(other_path)),
-        ("registry_id", json!(other_id)),
+    for (key, replacement, expected_reason) in [
+        (
+            "plan_path",
+            json!(other_path),
+            "compile preparation does not match run plan identity",
+        ),
+        (
+            "registry_id",
+            json!(other_id),
+            "compile preparation does not match plan registration identity",
+        ),
     ] {
         let mut checkpoint = fixture.checkpoint.clone();
         checkpoint[key] = replacement;
@@ -462,7 +470,7 @@ async fn checkpoint_cannot_redirect_the_run_to_another_file_or_registry_row() ->
             .finish()
             .await
             .expect_err("prepare identity differs");
-        assert!(error.to_string().contains("identity"));
+        assert_eq!(error.to_string(), expected_reason);
         assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
         assert_eq!(fs::read_to_string(&other_file)?, ORIGINAL);
         assert_eq!(
@@ -523,6 +531,7 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
     let lock = client.transaction().await?;
     lock.batch_execute("SELECT pg_advisory_xact_lock(27392)")
         .await?;
+    let advisory_holder: i32 = lock.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
     let observer = fixture.pool.get().await?;
     let cleanup = async {
         fixture.wait_for_candidate().await?;
@@ -534,16 +543,15 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
                 let row = observer
                     .query_one(
                         "SELECT EXISTS (
-                           SELECT 1 FROM pg_stat_activity AS cleanup
-                           JOIN pg_stat_activity AS publisher ON publisher.datname = cleanup.datname
-                           WHERE cleanup.datname = current_database()
-                             AND cleanup.query LIKE 'UPDATE expansion_runs%'
-                             AND cleanup.wait_event_type = 'Lock'
-                             AND cleanup.wait_event IN ('transactionid', 'tuple')
-                             AND publisher.query LIKE 'UPDATE expansion_runs%'
-                             AND publisher.wait_event = 'advisory'
-                             AND publisher.pid = ANY(pg_blocking_pids(cleanup.pid)))",
-                        &[],
+                           SELECT 1 FROM pg_locks AS cleanup
+                           JOIN pg_locks AS publisher
+                             ON publisher.pid = ANY(pg_blocking_pids(cleanup.pid))
+                           WHERE NOT cleanup.granted
+                             AND cleanup.locktype IN ('transactionid', 'tuple')
+                             AND NOT publisher.granted
+                             AND publisher.locktype = 'advisory'
+                             AND $1 = ANY(pg_blocking_pids(publisher.pid)))",
+                        &[&advisory_holder],
                     )
                     .await?;
                 if row.get::<_, bool>(0) {
@@ -555,9 +563,11 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
         let activity = if blocked.is_err() {
             observer
                 .query(
-                    "SELECT concat_ws(' ', state, wait_event_type, wait_event,
-                                      pg_blocking_pids(pid)::text, left(query, 90))
-                     FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                    "SELECT concat_ws(' ', activity.pid, lock.locktype,
+                                      pg_blocking_pids(activity.pid)::text)
+                     FROM pg_stat_activity AS activity
+                     LEFT JOIN pg_locks AS lock ON lock.pid = activity.pid AND NOT lock.granted
+                     WHERE activity.datname = current_database() AND activity.pid <> pg_backend_pid()",
                     &[],
                 )
                 .await
