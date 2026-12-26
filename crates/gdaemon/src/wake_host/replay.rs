@@ -1,9 +1,10 @@
 //! Native replay startup and committed status integration.
 
-mod coordinator;
-mod storage;
+mod admission;
+mod scheduler;
+mod service;
 
-pub(crate) use coordinator::{Dispatch, FAMILY, WakeReplay, owner_cut};
+pub(crate) use service::{Dispatch, FAMILY, WakeReplay, owner_cut};
 
 #[cfg(test)]
 #[path = "replay/tests.rs"]

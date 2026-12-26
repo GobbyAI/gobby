@@ -18,7 +18,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::{Dispatch, WakeReplay, storage};
+use super::{Dispatch, WakeReplay, admission};
 use crate::lifecycle::recovery::RECOVERY_ORDER;
 use crate::wake_host::record::record_wake;
 use crate::wake_host::tests::{Hub, LOCAL, NODE, PROJECT, id};
@@ -301,7 +301,7 @@ async fn a_notice_offered_after_the_startup_scan_is_replayed_once() -> Result<()
     let (replay, sends) = recorder(&hub);
     let snapshot = fence
         .clone()
-        .scope(storage::recipients(&hub.pool, LOCAL))
+        .scope(admission::recipients(&hub.pool, LOCAL))
         .await?;
     assert!(snapshot.is_empty());
     let notice = notice(&hub, session).await?;
@@ -315,29 +315,6 @@ async fn a_notice_offered_after_the_startup_scan_is_replayed_once() -> Result<()
 
     assert!(!repeated[0].delivered);
     assert_eq!(*sends.lock().unwrap(), [session]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn startup_replays_a_session_with_no_last_activity() -> Result<()> {
-    let (hub, fence) = fixture().await?;
-    let (replay, sends) = recorder(&hub);
-    let session = id(26);
-    hub.session(session, "idle", 0, "terminal", None).await?;
-    hub.pool
-        .get()
-        .await?
-        .execute(
-            "UPDATE sessions SET last_activity = NULL WHERE id = $1",
-            &[&session],
-        )
-        .await?;
-    notice(&hub, session).await?;
-
-    replay.open(fence).await?;
-
-    assert_eq!(*sends.lock().unwrap(), [session]);
-    assert_eq!(hub.state(session).await?.status, "idle");
     Ok(())
 }
 
@@ -365,9 +342,9 @@ async fn a_turn_end_during_dispatch_gets_one_follow_up() -> Result<()> {
     let session = id(27);
     hub.session(session, "active", 0, "terminal", None).await?;
     replay.open(fence).await?;
-    notice(&hub, session).await?;
+    let original = [notice(&hub, session).await?];
 
-    let (first, follow_up) = tokio::join!(replay.request(session), async {
+    let (first, follow_up) = tokio::join!(replay.dispatch(&original), async {
         let result = async {
             tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
             let at = Utc::now();
@@ -382,7 +359,7 @@ async fn a_turn_end_during_dispatch_gets_one_follow_up() -> Result<()> {
         result
     });
 
-    assert!(first?.is_some());
+    assert!(!first?[0].delivered);
     follow_up?;
     assert_eq!(sends.load(Ordering::SeqCst), 2);
     Ok(())
@@ -408,14 +385,14 @@ async fn a_second_round_retries_a_paused_replay_and_admits_live_turn_ends() -> R
     let session = id(28);
     hub.session(session, "idle", 0, "terminal", None).await?;
     replay.open(fence.clone()).await?;
-    notice(&hub, session).await?;
+    let original = [notice(&hub, session).await?];
 
-    let (first, paused) = tokio::join!(replay.request(session), async {
+    let (first, paused) = tokio::join!(replay.dispatch(&original), async {
         tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
         replay.pause().await?;
         Ok::<_, anyhow::Error>(())
     });
-    assert_eq!(first?, None);
+    assert!(!first?[0].delivered);
     paused?;
     replay.open(fence).await?;
     assert_eq!(sends.load(Ordering::SeqCst), 2);

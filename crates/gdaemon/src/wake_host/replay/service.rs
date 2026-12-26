@@ -1,9 +1,6 @@
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
-use futures_util::future::{AbortHandle, AbortRegistration, Abortable, join_all};
+use futures_util::future::{Abortable, join_all};
 use gobby_agents::messaging::mailbox::{Message, WakeDispatcher, WakeOutcome};
 use gobby_agents::messaging::wake::{LiveWake, WakeMethod};
 use gobby_core::domain_error::DomainError;
@@ -20,15 +17,13 @@ use gobby_sessions::events::{StatusEffects, StatusTransition};
 use gobby_sessions::mutate::STATUS_TRANSITION_OP;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::storage;
+use super::admission;
+use super::scheduler::{Intent, Scheduler};
 
 pub(crate) const FAMILY: &str = "agents";
 const TARGET: &str = "gobby.wake";
-// The Python coordinator's bound for cancelling and settling running replays.
-const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
 
 pub(crate) fn owner_cut(_ctx: &FamilyContext) -> bool {
     // The agents cut must turn this cohort on with the native agents family.
@@ -38,24 +33,12 @@ pub(crate) fn owner_cut(_ctx: &FamilyContext) -> bool {
 pub(crate) type Dispatch =
     dyn Fn(Uuid) -> BoxFut<'static, Result<LiveWake, DomainError>> + Send + Sync;
 
-enum Gate {
-    Pending(BTreeSet<Uuid>),
-    Open(FenceCapture),
-    Closed,
-}
-
-struct State {
-    gate: Gate,
-    running: HashMap<Uuid, AbortHandle>,
-}
-
-/// One replay admission gate and one running replay per recipient for this daemon.
+/// Committed wake replay for one daemon, through its shared live wake dispatcher.
 pub(crate) struct WakeReplay {
     pool: Arc<Pool>,
     machine: Uuid,
     dispatch: Arc<Dispatch>,
-    state: Mutex<State>,
-    drained: Notify,
+    scheduler: Scheduler,
 }
 
 impl WakeReplay {
@@ -64,11 +47,7 @@ impl WakeReplay {
             pool,
             machine,
             dispatch,
-            state: Mutex::new(State {
-                gate: Gate::Pending(BTreeSet::new()),
-                running: HashMap::new(),
-            }),
-            drained: Notify::new(),
+            scheduler: Scheduler::new(),
         }
     }
 
@@ -111,9 +90,12 @@ impl WakeReplay {
     }
 
     pub(crate) async fn open(&self, fence: FenceCapture) -> Result<(), DomainError> {
+        fence
+            .with_current_binding(&self.pool, || ())
+            .map_err(DomainError::internal)?;
         let stored = fence
             .clone()
-            .scope(storage::recipients(&self.pool, self.machine))
+            .scope(admission::recipients(&self.pool, self.machine))
             .await
             .map_err(DomainError::internal)?;
         self.open_snapshot(fence, stored).await
@@ -124,25 +106,16 @@ impl WakeReplay {
         fence: FenceCapture,
         stored: Vec<Uuid>,
     ) -> Result<(), DomainError> {
-        let recipients = {
-            let mut state = self.state();
-            let Gate::Pending(pending) = &mut state.gate else {
-                return Ok(());
-            };
-            let mut recipients = std::mem::take(pending);
-            recipients.extend(stored);
-            state.gate = Gate::Open(fence);
-            recipients
-        };
-        for result in join_all(recipients.into_iter().map(|session| self.request(session))).await {
-            result?;
-        }
+        let recipients = fence
+            .with_current_binding(&self.pool, || self.scheduler.open(fence.clone(), stored))
+            .map_err(DomainError::internal)?;
+        join_all(recipients.into_iter().map(|session| async move {
+            if let Err(error) = self.attempt(session, Intent::Startup).await {
+                tracing::warn!(target: TARGET, %session, %error, "startup wake replay failed");
+            }
+        }))
+        .await;
         Ok(())
-    }
-
-    /// Offer a committed, wake-marked mailbox intent without ending or consuming the turn.
-    pub(crate) async fn request(&self, session: Uuid) -> Result<Option<LiveWake>, DomainError> {
-        self.attempt(session, None, None).await
     }
 
     pub(super) async fn transition(
@@ -157,8 +130,10 @@ impl WakeReplay {
         }
         self.attempt(
             transition.session_id,
-            Some((&transition.status, transition.transitioned_at)),
-            None,
+            Intent::Turn {
+                status: transition.status,
+                at: transition.transitioned_at,
+            },
         )
         .await
     }
@@ -166,100 +141,51 @@ impl WakeReplay {
     async fn attempt(
         &self,
         session: Uuid,
-        transition: Option<(&str, DateTime<Utc>)>,
-        message: Option<Uuid>,
+        intent: Intent,
     ) -> Result<Option<LiveWake>, DomainError> {
-        let Some((fence, cancellation)) = self.admit(session, transition.is_some()) else {
+        let Some((fence, cancellation, mut running)) = self.scheduler.admit(session, &intent)
+        else {
             return Ok(None);
         };
-        let _running = Running {
-            replay: self,
-            session,
-        };
         let replay = fence.clone().scope(async {
-            let reserved = storage::reserve(&self.pool, self.machine, session, transition, message)
-                .await
-                .map_err(DomainError::internal)?;
-            if !reserved {
-                return Ok(None);
+            let answer = self.dispatch_once(session, &intent, &fence).await;
+            while let Some(repeat) = running.next() {
+                if let Err(error) = self.dispatch_once(session, &repeat, &fence).await {
+                    tracing::warn!(target: TARGET, %session, %error, "follow-up wake replay failed");
+                }
             }
-            fence
-                .with_current_binding(&self.pool, || ())
-                .map_err(DomainError::internal)?;
-            (self.dispatch)(session).await.map(Some)
+            answer
         });
         Abortable::new(replay, cancellation)
             .await
             .unwrap_or(Ok(None))
     }
 
-    fn admit(
+    async fn dispatch_once(
         &self,
         session: Uuid,
-        queue_before_open: bool,
-    ) -> Option<(FenceCapture, AbortRegistration)> {
-        let mut state = self.state();
-        let fence = match &mut state.gate {
-            Gate::Open(fence) => fence.clone(),
-            Gate::Pending(pending) => {
-                if queue_before_open {
-                    pending.insert(session);
-                }
-                return None;
-            }
-            Gate::Closed => return None,
-        };
-        if state.running.contains_key(&session) {
-            return None;
+        intent: &Intent,
+        fence: &FenceCapture,
+    ) -> Result<Option<LiveWake>, DomainError> {
+        if !admission::reserve(&self.pool, self.machine, session, intent, fence)
+            .await
+            .map_err(DomainError::internal)?
+        {
+            return Ok(None);
         }
-        let (abort, cancellation) = AbortHandle::new_pair();
-        state.running.insert(session, abort);
-        Some((fence, cancellation))
+        fence
+            .with_current_binding(&self.pool, || ())
+            .map_err(DomainError::internal)?;
+        (self.dispatch)(session).await.map(Some)
     }
 
     pub(crate) async fn pause(&self) -> Result<(), DomainError> {
-        self.quiesce(false).await
+        self.scheduler.quiesce(false).await
     }
 
     pub(crate) async fn close(&self) -> Result<(), DomainError> {
-        self.quiesce(true).await
+        self.scheduler.quiesce(true).await
     }
-
-    async fn quiesce(&self, close: bool) -> Result<(), DomainError> {
-        {
-            let mut state = self.state();
-            if close {
-                state.gate = Gate::Closed;
-            } else if matches!(state.gate, Gate::Open(_)) {
-                state.gate = Gate::Pending(BTreeSet::new());
-            }
-            for abort in state.running.values() {
-                abort.abort();
-            }
-        }
-        tokio::time::timeout(SHUTDOWN_BOUND, async {
-            loop {
-                let drained = self.drained.notified();
-                tokio::pin!(drained);
-                drained.as_mut().enable();
-                if self.state().running.is_empty() {
-                    return;
-                }
-                drained.await;
-            }
-        })
-        .await
-        .map_err(DomainError::internal)
-    }
-
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-struct Running<'a> {
-    replay: &'a WakeReplay,
-    session: Uuid,
 }
 
 impl WakeDispatcher for WakeReplay {
@@ -270,14 +196,28 @@ impl WakeDispatcher for WakeReplay {
         Box::pin(async move {
             let mut outcomes = Vec::with_capacity(messages.len());
             for message in messages {
-                let answer = self
-                    .attempt(message.to_session, None, Some(message.id))
-                    .await?;
+                let intent = Intent::Notice {
+                    id: message.id,
+                    at: message.sent_at,
+                };
+                let (delivered, details) = match self.attempt(message.to_session, intent).await {
+                    Ok(answer) => (
+                        matches!(answer, Some(LiveWake::Delivered(_))),
+                        wake_details(answer),
+                    ),
+                    Err(error) => {
+                        tracing::warn!(target: TARGET, session = %message.to_session, %error, "notice wake failed");
+                        (
+                            false,
+                            json!({"error_code": "wake_dispatch_failed", "delivered": false}),
+                        )
+                    }
+                };
                 outcomes.push(WakeOutcome {
                     message_id: message.id,
                     session_id: message.to_session,
-                    delivered: matches!(answer, Some(LiveWake::Delivered(_))),
-                    details: wake_details(answer),
+                    delivered,
+                    details,
                 });
             }
             Ok(outcomes)
@@ -307,13 +247,6 @@ fn wake_details(answer: Option<LiveWake>) -> Value {
             json!({"method": method_name(method), "error_code": "wake_indeterminate", "delivered": false})
         }
         None => json!({"delivered": false}),
-    }
-}
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.replay.state().running.remove(&self.session);
-        self.replay.drained.notify_waiters();
     }
 }
 
