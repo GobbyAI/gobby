@@ -795,7 +795,7 @@ fn cascade_graph_retry_exhaustion_keeps_every_task() -> Result<()> {
     })
 }
 
-fn cascade_rejects_changed_fence(revoke: bool) -> Result<()> {
+fn cascade_rejects_changed_fence(revoke: bool, verify: impl FnOnce(StaleAuthority)) -> Result<()> {
     with_lock_fixture(async |mut client, pool| {
         let child_ready = Notify::new();
         let (observe, mut retries) = mpsc::channel::<oneshot::Sender<()>>(1);
@@ -806,26 +806,21 @@ fn cascade_rejects_changed_fence(revoke: bool) -> Result<()> {
             child_ready.notify_one();
             release_child(gate).await?;
             let resume = retries.recv().await.context("cascade did not retry")?;
-            let expected = if revoke {
+            if revoke {
                 pool.revoke_fence();
-                StaleAuthority::revoked()
             } else {
                 client.execute(
                     "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
                     &[&FENCE],
                 ).await?;
                 pool.rebind_fence(WriteFence::new(FENCE, 2));
-                StaleAuthority {
-                    expected: Some(1),
-                    found: Some(2),
-                }
-            };
+            }
             resume
                 .send(())
                 .map_err(|_| anyhow::anyhow!("cascade retry stopped"))?;
-            Ok::<_, anyhow::Error>(expected)
+            Ok::<_, anyhow::Error>(())
         };
-        let (deleted, expected) = tokio::time::timeout(LIMIT, async {
+        let (deleted, changed) = tokio::time::timeout(LIMIT, async {
             tokio::join!(
                 GRAPH_RETRY.scope(observe, async {
                     child_ready.notified().await;
@@ -835,10 +830,14 @@ fn cascade_rejects_changed_fence(revoke: bool) -> Result<()> {
             )
         })
         .await?;
-        let expected = expected?;
-        assert!(
-            matches!(deleted, Err(WriteWithCloseError::Write(WriteError::Transaction(TransactionError::Stale(stale)))) if stale == expected)
-        );
+        changed?;
+        let Err(WriteWithCloseError::Write(WriteError::Transaction(TransactionError::Stale(
+            stale,
+        )))) = deleted
+        else {
+            anyhow::bail!("cascade did not refuse stale authority");
+        };
+        verify(stale);
         let remaining = client.query_one(
             "SELECT count(*) FROM tasks WHERE id IN ($1::text::uuid, $2::text::uuid, $3::text::uuid)",
             &[&ROOT, &CHILD, &LATE_CHILD],
@@ -850,12 +849,22 @@ fn cascade_rejects_changed_fence(revoke: bool) -> Result<()> {
 
 #[test]
 fn cascade_retry_refuses_a_superseded_lease() -> Result<()> {
-    cascade_rejects_changed_fence(false)
+    cascade_rejects_changed_fence(false, |stale| {
+        assert_eq!(
+            stale,
+            StaleAuthority {
+                expected: Some(1),
+                found: Some(2),
+            }
+        );
+    })
 }
 
 #[test]
 fn cascade_retry_refuses_a_revoked_lease() -> Result<()> {
-    cascade_rejects_changed_fence(true)
+    cascade_rejects_changed_fence(true, |stale| {
+        assert_eq!(stale, StaleAuthority::revoked());
+    })
 }
 
 #[test]
