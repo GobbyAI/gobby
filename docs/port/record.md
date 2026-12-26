@@ -10889,3 +10889,8 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 - `crates/gcore/src/write_fence.rs` carries one mark per lease acquisition. `crates/gdaemon/src/lease/mod.rs` sets it when the lease can no longer be verified, before it publishes Lost. Fenced transactions, terminal effects and typed keys check the mark. A deliberate stop leaves it unset, and its last writes work as before.
 - **Accepted remainder:** a session end that is cut after its status write stays unfinished. The planning label, the step instances, the epic binding, the summary and the automatic link are not completed, and a replay does not repair them. The cleanup sweep ends the agent run, and the dispatch lease expires. A stop at the same point has the same result. The repair stays open in #27242.
 - **Accepted remainder:** a landing checks its authority, then moves the ref. A lease that ends between the two does not undo the move. If only the final record is refused, repeating the landing finds the commit landed and writes the record.
+
+### #27464 Late worker replies during handoff delivery
+
+- The handoff caller waits at most five seconds. When a written request outlasts that wait, the worker can still answer within 60 seconds of the write. If the worker never answers, the daemon retires that worker generation at the exchange deadline.
+- An unanswered `stop`, `compact_boundary` or `codex_compact_watch` request can suppress an identical later trigger until the current exchange ends. These requests carry no handoff attempt ID, so staging a new attempt can still produce the same request and the existing delivery warning. `after_tool` includes attempt facts, so a later trigger with a different request body can still deliver.
