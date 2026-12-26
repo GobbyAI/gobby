@@ -35,6 +35,7 @@ pub use drain::{
     OperatorTarget, QuestionRoute,
 };
 pub(crate) use drain::{OFFLINE_NOTICE_KEY, OPERATOR_QUESTION_KEY};
+pub use pipeline::is_agent_control;
 pub use telegram::TelegramInboundHandlers;
 pub use voice::{TranscribeError, Transcriber};
 

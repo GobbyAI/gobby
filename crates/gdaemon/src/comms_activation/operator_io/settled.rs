@@ -8,23 +8,26 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use super::{ActiveChannel, Uuid};
+use super::{ActiveChannel, FenceCapture, Uuid};
+
+/// The selection a press settled under, and the lease.
+type Admitted = (ActiveChannel, FenceCapture);
 
 #[derive(Default)]
-pub(super) struct Settled(Mutex<HashMap<Uuid, ActiveChannel>>);
+pub(super) struct Settled(Mutex<HashMap<Uuid, Admitted>>);
 
 impl Settled {
-    /// Keeps `selected` for the press `row` until its commit or its batch's end.
-    pub(super) fn keep(&self, row: Uuid, selected: ActiveChannel) {
-        self.lock().insert(row, selected);
+    /// Keeps both for the press `row` until its commit or its batch's end.
+    pub(super) fn keep(&self, row: Uuid, selected: ActiveChannel, lease: FenceCapture) {
+        self.lock().insert(row, (selected, lease));
     }
 
-    /// Takes the selection the press `row` settled under, if its batch still holds it.
-    pub(super) fn take(&self, row: Uuid) -> Option<ActiveChannel> {
+    /// Takes what the press `row` settled under, if its batch still holds it.
+    pub(super) fn take(&self, row: Uuid) -> Option<Admitted> {
         self.lock().remove(&row)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, ActiveChannel>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Admitted>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

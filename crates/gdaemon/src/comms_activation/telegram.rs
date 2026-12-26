@@ -1,7 +1,7 @@
 //! Dormant native Telegram question, decision and chat services.
 
 mod decision_callbacks;
-mod sender_label;
+pub(super) mod sender_label;
 
 use std::sync::Arc;
 

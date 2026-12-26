@@ -348,8 +348,9 @@ async fn an_agent_attached_to_another_chat_is_not_taken() -> Result<()> {
     Ok(())
 }
 
-/// The work is held at its first read of the sessions while the lease changes hands. The seat
-/// has only a topic target, which no poll reconciles, so nothing else waits for that read.
+/// The work is held at one of its own reads while the lease changes hands: the command at the
+/// seats' names, since storing its row already waits for `sessions`, and the choice at its
+/// seat. A poll's drain reads `sessions` too, so the channel's drains are held out meanwhile.
 #[tokio::test]
 async fn a_command_or_choice_from_a_lost_lease_does_nothing() -> Result<()> {
     for lost in [false, true] {
@@ -364,11 +365,14 @@ async fn a_command_or_choice_from_a_lost_lease_does_nothing() -> Result<()> {
 
         let command = typed_update(&json!({"id": 4200, "type": "private"}), 902, "/agent");
         let choice = native.press_update(&channel, &menu, "Lane Bravo").await?;
-        for (epoch, update) in (2_i64..).zip([command, choice]) {
+        let steps = [(command, "session_variables"), (choice, "sessions")];
+        for (epoch, (update, read)) in (2_i64..).zip(steps) {
+            let inbound = native.rig.activation.inbound();
+            let drains = inbound.binding_lock(channel.id).await;
             let mut locker = native.rig.pool.get().await?;
             let holder = backend_pid(&locker).await?;
             let tx = locker.transaction().await?;
-            tx.batch_execute("LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
+            tx.batch_execute(&format!("LOCK TABLE {read} IN ACCESS EXCLUSIVE MODE"))
                 .await?;
             let handover = async {
                 wait_until_blocks(&native.rig, holder).await?;
@@ -376,6 +380,7 @@ async fn a_command_or_choice_from_a_lost_lease_does_nothing() -> Result<()> {
                     native.lease(epoch).await?;
                 }
                 tx.commit().await?;
+                drop(drains);
                 Ok::<_, anyhow::Error>(())
             };
             let held = deliver_telegram_update(&native.rig, &channel, &update);

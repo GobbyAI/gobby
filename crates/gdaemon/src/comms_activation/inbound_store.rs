@@ -18,7 +18,7 @@ use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
 
 use super::native_actions::{NativeActions, action_session};
-use super::operator_io::{NativeOperator, is_agent_menu};
+use super::operator_io::{NativeOperator, is_agent_command, is_agent_menu};
 use super::telegram::TelegramComms;
 
 /// The native owner has no question controller, so a stored answer stays pending.
@@ -235,6 +235,11 @@ impl InboundComms for HubInboundStore {
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool> {
         Box::pin(async move {
+            // Supplied actions answer the typed command themselves.
+            if self.supplied().is_none() && is_agent_command(channel, message) {
+                self.operator.agent_command(channel, message).await;
+                return Ok(true);
+            }
             if is_agent_menu(channel, message) {
                 self.operator.agent_menu(channel, message, true).await?;
                 return Ok(true);

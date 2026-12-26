@@ -374,7 +374,8 @@ fn apply_stored(message: &mut InboundMessage, row: &CommsMessage, receipt: Map<S
     }
 }
 
-fn is_agent_control(content: &str) -> bool {
+/// Whether `content` is the `/agent` command, which never waits for the operator's agent.
+pub fn is_agent_control(content: &str) -> bool {
     content
         .split_whitespace()
         .next()
