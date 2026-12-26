@@ -646,7 +646,23 @@ async fn lease_loss_shutdown_preserves_successor_rows_after_pool_rebind() {
 async fn ordinary_shutdown_keeps_running_dreams_resumable_and_closes_admission() {
     let db = database().await;
     let daemon = Daemon::start(&db).await;
+    alter(
+        &db,
+        "ALTER TABLE memory_dream_runs ADD CONSTRAINT fixture_refuses_interruption
+         CHECK (status <> 'interrupted') NOT VALID",
+    )
+    .await;
 
+    assert!(daemon.service.shutdown().await.is_err());
+    assert_eq!(daemon.run(RUNNING).await.0, "running");
+    let admission = daemon.service.start(&DreamRunRequest::default()).await;
+    assert!(matches!(admission, Err(DreamServiceError::ShuttingDown)));
+
+    alter(
+        &db,
+        "ALTER TABLE memory_dream_runs DROP CONSTRAINT fixture_refuses_interruption",
+    )
+    .await;
     let interrupted = daemon.service.shutdown().await.expect("ordinary shutdown");
 
     assert!(interrupted.contains(&RUNNING));
@@ -808,11 +824,32 @@ async fn suspension_joins_a_launch_that_already_holds_admission() {
     let request = scoped_dream();
     let launch = service.start(&request);
     tokio::pin!(launch);
-    tokio::select! {
-        biased;
-        result = &mut launch => panic!("launch must wait for the table lock: {result:?}"),
-        () = std::future::ready(()) => {}
-    }
+    let wait_for_admission = async {
+        let observer = daemon.pool.get().await.expect("open observer connection");
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'relation' \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                     AND relation = 'memory_dream_runs'::regclass AND NOT granted)",
+                    &[],
+                )
+                .await
+                .expect("observe admission waiting on the run table")
+                .get(0);
+            if waiting {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            result = &mut launch => panic!("launch must wait for the table lock: {result:?}"),
+            () = wait_for_admission => {}
+        }
+    })
+    .await
+    .expect("launch holds admission while waiting for the run table");
 
     daemon.lease.send_replace(LeaseState::Lost);
     let deactivate = RouteFamily::<()>::deactivate(&daemon.family, StopMode::Stop);
