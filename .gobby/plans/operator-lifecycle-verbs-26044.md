@@ -1045,6 +1045,8 @@ hub-backup restore (section 6.7 until 2026-12-25):
 - The manifest gate runs first, then the target check with 4.3's three targets. Globals are replayed without passwords, and restored run principals are removed.
 - A URL given on the command line is visible in the process list, as it is in Python. Accept it from `GOBBY_DATABASE_URL` too, and never print it. gclient passes it on through the child's environment only (D1).
 - A running daemon refuses the restore, and the one-shot holds the maintenance claim until its last write (D12).
+- 6.4 delivers only the merged bootstrap result. This leaf publishes it, last, under its lock and by an atomic replace. No restored value appears in output or errors, and the operator-only path text never goes to a log.
+- The caller opens the files_home archive once, without following a link, and passes that handle to the restore. An archive output that exists already stays refused, which differs from Python (recorded with #27365).
 - Goldens: `cli_v1a_hub_backup_restore_missing_backup`, `cli_v1a_hub_backup_restore_missing_database_url`. Security read required.
 
 **Acceptance:**
@@ -1066,6 +1068,7 @@ hub-backup restore (section 6.7 until 2026-12-25):
 - 6.6.15 - A live PID, a claim that another process holds and a malformed PID file each refuse, through the real record and lock. The operation's own valid maintenance claim admits it, and a daemon start is refused while that claim is held. test: `crates/gmaint/tests/hub_backup_restore.rs::a_restore_needs_a_proven_absence`.
 - 6.6.16 - The manifest gate refuses a backup that is too old, names another source, has one store without `restore_verified`, has a changed artifact, or has a `created_at` more than 300 seconds in the future; it accepts a sound one, and one that is exactly 300 seconds ahead. The last refusal is an intended difference from Python. test: `crates/gmaint/tests/hub_backup_restore.rs::the_manifest_gate_names_each_refusal`.
 - 6.6.17 - A target with another port, user, database or system identifier is refused. test: `crates/gmaint/tests/hub_backup_restore.rs::the_database_target_must_match`.
+- 6.6.18 - After a restore the published `bootstrap.yaml` is 0600 and keeps the destination's files_home, and it is unchanged when the restore fails. test: `crates/gmaint/tests/hub_backup_restore.rs::the_bootstrap_is_published_last`.
 
 ### 6.8 pack and unpack (depends: 1.3, 2.1, 2.2, 3.2, 3.3, 4.3, 6.4)
 `kind: deliverable`
