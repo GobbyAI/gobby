@@ -290,11 +290,11 @@ pub(super) fn cli_command(
 /// argv prefix and scrubbed environment as the session; Python gives it the raw
 /// daemon environment. The skip is read from the daemon's environment alone.
 pub(super) async fn check_version(
-    options: &ClaudeLaunchOptions,
+    parent_env: &ChildEnvironment,
     cli: &[OsString],
     env: &ChildEnvironment,
 ) {
-    if env_get(&options.parent_env, "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK")
+    if env_get(parent_env, "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK")
         .is_some_and(|value| !value.is_empty())
     {
         return;
