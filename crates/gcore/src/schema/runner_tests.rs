@@ -119,7 +119,11 @@ fn code_index_write_fence_refuses_an_existing_owner_with_the_wrong_shape() -> an
     SchemaRunner::new(&mut client, "public")?.apply()?;
     let migration = MIGRATIONS
         .iter()
-        .find(|migration| migration.filename.ends_with("_scoped_code_index_write_fence.sql"))
+        .find(|migration| {
+            migration
+                .filename
+                .ends_with("_scoped_code_index_write_fence.sql")
+        })
         .expect("embedded code-index fence migration");
     let remove_function = "DROP FUNCTION public.gobby_admit_code_index_write(text, bigint)";
 
