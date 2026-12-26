@@ -312,6 +312,8 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Activation condition for #27403.** Before either native message read tool serves requests, refuse calls without a verified caller. For API-key and browser callers, permit reads only for sessions on machines their authenticated user owns. Cover allowed and refused reads for both tools in the activation tests, including a request with no verified caller. The native tools stay dormant until those checks are in place.
 
+**Activation condition for #27438.** Before native terminal writes serve requests, verify a complete workerless native write on the final #27063 Owner fixture. Keep the default Proxy route until that test passes.
+
 **Rationale:** #24173 criterion 8, tasks-family and agents-family all claim the mailbox, and the cron plan's 2026-10-24 ruling assumed #22340 was still parked. One owner per table API follows crates/AGENTS.md.
 
 **Resolved by:** none recorded
