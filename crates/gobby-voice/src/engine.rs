@@ -10,6 +10,7 @@ use crate::crane::{CraneEngine, CraneSettings};
 use crate::stt::artifact::PinnedArtifact;
 
 mod local;
+mod model_cache;
 mod model_pins;
 #[cfg(all(test, unix))]
 mod model_tests;
@@ -19,6 +20,15 @@ mod runtime;
 
 pub use runtime::SpeechRuntime;
 pub(crate) use runtime::{SpeechSettings, SpeechStatus};
+
+/// Return the exact length and digest of a native speech model artifact.
+#[cfg(feature = "local-tts")]
+pub fn local_model_asset(filename: &str) -> Option<(usize, &'static str)> {
+    let (pin, size) = model_pins::MODEL_PINS
+        .iter()
+        .find(|(pin, _)| pin.filename == filename)?;
+    Some((usize::try_from(*size).ok()?, pin.sha256))
+}
 
 /// Mono signed 16-bit little-endian PCM and the sample rate it plays at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,9 +51,15 @@ pub enum EngineError {
     /// The configured speech provider is unknown.
     #[error("unknown speech provider")]
     UnknownProvider,
-    /// The managed executable or its model weights are unavailable.
+    /// The managed executable is unavailable.
     #[error("Local speech engine is not provisioned")]
     LocalUnprovisioned,
+    /// The selected local engine can download its missing artifacts on demand.
+    #[error("local speech model is not cached")]
+    LocalModelPending,
+    /// Local speech artifacts could not be acquired or safely opened.
+    #[error("local speech model is unavailable")]
+    LocalModelUnavailable,
     /// The reference audio is not a readable, nonempty, complete WAV, or the reference text is empty.
     #[error("speech engine reference is invalid")]
     InvalidReference,
@@ -57,6 +73,11 @@ pub enum EngineError {
 
 /// A text-to-speech engine.
 pub trait SpeechEngine: Send + Sync {
+    /// Whether an on-demand engine has completed startup since its last warmup.
+    fn started_on_demand(&self) -> bool {
+        false
+    }
+
     /// Checks the engine's inputs and readiness without synthesizing.
     fn ready(&self) -> BoxFut<'_, Result<(), EngineError>>;
     /// Synthesizes `text` as a stream of PCM chunks.
@@ -127,7 +148,7 @@ impl LocalSpeechPaths {
         select_speech_engine(provider, crane)
     }
 
-    /// Checks whether both managed local inputs are present without starting a child.
+    /// Checks whether the managed executable is installed and executable.
     pub fn provisioned(&self) -> bool {
         let Ok(executable) = self.executable.metadata() else {
             return false;
@@ -140,10 +161,6 @@ impl LocalSpeechPaths {
             }
         }
         executable.is_file()
-            && self
-                .pins
-                .first()
-                .is_some_and(|(pin, _)| self.model_dir.join(pin.filename).is_file())
     }
 }
 

@@ -73,6 +73,7 @@ impl SpeechSettings {
 
 #[derive(Clone)]
 pub(crate) enum SpeechStatus {
+    Downloadable,
     Refused(String),
     Warming,
     Ready,
@@ -110,6 +111,8 @@ impl RetryDelay {
 pub struct SpeechRuntime {
     paths: LocalSpeechPaths,
     current: RwLock<Option<Selected>>,
+    #[cfg(test)]
+    pub(super) completed_warmups: std::sync::atomic::AtomicUsize,
 }
 
 impl SpeechRuntime {
@@ -118,6 +121,8 @@ impl SpeechRuntime {
         Self {
             paths,
             current: RwLock::default(),
+            #[cfg(test)]
+            completed_warmups: Default::default(),
         }
     }
 
@@ -136,6 +141,14 @@ impl SpeechRuntime {
         let selected = current
             .as_ref()
             .filter(|active| &active.settings == settings)?;
+        if matches!(selected.status, SpeechStatus::Downloadable)
+            && selected
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.started_on_demand())
+        {
+            return Some(SpeechStatus::Ready);
+        }
         Some(selected.status.clone())
     }
 
@@ -149,13 +162,18 @@ impl SpeechRuntime {
         loop {
             let epoch = config.borrow_and_update().clone();
             let settings = SpeechSettings::from_epoch(&epoch);
-            let selected = self.select(settings.clone());
-            let engine = selected.engine.clone();
-            let mut retry = matches!(
-                &selected.status,
-                SpeechStatus::Refused(reason) if reason == &EngineError::LocalUnprovisioned.to_string()
-            );
-            self.replace(Some(selected)).await;
+            let (engine, mut retry) = if let Some(engine) = self.engine(&epoch) {
+                (Some(engine), false)
+            } else {
+                let selected = self.select(settings.clone());
+                let engine = selected.engine.clone();
+                let retry = matches!(
+                    &selected.status,
+                    SpeechStatus::Refused(reason) if reason == &EngineError::LocalUnprovisioned.to_string()
+                );
+                self.replace(Some(selected)).await;
+                (engine, retry)
+            };
             if let Some(engine) = engine {
                 let ready = tokio::select! {
                     biased;
@@ -175,6 +193,7 @@ impl SpeechRuntime {
                 {
                     selected.status = match ready {
                         Ok(()) => SpeechStatus::Ready,
+                        Err(EngineError::LocalModelPending) => SpeechStatus::Downloadable,
                         Err(EngineError::InvalidReference)
                             if selected.settings.provider == "crane" =>
                         {
@@ -185,6 +204,9 @@ impl SpeechRuntime {
                         Err(error) => SpeechStatus::Failed(error.to_string()),
                     };
                 }
+                #[cfg(test)]
+                self.completed_warmups
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if retry {
                 tokio::select! {

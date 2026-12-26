@@ -120,13 +120,18 @@ pub(crate) async fn status(
             );
             if let Some(status) = speech.status(&settings) {
                 match status {
-                    SpeechStatus::Ready => {
+                    SpeechStatus::Ready | SpeechStatus::Downloadable => {
                         body["tts_available"] = json!(true);
                         body["tts_reason"] = json!("");
                         if settings.provider == "local" {
                             body["tts_capabilities"] = speech_capabilities(true);
                         }
-                        body["tts_warmup_status"] = json!("ready");
+                        body["tts_warmup_status"] =
+                            json!(if matches!(status, SpeechStatus::Ready) {
+                                "ready"
+                            } else {
+                                "idle"
+                            });
                         let stt_ready =
                             body["stt_enabled"] == false || body["stt_warmup_status"] == "ready";
                         body["voice_ready"] = json!(stt_ready);

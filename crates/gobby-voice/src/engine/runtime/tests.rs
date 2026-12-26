@@ -82,19 +82,6 @@ async fn wait_for_status(
     .await
 }
 
-async fn wait_for_replacement(
-    runtime: &SpeechRuntime,
-    epoch: &ConfigEpoch,
-    former: &Arc<dyn SpeechEngine>,
-) {
-    while runtime
-        .engine(epoch)
-        .is_none_or(|engine| Arc::ptr_eq(&engine, former))
-    {
-        sleep(Duration::from_secs(1)).await;
-    }
-}
-
 async fn assert_retry(
     fixture: Fixture,
     initial: impl Fn(Option<SpeechStatus>) -> bool,
@@ -150,11 +137,11 @@ async fn warmup_retries_after_a_failed_first_start() {
 #[tokio::test]
 async fn warmup_retries_after_late_local_provisioning() {
     let fixture = Fixture::new();
-    fixture.install_ready_child().await;
+    fixture.provision_weights();
     assert_retry(
         fixture,
         |status| matches!(status, Some(SpeechStatus::Refused(reason)) if reason == EngineError::LocalUnprovisioned.to_string()),
-        async |fixture| fixture.provision_weights(),
+        async |fixture| fixture.install_ready_child().await,
     )
     .await;
 }
@@ -185,19 +172,26 @@ async fn warmup_doubles_the_second_failure_delay() {
     wait_for_status(&runtime, &settings, |status| {
         matches!(status, Some(SpeechStatus::Failed(_)))
             && runtime
-                .engine(&fixture.epoch)
-                .is_some_and(|engine| !Arc::ptr_eq(&engine, &first))
+                .completed_warmups
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 2
     })
     .await
     .expect("the first retry must fail");
     let second = runtime.engine(&fixture.epoch).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
     fixture.install_ready_child().await;
 
     pause();
-    let premature_retry = timeout(
-        Duration::from_secs(100),
-        wait_for_replacement(&runtime, &fixture.epoch, &second),
-    )
+    let premature_retry = timeout(Duration::from_secs(100), async {
+        while runtime
+            .completed_warmups
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 2
+        {
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
     .await;
     assert!(
         premature_retry.is_err(),
@@ -252,6 +246,7 @@ async fn warmup_backoff_caps_resets_and_retries_on_a_new_epoch() {
     assert_eq!(delays.after_failure().as_secs(), 60);
 
     let mut fixture = Fixture::new();
+    super::super::model_tests::private_folder(&fixture.paths.model_dir);
     fixture.install_ready_child().await;
     let settings = SpeechSettings::from_epoch(&fixture.epoch);
     let runtime = Arc::new(SpeechRuntime::new(fixture.paths.clone()));
@@ -262,10 +257,10 @@ async fn warmup_backoff_caps_resets_and_retries_on_a_new_epoch() {
         async move { runtime.run(updates, shutdown).await }
     });
     wait_for_status(&runtime, &settings, |status| {
-        matches!(status, Some(SpeechStatus::Refused(_)))
+        matches!(status, Some(SpeechStatus::Downloadable))
     })
     .await
-    .expect("the first selection must refuse missing local assets");
+    .expect("the initial warmup must wait for missing local assets");
 
     fixture.provision_weights();
     fixture.epoch.revision += 1;

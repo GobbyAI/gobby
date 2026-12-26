@@ -7,8 +7,8 @@ use futures_util::StreamExt;
 use gobby_voice_wire::{Command, Event, FailureClass, MAX_FRAME_BYTES, read_command};
 use tokio::time::{advance, pause, resume, sleep, timeout};
 
-use super::model_tests::{fixture_paths, write_fixture_models};
-use super::{CraneSettings, LocalSpeechPaths, SpeechEngine};
+use super::model_tests::{fixture_paths, private_folder, write_fixture_models};
+use super::{CraneSettings, EngineError, LocalSpeechPaths, SpeechEngine};
 
 #[path = "../../tests/support/reply_child.rs"]
 mod reply_child;
@@ -29,7 +29,7 @@ impl FakeEngine {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let models = self.dir.path().join("models");
-        std::fs::create_dir(&models).unwrap();
+        private_folder(&models);
         if weights {
             write_fixture_models(&models);
         }
@@ -57,20 +57,14 @@ fn selected_local_speech_refuses_missing_executable() {
 }
 
 #[tokio::test]
-async fn selected_local_speech_warmup_refuses_missing_weights() {
+async fn selected_local_speech_warmup_waits_for_missing_weights() {
     let fake = FakeEngine::new("exit 1\n");
     let paths = fake.speech_paths(true, false);
-    let error = match paths.select("local", selection_settings()) {
-        Ok(engine) => timeout(TEST_BOUND, engine.ready())
-            .await
-            .expect("a cache-only readiness check completes")
-            .err(),
-        Err(error) => Some(error),
-    };
-    assert_eq!(
-        error.map(|error| error.to_string()).as_deref(),
-        LOCAL_UNPROVISIONED
-    );
+    let engine = paths.select("local", selection_settings()).unwrap();
+    let ready = timeout(TEST_BOUND, engine.ready())
+        .await
+        .expect("a cache-only readiness check completes");
+    assert!(matches!(ready, Err(EngineError::LocalModelPending)));
     assert!(!fake.dir.path().join("starts").exists());
 }
 

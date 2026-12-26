@@ -38,7 +38,7 @@ pub(super) fn fixture_paths(executable: PathBuf, model_dir: PathBuf) -> LocalSpe
     LocalSpeechPaths::from_pins(executable, model_dir, PINS)
 }
 
-fn private_folder(path: &Path) {
+pub(super) fn private_folder(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
@@ -98,6 +98,31 @@ pub(super) struct DownloadRequest {
 pub(super) enum DownloadSource {
     Stream(mpsc::UnboundedSender<DownloadRequest>),
     Loopback(reqwest::Url),
+}
+
+impl DownloadSource {
+    pub(super) async fn body(
+        &self,
+        clients: &crate::stt::artifact_client::ArtifactClients,
+        pin: &PinnedArtifact,
+    ) -> io::Result<Body> {
+        match self {
+            Self::Stream(requests) => {
+                let (response, body) = oneshot::channel();
+                requests
+                    .send(DownloadRequest {
+                        filename: pin.filename,
+                        response,
+                    })
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                body.await.map_err(|_| io::ErrorKind::BrokenPipe.into())
+            }
+            Self::Loopback(origin) => Ok(crate::stt::artifact_resolver::body_chunks(
+                clients.fetch_loopback_speech(origin, pin).await?,
+            )
+            .boxed()),
+        }
+    }
 }
 
 struct Fixture {
@@ -385,12 +410,20 @@ async fn warmup_retries_preserve_the_first_synthesis_and_its_fetch() {
     let speech = engine.synthesize("first").await.unwrap();
     let first = fixture.request().await;
 
-    for delay in [61, 121] {
+    for (retry, delay) in [61, 121].into_iter().enumerate() {
         pause();
         advance(Duration::from_secs(delay)).await;
         resume();
         assert!(!matches!(
-            settled_warmup(&running).await,
+            running
+                .wait_status(|_| {
+                    running
+                        .runtime
+                        .completed_warmups
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        == retry + 2
+                })
+                .await,
             SpeechStatus::Ready
         ));
         assert!(
@@ -593,6 +626,72 @@ async fn probe_damaged_cache(fixture: &mut Fixture) -> (bool, bool) {
     );
     assert!(!fixture.spawned(), "bad cache is never opened by a child");
     (matches!(ready, Ok(Err(_))), synthesis_refused)
+}
+
+#[tokio::test]
+async fn existing_cache_accepts_owner_writable_model_files() {
+    let fixture = fixture().await;
+    write_fixture_models(&fixture.paths.model_dir);
+    let path = fixture.paths.model_dir.join(FIRST_MISSING);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let engine = fixture.engine();
+    let ready = timeout(BOUND, engine.ready()).await.unwrap();
+    engine.unload().await;
+    assert!(ready.is_ok(), "0644 is valid inside the private cache");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+}
+
+#[tokio::test]
+async fn existing_cache_refuses_group_or_world_writable_model_files() {
+    for mode in [0o620, 0o602, 0o664, 0o646] {
+        let mut fixture = fixture().await;
+        write_fixture_models(&fixture.paths.model_dir);
+        let path = fixture.paths.model_dir.join(FIRST_MISSING);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(probe_damaged_cache(&mut fixture).await, (true, true));
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn existing_cache_refuses_model_files_with_write_acl() {
+    let mut fixture = fixture().await;
+    write_fixture_models(&fixture.paths.model_dir);
+    let path = fixture.paths.model_dir.join(FIRST_MISSING);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone allow write"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "add synthetic write ACL");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+    assert_eq!(probe_damaged_cache(&mut fixture).await, (true, true));
+}
+
+#[tokio::test]
+async fn existing_cache_refuses_hard_linked_model_files() {
+    let mut fixture = fixture().await;
+    write_fixture_models(&fixture.paths.model_dir);
+    let path = fixture.paths.model_dir.join(FIRST_MISSING);
+    let link = fixture.dir.path().join("linked-model");
+    std::fs::hard_link(&path, &link).unwrap();
+    assert_eq!(probe_damaged_cache(&mut fixture).await, (true, true));
+    assert_eq!(std::fs::read(path).unwrap(), BYTES);
+    assert_eq!(std::fs::read(link).unwrap(), BYTES);
+}
+
+#[tokio::test]
+async fn existing_cache_refuses_nonprivate_model_folders() {
+    for name in ["", "speech_tokenizer"] {
+        let mut fixture = fixture().await;
+        write_fixture_models(&fixture.paths.model_dir);
+        let path = fixture.paths.model_dir.join(name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe_damaged_cache(&mut fixture).await, (true, true));
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    }
 }
 
 #[tokio::test]

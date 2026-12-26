@@ -1,8 +1,8 @@
-//! Cache-first resolution of pinned Whisper artifacts.
+//! Cache-first resolution of pinned voice artifacts.
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,13 +13,74 @@ use futures_util::{Stream, StreamExt as _, pin_mut, stream};
 use gobby_core::files_home::FilesHomeError;
 use gobby_core::files_home::held_folder::HeldFolder;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::artifact::{
     ArtifactRequest, PinnedArtifact, hold_artifact_cache, lookup, open_cache_artifact,
+    open_owned_cache_artifact,
 };
-use super::artifact_client::ArtifactClients;
+use super::artifact_client::{ArtifactBody, ArtifactClients};
+
+const FETCH_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(crate) enum FetchState<T> {
+    #[default]
+    Idle,
+    Running(AbortOnDropHandle<(Instant, io::Result<T>)>),
+    FailedUntil(Instant),
+}
+
+impl<T: Send + 'static> FetchState<T> {
+    pub(crate) async fn get_or_fetch(
+        &mut self,
+        fetch: impl Future<Output = io::Result<T>> + Send + 'static,
+    ) -> io::Result<T> {
+        if matches!(self, Self::FailedUntil(retry) if Instant::now() < *retry) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        if matches!(self, Self::Running(worker) if worker.is_finished()) {
+            let result = self.finish().await;
+            if !matches!(self, Self::FailedUntil(retry) if Instant::now() >= *retry) {
+                return result;
+            }
+        }
+        if !matches!(self, Self::Running(_)) {
+            let worker = tokio::spawn(async move {
+                let result = fetch.await;
+                (Instant::now(), result)
+            });
+            *self = Self::Running(AbortOnDropHandle::new(worker));
+        }
+        self.finish().await
+    }
+
+    pub(crate) async fn cancel(&mut self) {
+        if let Self::Running(mut worker) = std::mem::take(self) {
+            worker.abort();
+            let _ = (&mut worker).await;
+        }
+    }
+
+    async fn finish(&mut self) -> io::Result<T> {
+        let Self::Running(worker) = self else {
+            unreachable!("fetch worker was installed")
+        };
+        // Await by reference so a requester deadline leaves the worker in the slot.
+        let (finished, result) = worker
+            .await
+            .unwrap_or_else(|error| (Instant::now(), Err(io::Error::other(error))));
+        *self = if result.is_ok() {
+            Self::Idle
+        } else {
+            Self::FailedUntil(finished + FETCH_RETRY_DELAY)
+        };
+        result
+    }
+}
 
 /// Bounds for a first-load download of a single pinned artifact.
 /// Defaults to 4 GiB and 15 minutes per artifact.
@@ -99,10 +160,13 @@ pub(super) async fn fetch_chunks(
     clients: &ArtifactClients,
     request: ArtifactRequest<'_>,
 ) -> io::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
-    let body = clients.fetch(request).await?;
-    Ok(stream::try_unfold(body, |mut body| async move {
+    Ok(body_chunks(clients.fetch(request).await?))
+}
+
+pub(crate) fn body_chunks(body: ArtifactBody) -> impl Stream<Item = io::Result<Bytes>> {
+    stream::try_unfold(body, |mut body| async move {
         Ok(body.chunk().await?.map(|chunk| (chunk, body)))
-    }))
+    })
 }
 
 pub(super) async fn cached_whisper(
@@ -122,8 +186,8 @@ pub(super) async fn cached_whisper(
             ))
         })
         .await??;
-        let model_file = verify_file(model_file, model, limits.max_bytes, deadline).await?;
-        let vad_file = verify_file(vad_file, vad, limits.max_bytes, deadline).await?;
+        let model_file = verify_file(model_file, model, limits.max_bytes, None, deadline).await?;
+        let vad_file = verify_file(vad_file, vad, limits.max_bytes, None, deadline).await?;
         Ok::<_, io::Error>((model_file, vad_file))
     })
     .await
@@ -145,28 +209,72 @@ async fn resolve_artifact<S: Stream<Item = io::Result<Bytes>>>(
     limits: DownloadLimits,
     fetch: impl AsyncFnOnce() -> io::Result<S>,
 ) -> io::Result<File> {
+    resolve(&cache, artifact.filename, artifact, limits, None, fetch).await
+}
+
+pub(crate) async fn resolve_sized_artifact<S: Stream<Item = io::Result<Bytes>>>(
+    cache: &HeldFolder,
+    leaf: &str,
+    artifact: &PinnedArtifact,
+    size: u64,
+    fetch: impl AsyncFnOnce() -> io::Result<S>,
+) -> io::Result<File> {
+    let limits = DownloadLimits {
+        max_bytes: size,
+        ..DownloadLimits::default()
+    };
+    resolve(cache, leaf, artifact, limits, Some(size), fetch).await
+}
+
+pub(crate) async fn verify_sized_artifact(
+    file: File,
+    artifact: &PinnedArtifact,
+    size: u64,
+) -> io::Result<File> {
+    let deadline = artifact_deadline(DownloadLimits::default())?;
+    timeout_at(
+        deadline,
+        verify_file(file, artifact, size, Some(size), deadline),
+    )
+    .await
+    .map_err(|_| ErrorKind::TimedOut)?
+}
+
+async fn resolve<S: Stream<Item = io::Result<Bytes>>>(
+    cache: &HeldFolder,
+    leaf: &str,
+    artifact: &PinnedArtifact,
+    limits: DownloadLimits,
+    size: Option<u64>,
+    fetch: impl AsyncFnOnce() -> io::Result<S>,
+) -> io::Result<File> {
     let deadline = artifact_deadline(limits)?;
+    let open = if size.is_some() {
+        open_owned_cache_artifact
+    } else {
+        open_cache_artifact
+    };
     timeout_at(deadline, async {
-        match open_cache_artifact(&cache, artifact.filename) {
-            Ok(file) => return verify_file(file, artifact, limits.max_bytes, deadline).await,
+        match open(cache, leaf) {
+            Ok(file) => return verify_file(file, artifact, limits.max_bytes, size, deadline).await,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
 
         let chunks = fetch().await?;
-        let (staged, file) = StagedArtifact::create(&cache)?;
+        let (staged, file) = StagedArtifact::create(cache)?;
         write_chunks(file, chunks, limits.max_bytes).await?;
-        let file = open_cache_artifact(&cache, &staged.name)?;
-        let verified = verify_file(file, artifact, limits.max_bytes, deadline).await?;
+        let file = open(cache, &staged.name)?;
+        let verified = verify_file(file, artifact, limits.max_bytes, size, deadline).await?;
         if Instant::now() >= deadline {
             return Err(ErrorKind::TimedOut.into());
         }
 
-        match staged.publish(artifact.filename) {
+        match staged.publish(leaf) {
             Ok(()) => Ok(verified),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let winner = open_cache_artifact(&cache, artifact.filename)?;
-                verify_file(winner, artifact, limits.max_bytes, deadline).await
+                let winner = open(cache, leaf)?;
+                verify_file(winner, artifact, limits.max_bytes, size, deadline).await
             }
             Err(error) => Err(error),
         }
@@ -192,34 +300,59 @@ async fn write_chunks(
 }
 
 async fn verify_file(
-    file: File,
+    mut file: File,
     artifact: &PinnedArtifact,
     mut remaining: u64,
+    size: Option<u64>,
     deadline: Instant,
 ) -> io::Result<File> {
-    let mut file = tokio::fs::File::from_std(file);
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).await?;
-        if count == 0 {
-            break;
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let expected_digest = artifact.sha256;
+    tokio::task::spawn_blocking(move || {
+        if let Some(size) = size {
+            let metadata = file.metadata()?;
+            if metadata.len() != size {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "artifact size mismatch",
+                ));
+            }
         }
-        consume_budget(&mut remaining, count)?;
-        digest.update(&buffer[..count]);
-    }
-    if format!("{:x}", digest.finalize()) != artifact.sha256 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "Whisper artifact digest mismatch",
-        ));
-    }
-    file.rewind().await?;
-    let file = file.into_std().await;
-    if Instant::now() >= deadline {
-        return Err(ErrorKind::TimedOut.into());
-    }
-    Ok(file)
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            consume_budget(&mut remaining, count)?;
+            digest.update(&buffer[..count]);
+        }
+        if size.is_some() && remaining != 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "artifact size mismatch",
+            ));
+        }
+        if format!("{:x}", digest.finalize()) != expected_digest {
+            let message = if size.is_some() {
+                "artifact digest mismatch"
+            } else {
+                "Whisper artifact digest mismatch"
+            };
+            return Err(io::Error::new(ErrorKind::InvalidData, message));
+        }
+        file.rewind()?;
+        if Instant::now() >= deadline {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        Ok(file)
+    })
+    .await?
 }
 
 fn consume_budget(remaining: &mut u64, count: usize) -> io::Result<()> {
