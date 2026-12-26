@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -437,4 +437,65 @@ async fn runtime_holds_the_successor_until_the_old_partial_write_settles() -> Re
         ]
     );
     Ok(())
+}
+
+#[derive(Default)]
+struct BlockedRefusal {
+    waiting: Notify,
+}
+
+impl WsSender for BlockedRefusal {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        let refused = match frame {
+            WsFrame::Text(text) => {
+                let frame: Value = serde_json::from_str(&text).expect("chat frame JSON");
+                frame["type"] == "error" && frame["message"] == "Chat target is unavailable"
+            }
+            _ => false,
+        };
+        Box::pin(async move {
+            if refused {
+                self.waiting.notify_one();
+                std::future::pending().await
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn runtime_stop_settles_while_the_storage_refusal_send_is_blocked() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let changed = pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET source = 'codex' WHERE id = $1",
+            &[&Uuid::parse_str(SESSION)?],
+        )
+        .await?;
+    assert_eq!(changed, 1);
+
+    let mut rig = Rig::new();
+    let sender = Arc::new(BlockedRefusal::default());
+    rig.connection.sender = sender.clone();
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    rig.send("chat_message", TURN).await;
+    tokio::time::timeout(WAIT, sender.waiting.notified())
+        .await
+        .context("storage refusal send did not start")?;
+
+    tokio::time::timeout(WAIT, rig.send("stop_chat", TURN))
+        .await
+        .context("stop did not settle while the storage refusal send was blocked")?;
+    assert!(!rig.runtime.active_target_matches(&target()));
+    assert_empty_history(&pool).await
 }
