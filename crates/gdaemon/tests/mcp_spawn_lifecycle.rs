@@ -1039,19 +1039,29 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
 #[test]
 fn same_lease_cancelled_prepare_retires_after_preparation_finishes() -> Result<()> {
     let prepare = Arc::new(Pause::default());
-    fixture(
-        FakeIo {
-            prepare_pause: Some(Arc::clone(&prepare)),
-            ..FakeIo::default()
-        },
-        async |pool, registry, io| {
+    fixture_with_binding(
+        FakeIo::default(),
+        async |pool, registry, _, binding, _| {
+            let io = Arc::new(FakeIo::default());
+            let host = SpawnHost::new(
+                Arc::clone(pool),
+                MACHINE.parse()?,
+                Arc::new(PausedPreparation {
+                    effects: Arc::clone(&io),
+                    pause: Arc::clone(&prepare),
+                }),
+                Duration::from_millis(10),
+            )?;
+            binding.send_replace(Some(Arc::new(host)));
             let mut args = spawn_arguments();
             args["cleanup_isolation_on_failure"] = json!(true);
             let run = read_id(&call(registry, PARENT, args).await?, "run_id");
             notified(&prepare.entered).await?;
             end_prepared_run(pool, run).await?;
-            let answer = call(registry, PARENT, spawn_arguments()).await?;
-            wait_for_status(pool, read_id(&answer, "run_id"), "running").await?;
+            let mut control = spawn_arguments();
+            control["machine"] = json!(NODE);
+            let answer = call(registry, PARENT, control).await?;
+            assert_eq!(answer["status"], "pending");
             assert_eq!(native_phase(pool, run).await?.as_deref(), Some("prepare"));
             assert!(io.compensated_run.lock().unwrap().is_none());
             assert!(io.stopped_terminal.lock().unwrap().is_none());
@@ -1062,7 +1072,8 @@ fn same_lease_cancelled_prepare_retires_after_preparation_finishes() -> Result<(
                 .context("same lease did not retire the cancelled preparation")?;
             assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
             assert!(io.stopped_terminal.lock().unwrap().is_none());
-            assert_eq!(io.hub.load(Ordering::SeqCst), 1);
+            assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+            assert_eq!(io.node.load(Ordering::SeqCst), 1);
             Ok(())
         },
     )

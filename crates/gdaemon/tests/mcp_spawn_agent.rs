@@ -60,8 +60,6 @@ struct FakeIo {
     dead_scan_run: Mutex<Option<Uuid>>,
     absence_checks: AtomicUsize,
     launch_pause: Option<Arc<Pause>>,
-    prepare_pause: Option<Arc<Pause>>,
-    prepare_count: AtomicUsize,
     health_pause: Option<Arc<Pause>>,
     inserted_user_content_in_argv: AtomicBool,
     launch_budget: Mutex<Option<Duration>>,
@@ -80,27 +78,6 @@ struct FakeIo {
 }
 
 impl SpawnIo for FakeIo {
-    fn prepare_hub<'a>(
-        &'a self,
-        _: &'a gobby_daemon::node_commands::SpawnPayload,
-        cwd: &'a str,
-    ) -> BoxFut<'a, Option<gobby_daemon::agent_spawn::LaunchPlan>> {
-        Box::pin(async move {
-            if self.prepare_count.fetch_add(1, Ordering::SeqCst) == 0
-                && let Some(pause) = &self.prepare_pause
-            {
-                pause.entered.notify_one();
-                pause.release.notified().await;
-                pause.returned.notify_one();
-            }
-            Some(gobby_daemon::agent_spawn::LaunchPlan {
-                argv: Vec::new(),
-                env: Default::default(),
-                cwd: cwd.to_owned(),
-            })
-        })
-    }
-
     fn node_connected(&self, machine: Uuid) -> bool {
         machine.to_string() == NODE && !self.node_offline
     }
@@ -260,6 +237,58 @@ impl SpawnIo for FakeIo {
                 TerminalHealth::Live
             }
         })
+    }
+}
+
+struct PausedPreparation {
+    effects: Arc<FakeIo>,
+    pause: Arc<Pause>,
+}
+
+impl SpawnIo for PausedPreparation {
+    fn prepare_hub<'a>(
+        &'a self,
+        _: &'a gobby_daemon::node_commands::SpawnPayload,
+        _: &'a str,
+    ) -> BoxFut<'a, Option<gobby_daemon::agent_spawn::LaunchPlan>> {
+        Box::pin(async move {
+            self.pause.entered.notify_one();
+            self.pause.release.notified().await;
+            self.pause.returned.notify_one();
+            None
+        })
+    }
+
+    fn node_connected(&self, machine: Uuid) -> bool {
+        self.effects.node_connected(machine)
+    }
+
+    fn launch<'a>(
+        &'a self,
+        launch: AdmittedLaunch<'a>,
+        deadline: Instant,
+    ) -> BoxFut<'a, LaunchReceipt> {
+        self.effects.launch(launch, deadline)
+    }
+
+    fn health(&self, run: Uuid, terminal: Uuid) -> BoxFut<'_, TerminalHealth> {
+        self.effects.health(run, terminal)
+    }
+
+    fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
+        self.effects.compensate(run, clean_isolation)
+    }
+
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
+        self.effects.stop_unsettled_launch(run, terminal)
+    }
+
+    fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
+        self.effects.credential_authority_roots()
+    }
+
+    fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
+        self.effects.sandbox_settings()
     }
 }
 
