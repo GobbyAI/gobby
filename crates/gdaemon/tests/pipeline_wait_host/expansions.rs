@@ -161,6 +161,51 @@ fn expansion_cleanup_publishes_once_and_leaves_other_runs_alone() {
 }
 
 #[test]
+fn expansion_startup_retains_a_prepare_with_no_registered_checkout() {
+    let fixture = fixture();
+    let prepared = run(&fixture, "running", 60, false);
+    let unprepared = run(&fixture, "running", 60, false);
+    let path = ".gobby/plans/task-1-synthetic.md";
+    let checkpoint = json!({
+        "compile_prepare": {
+            "registry_id": Uuid::new_v4(),
+            "plan_path": path,
+            "original_hash": "a".repeat(64),
+            "candidate": "# Synthetic plan\n",
+            "compiled_spec": {},
+            "compile_validation": {},
+            "expansion_qa": {},
+            "checkout": {"kind": "primary", "root_digest": "b".repeat(64)}
+        }
+    });
+    fixture.query(
+        "UPDATE expansion_runs
+         SET input_source = 'plan', plan_file = $2, checkpoints_json = $3
+         WHERE id = $1",
+        &[&prepared, &path, &checkpoint],
+    );
+    let pool = pool(&fixture);
+    let reads = CompletionReads::native(Arc::clone(&pool));
+    let cleanup = ExpansionCleanup::new(pool, Arc::new(CompletionWaiter::default()));
+
+    fixture
+        .run(cleanup.run())
+        .expect("startup cleanup succeeds");
+
+    assert_eq!(row(&fixture, unprepared).0, "failed");
+    assert_eq!(row(&fixture, prepared).0, "running");
+    assert_eq!(
+        fixture.run(reads.read(prepared)),
+        Ok(DurableCompletion::Pending)
+    );
+    let rows = fixture.query(
+        "SELECT checkpoints_json FROM expansion_runs WHERE id = $1",
+        &[&prepared],
+    );
+    assert_eq!(rows[0].get::<_, Value>(0), checkpoint);
+}
+
+#[test]
 fn expansion_cleanup_refuses_superseded_revoked_and_failed_commits() {
     let fixture = fixture();
     let stale = run(&fixture, "running", 60, true);
