@@ -5,6 +5,7 @@ use gobby_agents::apply_definition::{
     ActivationTask, ApplyDefinitionError, ApplyDefinitionInput, apply_agent_definition,
 };
 use gobby_agents::apply_persona::{ApplyPersonaError, ApplyPersonaInput, apply_persona};
+use gobby_core::family::Extensions;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::session_variables::SessionVariableError;
@@ -25,6 +26,7 @@ pub(crate) mod attachment_wakes;
 mod attachments;
 pub mod coordination_wait;
 pub(crate) mod daemon_notices;
+mod wait;
 
 pub use assignment::install_assignment_notifier;
 
@@ -37,8 +39,10 @@ pub(crate) fn family(
     pool: Arc<Pool>,
     broker: Option<BroadcastBroker>,
     workspaces: Option<Arc<WorkspaceRead>>,
+    services: &Extensions,
     #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
 ) -> Box<dyn ToolFamily> {
+    let wait_terminals = wait::TerminalRuntime::new(&pool, services);
     let wakes = Arc::new(attachment_wakes::WorkerWake {
         pool: Arc::clone(&pool),
         #[cfg(unix)]
@@ -51,6 +55,7 @@ pub(crate) fn family(
         wakes,
         broker,
         workspaces,
+        wait_terminals,
     })
 }
 
@@ -61,6 +66,7 @@ struct AgentTools {
     /// Announces the pane labels a definition change clears; served only when both
     /// workspace routes are native.
     workspaces: Option<Arc<WorkspaceRead>>,
+    wait_terminals: wait::TerminalRuntime,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +129,8 @@ impl ToolFamily for AgentTools {
                     self.broker.clone(),
                 ),
                 attachments::get_tool(Arc::clone(&self.pool)),
+                wait::agent_tool(Arc::clone(&self.pool)),
+                wait::output_tool(Arc::clone(&self.pool), self.wait_terminals.clone()),
             ],
         )
     }

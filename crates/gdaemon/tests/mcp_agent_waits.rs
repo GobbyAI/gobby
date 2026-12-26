@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use crate::fixture_database::migrated_database;
 
+#[path = "mcp_agent_waits/corpus.rs"]
+mod corpus;
+
 const PROJECT: &str = "71000000-0000-4000-8000-000000000001";
 const AWAY: &str = "71000000-0000-4000-8000-000000000002";
 const SESSION: &str = "72000000-0000-4000-8000-000000000001";
@@ -106,12 +109,22 @@ async fn call_as(
     args: Value,
     caller: Option<ToolCaller>,
 ) -> Value {
+    call_in(registry, Some(SESSION), tool, args, caller).await
+}
+
+async fn call_in(
+    registry: &ToolRegistry,
+    dispatch: Option<&str>,
+    tool: &str,
+    args: Value,
+    caller: Option<ToolCaller>,
+) -> Value {
     registry
         .call(
             "gobby-agents",
             tool,
             ToolContext {
-                session_id: Some(SESSION.to_owned()),
+                session_id: dispatch.map(str::to_owned),
                 project_id: Some(PROJECT.to_owned()),
                 caller,
                 ..ToolContext::default()
@@ -156,6 +169,90 @@ fn wait_for_agent_returns_results_or_subscribes_once() -> anyhow::Result<()> {
             subscriptions(&pool).await,
             [(ACTIVE.to_owned(), SESSION.to_owned())]
         );
+    })
+}
+
+#[test]
+fn wait_for_agent_reads_a_completion_that_holds_the_run_row() -> anyhow::Result<()> {
+    fixture(async |pool, registry, _| {
+        let response = settle_during_wait(&pool, &registry, Some("done"), None).await;
+        assert_eq!(response["completed"], true, "{response}");
+        assert_eq!(response["result"], "done");
+        assert_eq!(response["notification_registered"], false);
+        assert!(subscriptions(&pool).await.is_empty());
+    })
+}
+
+async fn settle_during_wait(
+    pool: &Pool,
+    registry: &ToolRegistry,
+    result: Option<&str>,
+    completed_at: Option<&str>,
+) -> Value {
+    let mut producer = pool.get().await.expect("producer connection");
+    let transaction = producer.transaction().await.expect("producer transaction");
+    transaction
+        .execute(
+            "UPDATE agent_runs SET status = 'success', result = $2::text,
+             completed_at = COALESCE($3::text::timestamptz, now()) WHERE id = $1::text::uuid",
+            &[&ACTIVE, &result, &completed_at],
+        )
+        .await
+        .expect("settle the locked run");
+    let waiter = call(registry, "wait_for_agent", json!({"run_id": ACTIVE}));
+    let commit_when_waiting = async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let blocked: bool = transaction
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await
+                    .expect("check producer lock witness")
+                    .get(0);
+                if blocked {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the subscription reached the producer's run lock");
+        transaction.commit().await.expect("commit the completion");
+    };
+    let (response, ()) = tokio::join!(waiter, commit_when_waiting);
+    response
+}
+
+#[test]
+fn wait_for_agent_checks_scope_at_each_restart_successor() -> anyhow::Result<()> {
+    fixture(async |pool, registry, _| {
+        let client = pool.get().await.expect("restart fixture connection");
+        for successor in [FOREIGN, FINISHED] {
+            client
+                .execute(
+                    "UPDATE agent_runs SET status = 'cancelled', terminal_reason = 'daemon_stop',
+                     resume_metadata_json = jsonb_build_object(
+                       'daemon_stop_resume_consumed_by_run_id', $1::text,
+                       'daemon_stop_resume_consumed_at', now()) WHERE id = $2::text::uuid",
+                    &[&successor, &ACTIVE],
+                )
+                .await
+                .expect("set restart successor");
+            let answer = call(&registry, "wait_for_agent", json!({"run_id": ACTIVE})).await;
+            if successor == FOREIGN {
+                assert_eq!(
+                    answer,
+                    json!({"success": false, "error": format!("Agent run {ACTIVE} not found")}),
+                );
+            } else {
+                assert_eq!(answer["run_id"], FINISHED, "{answer}");
+                assert_eq!(answer["completed"], true);
+            }
+            assert!(subscriptions(&pool).await.is_empty());
+        }
     })
 }
 

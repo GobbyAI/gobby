@@ -5269,6 +5269,12 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 Native status waits preserve Python's ability to observe the status of an owner session in another project. Registering or cancelling a wait still uses the verified caller's own session.
 
+#### Agent run and output waits (#27432)
+
+The native tools resolve exact IDs and prefixes within the verified caller's project and machine-owner scope. `wait_for_agent` applies the same scope to each restart successor. Python's recorded run lookup does not apply that scope. The native output wait also checks the terminal's project, machine, run binding, and attempt before reading the pane.
+
+The native output wait uses a bounded linear regex engine. For the recorded `wait-output-pattern-timeout` case, Python returns `{"success":false,"error":"pattern_timeout","message":"pattern execution exceeded its time budget"}`. The native matcher finds no match and the wait reaches its deadline, returning `{"success":true,"matched":false,"reason":"timeout","status":"running"}`. For `wait-output-invalid-pattern`, the native result is `{"success":false,"error":"invalid_pattern","message":"invalid or unsupported regular expression"}`. The fixed message also covers unsupported syntax such as look-around and backreferences.
+
 #### Debt not to port
 
 <!-- gport:kept debt:AG-WAIT -->

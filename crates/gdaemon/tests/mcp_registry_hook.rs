@@ -525,13 +525,18 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         "apply_persona",
         "apply_agent_definition",
         "send_attachment",
-        "get_attachment"
+        "get_attachment",
+        "wait_for_agent",
+        "wait_for_output",
     ]));
     let backends = BackendTable::compiled_default(&registry);
-    for (name, read_only) in [("send_attachment", false), ("get_attachment", true)] {
-        let tool = registry
-            .tool("gobby-agents", name)
-            .expect("attachment tool");
+    for (name, read_only) in [
+        ("send_attachment", false),
+        ("get_attachment", true),
+        ("wait_for_agent", false),
+        ("wait_for_output", true),
+    ] {
+        let tool = registry.tool("gobby-agents", name).expect("agent tool");
         assert_eq!(tool.read_only(), read_only);
         assert_eq!(backends.backend("gobby-agents", name), Backend::Proxy);
     }
