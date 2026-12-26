@@ -22,8 +22,6 @@ use crate::ws_config::LiveConfig;
 use crate::ws_turn::{TurnCompletion, TurnIdentity, TurnOutput, TurnRequest, TurnSession};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
-// Initialization and the resume/load pair each have their own request budget.
-const SWITCH_START_LIMIT: Duration = REQUEST_LIMIT.saturating_mul(3);
 
 /// Explicit launch configuration for a registered ACP provider.
 pub struct AcpProviderConfig {
@@ -300,14 +298,15 @@ impl SessionLaunch {
         let mut options = config.options(&self.cwd, sandbox);
         options.model = Some(model.unwrap_or(&self.model).to_owned());
         options.reasoning_effort = self.reasoning_effort.clone();
+        let attach_limit = options.request_timeout.saturating_mul(3);
         let mut client = AcpClient::start_with_checked_cleanup(
             options,
             config.callbacks(self.daemon_port, self.websocket_port),
         )
         .await
         .map_err(|failure| ConnectionFailure::Handshake(failure.unconfirmed))?;
-        match self.attach(&mut client, model).await {
-            Ok((reply, fresh))
+        match tokio::time::timeout(attach_limit, self.attach(&mut client, model)).await {
+            Ok(Ok((reply, fresh)))
                 if client
                     .session_id()
                     .is_some_and(|id| !id.0.trim().is_empty()) =>
@@ -643,12 +642,8 @@ impl ProviderHost for ConfiguredAcpHost {
                     .map_err(|_| UNAVAILABLE)?;
                 Ok::<_, &'static str>((running, model))
             });
-            // A timeout drops the join handle; the worker retains the slot and its child.
-            let (mut running, model) =
-                tokio::time::timeout(STOP_LIMIT + SWITCH_START_LIMIT, switch)
-                    .await
-                    .map_err(|_| UNAVAILABLE)?
-                    .map_err(|_| UNAVAILABLE)??;
+            // The worker retains the slot and its child if the caller drops the handle.
+            let (mut running, model) = switch.await.map_err(|_| UNAVAILABLE)??;
             if !self.clients.allows_turn(target, &slot) {
                 return Err(UNAVAILABLE.into());
             }

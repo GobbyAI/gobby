@@ -164,7 +164,19 @@ impl AcpClient {
                 reasoning_effort: options.reasoning_effort.clone(),
                 stopped: false,
             };
-            if let Err(error) = client.handshake(&options, &callbacks).await {
+            let handshake = if checked_cleanup {
+                tokio::time::timeout(
+                    options.request_timeout.saturating_mul(3),
+                    client.handshake(&options, &callbacks),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ClientError::Timeout("ACP initialization timed out".into()))
+                })
+            } else {
+                client.handshake(&options, &callbacks).await
+            };
+            if let Err(error) = handshake {
                 if checked_cleanup {
                     return match tokio::time::timeout(
                         CHECKED_START_CLEANUP_LIMIT,
