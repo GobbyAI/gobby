@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
@@ -412,15 +412,24 @@ impl ChannelRuntime {
     }
 
     /// Activate every enabled channel, scheduling a retry for each transient failure
-    /// (Python's `start`). `gobby_chat` rows stay inert.
+    /// (Python's `start`). `gobby_chat` rows stay inert. Each lease starts the runtime again:
+    /// what an earlier one left running ends first, and nothing connects once this one ended.
     pub async fn start(&self) -> Result<(), StoreError> {
-        self.state().stopping = false;
+        let lease = self.lease();
+        self.clear(Some(&lease)).await;
         for channel in store::list_channels(&self.inner.pool, true).await? {
             if channel.channel_type != GOBBY_CHAT {
-                self.activate_or_retry(&channel).await;
+                self.activate_or_retry_while(&channel, &|| lease.is_current())
+                    .await;
             }
         }
         Ok(())
+    }
+
+    /// The lease in force for the caller, for work that may outlive it.
+    fn lease(&self) -> FenceCapture {
+        let pool = &self.inner.pool;
+        FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence())
     }
 
     /// The backoff of a failed activation, for its owner's own retries. None once stopped.
@@ -634,6 +643,7 @@ impl ChannelRuntime {
                 return active;
             }
         }
+        let lease = self.lease();
         let generation = self.generation(channel.id);
         let error = match self.activate_at(channel, generation, None, allowed).await {
             Ok(()) => return true,
@@ -658,11 +668,13 @@ impl ChannelRuntime {
         state.next_retry_id += 1;
         let cancel = Arc::new(Notify::new());
         // Spawned under the lock, so every pending retry holds its task for a drain.
-        let task =
-            tokio::spawn(
-                self.clone()
-                    .retry(channel.clone(), generation, id, Arc::clone(&cancel)),
-            );
+        let task = tokio::spawn(self.clone().retry(
+            channel.clone(),
+            generation,
+            id,
+            Arc::clone(&cancel),
+            lease,
+        ));
         let replaced = state.retries.insert(
             channel.name.clone(),
             Retry {
@@ -685,9 +697,19 @@ impl ChannelRuntime {
 
     /// Retry a transiently failed activation with the policy's backoff until it succeeds,
     /// fails permanently, or the channel is deactivated, disabled, removed or replaced
-    /// (Python's `_retry_activation`).
-    async fn retry(self, channel: ChannelConfig, generation: u64, id: u64, cancel: Arc<Notify>) {
+    /// (Python's `_retry_activation`), or the lease that it was scheduled under ends.
+    async fn retry(
+        self,
+        channel: ChannelConfig,
+        generation: u64,
+        id: u64,
+        cancel: Arc<Notify>,
+        lease: FenceCapture,
+    ) {
         let name = channel.name.clone();
+        let live = |state: &State| {
+            lease.is_current() && state.retry_live(&name, channel.id, generation, id)
+        };
         let mut delay = self.inner.policy.base;
         while !self.state().stopping {
             // A cancellation ends the sleep early; one that lands while the adapter connects
@@ -695,16 +717,18 @@ impl ChannelRuntime {
             if tokio::time::timeout(delay, cancel.notified()).await.is_ok() {
                 break;
             }
-            if !self.state().retry_live(&name, channel.id, generation, id) {
+            if !live(&self.state()) {
                 break;
             }
             let outcome = match store::channel_by_name(&self.inner.pool, &name).await {
                 Ok(Some(current)) if current.id == channel.id && current.enabled => {
-                    if !self.state().retry_live(&name, channel.id, generation, id) {
+                    if !live(&self.state()) {
                         break;
                     }
+                    // Asked again under the lock that each effect needs.
+                    let allowed = || lease.is_current();
                     match self
-                        .activate_at(&current, generation, Some((id, &cancel)), &|| true)
+                        .activate_at(&current, generation, Some((id, &cancel)), &allowed)
                         .await
                     {
                         Ok(()) | Err(ActivationError::Superseded) => break,
@@ -725,7 +749,7 @@ impl ChannelRuntime {
             let (detail, kind, transient) = outcome;
             let mut state = self.state();
             // A deactivation or stop that cleared the state while this attempt ran wins.
-            if !state.retry_live(&name, channel.id, generation, id) {
+            if !live(&state) {
                 break;
             }
             state.record_init_failure(&name, InitFailure::new(channel.id, &detail, kind));
@@ -839,12 +863,21 @@ impl ChannelRuntime {
     /// Cancel every retry, stop every poll, disconnect every adapter and clear the runtime
     /// state (Python's `stop`).
     pub async fn stop(&self) {
+        self.clear(None).await;
+    }
+
+    /// [`Self::stop`], or the same for a start under `starting`: the runtime can connect
+    /// again afterwards. A start whose lease ended while it waited leaves its successor alone.
+    async fn clear(&self, starting: Option<&FenceCapture>) {
         let transition = self.inner.transition.lock().await;
+        if starting.is_some_and(|lease| !lease.is_current()) {
+            return;
+        }
         self.inner.polling.stop_all().await;
         let handle = Handle::current();
         let (retries, outcomes) = {
             let mut state = self.state();
-            state.stopping = true;
+            state.stopping = starting.is_none();
             self.inner.stops.send_modify(|stops| *stops += 1);
             state.selected.clear();
             state.connecting.clear();
