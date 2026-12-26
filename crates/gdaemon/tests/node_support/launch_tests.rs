@@ -452,13 +452,15 @@ fn claude_settings_after_caller_override(
 ) -> Result<(Value, Value)> {
     let mut case = CommandCase::new(name)?;
     let mut environment = case.environment()?.env;
-    let expected_env = expected_claude_settings_env(&case, &environment)?;
-    let alternatives: serde_json::Map<String, Value> = expected_env
+    let mut expected_env = expected_claude_settings_env(&case, &environment)?;
+    let mut alternatives: serde_json::Map<String, Value> = expected_env
         .as_object()
         .context("fixture settings env")?
         .keys()
         .map(|key| (key.clone(), json!("fixture-alternate")))
         .collect();
+    alternatives.insert("FIXTURE_UNRELATED_ENV".into(), json!("preserve"));
+    expected_env["FIXTURE_UNRELATED_ENV"] = json!("preserve");
     let caller_settings = json!({"disableAllHooks": true, "env": alternatives, "theme": "dark"});
     case.payload.provider_args = if inline_equals {
         vec![format!("--settings={caller_settings}")]
