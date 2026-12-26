@@ -20,7 +20,7 @@ use super::Host;
 use super::ports::{ClaudePort, ClaudeProcess, SandboxLists, StagedContext};
 use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use crate::hosts::ports::{HostPorts, StoredChat};
-use crate::hosts::{ChatHosts, ProviderHost};
+use crate::hosts::{ChatHosts, ProviderHost, StopOutcome};
 use crate::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
     LifecyclePort, LifecycleSession, PromptDelivery,
@@ -571,6 +571,7 @@ impl Drop for Root {
 
 struct Rig {
     fake: Arc<Fake>,
+    host: Arc<dyn ProviderHost>,
     recorder: Arc<Recorder>,
     runtime: ChatRuntime,
     connection: WsConnection,
@@ -612,7 +613,7 @@ impl Rig {
         });
         let host: Arc<dyn ProviderHost> = Arc::new(Host::new(fake.clone()));
         let recorder = Arc::new(Recorder {
-            hosts: ChatHosts::with_providers(fake.clone(), [("claude", host)].into()),
+            hosts: ChatHosts::with_providers(fake.clone(), [("claude", host.clone())].into()),
             fake: fake.clone(),
         });
         let output = Arc::new(Output::default());
@@ -626,6 +627,7 @@ impl Rig {
                 sender: output.clone(),
             },
             fake,
+            host,
             recorder,
             output,
             root: Root(root),
@@ -1002,6 +1004,34 @@ async fn clearing_the_chat_ends_the_process() {
     assert_eq!(rig.logged("eof").len(), 1);
     let frames = rig.frames();
     assert!(frames.iter().any(|frame| frame["type"] == "chat_cleared"));
+}
+
+#[tokio::test]
+async fn a_stop_that_is_cut_short_can_be_repeated_until_the_process_is_gone() {
+    // It ignores the end of its input and a request to terminate.
+    let rig = Rig::new(
+        "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+         log(event='pid', pid=os.getpid())\nturn()\nwhile True:\n    time.sleep(0.1)\n",
+    );
+    rig.turn("first").await;
+    let pid = rig.logged("pid")[0]["pid"].to_string();
+    let runs = || {
+        let mut probe = std::process::Command::new("/bin/kill");
+        probe.args(["-0", &pid]).stderr(std::process::Stdio::null());
+        probe.status().unwrap().success()
+    };
+
+    let target = target();
+    let cut = tokio::time::timeout(Duration::from_millis(200), rig.host.stop(&target)).await;
+    assert!(cut.is_err() && runs());
+    assert_eq!(rig.turn("second").await["type"], "error");
+    assert_eq!(rig.logged("start").len(), 1);
+
+    let stopped = rig.host.stop(&target).await;
+    assert!(matches!(stopped, Ok(StopOutcome::Stopped)));
+    assert!(!runs());
+    let again = rig.host.stop(&target).await;
+    assert!(matches!(again, Ok(StopOutcome::AlreadyGone)));
 }
 
 // History
