@@ -502,6 +502,116 @@ fn native_agy_delivers_mail_that_arrives_during_a_turn() {
     }
 }
 
+#[test]
+fn an_exhausted_agy_continuation_leaves_mail_for_the_next_ordinary_invocation() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case::default());
+    let home = home_of(&daemon);
+    assert!(super::auth::native_hooks(&home));
+    assert!(wait_open(&daemon));
+    let credentials = super::auth::credentials_for(&daemon, "agy", "0");
+
+    const RULE: &str = "fixture-agy-turn-budget";
+    let (status, response) = post(
+        &daemon,
+        "/api/rules",
+        &json!({
+            "name": RULE,
+            "definition": {
+                "event": "after_agent",
+                "effects": [{"type": "block", "reason": "fixture requests another invocation"}],
+            },
+        }),
+    )
+    .expect("create the continuation fixture rule");
+    assert_eq!(status, 201, "{response}");
+    let tagged = agent()
+        .request("PUT", &format!("{}/api/rules/{RULE}", daemon.front_door()))
+        .set(
+            "Authorization",
+            &format!("Bearer {}", daemon.operator_key()),
+        )
+        .set("Content-Type", "application/json")
+        .send_string(r#"{"tags":["default"]}"#)
+        .expect("make the fixture rule visible to the session");
+    assert_eq!(tagged.status(), 200);
+
+    let mut hook = pre_tool_use(&daemon, &credentials.external_id);
+    hook["source"] = json!("agy");
+    hook["hook_type"] = json!("PostInvocation");
+    hook["input_data"] = json!({
+        "conversationId": credentials.external_id,
+        "workspacePaths": [daemon.home().join("project")],
+        "machine_id": machine_id(&home),
+        "executionNum": 7,
+    });
+    let deliver = |id: &str, hook: &Value| {
+        let (status, response) = post_hook_for_session(&daemon, id, hook, Some(&credentials))
+            .expect("the native AGY hook answered");
+        assert_eq!(status, 200, "{} {response}", hook["hook_type"]);
+        response
+    };
+    for invocation in 0..10 {
+        hook["input_data"]["invocationNum"] = json!(invocation);
+        let id = envelope_id(now_ms());
+        enqueue(&home, &id, &hook);
+        let response = deliver(&id, &hook);
+        assert_eq!(
+            response["terminationBehavior"], "force_continue",
+            "{response}"
+        );
+        let receipt = &response[RECEIPT_FIELD];
+        assert_eq!(receipt["original_envelope_id"], id);
+        acknowledge(&home, &id, receipt);
+        assert!(wait_until(WAIT, || {
+            seed_command(&daemon, &["receipt-state", &credentials.session_id, &id])["state"]
+                == "acknowledged"
+        }));
+    }
+
+    let seed = seed_command(&daemon, &["message", &credentials.session_id]);
+    let message = seed["message_id"].as_str().expect("message id");
+    let previous = envelope_id(now_ms());
+    seed_command(
+        &daemon,
+        &["old-receipt", &credentials.session_id, &previous, message],
+    );
+    hook["input_data"]["invocationNum"] = json!(10);
+    let exhausted_id = envelope_id(now_ms());
+    enqueue(&home, &exhausted_id, &hook);
+    let exhausted = deliver(&exhausted_id, &hook);
+    let carried = &exhausted[RECEIPT_FIELD];
+    assert_eq!(carried["original_envelope_id"], previous);
+    assert_eq!(carried["delivery_generation"], 2);
+    assert_ne!(
+        exhausted["terminationBehavior"], "force_continue",
+        "{exhausted}"
+    );
+    assert!(!exhausted.to_string().contains(CONTENT), "{exhausted}");
+    assert!(delivered_at(&daemon, message).is_null());
+    acknowledge(&home, &exhausted_id, carried);
+    assert!(wait_until(WAIT, || {
+        seed_command(
+            &daemon,
+            &["receipt-state", &credentials.session_id, &exhausted_id],
+        )["state"]
+            == "acknowledged"
+    }));
+    assert!(delivered_at(&daemon, message).is_null());
+
+    hook["hook_type"] = json!("PreInvocation");
+    hook["input_data"]["invocationNum"] = json!(11);
+    let ordinary_id = envelope_id(now_ms());
+    enqueue(&home, &ordinary_id, &hook);
+    let ordinary = deliver(&ordinary_id, &hook);
+    assert!(ordinary.to_string().contains(CONTENT), "{ordinary}");
+    assert!(delivered_at(&daemon, message).is_null());
+    acknowledge(&home, &ordinary_id, &ordinary[RECEIPT_FIELD]);
+    assert!(wait_until(WAIT, || !delivered_at(&daemon, message).is_null()));
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
 fn agy_mail_at_invocation(invocation: u32) -> Option<(Value, Value)> {
     let _url = test_hub()?;
     let daemon = start(Case::default());

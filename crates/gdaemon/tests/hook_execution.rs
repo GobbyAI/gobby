@@ -4163,21 +4163,27 @@ mod agy {
         ];
         let mut wrong = Vec::new();
         for (name, prepare, session, want) in rows {
-            let mut delivery = agy(&hub, "PostInvocation", json!({"executionNum": 7}));
+            let mut delivery = agy(&hub, "PostInvocation", json!({}));
             delivery.header = session.map(str::to_owned);
             let receipts = prepare.map(Receipts::new);
             let store = receipts
                 .clone()
                 .map(|store| store as Arc<dyn ReceiptPreparation>);
             let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), store)?;
-            let asks = receipts.map(|receipts| receipts.seen());
+            let asks = receipts.map(|receipts| {
+                receipts
+                    .seen()
+                    .into_iter()
+                    .map(|mut ask| {
+                        let charges = ask.execution_num.take().is_some();
+                        (ask, charges)
+                    })
+                    .collect::<Vec<_>>()
+            });
             let expected_asks = prepare.map(|_| {
                 session
                     .or(bound)
-                    .map(|session| Prepared {
-                        execution_num: Some(7),
-                        ..asked(session, ENVELOPE, json!({}), false)
-                    })
+                    .map(|session| (asked(session, ENVELOPE, json!({}), false), true))
                     .into_iter()
                     .collect::<Vec<_>>()
             });
@@ -4191,90 +4197,93 @@ mod agy {
         Ok(())
     }
 
-    /// The hub's own store counts one execution's continuations across deliveries.
+    /// The hub's own store counts one user turn's continuations across deliveries.
     #[test]
-    fn the_hub_store_ends_an_execution_after_ten_continuations() -> Result<()> {
+    fn the_hub_store_ends_the_user_turn_after_ten_continuations() -> Result<()> {
         let hub = agy_hub()?;
         // Keep this fresh-receipt budget check within the redelivery grace.
-        // Accounting for carried receipts is tracked in #27397.
         let now = chrono::Utc::now();
+        let store: Arc<dyn ReceiptPreparation> = Arc::new(HubReceiptPreparation::new(
+            Arc::clone(&hub.pool),
+            Arc::new(move || now),
+        ));
         let mut forced = Vec::new();
-        for (turn, execution) in (1..=11).map(|turn| (turn, 7)).chain([(12, 8)]) {
+        for (call, execution) in (1..=11).map(|call| (call, 7)).chain([(12, 8), (14, 8)]) {
+            if call == 14 {
+                let start = agy(&hub, "PreInvocation", json!({"invocationNum": 0}))
+                    .envelope("n-1767225600000-agy-13");
+                let (answer, _, _) = run_passes(&hub, &start, (allow, allow), Some(store.clone()))?;
+                ensure!(answer.is_ok(), "new turn start: {answer:?}");
+            }
             let delivery = agy(&hub, "PostInvocation", json!({"executionNum": execution}))
-                .envelope(&format!("n-1767225600000-agy-{turn}"));
-            let store = HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(move || now));
-            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(Arc::new(store)))?;
+                .envelope(&format!("n-1767225600000-agy-{call}"));
+            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(store.clone()))?;
             let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
             assert_eq!(response["injectSteps"], unforced()["injectSteps"]);
             forced.push(response["terminationBehavior"] == json!("force_continue"));
         }
-        let mut expected = vec![true; 12];
-        expected[10] = false;
+        let expected = [
+            true, true, true, true, true, true, true, true, true, true, false, false, true,
+        ];
         assert_eq!(forced, expected);
         Ok(())
     }
 
-    /// agy_contract.py:55-70, and hooks.py:284: only a forced continuation spends budget.
+    /// A forced continuation spends budget regardless of execution number.
     #[test]
-    fn only_a_forced_continuation_asks_with_its_execution_number() -> Result<()> {
+    fn only_a_forced_continuation_asks_to_spend_the_turn_budget() -> Result<()> {
         let hub = agy_hub()?;
         let (allow, deny): (Reply, Reply) = (allow, deny);
         let turn_end = "PostInvocation";
         let mut wrong = Vec::new();
         for (name, hook_type, fields, reply, want) in [
-            (
-                "integer",
-                turn_end,
-                json!({"executionNum": 7}),
-                deny,
-                Some(7),
-            ),
-            (
-                "text",
-                turn_end,
-                json!({"executionNum": "7"}),
-                deny,
-                Some(7),
-            ),
+            ("integer", turn_end, json!({"executionNum": 7}), deny, true),
+            ("text", turn_end, json!({"executionNum": "7"}), deny, true),
             (
                 "padded",
                 turn_end,
                 json!({"executionNum": " 7 "}),
                 deny,
-                Some(7),
+                true,
             ),
             (
                 "negative",
                 turn_end,
                 json!({"executionNum": "-3"}),
                 deny,
-                Some(-3),
+                true,
             ),
             (
                 "canonical key first",
                 turn_end,
                 json!({"execution_num": 4, "executionNum": 7}),
                 deny,
-                Some(4),
+                true,
             ),
             (
                 "boolean",
                 turn_end,
                 json!({"executionNum": true}),
                 deny,
-                None,
+                true,
             ),
-            ("float", turn_end, json!({"executionNum": 7.0}), deny, None),
+            ("float", turn_end, json!({"executionNum": 7.0}), deny, true),
             (
                 "word",
                 turn_end,
                 json!({"executionNum": "seven"}),
                 deny,
-                None,
+                true,
             ),
-            ("absent", turn_end, json!({}), deny, None),
-            ("allowed", turn_end, json!({"executionNum": 7}), allow, None),
-            ("stop", "Stop", json!({"executionNum": 7}), deny, None),
+            ("absent", turn_end, json!({}), deny, true),
+            (
+                "allowed",
+                turn_end,
+                json!({"executionNum": 7}),
+                allow,
+                false,
+            ),
+            ("stop", "Stop", json!({"executionNum": 7}), deny, false),
         ] {
             let receipts = Receipts::new(no_receipt);
             let delivery = agy(&hub, hook_type, fields);
@@ -4284,7 +4293,7 @@ mod agy {
             let observed: Vec<_> = receipts
                 .seen()
                 .into_iter()
-                .map(|ask| ask.execution_num)
+                .map(|ask| ask.execution_num.is_some())
                 .collect();
             if observed != [want] {
                 wrong.push((name, observed, want));

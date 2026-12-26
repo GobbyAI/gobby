@@ -349,61 +349,70 @@ fn an_older_turn_start_does_not_refill_the_current_turn() -> Result<()> {
 }
 
 #[test]
-fn an_older_turn_start_first_seen_late_does_not_refill_the_current_turn() -> Result<()> {
+fn a_new_charge_renews_the_budget_prune_age() -> Result<()> {
     let hub = agy_hub()?;
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
-    let store = receipt_store(&hub)?;
+    let store: Arc<dyn ReceiptPreparation> = Arc::new(HubReceiptPreparation::new(
+        Arc::clone(&hub.pool),
+        Arc::new(chrono::Utc::now),
+    ));
     assert!(forces(&post_invocation(&hub, &store, 1, 7)?));
-
-    let newer = agy(&hub, "PreInvocation", invocation_fields(0)).envelope(&envelope(4));
-    invoke_delivery(&hub, &store, &newer, allow)?;
-    let after_newer = budget(&mut admin, SESSION)?;
-    assert!(forces(&post_invocation(&hub, &store, 5, 7)?));
-
-    // This start has a distinct durable envelope ID, and has never reached the store.
-    let older = agy(&hub, "PreInvocation", invocation_fields(0)).envelope(&envelope(2));
-    invoke_delivery(&hub, &store, &older, allow)?;
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+    let aged = admin.execute(
+        "UPDATE hook_force_continue_budgets SET updated_at = updated_at - interval '25 hours'
+         WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    assert_eq!(aged, 1);
+    assert!(forces(&post_invocation(&hub, &store, 2, 8)?));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pruned = runtime.block_on(gobby_ingress::maintenance::prune_hook_receipts(
+        &hub.pool,
+        chrono::Utc::now(),
+        10,
+    ))?;
     assert_eq!(
-        [after_newer, budget(&mut admin, SESSION)?],
-        [0, 1],
-        "the current turn resets once and an unseen older start leaves it charged",
+        (pruned.budgets_deleted, budget(&mut admin, SESSION)?),
+        (0, 2),
+        "charging a fresh delivery renews the same budget row before pruning",
     );
     Ok(())
 }
 
 #[test]
-fn a_continuation_older_than_the_receipt_retention_window_cannot_spend() -> Result<()> {
+fn a_turn_start_marker_is_invisible_to_current_envelope_lookup() -> Result<()> {
     let hub = agy_hub()?;
-    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     let store = receipt_store(&hub)?;
-    let cutoff = "2025-12-31T00:00:00Z"
-        .parse::<chrono::DateTime<chrono::Utc>>()?
-        .timestamp_millis();
-    let eligible = agy(&hub, "PostInvocation", json!({"executionNum": 7}))
-        .envelope(&format!("n-{cutoff}-agy-at-retention-boundary"));
-    assert!(forces(&invoke_delivery(&hub, &store, &eligible, deny)?));
-    assert_eq!(budget(&mut admin, SESSION)?, 1);
+    let original = envelope(1);
+    let start = agy(&hub, "PreInvocation", invocation_fields(0)).envelope(&original);
+    let response = invoke_delivery(&hub, &store, &start, allow)?;
+    assert!(response.get("_gobby_delivery_receipt").is_none());
 
-    let expired = agy(&hub, "PostInvocation", json!({"executionNum": 7}))
-        .envelope(&format!("n-{}-agy-before-retention-boundary", cutoff - 1));
-    let (answer, _, _) = run_passes(&hub, &expired, (allow, deny), Some(store))?;
-    let refused = match answer {
-        Err(AdapterExecutionError::Unavailable { .. }) => true,
-        Ok((response, _)) => {
-            !forces(&response) && response.get("_gobby_delivery_receipt").is_none()
-        }
-        Err(error) => anyhow::bail!("unexpected expired delivery result: {error:?}"),
-    };
-    let rows: i64 = admin
-        .query_one(
-            "SELECT COUNT(*) FROM hook_receipt_effects WHERE session_id = $1::text::uuid",
-            &[&SESSION],
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let marker = admin
+        .query_opt(
+            "SELECT current_envelope_id, state FROM hook_receipt_effects
+             WHERE session_id = $1::text::uuid AND original_envelope_id = $2",
+            &[&SESSION, &original],
         )?
-        .get(0);
+        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)));
+    // Same delivery predicates as Python's prepare_hook_receipt lookup.
+    let current = admin
+        .query_one(
+            "SELECT EXISTS (
+                SELECT receipt_id FROM hook_receipt_effects
+                WHERE current_envelope_id = $1 AND state IN ('prepared', 'acknowledged')
+                ORDER BY created_at ASC LIMIT 1
+             )",
+            &[&original],
+        )?
+        .get::<_, bool>(0);
     assert_eq!(
-        (refused, budget(&mut admin, SESSION)?, rows),
-        (true, 1, 1),
-        "an expired delivery cannot spend budget or change the receipt inventory",
+        (marker, current),
+        (Some((String::new(), "acknowledged".to_owned())), false),
+        "the durable start marker must never be read as an admitted envelope's receipt",
     );
     Ok(())
 }

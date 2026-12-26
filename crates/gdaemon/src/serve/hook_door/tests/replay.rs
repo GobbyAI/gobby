@@ -1349,8 +1349,21 @@ fn moved_bound_session_cannot_carry_prepare_or_spend_receipts() -> Result<()> {
                 scope,
             )
             .await?
-            .context("fresh receipt with an admitted budget spend")?;
-        assert_eq!(fresh.force_continue_count, Some(1));
+            .context("fresh receipt from authorized replay")?;
+        assert_eq!(fresh.force_continue_count, None);
+        let spends: i64 = fixture
+            .pool
+            .transaction::<_, TransactionError, _>(None, async |tx| {
+                let row = tx
+                    .query_one(
+                        "SELECT count(*) FROM hook_force_continue_budgets WHERE session_id = $1",
+                        &[&SESSION],
+                    )
+                    .await?;
+                Ok(row.try_get(0)?)
+            })
+            .await?;
+        assert_eq!(spends, 0, "inbox replay never charges the session budget");
         Ok(())
     })
 }

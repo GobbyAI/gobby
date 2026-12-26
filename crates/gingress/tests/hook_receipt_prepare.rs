@@ -374,11 +374,11 @@ async fn unexpected_cli_witness(
     anyhow::bail!("this delivery must not invoke the CLI witness producer")
 }
 
-fn assert_verified_receipt_delivery_carrier(
+fn verified_receipt_delivery_carrier(
     spool: Option<&str>,
     live: Option<&str>,
     expected: &str,
-) -> Result<()> {
+) -> Result<String> {
     let store = fixture(SESSION_OWNERSHIP_SEED)?;
     let parts = receipt_token(SESSION, RECEIPT_PROJECT, RECEIPT_HUB);
     let delivery = admitted_receipt_delivery(&parts, spool, live)?;
@@ -406,24 +406,26 @@ fn assert_verified_receipt_delivery_carrier(
     );
     let rows = store.receipts()?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].current_envelope_id, expected);
     assert_eq!(rows[0].session_id, SESSION);
     assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 5, 1)]);
-    Ok(())
+    Ok(rows[0].current_envelope_id.clone())
 }
 
 #[test]
 fn a_verified_receipt_delivery_uses_the_admitted_spool_carrier() -> Result<()> {
-    assert_verified_receipt_delivery_carrier(
-        Some(" n-1767225600000-spool "),
-        None,
-        "n-1767225600000-spool",
-    )
+    let expected = "n-1767225600000-spool";
+    let carrier =
+        verified_receipt_delivery_carrier(Some(" n-1767225600000-spool "), None, expected)?;
+    assert_eq!(carrier, expected);
+    Ok(())
 }
 
 #[test]
 fn a_verified_receipt_delivery_uses_the_admitted_live_carrier() -> Result<()> {
-    assert_verified_receipt_delivery_carrier(None, Some("decision-42"), "live-decision-42")
+    let expected = "live-decision-42";
+    let carrier = verified_receipt_delivery_carrier(None, Some("decision-42"), expected)?;
+    assert_eq!(carrier, expected);
+    Ok(())
 }
 
 #[test]
@@ -861,14 +863,15 @@ fn a_live_receipt_generation_tracks_the_rendered_step_notices() -> Result<()> {
     Ok(())
 }
 
-/// hook_receipts.py:334-349: the budget is keyed by (session, execution number).
+/// The same session budget applies across execution numbers and receipt redeliveries.
 #[test]
-fn the_force_continue_budget_counts_per_session_and_execution() -> Result<()> {
+fn the_force_continue_budget_counts_deliveries_per_session() -> Result<()> {
     let store = fixture("")?;
     let empty = StagedEffects::default();
     let counts = [
         ("n-1767225600000-budget-a", SESSION, Some(3)),
         ("n-1767225600000-budget-b", SESSION, Some(3)),
+        ("n-1767225600000-budget-c", SESSION, Some(4)),
         ("n-1767225600000-budget-c", SESSION, Some(4)),
         ("n-1767225600000-budget-d", OTHER_SESSION, Some(3)),
         ("n-1767225600000-budget-e", SESSION, None),
@@ -879,21 +882,38 @@ fn the_force_continue_budget_counts_per_session_and_execution() -> Result<()> {
     });
     assert_eq!(
         counts,
-        [Ok(Some(1)), Ok(Some(2)), Ok(Some(1)), Ok(Some(1)), Ok(None)],
-        "each new envelope counts its own session and execution"
+        [
+            Ok(Some(1)),
+            Ok(Some(2)),
+            Ok(Some(3)),
+            Ok(Some(3)),
+            Ok(Some(1)),
+            Ok(None)
+        ],
+        "only a new continuation delivery charges its session budget"
     );
 
+    for slot in 4_u32..=11 {
+        let envelope = format!("n-1767225600000-budget-slot-{slot}");
+        let count =
+            shape(&store.prepare(&envelope, SESSION, Some(i64::from(slot)), &empty, false))?
+                .and_then(|(_, _, count)| count);
+        assert_eq!(count, Some(slot), "slot {slot}");
+    }
+    let budgets = store.budgets()?;
     assert_eq!(
-        (store.receipts()?.len(), store.budgets()?),
         (
-            5,
-            vec![
-                (SESSION.to_owned(), 3, 2),
-                (SESSION.to_owned(), 4, 1),
-                (OTHER_SESSION.to_owned(), 3, 1),
-            ],
+            store.receipts()?.len(),
+            budgets
+                .into_iter()
+                .map(|(session, _, count)| (session, count))
+                .collect::<Vec<_>>(),
         ),
-        "five receipts and three budget rows"
+        (
+            13,
+            vec![(SESSION.to_owned(), 10), (OTHER_SESSION.to_owned(), 1)],
+        ),
+        "the attempted eleventh charge leaves the stored session budget at ten"
     );
     Ok(())
 }
