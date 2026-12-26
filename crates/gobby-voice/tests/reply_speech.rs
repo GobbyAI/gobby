@@ -1,14 +1,20 @@
 //! Reply speech over a scripted local speech engine; no model files.
 
+#![cfg(unix)]
+
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use gobby_core::child::{ChildSpec, OwnerLoss};
 use gobby_voice::attached::ReplySpeech;
+use gobby_voice::crane::CraneSettings;
+use gobby_voice::engine::LocalSpeechPaths;
 use gobby_voice::local_engine::{EngineLimits, LocalEngine};
 use gobby_voice::reply_speech::{EngineSpeech, ReplyAudio, SpeechOutcome, SpeechVoice};
 use gobby_voice_wire::{
@@ -80,6 +86,24 @@ impl FakeEngine {
             dir: tempfile::tempdir().unwrap(),
             script: format!("printf '%s' \"$$\" > child.pid\n{body}"),
         }
+    }
+
+    fn speech_paths(&self, executable: bool, weights: bool) -> LocalSpeechPaths {
+        let path = self.dir.path().join("fake-gvoice");
+        if executable {
+            let script = format!(
+                "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\nprintf 'start\\n' >> starts\n{}",
+                self.script
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let models = self.dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        if weights {
+            std::fs::write(models.join("model.safetensors"), b"fake weights").unwrap();
+        }
+        LocalSpeechPaths::new(path, models)
     }
 
     async fn start(&self) -> Arc<Mutex<LocalEngine>> {
@@ -212,6 +236,69 @@ async fn flush(speech: &mut EngineSpeech) -> Result<(), String> {
         .await
         .expect("flush must settle")
         .map_err(|error| error.to_string())
+}
+
+fn selection_settings() -> CraneSettings {
+    CraneSettings::new("http://127.0.0.1:1", REFERENCE_WAV, REFERENCE_TEXT)
+}
+
+const LOCAL_UNPROVISIONED: Option<&str> = Some("Local speech engine is not provisioned");
+
+fn local_refusal(executable: bool, weights: bool) -> Option<String> {
+    let fake = FakeEngine::new("exit 1\n");
+    let paths = fake.speech_paths(executable, weights);
+    let error = paths.select("local", selection_settings()).err();
+    assert!(!fake.dir.path().join("starts").exists());
+    error.map(|error| error.to_string())
+}
+
+#[test]
+fn selected_local_speech_refuses_missing_executable() {
+    assert_eq!(local_refusal(false, true).as_deref(), LOCAL_UNPROVISIONED);
+}
+
+#[test]
+fn selected_local_speech_refuses_missing_weights() {
+    assert_eq!(local_refusal(true, false).as_deref(), LOCAL_UNPROVISIONED);
+}
+
+#[test]
+fn selected_local_speech_refuses_both_paths_missing() {
+    assert_eq!(local_refusal(false, false).as_deref(), LOCAL_UNPROVISIONED);
+}
+
+#[tokio::test]
+async fn selected_local_speech_starts_once_and_streams_pcm() {
+    let script = ready().await
+        + &spoken(1, "First sentence.", "one.frame", FIRST_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let paths = fake.speech_paths(true, true);
+    let engine = paths
+        .select("local", selection_settings())
+        .expect("both local paths select the fake speech engine");
+    let mut chunks = timeout(TEST_BOUND, engine.synthesize("First sentence."))
+        .await
+        .expect("synthesis starts within the test bound")
+        .expect("fake engine accepts synthesis");
+    let chunk = timeout(TEST_BOUND, chunks.next())
+        .await
+        .expect("first PCM arrives within the test bound")
+        .expect("fake engine sends PCM")
+        .expect("PCM obeys the stream contract");
+    assert_eq!(chunk.sample_rate, RATE);
+    assert_eq!(chunk.pcm.as_ref(), FIRST_PCM);
+    assert!(timeout(TEST_BOUND, chunks.next()).await.unwrap().is_none());
+    assert_eq!(
+        fake.command("one.frame").await,
+        Some(speak(1, "First sentence."))
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake.dir.path().join("starts")).unwrap(),
+        "start\n"
+    );
+    timeout(TEST_BOUND, engine.unload()).await.unwrap();
+    fake.wait_reaped().await;
 }
 
 #[tokio::test]
