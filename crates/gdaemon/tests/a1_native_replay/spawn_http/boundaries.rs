@@ -77,6 +77,48 @@ async fn wait_for_first_web_chat(db: &Client) -> Result<Vec<String>, String> {
 }
 
 #[test]
+fn spawn_http_web_chat_refuses_a_contended_machine_without_effects() {
+    in_fresh_run(None, async |run| {
+        let case = spawn_case("agents_http_spawn_web_chat");
+        let raw = recording(&case.name);
+        seed_recording(run, &case, &raw).await?;
+        let family = Box::leak(Box::new(AgentsFamily::new()));
+        let (_lease, receiver) = watch::channel(LeaseState::Active);
+        let (door, frames, _) = spawn_door(run, family, receiver).await?;
+        let before = write_state(run.db).await?;
+        let headers = [bearer(run.operator)];
+        let mut request = raw["request"].clone();
+        request["body"]["claim"] = json!(true);
+        run.db
+            .batch_execute("BEGIN")
+            .await
+            .map_err(|error| error.to_string())?;
+        run.db
+            .query_one(
+                "SELECT id FROM machines WHERE id = $1::text::uuid FOR NO KEY UPDATE",
+                &[&MACHINE],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let answer =
+            tokio::time::timeout(Duration::from_secs(3), exchange(&door, &request, &headers)).await;
+        run.db
+            .batch_execute("ROLLBACK")
+            .await
+            .map_err(|error| error.to_string())?;
+        let answer = answer.map_err(|_| "web chat waited for the machine row".to_owned())?;
+        assert_eq!(answer.status, 503);
+        assert_eq!(
+            answer.json(),
+            json!({"detail": "Local machine or project is busy"})
+        );
+        assert_eq!(write_state(run.db).await?, before);
+        assert!(frames.0.lock().expect("frame log").is_empty());
+        Ok(())
+    });
+}
+
+#[test]
 fn spawn_http_batch_keeps_one_ingress_epoch_across_later_items() {
     in_fresh_run(None, async |run| {
         let first_case = spawn_case("agents_http_spawn_web_chat");
