@@ -5,5 +5,6 @@ use super::ProviderHost;
 pub(super) struct Unavailable;
 impl ProviderHost for Unavailable {}
 
-#[cfg(all(test, unix))]
 mod implementation;
+
+pub use implementation::Host;

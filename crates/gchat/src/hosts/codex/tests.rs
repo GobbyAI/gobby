@@ -41,6 +41,8 @@ mod approve_always_tests;
 mod dormancy_tests;
 #[path = "extended_tests.rs"]
 mod extended_tests;
+#[path = "transcript_tests.rs"]
+mod transcript_tests;
 
 fn target() -> TurnIdentity {
     TurnIdentity {

@@ -1,8 +1,10 @@
 //! Native Codex app-server host. Each conversation owns one verified thread.
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use gobby_core::acp::SandboxPrepare;
 use gobby_core::acp::codex::{CodexCallbacks, CodexConnectionState, CodexTurnOptions};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
@@ -29,10 +31,27 @@ mod transcript;
 use authority::Authority;
 use session_launch::{Connection, ProcessConfig};
 
-#[derive(Default)]
-pub(super) struct Host {
+/// A configured Codex app-server host for an explicit provider registration.
+#[cfg_attr(all(test, unix), derive(Default))]
+pub struct Host {
     process: ProcessConfig,
-    sessions: Mutex<HashMap<TurnIdentity, Arc<Session>>>,
+    sessions: Sessions,
+}
+
+type Sessions = Mutex<HashMap<TurnIdentity, Option<Arc<Session>>>>;
+
+struct Starting<'a> {
+    sessions: &'a Sessions,
+    target: &'a TurnIdentity,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        let mut sessions = lock(self.sessions);
+        if matches!(sessions.get(self.target), Some(None)) {
+            sessions.remove(self.target);
+        }
+    }
 }
 
 struct Session {
@@ -44,6 +63,7 @@ struct Session {
 struct State {
     connection: Arc<Connection>,
     model: Option<String>,
+    stopping: bool,
 }
 
 impl Session {
@@ -70,8 +90,19 @@ impl Drop for Active<'_> {
 }
 
 impl Host {
+    pub fn new(executable: PathBuf, sandbox_prepare: Option<SandboxPrepare>) -> Self {
+        Self {
+            process: ProcessConfig {
+                executable,
+                sandbox_prepare,
+                parent_env: None,
+            },
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
     fn session(&self, target: &TurnIdentity) -> Option<Arc<Session>> {
-        lock(&self.sessions).get(target).cloned()
+        lock(&self.sessions).get(target).and_then(Clone::clone)
     }
 
     async fn ready(
@@ -80,6 +111,9 @@ impl Host {
         session: &Session,
     ) -> Result<(Arc<Connection>, Option<String>), TurnStreamError> {
         let mut state = session.state.lock().await;
+        if state.stopping {
+            return Err(TurnStreamError::Connection);
+        }
         let connection = &state.connection;
         if connection.retired.load(Ordering::Acquire)
             || !connection.authority.valid()
@@ -113,6 +147,19 @@ impl ProviderHost for Host {
         launch: ProviderLaunch,
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
+            use std::collections::hash_map::Entry;
+
+            {
+                let mut sessions = lock(&self.sessions);
+                match sessions.entry(request.target.clone()) {
+                    Entry::Occupied(_) => return Err(UNAVAILABLE.into()),
+                    Entry::Vacant(entry) => entry.insert(None),
+                };
+            }
+            let starting = Starting {
+                sessions: &self.sessions,
+                target: &request.target,
+            };
             let model = launch.model.clone();
             let connection = self
                 .process
@@ -149,15 +196,17 @@ impl ProviderHost for Host {
             };
             lock(&self.sessions).insert(
                 request.target.clone(),
-                Arc::new(Session {
+                Some(Arc::new(Session {
                     launch,
                     state: AsyncMutex::new(State {
                         connection: Arc::new(connection),
                         model,
+                        stopping: false,
                     }),
                     active: Mutex::new(None),
-                }),
+                })),
             );
+            drop(starting);
             Ok(info)
         })
     }
@@ -205,13 +254,24 @@ impl ProviderHost for Host {
 
     fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async move {
-            let session = lock(&self.sessions).remove(target);
-            let Some(session) = session else {
-                return Ok(StopOutcome::AlreadyGone);
+            let session = match lock(&self.sessions).get(target) {
+                Some(Some(session)) => session.clone(),
+                Some(None) => return Err(UNAVAILABLE.into()),
+                None => return Ok(StopOutcome::AlreadyGone),
             };
             session.interrupt();
-            let connection = session.state.lock().await.connection.clone();
-            connection.stop().await.map_err(|_| UNAVAILABLE)?;
+            let mut state = session.state.lock().await;
+            state.stopping = true;
+            state.connection.retired.store(true, Ordering::Release);
+            state.connection.stop().await.map_err(|_| UNAVAILABLE)?;
+            let mut sessions = lock(&self.sessions);
+            if sessions
+                .get(target)
+                .and_then(Option::as_ref)
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                sessions.remove(target);
+            }
             Ok(StopOutcome::Stopped)
         })
     }
@@ -318,5 +378,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+#[cfg(all(test, unix))]
 #[path = "tests.rs"]
 mod tests;

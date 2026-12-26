@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use super::*;
 use crate::hosts::StopOutcome;
 use crate::turn_output::TurnStreamError;
+use crate::ws_turn::{TurnRequest, TurnSession};
 
 const MARKER_PATH: &str = "GOBBY_CODEX_TEST_DORMANCY_MARKER";
 
@@ -74,6 +75,25 @@ fn process_markers(wire: &str) -> Vec<&str> {
         .collect()
 }
 
+async fn start_provider(fixture: &Fixture) -> Result<TurnSession, String> {
+    let request = TurnRequest {
+        target: target(),
+        request_id: "fixture-start-retry".into(),
+        message_id: None,
+        provider: Some("codex".into()),
+        model: None,
+        content: String::new(),
+        content_blocks: Vec::new(),
+        pending: None,
+        live_config: None,
+        injected_context: None,
+    };
+    let ports = &fixture.output.ports;
+    let row = ports.read(ID, Some(SESSION)).await.unwrap().unwrap();
+    let launch = ports.launch("codex", &request, &row).await.unwrap();
+    fixture.provider.start(&request, launch).await
+}
+
 #[tokio::test]
 async fn failed_stop_keeps_the_same_connection_available_for_retry() {
     let fixture = Fixture::new(COMPLETED, None);
@@ -84,12 +104,61 @@ async fn failed_stop_keeps_the_same_connection_available_for_retry() {
     connection.refuse_next_stop.store(true, Ordering::Release);
 
     assert!(fixture.provider.stop(&target).await.is_err());
+    assert!(start_provider(&fixture).await.is_err());
+    finished(fixture.turn()).await;
+    assert_eq!(
+        fixture.wire().matches("\"method\":\"turn/start\"").count(),
+        1
+    );
     assert_eq!(process_markers(&fixture.wire()), ["start"]);
     assert!(matches!(
         fixture.provider.stop(&target).await,
         Ok(StopOutcome::Stopped)
     ));
     assert_eq!(process_markers(&fixture.wire()), ["start", "stop"]);
+    assert!(start_provider(&fixture).await.is_ok());
+    assert_eq!(process_markers(&fixture.wire()), ["start", "stop", "start"]);
+}
+
+#[tokio::test]
+async fn cancelled_stop_keeps_the_original_process_until_retry_reaps_it() {
+    let stubborn = r#"trap '' TERM
+printf '%s\n' "$$" > "$root/stubborn-pid"
+event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'
+while :; do sleep 0.02; done"#;
+    let fixture = Fixture::new(stubborn, None);
+    finished(fixture.turn()).await;
+    let target = target();
+    let session = fixture.provider.session(&target).unwrap();
+    let pid: u32 = fs::read_to_string(fixture.root.join("stubborn-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let stopped = tokio::time::timeout(Duration::from_millis(30), fixture.provider.stop(&target));
+    assert!(stopped.await.is_err());
+    assert!(Arc::ptr_eq(
+        &fixture.provider.session(&target).unwrap(),
+        &session
+    ));
+    assert!(start_provider(&fixture).await.is_err());
+    assert!(matches!(
+        tokio::time::timeout(LIMIT, fixture.provider.stop(&target)).await,
+        Ok(Ok(StopOutcome::Stopped))
+    ));
+    let probe = Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        !probe.status.success(),
+        "fixture process {pid} is still present"
+    );
+    assert_eq!(process_markers(&fixture.wire()), ["start"]);
+    assert!(matches!(
+        fixture.provider.stop(&target).await,
+        Ok(StopOutcome::AlreadyGone)
+    ));
 }
 
 #[tokio::test]

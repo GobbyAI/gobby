@@ -17,7 +17,7 @@ use crate::ws_turn::{
 mod acp;
 mod agy;
 mod claude;
-mod codex;
+pub mod codex;
 mod droid;
 pub mod interactions;
 pub mod launch;
