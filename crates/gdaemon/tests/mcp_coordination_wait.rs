@@ -29,6 +29,7 @@ const USER: Uuid = Uuid::from_u128(4);
 const MACHINE: Uuid = Uuid::from_u128(5);
 const PROJECT: Uuid = Uuid::from_u128(6);
 const TOKEN: &str = "fixture-coordination-lease";
+const MESSAGE_MARKER: &str = "fixture-private-coordination-message";
 
 fn fixture(test: impl AsyncFnOnce(Arc<Pool>) -> Result<()>) -> Result<()> {
     let url = database_url_for_tests()?;
@@ -119,8 +120,8 @@ async fn deliver_message(pool: &Pool, from: Uuid, to: Uuid, key: Option<&str>) -
         .execute(
             "INSERT INTO inter_session_messages
                 (id, from_session, to_session, content, priority, message_type, metadata_json, sent_at)
-             VALUES ($1, $2, $3, 'Fixture', 'normal', $4, $5::text::jsonb, clock_timestamp())",
-            &[&Uuid::new_v4(), &from, &to, &kind, &metadata],
+             VALUES ($1, $2, $3, $4, 'normal', $5, $6::text::jsonb, clock_timestamp())",
+            &[&Uuid::new_v4(), &from, &to, &MESSAGE_MARKER, &kind, &metadata],
         )
         .await?;
     Ok(())
