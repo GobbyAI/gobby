@@ -25,6 +25,8 @@ pub const APPROVAL_LIMIT: Duration = Duration::from_secs(300);
 pub const PLAN_LIMIT: Duration = Duration::from_secs(600);
 pub const QUESTION_LIMIT: Duration = Duration::from_secs(600);
 pub const PERSIST_LIMIT: Duration = Duration::from_secs(5);
+/// The error a question returns in place of its answers when its time is up.
+pub(crate) const QUESTION_TIMED_OUT: &str = "Timed out waiting for user response";
 
 #[derive(PartialEq, Eq)]
 pub enum PlanOutcome {
@@ -415,7 +417,7 @@ impl Callbacks {
             .await?
         {
             Some(Reply::Answer(answers)) => answers,
-            None => json!({"error":"Timed out waiting for user response"}),
+            None => json!({"error": QUESTION_TIMED_OUT}),
             _ => return Err(ToolRefusal::Stopped),
         };
         Ok(json!({"questions":questions,"answers":answers}))

@@ -8,8 +8,9 @@ use tokio::time::timeout;
 
 use super::Chat;
 use super::hooks::{TURN_OVER, Turn, subagent};
-use crate::hosts::interactions::PlanOutcome;
+use crate::hosts::interactions::{PlanOutcome, QUESTION_TIMED_OUT};
 use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolRefusal, TurnHooks};
+use crate::ws_config::ChatMode;
 use crate::ws_reconnect::ReconnectPlan;
 
 /// Longer than a user has for an answer, and shorter than the CLI waits for a hook. A hook
@@ -114,6 +115,9 @@ async fn permit(
     // While a mode is unsettled, the rules below judge the call as in plan mode.
     if let Ok((mode, _)) = callbacks.permission_state(&turn.request_id) {
         chat.sync_mode(mode).await;
+        if mode != ChatMode::Plan {
+            chat.state().plan_file = None;
+        }
     }
 
     let (judged, ask) = match hooks.before_tool(call.clone()).await.gate {
@@ -135,7 +139,7 @@ async fn permit(
         let decision = match stored {
             Some(decision) => decision,
             None => {
-                let decision = ask_user(turn, &hooks, &call, &judged, from_subagent).await;
+                let decision = ask_user(chat, turn, &hooks, &call, &judged, from_subagent).await;
                 if source == Source::Hook {
                     turn.keep_decided(&call, &judged, &decision);
                 }
@@ -170,6 +174,7 @@ async fn permit(
 
 /// Ask the user and return the input an approval runs.
 async fn ask_user(
+    chat: &Chat,
     turn: &Turn,
     hooks: &TurnHooks,
     call: &ToolCall,
@@ -196,10 +201,12 @@ async fn ask_user(
             let content = judged["plan"]
                 .as_str()
                 .filter(|plan| !plan.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| chat.written_plan())
                 .ok_or(NO_PLAN)?;
             hooks.plan_permission(id).await.map_err(reason)?;
             let plan = ReconnectPlan {
-                content: content.into(),
+                content,
                 allowed_prompts: judged["allowedPrompts"].clone(),
                 source: None,
                 options: Vec::new(),
@@ -241,9 +248,6 @@ async fn ask_user(
         Err(refusal) => Err(reason(refusal)),
     }
 }
-
-/// What the shared question returns as its answers when its time is up.
-const QUESTION_TIMED_OUT: &str = "Timed out waiting for user response";
 
 fn is_known(name: &str) -> bool {
     name.starts_with("mcp__") || KNOWN_TOOLS.contains(&name)

@@ -2,11 +2,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use gobby_core::acp::CallbackError;
 use gobby_core::acp::claude::{ClaudeControlCallback, ClaudeControlRequest};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::time::timeout;
 
 use super::Chat;
 use super::delivery::{Anchor, Delivery};
@@ -15,6 +17,8 @@ use super::ports::StagedContext;
 use crate::build_compaction_context;
 use crate::hosts::state::Callbacks;
 use crate::turn_hooks::ToolResult;
+
+const TRANSCRIPT_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) const TURN_OVER: &str = "This turn is over";
 const NOT_AVAILABLE: &str = "The host serves no tools";
@@ -149,12 +153,9 @@ impl Chat {
         if std::mem::replace(&mut self.state().transcript_reported, true) {
             return;
         }
-        if self
-            .port
-            .transcript(&self.target, Path::new(path))
-            .await
-            .is_err()
-        {
+        // A tool decision waits for this, and the CLI waits for the decision.
+        let report = self.port.transcript(&self.target, Path::new(path));
+        if !matches!(timeout(TRANSCRIPT_LIMIT, report).await, Ok(Ok(()))) {
             self.state().transcript_reported = false;
         }
     }
@@ -172,6 +173,7 @@ impl Chat {
             return json!({});
         };
         let name = input["tool_name"].as_str().unwrap_or_default();
+        self.note_plan_file(turn, name, &input["tool_input"]).await;
         let id = input["tool_use_id"].as_str().map(str::to_owned);
         let mcp = name
             .strip_prefix("mcp__")

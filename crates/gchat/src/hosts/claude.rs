@@ -1,6 +1,7 @@
 //! Runs Claude Code as the provider of a web chat.
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ mod delivery;
 mod events;
 mod hooks;
 mod permissions;
+mod plan_file;
 pub mod ports;
 mod process;
 #[cfg(all(test, unix))]
@@ -76,6 +78,8 @@ struct ChatState {
     /// Context that did not fit the answer to an automatic compaction. It joins the queue at
     /// the main agent's next answer. A daemon restart before that loses it.
     owed: Vec<Value>,
+    /// The plan file this chat last wrote in plan mode, with links resolved.
+    plan_file: Option<PathBuf>,
     transcript_reported: bool,
     turn: Option<Arc<Turn>>,
 }
@@ -131,6 +135,7 @@ impl Chat {
             resume: launch.provider_resume_id.clone(),
             history,
             owed: Vec::new(),
+            plan_file: None,
             transcript_reported: false,
             turn: None,
         };

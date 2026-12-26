@@ -216,6 +216,7 @@ struct State {
     steps: Vec<&'static str>,
     results: Vec<Option<TurnStreamError>>,
     hold_tools: bool,
+    hold_transcript: bool,
     /// What the BeforeTool rules answer. `Null` stands for rules that failed.
     judgement: Option<Value>,
     /// The pinned policy, when it is enabled.
@@ -420,7 +421,14 @@ impl ClaudePort for Fake {
         path: &'a Path,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            self.state().transcripts.push(path.into());
+            let hold = {
+                let mut state = self.state();
+                state.transcripts.push(path.into());
+                state.hold_transcript
+            };
+            if hold {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         })
     }
@@ -602,6 +610,7 @@ impl Rig {
                 steps: Vec::new(),
                 results: Vec::new(),
                 hold_tools: false,
+                hold_transcript: false,
                 judgement: None,
                 sandbox: None,
                 sandbox_prepare: None,

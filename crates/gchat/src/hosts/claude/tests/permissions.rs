@@ -303,6 +303,16 @@ async fn rules_that_never_answer_deny_the_call_before_the_cli_stops_waiting() {
 }
 
 #[tokio::test]
+async fn a_transcript_report_that_hangs_does_not_hold_up_the_decision() {
+    let rig = one_turn(ChatMode::Bypass, "call('Write', WRITE, 't1')");
+    rig.fake.state().hold_transcript = true;
+    rig.turn("first").await;
+    let answers = rig.answers("PreToolUse");
+    assert_eq!(answers.len(), 1);
+    assert!(!denied(&answers[0]));
+}
+
+#[tokio::test]
 async fn a_question_is_asked_once_for_the_hook_and_the_permission_request() {
     let rig = one_turn(ChatMode::Normal, "tool('t1')\ncall('Write', WRITE, 't1')");
     rig.send("chat_message", "first").await;
@@ -663,6 +673,12 @@ async fn only_a_plan_file_the_chat_wrote_itself_is_read() {
         ),
         ("no plan file", "wrote(inside('notes.md'), 'the plan')\n"),
         ("empty", "wrote(PLAN, ' ')\n"),
+        ("unreadable", "wrote(PLAN, 'the plan')\nos.chmod(PLAN, 0)\n"),
+        (
+            "too large",
+            "wrote(PLAN, 'the plan')\n\
+             with open(PLAN, 'w') as file:\n    file.write('a' * (1024 * 1024 + 1))\n",
+        ),
         (
             "replaced by a link",
             "wrote(PLAN, 'the plan')\nwrote(inside('notes.md'), 'other')\n\
