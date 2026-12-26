@@ -20,6 +20,8 @@
 //! recordings' `skill_reference_pointer` fields only.
 #![cfg(unix)]
 mod support;
+#[path = "plan_file_route/expansion.rs"]
+mod expansion;
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
