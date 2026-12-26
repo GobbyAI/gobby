@@ -362,7 +362,7 @@ fn hub_scratch_checks_provider_roots_before_temp() {
     };
     let nested_first = PathHost {
         plan_provider_dirs: vec![
-            ("inactive".into(), ".active/nested".into()),
+            ("inactive".into(), ".active/plans".into()),
             ("active".into(), ".active".into()),
         ],
         ..host.clone()
@@ -383,12 +383,12 @@ fn hub_scratch_checks_provider_roots_before_temp() {
     check([
         (
             "active directory",
-            when(&host, input(active.join("draft")), " ACTIVE "),
+            when(&host, input(active.join("plans/draft.md")), " ACTIVE "),
             Some(true),
         ),
         (
             "home-relative active directory",
-            when(&host, input("~/.active/draft"), "active"),
+            when(&host, input("~/.active/plans/draft.md"), "active"),
             Some(true),
         ),
         (
@@ -421,12 +421,12 @@ fn hub_scratch_checks_provider_roots_before_temp() {
         ),
         (
             "relative scratch rejected",
-            when(&no_project, input(".active/draft"), "active"),
+            when(&no_project, input(".active/plans/draft.md"), "active"),
             Some(false),
         ),
         (
             "home-relative scratch without a project",
-            when(&no_project, input("~/.active/draft"), "active"),
+            when(&no_project, input("~/.active/plans/draft.md"), "active"),
             Some(true),
         ),
         (
@@ -461,12 +461,16 @@ fn hub_scratch_checks_provider_roots_before_temp() {
         ),
         (
             "inactive under temp",
-            when(&host, input(inactive.join("draft")), "active"),
+            when(&host, input(inactive.join("plans/draft.md")), "active"),
             Some(false),
         ),
         (
             "traversal into an inactive provider root",
-            when(&host, input(active.join("../.inactive/draft")), "active"),
+            when(
+                &host,
+                input(active.join("../.inactive/plans/draft.md")),
+                "active",
+            ),
             Some(false),
         ),
         (
@@ -486,12 +490,20 @@ fn hub_scratch_checks_provider_roots_before_temp() {
         ),
         (
             "first provider root is inactive",
-            when(&nested_first, input(active.join("nested/draft")), "active"),
+            when(
+                &nested_first,
+                input(active.join("plans/draft.md")),
+                "active",
+            ),
             Some(false),
         ),
         (
             "first provider root is active",
-            when(&parent_first, input(active.join("nested/draft")), "active"),
+            when(
+                &parent_first,
+                input(active.join("plans/draft.md")),
+                "active",
+            ),
             Some(true),
         ),
         (
@@ -536,6 +548,10 @@ impl NodeCheckoutBackend for Node {
                     }
                     "/node/home/.active/project/.gobby/plans/loop.md" => {
                         return Err(NodeReadError::Command(CheckoutReadCode::LinkLoop));
+                    }
+                    "/node/home/.active/plans/linked.md"
+                    | "/node/home/.active/plans/../settings.json" => {
+                        "/node/home/.active/settings.json".into()
                     }
                     "/node/home/.inactive" => "/node/temp/inactive".into(),
                     "/tmp" => "/node/posix-temp".into(),
@@ -617,7 +633,7 @@ fn node_plan_write_uses_only_resolved_node_targets_and_roots() {
         ),
         (
             "node active provider",
-            answer(&host, "/node/home/.active/draft", false, false),
+            answer(&host, "/node/home/.active/plans/draft.md", false, false),
             Some(true),
         ),
         (
@@ -637,12 +653,17 @@ fn node_plan_write_uses_only_resolved_node_targets_and_roots() {
         ),
         (
             "inactive node root beats temp",
-            answer(&host, "/node/temp/inactive/draft", false, false),
+            answer(&host, "/node/temp/inactive/plans/draft.md", false, false),
             Some(false),
         ),
         (
             "provider directory prefix is not a component match",
-            answer(&host, "/node/home/.active-other/draft", false, false),
+            answer(
+                &host,
+                "/node/home/.active-other/plans/draft.md",
+                false,
+                false,
+            ),
             Some(false),
         ),
         (
@@ -661,6 +682,108 @@ fn node_plan_write_uses_only_resolved_node_targets_and_roots() {
             Some(false),
         ),
     ]);
+}
+
+/// Files a provider reads as settings, hooks, skills or commands, and names that only look
+/// like a plan. None is a plan file directly in the provider's `plans`.
+const PROVIDER_FILES: [(&str, &str); 9] = [
+    ("settings", "settings.json"),
+    ("hook", "hooks/start.sh"),
+    ("skill", "skills/sample/SKILL.md"),
+    ("command", "commands/sample.md"),
+    ("Markdown beside plans", "notes.md"),
+    ("other suffix in plans", "plans/run.sh"),
+    ("no suffix in plans", "plans/draft"),
+    ("directory below plans", "plans/nested/draft.md"),
+    ("traversal out of plans", "plans/../settings.json"),
+];
+
+#[test]
+fn hub_provider_directory_admits_only_its_plan_files() {
+    let hub = Hub::new();
+    let host = hub.host();
+    let active = hub.home.join(".active");
+    let when = |tool| local(&host, PLAN_WRITE, &write(tool, "active", false));
+    let plan = active.join("plans/draft.md");
+    // Judged before `plans` exists: a provider without the directory gets no wider access.
+    let refused =
+        PROVIDER_FILES.map(|(name, file)| (name, when(input(active.join(file))), Some(false)));
+    fs::create_dir(active.join("plans")).expect("plans directory");
+    fs::write(active.join("settings.json"), "{}").expect("settings file");
+    symlink("../settings.json", active.join("plans/linked.md")).expect("link inside plans");
+    let linked = Hub::new();
+    fs::create_dir(linked.home.join(".active/commands")).expect("commands directory");
+    symlink("commands", linked.home.join(".active/plans")).expect("linked plans directory");
+    check(refused.into_iter().chain([
+        ("plan file", when(input(&plan)), Some(true)),
+        (
+            "link inside plans to the settings",
+            when(input(active.join("plans/linked.md"))),
+            Some(false),
+        ),
+        (
+            "several plan files",
+            when(json!({"file_paths": [plan, active.join("plans/second.md")]})),
+            Some(true),
+        ),
+        (
+            "one bad target among several",
+            when(json!({"file_paths": [plan, active.join("settings.json")]})),
+            Some(false),
+        ),
+        (
+            "plans directory is a link",
+            local(
+                &linked.host(),
+                PLAN_WRITE,
+                &write(input("~/.active/plans/draft.md"), "active", false),
+            ),
+            Some(false),
+        ),
+    ]));
+}
+
+#[test]
+fn node_provider_directory_admits_only_its_plan_files() {
+    let host = PathHost {
+        plan_project_path: Some("/node/work".into()),
+        plan_provider_dirs: dirs(),
+        ..PathHost::default()
+    };
+    let when = |tool| {
+        let checkout = LocalCheckout::default();
+        let mut node = Node::default();
+        let mut reads = CheckoutReads::new(
+            EpochScope::Remote(MACHINE),
+            "/node/work",
+            &checkout,
+            &mut node,
+        );
+        call_path_helper(
+            &mut reads,
+            &host,
+            &mut NativeCompiler,
+            PLAN_WRITE,
+            &write(tool, "active", false),
+        )
+    };
+    let active = Path::new("/node/home/.active");
+    let plan = active.join("plans/draft.md");
+    let refused =
+        PROVIDER_FILES.map(|(name, file)| (name, when(input(active.join(file))), Some(false)));
+    check(refused.into_iter().chain([
+        ("plan file", when(input(&plan)), Some(true)),
+        (
+            "link inside plans to the settings",
+            when(input(active.join("plans/linked.md"))),
+            Some(false),
+        ),
+        (
+            "one bad target among several",
+            when(json!({"file_paths": [plan, active.join("settings.json")]})),
+            Some(false),
+        ),
+    ]));
 }
 
 struct NodeWithRootFailure {
