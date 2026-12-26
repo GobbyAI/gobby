@@ -130,3 +130,19 @@ async fn conflicting_selector_keeps_agent_project() -> Result<()> {
     assert_eq!(body["scope"]["session_id"], json!(SESSION));
     Ok(())
 }
+
+#[tokio::test]
+async fn operator_project_selector_requires_a_uuid() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let door = ObsDoor::new(&db).await?;
+    let request = Request::get(format!("/api/admin/usage/ledger?session_id={SESSION}"))
+        .header("host", "127.0.0.1:60887")
+        .header("cookie", format!("gobby_session={TOKEN}"))
+        .header("X-Gobby-Project-Id", "invalid-project")
+        .body(Body::empty())?;
+    let reply = door.request(request).await?;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.json()?["detail"], "Invalid calling project");
+    Ok(())
+}
