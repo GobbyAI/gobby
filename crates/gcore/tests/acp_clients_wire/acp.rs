@@ -1270,6 +1270,31 @@ async fn scoped_permission_cancels_invalid_and_contradictory_execute_frames() {
 }
 
 #[tokio::test]
+async fn scoped_permission_cancels_read_only_names_with_mutating_kinds() {
+    let requests = ["edit", "delete", "move"]
+        .into_iter()
+        .map(|kind| {
+            let mut params = scoped_permission_request();
+            params["toolCall"]["name"] = json!("read_file");
+            params["toolCall"]["kind"] = json!(kind);
+            params
+        })
+        .collect();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        let allow = allow();
+        Arc::new(move |request| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            allow(request)
+        })
+    };
+    let outcomes = scoped_permission_dialogue(requests, callback).await;
+    assert_eq!(outcomes, vec![json!({"outcome":"cancelled"}); 3]);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn scoped_permission_accepts_named_shell_execute() {
     let mut params = recorded_execute_permission();
     params["toolCall"]["name"] = json!("run_shell_command");
