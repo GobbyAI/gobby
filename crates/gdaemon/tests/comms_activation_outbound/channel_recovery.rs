@@ -8,7 +8,7 @@ use gobby_comms::adapter::AdapterError;
 use gobby_comms::model::ChannelConfig;
 use serde_json::{Value, json};
 
-use super::channel_fixtures::{ChannelRig, PRIVATE, path};
+use super::channel_fixtures::{ChannelRig, PRIVATE, Seen, path};
 use super::fixtures::{WAIT, take_lease};
 
 const RETRY: Duration = Duration::from_millis(200);
@@ -135,12 +135,77 @@ async fn a_newer_applied_change_ends_the_recovery_of_an_older_one() -> Result<()
     Ok(())
 }
 
-/// The channel is gone, so no later request could end its adapter.
+/// Another channel connects under the name that the recovery wants, and keeps the name's turn.
 #[tokio::test]
-async fn a_deleted_channel_disconnects_when_the_store_is_back() -> Result<()> {
-    let rig = ChannelRig::retrying(RETRY).await?;
+async fn a_stop_ends_a_recovery_that_waits_for_a_name() -> Result<()> {
+    let retry = Duration::from_secs(2);
+    let (rig, channel) = disconnected("recovery-renamed", retry).await?;
+    store_returns(&rig).await?;
+    let holder = rig.stored("recovery-taken", "slack", json!({})).await?;
+    let (entered, resume) = rig.platform.hold(&holder.name);
+    let update = rig.put(&holder, json!({"config": {"note": "held"}}));
+    let stopped = async {
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .context("the holder never connected")?;
+        let names = format!(
+            "UPDATE comms_channels SET name = 'recovery-moved' WHERE id = '{}'; \
+             UPDATE comms_channels SET name = '{}' WHERE id = '{}'",
+            holder.id, holder.name, channel.id
+        );
+        rig.execute(&names).await?;
+        tokio::time::sleep(retry * 2).await;
+        rig.platform.drain();
+        rig.runtime.stop().await;
+        // This change needs the channel's turn, which the recovery has until it ends.
+        let disable = rig.put(&channel, json!({"enabled": false}));
+        let ended = tokio::time::timeout(retry, disable).await;
+        resume.notify_one();
+        let (status, body) = ended.context("the recovery outlived the stop")??;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    };
+    tokio::try_join!(update, stopped)?;
+    let connects = |seen: &Seen| matches!(seen, Seen::Connect(seen) if seen.id == channel.id);
+    assert!(!rig.platform.drain().iter().any(connects));
+    assert_eq!(rig.adapters(), []);
+    Ok(())
+}
+
+/// The teardown of another channel keeps the runtime's lock while the recovery waits for it.
+#[tokio::test]
+async fn a_recovery_whose_lease_ends_behind_a_teardown_touches_nothing() -> Result<()> {
+    let retry = Duration::from_secs(2);
+    let (rig, channel) = undeleted("recovery-queued", retry).await?;
+    store_returns(&rig).await?;
+    let other = rig.active("recovery-other", "slack", json!({})).await?;
+    let (entered, resume) = rig.platform.hold_disconnect(other.id);
+    let teardown = async {
+        rig.runtime.deactivate(&other.name, Some(&other)).await;
+        anyhow::Ok(())
+    };
+    let successor = async {
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .context("the other channel never disconnected")?;
+        tokio::time::sleep(retry * 2).await;
+        take_lease(&rig.pool, 2).await?;
+        rig.platform.drain();
+        resume.notify_one();
+        Ok(())
+    };
+    tokio::try_join!(teardown, successor)?;
+    tokio::time::sleep(RETRY).await;
+    assert_eq!(rig.platform.drain(), []);
+    assert_eq!(rig.adapters(), [(channel.name.clone(), channel.id)]);
+    Ok(())
+}
+
+/// A leased daemon whose store went away while a committed deletion was to end the adapter.
+async fn undeleted(name: &str, retry: Duration) -> Result<(ChannelRig, ChannelConfig)> {
+    let rig = ChannelRig::retrying(retry).await?;
     take_lease(&rig.pool, 1).await?;
-    let channel = rig.active("recovery-deleted", "slack", json!({})).await?;
+    let channel = rig.active(name, "slack", json!({})).await?;
     let (entered, resume) = rig.platform.hold(&channel.name);
     let update = rig.put(&channel, json!({"config": {"note": "first"}}));
     let route = path(&channel);
@@ -168,6 +233,13 @@ async fn a_deleted_channel_disconnects_when_the_store_is_back() -> Result<()> {
     let (_, (status, body)) = tokio::try_join!(update, outage)?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(rig.adapters(), [(channel.name.clone(), channel.id)]);
+    Ok((rig, channel))
+}
+
+/// The channel is gone, so no later request could end its adapter.
+#[tokio::test]
+async fn a_deleted_channel_disconnects_when_the_store_is_back() -> Result<()> {
+    let (rig, _) = undeleted("recovery-deleted", RETRY).await?;
     store_returns(&rig).await?;
     until("the deleted channel stayed connected", || {
         rig.adapters().is_empty()

@@ -583,24 +583,31 @@ impl Owner {
         channel: &ChannelConfig,
         stops: &watch::Receiver<u64>,
     ) -> Result<(), Change> {
-        let stopped = || stops.has_changed().unwrap_or(true);
+        // The runtime asks this under the lock that a stop needs too, so no stop falls between
+        // the answer and the effect, and waiting for that lock cannot outlive the lease.
+        let allowed = || !stops.has_changed().unwrap_or(true) && self.same_lease().is_ok();
+        let mut stopping = stops.clone();
         let mut wanted = self.wanted(channel.id).await?;
-        if stopped() {
+        let runtime = &self.parts.runtime;
+        if !runtime
+            .deactivate_while(&channel.name, Some(channel), &allowed)
+            .await
+        {
+            self.same_lease()?;
             return Ok(());
         }
-        let runtime = &self.parts.runtime;
-        runtime.deactivate(&channel.name, Some(channel)).await;
         // The channel may have lost its name to another one by now. Whoever takes the name after
         // this read waits for the name's turn, and so connects last.
         while let Some(before) = wanted {
             let named = self.turn(Turn::Name(before.name.clone()));
-            let _named = named.lock().await;
+            let _named = tokio::select! {
+                biased;
+                _ = stopping.changed() => break,
+                held = named.lock() => held,
+            };
             wanted = self.wanted(channel.id).await?;
-            if stopped() {
-                break;
-            }
             if let Some(current) = wanted.as_ref().filter(|now| now.name == before.name) {
-                runtime.activate_or_retry(current).await;
+                runtime.activate_or_retry_while(current, &allowed).await;
                 break;
             }
         }
