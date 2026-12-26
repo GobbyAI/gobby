@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gobby_code::node::hub::job_reconcile::{
     NightlyReconcileReceipt, reconcile_project_with_gateway,
@@ -16,7 +16,7 @@ use tokio::task::{JoinSet, spawn_blocking};
 use super::child::redact;
 use super::maintenance::{Eligibility, MaintenanceLaunch, resolve_indexed_project};
 use super::run::{JobOutcome, JobSlot};
-use super::sync::{FailureKind, IndexedProject, StoreError};
+use super::sync::{IndexedProject, ProjectionFailure, StoreError};
 use command::{ScopedGcode, UNCONFIRMED_CHILD};
 
 mod command;
@@ -37,7 +37,15 @@ pub trait NightlyStore: Send + Sync {
 
     fn add_child_authority(&self, _env: &mut ProviderEnvironment) {}
 
-    fn record_repair(&self, _run_id: &str, _project_id: &str, _root: &Path, _status: &str) {}
+    fn record_repair(
+        &self,
+        _run_id: &str,
+        _project_id: &str,
+        _root: &Path,
+        _duration: Duration,
+        _result: Result<(), &ProjectionFailure>,
+    ) {
+    }
 }
 
 /// Runs at most one nightly pass on this scheduler's project inventory.
@@ -265,14 +273,15 @@ impl Pass {
             &self.cancel,
         )
         .with_admission(&admit);
+        let started = Instant::now();
         let repair = gcode.repair();
-        let status = match &repair {
-            Ok(()) => "completed",
-            Err(error) if error.kind == FailureKind::Timeout => "timed_out",
-            Err(_) => "failed",
-        };
-        self.store
-            .record_repair(&self.run_id, project_id, root, status);
+        self.store.record_repair(
+            &self.run_id,
+            project_id,
+            root,
+            started.elapsed(),
+            repair.as_ref().copied(),
+        );
         repair.map_err(|error| error.to_string())?;
         let receipt = reconcile_project_with_gateway(
             &mut gcode,

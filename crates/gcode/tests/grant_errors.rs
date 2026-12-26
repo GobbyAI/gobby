@@ -95,50 +95,56 @@ fn isolated_gcode_with_env(
 
 #[test]
 fn nightly_fence_environment_repair() {
-    assert_malformed_fence_refused(&["repair"]);
+    assert_eq!(malformed_fence_refusals(&["repair"]), [true; 3]);
 }
 
 #[test]
 fn nightly_fence_environment_full_index() {
-    assert_malformed_fence_refused(&["index", "--full"]);
+    assert_eq!(malformed_fence_refusals(&["index", "--full"]), [true; 3]);
 }
 
 #[test]
 fn nightly_fence_environment_vector_rebuild() {
-    assert_malformed_fence_refused(&["vector", "rebuild"]);
+    assert_eq!(malformed_fence_refusals(&["vector", "rebuild"]), [true; 3]);
 }
 
 #[test]
 fn nightly_fence_environment_full_vector_rebuild() {
-    assert_malformed_fence_refused(&["vector", "rebuild", "--full"]);
+    assert_eq!(
+        malformed_fence_refusals(&["vector", "rebuild", "--full"]),
+        [true; 3]
+    );
 }
 
 #[test]
 fn nightly_fence_environment_vector_reconcile() {
-    assert_malformed_fence_refused(&["vector", "reconcile"]);
+    assert_eq!(
+        malformed_fence_refusals(&["vector", "reconcile"]),
+        [true; 3]
+    );
 }
 
-fn assert_malformed_fence_refused(command: &[&str]) {
+fn malformed_fence_refusals(command: &[&str]) -> [bool; 3] {
+    const TOKEN: &str = "private-fence-token-fixture";
+    const EPOCH: &str = "9241481713";
+    const INVALID_EPOCH: &str = "private-fence-epoch-fixture";
     let home = tempfile::tempdir().expect("temporary home");
     let project = tempfile::tempdir().expect("temporary project");
-    let invalid: &[&[(&str, &str)]] = &[
-        &[(EPOCH_ENV, "1")],
-        &[(TOKEN_ENV, "fixture")],
-        &[(TOKEN_ENV, "fixture"), (EPOCH_ENV, "invalid")],
+    let invalid: [&[(&str, &str)]; 3] = [
+        &[(EPOCH_ENV, EPOCH)],
+        &[(TOKEN_ENV, TOKEN)],
+        &[(TOKEN_ENV, TOKEN), (EPOCH_ENV, INVALID_EPOCH)],
     ];
 
-    for environment in invalid {
+    invalid.map(|environment| {
         let output = isolated_gcode_with_env(home.path(), project.path(), command, environment);
         let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success(),
-            "{command:?} accepted a malformed fence"
-        );
-        assert!(
-            diagnostic.contains("invalid write fence environment"),
-            "{command:?} reached unrelated dispatch: {diagnostic}"
-        );
-    }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for value in [TOKEN, EPOCH, INVALID_EPOCH] {
+            assert!(!diagnostic.contains(value) && !stdout.contains(value));
+        }
+        !output.status.success() && diagnostic.contains("invalid write fence environment")
+    })
 }
 
 fn parse_error_payload(output: &Output) -> Value {

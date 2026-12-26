@@ -23,6 +23,7 @@ use super::{
 use crate::family::active_flag;
 use crate::jobs::maintenance_launch::ManagedMaintenanceLaunch;
 use crate::jobs::maintenance_log::MaintenanceLog;
+use crate::jobs::sync::ProjectionFailure;
 use crate::jobs::sync_hub::{expand_root, store_error};
 
 pub const HANDLER: &str = "code-index:nightly-repair";
@@ -181,13 +182,20 @@ impl NightlyStore for HubStore {
         env.insert(EPOCH_ENV.into(), self.fence.epoch().to_string().into());
     }
 
-    fn record_repair(&self, run_id: &str, project_id: &str, root: &Path, status: &str) {
+    fn record_repair(
+        &self,
+        run_id: &str,
+        project_id: &str,
+        root: &Path,
+        duration: Duration,
+        result: Result<(), &ProjectionFailure>,
+    ) {
         if self.lease.check().is_err() {
             return;
         }
         if let Err(error) = self
             .log
-            .record_nightly_repair(run_id, project_id, root, status)
+            .record_nightly_repair(run_id, project_id, root, duration, result)
         {
             log::warn!("Nightly repair maintenance record could not be written: {error}");
         }

@@ -1664,7 +1664,6 @@ fn reuse_with_an_earlier_expiry_is_not_reconciled_early() -> anyhow::Result<()> 
             std::time::Instant::now() < deadline,
             "the clock passes the earlier request"
         );
-        std::thread::sleep(StdDuration::from_millis(100));
     }
     client.execute(
         "SELECT gobby_agent_auth.reconcile_daemon($1)",
