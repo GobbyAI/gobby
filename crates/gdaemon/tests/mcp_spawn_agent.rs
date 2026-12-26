@@ -492,6 +492,9 @@ async fn seed(pool: &Pool, path: &str) -> Result<()> {
     let definition = json!({
         "name": "synthetic-open-recipient",
         "surfaces": ["spawn"],
+        "provider": "claude",
+        "model": "synthetic-model",
+        "reasoning_effort": "medium",
         "prompts": {"agent": "Synthetic caller."},
         "spawnable_agents": ["synthetic-allowed-child"],
         "workflows": {"rule_selectors": {}}
@@ -517,6 +520,8 @@ async fn seed(pool: &Pool, path: &str) -> Result<()> {
                     'claude', 'Synthetic caller.', 'synthetic-open-recipient', 'running');
          UPDATE sessions SET agent_run_id = '97000000-0000-4000-8000-000000000001',
                              agent_depth = 1, parent_session_id = '{PARENT}' WHERE id = '{CALLER}';
+         INSERT INTO session_variables (session_id, variables)
+             VALUES ('{CALLER}', jsonb_build_object('_agent_type', 'synthetic-open-recipient'));
          INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
             VALUES ('{TASK}', '{PROJECT}', 'Synthetic task', 1, '{PARENT}');"
         ))

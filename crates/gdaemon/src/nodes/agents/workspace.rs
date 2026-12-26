@@ -212,7 +212,7 @@ fn existing_record(
 }
 
 #[cfg(unix)]
-async fn create(record: &WorkspaceRecord) -> Result<()> {
+pub(crate) async fn create(record: &WorkspaceRecord) -> Result<()> {
     let base = record
         .base_branch
         .as_deref()

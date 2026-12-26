@@ -574,13 +574,11 @@ fn an_uncertain_health_probe_leaves_the_run_running() -> Result<()> {
             health.release.notify_one();
             notified(&health.returned).await?;
             assert_eq!(io.health_checks.load(Ordering::SeqCst), 2);
+            let check =
+                tokio::time::timeout(Duration::from_secs(1), wait_for_status(pool, run, "error"))
+                    .await;
             assert!(
-                tokio::time::timeout(
-                    Duration::from_secs(1),
-                    wait_for_status(pool, run, "error"),
-                )
-                .await
-                .is_err(),
+                check.is_err(),
                 "an uncertain probe must leave the run unsettled"
             );
             assert_eq!(run_status(pool, run).await?, "running");

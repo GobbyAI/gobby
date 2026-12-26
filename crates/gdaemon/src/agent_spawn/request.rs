@@ -63,6 +63,19 @@ impl SpawnArgs {
         if self.timeout.is_some_and(|timeout| timeout < 0.0) {
             return Some(refusal("timeout must not be negative"));
         }
+        if self
+            .checkout_mode
+            .as_deref()
+            .is_some_and(|mode| !matches!(mode, "none" | "worktree" | "clone"))
+        {
+            return Some(refusal("Invalid checkout_mode"));
+        }
+        if self.worktree_id.is_some() && self.clone_id.is_some() {
+            return Some(refusal("Choose one existing checkout"));
+        }
+        if !matches!(self.droid_mode.as_str(), "exec" | "interactive") {
+            return Some(refusal("Invalid droid_mode"));
+        }
         None
     }
 }

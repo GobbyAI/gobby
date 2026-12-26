@@ -204,6 +204,7 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         broker,
         deps.services.get::<gobby_terminals::WorkspaceRead>(),
+        deps.services.get::<crate::agent_spawn::SpawnSlot>(),
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));

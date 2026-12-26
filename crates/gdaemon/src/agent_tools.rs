@@ -9,6 +9,8 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolSe
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::session_variables::SessionVariableError;
 use gobby_tasks::detail::resolve_mcp_task_reference;
+
+use crate::agent_spawn::SpawnSlot;
 use gobby_terminals::WorkspaceRead;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -24,6 +26,7 @@ mod attachment_facts;
 pub(crate) mod attachment_wakes;
 mod attachments;
 pub(crate) mod daemon_notices;
+mod spawn;
 mod spawn_preview;
 
 pub use assignment::install_assignment_notifier;
@@ -35,6 +38,7 @@ pub(crate) fn family(
     pool: Arc<Pool>,
     broker: Option<BroadcastBroker>,
     workspaces: Option<Arc<WorkspaceRead>>,
+    spawn: Option<Arc<SpawnSlot>>,
     #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
 ) -> Box<dyn ToolFamily> {
     let wakes = Arc::new(attachment_wakes::WorkerWake {
@@ -49,6 +53,7 @@ pub(crate) fn family(
         wakes,
         broker,
         workspaces,
+        spawn,
     })
 }
 
@@ -56,6 +61,7 @@ struct AgentTools {
     pool: Arc<Pool>,
     wakes: Arc<attachment_wakes::WorkerWake>,
     broker: Option<BroadcastBroker>,
+    spawn: Option<Arc<SpawnSlot>>,
     /// Announces the pane labels a definition change clears; served only when both
     /// workspace routes are native.
     workspaces: Option<Arc<WorkspaceRead>>,
@@ -118,6 +124,7 @@ impl ToolFamily for AgentTools {
             attachments::get_tool(Arc::clone(&self.pool)),
         ];
         tools.extend(spawn_preview::tools(Arc::clone(&self.pool)));
+        tools.push(spawn::tool(self.spawn.clone()));
         ToolServer::new(
             "gobby-agents",
             "Agent spawning - start, monitor, and manage subagents",
