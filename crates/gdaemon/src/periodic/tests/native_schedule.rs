@@ -497,6 +497,15 @@ async fn one_safe_periodic_warning_follows_each_generation() {
         assert_eq!(sweep.refused, Some(format!("refused:{WORKER_REFUSAL}")));
     }
 
+    handle.detach(GENERATION);
+    settle_for(SECOND).await;
+    assert_eq!(registry.generation(), Some(GENERATION + 1));
+    assert_eq!(
+        withheld(&registry, "cron-tick").as_deref(),
+        Some("withheld:CronScheduler"),
+        "late removal of the old generation preserves the newer report"
+    );
+
     handle.drain().await;
     let warnings = warnings();
     assert_eq!(warnings.len(), 2, "one warning per attached generation");
