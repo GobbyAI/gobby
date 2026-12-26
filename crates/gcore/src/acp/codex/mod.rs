@@ -73,6 +73,7 @@ pub struct CodexThreadOptions {
     pub terminal_context: Option<Value>,
     pub model: Option<String>,
     pub approval_policy: Option<String>,
+    pub approvals_reviewer: Option<String>,
     pub sandbox: Option<String>,
     pub ephemeral: bool,
     pub dynamic_tools: Option<Vec<Value>>,
@@ -382,6 +383,15 @@ impl CodexClient {
         let reported = [&result["cwd"], &data["cwd"]];
         remember_cwd(&mut lock(&self.shared.context), &thread.id, &reported, None);
         Ok(thread)
+    }
+
+    #[cfg(test)]
+    pub async fn resume_thread_with_options(
+        &self,
+        _id: &SessionId,
+        _options: CodexThreadOptions,
+    ) -> Result<CodexThread, ClientError> {
+        Err(ClientError::Unsupported("verified Codex resume".into()))
     }
 
     pub async fn list_threads(
@@ -712,3 +722,6 @@ async fn wait_for<T>(
 mod attach_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod authority_tests;
