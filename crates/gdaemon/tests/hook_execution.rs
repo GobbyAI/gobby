@@ -2870,7 +2870,7 @@ fn prepared_receipt() -> Value {
     })
 }
 
-/// A bound Grok or Droid delivery from the hub, under the `ENVELOPE` admission.
+/// A bound delivery from the hub, under the `ENVELOPE` admission.
 fn bound(source: &'static str, hook_type: &'static str, session: &str, cwd: &str) -> Delivery {
     let mut input = hub_tool_call(cwd);
     input["hook_event_name"] = json!(hook_type);
@@ -2879,6 +2879,78 @@ fn bound(source: &'static str, hook_type: &'static str, session: &str, cwd: &str
         .source(source)
         .header(session)
         .envelope(ENVELOPE)
+}
+
+#[test]
+fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Result<()> {
+    const CODEX_SESSION: &str = "22222222-3333-4444-8555-666666666666";
+    const AGY_SESSION: &str = "55555555-6666-4777-8888-999999999999";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(CODEX_SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    hub.session(AGY_SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    let mut failures = Vec::new();
+    for (source, hook, session, channel) in [
+        ("claude", "pre-tool-use", SESSION, "additionalContext"),
+        ("codex", "PreToolUse", CODEX_SESSION, "systemMessage"),
+        (
+            "codex",
+            "UserPromptSubmit",
+            CODEX_SESSION,
+            "additionalContext",
+        ),
+        ("agy", "PostInvocation", AGY_SESSION, "injectSteps"),
+    ] {
+        let variable = carried_context_variable(channel).context("a carried queue")?;
+        hub.variables(session, &json!({}))?;
+        let pass = Recorder::new(|| carrying(staging(), two_pages()));
+        let receipts = Receipts::new(prepared);
+        let execution = binding(
+            &hub,
+            Parts {
+                codex: Some(codex_port(&Built::default())),
+                ..with_receipts(&pass, &receipts)
+            },
+        );
+        let delivery = if source == "agy" {
+            Delivery::claude(
+                hook,
+                EpochScope::Local,
+                json!({
+                    "conversationId": EXTERNAL,
+                    "workspacePaths": [hub.project_dir],
+                    "machine_id": HUB,
+                }),
+            )
+            .source(source)
+            .header(session)
+            .envelope(ENVELOPE)
+        } else {
+            bound(source, hook, session, &hub.project_dir)
+        };
+        let outcome = run(&execution, &delivery)?;
+        let asks = receipts.seen();
+        let staged = asks
+            .first()
+            .and_then(|ask| ask.staged_effects["session_variables"].get(variable.as_ref()));
+        let rendered = outcome.ok().map(|outcome| json!(outcome.response));
+        if !rendered.as_ref().is_some_and(|response| {
+            response.get("_gobby_delivery_receipt") == Some(&prepared_receipt())
+                && response.to_string().contains("synthetic context line")
+        }) || !staged
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+            || asks.len() != 1
+            || asks.first().is_none_or(|ask| ask.session_id != session)
+        {
+            failures.push((source, hook));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "context and receipt remainder: {failures:?}"
+    );
+    Ok(())
 }
 
 /// degradation.py:168-221: a bound Grok or Droid delivery whose remainder a receipt can carry
