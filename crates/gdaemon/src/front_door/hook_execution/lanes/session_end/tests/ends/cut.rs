@@ -100,6 +100,10 @@ impl EndServices for HeldEnd {
         self.services.workflow_cleanup_available()
     }
 
+    fn wait_cutoff(&self) -> Option<std::time::Instant> {
+        self.services.wait_cutoff()
+    }
+
     fn live_terminal<'a>(
         &'a self,
         owner: WakeBinding<'a>,

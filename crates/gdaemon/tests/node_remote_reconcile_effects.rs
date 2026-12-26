@@ -1494,6 +1494,7 @@ fn clean_facts(dead: DeadReasonInputs) -> CleanExitFacts<'static> {
             run_counters: [1, 0],
             session_counters: [0, 0],
             transcript_counters: None,
+            transcript_cut: false,
             attested_turns: 0,
             closed_task: None,
             incomplete_step: None,

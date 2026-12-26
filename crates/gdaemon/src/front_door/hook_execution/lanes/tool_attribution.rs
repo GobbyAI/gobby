@@ -43,7 +43,7 @@ mod delivery;
 #[cfg(test)]
 mod tests;
 
-pub(super) use delivery::ToolDelivery;
+pub(super) use delivery::{ToolDelivery, settlement_cutoff};
 
 /// The task edit ledger the lane's shell receipt owner writes through.
 pub struct LaneShellLedger;
