@@ -10606,7 +10606,7 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   9. `set_channel_project` changes only the project and cannot overwrite a config change made in between.
   10. The gobby_chat type cannot be added (D28).
   11. A failed DELETE keeps the running adapter. A successful one disconnects that channel after the commit.
-  12. When changes to one channel overlap, the adapter follows the last stored row.
+  12. When changes to one channel overlap, the adapter follows the last stored row, also when the outcome of a commit is unknown. A channel connects under a name only while its row has that name, so a late change cannot displace a channel that took the name. A channel that takes a name waits while the former owner still connects under it.
 
 - **Dormant native Telegram adapter (#26755 pair 4g, landing 1116).** GREEN `83e31f9e`, candidate `a5cde21f92`, landed at `3a03b80fbf`. Lane difference report `032c5d2f` records the following behavior against Python.
 

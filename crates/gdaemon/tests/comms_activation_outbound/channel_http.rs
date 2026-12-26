@@ -372,6 +372,78 @@ async fn a_new_channel_can_take_a_name_while_its_old_owner_still_connects() -> R
     Ok(())
 }
 
+/// An update of the first channel has read its row and still waits for a connecting retry to
+/// end. Then the channel gives up its name by `parting`, and a second channel takes it and
+/// connects. The late update must not start the first channel under that name.
+async fn a_late_update_meets_a_reused_name(name: &str, parting: Method, body: Value) -> Result<()> {
+    let rig = ChannelRig::retrying(Duration::from_millis(200)).await?;
+    let old = rig.stored(name, "slack", json!({})).await?;
+    let down = AdapterError::Transient(PRIVATE.into());
+    rig.platform.fail(name, down);
+    assert!(!rig.runtime.activate_or_retry(&old).await);
+    let (entered, resume) = rig.platform.hold(name);
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .context("the retry never connected")?;
+    let late = rig.put(&old, json!({"config": {"note": "late"}}));
+    let reuse = async {
+        tokio::time::timeout(WAIT, async {
+            while rig.runtime.retry_status(name)["retry_pending"] == true {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the update never ended the retry")?;
+        let old_path = path(&old);
+        let part = rig.ask(parting, &old_path, body.clone());
+        let add = async {
+            tokio::time::timeout(WAIT, async {
+                while rig.row(old.id).await?["name"] == json!(name) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                anyhow::Ok(())
+            })
+            .await
+            .context("the first channel kept its name")??;
+            let body = json!({"channel_type": "slack", "name": name, "config": {}});
+            let added = rig.ask(Method::POST, CHANNELS, body).await?;
+            let connected = rig.adapters();
+            resume.notify_one();
+            anyhow::Ok((added, connected))
+        };
+        tokio::try_join!(part, add)
+    };
+    let all = async { tokio::try_join!(late, reuse) };
+    let (late, (parted, (added, connected))) = tokio::time::timeout(3 * WAIT, all)
+        .await
+        .context("the changes never ended")??;
+    assert!(
+        late.0.is_success() && parted.0.is_success(),
+        "{late:?} {parted:?}"
+    );
+    assert_eq!(added.0, StatusCode::OK, "{added:?}");
+    let new: Uuid = added.1["id"].as_str().context("the new id")?.parse()?;
+    let mut expected = vec![(name.to_owned(), new)];
+    assert_eq!(connected, expected, "the second channel connected first");
+    if let Some(moved) = body["name"].as_str() {
+        expected.push((moved.to_owned(), old.id));
+    }
+    expected.sort();
+    assert_eq!(rig.adapters(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_update_leaves_a_name_that_was_reused_after_a_rename() -> Result<()> {
+    let moved = json!({"name": "http-late-moved"});
+    a_late_update_meets_a_reused_name("http-late", Method::PUT, moved).await
+}
+
+#[tokio::test]
+async fn a_late_update_leaves_a_name_that_was_reused_after_a_delete() -> Result<()> {
+    a_late_update_meets_a_reused_name("http-late-gone", Method::DELETE, Value::Null).await
+}
+
 /// Python answers the raw database error, after it has disconnected the channel.
 #[tokio::test]
 async fn a_failed_delete_keeps_the_adapter_and_a_successful_one_retires_only_it() -> Result<()> {

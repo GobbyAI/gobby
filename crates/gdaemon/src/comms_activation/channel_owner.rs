@@ -62,8 +62,16 @@ pub struct NativeChannels(Arc<Owner>);
 
 struct Owner {
     parts: NativeChannelParts,
-    /// The lock of each channel whose adapter is being changed.
-    turns: Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
+    /// The locks of the adapter changes that are under way.
+    turns: Mutex<HashMap<Turn, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+/// What an adapter change locks: its channel first, then one name at a time. Nothing that holds
+/// a name waits for a channel, so no two changes wait for each other.
+#[derive(PartialEq, Eq, Hash)]
+enum Turn {
+    Channel(Uuid),
+    Name(String),
 }
 
 /// A stored channel with its times.
@@ -355,11 +363,13 @@ impl Owner {
         name: &str,
         project: &str,
     ) -> Result<Map<String, Value>, ChannelError> {
+        // Kept outside the transaction, because an uncertain commit loses its value.
+        let mut changed = None;
         let result: Result<_, Change> = self
             .parts
             .pool
             .transaction(None, async |tx| {
-                let channel = locked(tx, "name = $1", &name).await?;
+                let channel = &*changed.insert(locked(tx, "name = $1", &name).await?);
                 let row = tx
                     .query_opt(
                         "SELECT p.id, p.name, c.root_path FROM projects p \
@@ -391,18 +401,18 @@ impl Owner {
                     &[&channel.id, &id.to_string()],
                 )
                 .await?;
-                let answer = Map::from_iter([
+                Ok(Map::from_iter([
                     ("channel".to_owned(), json!(name)),
                     ("project_id".to_owned(), json!(id)),
                     ("project_name".to_owned(), json!(found)),
                     ("project_path".to_owned(), json!(root)),
-                ]);
-                Ok((channel, answer))
+                ]))
             })
             .await;
-        // Without its channel a failed change has no adapter to bring in line.
-        let (channel, answer) = result.map_err(ChannelError::from)?;
-        self.settle(&channel, Ok(answer)).await
+        match changed {
+            Some(channel) => self.settle(&channel, result).await,
+            None => result.map_err(ChannelError::from),
+        }
     }
 
     /// Every stored channel, or only the one with `id`.
@@ -492,30 +502,43 @@ impl Owner {
 
     /// Ends every adapter of the channel and connects the one its stored row now asks for.
     async fn apply_stored(&self, channel: &ChannelConfig) -> Result<(), Change> {
-        let turn = self.turn(channel.id);
+        let turn = self.turn(Turn::Channel(channel.id));
         let _held = turn.lock().await;
-        still_leased(&self.parts.pool)?;
-        let stored = self.stored(Some(channel.id)).await?.pop();
+        let mut wanted = self.wanted(channel.id).await?;
         let runtime = &self.parts.runtime;
         runtime.deactivate(&channel.name, Some(channel)).await;
-        let stored = stored.map(|stored| stored.channel);
-        // The dropped chat type has no credentials and stays inert.
-        let live = stored
-            .filter(|stored| stored.enabled && !credential_keys(&stored.channel_type).is_empty());
-        if let Some(live) = live {
-            runtime.activate_or_retry(&live).await;
+        // The channel may have lost its name to another one by now. Whoever takes the name after
+        // this read waits for the name's turn, and so connects last.
+        while let Some(before) = wanted {
+            let named = self.turn(Turn::Name(before.name.clone()));
+            let _named = named.lock().await;
+            wanted = self.wanted(channel.id).await?;
+            if let Some(current) = wanted.as_ref().filter(|now| now.name == before.name) {
+                runtime.activate_or_retry(current).await;
+                break;
+            }
         }
         Ok(())
     }
 
-    fn turn(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    /// The stored channel when it is to have an adapter. The dropped chat type has no
+    /// credentials and stays inert.
+    async fn wanted(&self, id: Uuid) -> Result<Option<ChannelConfig>, Change> {
+        still_leased(&self.parts.pool)?;
+        let stored = self.stored(Some(id)).await?.pop();
+        let stored = stored.map(|stored| stored.channel);
+        Ok(stored
+            .filter(|stored| stored.enabled && !credential_keys(&stored.channel_type).is_empty()))
+    }
+
+    fn turn(&self, of: Turn) -> Arc<tokio::sync::Mutex<()>> {
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
         turns.retain(|_, turn| turn.strong_count() > 0);
-        if let Some(turn) = turns.get(&id).and_then(Weak::upgrade) {
+        if let Some(turn) = turns.get(&of).and_then(Weak::upgrade) {
             return turn;
         }
         let turn = Arc::default();
-        turns.insert(id, Arc::downgrade(&turn));
+        turns.insert(of, Arc::downgrade(&turn));
         turn
     }
 

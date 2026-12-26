@@ -255,9 +255,20 @@ pub(super) struct ChannelRig {
 
 impl ChannelRig {
     pub(super) async fn open() -> Result<Self> {
+        Self::retrying(RetryPolicy::default().base).await
+    }
+
+    /// A channel that the platform could not serve is tried again after `base`.
+    pub(super) async fn retrying(base: Duration) -> Result<Self> {
         let database = crate::fixture_database::ready_database().context("isolated A8 hub")?;
+        let url = database.url().to_owned();
+        Self::through(database, &url, base).await
+    }
+
+    /// The daemon's pool reaches `database` at `url`.
+    pub(super) async fn through(database: RunDatabase, url: &str, base: Duration) -> Result<Self> {
         let pool = Arc::new(Pool::build(
-            database.url(),
+            url,
             PoolSettings {
                 max_size: 8,
                 application_name: "gobby-gdaemon-comms-channels-test".into(),
@@ -278,7 +289,10 @@ impl ChannelRig {
         let home = tempfile::tempdir()?;
         let secrets = Arc::new(SecretStore::new(pool.clone(), home.path().to_owned()));
         let platform = Arc::new(Platform::default());
-        let policy = RetryPolicy::default();
+        let policy = RetryPolicy {
+            base,
+            ..RetryPolicy::default()
+        };
         let runtime = ChannelRuntime::new(
             pool.clone(),
             Arc::new(Factory(platform.clone())),
