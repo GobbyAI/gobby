@@ -247,6 +247,10 @@ impl ChatHosts {
 }
 
 impl TurnHost for ChatHosts {
+    fn storage_owner(&self, target: &TurnIdentity) -> Option<state::StorageOwner> {
+        self.session(target)?.begin_storage()
+    }
+
     fn resolve<'a>(
         &'a self,
         conversation: &'a str,

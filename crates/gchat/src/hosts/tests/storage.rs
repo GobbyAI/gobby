@@ -6,6 +6,7 @@ use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 
 use super::*;
+use crate::hosts::state::StorageRole;
 use crate::store;
 
 async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
@@ -66,22 +67,22 @@ async fn storage_refuses_the_replaced_host_instance_for_an_equal_identity() -> R
     let rig = Rig::new();
     rig.hosts.prepare(&request("claude")).await.unwrap();
     let first = rig.hosts.session(&target()).unwrap();
-    let old = first.begin_storage();
-    rig.hosts.end(&target(), TurnEnd::Reset).await.unwrap();
+    let old = rig.hosts.storage_owner(&target()).unwrap();
+    // Leave the first generation live so only the registry check can distinguish
+    // the retired host from the replacement with the same durable identity.
+    rig.hosts.registry.sessions().remove(&target());
     rig.hosts.prepare(&request("claude")).await.unwrap();
     let second = rig.hosts.session(&target()).unwrap();
     assert_eq!(first.target, second.target);
     assert!(!Arc::ptr_eq(&first, &second));
-    let current = second.begin_storage();
+    let current = rig.hosts.storage_owner(&target()).unwrap();
 
-    let stale = pool
-        .transaction(None, async |tx| old.append_in(tx, "retired instance").await)
+    let stale = old
+        .append(&pool, StorageRole::Assistant, "retired instance", None)
         .await?;
-    assert!(stale.is_none());
-    let written = pool
-        .transaction(None, async |tx| {
-            current.append_in(tx, "current instance").await
-        })
+    assert!(stale.is_none(), "the retired host instance cannot append");
+    let written = current
+        .append(&pool, StorageRole::Assistant, "current instance", None)
         .await?;
     assert!(
         written.is_some(),
@@ -98,15 +99,50 @@ async fn storage_refuses_an_earlier_generation_of_the_same_host_instance() -> Re
     let rig = Rig::new();
     rig.hosts.prepare(&request("claude")).await.unwrap();
     let session = rig.hosts.session(&target()).unwrap();
-    let old = session.begin_storage();
-    let current = session.begin_storage();
+    let old = rig.hosts.storage_owner(&target()).unwrap();
+    let mut locker = pool.get().await?;
+    let lock = locker.transaction().await?;
+    lock.query_one(
+        "SELECT id FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
+        &[&Uuid::parse_str(SESSION)?],
+    )
+    .await?;
+    let replace_while_waiting = async {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut observations = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                observations.tick().await;
+                let waiting: bool = lock
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND pid IS NOT NULL
+                          AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await?
+                    .try_get(0)?;
+                if waiting {
+                    return Ok::<_, tokio_postgres::Error>(());
+                }
+            }
+        })
+        .await??;
+        let current = rig.hosts.storage_owner(&target()).unwrap();
+        assert!(Arc::ptr_eq(
+            &session,
+            &rig.hosts.session(&target()).unwrap()
+        ));
+        lock.commit().await?;
+        Ok::<_, anyhow::Error>(current)
+    };
 
-    let stale = pool
-        .transaction(None, async |tx| old.append_in(tx, "retired turn").await)
-        .await?;
-    assert!(stale.is_none());
-    let written = pool
-        .transaction(None, async |tx| current.append_in(tx, "current turn").await)
+    let (stale, current) = tokio::try_join!(
+        old.append(&pool, StorageRole::Assistant, "retired turn", None),
+        replace_while_waiting,
+    )?;
+    assert!(stale.is_none(), "the retired turn generation cannot append");
+    let written = current
+        .append(&pool, StorageRole::User, "current turn", None)
         .await?;
     assert!(written.is_some(), "only the new generation owns the append");
     assert_history(&pool, "current turn").await

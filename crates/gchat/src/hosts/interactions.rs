@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 use super::ChatHosts;
-use super::state::{ApprovalWrite, Callbacks, Session};
+use super::state::{Callbacks, Session, SessionWrite};
 use crate::turn_hooks::ToolRefusal;
 use crate::ws_config::ChatMode;
 use crate::ws_decisions::{
@@ -452,7 +452,7 @@ impl DecisionHost for ChatHosts {
                             return Ok(DecisionOutcome::NotPending);
                         };
                         state.writes += 1;
-                        let write = ApprovalWrite(session.clone());
+                        let write = SessionWrite(session.clone());
                         let deadline = Instant::now() + PERSIST_LIMIT;
                         // A shutting-down runtime may drop the write task inside spawn.
                         drop(state);

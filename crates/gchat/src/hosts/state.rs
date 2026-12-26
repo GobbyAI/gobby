@@ -4,12 +4,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use gobby_core::postgres_pool::Pool;
+use gobby_sessions::chat_rows::lock_turn_row;
+use serde_json::Value;
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+use uuid::Uuid;
 
-use super::interactions::{Pending, PlanState};
+use super::interactions::{PERSIST_LIMIT, Pending, PlanState};
 use super::ports::{HostPorts, StoredChat};
 use super::{ProviderHost, Registry};
 use crate::lifecycle::LifecycleError;
+use crate::store::{NewMessage, save_in};
 use crate::turn_hooks::{ToolRefusal, TurnHooks};
 use crate::ws_config::ChatMode;
 use crate::ws_turn::{TurnIdentity, TurnSession};
@@ -37,6 +43,7 @@ pub(super) struct State {
     pub plan: PlanState,
     pub pending: HashMap<String, Pending>,
     pub writes: usize,
+    storage_generation: Option<Arc<()>>,
     active: Option<ActiveTurn>,
     interrupt: Option<watch::Receiver<Option<bool>>>,
 }
@@ -88,9 +95,23 @@ impl State {
 }
 
 impl Session {
-    #[cfg(test)]
-    pub fn begin_storage(self: &Arc<Self>) -> StorageOwner {
-        StorageOwner
+    pub fn begin_storage(self: &Arc<Self>) -> Option<StorageOwner> {
+        let mut state = self.state();
+        if state.ending || state.must_stop {
+            return None;
+        }
+        let provider = state.started.as_ref()?.config.provider.as_ref()?.clone();
+        let session_id = self.target.session_id.parse().ok()?;
+        let project_id = self.target.project_id.parse().ok()?;
+        let generation = Arc::new(());
+        state.storage_generation = Some(generation.clone());
+        Some(StorageOwner {
+            session: Arc::downgrade(self),
+            generation,
+            provider,
+            session_id,
+            project_id,
+        })
     }
 
     pub fn new(
@@ -115,6 +136,7 @@ impl Session {
                 plan: PlanState::default(),
                 pending: HashMap::new(),
                 writes: 0,
+                storage_generation: None,
                 active: None,
                 interrupt: None,
             }),
@@ -250,6 +272,9 @@ impl Session {
             return false;
         }
         state.ending = ending;
+        if ending {
+            state.storage_generation = None;
+        }
         if state.clear_active_turn() {
             self.interrupt(&mut state);
         }
@@ -288,24 +313,109 @@ impl Session {
     }
 }
 
-#[cfg(test)]
-pub(super) struct StorageOwner;
+/// Storage authority for one turn on one prepared host instance.
+pub struct StorageOwner {
+    session: Weak<Session>,
+    generation: Arc<()>,
+    provider: String,
+    session_id: Uuid,
+    project_id: Uuid,
+}
 
-#[cfg(test)]
 impl StorageOwner {
-    pub async fn append_in(
+    fn owns_generation(&self, state: &State) -> bool {
+        !state.ending
+            && !state.must_stop
+            && state
+                .storage_generation
+                .as_ref()
+                .is_some_and(|generation| Arc::ptr_eq(generation, &self.generation))
+    }
+
+    /// Append using the locked database identity and this turn's live authority.
+    pub async fn append(
         &self,
-        _tx: &gobby_core::postgres_pool::Transaction<'_>,
-        _content: &str,
-    ) -> Result<Option<uuid::Uuid>, crate::store::StoreError> {
-        Ok(None)
+        pool: &Pool,
+        role: StorageRole,
+        content: &str,
+        content_blocks: Option<&Value>,
+    ) -> anyhow::Result<Option<Uuid>> {
+        let Some(session) = self.session.upgrade() else {
+            return Ok(None);
+        };
+        let write = {
+            let mut state = session.state();
+            if !self.owns_generation(&state) {
+                return Ok(None);
+            }
+            state.writes += 1;
+            SessionWrite(session.clone())
+        };
+        let result = pool
+            .transaction_finalizing_until(
+                Instant::now() + PERSIST_LIMIT,
+                PERSIST_LIMIT,
+                None,
+                false,
+                async |tx| {
+                    // Lock the session variables key, then the session row, then
+                    // the attachment cleanup fence inside save_in.
+                    let Some(row) =
+                        lock_turn_row(tx, self.session_id, self.project_id, &self.provider).await?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(registry) = session.registry.upgrade() else {
+                        return Ok(None);
+                    };
+                    let current = registry.sessions().get(&session.target).cloned();
+                    if current.is_none_or(|current| !Arc::ptr_eq(&current, &session))
+                        || !self.owns_generation(&session.state())
+                    {
+                        return Ok(None);
+                    }
+                    let message = NewMessage {
+                        conversation_id: &row.id.to_string(),
+                        role: match role {
+                            StorageRole::User => "user",
+                            StorageRole::Assistant => "assistant",
+                        },
+                        content,
+                        seq: None,
+                        tool_calls: None,
+                        content_blocks,
+                        metadata: None,
+                    };
+                    Ok(Some(save_in(tx, &message).await?))
+                },
+            )
+            .await;
+        drop(write);
+        result
     }
 }
 
-/// Count an owned write until it returns, unwinds or is cancelled.
-pub(super) struct ApprovalWrite(pub Arc<Session>);
+impl Drop for StorageOwner {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.upgrade() {
+            let mut state = session.state();
+            if self.owns_generation(&state) {
+                state.storage_generation = None;
+            }
+        }
+    }
+}
 
-impl Drop for ApprovalWrite {
+/// The roles a live chat turn may append to conversation history.
+pub enum StorageRole {
+    User,
+    Assistant,
+}
+
+/// Count an owned write until it returns, unwinds or is cancelled.
+pub(super) struct SessionWrite(pub Arc<Session>);
+
+impl Drop for SessionWrite {
     fn drop(&mut self) {
         let mut state = self.0.state();
         state.writes -= 1;

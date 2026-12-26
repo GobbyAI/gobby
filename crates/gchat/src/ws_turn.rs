@@ -107,6 +107,11 @@ pub trait TurnHost: Send + Sync {
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>>;
 
+    /// Bind a storage generation to the prepared native host for this turn.
+    fn storage_owner(&self, _target: &TurnIdentity) -> Option<crate::hosts::state::StorageOwner> {
+        None
+    }
+
     /// Reports whether preparation started a new native host session.
     fn prepare_with_host_status<'a>(
         &'a self,
