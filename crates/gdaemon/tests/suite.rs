@@ -390,6 +390,7 @@ mod mcp_proxy_compat;
 
 #[path = "mcp_registry_hook.rs"]
 mod mcp_registry_hook;
+mod mcp_spawn_preview;
 
 #[path = "mcp_resolve.rs"]
 mod mcp_resolve;
