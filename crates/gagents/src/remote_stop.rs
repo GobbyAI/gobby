@@ -7,6 +7,30 @@ use uuid::Uuid;
 
 use crate::runs::RunReadError;
 
+/// Read a run's workspace hold while the caller holds that run's row lock.
+pub async fn run_workspace_held_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<bool, RunReadError> {
+    let row = tx
+        .query_one(
+            "SELECT COALESCE(
+                 marker ->> 'run_id' = r.id::text
+                 AND marker ->> 'machine_id' = r.machine_id::text
+                 AND marker -> 'workspace_held' = 'true'::jsonb, false)
+             FROM agent_runs r, LATERAL (
+                 SELECT CASE WHEN jsonb_typeof(resume_metadata_json) = 'string'
+                              AND pg_input_is_valid(resume_metadata_json #>> '{}', 'jsonb')
+                             THEN (resume_metadata_json #>> '{}')::jsonb
+                             ELSE resume_metadata_json END -> 'remote_stop' AS marker
+             ) normalized
+             WHERE r.id = $1",
+            &[&run_id],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
 pub(crate) async fn workspace_held_in(
     tx: &Transaction<'_>,
     worktree_id: Uuid,

@@ -67,7 +67,7 @@ pub enum EndedRunOutcome {
     AlreadyTerminal {
         status: RunStatus,
     },
-    /// Another owner has recorded its decision, so it settles and delivers the run.
+    /// Another owner recorded a termination decision or a remote stop hold.
     OwnedByTerminator,
     /// The session is not the run's current session, so neither row nor waiter is touched.
     SessionNotBound,
@@ -208,7 +208,7 @@ async fn settle(
     if attempt.is_some_and(|attempt| attempt != read) {
         return Ok(EndedRunOutcome::AttemptChanged);
     }
-    if row.get(1) {
+    if row.get(1) || crate::remote_stop::run_workspace_held_in(tx, request.run_id).await? {
         return Ok(EndedRunOutcome::OwnedByTerminator);
     }
     let (status, error) = match request.action {

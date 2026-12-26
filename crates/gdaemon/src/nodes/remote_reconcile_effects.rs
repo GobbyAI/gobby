@@ -14,6 +14,7 @@
 use std::fmt;
 
 use gobby_agents::effects::EffectFailure;
+use gobby_agents::remote_stop::run_workspace_held_in;
 use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::runs::store::record_runtime_in;
@@ -35,7 +36,7 @@ use uuid::Uuid;
 use super::remote_reconcile::{
     ChildLifecycle, DeadRunState, DeadTerminalReason, DeadTerminalRun, ExitRunState,
     ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition, SWEEP_CLEANUP_REASON,
-    fence_proves_stop, select_dead_cleanup, select_dead_terminal_reason, select_unlaunched_exit,
+    fence_stop_epoch, select_dead_cleanup, select_dead_terminal_reason, select_unlaunched_exit,
 };
 use crate::hook_session_end::{
     RowEndedRun, SessionEndReleases, SessionEndTermination, terminate_session_end_run,
@@ -232,6 +233,9 @@ pub async fn apply_sweep_cleanup(
         let Some(reason) = select_dead_cleanup(run, Some(SWEEP_CLEANUP_REASON)) else {
             return Ok(false);
         };
+        if run_workspace_held_in(tx, run_id).await? {
+            return Ok(false);
+        }
         fail_run_in(tx, sessions, run_id, reason).await
     })
     .await
@@ -301,10 +305,8 @@ pub async fn apply_absent_started(
     .await
 }
 
-/// Settle a pending terminal whose fence reply proves its spawn stopped, as `_fence_spawn`
-/// does: fail the pending row, then clean up its run as `apply_absent_started` does. The
-/// proof holds only for the attempt the snapshot saw. Returns `None` when the reply proves
-/// nothing, the rows are refused or nothing changed.
+/// Apply a stop proof to the matching terminal attempt and its run.
+/// A workspace hold requires separate authority before settlement.
 pub async fn apply_fence_stopped(
     pool: &Pool,
     sessions: StatusSink,
@@ -313,18 +315,10 @@ pub async fn apply_fence_stopped(
     reply: Result<&ReplyResult, &EffectFailure>,
     inputs: DeadReasonInputs,
 ) -> Result<Option<AbsentSettled>, RunReadError> {
-    if !fence_proves_stop(reply) {
+    let Some(proof_epoch) = fence_stop_epoch(reply) else {
         return Ok(None);
-    }
-    settle_absent(
-        pool,
-        sessions,
-        row,
-        attempt_generation,
-        inputs,
-        ExitTransition::FailPending,
-    )
-    .await
+    };
+    settle_exact_stop(pool, sessions, row, attempt_generation, inputs, proof_epoch).await
 }
 
 /// What `complete_agent_run` reads for a clean exit, built by the caller once the absence
@@ -467,6 +461,9 @@ async fn lock_clean_exit(
     if run.recovery_protected || !run.active || moved_off(&run, row) {
         return Ok(None);
     }
+    if run_workspace_held_in(tx, row.run_id).await? {
+        return Ok(None);
+    }
     let Some(terminal) = get_for_update(tx, row.terminal_id).await? else {
         return Ok(None);
     };
@@ -531,24 +528,20 @@ async fn completion_unsettled(tx: &Transaction<'_>, run_id: Uuid) -> Result<bool
         .get(0))
 }
 
-/// Lock the run, then the terminal; refuse rows the snapshot does not name; apply
-/// `transition` to the terminal; then, as `_settle_dead` does, fail a still pending or
-/// running run with its dead reason. Ruling 6032d3d7 (A): the run is settled whatever the
-/// terminal transition returned, except a run that moved to another terminal (#27047):
-/// the transition still applies and the run is left untouched.
-async fn settle_absent(
+/// Check the attempt and host epoch under the run and terminal locks.
+async fn settle_exact_stop(
     pool: &Pool,
     sessions: StatusSink,
     row: AbsentTerminal,
     attempt_generation: i32,
     inputs: DeadReasonInputs,
-    transition: ExitTransition,
+    proof_epoch: &str,
 ) -> Result<Option<AbsentSettled>, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
         let Some(run) = lock_run(tx, row.run_id).await? else {
             return Ok(None);
         };
-        if run.recovery_protected {
+        if run.recovery_protected || run.machine_id != row.machine_id {
             return Ok(None);
         }
         let Some(terminal) = get_for_update(tx, row.terminal_id).await? else {
@@ -557,13 +550,14 @@ async fn settle_absent(
         if terminal.machine_id != row.machine_id
             || terminal.agent_run_id != Some(row.run_id)
             || terminal.attempt_generation != attempt_generation
+            || terminal.host_epoch.as_deref() != Some(proof_epoch)
         {
             return Ok(None);
         }
-        let terminal_changed = match transition {
-            ExitTransition::FailPending => fail_pending_in(tx, row.terminal_id).await?,
-            ExitTransition::MarkExited => mark_exited_in(tx, row.terminal_id).await?,
-        };
+        if run_workspace_held_in(tx, row.run_id).await? {
+            return Ok(None);
+        }
+        let terminal_changed = fail_pending_in(tx, row.terminal_id).await?;
         // The run moved to another terminal: it is left alone (#27047).
         if moved_off(&run, row) {
             tracing::debug!(run_id = %row.run_id, terminal_id = %row.terminal_id, "run moved off");
@@ -687,6 +681,7 @@ async fn exit_run_state(tx: &Transaction<'_>, run_id: Uuid) -> Result<ExitRunSta
 
 /// A run locked for an effect.
 struct LockedRun {
+    machine_id: Uuid,
     recovery_protected: bool,
     /// Pending or running.
     active: bool,
@@ -713,7 +708,7 @@ async fn lock_run(tx: &Transaction<'_>, run_id: Uuid) -> Result<Option<LockedRun
                         IN ('prepared', 'launch_requested', 'runtime_persisted'),
                     status IN ('pending', 'running'),
                     status IN ('queued', 'pending', 'running'),
-                    terminal_id
+                    terminal_id, machine_id
              FROM agent_runs, LATERAL (SELECT CASE
                  WHEN jsonb_typeof(resume_metadata_json) = 'string'
                      AND pg_input_is_valid(resume_metadata_json #>> '{}', 'jsonb')
@@ -729,6 +724,7 @@ async fn lock_run(tx: &Transaction<'_>, run_id: Uuid) -> Result<Option<LockedRun
         active: row.get(1),
         unfinished: row.get(2),
         terminal_id: row.get(3),
+        machine_id: row.get(4),
     }))
 }
 
