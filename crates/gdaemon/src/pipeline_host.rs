@@ -15,6 +15,15 @@ mod reads;
 mod tools;
 mod wait;
 
+#[cfg(test)]
+mod adapter_tests;
+#[cfg(test)]
+mod events;
+#[cfg(test)]
+mod exec;
+#[cfg(test)]
+mod webhooks;
+
 pub use completions::ExecutionCompletions;
 pub use reads::CompletionReads;
 pub use tools::{LauncherUnread, PipelineToolHost, RunLaunchers};
