@@ -1,5 +1,6 @@
 //! The native steps bound before admission at each lease's start.
 
+mod agent_cleanup;
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
@@ -617,6 +618,31 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        agent_cleanup::ZOMBIES,
+        agent_cleanup::ZOMBIES,
+        Some("agents"),
+        true,
+        agent_cleanup::zombies,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        agent_cleanup::MAILBOX_RETENTION,
+        Some("agents"),
+        true,
+        agent_cleanup::mailbox_retention,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    #[cfg(unix)]
+    NativeEntry::existing(
+        "session-expire",
+        agent_cleanup::PROMPTS,
+        Some("agents"),
+        false,
+        agent_cleanup::prompts,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
     NativeEntry::existing(
         model_metadata::GROUP,
         model_metadata::FETCH,

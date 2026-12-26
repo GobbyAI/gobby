@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -17,6 +17,8 @@ use super::attachments::{self, AttachmentDraft};
 mod completion;
 mod coordination;
 pub mod provider_resume;
+
+const ZOMBIE_TTL_HOURS: i64 = 48;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -840,6 +842,27 @@ pub(crate) async fn latest_from_sender_in(
          ORDER BY sent_at DESC, id DESC LIMIT 1",
         &[&session_id],
     )
+    .await
+}
+
+/// Delete a bounded, oldest-first batch of delivered messages under the active write fence.
+pub async fn delete_delivered_before_fenced(
+    pool: &Pool,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<u64, TransactionError> {
+    pool.fenced_transaction(None, async |tx| {
+        delete_delivered_before_in(tx, cutoff, limit).await
+    })
+    .await
+}
+
+/// Expire zombie messages under the active write fence using the transaction's clock.
+pub async fn expire_zombies_fenced(pool: &Pool) -> Result<u64, TransactionError> {
+    pool.fenced_transaction(None, async |tx| {
+        let now: DateTime<Utc> = tx.query_one("SELECT CURRENT_TIMESTAMP", &[]).await?.get(0);
+        expire_zombies_in(tx, now, now - TimeDelta::hours(ZOMBIE_TTL_HOURS)).await
+    })
     .await
 }
 
