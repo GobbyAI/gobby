@@ -61,6 +61,9 @@ struct Rig {
     database: RunDatabase,
 }
 
+#[path = "comms_activation_operator/transcript_delivery.rs"]
+mod transcript_delivery;
+
 impl Rig {
     async fn new(
         adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,

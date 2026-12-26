@@ -137,6 +137,13 @@ impl CommsActivation {
         self.operator.clone()
     }
 
+    /// Constructs the dormant transcript delivery port.
+    pub fn new_transcript_mirror(
+        &self,
+    ) -> Arc<dyn gobby_sessions::transcript_mirror::TranscriptMirror> {
+        Arc::new(gobby_sessions::transcript_mirror::Unbound)
+    }
+
     fn compose_inner(
         native_owner: bool,
         files_home: &Path,

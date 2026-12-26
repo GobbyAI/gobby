@@ -2,6 +2,8 @@
 //! decides it (`src/gobby/communications/outbound.py`): the effective metadata, the thread,
 //! the channel's rate limit, and the message row before and after delivery.
 
+pub mod transcript;
+
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value};
