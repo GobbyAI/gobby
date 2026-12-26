@@ -325,6 +325,16 @@ pub struct Callbacks {
 }
 
 impl Callbacks {
+    /// Read the effective permission mode and plan approval for the active turn.
+    pub fn permission_state(&self, _request_id: &str) -> Result<(ChatMode, bool), ToolRefusal> {
+        Err(ToolRefusal::Stopped)
+    }
+
+    /// Start a fresh plan while keeping the stored user mode as the ceiling.
+    pub fn enter_plan(&self, _request_id: &str) -> Result<(), ToolRefusal> {
+        Err(ToolRefusal::Stopped)
+    }
+
     pub async fn prompt_delivered(&self, request_id: &str) -> Result<(), LifecycleError> {
         let session = self.session.upgrade().ok_or(LifecycleError::Unavailable)?;
         let hooks = self

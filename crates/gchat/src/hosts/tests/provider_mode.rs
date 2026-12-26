@@ -1,4 +1,5 @@
 use super::*;
+use crate::turn_hooks::ToolRefusal;
 use crate::turn_output::TurnEvent;
 
 const CEILING: &str = "provider-mode-ceiling";
@@ -12,6 +13,79 @@ const STALE_SET: &str = "stale-provider-set";
 const STALE_CLEAR: &str = "stale-provider-clear";
 const CURRENT_NORMAL: &str = "current-normal";
 const CURRENT_PLAN: &str = "current-plan";
+
+#[tokio::test]
+async fn permission_state_tracks_plan_entry_and_invalidates_old_approval() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    let host = rig.hosts.session(&target()).expect("live host");
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Normal, false))
+    );
+
+    host.state()
+        .plan
+        .request_changes(Some("undelivered feedback"));
+    callbacks.enter_plan(TURN).expect("tighten to Plan");
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, false))
+    );
+    assert_eq!(
+        host.state().plan.feedback.as_deref(),
+        Some("undelivered feedback")
+    );
+
+    host.state().plan.approve(ChatMode::Normal);
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, true))
+    );
+    callbacks.enter_plan(TURN).expect("start another plan");
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, false))
+    );
+    assert_eq!(host.state().plan.take_approved_mode(ChatMode::Normal), None);
+    finish_probe(&rig).await;
+}
+
+#[tokio::test]
+async fn plan_callbacks_refuse_stale_token_wrong_request_and_unsettled_mode() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let stale = rig.start().await;
+    finish_probe(&rig).await;
+    let current = rig.start().await;
+
+    for (callbacks, request) in [(&stale, TURN), (&current, "wrong-request")] {
+        assert!(matches!(
+            callbacks.permission_state(request),
+            Err(ToolRefusal::Stopped)
+        ));
+        assert!(matches!(
+            callbacks.enter_plan(request),
+            Err(ToolRefusal::Stopped)
+        ));
+    }
+    rig.runtime.state().unsettled_modes.insert(ID.into());
+    assert!(matches!(
+        current.permission_state(TURN),
+        Err(ToolRefusal::Stopped)
+    ));
+    assert!(matches!(
+        current.enter_plan(TURN),
+        Err(ToolRefusal::Stopped)
+    ));
+    rig.runtime.state().unsettled_modes.remove(ID);
+    assert_eq!(
+        current.permission_state(TURN).ok(),
+        Some((ChatMode::Normal, false))
+    );
+    finish_probe(&rig).await;
+}
 
 async fn stale_mode_observations(reason: TurnEnd) -> Vec<(bool, ObservedGate)> {
     let mut observations = Vec::new();
