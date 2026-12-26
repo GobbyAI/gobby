@@ -442,7 +442,9 @@ async fn a_blocked_before_agent_ends_the_turn_without_streaming() {
     fixture
         .output
         .wait_for(|frame| {
-            frame["request_id"] == "blocked" && (frame["done"] == true || frame["type"] == "error")
+            frame["request_id"] == "blocked"
+                && (frame["done"] == true
+                    || matches!(frame["type"].as_str(), Some("error" | "chat_error")))
         })
         .await;
 
@@ -464,6 +466,12 @@ async fn a_blocked_before_agent_ends_the_turn_without_streaming() {
         "no content reaches the socket: {:?}",
         fixture.output.frames()
     );
+    assert!(fixture.output.frames().iter().any(|frame| {
+        frame["type"] == "chat_error"
+            && frame["code"] == "INTERNAL_ERROR"
+            && frame["request_id"] == "blocked"
+            && frame["error"] == BLOCK_REASON
+    }));
 }
 
 /// C3 (FAIL at RED). A completed turn evaluates Stop after its done frame.

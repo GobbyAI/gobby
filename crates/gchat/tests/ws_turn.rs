@@ -25,6 +25,8 @@ const MESSAGE_ID: &str = "fixture-message";
 
 #[path = "ws_turn/output_events.rs"]
 mod output_events;
+#[path = "ws_turn/terminal_events.rs"]
+mod terminal_events;
 
 #[derive(Default)]
 struct Output(Mutex<Vec<Value>>, Notify);
@@ -248,6 +250,9 @@ impl TurnHost for FakeHost {
                 .lock()
                 .expect("events")
                 .push(Event::Prepared(request.request_id.clone()));
+            if request.content == "startup failure" {
+                return Err("private fixture startup detail".into());
+            }
             let provider = fixture_provider(request);
             Ok(TurnSession {
                 config: LiveConfig {
@@ -294,6 +299,9 @@ impl TurnHost for FakeHost {
                 })
                 .await
                 .map_err(|_| TurnStreamError::OutputClosed)?;
+            if let Some(error) = terminal_events::stream_failure(&request.content) {
+                return Err(error);
+            }
             if let Some(completion) = output_events::completion(&request.content, provider) {
                 return Ok(completion);
             }
@@ -415,7 +423,7 @@ async fn turn_uses_resolved_scope_and_updates_binding() {
 }
 
 #[tokio::test]
-async fn stop_drops_the_active_stream_before_lifecycle_without_a_success_frame() {
+async fn stop_drops_the_active_stream_and_sends_one_interrupted_done() {
     let host = Arc::new(FakeHost::default());
     let runtime = ChatRuntime::default().with_turn_host(host.clone());
     let (connection, output) = scoped_connection(PROJECT, Some(SESSION));
@@ -427,6 +435,19 @@ async fn stop_drops_the_active_stream_before_lifecycle_without_a_success_frame()
     assert_eq!(
         preceding.last().expect("session frame")["type"],
         "session_info"
+    );
+    dispatch(
+        &runtime,
+        &connection,
+        json!({"type":"stop_chat", "conversation_id":"shared"}),
+    )
+    .await;
+    assert_eq!(
+        output.take(),
+        [json!({
+            "type": "chat_stream", "request_id": "old", "conversation_id": "shared",
+            "message_id": MESSAGE_ID, "content": "", "done": true, "interrupted": true,
+        })]
     );
     dispatch(
         &runtime,

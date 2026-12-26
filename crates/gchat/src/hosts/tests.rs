@@ -93,6 +93,7 @@ struct Fake {
     rules: Mutex<Option<Value>>,
     row: Mutex<Option<TurnIdentity>>,
     root: Mutex<Option<PathBuf>>,
+    launch_resume_id: Mutex<Option<String>>,
     missing: AtomicBool,
     ended: AtomicBool,
     read_failed: AtomicBool,
@@ -171,7 +172,7 @@ impl HostPorts for Fake {
                 },
                 daemon_port: 1,
                 websocket_port: 2,
-                provider_resume_id: None,
+                provider_resume_id: self.launch_resume_id.lock().unwrap().clone(),
                 session_ref: None,
                 source_session_id: None,
                 history: LaunchHistory::None,
@@ -302,10 +303,16 @@ impl ProviderHost for Provider {
     fn start<'a>(
         &'a self,
         request: &'a TurnRequest,
-        _launch: ProviderLaunch,
+        launch: ProviderLaunch,
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.1.record(&format!("start {}", self.0));
+            if let Some(effort) = launch.reasoning_effort.as_deref() {
+                self.1.record(&format!("effort {effort}"));
+            }
+            if let Some(resume_id) = launch.provider_resume_id.as_deref() {
+                self.1.record(&format!("resume {resume_id}"));
+            }
             if self.1.hold_start.load(Ordering::SeqCst) {
                 self.1.starting.notify_one();
                 self.1.resume_start.notified().await;
@@ -396,6 +403,10 @@ impl ProviderHost for Provider {
             }
             if request.request_id == lifecycle::ORPHAN_CANCEL {
                 lifecycle::emit_orphan_before_stop(output).await?;
+            }
+            if request.request_id == storage::PANIC_AFTER_OUTPUT {
+                lifecycle::emit_orphan_before_stop(output).await?;
+                std::panic::resume_unwind(Box::new(SECRET));
             }
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {

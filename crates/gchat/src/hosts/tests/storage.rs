@@ -11,8 +11,11 @@ use crate::store;
 
 mod completion;
 mod runtime_barriers;
+mod terminal;
 
-async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
+pub(super) use terminal::PANIC_AFTER_OUTPUT;
+
+pub(super) async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => return Ok(None),
