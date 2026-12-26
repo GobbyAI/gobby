@@ -190,19 +190,26 @@ async fn a_failed_read_refuses_and_frees_the_lock() -> Result<()> {
         .batch_execute("ALTER TABLE session_variables RENAME TO unavailable_session_variables")
         .await?;
 
-    let failed_read = run(&root).await?;
+    let failed_read = timeout(
+        Duration::from_secs(20),
+        command(&root).arg("--wait").output(),
+    )
+    .await??;
     assert!(!failed_read.status.success());
-    assert!(
-        String::from_utf8(failed_read.stderr)?.contains("Unable to check for pending handoffs")
-    );
+    let stderr = String::from_utf8(failed_read.stderr)?;
+    assert!(!stderr.contains(database.url()) && !stderr.contains(&root.database_port.to_string()));
+    assert!(stderr.trim() == "Unable to check for pending handoffs");
     assert!(lock_is_free(&client, machine).await?);
 
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let unreachable = FixtureRoot::through(database.url(), listener.local_addr()?.port());
     let failed_connect = run(&unreachable).await?;
     assert!(!failed_connect.status.success());
+    let stderr = String::from_utf8(failed_connect.stderr)?;
     assert!(
-        String::from_utf8(failed_connect.stderr)?.contains("Unable to check for pending handoffs")
+        !stderr.contains(database.url())
+            && !stderr.contains(&unreachable.database_port.to_string())
     );
+    assert!(stderr.trim() == "Unable to check for pending handoffs");
     Ok(())
 }
