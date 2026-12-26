@@ -22,10 +22,28 @@ const NOT_JSON: &str = "Runtime stamp is not valid UTF-8 JSON.";
 const STAMP_BYTES: u64 = 64 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const READ_DEADLINE: Duration = Duration::from_millis(250);
+const MAX_SAMPLE_AGE: Duration = Duration::from_secs(5);
 
 struct Observation {
     stamp: HookRuntime,
     expires: Instant,
+}
+
+impl Observation {
+    fn completed(stamp: HookRuntime, at: Instant, deadline: Instant) -> Option<Self> {
+        (at <= deadline).then_some(Self {
+            stamp,
+            expires: at + MAX_SAMPLE_AGE,
+        })
+    }
+
+    fn limit_to_read_deadline(&mut self, deadline: Instant) {
+        self.expires = self.expires.min(deadline);
+    }
+
+    fn is_fresh_at(&self, now: Instant) -> bool {
+        now < self.expires
+    }
 }
 
 /// A process-owned snapshot of the hook runtime stamp shared by both health routes.
@@ -55,16 +73,23 @@ impl Observer {
         let reader = std::thread::Builder::new()
             .name("hook-stamp-observer".into())
             .spawn(move || {
-                while slot.strong_count() != 0 {
-                    let started = Instant::now();
+                while let Some(observation) = slot.upgrade() {
+                    let deadline = Instant::now() + READ_DEADLINE;
+                    if let Some(sample) = observation
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_mut()
+                    {
+                        // Allow idle scheduling jitter, but expire a running read promptly.
+                        sample.limit_to_read_deadline(deadline);
+                    }
+                    drop(observation);
                     let stamp = read(&home);
+                    let completed = Instant::now();
                     let Some(observation) = slot.upgrade() else {
                         break;
                     };
-                    let sample = (started.elapsed() <= READ_DEADLINE).then(|| Observation {
-                        stamp,
-                        expires: Instant::now() + REFRESH_INTERVAL + READ_DEADLINE,
-                    });
+                    let sample = Observation::completed(stamp, completed, deadline);
                     *observation
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = sample;
@@ -87,7 +112,7 @@ impl Observer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         observed
             .as_ref()
-            .filter(|sample| Instant::now() < sample.expires)
+            .filter(|sample| sample.is_fresh_at(Instant::now()))
             .map_or_else(|| self.unavailable.clone(), |sample| sample.stamp.clone())
     }
 }
@@ -304,6 +329,14 @@ fn unreadable(stamp_path: PathBuf, kind: ErrorKind) -> HookRuntime {
 }
 
 fn check_stamp_file(metadata: &fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
     if metadata.is_dir() {
         return Err(ErrorKind::IsADirectory.into());
     }
@@ -313,8 +346,9 @@ fn check_stamp_file(metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn read_regular_stamp(path: &Path) -> io::Result<Vec<u8>> {
-    check_stamp_file(&fs::symlink_metadata(path)?)?;
+// The daemon owns the stamp's parent directories. Check the leaf on the opened
+// handle as well as before opening, since the path can change between those calls.
+fn open_regular_stamp(path: &Path) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -322,8 +356,20 @@ fn read_regular_stamp(path: &Path) -> io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
     check_stamp_file(&file.metadata()?)?;
+    Ok(file)
+}
+
+fn read_regular_stamp(path: &Path) -> io::Result<Vec<u8>> {
+    check_stamp_file(&fs::symlink_metadata(path)?)?;
+    let file = open_regular_stamp(path)?;
     let mut bytes = Vec::new();
     file.take(STAMP_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > STAMP_BYTES {
