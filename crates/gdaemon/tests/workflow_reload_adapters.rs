@@ -1,17 +1,23 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
+use axum::http::header::{COOKIE, HOST};
 use axum::http::{Method, Request, StatusCode};
-use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::admission::browser::{
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
 use gobby_daemon::front_door::registry::FAMILIES;
-use gobby_daemon::front_door::{FrontDoorState, auth::AuthState, health::BackendState};
+use gobby_daemon::front_door::routes::RouteTable;
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState, auth::AuthState, health::BackendState};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_daemon::mcp::routing::{Backend, BackendTable};
 use gobby_daemon::serve::native_reload::WorkflowReload;
@@ -247,6 +253,14 @@ fn native_pipelines_family_claims_definition_routes_only() {
     assert_eq!(family.default_backend(), RouteBackend::Proxy);
 }
 
+struct LiveBrowser;
+
+impl CapabilityLiveness for LiveBrowser {
+    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
 #[tokio::test]
 async fn native_definition_http_dispatches_with_project_scope() {
     let Some(fixture) = Fixture::open().await else {
@@ -256,25 +270,42 @@ async fn native_definition_http_dispatches_with_project_scope() {
         .reload(api_key(), PROJECT, json!({"project_id": PROJECT}))
         .await;
     assert_eq!(imported["imported_workflows_synced"], 1);
-    let state = fixture.http_state();
-    let scope = |project_id: Uuid| {
-        Admission::Admitted(Caller::BrowserConfined(Confinement {
-            user_id: USER.to_string(),
+    const NOW: i64 = 1_800_000_000;
+    let browser = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(|| NOW as f64)));
+    let state = fixture.http_state().with_browser_testing(
+        BrowserTestingOwner::Native,
+        Arc::clone(&browser),
+        Arc::new(LiveBrowser),
+    );
+    let defaults = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
+    assert!(!defaults.native_path(&state, &Method::GET, DEFINITIONS, false));
+    let routes = BTreeMap::from([("pipelines".to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    let door = FrontDoor::new(state, table);
+    let peer = "127.0.0.1:9".parse().unwrap();
+    let request = |method: Method, path: &str, project_id: Uuid| {
+        let claims = AgentClaims {
+            kind: "session".into(),
             project_id: project_id.to_string(),
-            session_id: None,
-            run_id: None,
-            expires_at: i64::MAX,
-        }))
+            session_id: Uuid::from_u128(0x7082_0000_0000_4000_8000_0000_0000_0005).to_string(),
+            machine_id: MACHINE.to_string(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: NOW,
+            exp: NOW + 3600,
+        };
+        let token = browser.mint(&USER.to_string(), &claims);
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "127.0.0.1")
+            .header(COOKIE, format!("gobby_session={token}"))
+            .body(Body::empty())
+            .unwrap()
     };
-    let request = Request::builder()
-        .uri(DEFINITIONS)
-        .extension(scope(PROJECT))
-        .body(Body::empty())
-        .unwrap();
-    let response = http_family()
-        .serve_claim(&state, "127.0.0.1:9".parse().unwrap(), request)
-        .await
-        .expect_err("native family did not dispatch definition list");
+    let response = door
+        .handle(request(Method::GET, DEFINITIONS, PROJECT), peer, false)
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     // The reload also published bundled global definitions, visible in this scope.
     let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
@@ -293,18 +324,23 @@ async fn native_definition_http_dispatches_with_project_scope() {
         .expect("registered project pipeline");
     assert_eq!(registered["project_id"], project);
     let id = registered["id"].as_str().expect("definition id");
-    let foreign = Request::builder()
-        .uri(format!("{DEFINITIONS}/{id}"))
-        .extension(scope(Uuid::from_u128(
-            0x7082_0000_0000_4000_8000_0000_0000_0004,
-        )))
-        .body(Body::empty())
-        .unwrap();
-    let response = http_family()
-        .serve_claim(&state, "127.0.0.1:9".parse().unwrap(), foreign)
-        .await
-        .expect_err("native family should answer the object access");
+    let object = format!("{DEFINITIONS}/{id}");
+    let foreign = Uuid::from_u128(0x7082_0000_0000_4000_8000_0000_0000_0004);
+    let response = door
+        .handle(request(Method::GET, &object, foreign), peer, false)
+        .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    for (method, path) in [
+        (Method::POST, DEFINITIONS),
+        (Method::PUT, &object),
+        (Method::DELETE, &object),
+    ] {
+        let response = door
+            .handle(request(method, path, PROJECT), peer, false)
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
 }
 
 #[cfg(unix)]

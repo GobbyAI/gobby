@@ -820,6 +820,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "health",
             "memory",
             "obs",
+            "pipelines",
             "projects",
             "providers",
             "rules",
