@@ -281,10 +281,14 @@ fn open_lock(pid_file: &Path) -> io::Result<LockFile> {
 }
 
 fn read_record(file: &mut File) -> io::Result<Option<PidRecord>> {
+    Ok(decode_record(&read_lock_bytes(file)?))
+}
+
+fn read_lock_bytes(file: &mut File) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(0))?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;
-    Ok(decode_record(&raw))
+    Ok(raw)
 }
 
 fn write_record(file: &mut File, record: &PidRecord) -> io::Result<()> {
@@ -356,6 +360,14 @@ fn role_record(role: &str, generation: &BigInt, ack: Value) -> io::Result<PidRec
         "generation".into(),
         RawValue::from_string(generation.to_string()).map_err(io::Error::other)?,
     );
+    if role == Role::Daemon.name()
+        && let Some(birth) = checked_daemon::live_birth_time_bits(std::process::id())
+    {
+        record.insert(
+            checked_daemon::BIRTH_TIME_KEY.into(),
+            to_raw_value(&birth).map_err(io::Error::other)?,
+        );
+    }
     Ok(record)
 }
 
@@ -556,11 +568,15 @@ pub fn require_maintenance_claim(
 /// unreadable (including held bytes a platform will not read), changing or unproven is
 /// unverified. The caller rechecks that the lock is still held.
 fn daemon_candidate(pid_file: &Path, file: &mut File) -> Option<MaintenanceBusy> {
-    let mut raw = Vec::new();
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_to_end(&mut raw).ok()?;
+    let raw = read_lock_bytes(file).ok()?;
     let record = decode_record(&raw)?;
-    let text = |key: &str| record_value(&record, key);
+    let (pid, generation) = daemon_record_identity(pid_file, &record)?;
+    let again = read_lock_bytes(file).ok()?;
+    (again == raw).then_some(MaintenanceBusy::VerifiedDaemon { pid, generation })
+}
+
+fn daemon_record_identity(pid_file: &Path, record: &PidRecord) -> Option<(u32, BigInt)> {
+    let text = |key: &str| record_value(record, key);
     if text("state") != Some(json!("daemon"))
         || text("role") != Some(json!("daemon"))
         || text("reservation") != Some(Value::Null)
@@ -576,10 +592,7 @@ fn daemon_candidate(pid_file: &Path, file: &mut File) -> Option<MaintenanceBusy>
     if bounded_pid(pid_file) != Some(pid) || platform::observe(pid) != ProcessObservation::Live {
         return None;
     }
-    let mut again = Vec::new();
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_to_end(&mut again).ok()?;
-    (again == raw).then_some(MaintenanceBusy::VerifiedDaemon { pid, generation })
+    Some((pid, generation))
 }
 
 /// Reads a held lock without requiring write permission on its inode.
