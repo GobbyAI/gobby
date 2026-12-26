@@ -321,6 +321,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-metrics".to_owned(),
         METRICS_TOOLS.map(str::to_owned).to_vec(),
     ));
+    #[cfg(unix)]
     expected.push((
         "gobby-merge".to_owned(),
         MERGE_TOOLS
@@ -519,6 +520,7 @@ fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tool
     }
 }
 
+#[cfg(unix)]
 const MERGE_TOOLS: [(&str, bool); 12] = [
     ("merge_start", false),
     ("merge_status", false),
@@ -534,6 +536,7 @@ const MERGE_TOOLS: [(&str, bool); 12] = [
     ("inspect_merge_state", true),
 ];
 
+#[cfg(unix)]
 #[test]
 fn the_production_gateway_registers_the_source_merge_catalog_on_proxy() {
     let mut services = Extensions::new();
