@@ -13,7 +13,9 @@ pub enum FeedbackReadScope {
     Assigned(ReviewerIdentity),
 }
 
-const PROJECT_RUNS: &str = "SELECT to_jsonb(r) FROM feedback_review_runs r
+// The daily digest can include earlier runs outside the frozen batch's project.
+const PROJECT_RUNS: &str = "SELECT to_jsonb(r) || jsonb_build_object('digest_md', NULL)
+    FROM feedback_review_runs r
     CROSS JOIN LATERAL (SELECT CASE WHEN jsonb_typeof(r.observations) = 'array'
                THEN r.observations ELSE '[]'::jsonb END AS items) frozen
     WHERE ($2::uuid IS NULL OR r.id = $2) AND r.rows_considered > 0

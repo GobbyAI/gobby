@@ -270,10 +270,12 @@ impl FeedbackReviewService {
                 capture.with_current_binding(&pool, || ())?;
                 let owner = assigned_reviewer(&run)?;
                 let authorized = if let Some(reviewer) = reviewer {
+                    // Retirement and project cleanup may hold these rows in different orders.
+                    // Refuse a busy identity while holding the review row.
                     owner == Some(reviewer.agent_run_id)
                         && tx
                             .query_opt(
-                                &format!("{LIVE_REVIEWER} FOR SHARE OF a, s"),
+                                &format!("{LIVE_REVIEWER} FOR SHARE OF a, s NOWAIT"),
                                 &[
                                     &reviewer.agent_run_id,
                                     &reviewer.session_id,
@@ -304,7 +306,7 @@ impl FeedbackReviewService {
                     let row = tx
                         .query_opt(
                             "SELECT root_path FROM project_checkouts
-                             WHERE project_id = $1 AND machine_id = $2 FOR SHARE",
+                             WHERE project_id = $1 AND machine_id = $2 FOR SHARE NOWAIT",
                             &[&reviewer.project_id, &reviewer.machine_id],
                         )
                         .await?;
