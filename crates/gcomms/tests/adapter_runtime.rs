@@ -558,17 +558,19 @@ async fn stop_waits_for_a_replaced_channels_retry_still_connecting() -> Result<(
 }
 
 /// The original takes its old name back from a replacement while its own superseded retry is
-/// still inside `connect`. That retry can no longer activate it, so the original connects anew.
+/// still inside `connect`. That retry can no longer activate it, so the original connects anew,
+/// and the old retry's end leaves the new one in place.
 #[tokio::test]
 async fn a_channel_that_takes_its_name_back_connects_past_its_superseded_retry() -> Result<()> {
-    let gate = Arc::new(Notify::new());
+    let (superseded, current) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let h = Harness::open(
         policy(20, 40),
         vec![
             fail(AdapterError::Transient("original offline".into())),
-            (Some(Arc::clone(&gate)), Ok(())),
+            (Some(Arc::clone(&superseded)), Ok(())),
             (None, Ok(())),
-            (None, Ok(())),
+            fail(AdapterError::Transient("original still offline".into())),
+            (Some(Arc::clone(&current)), Ok(())),
         ],
     )
     .await?
@@ -585,20 +587,31 @@ async fn a_channel_that_takes_its_name_back_connects_past_its_superseded_retry()
     h.rename(&replacement, "moved").await?;
     let original = h.rename(&original, "alerts").await?;
 
-    let activated = h.runtime.activate_or_retry(&original).await;
-    gate.notify_one();
-    eventually("the superseded retry to end", || {
-        h.runtime.retry_status("alerts")["retry_pending"] == false
+    assert!(!h.runtime.activate_or_retry(&original).await);
+    assert!(
+        h.ledger.connects() >= 4,
+        "the original connects under its own name again"
+    );
+    eventually("the original's new retry to connect", || {
+        h.ledger.connects() == 5
     })
     .await?;
-    let active = h
-        .runtime
-        .active_channel("alerts")
-        .map(|entry| entry.config.id);
+    superseded.notify_one();
+    // The two failed connects are already shut down; the superseded one makes three.
+    eventually("the superseded retry to end", || {
+        h.ledger.disconnects() == 3
+    })
+    .await?;
+    let retry = h.runtime.retry_status("alerts");
+    assert_eq!(retry["retry_pending"], true, "the new retry stays");
+    current.notify_one();
+    eventually("the new retry to activate the original", || {
+        let active = h.runtime.active_channel("alerts");
+        active.is_some_and(|entry| entry.config.id == original.id)
+    })
+    .await?;
     h.runtime.stop().await;
 
-    assert!(activated, "the original connects under its own name again");
-    assert_eq!(active, Some(original.id));
     assert_eq!(
         h.ledger.disconnects(),
         h.ledger.connects(),

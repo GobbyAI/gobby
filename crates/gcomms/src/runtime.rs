@@ -139,6 +139,8 @@ struct Active {
 struct Retry {
     id: u64,
     channel_id: Uuid,
+    /// The channel's generation it was scheduled in; once that rises, the retry only ends.
+    generation: u64,
     attempts: u32,
     next_retry_at: DateTime<Utc>,
     /// Wakes the retry from its backoff sleep when it is cancelled.
@@ -597,14 +599,16 @@ impl ChannelRuntime {
     /// Activate the channel, or record why it failed and, for a transient failure of an
     /// enabled channel, schedule its retry (Python's `_activate_or_retry`). True when the
     /// channel is active. Another channel's adapter or retry left under a reused name does
-    /// not count as this channel's.
+    /// not count as this channel's, and neither does its own superseded retry.
     pub async fn activate_or_retry(&self, channel: &ChannelConfig) -> bool {
         {
             let state = self.state();
             let active = state.active.get(&channel.name);
             let active = active.is_some_and(|active| active.channel.id == channel.id);
+            let current = (channel.id, state.generation(channel.id));
             let retry = state.retries.get(&channel.name);
-            if active || retry.is_some_and(|retry| retry.channel_id == channel.id) {
+            if active || retry.is_some_and(|retry| (retry.channel_id, retry.generation) == current)
+            {
                 return active;
             }
         }
@@ -639,6 +643,7 @@ impl ChannelRuntime {
             Retry {
                 id,
                 channel_id: channel.id,
+                generation,
                 attempts: 1,
                 next_retry_at: after(self.inner.policy.base),
                 cancel,
