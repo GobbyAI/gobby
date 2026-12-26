@@ -669,10 +669,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         host_terminal_id: &str,
         grace_ms: u64,
     ) -> Result<bool, ControlError> {
+        self.kill_reporting_with_signal(host_terminal_id, grace_ms, KillSignal::Term)
+            .await
+    }
+
+    pub async fn kill_reporting_with_signal(
+        &mut self,
+        host_terminal_id: &str,
+        grace_ms: u64,
+        signal: KillSignal,
+    ) -> Result<bool, ControlError> {
         let fields = json!({
             "host_terminal_id": host_terminal_id,
             "grace_ms": grace_ms,
-            "signal": KillSignal::Term.as_str(),
+            "signal": signal.as_str(),
         });
         self.mutating("kill", fields)
             .await?
