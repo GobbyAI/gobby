@@ -1,7 +1,7 @@
 //! Execute recorded merge invocations through the production registry and native gateway.
 
 use super::*;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::http::{HeaderMap, HeaderValue, Request};
 use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -32,12 +32,26 @@ struct NativeOnly;
 struct Model {
     answers: std::sync::Mutex<Vec<Option<String>>>,
     prompts: std::sync::Mutex<Vec<String>>,
+    pause: std::sync::Mutex<Option<ModelPause>>,
+}
+
+#[derive(Default)]
+struct ModelPause {
+    entered: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
 }
 
 impl gobby_source::merge::MergeResolver for Model {
     fn resolve(&self, prompt: String) -> gobby_core::route_family::BoxFut<'_, Option<String>> {
         self.prompts.lock().unwrap().push(prompt);
-        Box::pin(async move { self.answers.lock().unwrap().pop().flatten() })
+        let pause = self.pause.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(pause) = pause {
+                pause.entered.notify_one();
+                pause.resume.notified().await;
+            }
+            self.answers.lock().unwrap().pop().flatten()
+        })
     }
 }
 
@@ -529,6 +543,309 @@ fn start_args() -> Result<Value> {
         recorded!("merge_start_conflicting_resolution")["invocation"]["arguments"].clone();
     args["worktree_id"] = json!(WORKTREE);
     Ok(args)
+}
+
+#[test]
+fn merge_verification_runs_only_the_configured_command_in_the_checkout() -> Result<()> {
+    let gateway = Gateway::open()?;
+    register_verification(&gateway, json!({"build": "/bin/pwd"}))?;
+    let local_marker = gateway.root.join(".gobby");
+    fs::create_dir(&local_marker)?;
+    fs::write(
+        local_marker.join("project.json"),
+        verification_marker(json!({"build": "/bin/pwd -P"})).to_string(),
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let run = |command| {
+        runtime.block_on(gateway.call(
+            "verify_in_worktree",
+            &json!({"worktree_id": WORKTREE, "command": command, "timeout": 5}),
+        ))
+    };
+
+    let admitted = run("/bin/pwd");
+    assert_eq!(admitted["success"], true, "{admitted}");
+    assert_eq!(admitted["exit_code"], 0);
+    assert_eq!(admitted["stdout"], format!("{}\n", gateway.root.display()));
+    assert_eq!(admitted["stderr"], "");
+    let altered = run("/bin/pwd -P");
+    assert_eq!(altered["success"], false, "{altered}");
+    assert_eq!(altered["failure_category"], "code");
+    assert!(altered.get("exit_code").is_none(), "{altered}");
+    let undeclared = run("/bin/pwd -L");
+    assert_eq!(undeclared["success"], false, "{undeclared}");
+    assert!(undeclared.get("exit_code").is_none(), "{undeclared}");
+    Ok(())
+}
+
+fn verification_marker(commands: Value) -> Value {
+    json!({
+        "id": PROJECT,
+        "verification": commands,
+        "validation_detection": {"custom_matchers": [{
+            "id": "fixture-build",
+            "label": "Fixture build commands",
+            "categories": ["build"],
+            "prefixes": ["/bin/pwd", "make -f Verify.mk"],
+        }]},
+    })
+}
+
+fn register_verification(gateway: &Gateway, commands: Value) -> Result<()> {
+    let primary = gateway._home.path().canonicalize()?.join("primary");
+    fs::create_dir_all(primary.join(".gobby"))?;
+    fs::write(
+        primary.join(".gobby/project.json"),
+        verification_marker(commands).to_string(),
+    )?;
+    connect_readwrite_without_grant(gateway._database.url())?.execute(
+        "INSERT INTO project_checkouts (machine_id,project_id,root_path) VALUES ($1,$2,$3)",
+        &[
+            &Uuid::parse_str(MACHINE)?,
+            &Uuid::parse_str(PROJECT)?,
+            &primary.to_str().expect("fixture path"),
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result<()> {
+    let gateway = Gateway::open()?;
+    register_verification(
+        &gateway,
+        json!({"build": "make -f Verify.mk output", "custom": {"timeout": "make -f Verify.mk timeout"}}),
+    )?;
+    fs::write(
+        gateway.root.join("Verify.mk"),
+        concat!(
+            "output:\n",
+            "\t@test -z \"$$DATABASE_URL\" && test -z \"$$GOBBY_WRITE_FENCE_TOKEN\"\n",
+            "\t@head -c 1048576 /dev/zero | tr '\\000' x\n",
+            "timeout:\n",
+            "\t@touch verification-started\n",
+            "\t@(sleep 2; touch verification-finished) & wait\n",
+        ),
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let run = |command, timeout| {
+        runtime.block_on(gateway.call(
+            "verify_in_worktree",
+            &json!({"worktree_id": WORKTREE, "command": command, "timeout": timeout}),
+        ))
+    };
+    let output = run("make -f Verify.mk output", 5);
+    assert_eq!(output["success"], true, "{output}");
+    assert!(
+        output["stdout"]
+            .as_str()
+            .is_some_and(|stdout| { stdout.starts_with('x') && stdout.len() < 1_048_576 })
+    );
+    let timeout_args = json!({
+        "worktree_id": WORKTREE, "command": "make -f Verify.mk timeout", "timeout": 1,
+    });
+    let (timed_out, unlocked) = runtime.block_on(async {
+        tokio::join!(gateway.call("verify_in_worktree", &timeout_args), async {
+            tokio::time::timeout(Duration::from_millis(800), async {
+                while !gateway.root.join("verification-started").is_file() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                gateway
+                    .pool
+                    .get()
+                    .await?
+                    .query_one(
+                        "SELECT id FROM worktrees WHERE id=$1 FOR UPDATE NOWAIT",
+                        &[&Uuid::parse_str(WORKTREE)?],
+                    )
+                    .await?;
+                anyhow::Ok(())
+            })
+            .await
+            .context("verification child did not start")?
+        })
+    });
+    unlocked.context("verification must release the worktree row lock before starting")?;
+    assert_eq!(timed_out["failure_category"], "timeout", "{timed_out}");
+    assert_eq!(timed_out["timed_out"], true);
+    assert!(gateway.root.join("verification-started").is_file());
+    std::thread::sleep(Duration::from_millis(2_100));
+    assert!(!gateway.root.join("verification-finished").exists());
+    Ok(())
+}
+
+#[test]
+fn merge_start_uses_the_hunk_tier_for_a_new_conflict() -> Result<()> {
+    let combined = "Synthetic combined content.\n";
+    let model = Arc::new(Model::default());
+    model.answers.lock().unwrap().push(Some(combined.into()));
+    let gateway = Gateway::with_model(Some(model.clone()))?;
+    incoming(&gateway, true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
+    assert_eq!(model.prompts.lock().unwrap().len(), 1, "{started}");
+    assert_eq!(started["success"], true, "{started}");
+    assert_eq!(started["tier"], "conflict_only_ai");
+    assert_eq!(started["needs_human_review"], false);
+    assert_eq!(started["resolved_files"], json!(["README.md"]));
+    let status = runtime.block_on(gateway.call(
+        "merge_status",
+        &json!({"resolution_id": started["resolution_id"], "include_content": true}),
+    ));
+    assert_eq!(status["pending_count"], 0, "{status}");
+    assert_eq!(status["conflicts"][0]["resolved_content"], combined);
+    let prompts = model.prompts.lock().unwrap();
+    assert!(prompts[0].contains("trunk") && prompts[0].contains("incoming"));
+    assert!(!prompts[0].contains("synthetic/other.txt"));
+    Ok(())
+}
+
+#[test]
+fn merge_resolve_falls_back_to_the_whole_file_after_an_invalid_hunk_reply() -> Result<()> {
+    let model = Arc::new(Model::default());
+    let gateway = Gateway::with_model(Some(model.clone()))?;
+    incoming(&gateway, true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
+    let status = runtime.block_on(gateway.call(
+        "merge_status",
+        &json!({"resolution_id": started["resolution_id"]}),
+    ));
+    let conflict = status["conflicts"][0]["id"]
+        .as_str()
+        .context("pending conflict")?;
+    let index = fs::read(gateway.root.join(".git/index"))?;
+    let file = fs::read(gateway.root.join("README.md"))?;
+    let combined = "Synthetic whole-file resolution.\n";
+    model.prompts.lock().unwrap().clear();
+    model.answers.lock().unwrap().extend([
+        Some(combined.to_owned()),
+        Some("<<<<<<< HEAD\ninvalid hunk".to_owned()),
+    ]);
+
+    let result = runtime.block_on(gateway.call(
+        "merge_resolve",
+        &json!({"conflict_id": conflict, "use_ai": true}),
+    ));
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["tier"], "full_file_ai");
+    assert_eq!(result["conflict"]["resolved_content"], combined);
+    let prompts = model.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("---HUNK SEPARATOR---"));
+    assert!(prompts[1].contains("README.md"));
+    assert_eq!(fs::read(gateway.root.join(".git/index"))?, index);
+    assert_eq!(fs::read(gateway.root.join("README.md"))?, file);
+    Ok(())
+}
+
+fn merge_loses_model_authority(tool: &str) -> Result<Value> {
+    let model = Arc::new(Model::default());
+    let gateway = Gateway::with_model(Some(model.clone()))?;
+    incoming(&gateway, true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let args = if tool == "merge_start" {
+        start_args()?
+    } else {
+        let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
+        let status = runtime.block_on(gateway.call(
+            "merge_status",
+            &json!({"resolution_id": started["resolution_id"]}),
+        ));
+        json!({"conflict_id": status["conflicts"][0]["id"], "use_ai": true})
+    };
+    let pause = ModelPause::default();
+    let entered = pause.entered.clone();
+    let resume = pause.resume.clone();
+    *model.pause.lock().unwrap() = Some(pause);
+    model
+        .answers
+        .lock()
+        .unwrap()
+        .push(Some("Synthetic post-revocation response.\n".into()));
+
+    let (reply, snapshot) = runtime.block_on(async {
+        tokio::join!(gateway.call(tool, &args), async {
+            let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+                entered.notified().await;
+                let index = fs::read(gateway.root.join(".git/index"))?;
+                let file = fs::read(gateway.root.join("README.md"))?;
+                let updated = gateway.pool.get().await?.execute(
+                    "UPDATE deployment_runtime SET fencing_epoch=2 WHERE deployment_token='merge-fixture'",
+                    &[],
+                ).await?;
+                assert_eq!(updated, 1);
+                gateway.pool.rebind_fence(WriteFence::new("merge-fixture", 2));
+                anyhow::Ok((index, file))
+            }).await;
+            resume.notify_one();
+            snapshot.context("model must run without holding the deployment fence")?
+        })
+    });
+    let (index, file) = snapshot?;
+    assert_eq!(fs::read(gateway.root.join(".git/index"))?, index);
+    assert_eq!(fs::read(gateway.root.join("README.md"))?, file);
+    let mut db = connect_readwrite_without_grant(gateway._database.url())?;
+    let row = db.query_one("SELECT status,resolved_content FROM merge_conflicts", &[])?;
+    assert_eq!(row.get::<_, String>(0), "pending");
+    assert_eq!(row.get::<_, Option<String>>(1), None);
+    Ok(reply)
+}
+
+#[test]
+fn merge_start_does_not_store_a_model_answer_after_lease_rotation() -> Result<()> {
+    let reply = merge_loses_model_authority("merge_start")?;
+    assert_eq!(reply["success"], false, "{reply}");
+    Ok(())
+}
+
+#[test]
+fn merge_resolve_does_not_store_a_model_answer_after_lease_rotation() -> Result<()> {
+    let reply = merge_loses_model_authority("merge_resolve")?;
+    assert_eq!(reply["success"], false, "{reply}");
+    Ok(())
+}
+
+#[test]
+fn merge_resolve_refuses_a_symlink_before_sending_any_file_text() -> Result<()> {
+    let model = Arc::new(Model::default());
+    let gateway = Gateway::with_model(Some(model.clone()))?;
+    incoming(&gateway, true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
+    let status = runtime.block_on(gateway.call(
+        "merge_status",
+        &json!({"resolution_id": started["resolution_id"]}),
+    ));
+    let outside = gateway._home.path().join("outside.txt");
+    fs::write(&outside, b"synthetic private fixture text\n")?;
+    let path = gateway.root.join("README.md");
+    fs::remove_file(&path)?;
+    std::os::unix::fs::symlink(&outside, &path)?;
+    model.prompts.lock().unwrap().clear();
+
+    let refused = runtime.block_on(gateway.call(
+        "merge_resolve",
+        &json!({"conflict_id": status["conflicts"][0]["id"], "use_ai": true}),
+    ));
+    assert_eq!(refused["success"], false, "{refused}");
+    assert!(model.prompts.lock().unwrap().is_empty());
+    assert_eq!(fs::read(outside)?, b"synthetic private fixture text\n");
+    assert!(fs::symlink_metadata(path)?.is_symlink());
+    Ok(())
 }
 
 #[test]
