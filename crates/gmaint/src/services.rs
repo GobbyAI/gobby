@@ -124,28 +124,24 @@ impl Services {
         self.stop_locked(&lock, cancel).await
     }
 
-    /// Whether compose reports a running service. No answer counts as none.
-    pub(crate) async fn running(&self, cancel: &CancelSignal) -> bool {
+    /// Whether compose reports a running service. Without a compose file there is none; every
+    /// other missing answer is an error.
+    pub(crate) async fn running(&self, cancel: &CancelSignal) -> Result<bool, String> {
         let manifest = self.manifest();
-        let (Some(docker), true) = (Docker::find(&self.environment), manifest.is_file()) else {
-            return false;
-        };
-        let Ok(runtime) = environment::resolve_postgres(&self.home, &self.assets) else {
-            return false;
-        };
+        let exists = manifest
+            .try_exists()
+            .map_err(|error| format!("Could not read {}: {error}", manifest.display()))?;
+        if !exists {
+            return Ok(false);
+        }
+        let docker = Docker::find(&self.environment).ok_or("Docker executable is unavailable")?;
+        let runtime = environment::resolve_postgres(&self.home, &self.assets)
+            .map_err(|error| format!("Could not resolve config for services: {error}"))?;
         let action = ["ps", "--status", "running", "--services"];
-        let output = docker
-            .run(Invocation {
-                context: "datastores compose ps snapshot",
-                args: compose::arguments(&manifest, &[], &action),
-                directory: &self.home.join("services"),
-                environment: &self.environment,
-                overlay: runtime.environment().clone(),
-                limit: self.limits.query,
-                cancel,
-            })
-            .await;
-        output.is_ok_and(|output| output.code == 0 && !output.stdout.trim_ascii().is_empty())
+        let listed = self
+            .compose(&docker, &runtime, &[], &action, self.limits.query, cancel)
+            .await?;
+        Ok(!listed.trim_ascii().is_empty())
     }
 
     /// [`Self::stop`] for a caller that holds the managed-services lock.
@@ -171,6 +167,7 @@ impl Services {
             cancel,
         )
         .await
+        .map(drop)
     }
 
     /// Whether `profiles` could be started with the stored settings. Nothing is changed.
@@ -210,8 +207,10 @@ impl Services {
             cancel,
         )
         .await
+        .map(drop)
     }
 
+    /// What docker printed, when the action succeeds.
     async fn compose(
         &self,
         docker: &Docker,
@@ -220,7 +219,7 @@ impl Services {
         action: &[&str],
         limit: Duration,
         cancel: &CancelSignal,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<u8>, String> {
         let verb = action[0];
         if cancel.is_cancelled() {
             return Err(format!("Docker compose {verb} was interrupted"));
@@ -249,7 +248,7 @@ impl Services {
                 }
             })?;
         if output.code == 0 {
-            return Ok(());
+            return Ok(output.stdout);
         }
         let text = if output.stderr.is_empty() {
             output.stdout

@@ -187,6 +187,11 @@ pub async fn expose(
     if cancel.is_cancelled() {
         return Err("Interrupted before the exposure began".into());
     }
+    let was_running = was_running.map_err(|reason| {
+        format!(
+            "Could not tell whether the datastores are running, so nothing was changed: {reason}"
+        )
+    })?;
 
     let staged = [Some(Yaml::from(bind.to_string())), Some(Yaml::from(true))];
     let error = match set_binding(services, staged, cancel).await {
@@ -241,8 +246,11 @@ async fn restore(
             Err(error) => format!("rollback failed to restart prior compose state: {error}"),
         };
     }
-    match services.stop_locked(held, &cancel).await {
-        Ok(()) => "prior bind and stopped compose state restored".into(),
-        Err(_) => "prior bind restored; compose was already stopped".into(),
+    let Err(error) = services.stop_locked(held, &cancel).await else {
+        return "prior bind and stopped compose state restored".into();
+    };
+    if services.running(&cancel).await == Ok(false) {
+        return "prior bind restored; compose was already stopped".into();
     }
+    format!("prior bind restored; rollback failed to stop the datastores: {error}")
 }
