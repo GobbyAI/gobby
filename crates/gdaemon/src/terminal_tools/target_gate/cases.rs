@@ -429,6 +429,55 @@ fn native_gate_requires_a_verified_caller_and_bound_subject() -> Result<()> {
 }
 
 #[test]
+fn owner_api_key_wake_checks_ownership_before_recipient_policy() -> Result<()> {
+    with_bound_terminal_dispatch(|pool, mut context, dispatch| async move {
+        context.dispatch_authority = Some(dispatch.authority().clone());
+        change(
+            &pool,
+            &format!(
+                "INSERT INTO agent_definitions (id, project_id, name, enabled, definition_json, source)
+                 VALUES
+                    (gen_random_uuid(), '{PROJECT}', 'fixture-wake-sender', true,
+                     '{{\"name\":\"fixture-wake-sender\",\"prompts\":{{\"agent\":\"Fixture\"}},
+                        \"workflows\":{{\"rule_selectors\":{{\"include\":[]}}}}}}', 'custom'),
+                    (gen_random_uuid(), '{PROJECT}', 'fixture-wake-recipient', true,
+                     '{{\"name\":\"fixture-wake-recipient\",\"prompts\":{{\"agent\":\"Fixture\"}},
+                        \"workflows\":{{\"rule_selectors\":{{\"include\":[]}}}},
+                        \"message_sender_capabilities\":[\"fixture_wake\"]}}', 'custom');
+                 INSERT INTO session_variables (session_id, variables) VALUES
+                    ('{CALLER}', '{{\"_agent_type\":\"fixture-wake-sender\"}}'),
+                    ('{TARGET}', '{{\"_agent_type\":\"fixture-wake-recipient\"}}')"
+            ),
+        )
+        .await?;
+        let withheld = run(&pool, context.clone(), RequestCase::new(BASE, true)).await?;
+        withheld.check(
+            "admitted-api-key-withheld-wake",
+            Expected {
+                code: "message_recipient_not_allowed",
+                ..Expected::default()
+            },
+        )?;
+
+        change(
+            &pool,
+            &format!("UPDATE sessions SET status = 'stopped' WHERE id = '{CALLER}'"),
+        )
+        .await?;
+        let unconfirmed = run(&pool, context, RequestCase::new(BASE, true)).await?;
+        unconfirmed.check(
+            "unadmitted-api-key-withheld-wake",
+            Expected {
+                code: "send_keys_target_unconfirmed",
+                ..Expected::default()
+            },
+        )?;
+        drop(dispatch);
+        Ok(())
+    })
+}
+
+#[test]
 fn owner_api_key_requires_live_admitted_caller_ownership() -> Result<()> {
     with_bound_terminal_dispatch(|pool, mut context, dispatch| async move {
         assert_api_key_refusal(&pool, "missing-receipt", context.clone()).await?;

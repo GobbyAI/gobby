@@ -437,18 +437,11 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
     if !input.no_ledger {
         assert!(gate.attach_ledger(Arc::clone(&ledger)));
     }
-    let mut answers = Vec::new();
-    if input.wake {
-        answers.push(Answer::Reply(
-            json!({"_type":"RecipientPolicy","withheld":[]}),
-        ));
-    }
     // A permissive worker exposes every accidental fallback as a write.
-    answers.extend([
+    let script = rig([
         Answer::Reply(Value::Null),
         Answer::Reply(json!({"_type":"Delivered"})),
     ]);
-    let script = rig(answers);
     let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
     let source: HubTranscriptsSource = Arc::new(|| None);
     let family = family_with_owner(
@@ -588,7 +581,7 @@ impl Outcome {
                 && self.answer["success"] == success
                 && self.answer["cleared"].as_bool().unwrap_or(false) == cleared
                 && correct_recovery
-                && self.ops.iter().all(|op| op == "recipient_policy")
+                && self.ops.is_empty()
                 && self.counts.foreground == expected.foreground
                 && if expected.readback {
                     self.counts.frames > expected.frames
