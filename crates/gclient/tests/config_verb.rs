@@ -277,6 +277,64 @@ async fn config_set_refusals_never_retry() {
 }
 
 #[tokio::test]
+async fn config_patch_without_an_answer_is_never_retried() {
+    let program = OperatorProgram::new();
+    let daemon = MockDaemon::start(OPERATOR).await;
+    enqueue_read(&daemon, 7);
+    let _reply = daemon.enqueue_held("PATCH", VALUES, 200, committed());
+    let output = program
+        .run(
+            daemon.url(),
+            Some(OPERATOR),
+            &["config", "set", "code_index.limit", "20"],
+        )
+        .await;
+    assert_exit(&output, 1);
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("outcome unknown"));
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[1].method, "PATCH");
+}
+
+#[tokio::test]
+async fn config_validation_escapes_terminal_control_characters() {
+    let program = OperatorProgram::new();
+    let daemon = MockDaemon::start(OPERATOR).await;
+    enqueue_read(&daemon, 7);
+    daemon.enqueue(
+        "PATCH",
+        VALUES,
+        422,
+        json!({"error": {
+            "code": "validation_error\u{1b}[31m",
+            "message": "invalid value\u{1b}[31m",
+            "path": ["code_index", "limit\u{1b}[31m"],
+            "action": "choose a valid value\u{1b}[31m",
+        }}),
+    );
+    let output = program
+        .run(
+            daemon.url(),
+            Some(OPERATOR),
+            &["config", "set", "code_index.limit", "20"],
+        )
+        .await;
+    assert_exit(&output, 1);
+    let stderr = text(&output.stderr);
+    assert!(!stderr.contains('\u{1b}'));
+    for detail in [
+        "validation_error",
+        "invalid value",
+        "code_index.limit",
+        "choose a valid value",
+    ] {
+        assert!(stderr.contains(detail), "{stderr}");
+    }
+}
+
+#[tokio::test]
 async fn config_set_prints_apply_status() {
     let daemon = MockDaemon::start(OPERATOR).await;
     let program = OperatorProgram::new();
