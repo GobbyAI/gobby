@@ -110,6 +110,10 @@ impl Fixture {
         Record::read(self.dir.path(), launch)
     }
 
+    pub(super) fn workspace(&self) -> &Path {
+        &self.ports.cwd
+    }
+
     pub(super) fn set_script(&self, script: &str) {
         std::fs::write(self.dir.path().join(".fake-child-script"), script)
             .expect("replace fixture script before launch");

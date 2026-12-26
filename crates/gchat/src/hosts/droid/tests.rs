@@ -10,6 +10,8 @@ mod observation;
 mod permissions;
 #[path = "tests/sandbox.rs"]
 mod sandbox;
+#[path = "tests/security.rs"]
+mod security;
 
 use serde_json::{Value, json};
 
