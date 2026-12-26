@@ -394,6 +394,7 @@ async fn requested_conversation_requires_owner_admission() {
 struct Transcriber {
     calls: Mutex<Vec<(Vec<u8>, String)>>,
     pending: bool,
+    error: Option<SttError>,
 }
 
 impl SttEngine for Transcriber {
@@ -412,6 +413,8 @@ impl SttEngine for Transcriber {
         Box::pin(async move {
             if self.pending {
                 std::future::pending().await
+            } else if let Some(error) = self.error {
+                Err(error)
             } else {
                 Ok(Transcription {
                     text: "heard".into(),
@@ -536,8 +539,65 @@ async fn audio_respects_transport_bound_and_deadline() {
     assert!(host.submissions.lock().unwrap().is_empty());
     let frames = socket.0.lock().unwrap();
     assert_eq!(frames.len(), 4);
-    assert_eq!(frames[1]["error"], "Speech-to-text failed");
+    assert_eq!(frames[1]["error"], "The recording is invalid or too large.");
     assert_eq!(frames[3]["error"], "Speech-to-text timed out");
+}
+
+async fn websocket_transcription_error(error: SttError) -> Value {
+    let transcriber = Arc::new(Transcriber {
+        error: Some(error),
+        ..Transcriber::default()
+    });
+    let voice = VoiceWs::new(
+        Arc::new(Host::default()),
+        Arc::new(AttachedSpeech::default()),
+        Some(VoiceService::new(Some(transcriber.clone()), None)),
+    );
+    let socket = Arc::new(Socket::default());
+    let connection = browser(1, socket.clone());
+    voice
+        .handle(
+            &connection,
+            "voice_audio",
+            json!({"conversation_id": "conversation", "audio_data": "YQ=="}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(transcriber.calls.lock().unwrap().len(), 1);
+    let frames = socket.0.lock().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["status"], "transcribing");
+    frames[1]["error"].clone()
+}
+
+#[tokio::test]
+async fn undecodable_audio_keeps_the_generic_websocket_error() {
+    assert_eq!(
+        websocket_transcription_error(SttError::InvalidAudio).await,
+        "Speech-to-text failed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tiny_audio_uses_the_python_recording_guidance() {
+    let directory = tempfile::tempdir().unwrap();
+    let engine = gobby_voice::stt::whisper_engine(directory.path(), &[]).unwrap();
+    let error = engine
+        .transcribe(TranscribeRequest {
+            audio: b"a",
+            mime_type: "audio/webm",
+            task: gobby_voice::stt::TranscriptionTask::Transcribe,
+            language: None,
+            prompt: None,
+            deadline: std::time::Instant::now() + Duration::from_secs(30),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        websocket_transcription_error(error).await,
+        "Recording too short — try speaking a bit longer."
+    );
 }
 
 #[tokio::test]

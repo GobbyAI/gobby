@@ -190,10 +190,9 @@ fn snapshot_at_host_boundary(trace: &[Value]) -> Map<String, Value> {
 
 fn assert_trace(id: &str, mut actual: Vec<Value>, mut recorded: Vec<Value>) {
     for entry in &mut recorded {
-        if entry["phase"] == "voice_status:error" && matches!(id, "audio_malformed" | "audio_tiny")
-        {
-            // Native audio intentionally uses a fixed, backend-neutral error.
-            entry["payload"]["error"] = json!("Speech-to-text failed");
+        if entry["phase"] == "voice_status:error" && id == "audio_malformed" {
+            // Native rejects malformed and oversized inputs with one path-free message.
+            entry["payload"]["error"] = json!("The recording is invalid or too large.");
         }
     }
     for entry in &mut actual {

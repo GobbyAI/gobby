@@ -10,6 +10,42 @@ use super::*;
 
 const CORPUS: &str = include_str!("../../../../../tests/contracts/voice/cases.json");
 
+#[cfg(unix)]
+#[tokio::test]
+async fn short_and_undecodable_audio_keep_the_same_http_400() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let decoder = tempfile::tempdir().unwrap();
+    let ffmpeg = decoder.path().join("ffmpeg");
+    std::fs::write(&ffmpeg, "#!/bin/sh\n/bin/cat > /dev/null\nexit 1\n").unwrap();
+    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let engine: Arc<dyn SttEngine> = Arc::from(
+        gobby_voice::stt::whisper_engine(decoder.path(), &[decoder.path().into()]).unwrap(),
+    );
+    let mut services = Extensions::new();
+    services.insert(engine);
+    let epoch = active_config(json!({"voice.enabled": true, "voice.stt_enabled": true}));
+    let mut fixture = voice_http_fixture_with_services(None, epoch, services, |state| state).await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let audio = [b'x'; 200];
+    for length in [199, 200] {
+        let reply = submit_audio(
+            &fixture,
+            &grant,
+            Some(&audio[..length]),
+            &[("provider", "whisper")],
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{length} bytes");
+        assert_eq!(
+            status_json(reply).await,
+            json!({"error": "Audio is too short or invalid", "text": ""}),
+            "{length} bytes"
+        );
+    }
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
 struct RecordedStt {
     case: &'static str,
     calls: AtomicUsize,
