@@ -557,9 +557,32 @@ fn busy_checkout_session_start_remains_in_the_inbox_until_admission() -> Result<
                  VALUES (gen_random_uuid(), $1, $2, $3, 'busy-start', 'active')",
                 &[&HUB, &PROJECT, &path],
             ).await?;
+            let mut body = envelope();
+            body["input_data"]["cwd"] = json!(path);
+            body["input_data"]["hook_event_name"] = json!("SessionStart");
+            let spool = fixture.spool(&body)?;
+            let original = fs::read(&spool)?;
+            let drain = door.inbox_drain().context("Native inbox drain")?;
+            let ledger = Ledger::new(fixture.inbox.clone());
+
+            let pass = tokio::time::timeout(Duration::from_secs(5), drain.drain_once(HORIZON))
+                .await?
+                .map_err(|error| anyhow::anyhow!("unbound native inbox pass: {error:?}"))?;
+            assert_eq!(pass.replayed, 0);
+            assert_eq!(fs::read(&spool)?, original);
+            assert!(ledger.terminal_response(ENVELOPE, None).await?.is_none());
+            let bound: Option<String> = blocker
+                .query_one(
+                    "SELECT workspace_path FROM sessions WHERE id=$1",
+                    &[&SESSION],
+                )
+                .await?
+                .get(0);
+            assert_eq!(bound, None);
+
             blocker
                 .execute(
-                    "UPDATE sessions SET status = 'expired', workspace_path = $2 WHERE id = $1",
+                    "UPDATE sessions SET workspace_path = $2 WHERE id = $1",
                     &[&SESSION, &path],
                 )
                 .await?;
@@ -572,12 +595,6 @@ fn busy_checkout_session_start_remains_in_the_inbox_until_admission() -> Result<
                 )
                 .await?;
 
-            let mut body = envelope();
-            body["input_data"]["cwd"] = json!(path);
-            body["input_data"]["hook_event_name"] = json!("SessionStart");
-            let spool = fixture.spool(&body)?;
-            let drain = door.inbox_drain().context("Native inbox drain")?;
-            let ledger = Ledger::new(fixture.inbox.clone());
             let first =
                 tokio::time::timeout(Duration::from_secs(5), drain.drain_once(HORIZON)).await;
             barrier.rollback().await?;
@@ -594,6 +611,223 @@ fn busy_checkout_session_start_remains_in_the_inbox_until_admission() -> Result<
             assert_eq!(retry.replayed, 1);
             assert!(!spool.exists());
             assert!(ledger.is_processed(ENVELOPE).await?);
+            let after = blocker.transaction().await?;
+            assert!(
+                after
+                    .query_one(
+                        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+                        &[&key]
+                    )
+                    .await?
+                    .get::<_, bool>(0)
+            );
+            let occupied = fixture
+                .pool
+                .transaction(None, async |tx| {
+                    gobby_core::checkout_admission::occupied(tx, HUB, None, None, path).await
+                })
+                .await?;
+            assert!(occupied, "the settled no-op leaves its persisted occupancy");
+            after.rollback().await?;
+            door.shutdown(Duration::from_secs(1)).await;
+            Ok(())
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn moved_checkout_session_start_records_a_refusal() -> Result<()> {
+    assert_replay_refuses_stale_checkout_binding(false)
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_session_ended_during_replay_records_a_refusal() -> Result<()> {
+    assert_replay_refuses_stale_checkout_binding(true)
+}
+
+#[cfg(unix)]
+fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
+    use std::process::Command;
+
+    with_hook_database_on(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+        async |pool| {
+            let (fixture, repository, door) = native_worktree_fixture(pool).await?;
+            let checkout = fixture
+                .home
+                .path()
+                .canonicalize()?
+                .join("worktrees/repo/stale");
+            fs::create_dir_all(checkout.parent().context("fixture checkout parent")?)?;
+            let path = checkout.to_str().context("fixture checkout path")?;
+            let source = repository.to_str().context("fixture source path")?;
+            assert!(
+                Command::new("git")
+                    .current_dir(&repository)
+                    .args(["worktree", "add", "--quiet", "-b", "stale", path])
+                    .status()?
+                    .success()
+            );
+            let mut writer = fixture.pool.get().await?;
+            writer.execute(
+                "INSERT INTO worktrees (id, machine_id, project_id, worktree_path, branch_name, status)
+                 VALUES (gen_random_uuid(), $1, $2, $3, 'stale', 'active')",
+                &[&HUB, &PROJECT, &path],
+            ).await?;
+            let workspace = if ended { path } else { source };
+            writer
+                .execute(
+                    "UPDATE sessions SET workspace_path = $2 WHERE id = $1",
+                    &[&SESSION, &workspace],
+                )
+                .await?;
+            let mut body = envelope();
+            body["input_data"]["cwd"] = json!(path);
+            body["input_data"]["hook_event_name"] = json!("SessionStart");
+            let spool = fixture.spool(&body)?;
+            let drain = door.inbox_drain().context("Native inbox drain")?;
+            let pass = if ended {
+                let settled = writer.transaction().await?;
+                settled.execute("UPDATE sessions SET status = 'expired' WHERE id = $1", &[&SESSION]).await?;
+                let observer = fixture.pool.get().await?;
+                let (pass, committed) = tokio::join!(
+                    tokio::time::timeout(Duration::from_secs(10), drain.drain_once(HORIZON)),
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                let waiting: bool = observer.query_one(
+                                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                     WHERE datname = current_database() AND wait_event_type = 'Lock'
+                                       AND query LIKE '%SELECT workspace_path%' AND query LIKE '%FOR SHARE%')",
+                                    &[],
+                                ).await?.get(0);
+                                if waiting {
+                                    return Ok::<_, anyhow::Error>(());
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        }).await.context("replay must recheck the session after the freshness fence")??;
+                        settled.commit().await?;
+                        Ok::<_, anyhow::Error>(())
+                    },
+                );
+                committed?;
+                pass?
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), drain.drain_once(HORIZON)).await?
+            }.map_err(|error| anyhow::anyhow!("stale checkout inbox pass: {error:?}"))?;
+            assert_eq!(pass.replayed, 1);
+            assert!(!spool.exists());
+            let ledger = Ledger::new(fixture.inbox.clone());
+            let refusal = ledger
+                .terminal_response(ENVELOPE, None)
+                .await?
+                .context("recorded refusal")?;
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("Managed checkout session is no longer bound for replay")
+            );
+            assert_eq!(
+                drain
+                    .drain_once(HORIZON)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("second inbox pass: {error:?}"))?
+                    .replayed,
+                0
+            );
+            let occupied = fixture
+                .pool
+                .transaction(None, async |tx| {
+                    gobby_core::checkout_admission::occupied(tx, HUB, None, None, path).await
+                })
+                .await?;
+            assert!(!occupied, "the refused start adds no occupancy");
+            writer
+                .execute(
+                    "UPDATE sessions SET status = 'active', workspace_path = $2 WHERE id = $1",
+                    &[&SESSION, &path],
+                )
+                .await?;
+            let resumed = spool.with_file_name("n-1767225600001-resumed.json");
+            fs::write(&resumed, body.to_string())?;
+            let pass = drain
+                .drain_once(HORIZON)
+                .await
+                .map_err(|error| anyhow::anyhow!("resumed inbox pass: {error:?}"))?;
+            assert_eq!(pass.replayed, 1);
+            assert!(!resumed.exists());
+            assert!(ledger.is_processed("n-1767225600001-resumed").await?);
+            door.shutdown(Duration::from_secs(1)).await;
+            Ok(())
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn retired_checkout_session_start_records_a_refusal_without_recreating_the_tree() -> Result<()> {
+    use std::process::Command;
+
+    with_hook_database_on(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+        async |pool| {
+            let (fixture, repository, door) = native_worktree_fixture(pool).await?;
+            let checkout = fixture
+                .home
+                .path()
+                .canonicalize()?
+                .join("worktrees/repo/retired");
+            fs::create_dir_all(checkout.parent().context("fixture checkout parent")?)?;
+            let path = checkout.to_str().context("fixture checkout path")?;
+            let run_git = |arguments: &[&str]| -> Result<()> {
+                assert!(
+                    Command::new("git")
+                        .current_dir(&repository)
+                        .args(arguments)
+                        .status()?
+                        .success()
+                );
+                Ok(())
+            };
+            run_git(&["worktree", "add", "--quiet", "-b", "retired", path])?;
+            let conn = fixture.pool.get().await?;
+            conn.execute(
+                "INSERT INTO worktrees (id, machine_id, project_id, worktree_path, branch_name, status)
+                 VALUES (gen_random_uuid(), $1, $2, $3, 'retired', 'active')",
+                &[&HUB, &PROJECT, &path],
+            ).await?;
+            let mut body = envelope();
+            body["input_data"]["cwd"] = json!(path);
+            body["input_data"]["hook_event_name"] = json!("SessionStart");
+            let spool = fixture.spool(&body)?;
+            run_git(&["worktree", "remove", path])?;
+            run_git(&["branch", "-d", "retired"])?;
+            conn.execute("DELETE FROM worktrees WHERE worktree_path = $1", &[&path])
+                .await?;
+            drop(conn);
+
+            let drain = door.inbox_drain().context("Native inbox drain")?;
+            let pass = drain
+                .drain_once(HORIZON)
+                .await
+                .map_err(|error| anyhow::anyhow!("retired checkout inbox pass: {error:?}"))?;
+            assert_eq!(pass.replayed, 1);
+            assert!(!spool.exists());
+            assert!(!checkout.exists());
+            let ledger = Ledger::new(fixture.inbox.clone());
+            let refusal = ledger
+                .terminal_response(ENVELOPE, None)
+                .await?
+                .context("recorded refusal")?;
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("Managed checkout has no registration for replay")
+            );
+            assert!(registered_projects(&fixture.pool).await?.is_empty());
             door.shutdown(Duration::from_secs(1)).await;
             Ok(())
         },
