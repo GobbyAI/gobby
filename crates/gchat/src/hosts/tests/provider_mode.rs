@@ -381,6 +381,66 @@ async fn approving_a_plan_clears_provider_restriction_to_the_stored_mode() {
 }
 
 #[tokio::test]
+async fn provider_restriction_survives_the_next_turn_and_resets_with_the_live_conversation() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    rig.send("chat_message", TIGHTEN).await;
+    let first = finish_probe(&rig).await;
+    rig.send("chat_message", RESTORED).await;
+    let reused = finish_probe(&rig).await;
+    rig.send("clear_chat", "reset-mode-probe").await;
+    rig.send("chat_message", RESTORED).await;
+    let restored = finish_probe(&rig).await;
+    assert_eq!(
+        *rig.fake.mode_gate_results.lock().unwrap(),
+        [
+            ObservedGate::PlanRefusal,
+            ObservedGate::PlanRefusal,
+            ObservedGate::Ask,
+        ]
+    );
+    assert_eq!(provider_changes(&first), [("plan", "plan")]);
+    for (frames, expected) in [(&reused, "plan"), (&restored, "normal")] {
+        let mode = frames
+            .iter()
+            .find(|frame| frame["reason"] == "session_restored")
+            .expect("initial mode frame");
+        let session = frames
+            .iter()
+            .find(|frame| frame["type"] == "session_info")
+            .expect("session info frame");
+        assert_eq!(mode["mode"], expected);
+        assert_eq!(session["chat_mode"], expected);
+        assert!(provider_changes(frames).is_empty());
+    }
+    let prompts = rig.fake.prompts.lock().unwrap();
+    assert!(prompts[1].contains("<plan-mode status=\"active\">"));
+    assert!(!prompts[2].contains("<plan-mode"));
+}
+
+pub(super) const PLAN_CONTEXT_MARKER: &str = "\nProvider Plan instructions";
+
+#[tokio::test]
+async fn next_turn_injects_provider_context_for_effective_plan_mode() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    rig.fake.provider_mode_context.store(true, Ordering::SeqCst);
+    rig.send("chat_message", TIGHTEN).await;
+    finish_probe(&rig).await;
+    rig.send("chat_message", RESTORED).await;
+    finish_probe(&rig).await;
+
+    let prompts = rig.fake.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains(PLAN_CONTEXT_MARKER));
+    assert!(
+        prompts[1].contains(PLAN_CONTEXT_MARKER),
+        "second turn must inject the provider's Plan context: {:?}",
+        prompts[1]
+    );
+}
+
+#[tokio::test]
 async fn restored_session_reads_stored_choice_without_previous_provider_restriction() {
     let rig = Rig::new();
     rig.fake.normal_mode.store(true, Ordering::SeqCst);
@@ -400,4 +460,44 @@ async fn restored_session_reads_stored_choice_without_previous_provider_restrict
     );
     assert_eq!(provider_changes(&first), [("plan", "plan")]);
     assert!(provider_changes(&restored).is_empty());
+}
+
+#[tokio::test]
+async fn forced_host_stop_discards_provider_restriction_even_with_a_live_runtime_row() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    rig.send("chat_message", TIGHTEN).await;
+    let mut first = Vec::new();
+    rig.receive_frames(&mut first, |frame| {
+        frame["provider_current_mode_id"] == "plan"
+    })
+    .await
+    .expect("provider tightened the live mode");
+    rig.fake.interrupt_failed.store(true, Ordering::SeqCst);
+    rig.send("stop_chat", TIGHTEN).await;
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["interrupt".into(), "stop".into()])
+    );
+    assert_eq!(rig.runtime.live_target(ID), Some(target()));
+
+    rig.send("chat_message", RESTORED).await;
+    let restarted = finish_probe(&rig).await;
+    let started = rig.fake.calls();
+    assert_eq!(
+        started
+            .iter()
+            .filter(|call| *call == "start claude")
+            .count(),
+        2
+    );
+    assert_eq!(
+        rig.fake.mode_gate_results.lock().unwrap().last(),
+        Some(&ObservedGate::Ask)
+    );
+    let normal_reported = restarted
+        .iter()
+        .any(|frame| frame["type"] == "mode_changed" && frame["mode"] == "normal");
+    assert!(normal_reported);
 }

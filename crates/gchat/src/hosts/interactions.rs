@@ -155,7 +155,10 @@ pub(super) fn managed_mode_context(
 }
 
 enum Kind {
-    Tool(String),
+    Tool {
+        key: String,
+        arguments_without_call: Option<serde_json::Map<String, Value>>,
+    },
     Question(Value),
     Plan(ReconnectPlan),
 }
@@ -178,17 +181,28 @@ struct Registration<'a> {
     session: &'a Session,
     id: &'a str,
     token: Arc<()>,
+    close_without_call: Option<&'a Arc<()>>,
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         let mut state = self.session.state();
-        if state
+        let pending = state
             .pending
             .get(self.id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token))
+            .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token));
+        let removed = if pending {
+            state.pending.remove(self.id)
+        } else {
+            None
+        };
+        if let Some(turn) = removed
+            .as_ref()
+            .map(|entry| &entry.turn)
+            .or(self.close_without_call)
+            && let Some(hooks) = state.current_hooks(turn)
         {
-            state.pending.remove(self.id);
+            hooks.notifications().remove_approval(&self.token);
         }
     }
 }
@@ -204,6 +218,14 @@ impl Session {
     ) -> Result<Option<Reply>, ToolRefusal> {
         let (reply, mut receiver) = oneshot::channel();
         let token = Arc::new(());
+        let close_without_call = matches!(
+            &kind,
+            Kind::Tool {
+                arguments_without_call: Some(_),
+                ..
+            }
+        )
+        .then_some(turn);
         {
             let mut state = self.state();
             let duplicate = state.pending.values().any(|entry| {
@@ -219,6 +241,22 @@ impl Session {
             {
                 return Err(ToolRefusal::Stopped);
             }
+            if let Some(hooks) = state.current_hooks(turn) {
+                let mut notifications = hooks.notifications();
+                match &kind {
+                    Kind::Tool {
+                        key,
+                        arguments_without_call,
+                    } => notifications.pending_approval(
+                        id,
+                        key,
+                        Arc::clone(&token),
+                        arguments_without_call.as_ref(),
+                    ),
+                    Kind::Plan(plan) => notifications.pending_plan(plan),
+                    Kind::Question(_) => {}
+                }
+            }
             state.pending.insert(
                 id.into(),
                 Pending {
@@ -233,6 +271,7 @@ impl Session {
             session: self,
             id,
             token,
+            close_without_call,
         };
         // Shutdown can close the channel after the timer's runtime has gone away.
         tokio::select! {
@@ -246,6 +285,9 @@ impl Session {
                     }
                     if state.pending.get(id).is_some_and(|entry| Arc::ptr_eq(&entry.token, &registration.token)) {
                         state.pending.remove(id);
+                        if let Some(hooks) = state.current_hooks(turn) {
+                            hooks.notifications().remove_approval(&registration.token);
+                        }
                         return Ok(None);
                     }
                 }
@@ -257,13 +299,26 @@ impl Session {
 
 impl Callbacks {
     pub async fn approval(&self, turn: &str, id: &str, key: &str) -> Result<(), ToolRefusal> {
+        self.wait_for_approval(turn, id, key, None).await
+    }
+
+    async fn wait_for_approval(
+        &self,
+        turn: &str,
+        id: &str,
+        key: &str,
+        arguments_without_call: Option<serde_json::Map<String, Value>>,
+    ) -> Result<(), ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         match session
             .wait(
                 &self.token,
                 turn,
                 id,
-                Kind::Tool(key.into()),
+                Kind::Tool {
+                    key: key.into(),
+                    arguments_without_call,
+                },
                 APPROVAL_LIMIT,
             )
             .await?
@@ -272,6 +327,18 @@ impl Callbacks {
             Some(Reply::ApprovalUnconfirmed) => Err(ToolRefusal::ApprovalUnconfirmed),
             _ => Err(ToolRefusal::Stopped),
         }
+    }
+
+    /// Requests approval for a tool whose call event will be omitted by the host.
+    /// The arguments must be the inputs released by an affirmative decision.
+    pub async fn approval_without_call(
+        &self,
+        turn: &str,
+        id: &str,
+        key: &str,
+        arguments: serde_json::Map<String, Value>,
+    ) -> Result<(), ToolRefusal> {
+        self.wait_for_approval(turn, id, key, Some(arguments)).await
     }
 
     pub async fn plan(
@@ -361,14 +428,17 @@ impl DecisionHost for ChatHosts {
                 };
                 if !matches!(
                     (&entry.kind, request.decision),
-                    (Kind::Tool(_), ChatDecision::Tool { .. })
+                    (Kind::Tool { .. }, ChatDecision::Tool { .. })
                         | (Kind::Question(_), ChatDecision::Answer { .. })
                         | (Kind::Plan(_), ChatDecision::Plan { .. })
                 ) {
                     return Ok(DecisionOutcome::NotPending);
                 }
                 let Some(Pending {
-                    kind, turn, reply, ..
+                    kind,
+                    turn,
+                    reply,
+                    token,
                 }) = state.pending.remove(id)
                 else {
                     return Ok(DecisionOutcome::NotPending);
@@ -378,7 +448,7 @@ impl DecisionHost for ChatHosts {
                         decision: ToolDecision::ApproveAlways,
                         ..
                     } => {
-                        let Kind::Tool(key) = kind else {
+                        let Kind::Tool { key, .. } = kind else {
                             return Ok(DecisionOutcome::NotPending);
                         };
                         state.writes += 1;
@@ -399,7 +469,7 @@ impl DecisionHost for ChatHosts {
                             };
                             match result {
                                 Some(Ok(())) => {
-                                    if write.0.record_approval(&turn, &key) {
+                                    if write.0.record_approval(&turn, &token, &key) {
                                         let _ = reply.send(Reply::Allowed);
                                     }
                                 }
@@ -417,7 +487,12 @@ impl DecisionHost for ChatHosts {
                     }
                     ChatDecision::Tool { decision, .. } => {
                         if decision == ToolDecision::Approve {
+                            if let Some(hooks) = state.current_hooks(&turn) {
+                                hooks.notifications().allow(&token);
+                            }
                             let _ = reply.send(Reply::Allowed);
+                        } else if let Some(hooks) = state.current_hooks(&turn) {
+                            hooks.notifications().remove_approval(&token);
                         }
                         None
                     }
@@ -437,6 +512,9 @@ impl DecisionHost for ChatHosts {
                             }
                             PlanDecision::Approve { .. } | PlanDecision::SelectOption { .. } => {
                                 state.plan.approve(mode);
+                                if let Some(hooks) = state.current_hooks(&turn) {
+                                    hooks.plan_approved();
+                                }
                                 PlanOutcome::Approved
                             }
                         };
@@ -471,9 +549,17 @@ impl ReconnectHost for ChatHosts {
             };
             for (id, entry) in &state.pending {
                 match &entry.kind {
-                    Kind::Tool(key) => snapshot
-                        .interactions
-                        .push(json!({"interaction_id":id,"kind":"tool","tool_name":key})),
+                    Kind::Tool {
+                        key,
+                        arguments_without_call,
+                    } => {
+                        let mut interaction =
+                            json!({"interaction_id":id,"kind":"tool","tool_name":key});
+                        if let Some(arguments) = arguments_without_call {
+                            interaction["arguments"] = json!(arguments);
+                        }
+                        snapshot.interactions.push(interaction);
+                    }
                     Kind::Question(questions) => snapshot
                         .interactions
                         .push(json!({"interaction_id":id,"kind":"question","questions":questions})),

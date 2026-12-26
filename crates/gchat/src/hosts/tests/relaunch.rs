@@ -509,6 +509,60 @@ async fn unchanged_effective_mode_on_relaunch_preserves_plan_state() {
 }
 
 #[tokio::test]
+async fn relaunch_restores_the_users_mode_after_a_provider_restriction() {
+    let (provider, rig) = rig();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    *rig.fake.root.lock().unwrap() = Some(root.clone());
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let first = "provider-mode-tighten-before-restore";
+    stream(&rig, first).await;
+    let mut initial_frames = Vec::new();
+    rig.receive_frames(&mut initial_frames, |frame| {
+        frame["request_id"] == first && frame["done"] == true
+    })
+    .await
+    .expect("the original turn finishes");
+    assert!(
+        initial_frames.iter().any(|frame| {
+            frame["provider_current_mode_id"] == "plan" && frame["mode"] == "plan"
+        })
+    );
+    let session = rig.hosts.session(&target()).unwrap();
+
+    provider.needed.store(true, Ordering::SeqCst);
+    let second = "restarted-under-user-mode";
+    begin_stream(&rig, second).await;
+    let hooks = rig
+        .hosts
+        .callbacks(&target())
+        .unwrap()
+        .hooks(second)
+        .unwrap();
+    assert_retained(&rig, &session);
+    {
+        let launches = provider.launches.lock().unwrap();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[1].row_mode, ChatMode::Normal);
+    }
+    assert_eq!(hooks.event_mode(), Some(ChatMode::Normal));
+    let answer = hooks
+        .before_tool(ToolCall {
+            name: "Write".into(),
+            input: json!({"file_path": root.join("result.txt"), "content": "fixture"}),
+            tool_use_id: Some("write-after-relaunch".into()),
+        })
+        .await;
+    assert!(matches!(answer.gate, ToolGate::Ask(_)), "{:?}", answer.gate);
+    assert!(rig.frames().iter().any(|frame| {
+        frame["type"] == "mode_changed"
+            && frame["reason"] == "session_restored"
+            && frame["mode"] == "normal"
+    }));
+    rig.fake.finish.notify_one();
+}
+
+#[tokio::test]
 async fn default_provider_reuses_the_prepared_host() {
     let (provider, rig) = rig();
     let original = prepare(&rig, "claude").await;
