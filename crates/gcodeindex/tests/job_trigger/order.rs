@@ -60,7 +60,7 @@ pub(super) fn wait_for_independent_root(
     // original worker counts. Keep the second file held so a brief second run
     // cannot finish between samples before we see its project lock.
     let mut overlap = false;
-    let returned = wait_for_barrier(
+    let mut returned = wait_for_barrier(
         rt,
         run,
         Duration::from_secs(5),
@@ -76,6 +76,25 @@ pub(super) fn wait_for_independent_root(
             )
         },
     );
+    if !overlap && !returned && times.get().second_lock.is_none() {
+        // The verdict is already a failure. Leave the file held and keep
+        // observing long enough to report a late second start if it occurs.
+        returned = wait_for_barrier(
+            rt,
+            run,
+            Duration::from_secs(10),
+            || {
+                observe();
+                times.get().second_lock.is_some()
+            },
+            |returned| {
+                report(
+                    "original first worker did not overlap second worker (no late start observed)",
+                    returned,
+                )
+            },
+        );
+    }
     assert!(
         overlap && !returned,
         "{}",
