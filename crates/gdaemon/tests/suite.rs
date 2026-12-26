@@ -491,6 +491,8 @@ mod obs_observations;
 
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
+#[path = "obs_feedback.rs"]
+mod obs_feedback;
 
 #[path = "obs_status.rs"]
 mod obs_status;
