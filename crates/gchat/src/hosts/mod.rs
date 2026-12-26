@@ -191,7 +191,7 @@ impl ChatHosts {
                 ("claude", Arc::new(claude::Host) as Arc<dyn ProviderHost>),
                 ("codex", Arc::new(codex::Host)),
                 ("grok", Arc::new(acp::Host)),
-                ("droid", Arc::new(droid::Host)),
+                ("droid", Arc::new(droid::Host::default())),
                 ("agy", Arc::new(agy::Host)),
             ]),
         )

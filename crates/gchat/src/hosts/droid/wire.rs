@@ -2,11 +2,11 @@ use serde_json::{Value, json};
 
 use crate::turn_output::TurnStreamError;
 
-fn request(id: &str, method: &str, params: Value) -> Value {
+pub(super) fn request(id: &str, method: &str, params: Value) -> Value {
     json!({"id": id, "method": method, "params": params})
 }
 
-fn response(id: &Value, result: Value) -> Value {
+pub(super) fn response(id: &Value, result: Value) -> Value {
     json!({"id": id, "result": result})
 }
 
