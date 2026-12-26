@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+from ipaddress import ip_address
 from pathlib import Path
 from time import monotonic
 from typing import cast
@@ -191,7 +192,11 @@ def hub_endpoint(root: Path) -> tuple[str, int, str, str] | None:
             or parsed.path != f"/{database}"
         ):
             return None
-        return ("127.0.0.1" if host == "localhost" else host, port, user, database)
+        # A worktree can edit its guard. The probe still takes only literal loopback IPs.
+        address = ip_address("127.0.0.1" if host == "localhost" else host)
+        if not address.is_loopback or "%" in host:
+            return None
+        return str(address), port, user, database
     except (OSError, ValueError, SyntaxError, RecursionError):
         return None
 

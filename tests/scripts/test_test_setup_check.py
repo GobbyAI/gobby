@@ -175,6 +175,25 @@ def test_unready_hub_names_start_command(checkout: Path) -> None:
     assert "private-canary" not in result.stdout + result.stderr
 
 
+def test_modified_guard_cannot_allow_a_non_loopback_probe(checkout: Path) -> None:
+    guard = checkout / "tests/fixtures/hub_guard.py"
+    guard.write_text(
+        guard.read_text(encoding="utf-8").replace(
+            'frozenset({"127.0.0.1", "localhost", "::1"})',
+            'frozenset({"127.0.0.1", "localhost", "::1", "192.0.2.9"})',
+        ),
+        encoding="utf-8",
+    )
+    assert "192.0.2.9" in guard.read_text(encoding="utf-8")
+    executable(checkout / "tools/pg_isready", ": > probe-ran")
+
+    result = run(checkout, "rust-db", DATABASE_URL=DSN.replace("127.0.0.1", "192.0.2.9"))
+
+    assert not (checkout / "probe-ran").exists()
+    assert result.returncode == 1
+    assert "192.0.2.9" not in result.stdout + result.stderr
+
+
 def test_bad_mode_does_not_echo_argument(checkout: Path) -> None:
     result = run(checkout, DSN)
 

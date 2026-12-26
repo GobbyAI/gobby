@@ -27,12 +27,15 @@ cargo fmt -p <package> -- --check         # drop --check to auto-format
 
 ## Testing
 
-Run the setup check from the worktree root before every test run. It defines a
-valid test setup and prints the repair command for each failed check.
+Run the setup check from the worktree root before every test run. It defines the
+required preflight for a valid test setup and prints a repair for each failure.
 
     uv run --no-project --offline --no-python-downloads python -I -B scripts/test_setup_check.py rust
 
-Use `rust-db` for a run that needs an isolated hub.
+Use `rust-db` for a run that needs the isolated hub named by `DATABASE_URL`.
+The check compares the recorded HTTP handshake with the checkout schema pin.
+Backup replay fixtures lack a schema stamp. Cutover's catalog preflight
+separately requires `GOBBY_SCHEMA_TEST_DATABASE_URL` as shown above.
 
 ```bash
 # Tests — run through nextest, the repo's configured runner
