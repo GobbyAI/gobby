@@ -975,28 +975,59 @@ async fn push_refuses_repository_credential_helpers() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_refuses_url_credentials_without_echoing_them() -> Result<()> {
+    use tracing::instrument::WithSubscriber;
+
     const PASSWORD: &str = "fixture-password-marker";
     let fixture = Fixture::open(Base::WorktreeAhead).await?;
     let config = fixture.checkout().join(".git/config");
     let original = std::fs::read_to_string(&config)?;
-    std::fs::write(
-        config,
-        format!(
-            "{original}\n[remote \"credential-fixture\"]\n\turl = https://fixture-user:{PASSWORD}@127.0.0.1:1/no-repo\n"
+    let url = format!("https://fixture-user:{PASSWORD}@127.0.0.1:1/no-repo");
+    let clean = "https://127.0.0.1:1/no-repo";
+    let variants = [
+        (format!("url = {url}"), String::new(), "credential"),
+        (
+            format!("url = {clean}\n\tpushurl = {url}"),
+            String::new(),
+            "pushurl",
         ),
-    )?;
+        (
+            format!("url = {clean}"),
+            format!("\n[url \"{url}\"]\n\tinsteadOf = {clean}\n"),
+            "insteadof",
+        ),
+    ];
     let before = fixture.git_state()?;
-    let reply = fixture
-        .push(json!({"worktree_id": WORKTREE, "remote": "credential-fixture"}))
-        .await;
-    assert!(
-        !reply.to_string().contains(PASSWORD),
-        "push echoed credentials"
-    );
-    assert_eq!(reply["result"]["success"], false);
-    let error = reply["result"]["error"].as_str().context("push refusal")?;
-    assert!(error.contains("credential"), "missing credential refusal");
-    assert_eq!(fixture.git_state()?, before);
+    for (setting, rewrite, reason) in variants {
+        std::fs::write(
+            &config,
+            format!("{original}\n[remote \"credential-fixture\"]\n\t{setting}\n{rewrite}"),
+        )?;
+        let capture = tempfile::NamedTempFile::new()?;
+        let writer = capture.reopen()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.try_clone().expect("clone fixture log writer"))
+            .finish();
+        let reply = fixture
+            .push(json!({"worktree_id": WORKTREE, "remote": "credential-fixture"}))
+            .with_subscriber(subscriber)
+            .await;
+        assert!(
+            !reply.to_string().contains(PASSWORD),
+            "push echoed credentials"
+        );
+        assert!(
+            !std::fs::read_to_string(capture.path())?.contains(PASSWORD),
+            "push logged credentials"
+        );
+        assert_eq!(reply["result"]["success"], false);
+        let error = reply["result"]["error"].as_str().context("push refusal")?;
+        assert!(
+            error.to_ascii_lowercase().contains(reason),
+            "missing credential refusal for {reason}"
+        );
+        assert_eq!(fixture.git_state()?, before);
+    }
     Ok(())
 }
 

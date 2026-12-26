@@ -165,7 +165,7 @@ impl Repository {
         self.run_with_env(args, &[]).await
     }
 
-    async fn run_with_env(
+    pub(super) async fn run_with_env(
         &self,
         args: &[&str],
         env: &[(&str, &OsStr)],
