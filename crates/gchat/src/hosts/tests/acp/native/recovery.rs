@@ -217,6 +217,42 @@ async fn switch_model_after_first_prompt_does_not_replace_refused_history() {
 }
 
 #[tokio::test]
+async fn failed_first_prompt_write_does_not_replace_refused_history() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("can-resume"), "").unwrap();
+    fs::write(root.join("refuse-history"), "").unwrap();
+    let interrupt = root.join("interrupt-prompt-write");
+    fs::write(&interrupt, "").unwrap();
+    let frame = json!({
+        "type": "chat_message", "conversation_id": ID, "request_id": TURN,
+        "content": "x".repeat(1024 * 1024), "provider": "grok"
+    });
+    rig.runtime
+        .handle(&rig.connection, "chat_message", frame)
+        .await
+        .unwrap();
+    let first = outcome(&rig, TURN).await;
+    assert!(first.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(fs::read(root.join("prompt-write-byte")).unwrap(), b"{");
+    assert_eq!(prompts(root), 0);
+    fs::remove_file(interrupt).unwrap();
+
+    release_turn(root);
+    send_turn(&rig, "after-write-failed").await;
+    let second = outcome(&rig, "after-write-failed").await;
+    host.stop(&target()).await.unwrap();
+
+    assert_eq!(launches(root).len(), 2);
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
+    assert_eq!(requests.matches("\"method\":\"session/resume\"").count(), 1);
+    assert!(!requests.contains("\"method\":\"session/load\""));
+    assert!(second.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(prompts(root), 0);
+}
+
+#[tokio::test]
 async fn lost_provider_cannot_replace_completed_history_with_an_empty_session() {
     let (workspace, rig, host, _) = fixture(false);
     let root = &workspace.0;
