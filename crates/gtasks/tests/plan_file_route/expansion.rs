@@ -66,7 +66,9 @@ fn database(test: impl AsyncFnOnce(Client, Arc<Pool>) -> Result<()>) -> Result<(
 }
 
 fn expansion_registry(pool: Arc<Pool>) -> Result<ToolRegistry> {
-    Ok(ToolRegistry::new(compose(expansion_candidate_fragments(pool)))?)
+    Ok(ToolRegistry::new(compose(expansion_candidate_fragments(
+        pool,
+    )))?)
 }
 
 async fn seed_case<'a>(client: &Client, name: &str, sql: &'a str) -> Result<&'a str> {

@@ -196,26 +196,30 @@ fn expansion_cleanup_rechecks_when_a_run_changes_while_the_update_waits() {
         .await
         .expect("complete run");
         let mut sweep = tokio::spawn(async move { cleanup.run().await });
-        loop {
-            tx.execute("SELECT pg_stat_clear_snapshot()", &[])
-                .await
-                .expect("fresh activity");
-            let waiting: bool = tx
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+        let wait_for_lock = async {
+            loop {
+                tx.execute("SELECT pg_stat_clear_snapshot()", &[])
+                    .await
+                    .expect("fresh activity");
+                let waiting: bool = tx
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                  WHERE application_name = 'gobby-gdaemon-expansion-cleanup-test'
                    AND wait_event_type = 'Lock')",
-                    &[],
-                )
-                .await
-                .expect("sweep activity")
-                .get(0);
-            if waiting {
-                break;
+                        &[],
+                    )
+                    .await
+                    .expect("sweep activity")
+                    .get(0);
+                if waiting {
+                    break;
+                }
             }
-            tokio::select! {
-                joined = &mut sweep => panic!("sweep never waited on the row lock: {joined:?}"),
-                () = sleep(Duration::from_millis(5)) => {}
+        };
+        tokio::select! {
+            joined = &mut sweep => panic!("sweep never waited on the row lock: {joined:?}"),
+            result = tokio::time::timeout(secs(10), wait_for_lock) => {
+                result.expect("sweep did not reach the row lock");
             }
         }
         tx.commit().await.expect("commit race changes");
