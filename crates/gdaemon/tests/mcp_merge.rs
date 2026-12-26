@@ -661,10 +661,11 @@ fn merge_verification_requires_a_test_target_beyond_option_values() -> Result<()
 fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result<()> {
     let gateway = Gateway::open()?;
     let env_names = r#"/usr/bin/perl -e 'print "$_\n" for sort keys %ENV'"#;
+    let output_command = "/usr/bin/make -f Verify.mk output";
     register_verification(
         &gateway,
         json!({
-            "build": "make -f Verify.mk output",
+            "build": output_command,
             "custom": {"environment": env_names, "timeout": "make -f Verify.mk timeout"},
         }),
     )?;
@@ -702,7 +703,7 @@ fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result
         )),
         "{names}"
     );
-    let output = run("make -f Verify.mk output", 5);
+    let output = run(output_command, 5);
     assert_eq!(output["exit_code"], 0, "{output}");
     assert_eq!(output["stdout_truncated"], true);
     assert_eq!(output["stderr_truncated"], true);
