@@ -62,7 +62,7 @@ impl Error for ToolNormalizationError {
 
 /// Whether an adapter's translation failed on a shell command that no later try can parse.
 pub fn unparsable_shell(error: &(dyn Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source())
+    std::iter::successors(Some(error), |&error| error.source())
         .any(|error| matches!(error.downcast_ref(), Some(ShellError::Parse(_))))
 }
 
