@@ -12,16 +12,14 @@ use anyhow::{Context, Result};
 use gobby_core::{
     family::FamilyContext,
     git_child::{GitExit, run_git},
-    postgres_pool::{FenceCapture, LockTarget, Pool, TransactionError},
+    postgres_pool::{FenceCapture, LockTarget, Pool},
 };
 use uuid::Uuid;
 
 use crate::{
-    deletion::Kind,
+    deletion::{Kind, WriteError},
     effects::{InspectedCheckout, LocalCheckoutInspection, MachineEffects},
 };
-
-use super::row_failure;
 
 struct ReconciliationLock(Uuid);
 
@@ -104,14 +102,10 @@ pub(super) async fn run(
                 {
                     match register(pool, kind, machine, &project, &inspected, identity).await {
                         Ok(registered) => count += registered,
-                        Err(error) => {
-                            let Some(kind) =
-                                row_failure(&error).filter(|_| !FenceCapture::current_refused())
-                            else {
-                                return Err(error.into());
-                            };
+                        Err(WriteError(_, Some(kind))) if !FenceCapture::current_refused() => {
                             tracing::warn!(project_id = %project.id, error_kind = kind, "Checkout registration failed");
                         }
+                        Err(WriteError(error, _)) => return Err(error.into()),
                     }
                 }
             }
@@ -199,7 +193,7 @@ async fn register(
     project: &Project,
     inspected: &InspectedCheckout,
     identity: CheckoutObservation,
-) -> Result<u64, TransactionError> {
+) -> Result<u64, WriteError> {
     let Some(path) = inspected.path.to_str() else {
         return Ok(0);
     };
@@ -213,7 +207,8 @@ async fn register(
                  AND root_path=$3 FOR SHARE",
                 &[&project.id, &machine, &root],
             )
-            .await?;
+            .await
+            .map_err(WriteError::row_statement)?;
         if source.is_none()
             || !checkout_is_current(identity).await
             || !tokio::fs::symlink_metadata(&inspected.path)
@@ -241,7 +236,7 @@ async fn register(
                 &[&project.id, &machine, &path, &inspected.branch_name,
                   &inspected.base_branch, &inspected.remote_url],
             ).await,
-        }
+        }.map_err(WriteError::row_statement)
     }).await
 }
 

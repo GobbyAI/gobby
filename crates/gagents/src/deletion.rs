@@ -5,7 +5,7 @@ use crate::effects::{
     DeliveryStage, LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome,
     LocalWorkspaceRemove, MachineEffects, RemoveOutcome, WorkspaceMode, WorkspaceRemove,
 };
-use crate::hourly_isolation::{self, Candidate, Expected};
+use crate::hourly_isolation::{self, Candidate};
 use gobby_core::{
     admission::Caller,
     deployment::{resolve_links, resolve_user_path},
@@ -274,7 +274,8 @@ pub(crate) async fn finalize_removed(
              AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=s.project_id)",
             &[&machine, &overlay, &root, &project],
         )
-        .await?;
+        .await
+        .map_err(WriteError::row_statement)?;
     }
     let artifact = format!("{}_id", kind.name());
     let column = kind.path_column();
@@ -285,15 +286,18 @@ pub(crate) async fn finalize_removed(
             ),
             &[&id],
         )
-        .await?;
+        .await
+        .map_err(WriteError::row_statement)?;
     tx.execute(
         "UPDATE sessions SET workspace_path=NULL, workspace_generation=workspace_generation+1
          WHERE project_id=$1 AND machine_id=$2 AND workspace_path=$3",
         &[&project, &machine, &path],
     )
-    .await?;
+    .await
+    .map_err(WriteError::row_statement)?;
     tx.execute(&format!("DELETE FROM {} WHERE id=$1", kind.table()), &[&id])
-        .await?;
+        .await
+        .map_err(WriteError::row_statement)?;
     Ok(artifacts)
 }
 
@@ -374,7 +378,8 @@ async fn remove(
                     ),
                     &[&id],
                 )
-                .await?;
+                .await
+                .map_err(WriteError::row_statement)?;
             let Some(row) = row else {
                 return Ok(Err(Outcome::Missing));
             };
@@ -452,18 +457,7 @@ async fn remove(
             };
             if let Some(candidate) = hourly {
                 if let Some(remove) = hourly_local_removal {
-                    if !tokio::time::timeout(
-                        Duration::from_secs(20),
-                        hourly_isolation::last_candidate_recheck(
-                            &pool,
-                            tx,
-                            candidate,
-                            Expected::Expired,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| TransactionError::DeadlinePassed)??
-                    {
+                    if !hourly_isolation::expiry_candidate_is_current(&pool, tx, candidate).await? {
                         return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
                     }
                     // Keep the row locked through local Git removal. If the daemon stops, the

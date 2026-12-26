@@ -19,7 +19,8 @@ use gobby_core::{
     postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
 };
 use serde_json::json;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
         LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
         PreparedLocalRemoval,
     },
+    runs::RunReadError,
 };
 
 const LOCAL_EXPIRY_LIMIT: i64 = 50;
@@ -78,7 +80,7 @@ enum Selection {
     Missing,
 }
 
-pub(crate) enum Expected {
+enum Expected {
     Expired,
     Missing,
 }
@@ -305,9 +307,41 @@ pub(crate) fn row_failure(error: &TransactionError) -> Option<&'static str> {
     }
 }
 
-/// Called after locking the candidate row and before reserving the destructive effect.
-pub(crate) async fn last_candidate_recheck(
+impl WriteError {
+    /// A cancelled candidate statement can be retried on the next pass.
+    pub(crate) fn row_statement(error: TransactionError) -> Self {
+        if matches!(&error, TransactionError::Server(server)
+            if server.code() == Some(&SqlState::QUERY_CANCELED))
+        {
+            Self(DomainError::internal(error), Some("timeout"))
+        } else {
+            error.into()
+        }
+    }
+}
+
+pub(crate) async fn expiry_candidate_is_current(
     pool: &Pool,
+    tx: &Transaction<'_>,
+    candidate: &Candidate,
+) -> Result<bool, WriteError> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let current = timeout_at(
+        deadline,
+        last_candidate_recheck(tx, candidate, Expected::Expired),
+    )
+    .await
+    .map_err(|error| WriteError(DomainError::internal(error), Some("timeout")))??;
+    if current {
+        timeout_at(deadline, tx.check_external_authority(pool))
+            .await
+            .map_err(|_| TransactionError::DeadlinePassed)??;
+    }
+    Ok(current)
+}
+
+/// Called after locking the candidate row and before reserving the destructive effect.
+async fn last_candidate_recheck(
     tx: &Transaction<'_>,
     candidate: &Candidate,
     expected: Expected,
@@ -345,7 +379,8 @@ pub(crate) async fn last_candidate_recheck(
                 &candidate.version,
             ],
         )
-        .await?;
+        .await
+        .map_err(WriteError::row_statement)?;
     let Some(eligible) = eligible else {
         return Ok(false);
     };
@@ -358,7 +393,8 @@ pub(crate) async fn last_candidate_recheck(
                  AND claimed_by_session_id IS NULL FOR SHARE SKIP LOCKED",
                 &[&task],
             )
-            .await?
+            .await
+            .map_err(WriteError::row_statement)?
             .is_none()
     {
         return Ok(false);
@@ -374,17 +410,20 @@ pub(crate) async fn last_candidate_recheck(
              ORDER BY r.id FOR UPDATE OF r NOWAIT",
             &[&candidate.machine, &worktree, &candidate.path],
         )
-        .await?;
+        .await
+        .map_err(WriteError::row_statement)?;
     for row in rows {
         if row.get::<_, bool>(1)
             || crate::remote_stop::run_workspace_held_in(tx, row.get(0))
                 .await
-                .map_err(DomainError::internal)?
+                .map_err(|error| match error {
+                    RunReadError::Transaction(error) => WriteError::row_statement(error),
+                    error => DomainError::internal(error).into(),
+                })?
         {
             return Ok(false);
         }
     }
-    tx.check_external_authority(pool).await?;
     Ok(true)
 }
 
@@ -485,10 +524,13 @@ async fn missing_candidate_is_current(
             &format!("SELECT 1 FROM {table} WHERE id=$1 FOR UPDATE"),
             &[&candidate.id],
         )
-        .await?;
-    Ok(found.is_some()
-        && last_candidate_recheck(pool, tx, candidate, Expected::Missing).await?
-        && provably_absent(Path::new(&candidate.path)).await)
+        .await
+        .map_err(WriteError::row_statement)?;
+    if found.is_none() || !last_candidate_recheck(tx, candidate, Expected::Missing).await? {
+        return Ok(false);
+    }
+    tx.check_external_authority(pool).await?;
+    Ok(provably_absent(Path::new(&candidate.path)).await)
 }
 
 async fn provably_absent(path: &Path) -> bool {
