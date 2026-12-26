@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::conversation::conversation_key;
 use super::files::{ATTACHMENT_SHA256_KEY, AttachmentError, CapturedAttachments};
-use super::{HubInboundSink, InboundComms, STORAGE_UNAVAILABLE};
+use super::{ForeignIdentity, HubInboundSink, InboundComms, STORAGE_UNAVAILABLE};
 use crate::adapter::InboundMessage;
 use crate::attachment_send::ATTACHMENT_CAP_KEY;
 use crate::email::take_receipt;
@@ -66,10 +66,14 @@ impl HubInboundSink {
             if channel.channel_type != "email" {
                 receipt.clear();
             }
-            match self
+            let outcome = self
                 .process(&mut channel, &mut message, &mut settled.rows)
-                .await
-            {
+                .await;
+            let outcome = match outcome {
+                Err(error) if error.is::<ForeignIdentity>() => Ok(Outcome::Refused),
+                outcome => outcome,
+            };
+            match outcome {
                 Ok(Outcome::Stored(row)) => {
                     apply_stored(&mut message, &row, receipt);
                     stored.push(row);

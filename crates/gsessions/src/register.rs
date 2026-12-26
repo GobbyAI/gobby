@@ -217,9 +217,11 @@ pub async fn register_local_session_in(
     transaction: &Transaction<'_>,
     registration: &Registration<'_>,
 ) -> Result<Option<SessionRow>, DomainError> {
-    register_session_in(transaction, registration)
-        .await
-        .map(Some)
+    match register_in(transaction, registration, MissingTranscript::Keep).await {
+        Ok(registered) => Ok(Some(registered.row)),
+        Err(RegisterError::MachineOwnership { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Run a registration's whole transaction once more when its session row went while it waited

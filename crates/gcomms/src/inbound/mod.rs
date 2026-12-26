@@ -39,6 +39,12 @@ pub use pipeline::is_agent_control;
 pub use telegram::TelegramInboundHandlers;
 pub use voice::{TranscribeError, Transcriber};
 
+/// The sender's identity belongs to another machine. No retry can change that, so the message is
+/// refused and consumed; every other error keeps it for the next poll.
+#[derive(Debug, thiserror::Error)]
+#[error("the sender's identity belongs to another machine")]
+pub struct ForeignIdentity;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboundIdentity {
     pub identity: CommsIdentity,
@@ -74,6 +80,7 @@ pub trait InboundComms: Send + Sync {
         link_session: bool,
     ) -> InboundCall<'_, Uuid>;
     fn session(&self, id: Uuid) -> InboundCall<'_, Option<ActionSession>>;
+    /// Fails with [`ForeignIdentity`] only when another machine owns the identity.
     fn register_session<'a>(&'a self, external_id: &'a str) -> InboundCall<'a, Uuid>;
     fn attached_session<'a>(
         &'a self,

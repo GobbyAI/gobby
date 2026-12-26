@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
-    AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, OperatorTarget, QuestionRoute, insert_with_attachments,
+    AppliedQuestion, ForeignIdentity, InboundCall, InboundComms, InboundIdentity,
+    OperatorQuestionClaim, OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
+    insert_with_attachments,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::polling::SinkError;
@@ -17,7 +18,7 @@ use gobby_comms::telegram_questions::TelegramQuestionController;
 use gobby_comms::threads::ThreadMap;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_sessions::register::{Registration, register_session_in};
+use gobby_sessions::register::{Registration, register_local_session_in};
 use uuid::Uuid;
 
 use super::native_actions::{NativeActions, action_session};
@@ -215,11 +216,11 @@ impl InboundComms for HubInboundStore {
                 let session = self
                     .pool
                     .transaction(None, async |tx| -> anyhow::Result<_> {
-                        Ok(register_session_in(tx, &registration).await?)
+                        Ok(register_local_session_in(tx, &registration).await?)
                     })
                     .await
                     .map_err(|_| REGISTRATION_FAILED)?;
-                Ok(session.id)
+                Ok(session.ok_or(ForeignIdentity)?.id)
             }),
         }
     }
