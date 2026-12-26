@@ -162,12 +162,29 @@ fn a_failed_credit_is_tried_again_and_applied_once() -> Result<()> {
 }
 
 /// RED: the hook is not tried again. A file that was changed or deleted after the completion is
-/// not credited, because the call cannot be shown to have left it like that. One line says so.
+/// not credited, because the call cannot be shown to have left it like that. One line says so,
+/// whether or not the call also has a snapshot entry.
 #[test]
 fn a_retried_credit_leaves_a_file_that_changed_after_the_completion() -> Result<()> {
-    for deleted in [false, true] {
+    for (deleted, snapshot) in [(false, true), (true, true), (false, false)] {
         with_inbox(async |seat| {
-            refused_credit(seat).await?;
+            let failed = refused_credit(seat).await?;
+            assert!(
+                failed["claimed_shell_snapshots"][CALL].is_object(),
+                "{failed}"
+            );
+            if !snapshot {
+                seat.pool
+                    .get()
+                    .await?
+                    .execute(
+                        "UPDATE session_variables
+                         SET variables = variables - 'claimed_shell_snapshots'
+                         WHERE session_id = $1",
+                        &[&SESSION],
+                    )
+                    .await?;
+            }
             if deleted {
                 // Git still lists the staged file once it is gone.
                 let staged = std::process::Command::new("git")
@@ -183,9 +200,10 @@ fn a_retried_credit_leaves_a_file_that_changed_after_the_completion() -> Result<
             let (logs, _guard) = seat.logs()?;
             assert!(settles(seat).await?, "the next pass settles the call");
             let after = seat.variables(SESSION).await?;
-            assert!(!credited(&after), "deleted {deleted}: {after}");
+            let case = format!("deleted {deleted}, snapshot {snapshot}");
+            assert!(!credited(&after), "{case}: {after}");
             let lines = logged(&logs, UNCREDITED)?;
-            assert_eq!(lines.len(), 1, "deleted {deleted}: {lines:?}");
+            assert_eq!(lines.len(), 1, "{case}: {lines:?}");
             Ok(())
         })?;
     }

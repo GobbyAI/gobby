@@ -599,8 +599,8 @@ impl Store<'_> {
                     if let Some(at) = completed_at {
                         paths.retain(|path, _| credit::unchanged_since(root, path, at));
                     }
-                    let lost = paths.len() < owned.len() || snapshot.contains_key(credit::LOST);
-                    let lost = lost && !deferred && (registered || reported);
+                    let lost = paths.len() < owned.len() && (registered || reported);
+                    let lost = !deferred && (lost || snapshot.contains_key(credit::LOST));
                     let adopted = adopt(&mut owned, &paths, &overlaps, &claimed);
                     if deferred {
                         snapshot.insert("owned".into(), json!(owned));
