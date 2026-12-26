@@ -2,6 +2,7 @@
 //! `tests/contracts/v3/comms_channel_*.json` and `comms_channels_list.json`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::http::{Method, StatusCode};
@@ -152,7 +153,13 @@ async fn unknown_channels_and_invalid_input_change_nothing() -> Result<()> {
 async fn each_route_admits_only_its_callers() -> Result<()> {
     const USER: &str = "21000000-0000-4000-8000-000000000001";
     let rig = ChannelRig::open().await?;
-    let channel = rig.active("http-admission", "slack", json!({})).await?;
+    let config = json!({"bot_token": PRIVATE});
+    let channel = rig.active("http-admission", "slack", config).await?;
+    rig.execute(&format!(
+        "UPDATE comms_channels SET webhook_secret = '{PRIVATE}' WHERE id = '{}'",
+        channel.id
+    ))
+    .await?;
     let own = path(&channel);
     let claims = AgentClaims {
         kind: "session".into(),
@@ -233,6 +240,13 @@ async fn each_route_admits_only_its_callers() -> Result<()> {
             if answer.0 != expected || (!listed && answered_code != *code) {
                 wrong.push(format!("{who}: {method} {path} answered {answer:?}"));
             }
+            let first = &answer.1[0];
+            if listed
+                && (first["config_json"] != json!({"bot_token": "********"})
+                    || first.get("webhook_secret").is_some())
+            {
+                wrong.push(format!("{who}: the list shows credentials: {first}"));
+            }
         }
     }
     assert_eq!(rig.everything().await?, before);
@@ -277,10 +291,11 @@ async fn a_disabled_channel_loses_its_adapter_and_an_enabled_one_gets_it_back() 
     Ok(())
 }
 
-/// The first update is still connecting when the second one starts.
+/// The first update connects only after the second one is stored, so they overlap for certain.
 #[tokio::test]
 async fn two_updates_at_once_end_with_one_adapter_and_the_later_configuration() -> Result<()> {
     let rig = ChannelRig::open().await?;
+    let later = json!({"note": "second"});
     let channel = rig.active("http-twice", "slack", json!({})).await?;
     let (entered, resume) = rig.platform.hold(&channel.name);
     let first = rig.put(&channel, json!({"config": {"note": "first"}}));
@@ -288,19 +303,26 @@ async fn two_updates_at_once_end_with_one_adapter_and_the_later_configuration() 
         tokio::time::timeout(WAIT, entered.notified())
             .await
             .context("the first update never connected")?;
-        let (second, ()) = tokio::join!(
+        let (second, stored) = tokio::join!(
             rig.put(&channel, json!({"config": {"note": "second"}})),
             async {
-                tokio::task::yield_now().await;
+                let stored = tokio::time::timeout(WAIT, async {
+                    while rig.row(channel.id).await?["config_json"] != later {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    anyhow::Ok(())
+                })
+                .await;
                 resume.notify_one();
+                stored.context("the second update was not stored during the first connect")?
             }
         );
+        stored?;
         second
     };
     let (first, second) = tokio::join!(first, second);
     let (first, second) = (first?, second?);
     assert_eq!((first.0, second.0), (StatusCode::OK, StatusCode::OK));
-    let later = json!({"note": "second"});
     assert_eq!(rig.row(channel.id).await?["config_json"], later);
     let active = rig.runtime.active_channels();
     let [active] = &active[..] else {

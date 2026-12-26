@@ -31,7 +31,7 @@ pub(super) fn seat(session: Uuid) -> ToolContext {
     }
 }
 
-fn daemon(session: Uuid) -> ToolContext {
+pub(super) fn daemon(session: Uuid) -> ToolContext {
     ToolContext {
         caller: Some(ToolCaller::DaemonOwned {
             launcher: LauncherScope::unbound(),

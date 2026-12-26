@@ -3,15 +3,19 @@
 //! `comms_ext_mcp_*_ok.json`, without the `success` that the tool layer adds.
 
 use anyhow::Result;
+use axum::http::Method;
 use gobby_comms::adapter::AdapterError;
 use gobby_core::mcp::ToolContext;
 use gobby_daemon::comms_activation::providers::{EMPTY, UNRESOLVED};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::channel_fixtures::{ChannelRig, PRIVATE, Seen, answered, same_channel, secret_names};
+use super::channel_fixtures::{
+    ChannelRig, PRIVATE, Seen, answered, path, same_channel, secret_names,
+};
+use super::fixtures::{supersede, take_lease};
 use super::report;
-use super::send_tools::call;
+use super::send_tools::{call, daemon};
 
 const REFERENCE_REFUSED: &str =
     "Give channel credentials through secrets, not as secret references";
@@ -217,6 +221,128 @@ async fn channel_changes_need_the_installed_grant() -> Result<()> {
             if answer != refused(error) {
                 wrong.push(format!("{tool}: expected {error}, got {answer}"));
             }
+        }
+    }
+    assert_eq!(rig.everything().await?, before);
+    assert_eq!(rig.platform.drain(), []);
+    assert!(rig.runtime.is_active(&channel.name));
+    report(&wrong);
+    Ok(())
+}
+
+/// A step that the daemon runs has the rights of its own session and no others.
+#[tokio::test]
+async fn a_daemon_run_step_needs_the_grant_of_its_session() -> Result<()> {
+    let rig = ChannelRig::open().await?;
+    let channel = rig.active("tool-step", "slack", json!({})).await?;
+    let ungranted = rig
+        .caller(Some((true, json!({"operator_messaging": true}))))
+        .await?;
+    let changes = [
+        (
+            "add_channel",
+            json!({"channel_type": "slack", "name": "tool-step-added", "config": {},
+                   "secrets": {"bot_token": "bot-value"}}),
+        ),
+        (
+            "set_channel_project",
+            json!({"channel": channel.name, "project": rig.project}),
+        ),
+        ("remove_channel", json!({"name": channel.name})),
+    ];
+    let before = rig.everything().await?;
+    let mut wrong = Vec::new();
+    for (tool, arguments) in &changes {
+        for (session, error) in [
+            (
+                ungranted,
+                "Caller is not permitted to administer communication channels",
+            ),
+            (
+                Uuid::new_v4(),
+                "Operator messaging requires a registered caller",
+            ),
+        ] {
+            let answer = call(&rig.tools, tool, daemon(session), arguments.clone()).await?;
+            if answer != refused(error) {
+                wrong.push(format!("{tool}: expected {error}, got {answer}"));
+            }
+        }
+        // Naming a granted session in the arguments gives no rights. The answer may be the
+        // refusal above or one for the unknown argument.
+        let mut named = arguments.clone();
+        named["session_id"] = json!(rig.admin);
+        if let Ok(answer) = call(&rig.tools, tool, daemon(ungranted), named).await
+            && answer["success"] != false
+        {
+            wrong.push(format!("{tool}: a named session was accepted: {answer}"));
+        }
+    }
+    assert_eq!(rig.everything().await?, before);
+    assert_eq!(rig.platform.drain(), []);
+    assert!(rig.runtime.is_active(&channel.name));
+
+    for (tool, arguments) in changes {
+        let answer = call(&rig.tools, tool, daemon(rig.admin), arguments).await?;
+        if answer["success"] == false {
+            wrong.push(format!("{tool}: the granted step got {answer}"));
+        }
+        if tool == "set_channel_project" {
+            let row = rig.row(channel.id).await?;
+            assert_eq!(
+                row["config_json"]["responder"]["project_id"],
+                json!(rig.project)
+            );
+        }
+    }
+    report(&wrong);
+    let added = rig.named("tool-step-added").await?;
+    assert!(rig.runtime.is_active("tool-step-added"), "{added}");
+    assert!(rig.named(&channel.name).await.is_err());
+    assert!(!rig.runtime.is_active(&channel.name));
+    Ok(())
+}
+
+/// A daemon that lost its lease leaves channels, secrets and adapters to the new one.
+#[tokio::test]
+async fn a_lost_lease_changes_no_channel_and_connects_nothing() -> Result<()> {
+    let rig = ChannelRig::open().await?;
+    let channel = rig.active("lease-kept", "slack", json!({})).await?;
+    let add = |name: &str| {
+        json!({"channel_type": "slack", "name": name, "config": {},
+               "secrets": {"bot_token": "bot-value"}})
+    };
+    take_lease(&rig.pool, 1).await?;
+    let held = rig
+        .tool(rig.admin, "add_channel", add("lease-held"))
+        .await?;
+    assert_eq!(held["active"], true, "{held}");
+    rig.platform.drain();
+    let before = rig.everything().await?;
+
+    supersede(&rig.pool, 2).await?;
+    let mut wrong = Vec::new();
+    for (tool, arguments) in [
+        ("add_channel", add("lease-lost")),
+        (
+            "set_channel_project",
+            json!({"channel": channel.name, "project": rig.project}),
+        ),
+        ("remove_channel", json!({"name": channel.name})),
+    ] {
+        let answer = rig.tool(rig.admin, tool, arguments).await?;
+        if answer["success"] != false {
+            wrong.push(format!("{tool}: answered {answer}"));
+        }
+    }
+    let secret = json!({"secrets": {"bot_token": "new-value"}});
+    let updated = rig.put(&channel, secret).await?;
+    let deleted = rig
+        .ask(Method::DELETE, &path(&channel), Value::Null)
+        .await?;
+    for (request, answer) in [("PUT", updated), ("DELETE", deleted)] {
+        if answer.0.is_success() {
+            wrong.push(format!("{request}: answered {answer:?}"));
         }
     }
     assert_eq!(rig.everything().await?, before);
