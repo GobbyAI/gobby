@@ -1,0 +1,716 @@
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gobby_core::admission::Caller;
+use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::Host;
+use crate::caller_turn::{CallerTurn, CallerTurnEnd};
+use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
+use crate::hosts::ports::{HostPorts, StoredChat};
+use crate::hosts::{ChatHosts, ProviderHost};
+use crate::lifecycle::{
+    LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
+    LifecyclePort, LifecycleSession, PromptDelivery,
+};
+use crate::ws_config::{ChatMode, LiveConfig};
+use crate::ws_decisions::{ChatDecision, DecisionHost, DecisionRequest, ToolDecision};
+use crate::ws_heartbeat::ChatRuntime;
+use crate::ws_reconnect::ReconnectHost;
+use crate::ws_turn::TurnIdentity;
+
+const ID: &str = "codex-test";
+const SESSION: &str = "22222222-0000-4000-8000-000000000001";
+const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn target() -> TurnIdentity {
+    TurnIdentity {
+        conversation_id: ID.into(),
+        session_id: SESSION.into(),
+        project_id: PROJECT.into(),
+    }
+}
+
+// The Codex host has no process configuration at RED. Keep the test constructor
+// on the real type so the tests run against the existing refusal.
+fn host_with_executable(_executable: PathBuf) -> Host {
+    Host
+}
+
+struct Ports {
+    cwd: PathBuf,
+    resume: Mutex<Option<String>>,
+    acknowledgements: Mutex<usize>,
+    tool_calls: Mutex<Vec<Map<String, Value>>>,
+}
+
+impl HostPorts for Ports {
+    fn read<'a>(
+        &'a self,
+        conversation: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<StoredChat>, String>> {
+        Box::pin(async move {
+            Ok((conversation == ID).then(|| StoredChat {
+                target: target(),
+                config: LiveConfig {
+                    provider: Some("codex".into()),
+                    mode: ChatMode::Bypass,
+                    ..LiveConfig::default()
+                },
+                model: Some("fixture-model".into()),
+                project_root: Some(self.cwd.clone()),
+                approved_tools: Vec::new(),
+                ended: false,
+            }))
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a crate::ws_turn::TurnRequest,
+        row: &'a StoredChat,
+    ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
+        Box::pin(async move {
+            Ok(ProviderLaunch {
+                cwd: self.cwd.clone(),
+                workspace_generation: row.config.workspace_generation,
+                model: row.model.clone(),
+                reasoning_effort: Some("low".into()),
+                permission_mode: row.config.mode,
+                sandbox: SandboxSnapshot {
+                    policy_hash: "fixture-policy".into(),
+                    policy: SandboxPolicy::Disabled,
+                },
+                daemon_port: 1,
+                websocket_port: 2,
+                provider_resume_id: self.resume.lock().unwrap().clone(),
+                session_ref: Some("#1".into()),
+                source_session_id: None,
+                history: LaunchHistory::None,
+                system_prompt_override: Some("fixture instructions".into()),
+                agy_hook_proof: None,
+            })
+        })
+    }
+
+    fn activate<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn persist_approval<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Err("unexpected stored approval".into()) })
+    }
+
+    fn global_rules(&self) -> Option<Value> {
+        None
+    }
+
+    fn set_context_route(&self, _: &TurnIdentity, _: &str) {}
+
+    fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl LifecyclePort for Ports {
+    fn evaluate<'a>(
+        &'a self,
+        _: &'a LifecycleSession,
+        event: LifecycleEvent,
+        data: Map<String, Value>,
+        _: Instant,
+    ) -> LifecycleFuture<'a, LifecyclePass> {
+        Box::pin(async move {
+            let mut decision = LifecycleDecision::NoDecision;
+            if matches!(event, LifecycleEvent::BeforeTool) {
+                if data
+                    .get("tool_input")
+                    .and_then(|value| value["server_name"].as_str())
+                    == Some("external")
+                {
+                    decision = LifecycleDecision::Blocked {
+                        reason: "fixture blocks external tools",
+                    };
+                } else if data.get("tool_use_id").and_then(Value::as_str) == Some("pending") {
+                    decision = LifecycleDecision::Response(Map::from_iter([(
+                        "decision".into(),
+                        json!("ask"),
+                    )]));
+                }
+                self.tool_calls.lock().unwrap().push(data);
+            }
+            LifecyclePass {
+                decision,
+                prompt_delivery: matches!(event, LifecycleEvent::BeforeAgent).then(|| {
+                    PromptDelivery::new(Uuid::parse_str(SESSION).unwrap(), Map::new(), vec![])
+                }),
+            }
+        })
+    }
+
+    fn acknowledge_prompt<'a>(
+        &'a self,
+        delivery: &'a mut PromptDelivery,
+        _: Instant,
+    ) -> LifecycleFuture<'a, Result<(), LifecycleError>> {
+        Box::pin(async move {
+            *self.acknowledgements.lock().unwrap() += 1;
+            delivery.mark_acknowledged();
+            Ok(())
+        })
+    }
+}
+
+struct Output {
+    frames: Mutex<Vec<Value>>,
+    delivery_at_terminal: Mutex<Vec<usize>>,
+    ports: Arc<Ports>,
+}
+
+impl WsSender for Output {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async move {
+            if let WsFrame::Text(text) = frame {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["done"] == true || value["type"] == "error" {
+                    self.delivery_at_terminal
+                        .lock()
+                        .unwrap()
+                        .push(*self.ports.acknowledgements.lock().unwrap());
+                }
+                self.frames.lock().unwrap().push(value);
+            }
+            Ok(())
+        })
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Fixture {
+    root: PathBuf,
+    wire: PathBuf,
+    runtime: ChatRuntime,
+    hosts: Arc<ChatHosts>,
+    output: Arc<Output>,
+}
+
+impl Fixture {
+    fn new(script: &str, resume: Option<&str>) -> Self {
+        Self::with_reviewer(script, resume, Some("user"))
+    }
+
+    fn with_reviewer(script: &str, resume: Option<&str>, reviewer: Option<&str>) -> Self {
+        Self::scripted(script, resume, reviewer, "", "", "turn-a")
+    }
+
+    fn scripted(
+        script: &str,
+        resume: Option<&str>,
+        reviewer: Option<&str>,
+        before_thread_reply: &str,
+        before_turn_reply: &str,
+        turn_id: &str,
+    ) -> Self {
+        let root = std::env::temp_dir().join(format!("gobby-codex-chat-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let executable = root.join("codex-fixture");
+        let wire = root.join("codex-fixture.wire");
+        let reviewer_field = reviewer.map_or_else(String::new, |reviewer| {
+            format!(r#"\"approvalsReviewer\":\"{reviewer}\","#)
+        });
+        let program = include_str!("fixture.sh")
+            .replace(r#"\"approvalsReviewer\":\"user\","#, &reviewer_field)
+            .replace("# BEFORE_THREAD_REPLY", before_thread_reply)
+            .replace("# BEFORE_TURN_REPLY", before_turn_reply)
+            .replace("TURN_ID", turn_id)
+            .replace("# TURN_SCRIPT", script);
+        fs::write(&executable, program).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let workspace_alias = root.join("workspace-alias");
+        std::os::unix::fs::symlink(&root, &workspace_alias).unwrap();
+        let ports = Arc::new(Ports {
+            cwd: workspace_alias,
+            resume: Mutex::new(resume.map(str::to_owned)),
+            acknowledgements: Mutex::new(0),
+            tool_calls: Mutex::new(Vec::new()),
+        });
+        let provider = Arc::new(host_with_executable(executable)) as Arc<dyn ProviderHost>;
+        let hosts = Arc::new(ChatHosts::with_providers(
+            ports.clone(),
+            HashMap::from([("codex", provider)]),
+        ));
+        let output = Arc::new(Output {
+            frames: Mutex::new(Vec::new()),
+            delivery_at_terminal: Mutex::new(Vec::new()),
+            ports: ports.clone(),
+        });
+        let runtime = ChatRuntime::default()
+            .with_turn_host(hosts.clone())
+            .with_lifecycle(ports);
+        Self {
+            root,
+            wire,
+            runtime,
+            hosts,
+            output,
+        }
+    }
+
+    async fn turn(&self) -> CallerTurnEnd {
+        self.runtime
+            .run_caller_turn(
+                &Caller::BreakGlass,
+                CallerTurn {
+                    conversation_id: ID.into(),
+                    request_id: format!("fixture-request-{}", Uuid::new_v4()),
+                    content: "fixture prompt".into(),
+                    provider: Some("codex".into()),
+                    ..CallerTurn::default()
+                },
+                self.output.clone(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn wire(&self) -> String {
+        fs::read_to_string(&self.wire).unwrap_or_default()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn resumes_streams_and_acknowledges_the_prompt_before_completion() {
+    let fixture = Fixture::new(
+        r#"event 'thread/settings/updated' '{"threadId":"foreign-thread"}'
+event 'thread/settings/updated' "{\"threadId\":\"thread-a\",\"threadSettings\":{\"cwd\":\"$root\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"sandboxPolicy\":{\"type\":\"readOnly\"}}}"
+event 'item/agentMessage/delta' '{"threadId":"thread-a","turnId":"turn-a","itemId":"message-1","delta":"hel"}'
+event 'item/agentMessage/delta' '{"threadId":"thread-a","turnId":"other","itemId":"message-2","delta":"foreign"}'
+event 'agent/messageDelta' '{"delta":"unattributed text"}'
+event 'response_item' '{"threadId":"thread-a","type":"function_call_output","call_id":"foreign","output":"unattributed result"}'
+event 'event_msg' '{"turnId":"turn-a","type":"task_complete","last_agent_message":"unattributed completion"}'
+event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"message-1","type":"agentMessage","text":"hello"}}'
+event 'agent/messageDelta' '{"threadId":"thread-a","turnId":"turn-a","itemId":"message-1","delta":"hello"}'
+event 'response_item' '{"threadId":"thread-a","turnId":"turn-a","id":"message-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}'
+event 'event_msg' '{"threadId":"thread-a","turnId":"turn-a","id":"message-1","type":"agent_message","message":"hello"}'
+event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
+        Some("thread-a"),
+    );
+    assert_eq!(
+        tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+        CallerTurnEnd::Finished
+    );
+    let wire = fixture.wire();
+    let initialize = wire
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|frame| frame["method"] == "initialize")
+        .unwrap();
+    assert_eq!(
+        initialize["params"]["capabilities"]["experimentalApi"],
+        true
+    );
+    assert!(
+        wire.contains("\"method\":\"thread/resume\""),
+        "must resume the fixture thread"
+    );
+    let resume = wire
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|frame| frame["method"] == "thread/resume")
+        .unwrap();
+    assert_eq!(resume["params"]["cwd"], fixture.root.to_str().unwrap());
+    assert_eq!(resume["params"]["model"], "fixture-model");
+    assert_eq!(resume["params"]["approvalPolicy"], "on-request");
+    assert_eq!(resume["params"]["approvalsReviewer"], "user");
+    assert_eq!(resume["params"]["sandbox"], "workspace-write");
+    let turn_start = wire
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|frame| frame["method"] == "turn/start")
+        .unwrap();
+    for field in [
+        "cwd",
+        "approvalPolicy",
+        "approvalsReviewer",
+        "sandboxPolicy",
+    ] {
+        assert!(
+            turn_start["params"].get(field).is_none(),
+            "turn/start {field}"
+        );
+    }
+    assert!(wire.contains("fixture instructions"));
+    assert!(wire.contains("fixture prompt"));
+    assert!(wire.contains("\"effort\":\"low\""));
+    let frames = fixture.output.frames.lock().unwrap();
+    let streamed: String = frames
+        .iter()
+        .filter_map(|frame| frame["content"].as_str())
+        .collect();
+    assert_eq!(streamed, "hello");
+    assert!(fixture.output.ports.tool_calls.lock().unwrap().is_empty());
+    assert!(frames.iter().all(|frame| frame["type"] != "tool_result"));
+    assert_eq!(
+        frames.iter().filter(|frame| frame["done"] == true).count(),
+        1
+    );
+    assert_eq!(
+        *fixture.output.delivery_at_terminal.lock().unwrap(),
+        vec![1]
+    );
+}
+
+#[tokio::test]
+async fn accepted_prompt_then_provider_exit_emits_one_error_and_never_restarts() {
+    let fixture = Fixture::new("exit 0", None);
+    assert_eq!(
+        tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+        CallerTurnEnd::Finished
+    );
+    let wire = fixture.wire();
+    assert_eq!(wire.lines().filter(|line| *line == "start").count(), 1);
+    assert_eq!(wire.matches("\"method\":\"turn/start\"").count(), 1);
+    let frames = fixture.output.frames.lock().unwrap();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == "error")
+            .count(),
+        1
+    );
+    assert!(frames.iter().all(|frame| frame["done"] != true));
+    assert_eq!(
+        *fixture.output.delivery_at_terminal.lock().unwrap(),
+        vec![1]
+    );
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_the_accepted_turn_once() {
+    let fixture = Fixture::new(":", None);
+    let turn = fixture.turn();
+    tokio::pin!(turn);
+    let accepted = tokio::time::timeout(LIMIT, async {
+        while *fixture.output.ports.acknowledgements.lock().unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    tokio::select! {
+        result = &mut turn => panic!("turn ended before cancellation: {result:?}"),
+        ready = accepted => ready.expect("provider must accept the prompt"),
+    }
+    assert!(fixture.runtime.interrupt(&target()).await);
+    assert_eq!(
+        tokio::time::timeout(LIMIT, turn).await.unwrap(),
+        CallerTurnEnd::Interrupted,
+    );
+    let wire = fixture.wire();
+    let interrupts: Vec<_> = wire
+        .lines()
+        .filter(|line| line.contains("\"method\":\"turn/interrupt\""))
+        .collect();
+    assert_eq!(interrupts.len(), 1);
+    assert!(interrupts[0].contains("\"threadId\":\"thread-a\""));
+    assert!(interrupts[0].contains("\"turnId\":\"turn-a\""));
+}
+
+#[tokio::test]
+async fn approvals_use_external_mcp_identity_and_refuse_outside_writes() {
+    let fixture = Fixture::new(
+        r#"approval 40 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"cmd","command":"date"}'
+approval 41 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","elicitationId":"ask","serverName":"external","message":"Allow Codex to run tool \"lookup\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":{"server_name":"gobby","tool_name":"call_tool"}}}'
+approval 42 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"write","changes":[{"path":"allowed.txt"},{"path":"/outside-the-fixture.txt"}]}'
+approval 43 'item/commandExecution/requestApproval' '{"threadId":"other","turnId":"turn-a","itemId":"foreign","command":"date"}'
+event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
+        None,
+    );
+    assert_eq!(
+        tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+        CallerTurnEnd::Finished,
+    );
+    let replies: Vec<Value> = fixture
+        .wire()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|frame: &Value| frame.get("result").is_some())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[0]["result"]["decision"], "accept");
+    assert_eq!(replies[1]["result"]["action"], "cancel");
+    assert_eq!(replies[2]["result"]["decision"], "decline");
+    assert_eq!(replies[3]["result"]["decision"], "decline");
+    let calls = fixture.output.ports.tool_calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["tool_name"], "Bash");
+    assert_eq!(calls[1]["tool_input"]["server_name"], "external");
+    assert_eq!(calls[1]["tool_input"]["tool_name"], "lookup");
+    assert_eq!(calls[2]["tool_name"], "Write");
+}
+
+#[tokio::test]
+async fn start_and_resume_refuse_a_provider_selected_approval_reviewer() {
+    for resume in [None, Some("thread-a")] {
+        for reviewer in [None, Some("auto_review"), Some("guardian_subagent")] {
+            let fixture = Fixture::with_reviewer(":", resume, reviewer);
+            assert_eq!(
+                tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+                CallerTurnEnd::Finished,
+            );
+            let wire = fixture.wire();
+            let method = if resume.is_some() {
+                "thread/resume"
+            } else {
+                "thread/start"
+            };
+            let request = wire
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|frame| frame["method"] == method)
+                .expect("must reach the configured thread method");
+            assert_eq!(request["params"]["approvalsReviewer"], "user");
+            assert!(!wire.contains("\"method\":\"turn/start\""));
+            assert_eq!(wire.lines().filter(|line| *line == "stop").count(), 1);
+            let frames = fixture.output.frames.lock().unwrap();
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|frame| frame["type"] == "error")
+                    .count(),
+                1
+            );
+            assert!(frames.iter().any(|frame| {
+                frame["type"] == "error" && frame["message"] == "Chat provider unavailable"
+            }));
+            assert_eq!(
+                *fixture.output.delivery_at_terminal.lock().unwrap(),
+                vec![0]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_resume_retries_the_same_durable_thread_in_a_new_process() {
+    let fixture = Fixture::with_reviewer(":", Some("thread-a"), Some("auto_review"));
+    for count in 1..=2 {
+        assert_eq!(
+            tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+            CallerTurnEnd::Finished
+        );
+        let wire = fixture.wire();
+        assert_eq!(wire.lines().filter(|line| *line == "start").count(), count);
+        assert_eq!(wire.lines().filter(|line| *line == "stop").count(), count);
+        assert!(!wire.contains("\"method\":\"thread/start\""));
+        assert!(!wire.contains("\"method\":\"turn/start\""));
+        let resumed: Vec<_> = wire
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| frame["method"] == "thread/resume")
+            .collect();
+        assert_eq!(resumed.len(), count);
+        assert!(resumed.iter().all(|frame| {
+            frame["params"]["threadId"] == "thread-a"
+                && frame["params"]["approvalsReviewer"] == "user"
+        }));
+    }
+}
+
+#[tokio::test]
+async fn policy_change_before_turn_reply_refuses_approval_and_interrupts() {
+    for notice in [
+        r#"{"threadId":"thread-a","threadSettings":{"approvalPolicy":"never","approvalsReviewer":"auto_review"}}"#,
+        r#"{"threadSettings":{"approvalPolicy":"never","approvalsReviewer":"auto_review"}}"#,
+    ] {
+        let before = format!(
+            r#"event 'thread/settings/updated' '{notice}'
+approval 50 'item/commandExecution/requestApproval' '{{"threadId":"thread-a","turnId":"turn-a","itemId":"cmd","command":"date"}}'"#,
+        );
+        let fixture = Fixture::scripted(":", None, Some("user"), "", &before, "turn-a");
+        assert_eq!(
+            tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+            CallerTurnEnd::Finished,
+        );
+        let wire = fixture.wire();
+        assert!(wire.contains("\"id\":50") && wire.contains("\"decision\":\"decline\""));
+        assert_eq!(wire.matches("\"method\":\"turn/interrupt\"").count(), 1);
+        assert!(fixture.output.ports.tool_calls.lock().unwrap().is_empty());
+        let frames = fixture.output.frames.lock().unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["type"] == "error")
+                .count(),
+            1
+        );
+        assert!(frames.iter().all(|frame| frame["done"] != true));
+    }
+}
+
+#[tokio::test]
+async fn changed_thread_settings_during_launch_block_the_first_prompt() {
+    let fixture = Fixture::scripted(
+        ":",
+        Some("thread-a"),
+        Some("user"),
+        r#"event 'thread/settings/updated' "{\"threadId\":\"thread-a\",\"threadSettings\":{\"cwd\":\"$root\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"sandboxPolicy\":{\"type\":\"dangerFullAccess\"}}}""#,
+        "",
+        "turn-a",
+    );
+    assert_eq!(
+        tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+        CallerTurnEnd::Finished
+    );
+    let wire = fixture.wire();
+    assert_eq!(wire.matches("\"method\":\"thread/resume\"").count(), 1);
+    assert!(!wire.contains("\"method\":\"turn/start\""));
+    assert_eq!(wire.lines().filter(|line| *line == "stop").count(), 1);
+    assert_eq!(
+        *fixture.output.delivery_at_terminal.lock().unwrap(),
+        vec![0]
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_launch_after_reset_starts_instead_of_resuming_or_archiving() {
+    let fixture = Fixture::new(
+        r#"event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
+        Some("thread-a"),
+    );
+    assert_eq!(
+        tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+        CallerTurnEnd::Finished,
+    );
+    assert!(fixture.wire().contains("\"method\":\"thread/resume\""));
+    assert!(
+        fixture
+            .runtime
+            .reset_caller_conversation(&Caller::BreakGlass, ID)
+            .await
+            .unwrap()
+    );
+    // The launch port owns the persisted resume ID after a reset.
+    *fixture.output.ports.resume.lock().unwrap() = None;
+    assert_eq!(
+        tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+        CallerTurnEnd::Finished,
+    );
+    let wire = fixture.wire();
+    assert_eq!(wire.matches("\"method\":\"thread/resume\"").count(), 1);
+    assert_eq!(wire.matches("\"method\":\"thread/start\"").count(), 1);
+    assert!(!wire.contains("\"method\":\"thread/archive\""));
+}
+
+#[tokio::test]
+async fn no_confirmed_turn_id_refuses_queued_legacy_output_without_acknowledging() {
+    let fixture = Fixture::scripted(
+        ":",
+        None,
+        Some("user"),
+        "",
+        r#"event 'agent/messageDelta' '{"threadId":"thread-a","turnId":"foreign","delta":"unattributed"}'"#,
+        "",
+    );
+    assert_eq!(
+        tokio::time::timeout(LIMIT, fixture.turn()).await.unwrap(),
+        CallerTurnEnd::Finished,
+    );
+    assert!(fixture.wire().contains("\"method\":\"turn/start\""));
+    let frames = fixture.output.frames.lock().unwrap();
+    assert!(frames.iter().all(|frame| frame["type"] != "chat_stream"));
+    assert_eq!(
+        *fixture.output.delivery_at_terminal.lock().unwrap(),
+        vec![0]
+    );
+}
+
+#[tokio::test]
+async fn policy_change_revokes_a_pending_approval_before_user_confirmation() {
+    let fixture = Fixture::new(
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":60,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-a","turnId":"turn-a","itemId":"pending","command":"date"}}'
+while [ ! -f "$root/change-policy" ]; do sleep 0.01; done
+event 'thread/settings/updated' '{"threadId":"thread-a","threadSettings":{"approvalPolicy":"never"}}'
+approval 61 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"after-change","command":"date"}'
+read_response
+printf 'policy-change-seen\n' >> "$wire""#,
+        None,
+    );
+    let turn = fixture.turn();
+    tokio::pin!(turn);
+    let target = target();
+    let pending = tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(snapshot) = ReconnectHost::pending(&*fixture.hosts, &target).await {
+                break snapshot.interactions[0]["interaction_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let approval_id = tokio::select! {
+        result = &mut turn => panic!("turn ended before approval was pending: {result:?}"),
+        id = pending => id.expect("approval must be pending"),
+    };
+    fs::write(fixture.root.join("change-policy"), []).unwrap();
+    tokio::time::timeout(LIMIT, async {
+        while !fixture.wire().contains("policy-change-seen") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    DecisionHost::resolve(
+        &*fixture.hosts,
+        &Caller::BreakGlass,
+        DecisionRequest {
+            connection_id: WsConnectionId::new(1),
+            project_id: PROJECT,
+            session_id: SESSION,
+            conversation_id: Some(ID),
+            decision: ChatDecision::Tool {
+                tool_call_id: &approval_id,
+                decision: ToolDecision::Approve,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(LIMIT, turn).await.unwrap(),
+        CallerTurnEnd::Finished,
+    );
+    let wire = fixture.wire();
+    assert!(!wire.contains("\"decision\":\"accept\""));
+    for id in [60, 61] {
+        assert!(wire.lines().any(|line| {
+            serde_json::from_str::<Value>(line)
+                .is_ok_and(|frame| frame["id"] == id && frame["result"]["decision"] == "decline")
+        }));
+    }
+    assert_eq!(wire.matches("\"method\":\"turn/interrupt\"").count(), 1);
+}
