@@ -40,6 +40,8 @@ pub(super) struct State {
     pub approved: Vec<String>,
     pub ended_row: bool,
     pub must_stop: bool,
+    // Keep the chat state while its provider is stopped or awaiting cleanup.
+    pub relaunch_pending: bool,
     pub ending: bool,
     pub plan: PlanState,
     pub pending: HashMap<String, Pending>,
@@ -56,6 +58,10 @@ struct ActiveTurn {
 }
 
 impl State {
+    pub fn host_ready(&self) -> bool {
+        self.started.is_some() && !self.must_stop && !self.ending && !self.relaunch_pending
+    }
+
     fn clear_active_turn(&mut self) -> bool {
         self.pending.clear();
         let Some(active) = self.active.take() else {
@@ -141,6 +147,7 @@ impl Session {
                 approved: row.approved_tools,
                 ended_row: row.ended,
                 must_stop: false,
+                relaunch_pending: false,
                 ending: false,
                 plan: PlanState::default(),
                 pending: HashMap::new(),
@@ -154,6 +161,14 @@ impl Session {
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn needs_relaunch(&self) -> bool {
+        let (ending, pending) = {
+            let state = self.state();
+            (state.ending, state.relaunch_pending)
+        };
+        !ending && (pending || self.provider.needs_new_launch(&self.target))
     }
 
     pub fn callbacks(self: &Arc<Self>) -> Option<Callbacks> {
@@ -171,7 +186,7 @@ impl Session {
         hooks: TurnHooks,
     ) -> Result<(TurnGuard<'a>, Option<String>, Callbacks), ToolRefusal> {
         let mut state = self.state();
-        if state.active.is_some() || state.ending || state.must_stop {
+        if state.active.is_some() || !state.host_ready() {
             return Err(ToolRefusal::Stopped);
         }
         let stored_mode = state
@@ -263,7 +278,7 @@ impl Session {
                         .as_ref()
                         .is_some_and(|current| current.same_channel(&waiting))
                 {
-                    let _ = registry.stop(&session).await;
+                    let _ = registry.stop_after_interrupt(&session).await;
                 }
             }
         });
@@ -279,7 +294,7 @@ impl Session {
         {
             return false;
         }
-        state.ending = ending;
+        state.ending |= ending;
         if state.clear_active_turn() {
             self.interrupt(&mut state);
         }

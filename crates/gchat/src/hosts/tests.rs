@@ -28,6 +28,8 @@ mod interactions;
 mod lifecycle;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
+#[path = "tests/relaunch.rs"]
+mod relaunch;
 mod storage;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
