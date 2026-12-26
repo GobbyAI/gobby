@@ -720,7 +720,8 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
         let before = git(&["status", "--porcelain=v2", "--branch"])?;
         seed_project(&pool, PROJECT, "src-case", false).await?;
         seed_checkout(&pool, LOCAL_MACHINE, PROJECT).await?;
-        let root = repo.path().to_string_lossy();
+        let canonical_root = repo.path().canonicalize()?;
+        let root = canonical_root.to_string_lossy();
         pool.get()
             .await?
             .execute(
@@ -909,7 +910,8 @@ fn native_checkout_replays_python_refusals_without_changing_git_state() -> Resul
 
         seed_project(&pool, PROJECT, "src-checkout", false).await?;
         seed_checkout(&pool, LOCAL_MACHINE, PROJECT).await?;
-        let root = repo.path().to_string_lossy();
+        let canonical_root = repo.path().canonicalize()?;
+        let root = canonical_root.to_string_lossy();
         pool.get()
             .await?
             .execute(
