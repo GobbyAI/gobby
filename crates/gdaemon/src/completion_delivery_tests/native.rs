@@ -245,7 +245,8 @@ async fn native_delivery_matches_the_recorded_plain_and_signoff_notices() -> Res
     // Routing state is separate from the notice fields recorded by the Python oracle.
     let mut notices = hub.notices(RUN).await?;
     for (_, _, metadata) in &mut notices {
-        metadata.as_object_mut().unwrap().remove("wake_requested");
+        let wake_requested = metadata.as_object_mut().unwrap().remove("wake_requested");
+        assert_eq!(wake_requested, Some(Value::Bool(true)));
     }
     assert_eq!(notices, vec![(FIRST, message.into(), expected)]);
     assert!(hub.subscribers(RUN).await?.is_empty());

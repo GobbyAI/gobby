@@ -25,6 +25,31 @@ async fn native_delivery_recovers_committed_wake_intent_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn native_delivery_leaves_a_foreign_recipient_wake_intent_untouched() -> Result<()> {
+    let hub = Hub::new().await?;
+    hub.run(RUN, MACHINE, "success", None, &[]).await?;
+    let client = hub.pool.get().await?;
+    client
+        .execute(
+            "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+            &[&super::FOREIGN, &SECOND],
+        )
+        .await?;
+    drop(client);
+    let result = json!({"status": "success", "run_id": RUN, "wake_requested": true});
+    hub.mailbox
+        .write_completion_notice(SECOND, RUN, result.as_object().unwrap(), "Done")
+        .await?
+        .expect("the fixture session exists");
+    let original = hub.notices(RUN).await?;
+
+    hub.delivery().recover().await?;
+    assert_eq!(hub.notices(RUN).await?, original);
+    assert!(hub.wakes.sessions().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_delivery_live_and_recovery_coalesce() -> Result<()> {
     let hub = Hub::new().await?;
     hub.run(RUN, MACHINE, "success", None, &[FIRST, SECOND])
