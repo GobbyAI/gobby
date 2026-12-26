@@ -1,0 +1,146 @@
+use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use gobby_voice_wire::{Event, PROTOCOL_VERSION, write_event};
+use tempfile::TempDir;
+use tokio::time::{advance, pause, resume, sleep, timeout};
+
+use super::*;
+
+const BOUND: Duration = Duration::from_secs(8);
+
+struct Fixture {
+    _dir: TempDir,
+    paths: LocalSpeechPaths,
+    epoch: ConfigEpoch,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let epoch = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "voice.enabled": true,
+                    "voice.tts_provider": "local",
+                    "voice.tts_reference_audio": dir.path().join("reference.wav"),
+                    "voice.tts_reference_text": "fixture reference transcript",
+                }))
+                .unwrap(),
+            ),
+        };
+        Self {
+            paths: LocalSpeechPaths::new(dir.path().join("fake-gvoice"), dir.path().to_owned()),
+            _dir: dir,
+            epoch,
+        }
+    }
+
+    fn provision_weights(&self) {
+        std::fs::write(self.paths.model_dir.join("model.safetensors"), b"fixture").unwrap();
+    }
+
+    async fn install_ready_child(&self) {
+        let mut encoded = Vec::new();
+        write_event(
+            &mut encoded,
+            &Event::Ready {
+                protocol: PROTOCOL_VERSION,
+                sample_rate: 24_000,
+            },
+        )
+        .await
+        .unwrap();
+        let mut script = String::from("#!/bin/sh\nprintf '");
+        for byte in encoded {
+            write!(script, "\\{byte:03o}").unwrap();
+        }
+        script.push_str("'\nexec /bin/cat >/dev/null\n");
+        write_executable(&self.paths.executable, &script);
+    }
+}
+
+fn write_executable(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+async fn wait_for_status(
+    runtime: &SpeechRuntime,
+    settings: &SpeechSettings,
+    want: impl Fn(Option<SpeechStatus>) -> bool,
+) -> Result<(), tokio::time::error::Elapsed> {
+    timeout(BOUND, async {
+        while !want(runtime.status(settings)) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+async fn assert_retry(
+    fixture: Fixture,
+    initial: impl Fn(Option<SpeechStatus>) -> bool,
+    repair: impl AsyncFnOnce(&Fixture),
+) {
+    let settings = SpeechSettings::from_epoch(&fixture.epoch);
+    let runtime = Arc::new(SpeechRuntime::new(fixture.paths.clone()));
+    let (_config, updates) = watch::channel(fixture.epoch.clone());
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.run(updates, shutdown).await }
+    });
+    wait_for_status(&runtime, &settings, &initial)
+        .await
+        .expect("the initial attempt must settle");
+
+    repair(&fixture).await;
+    pause();
+    advance(Duration::from_secs(59)).await;
+    assert!(
+        initial(runtime.status(&settings)),
+        "do not retry before backoff"
+    );
+    advance(Duration::from_secs(2)).await;
+    resume();
+    let ready = wait_for_status(&runtime, &settings, |status| {
+        matches!(status, Some(SpeechStatus::Ready))
+    })
+    .await;
+
+    stop.send(()).unwrap();
+    timeout(BOUND, task).await.unwrap().unwrap();
+    assert!(
+        ready.is_ok(),
+        "warmup should retry without a new config epoch"
+    );
+}
+
+#[tokio::test]
+async fn warmup_retries_after_a_failed_first_start() {
+    let fixture = Fixture::new();
+    fixture.provision_weights();
+    write_executable(&fixture.paths.executable, "#!/bin/sh\nexit 1\n");
+    assert_retry(
+        fixture,
+        |status| matches!(status, Some(SpeechStatus::Failed(_))),
+        async |fixture| fixture.install_ready_child().await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn warmup_retries_after_late_local_provisioning() {
+    let fixture = Fixture::new();
+    fixture.install_ready_child().await;
+    assert_retry(
+        fixture,
+        |status| matches!(status, Some(SpeechStatus::Refused(reason)) if reason == EngineError::LocalUnprovisioned.to_string()),
+        async |fixture| fixture.provision_weights(),
+    )
+    .await;
+}

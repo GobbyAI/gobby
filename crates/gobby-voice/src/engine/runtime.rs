@@ -8,6 +8,9 @@ use tokio::sync::{oneshot, watch};
 use super::{EngineError, LocalSpeechPaths, SpeechEngine};
 use crate::crane::{CraneSettings, expand_home};
 
+#[cfg(all(test, unix))]
+mod tests;
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SpeechSettings {
     enabled: bool,

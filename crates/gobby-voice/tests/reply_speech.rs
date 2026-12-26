@@ -22,7 +22,7 @@ use gobby_voice_wire::{
 };
 use tempfile::TempDir;
 use tokio::sync::Mutex;
-use tokio::time::{sleep, timeout};
+use tokio::time::{advance, pause, resume, sleep, timeout};
 
 const RATE: u32 = 24_000;
 const TEST_BOUND: Duration = Duration::from_secs(8);
@@ -267,6 +267,21 @@ fn selected_local_speech_refuses_both_paths_missing() {
     assert_eq!(local_refusal(false, false).as_deref(), LOCAL_UNPROVISIONED);
 }
 
+#[test]
+fn selected_local_speech_refuses_an_empty_reference_transcript() {
+    let fake = FakeEngine::new("exit 1\n");
+    let paths = fake.speech_paths(true, true);
+    let settings = CraneSettings::new("http://127.0.0.1:1", REFERENCE_WAV, " \t");
+
+    let result = paths.select("local", settings);
+
+    assert!(
+        result.is_err(),
+        "local cloning requires a nonempty transcript"
+    );
+    assert!(!fake.dir.path().join("starts").exists());
+}
+
 async fn expect_local_pcm(engine: &dyn SpeechEngine, sentence: &str, pcm: &[u8]) {
     let mut chunks = timeout(TEST_BOUND, engine.synthesize(sentence))
         .await
@@ -307,6 +322,140 @@ async fn selected_local_speech_starts_once_and_streams_pcm() {
         std::fs::read_to_string(fake.dir.path().join("starts")).unwrap(),
         "start\n"
     );
+    timeout(TEST_BOUND, engine.unload()).await.unwrap();
+    fake.wait_reaped().await;
+}
+
+#[tokio::test]
+async fn selected_local_speech_cancels_one_reply_and_reuses_the_child() {
+    let cancel = Command::Cancel { id: 1 };
+    let script = ready().await
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &send_frame(Event::Pcm {
+            id: 1,
+            samples: FIRST_PCM.to_vec(),
+        })
+        .await
+        + &read_frame(&cancel, "cancel.frame").await
+        + &send_frame(Event::Failed {
+            id: 1,
+            class: FailureClass::Cancelled,
+        })
+        .await
+        + &spoken(2, "Next sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let engine = fake
+        .speech_paths(true, true)
+        .select("local", selection_settings())
+        .expect("fixture paths select local speech");
+    let mut first = engine.synthesize("First sentence.").await.unwrap();
+    let chunk = timeout(TEST_BOUND, first.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.pcm.as_ref(), FIRST_PCM);
+
+    drop(first);
+    expect_local_pcm(&*engine, "Next sentence.", SECOND_PCM).await;
+
+    assert_eq!(fake.command("cancel.frame").await, Some(cancel));
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Next sentence."))
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake.dir.path().join("starts")).unwrap(),
+        "start\n"
+    );
+    timeout(TEST_BOUND, engine.unload()).await.unwrap();
+    fake.wait_reaped().await;
+}
+
+#[tokio::test]
+async fn selected_local_speech_reuses_the_child_after_a_synthesis_failure() {
+    let script = ready().await
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &send_frame(Event::Failed {
+            id: 1,
+            class: FailureClass::Synthesis,
+        })
+        .await
+        + &spoken(2, "Next sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let engine = fake
+        .speech_paths(true, true)
+        .select("local", selection_settings())
+        .expect("fixture paths select local speech");
+    let mut first = engine.synthesize("First sentence.").await.unwrap();
+    let result = timeout(TEST_BOUND, first.next()).await.unwrap().unwrap();
+    assert!(
+        result.is_err(),
+        "the first reply reports the synthesis failure"
+    );
+    assert!(timeout(TEST_BOUND, first.next()).await.unwrap().is_none());
+
+    expect_local_pcm(&*engine, "Next sentence.", SECOND_PCM).await;
+
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Next sentence."))
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake.dir.path().join("starts")).unwrap(),
+        "start\n"
+    );
+    timeout(TEST_BOUND, engine.unload()).await.unwrap();
+    fake.wait_reaped().await;
+}
+
+#[tokio::test]
+async fn selected_local_speech_bounds_a_stalled_listener() {
+    let cancel = Command::Cancel { id: 1 };
+    let pcm = send_frame(Event::Pcm {
+        id: 1,
+        samples: FIRST_PCM.to_vec(),
+    })
+    .await;
+    // Send more chunks than both bounded PCM queues can hold while the first
+    // stream is open with no active reader. The child waits for explicit cancel.
+    let script = ready().await
+        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &pcm.repeat(8)
+        + &read_frame(&cancel, "cancel.frame").await
+        + &send_frame(Event::Failed {
+            id: 1,
+            class: FailureClass::Cancelled,
+        })
+        .await
+        + &spoken(2, "Next sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let engine = fake
+        .speech_paths(true, true)
+        .select("local", selection_settings())
+        .expect("fixture paths select local speech");
+    let mut stalled = engine.synthesize("First sentence.").await.unwrap();
+    let chunk = timeout(TEST_BOUND, stalled.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.pcm.as_ref(), FIRST_PCM);
+
+    pause();
+    advance(Duration::from_secs(121)).await;
+    resume();
+
+    expect_local_pcm(&*engine, "Next sentence.", SECOND_PCM).await;
+    assert_eq!(fake.command("cancel.frame").await, Some(cancel));
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Next sentence."))
+    );
+    drop(stalled);
     timeout(TEST_BOUND, engine.unload()).await.unwrap();
     fake.wait_reaped().await;
 }
