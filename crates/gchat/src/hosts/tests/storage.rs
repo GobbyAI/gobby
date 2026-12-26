@@ -155,3 +155,96 @@ async fn assert_history(pool: &Pool, text: &str) -> Result<()> {
     assert_eq!(history.messages[0].content, text);
     Ok(())
 }
+
+#[tokio::test]
+async fn storage_saves_one_partial_after_a_failed_interrupt_evicts_the_provider() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let rig = Rig::new();
+    rig.start().await;
+    let owner = rig.hosts.storage_owner(&target()).unwrap();
+    fail_interrupt_and_stop(&rig).await;
+
+    let saved = owner
+        .append(&pool, StorageRole::Assistant, "partial after stop", None)
+        .await?;
+    assert!(
+        saved.is_some(),
+        "provider eviction must preserve partial storage"
+    );
+    assert_history(&pool, "partial after stop").await
+}
+
+#[tokio::test]
+async fn storage_refuses_after_a_failed_stop_and_a_replacement_even_if_evicted() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    for evict_replacement in [false, true] {
+        let rig = Rig::new();
+        rig.start().await;
+        let first = rig.hosts.session(&target()).unwrap();
+        let owner = rig.hosts.storage_owner(&target()).unwrap();
+        fail_interrupt_and_stop(&rig).await;
+        rig.start().await;
+        let replacement = rig.hosts.session(&target()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &replacement));
+        if evict_replacement {
+            fail_interrupt_and_stop(&rig).await;
+        }
+
+        let saved = owner
+            .append(&pool, StorageRole::Assistant, "retired partial", None)
+            .await?;
+        assert!(saved.is_none(), "replacement must retire the old owner");
+        drop(first);
+    }
+    assert_empty_history(&pool).await
+}
+
+#[tokio::test]
+async fn storage_refuses_after_destructive_end_with_a_failed_interrupt() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    for reason in [TurnEnd::Clear, TurnEnd::Delete, TurnEnd::Reset] {
+        for evict_before_end in [false, true] {
+            let rig = Rig::new();
+            rig.start().await;
+            let first = rig.hosts.session(&target()).unwrap();
+            let owner = rig.hosts.storage_owner(&target()).unwrap();
+            rig.fake.interrupt_failed.store(true, Ordering::SeqCst);
+            if evict_before_end {
+                fail_interrupt_and_stop(&rig).await;
+            }
+            rig.hosts.end(&target(), reason).await.unwrap();
+            assert!(rig.hosts.session(&target()).is_none());
+
+            let saved = owner
+                .append(&pool, StorageRole::Assistant, "ended partial", None)
+                .await?;
+            assert!(saved.is_none(), "{reason:?} must retire the old owner");
+            drop(first);
+        }
+    }
+    assert_empty_history(&pool).await
+}
+
+async fn fail_interrupt_and_stop(rig: &Rig) {
+    rig.fake.interrupt_failed.store(true, Ordering::SeqCst);
+    rig.send("stop_chat", TURN).await;
+    assert!(rig.hosts.session(&target()).is_none());
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["interrupt".into(), "stop".into()])
+    );
+}
+
+async fn assert_empty_history(pool: &Pool) -> Result<()> {
+    let history = store::history(pool, SESSION, 0, 10).await?;
+    assert_eq!(history.max_seq, 0);
+    assert!(history.messages.is_empty());
+    Ok(())
+}
