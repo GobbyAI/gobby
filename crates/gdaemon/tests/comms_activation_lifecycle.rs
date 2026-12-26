@@ -784,7 +784,7 @@ async fn a_late_verified_poll_never_stores_under_the_reused_channel_name() -> Re
             secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
             pool: pool.clone(),
             adapters: Arc::new(factory),
-            actions: ChannelLookup::new(replacement.clone()),
+            actions: CommsActions::Supplied(ChannelLookup::new(replacement.clone())),
         },
     )
     .map_err(|error| anyhow::anyhow!(error))?
