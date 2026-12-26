@@ -11,11 +11,13 @@
 //! error text, a prompt or a tool argument.
 
 mod completions;
+mod expansion;
 mod reads;
 mod tools;
 mod wait;
 
 pub use completions::ExecutionCompletions;
+pub use expansion::ExpansionCleanup;
 pub use reads::CompletionReads;
 pub use tools::{LauncherUnread, PipelineToolHost, RunLaunchers};
 pub use wait::PipelineWaitHost;

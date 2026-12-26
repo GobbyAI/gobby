@@ -7,6 +7,8 @@ pub mod completion;
 pub mod coverage;
 pub mod coverage_owners;
 pub mod document;
+pub mod expansion;
+pub mod expansion_runs;
 #[cfg(unix)]
 pub mod guarded_files;
 #[cfg(unix)]
