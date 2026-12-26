@@ -1,9 +1,9 @@
-version: "1.0.0"
+version: "2.0.0"
 tags: [plan-mode, enforcement, gobby, default]
 
 rules:
   block-edits-plan-mode:
-    description: "Block file edits during plan mode except plan artifacts and provider scratch paths"
+    description: "Block file edits during plan mode except plan files and scratch paths"
     event: before_tool
     enabled: true
     priority: 20
@@ -15,6 +15,6 @@ rules:
       - type: block
         tools: [Edit, Write, NotebookEdit]
         reason: |
-          Use the writable surfaces (plan file, provider user directory, OS temp)
-          while plan mode is active. Every target in a multi-file operation must
-          qualify. Other edits resume after ExitPlanMode.
+          Use the writable surfaces while plan mode is active: a project plan file, your
+          provider's own plan file, OS temp, or your agent workspace. Every target in a
+          multi-file operation must qualify. Other edits resume after ExitPlanMode.
