@@ -825,6 +825,11 @@ impl SpawnHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_generation(&self) -> Uuid {
+        self.generation
+    }
+
+    #[cfg(test)]
     pub(crate) async fn test_recover_launches(&self) {
         self.recover_unsettled(false).await;
     }

@@ -29,7 +29,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::super::super::replay_evidence::AdmittedHookDelivery;
-use super::super::super::{LaunchSubmission, answer::bound_session};
+use super::super::super::{LaunchSubmission, answer::bound_session, binding_reads::proven_row};
 use super::super::session_start::{ClearRollout, StartDelivery};
 use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
@@ -426,19 +426,22 @@ impl DoorHandlers<'_> {
         let result = start
             .handle_with_binding(event, inputs, self.delivery.mutation_scope)
             .await?;
-        if let Some(host) = &lanes.launch_attention
+        // Start materialization can record the verified peer on a previously unpinned row.
+        if self.local
+            && caller.peer.is_some()
+            && !self.delivery.is_detached_replay()
+            && let Some(host) = &lanes.launch_attention
             && let Some(session) = result.metadata.get("session_id").and_then(Value::as_str)
-            && let Ok(session) = session.parse()
-            && let Some(project) = result.metadata.get("project_id").and_then(Value::as_str)
-            && let Ok(project) = project.parse()
-        {
-            let run = self
+            && self
                 .bound
-                .filter(|row| row.id == session && row.project_id == project)
-                .and_then(|row| self.admitted_launch_run(row, event));
-            if let Some(run) = run {
-                host.observe_launch_start(session, project, event, run);
-            }
+                .is_some_and(|row| Uuid::parse_str(session) == Ok(row.id))
+            && let Some(project) = result.metadata.get("project_id").and_then(Value::as_str)
+            && let Ok(project) = Uuid::parse_str(project)
+            && let Some(row) = proven_row(self.rows, Some(session), handles.hub).await
+            && row.project_id == project
+            && let Some(run) = self.admitted_launch_run(&row, event)
+        {
+            host.observe_launch_start(row.id, project, event, run);
         }
         Ok(result)
     }

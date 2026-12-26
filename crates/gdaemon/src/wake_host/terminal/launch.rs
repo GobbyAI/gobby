@@ -93,6 +93,14 @@ impl Drop for LaunchRegistration<'_> {
 }
 
 impl NativeAttentionHost {
+    pub(crate) fn has_active_launch_prompt(&self, identity: &LaunchIdentity) -> bool {
+        self.launch_receipts.0.try_lock().map_or(true, |pending| {
+            pending
+                .get(&identity.child_session_id)
+                .is_some_and(|launch| launch.identity == *identity)
+        })
+    }
+
     pub(crate) fn register_launch_prompt(
         &self,
         identity: &LaunchIdentity,

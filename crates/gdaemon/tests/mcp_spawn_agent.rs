@@ -77,6 +77,7 @@ struct FakeIo {
     sandbox_settings: Option<Arc<Map<String, Value>>>,
     received_sandbox: Mutex<Option<Sandbox>>,
     received_prompt_transport: Mutex<Option<Value>>,
+    received_nonempty_prompt: AtomicBool,
     node_prompt_contract_missing: bool,
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
@@ -160,6 +161,8 @@ impl SpawnIo for FakeIo {
                         serde_json::to_value(&payload).expect("fixture spawn payload serializes");
                     *self.received_prompt_transport.lock().unwrap() =
                         wire.get("prompt_transport").cloned();
+                    self.received_nonempty_prompt
+                        .store(!payload.prompt.is_empty(), Ordering::SeqCst);
                     *self.received_credential_roots.lock().unwrap() =
                         payload.credential_authority_roots.clone();
                     *self.received_sandbox.lock().unwrap() = Some(payload.sandbox.clone());
@@ -456,6 +459,24 @@ fn native_spawn_marks_the_prompt_transport_on_its_node_payload() -> Result<()> {
             *io.received_prompt_transport.lock().unwrap(),
             Some(json!("private_v1")),
             "the native producer must opt into private prompt delivery"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn native_spawn_marks_an_interactive_suffix_without_a_raw_prompt() -> Result<()> {
+    fixture(FakeIo::default(), async |_, registry, io| {
+        let mut args = spawn_arguments();
+        args["machine"] = json!(NODE);
+        args["execution_mode"] = json!("interactive");
+        args["prompt"] = json!("");
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], true);
+        assert!(io.received_nonempty_prompt.load(Ordering::SeqCst));
+        assert_eq!(
+            *io.received_prompt_transport.lock().unwrap(),
+            Some(json!("private_v1"))
         );
         Ok(())
     })

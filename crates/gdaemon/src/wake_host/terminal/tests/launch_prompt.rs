@@ -249,6 +249,7 @@ async fn launch_submit_does_not_confirm_when_the_final_reply_fails() -> Result<(
 enum StartCaller {
     Cli,
     Managed,
+    FreshManaged,
     HeaderOnly,
     HeaderTreatedAsProof,
     OtherRun,
@@ -259,6 +260,14 @@ enum StartCaller {
     ClaimWithOtherRun,
     BlockedSubmit,
     ReplyFailure,
+}
+
+#[tokio::test]
+async fn fresh_managed_launch_start_uses_the_materialized_peer_identity() -> Result<()> {
+    let (started, confirmed) = door_start(true, StartCaller::FreshManaged).await?;
+    assert!(started, "a fresh managed row starts without a stored PID");
+    assert_eq!(confirmed, Some(true), "only the verified peer may submit");
+    Ok(())
 }
 
 async fn door_start(
@@ -275,6 +284,7 @@ async fn door_start(
         caller,
         StartCaller::Cli
             | StartCaller::Managed
+            | StartCaller::FreshManaged
             | StartCaller::BlockedSubmit
             | StartCaller::ReplyFailure
     );
@@ -307,11 +317,19 @@ async fn door_start(
         let terminal = identity.terminal_id.context("registered terminal")?;
         let home = tempfile::tempdir()?;
         let context = json!({"parent_pid": pid, "parent_create_time": birth.created_at});
+        let (stored_context, reported_context) = if caller == StartCaller::FreshManaged {
+            (
+                json!({}),
+                json!({"parent_pid": pid + 1, "parent_create_time": 1}),
+            )
+        } else {
+            (context.clone(), context)
+        };
         let external = "launch-door-start";
         let other_external = "launch-door-other";
         rig.pane.execute(
             "UPDATE sessions SET external_id=$2, terminal_context=COALESCE(terminal_context, '{}'::jsonb) || $3 WHERE id=$1",
-            &[&identity.child_session_id, &external, &context],
+            &[&identity.child_session_id, &external, &stored_context],
         ).await;
         rig.pane
             .execute(
@@ -455,7 +473,7 @@ async fn door_start(
             "cwd": home.path(),
             "hook_event_name": "SessionStart",
             "source": "startup",
-            "terminal_context": context,
+            "terminal_context": reported_context,
         });
         let (start_hook, submit_hook) = if blocked_submit {
             ("session_start", "user_prompt_submit")
@@ -480,7 +498,10 @@ async fn door_start(
         assert!(rig.pane.writes().is_empty());
         let confirmed = if matches!(
             caller,
-            StartCaller::Managed | StartCaller::BlockedSubmit | StartCaller::ReplyFailure
+            StartCaller::Managed
+                | StartCaller::FreshManaged
+                | StartCaller::BlockedSubmit
+                | StartCaller::ReplyFailure
         ) {
             let text = if blocked_submit {
                 "/gobby help"
@@ -1455,19 +1476,26 @@ async fn launch_prompt_recovery_preserves_a_pane_with_an_unsettled_draft() -> Re
         launch::Delivery::OperatorDraft(_)
     ));
     assert!(rig.pane.writes().is_empty());
-    // Drop the original owner before it can settle the draft.
-    drop(prompt);
-
     let stop = Arc::new(PromptStop::default());
     let attention = &rig.published.as_ref().context("published host")?.host;
-    let restarted = SpawnHost::new(Arc::clone(pool), LOCAL, stop.clone(), Duration::ZERO)?
+    let current = SpawnHost::new(Arc::clone(pool), LOCAL, stop.clone(), Duration::ZERO)?
         .with_launch_attention(Some(Arc::clone(attention)));
-    let concurrent = SpawnHost::new(Arc::clone(pool), LOCAL, stop.clone(), Duration::ZERO)?
-        .with_launch_attention(Some(Arc::clone(attention)));
-    tokio::join!(
-        restarted.test_recover_launches(),
-        concurrent.test_recover_launches()
-    );
+    rig.pane.execute(
+        "UPDATE agent_runs SET updated_at = now() - interval '2 minutes',
+             resume_metadata_json = resume_metadata_json || jsonb_build_object('spawn_host_generation', $2::text)
+         WHERE id = $1",
+        &[&identity.run_id, &current.test_generation().to_string()],
+    ).await;
+    current.test_recover_launches().await;
+    let row = pool.get().await?.query_one(
+        "SELECT status, resume_metadata_json ->> 'native_spawn_phase' FROM agent_runs WHERE id = $1",
+        &[&identity.run_id],
+    ).await?;
+    assert_eq!(row.get::<_, &str>(0), "running");
+    assert_eq!(row.get::<_, &str>(1), "prompt");
+    // The same daemon may resume recovery once the original owner exits settlement.
+    drop(prompt);
+    current.test_recover_launches().await;
 
     assert!(
         stop.0.lock().unwrap().is_empty(),
