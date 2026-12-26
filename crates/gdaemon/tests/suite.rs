@@ -493,6 +493,9 @@ mod obs_family;
 #[path = "obs_observations.rs"]
 mod obs_observations;
 
+#[path = "obs_feedback.rs"]
+mod obs_feedback;
+
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
 
