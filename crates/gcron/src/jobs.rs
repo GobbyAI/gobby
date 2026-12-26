@@ -8,6 +8,7 @@ use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
@@ -801,9 +802,18 @@ pub(crate) fn storage_error(error: impl Into<TransactionError>) -> DomainError {
         TransactionError::Pool(_) => {
             return DomainError::new(Class::Unavailable, "Cron storage is unavailable");
         }
+        TransactionError::DeadlinePassed => return crate::write::timed_out(),
+        TransactionError::IndeterminateCommit(_) | TransactionError::IndeterminateCommitTimeout => {
+            return crate::write::commit_unknown();
+        }
         TransactionError::Server(error) => error,
         other => return DomainError::internal(other),
     };
+    if error.code().is_some_and(|code| {
+        *code == SqlState::LOCK_NOT_AVAILABLE || *code == SqlState::QUERY_CANCELED
+    }) {
+        return crate::write::timed_out();
+    }
     match error.as_db_error().and_then(|error| error.constraint()) {
         Some("cron_jobs_name_key") => {
             DomainError::new(Class::Conflict, "Cron job name already exists")

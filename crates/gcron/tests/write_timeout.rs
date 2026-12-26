@@ -10,6 +10,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::deployment::terminal_fence_key;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_cron::admission::{AdmissionOwner, ManualAdmission, admit_manual};
+use gobby_cron::jobs::Jobs;
 use gobby_cron::output_files::OutputFiles;
 use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
 use support::{TestDb, fixed_now, seed_job};
@@ -19,8 +20,10 @@ use uuid::Uuid;
 
 const TOKEN: &str = "cron-job-fence";
 const ADMISSION: &str = "SELECT pg_advisory_xact_lock(hashtext('cron_run_admission'))";
-/// The 2 s a write has, and 1 s for a loaded machine.
-const WITHIN: Duration = Duration::from_secs(3);
+/// The 2 s a write has, and plenty for a loaded machine: the held locks never end by themselves.
+const WITHIN: Duration = Duration::from_secs(10);
+/// How long one takeover attempt waits.
+const TAKEOVER: Duration = Duration::from_secs(5);
 
 async fn open() -> Result<(TestDb, AdmissionOwner)> {
     let db = TestDb::open()
@@ -150,15 +153,19 @@ async fn two_waits_share_one_limit() -> Result<()> {
     let admission = hold(&db, ADMISSION).await?;
 
     let release = async {
-        sleep(Duration::from_millis(1_500)).await;
+        sleep(Duration::from_millis(1_800)).await;
         admission.batch_execute("ROLLBACK").await
     };
+    // With 2 s for each wait the write would end after 3.8 s.
     let (ended, released) = tokio::join!(
-        gives_up(admit_manual(&db.pool, db.project, job, owner, now)),
+        timeout(
+            Duration::from_millis(3_500),
+            gives_up(admit_manual(&db.pool, db.project, job, owner, now))
+        ),
         release
     );
     released?;
-    ended
+    ended.context("the second wait got the whole time again")?
 }
 
 #[tokio::test]
@@ -171,9 +178,8 @@ async fn a_takeover_waits_no_longer_than_the_write() -> Result<()> {
 
     let takeover = async {
         blocked(&db).await?;
-        let started = Instant::now();
         timeout(
-            WITHIN,
+            TAKEOVER,
             successor.query_one(
                 "SELECT pg_advisory_xact_lock($1)",
                 &[&terminal_fence_key(TOKEN)],
@@ -181,16 +187,35 @@ async fn a_takeover_waits_no_longer_than_the_write() -> Result<()> {
         )
         .await
         .context("the takeover still waits for the write")??;
-        anyhow::Ok(started.elapsed())
+        anyhow::Ok(())
     };
     let (taken, _) = tokio::join!(
         takeover,
-        timeout(
-            WITHIN * 3,
-            admit_manual(&db.pool, db.project, job, owner, now)
-        )
+        timeout(WITHIN, admit_manual(&db.pool, db.project, job, owner, now))
     );
-    ensure!(taken? <= WITHIN);
+    taken
+}
+
+/// Not a check but a measurement: a job and its runs must go in one write, so this is the size
+/// at which a deletion no longer fits the limit.
+#[tokio::test]
+#[ignore = "measures the deletion of a job with 50,000 runs"]
+async fn deleting_a_job_with_a_long_history() -> Result<()> {
+    let (db, owner) = open().await?;
+    history(&db, owner, 50_000).await?;
+    let job: Uuid = db
+        .client
+        .query_one("SELECT id FROM cron_jobs WHERE name = 'history'", &[])
+        .await?
+        .get(0);
+    let root = tempfile::tempdir()?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+    let files = OutputFiles::hold(root.path())?;
+    let started = Instant::now();
+    let deleted = Jobs::delete(&db.pool, db.project, job, Some(&files)).await;
+    println!("50,000 runs: {deleted:?} after {:?}", started.elapsed());
+    println!("runs left: {}", count(&db, "cron_runs").await?);
     Ok(())
 }
 

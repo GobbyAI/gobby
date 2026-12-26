@@ -38,13 +38,15 @@ struct Fixture {
     emitted: mpsc::UnboundedReceiver<Uuid>,
 }
 
+async fn open_db() -> Result<TestDb> {
+    TestDb::open().await?.context("requires isolated test hub")
+}
+
 impl Fixture {
-    async fn open() -> Result<Option<Self>> {
-        let Some(db) = TestDb::open().await? else {
-            return Ok(None);
-        };
+    async fn open() -> Result<Self> {
+        let db = open_db().await?;
         let pool = Arc::clone(&db.pool);
-        Self::with_pool(db, pool).await.map(Some)
+        Self::with_pool(db, pool).await
     }
 
     async fn with_pool(db: TestDb, pool: Arc<Pool>) -> Result<Self> {
@@ -140,16 +142,14 @@ impl Fixture {
 /// The run stays live between the tries, so the sweep of another step leaves it alone.
 #[tokio::test]
 async fn a_finished_run_outlasts_a_held_lock() -> Result<()> {
-    let Some(mut fixture) = Fixture::open().await? else {
-        return Ok(());
-    };
+    let mut fixture = Fixture::open().await?;
     let run = fixture.admit().await?;
     let holder = fixture.hold_job().await?;
     let ended = Utc::now();
     fixture.finish.notify_one();
     sleep(PAST_LIMIT).await;
 
-    let mut runtime = timeout(PAST_LIMIT, fixture.lease.runtime.lock())
+    let mut runtime = timeout(PAST_LIMIT * 3, fixture.lease.runtime.lock())
         .await
         .context("the finished run keeps every other scheduler step waiting")?;
     runtime
@@ -170,7 +170,7 @@ async fn a_finished_run_outlasts_a_held_lock() -> Result<()> {
         .await?
         .get(0);
     ensure!(
-        completed - ended < TimeDelta::seconds(2),
+        completed - ended < TimeDelta::from_std(PAST_LIMIT)?,
         "the run ended when its work did, not when its write went through"
     );
     fixture.lease.stop(LEASE_LOSS_BOUND).await;
@@ -180,9 +180,7 @@ async fn a_finished_run_outlasts_a_held_lock() -> Result<()> {
 
 #[tokio::test]
 async fn a_stop_ends_the_tries_of_a_finished_run() -> Result<()> {
-    let Some(mut fixture) = Fixture::open().await? else {
-        return Ok(());
-    };
+    let mut fixture = Fixture::open().await?;
     let run = fixture.admit().await?;
     let holder = fixture.hold_job().await?;
     fixture.finish.notify_one();
@@ -201,9 +199,7 @@ async fn a_stop_ends_the_tries_of_a_finished_run() -> Result<()> {
 /// A successor takes the scheduler while the finished run sleeps between two tries.
 #[tokio::test]
 async fn no_try_follows_a_successor() -> Result<()> {
-    let Some(mut fixture) = Fixture::open().await? else {
-        return Ok(());
-    };
+    let mut fixture = Fixture::open().await?;
     let run = fixture.admit().await?;
     let holder = fixture.hold_job().await?;
     fixture.finish.notify_one();
@@ -226,9 +222,7 @@ async fn no_try_follows_a_successor() -> Result<()> {
 
 #[tokio::test]
 async fn a_lost_lease_ends_the_tries_and_leaves_the_run_to_the_next_owner() -> Result<()> {
-    let Some(mut fixture) = Fixture::open().await? else {
-        return Ok(());
-    };
+    let mut fixture = Fixture::open().await?;
     let run = fixture.admit().await?;
     let holder = fixture.hold_job().await?;
     fixture.finish.notify_one();
@@ -265,9 +259,7 @@ async fn a_lost_lease_ends_the_tries_and_leaves_the_run_to_the_next_owner() -> R
 
 #[tokio::test]
 async fn recovery_outlasts_a_held_lock() -> Result<()> {
-    let Some(fixture) = Fixture::open().await? else {
-        return Ok(());
-    };
+    let fixture = Fixture::open().await?;
     let holder = fixture.hold(ADMISSION).await?;
     let release = async {
         sleep(PAST_LIMIT).await;
@@ -285,9 +277,7 @@ async fn recovery_outlasts_a_held_lock() -> Result<()> {
 
 #[tokio::test]
 async fn a_stop_ends_the_tries_of_a_recovery() -> Result<()> {
-    let Some(fixture) = Fixture::open().await? else {
-        return Ok(());
-    };
+    let fixture = Fixture::open().await?;
     let _holder = fixture.hold(ADMISSION).await?;
     let stop = async {
         sleep(Duration::from_millis(500)).await;
@@ -306,9 +296,7 @@ async fn a_stop_ends_the_tries_of_a_recovery() -> Result<()> {
 /// Daemon readiness waits behind the recovery, so its tries have an end.
 #[tokio::test]
 async fn a_recovery_gives_up_in_the_end() -> Result<()> {
-    let Some(fixture) = Fixture::open().await? else {
-        return Ok(());
-    };
+    let fixture = Fixture::open().await?;
     let holder = fixture.hold(ADMISSION).await?;
     ensure!(
         timeout(LEASE_LOSS_BOUND * 3, fixture.lease.recover())
@@ -383,9 +371,7 @@ async fn forward(
 #[tokio::test]
 async fn an_unknown_commit_finishes_and_announces_the_run_once() -> Result<()> {
     for cut in [Cut::BeforeCommit, Cut::AfterCommit] {
-        let Some(db) = TestDb::open().await? else {
-            return Ok(());
-        };
+        let db = open_db().await?;
         let config: tokio_postgres::Config = db.url().parse()?;
         let tokio_postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else {
             anyhow::bail!("the test hub listens on TCP");

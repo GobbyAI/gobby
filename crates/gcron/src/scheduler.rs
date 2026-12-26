@@ -15,10 +15,12 @@ use uuid::Uuid;
 
 use crate::admission::{AdmissionOwner, ManualAdmission, admit_manual, claim_scheduled};
 use crate::executor::{ActionResult, ShellResult};
-use crate::jobs::{Jobs, storage_error};
+use crate::jobs::{Jobs, REMOVED_NAMES, storage_error};
 use crate::model::{CronJob, CronRun};
 use crate::output_files::OutputFiles;
 use crate::runs::Runs;
+use crate::write::WRITE_TIMEOUT;
+pub use crate::write::{is_commit_unknown, is_write_timeout};
 
 pub const RECONCILIATION_PENDING: &str = "cron_reconciliation_pending";
 
@@ -69,7 +71,7 @@ pub struct HeldRun {
     pub candidates: Vec<Uuid>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum RunOutcome {
     Completed,
     Failed(String),
@@ -90,6 +92,16 @@ pub struct StopSignal(watch::Sender<bool>);
 impl StopSignal {
     pub fn request(&self) {
         self.0.send_replace(true);
+    }
+
+    pub fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Ends once the stop is requested.
+    pub async fn requested(&self) {
+        // `self` holds a sender, so the channel cannot close first.
+        let _ = self.0.subscribe().wait_for(|stopping| *stopping).await;
     }
 }
 
@@ -187,9 +199,19 @@ impl Scheduler {
             ))
             .await?;
         if let Some(files) = &self.output_files {
-            self.authority(db)?
+            let retried = self
+                .authority(db)?
                 .scope(maintenance::retry_orphans(db, files, &mut self.orphan_scan))
-                .await?;
+                .await;
+            match retried {
+                // The report is stored already and a second pass would lose it; each cleanup
+                // retries the orphans.
+                Err(error) if is_write_timeout(&error) => tracing::warn!(
+                    code = WRITE_TIMEOUT,
+                    "orphaned cron output was not checked in time; the next cleanup tries again"
+                ),
+                retried => retried?,
+            }
         }
         self.recovered = Some(report.clone());
         Ok(report)
@@ -207,7 +229,19 @@ impl Scheduler {
         }
         self.authority(db)?
             .scope(async {
-                Jobs::delete_removed_automation_jobs(db, self.output_files.as_ref()).await?;
+                let removed =
+                    Jobs::delete_removed_automation_jobs(db, self.output_files.as_ref()).await;
+                let removal_waits = match removed {
+                    Ok(_) => false,
+                    Err(error) if is_write_timeout(&error) => {
+                        tracing::warn!(
+                            code = WRITE_TIMEOUT,
+                            "removed cron jobs could not be deleted in time; a later tick tries again"
+                        );
+                        true
+                    }
+                    Err(error) => return Err(error),
+                };
                 self.sweep(db, config, now).await?;
                 maintenance::reap_finished_parents(db, self.machine_id, now, &self.lease.stop)
                     .await?;
@@ -220,7 +254,7 @@ impl Scheduler {
                 }
                 let due = client
                     .query(
-                        "SELECT id, project_id, next_run_at FROM cron_jobs
+                        "SELECT id, name, project_id, next_run_at FROM cron_jobs
              WHERE enabled AND next_run_at <= $1 ORDER BY next_run_at, id",
                         &[&now],
                     )
@@ -232,6 +266,13 @@ impl Scheduler {
                 for row in due {
                     if *self.lease.stop.borrow() {
                         break;
+                    }
+                    // Its row may still be locked, and each claim would wait for it again.
+                    if removal_waits
+                        && REMOVED_NAMES
+                            .contains(&row.try_get::<_, &str>("name").map_err(storage_error)?)
+                    {
+                        continue;
                     }
                     let job_id = row.try_get("id").map_err(storage_error)?;
                     let project_id = row.try_get("project_id").map_err(storage_error)?;
@@ -292,9 +333,12 @@ impl Scheduler {
                     self.output_files.as_ref(),
                     retention_days,
                     now,
+                    &self.lease.stop,
                 ))
                 .await?;
-            if let Some(files) = &self.output_files {
+            if let Some(files) = &self.output_files
+                && !*self.lease.stop.borrow()
+            {
                 self.authority(db)?
                     .scope(maintenance::retry_orphans(db, files, &mut self.orphan_scan))
                     .await?;
@@ -321,6 +365,20 @@ impl Scheduler {
                 now,
             ))
             .await
+    }
+
+    /// Whether an earlier [`Self::finish`] with the same `outcome` and `now` was stored, for a
+    /// caller that never saw its COMMIT confirmed. `now` must hold whole microseconds, as the
+    /// stored time does.
+    pub async fn finished(
+        &mut self,
+        db: &Pool,
+        run_id: Uuid,
+        outcome: &RunOutcome,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        self.require_reconciled()?;
+        maintenance::holds_outcome(db, self.machine_id, self.owner_id, run_id, outcome, now).await
     }
 
     // A scheduler that reconciled under an earlier epoch cannot adopt a

@@ -3,7 +3,7 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
-use crate::output_files::{OutputFiles, collect_receipts, remove_receipts};
+use crate::output_files::{OutputFiles, remove_outputs};
 use crate::write::write;
 
 use super::storage_error;
@@ -30,23 +30,21 @@ pub(super) async fn delete_locked_jobs(
     files: Option<&OutputFiles>,
     select: impl AsyncFnOnce(&Transaction<'_>) -> Result<Vec<Uuid>, DomainError>,
 ) -> Result<u64, DomainError> {
-    let (deleted, receipts) = write(db, async |tx| {
+    let (deleted, runs) = write(db, async |tx| {
         let ids = select(tx).await?;
         if ids.is_empty() {
             return Ok((0, Vec::new()));
         }
-        let receipts = if let Some(files) = files {
-            let runs = tx
-                .query(
-                    "SELECT id FROM cron_runs WHERE cron_job_id = ANY($1::uuid[])",
-                    &[&ids],
-                )
-                .await
-                .map_err(storage_error)?
-                .into_iter()
-                .map(|row| row.try_get(0).map_err(storage_error))
-                .collect::<Result<Vec<Uuid>, _>>()?;
-            collect_receipts(files, runs).await?
+        let runs = if files.is_some() {
+            tx.query(
+                "SELECT id FROM cron_runs WHERE cron_job_id = ANY($1::uuid[])",
+                &[&ids],
+            )
+            .await
+            .map_err(storage_error)?
+            .into_iter()
+            .map(|row| row.try_get(0).map_err(storage_error))
+            .collect::<Result<Vec<Uuid>, _>>()?
         } else {
             Vec::new()
         };
@@ -54,11 +52,11 @@ pub(super) async fn delete_locked_jobs(
             .execute("DELETE FROM cron_jobs WHERE id = ANY($1::uuid[])", &[&ids])
             .await
             .map_err(storage_error)?;
-        Ok((deleted, receipts))
+        Ok((deleted, runs))
     })
     .await?;
     if let Some(files) = files {
-        remove_receipts(files, receipts).await;
+        remove_outputs(files, runs).await;
     }
     Ok(deleted)
 }
