@@ -1,6 +1,8 @@
 use std::fs;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use gobby_core::family::websocket::WsClaimPort;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -15,6 +17,7 @@ use crate::ws_decisions::{ChatDecision, DecisionOutcome, ToolDecision};
 mod hook_gate;
 
 async fn start_grok(rig: &Rig) -> Callbacks {
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
     let message = "chat_message";
     let frame = json!({
         "type": message, "conversation_id": ID, "request_id": TURN,
@@ -56,8 +59,7 @@ async fn approval_exchange(interaction: Interaction) -> Vec<Value> {
         rig.runtime = rig.runtime.with_lifecycle(hook_gate::replacing_port());
     }
     let callbacks = start_grok(&rig).await;
-    let hooks = callbacks.hooks(TURN).expect("active Grok hooks");
-    let callback = permission_callback(hooks, Some(callbacks), TURN.into());
+    let callback = permission_callback(callbacks, TURN.into());
     let changed_project =
         Scratch(std::env::temp_dir().join(format!("acp-policy-{}", Uuid::new_v4())));
     let decision = async {

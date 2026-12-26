@@ -92,14 +92,13 @@ async fn exchange(hook: Hook, offer_once: bool) -> (Value, Vec<LifecycleEvent>) 
     let mut rig = Rig::new();
     rig.runtime = rig.runtime.with_lifecycle(port.clone());
     let callbacks = start_grok(&rig).await;
-    let hooks = callbacks.hooks(TURN).expect("active Grok hooks");
     rig.hosts
         .session(&target())
         .expect("live fixture host")
         .state()
         .approved
         .push("tool:Read".into());
-    let callback = permission_callback(hooks, Some(callbacks), TURN.into());
+    let callback = permission_callback(callbacks, TURN.into());
     let timeout = if matches!(hook, Hook::Ask | Hook::Timeout) {
         Duration::from_secs(1)
     } else {

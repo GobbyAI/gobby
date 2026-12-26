@@ -6,18 +6,13 @@ use gobby_core::acp::{PreToolCallback, PreToolDecision, normalize_acp_tool_name}
 use gobby_sessions::approval_policy::approval_key_for_tool;
 
 use super::state::Callbacks;
-use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolRefusal, TurnHooks};
+use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolRefusal};
 
 pub(super) struct Host;
 impl super::ProviderHost for Host {}
 
-pub(super) fn permission_callback(
-    hooks: TurnHooks,
-    callbacks: Option<Callbacks>,
-    turn: String,
-) -> PreToolCallback {
+pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreToolCallback {
     Arc::new(move |request| {
-        let hooks = hooks.clone();
         let callbacks = callbacks.clone();
         let turn = turn.clone();
         Box::pin(async move {
@@ -33,12 +28,12 @@ pub(super) fn permission_callback(
             };
             if scope.provider_session_id != scope.prompt_session_id
                 || scope.prompt_session_id.is_empty()
-                || callbacks
-                    .as_ref()
-                    .is_some_and(|port| port.hooks(&turn).is_err())
             {
                 return Ok(deny);
             }
+            let Ok(hooks) = callbacks.hooks(&turn) else {
+                return Ok(deny);
+            };
             let name = normalize_acp_tool_name(&request.tool_name);
             let answer = hooks
                 .before_tool(ToolCall {
@@ -50,9 +45,6 @@ pub(super) fn permission_callback(
             match answer.gate {
                 ToolGate::Allow(input) => Ok(Some(permission_reply(input))),
                 ToolGate::Ask(ask) => {
-                    let Some(callbacks) = callbacks else {
-                        return Ok(deny);
-                    };
                     let key = approval_key_for_tool(name, original);
                     if ask.input() != &request.tool_input
                         || callbacks
@@ -85,7 +77,10 @@ pub(super) fn permission_callback(
 
 pub(super) fn permission_reply(input: ToolInput) -> PreToolDecision {
     match input {
-        ToolInput::Unchanged(_) | ToolInput::Replaced(_) => PreToolDecision::Deny { reason: None },
+        ToolInput::Unchanged(_) => PreToolDecision::Allow {
+            private_payload: None,
+        },
+        ToolInput::Replaced(_) => PreToolDecision::Deny { reason: None },
     }
 }
 
