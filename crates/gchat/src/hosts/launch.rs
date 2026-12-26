@@ -12,6 +12,10 @@ use crate::ws_turn::TurnIdentity;
 mod agy_digest;
 pub use agy_digest::{hook_environment_hash, hook_registration_hash, sandbox_policy_hash};
 
+#[cfg(test)]
+#[path = "launch/agy_probe.rs"]
+mod agy_probe;
+
 pub struct ProviderLaunch {
     pub cwd: PathBuf,
     pub workspace_generation: u64,

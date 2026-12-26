@@ -1,0 +1,335 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+use super::super::{
+    PreparedAgyProbe, ProbeError, SandboxSnapshot, TurnIdentity, issue_agy_hook_proof,
+};
+use super::{json, listing};
+use crate::hosts::launch::{
+    AgyExecutableIdentity, AgyLaunchBinding, SandboxPolicy, hook_environment_hash,
+    hook_registration_hash, sandbox_policy_hash,
+};
+
+const EXECUTABLE: &str = r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+  /bin/cat version
+  if [ -f replace-at-version ]; then
+    exec /bin/sh -c '/bin/cp replacement agy && /usr/bin/touch -r stamp agy'
+  fi
+  exit
+fi
+printf 'p\n' >> probes
+test "$#" -eq 4 && test "$1" = -p && test "$2" = /hooks &&
+test "$3" = --output-format && test "$4" = json || exit 2
+./ghook startup
+trap './ghook exit' EXIT
+test "$GOBBY_HOOKS_DISABLED" = 1 || exit 3
+test "$HOME" = "$PWD" && test "$GOBBY_PROJECT_ID" = fixture-project || exit 4
+printf '%s\n' "$GOBBY_AGY_LAUNCH_NONCE" > probe-nonce
+if [ -f slow ]; then /bin/sleep 5; fi
+/bin/cat listing.json
+if [ -f replace-at-probe ]; then
+  exec /bin/sh -c '/bin/cp replacement agy && /usr/bin/touch -r stamp agy'
+fi
+"#;
+
+const WRAPPER: &str = r#"#!/bin/sh
+printf '%s\n' child >> children
+test "$1" = --settings && test "$2" = "$PWD/srt.json" && test -f "$2" &&
+test "$3" = --violations && test "$5" = -- || exit 2
+shift 5
+exec "$@"
+"#;
+
+struct Fixture {
+    _directory: TempDir,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = TempDir::new().expect("fake launch directory");
+        let root = directory.path().canonicalize().expect("canonical fixture");
+        script(&root.join("agy"), EXECUTABLE);
+        fs::File::open(root.join("agy"))
+            .expect("fixture executable")
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .expect("fixture executable timestamp");
+        script(&root.join("srt"), WRAPPER);
+        script(
+            &root.join("ghook"),
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> hook-attempts\n\
+             test \"$GOBBY_HOOKS_DISABLED\" = 1 || printf '%s\\n' \"$1\" >> hook-ingress\n",
+        );
+        fs::write(root.join("version"), "1.1.21\n").expect("fixture version");
+        let config = json!({"filesystem": {"denyWrite": [root.join("srt.json")]}});
+        fs::write(root.join("srt.json"), config.to_string()).expect("fixture sandbox");
+        let managed = format!(
+            "{} --cli agy --type PreToolUse",
+            root.join("ghook").display()
+        );
+        let registration = json!({"gobby": {"PreToolUse": [{
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": managed, "timeout": 45}],
+        }]}});
+        fs::write(root.join("hooks.json"), registration.to_string()).expect("fixture registration");
+        let mut output = listing();
+        output["command"]["data"]["hooks"][0]["source"] = json!(root.join("hooks.json"));
+        output["command"]["data"]["hooks"][0]["actions"][0]["command"] = json!(managed);
+        fs::write(root.join("listing.json"), output.to_string()).expect("fixture listing");
+        Self {
+            _directory: directory,
+            root,
+        }
+    }
+
+    fn prepared(&self) -> PreparedAgyProbe {
+        let executable = self.root.join("agy");
+        let srt_config = self.root.join("srt.json");
+        let chat_environment = [
+            (
+                "GOBBY_AGY_LAUNCH_NONCE".into(),
+                "f99899b5-f5d4-462a-93b4-4ed94ba8c648".into(),
+            ),
+            ("GOBBY_PROJECT_ID".into(), "fixture-project".into()),
+            ("HOME".into(), self.root.as_os_str().into()),
+        ]
+        .into();
+        PreparedAgyProbe {
+            executable_hash: hash(&executable),
+            sandbox_argv: vec![
+                self.root.join("srt").into_os_string(),
+                "--settings".into(),
+                srt_config.as_os_str().into(),
+                "--violations".into(),
+                self.root.join("violations").into_os_string(),
+                "--".into(),
+                executable.as_os_str().into(),
+            ],
+            executable,
+            cwd: self.root.clone(),
+            target: TurnIdentity {
+                session_id: "fixture-session".into(),
+                project_id: "fixture-project".into(),
+                conversation_id: "fixture-conversation".into(),
+            },
+            chat_environment,
+            slash_commands_enabled: true,
+            hook_registration: self.root.join("hooks.json"),
+            installed_ghook: self.root.join("ghook"),
+            srt_config_hash: hash(&srt_config),
+            srt_config,
+            sandbox: SandboxSnapshot {
+                policy_hash: "fixture".into(),
+                policy: SandboxPolicy::Enabled(json!({"write": false})),
+            },
+            timeout: Duration::from_secs(2),
+        }
+    }
+
+    fn probe_count(&self) -> usize {
+        fs::read_to_string(self.root.join("probes"))
+            .map(|output| output.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn replace_when(&self, marker: &str) {
+        let modified = fs::metadata(self.root.join("agy"))
+            .expect("fixture metadata")
+            .modified()
+            .expect("fixture timestamp");
+        let stamp = fs::File::create(self.root.join("stamp")).expect("fixture timestamp file");
+        stamp.set_modified(modified).expect("preserve timestamp");
+        script(
+            &self.root.join("replacement"),
+            &EXECUTABLE.replace("exit 2", "exit 4"),
+        );
+        fs::write(self.root.join(marker), "").expect("fixture replacement marker");
+    }
+}
+
+fn script(path: &Path, contents: &str) {
+    fs::write(path, contents).expect("fixture executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("fixture permissions");
+}
+
+fn hash(path: &Path) -> [u8; 32] {
+    Sha256::digest(fs::read(path).expect("fixture bytes")).into()
+}
+
+fn binding(prepared: &PreparedAgyProbe) -> AgyLaunchBinding {
+    let metadata = fs::metadata(&prepared.executable).expect("fixture executable identity");
+    AgyLaunchBinding {
+        provider: "agy".into(),
+        target: prepared.target.clone(),
+        executable: prepared.executable.clone(),
+        executable_identity: AgyExecutableIdentity {
+            volume: metadata.dev(),
+            file: metadata.ino(),
+            size: metadata.len(),
+            modified: metadata.modified().expect("fixture timestamp"),
+        },
+        cwd: prepared.cwd.clone(),
+        hook_registration: hook_registration_hash(
+            &fs::read(&prepared.hook_registration).expect("fixture registration bytes"),
+        ),
+        hook_environment: hook_environment_hash(&prepared.chat_environment),
+        sandbox_policy: sandbox_policy_hash(&prepared.sandbox),
+    }
+}
+
+#[tokio::test]
+async fn agy_probe_issues_once_for_the_prepared_profile() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepared();
+    let expected = binding(&prepared);
+    let proof = issue_agy_hook_proof(prepared).await.expect("launch proof");
+    assert!(proof.matches(&expected));
+    assert_eq!(fixture.probe_count(), 1);
+    let nonce = fs::read_to_string(fixture.root.join("probe-nonce")).expect("fake probe nonce");
+    assert_eq!(nonce.trim(), "f99899b5-f5d4-462a-93b4-4ed94ba8c648");
+}
+
+#[tokio::test]
+async fn agy_probe_suppresses_fake_startup_and_exit_hooks_only_in_the_child() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepared();
+    assert!(
+        !prepared
+            .chat_environment
+            .contains_key(OsStr::new("GOBBY_HOOKS_DISABLED"))
+    );
+    assert!(issue_agy_hook_proof(prepared).await.is_ok());
+    let attempts = fs::read_to_string(fixture.root.join("hook-attempts")).expect("hook attempts");
+    assert_eq!(attempts.lines().collect::<Vec<_>>(), ["startup", "exit"]);
+    assert!(!fixture.root.join("hook-ingress").exists());
+}
+
+#[tokio::test]
+async fn agy_probe_preflight_refusals_run_zero_probes() {
+    let fixture = Fixture::new();
+    let mut disabled = fixture.prepared();
+    disabled.slash_commands_enabled = false;
+    assert_eq!(
+        issue_agy_hook_proof(disabled).await.err(),
+        Some(ProbeError::SlashCommandsDisabled)
+    );
+    for value in ["1", "0", ""] {
+        let mut disabled = fixture.prepared();
+        disabled
+            .chat_environment
+            .insert("GOBBY_HOOKS_DISABLED".into(), value.into());
+        assert_eq!(
+            issue_agy_hook_proof(disabled).await.err(),
+            Some(ProbeError::DisabledHookEnvironment)
+        );
+    }
+    let mut missing = fixture.prepared();
+    missing.hook_registration = fixture.root.join("missing.json");
+    assert_eq!(
+        issue_agy_hook_proof(missing).await.err(),
+        Some(ProbeError::MissingRegistration)
+    );
+    let mut wrong_config = fixture.prepared();
+    wrong_config.srt_config_hash = [0; 32];
+    assert_eq!(
+        issue_agy_hook_proof(wrong_config).await.err(),
+        Some(ProbeError::UnpinnedSandbox)
+    );
+    assert_eq!(fixture.probe_count(), 0);
+    assert!(!fixture.root.join("children").exists());
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_to_send_hooks_to_an_unproven_version() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("version"), "1.1.22\n").expect("fixture version");
+    assert_eq!(
+        issue_agy_hook_proof(fixture.prepared()).await.err(),
+        Some(ProbeError::UnsupportedVersion)
+    );
+    assert_eq!(fixture.probe_count(), 0);
+}
+
+#[tokio::test]
+async fn agy_probe_times_out_without_issuing_proof() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("slow"), "").expect("fixture timeout");
+    assert_eq!(
+        issue_agy_hook_proof(fixture.prepared()).await.err(),
+        Some(ProbeError::TimedOut)
+    );
+    assert_eq!(fixture.probe_count(), 1);
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_malformed_child_output() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("listing.json"), b"{").expect("malformed fixture output");
+    assert_eq!(
+        issue_agy_hook_proof(fixture.prepared()).await.err(),
+        Some(ProbeError::InvalidListing)
+    );
+    assert_eq!(fixture.probe_count(), 1);
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_changed_executable_bytes_before_probing() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepared();
+    script(
+        &prepared.executable,
+        &EXECUTABLE.replace("exit 2", "exit 4"),
+    );
+    assert_eq!(
+        issue_agy_hook_proof(prepared).await.err(),
+        Some(ProbeError::ExecutableChanged)
+    );
+    assert_eq!(fixture.probe_count(), 0);
+}
+
+#[tokio::test]
+async fn agy_probe_rechecks_executable_content_on_both_sides_of_the_probe() {
+    for (marker, expected_probes) in [("replace-at-version", 0), ("replace-at-probe", 1)] {
+        let fixture = Fixture::new();
+        let prepared = fixture.prepared();
+        let metadata = fs::metadata(&prepared.executable).expect("original identity");
+        fixture.replace_when(marker);
+        assert_eq!(
+            issue_agy_hook_proof(prepared).await.err(),
+            Some(ProbeError::ExecutableChanged),
+            "{marker}"
+        );
+        assert_eq!(fixture.probe_count(), expected_probes, "{marker}");
+        let after = fs::metadata(fixture.root.join("agy")).expect("final identity");
+        assert_eq!(after.len(), metadata.len());
+        assert_eq!(after.ino(), metadata.ino());
+        assert_eq!(
+            after.modified().expect("final timestamp"),
+            metadata.modified().expect("original timestamp")
+        );
+    }
+}
+
+#[tokio::test]
+async fn agy_proof_rejects_another_launch_of_the_same_session() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepared();
+    let mut next_binding = binding(&prepared);
+    let mut next_environment = prepared.chat_environment.clone();
+    next_environment.insert(
+        "GOBBY_AGY_LAUNCH_NONCE".into(),
+        "f7ac9ad7-edd8-4dd0-9f7f-986584539509".into(),
+    );
+    next_binding.hook_environment = hook_environment_hash(&next_environment);
+    let proof = issue_agy_hook_proof(prepared)
+        .await
+        .expect("first launch proof");
+    assert!(!proof.matches(&next_binding));
+}
