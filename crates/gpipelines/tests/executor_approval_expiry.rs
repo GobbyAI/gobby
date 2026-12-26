@@ -10,7 +10,7 @@
 mod executor_support;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gobby_core::domain_error::DomainError;
 use gobby_pipelines::executions::{ExecutionStatus, StepExecution, StepStatus, StepUpdate};
@@ -361,33 +361,38 @@ fn approval_deadline_is_checked_after_waiting_for_the_step_lock() {
     ));
     let store = fx.store();
     let decision = fx.spawn(async move { approve_step(&store, TOKEN, None).await });
-    fx.run(async {
-        tokio::time::timeout(Duration::from_secs(8), async {
-            let mut observe = tokio::time::interval(Duration::from_millis(25));
-            let mut blocked_before_deadline = false;
-            loop {
-                observe.tick().await;
-                let state = fx.query_one(
-                    "SELECT EXISTS (
-                         SELECT 1 FROM pg_locks
-                         WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
-                     ), started_at + approval_timeout_seconds * INTERVAL '1 second' <= clock_timestamp()
-                     FROM step_executions WHERE id = $1",
-                    &[&step],
-                );
-                let blocked: bool = state.get(0);
-                let expired: bool = state.get(1);
-                assert!(!decision.is_finished(), "decision completed while the step was locked");
-                blocked_before_deadline |= blocked && !expired;
-                if expired {
-                    assert!(blocked_before_deadline && blocked, "observe the live decision wait past the deadline");
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("observe the lock and deadline on the fixture database");
-    });
+    let limit = Instant::now() + Duration::from_secs(8);
+    let mut observe = fx.run(async { tokio::time::interval(Duration::from_millis(25)) });
+    let mut blocked_before_deadline = false;
+    loop {
+        assert!(
+            Instant::now() < limit,
+            "observe the lock and database deadline"
+        );
+        fx.run(observe.tick());
+        let state = fx.query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+             ), started_at + approval_timeout_seconds * INTERVAL '1 second' <= clock_timestamp()
+             FROM step_executions WHERE id = $1",
+            &[&step],
+        );
+        let blocked: bool = state.get(0);
+        let expired: bool = state.get(1);
+        assert!(
+            !decision.is_finished(),
+            "decision completed while the step was locked"
+        );
+        blocked_before_deadline |= blocked && !expired;
+        if expired {
+            assert!(
+                blocked_before_deadline && blocked,
+                "observe the live decision wait past the deadline"
+            );
+            break;
+        }
+    }
     fx.sql("COMMIT");
     let approved = fx.run(decision).expect("approval command finished");
     assert_eq!(outcome_without(&approved, TOKEN), TOKEN_REFUSED);
