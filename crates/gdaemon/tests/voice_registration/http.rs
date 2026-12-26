@@ -170,6 +170,49 @@ async fn scoped_status_reports_full_audio_capabilities() {
 }
 
 #[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn voice_status_reports_unsafe_whisper_cache_permissions() {
+    use std::fs::{self, DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let cache = home.join("models/whisper");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&cache)
+        .unwrap();
+    fs::set_permissions(&cache, Permissions::from_mode(0o755)).unwrap();
+
+    let engine = gobby_voice::stt::daemon_whisper_engine(&home, &[]).unwrap();
+    let config = active_config(json!({"voice.enabled": true, "voice.stt_enabled": true}));
+    let mut services = Extensions::new();
+    services.insert(Arc::<dyn SttEngine>::from(engine));
+    let mut fixture = voice_http_fixture_with_services(None, config, services, |state| state).await;
+    let grant = status_grant(AiCapability::Daemon {});
+    let reply = fixture
+        .send(
+            Request::get(STATUS_PATH),
+            Body::empty(),
+            Some(&fixture.key),
+            Some(&grant),
+        )
+        .await;
+
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        status_json(reply).await["stt_reason"],
+        "Whisper cache folder permissions are unsafe. Restrict access to the daemon user."
+    );
+    assert_eq!(
+        fs::metadata(cache).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fixture.requests.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
 async fn transcribe_missing_file_matches_fastapi() {
     let mut fixture = voice_http_fixture(
         Some(bound_status()),
@@ -321,6 +364,17 @@ async fn native_http_transcribes_with_the_context_engine() {
     assert_eq!(result["text"], "Fixture transcript.");
     assert_eq!(result["provider"], "whisper");
     assert_eq!(result["model"], "base");
+
+    let epoch = active_config(json!({"voice.enabled": true, "voice.stt_enabled": true}));
+    let fixture = voice_http_fixture(None, epoch, |state| state).await;
+    let unavailable = submit_audio(
+        &fixture,
+        &grant,
+        Some(b"fixture audio"),
+        &[("provider", "whisper")],
+    )
+    .await;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

@@ -269,10 +269,20 @@ async fn dropping_the_engine_cleans_up_a_stalled_download() -> io::Result<()> {
     assert_eq!(server.requests.load(Ordering::Relaxed), 1);
     assert_eq!(fs::read_dir(&cache)?.count(), 1);
     drop(engine);
-    let cancelled = timeout_at(fixture_deadline(), drop_observed)
+    let cleanup_deadline = fixture_deadline();
+    let cancelled = timeout_at(cleanup_deadline, drop_observed)
         .await
         .expect("engine shutdown drops the model body");
     assert!(cancelled.is_err());
+    timeout_at(cleanup_deadline, async {
+        let mut observations = tokio::time::interval(Duration::from_millis(10));
+        while fs::read_dir(&cache)?.next().is_some() {
+            observations.tick().await;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await
+    .expect("engine shutdown removes the staged model")?;
     assert_eq!(fs::read_dir(cache)?.count(), 0);
     Ok(())
 }
@@ -403,23 +413,6 @@ impl ModelServer {
 impl Drop for ModelServer {
     fn drop(&mut self) {
         self.server.abort();
-    }
-}
-
-// Tests-first shim: exercise the current cache-only behavior at the future fetch seam.
-impl<T: Send + Sync + 'static> LazyWhisper<T> {
-    async fn initialize_with_fetch<M, V>(
-        &self,
-        deadline: Instant,
-        _fetch_model: impl Future<Output = io::Result<M>> + Send + 'static,
-        _fetch_vad: impl Future<Output = io::Result<V>> + Send + 'static,
-        load: impl FnOnce(File, File, WhisperLoadControl) -> io::Result<T> + Send + 'static,
-    ) -> io::Result<Arc<T>>
-    where
-        M: Stream<Item = io::Result<Bytes>> + Send + 'static,
-        V: Stream<Item = io::Result<Bytes>> + Send + 'static,
-    {
-        self.initialize(deadline, load).await
     }
 }
 
@@ -604,9 +597,8 @@ fn verified_cache() -> io::Result<(TempDir, PathBuf)> {
     Ok((root, cache))
 }
 
-// The existing opener is the tests-first baseline for cache creation.
 fn open_daemon_cache(path: &Path) -> io::Result<()> {
-    crate::stt::artifact::hold_artifact_cache(path).map(|_| ())
+    super::hold_or_create_cache(path).map(|_| ())
 }
 
 #[test]
@@ -664,5 +656,51 @@ fn cache_creation_refuses_a_shared_writable_models_parent() -> io::Result<()> {
         io::ErrorKind::PermissionDenied
     );
     assert_eq!(fs::read_dir(models)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn cache_creation_refuses_symlinks_in_both_cache_components() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    for linked_component in ["models", "models/whisper"] {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        DirBuilder::new().mode(0o700).create(&home)?;
+        DirBuilder::new().mode(0o700).create(&outside)?;
+        let link = home.join(linked_component);
+        if linked_component == "models/whisper" {
+            DirBuilder::new().mode(0o700).create(home.join("models"))?;
+        }
+        symlink(&outside, &link)?;
+
+        assert!(open_daemon_cache(&home.join("models/whisper")).is_err());
+        assert_eq!(fs::read_link(link)?, outside);
+        assert_eq!(fs::read_dir(outside)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn cache_creation_refuses_an_existing_nonprivate_leaf() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let models = home.join("models");
+    let cache = models.join("whisper");
+    DirBuilder::new().mode(0o700).create(&home)?;
+    DirBuilder::new().mode(0o700).create(&models)?;
+    fs::create_dir(&cache)?;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755))?;
+
+    assert_eq!(
+        open_daemon_cache(&cache)
+            .expect_err("nonprivate cache must be refused")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs::metadata(cache)?.permissions().mode() & 0o777, 0o755);
     Ok(())
 }

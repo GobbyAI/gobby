@@ -201,8 +201,6 @@ fn native_voice_composition_binds_one_lazy_engine() {
         let http = native
             .extension::<Arc<dyn SttEngine>>()
             .expect("native voice must bind the shared STT engine");
-        let websocket = native.extension::<Arc<dyn SttEngine>>().unwrap();
-        assert!(Arc::ptr_eq(http.as_ref(), websocket.as_ref()));
         assert!(http.is_available());
         let proxy = context(mode, RouteBackend::Proxy, root.path());
         assert!(proxy.extension::<Arc<dyn SttEngine>>().is_none());

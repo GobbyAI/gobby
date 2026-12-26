@@ -338,21 +338,42 @@ async fn registered_voice_audio_uses_the_context_engine() {
     let engine = Arc::new(RecordingStt::default());
     let mut services = extensions(Some(&host), Some(&speech));
     services.insert(engine.clone() as Arc<dyn SttEngine>);
-    let voice = ports(&context(services));
+    let context = context(services);
+    let voice = ports(&context);
     let socket = Arc::new(Socket::default());
-    voice
-        .claims
-        .expect("Voice registers its claim port")
+    let claims = voice.claims.expect("Voice registers its claim port");
+    let frame = json!({
+        "conversation_id": "conversation",
+        "audio_data": "YQ==",
+        "mime_type": "audio/ogg",
+        "request_id": "fixture-request"
+    });
+    claims
         .handle(
             &connection(browser(), &socket),
             "voice_audio",
-            json!({
-                "conversation_id": "conversation",
-                "audio_data": "YQ==",
-                "mime_type": "audio/ogg",
-                "request_id": "fixture-request"
-            }),
+            frame.clone(),
         )
+        .await
+        .unwrap();
+    assert!(engine.0.lock().unwrap().is_empty());
+    assert_eq!(socket.0.lock().unwrap().remove(0)["status"], "error");
+
+    context
+        .config_publisher()
+        .reload(|| async {
+            Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(Map::from_iter([
+                    ("voice.enabled".into(), Value::Bool(true)),
+                    ("voice.stt_enabled".into(), Value::Bool(true)),
+                ])),
+            })
+        })
+        .await
+        .unwrap();
+    claims
+        .handle(&connection(browser(), &socket), "voice_audio", frame)
         .await
         .unwrap();
 
