@@ -344,6 +344,92 @@ async fn agy_probe_refuses_changed_executable_bytes_before_probing() {
 }
 
 #[tokio::test]
+async fn agy_probe_refuses_writable_gate_files() {
+    for file in ["hooks.json", "ghook", "srt.json"] {
+        let fixture = Fixture::new();
+        let mut prepared = fixture.prepared();
+        let protected = [
+            prepared.hook_registration.clone(),
+            prepared.installed_ghook.clone(),
+            prepared.srt_config.clone(),
+        ];
+        let deny: Vec<_> = protected
+            .iter()
+            .filter(|path| path.file_name() != Some(OsStr::new(file)))
+            .collect();
+        let config = json!({"filesystem": {"allowWrite": [&fixture.root], "denyWrite": deny}});
+        fs::write(&prepared.srt_config, config.to_string()).expect("fixture sandbox");
+        prepared.srt_config_hash = hash(&prepared.srt_config);
+        assert_eq!(
+            issue_agy_hook_proof(prepared).await.err(),
+            Some(ProbeError::UnpinnedSandbox),
+            "writable {file}"
+        );
+        assert_eq!(fixture.probe_count(), 0, "writable {file}");
+    }
+}
+
+#[tokio::test]
+async fn agy_probe_accepts_denies_under_grant_and_files_outside_grants() {
+    for granted in [true, false] {
+        let fixture = Fixture::new();
+        let mut prepared = fixture.prepared();
+        let (allow, deny) = if granted {
+            (
+                vec![fixture.root.clone()],
+                vec![
+                    prepared.hook_registration.clone(),
+                    prepared.installed_ghook.clone(),
+                    prepared.srt_config.clone(),
+                ],
+            )
+        } else {
+            let grant = fixture.root.join("hooks");
+            fs::create_dir(&grant).expect("component prefix grant");
+            (vec![grant], Vec::new())
+        };
+        let config = json!({"filesystem": {"allowWrite": allow, "denyWrite": deny}});
+        fs::write(&prepared.srt_config, config.to_string()).expect("fixture sandbox");
+        prepared.srt_config_hash = hash(&prepared.srt_config);
+        let expected = binding(&prepared);
+        let proof = issue_agy_hook_proof(prepared)
+            .await
+            .expect("protected launch proof");
+        assert!(proof.matches(&expected));
+        assert_eq!(fixture.probe_count(), 1, "grant present: {granted}");
+    }
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_unverifiable_grants_and_canonical_aliases() {
+    let fixture = Fixture::new();
+    let alias = fixture.root.join("alias");
+    std::os::unix::fs::symlink(&fixture.root, &alias).expect("grant alias");
+    for grant in [
+        PathBuf::from("/"),
+        PathBuf::from("relative"),
+        fixture.root.join("*"),
+        fixture.root.join("not-present"),
+        alias,
+    ] {
+        let mut prepared = fixture.prepared();
+        let config = json!({"filesystem": {
+            "allowWrite": [&grant],
+            "denyWrite": [&prepared.srt_config, &prepared.installed_ghook],
+        }});
+        fs::write(&prepared.srt_config, config.to_string()).expect("fixture sandbox");
+        prepared.srt_config_hash = hash(&prepared.srt_config);
+        assert_eq!(
+            issue_agy_hook_proof(prepared).await.err(),
+            Some(ProbeError::UnpinnedSandbox),
+            "grant {}",
+            grant.display()
+        );
+        assert_eq!(fixture.probe_count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn agy_probe_refuses_srt_config_changed_during_probe() {
     let fixture = Fixture::new();
     let prepared = fixture.prepared();
