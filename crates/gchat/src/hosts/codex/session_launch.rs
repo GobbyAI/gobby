@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -29,6 +30,7 @@ pub(super) struct Connection {
     pub(super) thread: CodexThread,
     pub(super) authority: Arc<Authority>,
     pub(super) retired: AtomicBool,
+    pub(super) transcript_root: Option<PathBuf>,
 }
 
 impl ProcessConfig {
@@ -40,6 +42,9 @@ impl ProcessConfig {
         model: Option<String>,
         callbacks: CodexCallbacks,
     ) -> Result<Connection, String> {
+        if self.executable.as_os_str().is_empty() {
+            return Err(UNAVAILABLE.into());
+        }
         let cwd = tokio::fs::canonicalize(&launch.cwd)
             .await
             .map_err(|_| UNAVAILABLE)?;
@@ -65,6 +70,16 @@ impl ProcessConfig {
                 },
             ),
         };
+        let transcript_root = parent_env
+            .get(OsStr::new("CODEX_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| {
+                parent_env
+                    .get(OsStr::new("HOME"))
+                    .map(|home| PathBuf::from(home).join(".codex"))
+            })
+            .filter(|root| root.is_absolute())
+            .map(|root| root.join("sessions"));
         let mut options = CodexLaunchOptions {
             command: self.executable.clone(),
             parent_env,
@@ -136,6 +151,7 @@ impl ProcessConfig {
                 thread,
                 authority,
                 retired: AtomicBool::new(false),
+                transcript_root,
             });
         }
         let _ = client.stop().await;

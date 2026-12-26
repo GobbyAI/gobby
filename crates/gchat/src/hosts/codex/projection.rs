@@ -9,6 +9,7 @@ use crate::ws_turn::{TurnChunk, TurnUsage};
 #[derive(Default)]
 pub(super) struct Projection {
     messages: HashMap<String, Message>,
+    raw_text: Vec<(String, String)>,
     pub(super) usage: Option<TurnUsage>,
     pub(super) context_window: Option<u64>,
 }
@@ -62,7 +63,7 @@ impl Projection {
                 let item = params.get("item").unwrap_or(params);
                 if let Some(text) = assistant_text(item) {
                     let id = item["id"].as_str().unwrap_or_default();
-                    self.snapshot(id, &text, output).await?;
+                    self.raw_text.push((id.into(), text));
                 }
             }
             "event_msg" => {
@@ -71,7 +72,7 @@ impl Projection {
                     && let Some(text) = item["message"].as_str()
                 {
                     let id = item["id"].as_str().unwrap_or_default();
-                    self.snapshot(id, text, output).await?;
+                    self.raw_text.push((id.into(), text.into()));
                 } else if item["type"] == "token_count" {
                     self.token_count(&item["info"], true);
                 }
@@ -82,6 +83,27 @@ impl Projection {
                 self.token_count(&turn["usage"], true);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish_wire_text(
+        &mut self,
+        output: &mut TurnOutput<'_>,
+    ) -> Result<(), TurnStreamError> {
+        let typed = !self.messages.is_empty();
+        for (id, text) in std::mem::take(&mut self.raw_text) {
+            if text.is_empty() || self.messages.values().any(|message| message.text == text) {
+                continue;
+            }
+            if !typed
+                || self
+                    .messages
+                    .get(&id)
+                    .is_some_and(|message| !message.complete)
+            {
+                self.snapshot(&id, &text, output).await?;
+            }
         }
         Ok(())
     }
@@ -101,6 +123,51 @@ impl Projection {
             message.text.clear();
             message.text.push_str(text);
             message.complete = true;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn recover_transcript(
+        &mut self,
+        records: &[Value],
+        output: &mut TurnOutput<'_>,
+    ) -> Result<(), TurnStreamError> {
+        let mut text = None;
+        let mut counts = None;
+        for record in records {
+            let payload = &record["payload"];
+            match record["type"].as_str() {
+                Some("response_item") => {
+                    if let Some(assistant) = assistant_text(payload).filter(|text| !text.is_empty())
+                    {
+                        text = Some(assistant);
+                    }
+                }
+                Some("event_msg") if payload["type"] == "token_count" => {
+                    if !payload["info"].is_null() {
+                        counts = Some(&payload["info"]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(counts) = counts {
+            self.token_count(counts, false);
+        }
+        if let Some(text) = text {
+            let mut wire = self
+                .messages
+                .values()
+                .filter(|message| !message.text.is_empty());
+            match (wire.next(), wire.next()) {
+                (None, _) => emit_text(output, text).await?,
+                (Some(message), None) if !message.complete => {
+                    if let Some(suffix) = text.strip_prefix(message.text.as_str()) {
+                        emit_text(output, suffix.to_owned()).await?;
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

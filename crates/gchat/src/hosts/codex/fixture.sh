@@ -40,8 +40,8 @@ while IFS= read -r input; do
         *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
             # BEFORE_THREAD_REPLY
             transcript=
-            if [ -f "$root/fixture-transcript.jsonl" ]; then
-                transcript=",\"path\":\"$root/fixture-transcript.jsonl\""
+            if [ -f "$root/sessions/fixture-transcript.jsonl" ]; then
+                transcript=",\"path\":\"$root/sessions/fixture-transcript.jsonl\""
             fi
             sandbox='{"type":"workspaceWrite","networkAccess":false,"writableRoots":[]}'
             if [ "${fixture_strict_tmp:-}" = 1 ]; then

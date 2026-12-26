@@ -388,14 +388,20 @@ async fn model_switch_updates_the_next_turn_and_refusal_preserves_it() {
 #[tokio::test]
 async fn fallback_uses_only_this_turns_appended_transcript_and_usage() {
     let fixture = Fixture::new(
-        r#"printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fresh transcript text"}]}}' >> "$root/fixture-transcript.jsonl"
-printf '%s\n' '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":3,"output_tokens":7,"total_tokens":10},"model_context_window":128}}}' >> "$root/fixture-transcript.jsonl"
+        r#"printf '%s\n' '{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}' >> "$root/sessions/fixture-transcript.jsonl"
+printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fresh transcript text"}]}}' >> "$root/sessions/fixture-transcript.jsonl"
+printf '%s\n' '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":3,"output_tokens":7,"total_tokens":10},"model_context_window":128}}}' >> "$root/sessions/fixture-transcript.jsonl"
 event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
         Some("thread-a"),
     );
     fs::write(
-        fixture.root.join("fixture-transcript.jsonl"),
-        concat!(r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"old transcript text"}]}}"#, "\n"),
+        fixture.root.join("sessions/fixture-transcript.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"thread-a","originator":"codex_cli_rs"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"old transcript text"}]}}"#,
+            "\n",
+        ),
     )
     .unwrap();
     finished(fixture.turn()).await;

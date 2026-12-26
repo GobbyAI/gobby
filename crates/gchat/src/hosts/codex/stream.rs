@@ -7,6 +7,7 @@ use tokio::sync::watch;
 
 use super::projection::Projection;
 use super::session_launch::Connection;
+use super::transcript::Transcript;
 use crate::hosts::Callbacks;
 use crate::turn_output::TurnStreamError;
 use crate::ws_turn::{TurnCompletion, TurnOutput, TurnRequest};
@@ -21,6 +22,12 @@ pub(super) async fn run(
 ) -> Result<TurnCompletion, TurnStreamError> {
     let started = Instant::now();
     let thread = &connection.thread.id;
+    let transcript = match (&connection.transcript_root, &connection.thread.path) {
+        (Some(root), Some(path)) => {
+            Transcript::capture(root.clone(), path.into(), thread.0.clone()).await
+        }
+        _ => None,
+    };
     if !connection.authority.valid() || *interrupted.borrow() {
         return Err(TurnStreamError::Internal);
     }
@@ -70,6 +77,12 @@ pub(super) async fn run(
     }
     if !completed {
         return Err(TurnStreamError::Internal);
+    }
+    projection.finish_wire_text(output).await?;
+    if let Some(transcript) = transcript {
+        projection
+            .recover_transcript(&transcript.appended(turn).await, output)
+            .await?;
     }
     Ok(TurnCompletion {
         sdk_session_id: thread.0.clone(),

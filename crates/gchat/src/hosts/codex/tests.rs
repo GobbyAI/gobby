@@ -34,10 +34,12 @@ const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
 const LIMIT: Duration = Duration::from_secs(30);
 
-#[path = "extended_tests.rs"]
-mod extended_tests;
 #[path = "approve_always_tests.rs"]
 mod approve_always_tests;
+#[path = "dormancy_tests.rs"]
+mod dormancy_tests;
+#[path = "extended_tests.rs"]
+mod extended_tests;
 
 fn target() -> TurnIdentity {
     TurnIdentity {
@@ -313,6 +315,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("gobby-codex-chat-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
+        fs::create_dir(root.join("sessions")).unwrap();
         let executable = root.join("codex-fixture");
         let wire = root.join("codex-fixture.wire");
         let reviewer_field = reviewer.map_or_else(String::new, |reviewer| {
@@ -342,7 +345,9 @@ impl Fixture {
         let provider = Arc::new(host_with_executable(
             executable,
             launch.sandbox_prepare,
-            launch.parent_env,
+            Some(launch.parent_env.unwrap_or_else(|| {
+                ChildEnvironment::from([("CODEX_HOME".into(), root.as_os_str().to_owned())])
+            })),
         )) as Arc<dyn ProviderHost>;
         let hosts = Arc::new(ChatHosts::with_providers(
             ports.clone(),
@@ -407,10 +412,10 @@ event 'item/agentMessage/delta' '{"threadId":"thread-a","turnId":"other","itemId
 event 'agent/messageDelta' '{"delta":"unattributed text"}'
 event 'response_item' '{"threadId":"thread-a","type":"function_call_output","call_id":"foreign","output":"unattributed result"}'
 event 'event_msg' '{"turnId":"turn-a","type":"task_complete","last_agent_message":"unattributed completion"}'
+event 'response_item' '{"threadId":"thread-a","turnId":"turn-a","id":"raw-message-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}'
 event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"message-1","type":"agentMessage","text":"hello"}}'
 event 'agent/messageDelta' '{"threadId":"thread-a","turnId":"turn-a","itemId":"message-1","delta":"hello"}'
-event 'response_item' '{"threadId":"thread-a","turnId":"turn-a","id":"message-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}'
-event 'event_msg' '{"threadId":"thread-a","turnId":"turn-a","id":"message-1","type":"agent_message","message":"hello"}'
+event 'event_msg' '{"threadId":"thread-a","turnId":"turn-a","id":"legacy-message-1","type":"agent_message","message":"hello"}'
 event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
         Some("thread-a"),
     );
