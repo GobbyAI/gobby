@@ -171,6 +171,11 @@ impl Fixture {
              VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', $4)",
             &[&session, &SEED_MACHINE_ID, &project, &root_text],
         );
+        let owner: String = hub.query(
+            "SELECT owner_user_id::text FROM machines WHERE id = $1::text::uuid",
+            &[&SEED_MACHINE_ID],
+        )[0]
+        .try_get(0)?;
         let mut db = postgres::Client::connect(hub.database_url(), postgres::NoTls)?;
         for step in case["seed"].as_array().context("case seed")? {
             if let Some(file) = step.get("file") {
@@ -192,7 +197,7 @@ impl Fixture {
                 caller: Some(ToolCaller::Session {
                     session_id: session,
                     project_id: project.to_owned(),
-                    user_id: None,
+                    user_id: Some(owner),
                 }),
                 ..ToolContext::default()
             },
@@ -592,6 +597,74 @@ fn plans_registry_explicit_project_uses_that_projects_registered_checkout() -> R
     assert!(!target.root().join(FILE).exists());
     assert_eq!(caller.rows(&hub.harness), caller_before);
     assert_eq!(fs::read(caller.root().join(FILE))?, caller_bytes);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn plans_registry_refuses_unknown_unregistered_and_foreign_machine_targets() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("archive_plan_ok")?;
+    let args = case["invocation"]["arguments"].clone();
+    let project = args["project"].as_str().context("target project")?;
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    let before = fixture.rows(&hub.harness);
+    let file = fixture.root().join(FILE);
+    let original = fs::read(&file)?;
+    let call = |context, args| {
+        hub.runtime
+            .block_on(registry.call(SERVER, "archive_plan", context, args))
+    };
+    for selector in [
+        "unknown-registry-project",
+        fixture.root().join(".gobby/plans").to_str().unwrap(),
+    ] {
+        let reply = call(
+            fixture.context.clone(),
+            json!({"plan_id": PLAN, "project": selector}),
+        )?;
+        assert_refused(&reply, selector);
+        assert_eq!(reply["error"], "invalid_project");
+    }
+    let mut anonymous = fixture.context.clone();
+    anonymous.caller = None;
+    assert_refused(&call(anonymous, args.clone())?, "unauthenticated");
+
+    let machine = Uuid::new_v4().to_string();
+    hub.harness.execute(
+        "WITH owner AS (
+            INSERT INTO users (id, email, name, password_hash)
+            VALUES (gen_random_uuid(), 'other-plan-owner@example.invalid', 'other owner', 'unused')
+            RETURNING id
+         )
+         INSERT INTO machines (id, owner_user_id) SELECT $1::text::uuid, id FROM owner",
+        &[&machine],
+    );
+    hub.harness.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+        &[&machine, &project, &fixture.root().to_str().unwrap()],
+    );
+    let mut foreign_machine = fixture.context.clone();
+    foreign_machine.machine_id = Some(machine);
+    assert_refused(
+        &call(foreign_machine, args.clone())?,
+        "another user's machine",
+    );
+
+    hub.harness.execute(
+        "DELETE FROM project_checkouts WHERE project_id = $1::text::uuid
+         AND machine_id = $2::text::uuid",
+        &[&project, &SEED_MACHINE_ID],
+    );
+    assert_refused(
+        &call(fixture.context.clone(), args)?,
+        "known project without a checkout on this machine",
+    );
+    assert_eq!(fixture.rows(&hub.harness), before);
+    assert_eq!(fs::read(file)?, original);
+    assert!(!fixture.root().join(".gobby/plans/completed").exists());
     hub.harness.teardown();
     Ok(())
 }
