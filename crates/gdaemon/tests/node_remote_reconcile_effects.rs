@@ -1250,6 +1250,94 @@ async fn exact_stop_proof_of_a_terminal_the_run_moved_off_leaves_the_run_untouch
 }
 
 #[tokio::test]
+async fn exact_stop_settles_sole_reverse_binding_without_forward_pointer() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}'"
+        ))
+        .await?;
+    let settled_stop = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    let rows = fixture.rows().await?;
+    assert_eq!(rows.terminal_state, "exited");
+    assert_eq!(rows.run_status, "error");
+    assert_eq!(rows.run_error.as_deref(), Some(DIED));
+    assert_eq!(rows.session_status, "expired");
+    assert_eq!(
+        settled_stop,
+        Some(settled(true, Some(DeadTerminalReason::Died), true))
+    );
+    assert_untouched_sibling(&rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_stop_refuses_two_reverse_bindings_without_forward_pointer() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    fixture.move_run_to_other_terminal().await?;
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}'"
+        ))
+        .await?;
+    let before = fixture.rows().await?;
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, None);
+    assert_eq!(fixture.rows().await?, before);
+    assert_eq!(
+        fixture.other_terminal().await?,
+        ("pending".to_owned(), Some(RUN))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exact_stop_refuses_foreign_reverse_binding_without_forward_pointer() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}';
+             UPDATE terminals SET machine_id = '{HUB}' WHERE id = '{TERM}'"
+        ))
+        .await?;
+    let before = fixture.rows().await?;
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, None);
+    assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn exact_stop_proof_cannot_settle_a_pending_terminal_without_identity() -> Result<()> {
     let Some(fixture) = Fixture::new("running", "{}", "pending").await? else {
         return Ok(());
