@@ -241,7 +241,7 @@ async fn busy_live_hook_registration_keeps_its_session_and_rebinds_after_release
 }
 
 #[tokio::test]
-async fn a_revoked_lease_does_not_bind_or_revive_a_managed_hook_session() -> Result<()> {
+async fn a_superseded_lease_does_not_bind_or_revive_a_managed_hook_session() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
     let checkout = fixture.checkout(Kind::Worktree, "revoked-registration")?;
@@ -252,7 +252,17 @@ async fn a_revoked_lease_does_not_bind_or_revive_a_managed_hook_session() -> Res
         .session_in(fixture.machine, &checkout, "expired", 1)
         .await?;
     let capture = fixture.pool.capture_fence();
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
     fixture.pool.revoke_fence();
+    fixture.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
 
     let registration = capture
         .scope(register(&fixture, "revoked-hook", &checkout))
