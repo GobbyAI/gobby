@@ -31,6 +31,18 @@ pub(super) fn log_unproven(reason: &'static str) {
     );
 }
 
+/// Logs an archived after-tool hook whose shell command never parses. Its call stays open.
+pub(super) fn log_unparsable(session: Option<Uuid>) {
+    tracing::warn!(
+        target: "gobby.hooks",
+        event_type = "after_tool",
+        reason = "envelope",
+        class = "parse",
+        session_id = session.map(tracing::field::display),
+        "archived hook closes no call"
+    );
+}
+
 /// Ends what the call holds, each part in its own write and one connection at a time. The task
 /// binding goes last: until then a failed close finds the call again on its next try.
 pub(super) async fn close(

@@ -383,10 +383,15 @@ impl HookExecution {
             credential: None,
             hold: None,
         };
-        let Some(event) = adapter
-            .translate(overflow_permit.or(transcript_permit))
-            .await?
-        else {
+        let translated = adapter
+            .translate(overflow_permit.or(transcript_permit), closes_archived)
+            .await?;
+        let Ok(translated) = translated else {
+            let session = replay.and_then(|archived| archived.binding().session);
+            archived_call::log_unparsable(session.map(|session| session.id));
+            return Ok(empty);
+        };
+        let Some(event) = translated else {
             if closes_archived {
                 archived_call::log_unproven("envelope");
             }

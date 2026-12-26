@@ -21,7 +21,7 @@ use super::degradation::{
     AdapterDegradation, ContextEffect, ContextError, ContextPiece, page_context,
 };
 use super::help_routing::HelpRouting;
-use super::system_message_has_session_banner;
+use super::{ToolNormalizationError, system_message_has_session_banner};
 use crate::envelope::{AdapterDelivery, truthy};
 
 mod contract;
@@ -228,9 +228,11 @@ impl<'a> AgyAdapter<'a> {
         // Python's acp_hook_adapter.py:201 classifies by the exact native spelling, so an
         // alias classifies as a Notification here.
         let mut event = acp::translate_event(&provider, hook_type, &aliased, checkout, |_| {})
-            .map_err(|error| {
-                io::Error::other(format!("AGY tool normalization failed: {error:?}"))
-            })?;
+            .map_err(|error| ToolNormalizationError {
+                provider: "AGY",
+                error,
+            })
+            .map_err(io::Error::other)?;
         event
             .metadata
             .insert("_native_hook_type".into(), Value::from(hook_type));
