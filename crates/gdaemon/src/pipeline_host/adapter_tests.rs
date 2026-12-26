@@ -35,7 +35,7 @@ async fn pipeline_events_match_the_recorded_frames_in_subscription_order() {
         sender.send(message).map_err(|_| SubscriberGone)?;
         Ok::<_, SubscriberGone>(sender)
     });
-    let _registration = broker
+    let registration = broker
         .register(
             ConnectionId::new(1),
             EntryMode::Browser,
@@ -44,6 +44,7 @@ async fn pipeline_events_match_the_recorded_frames_in_subscription_order() {
             || {},
         )
         .expect("register pipeline event receiver");
+    broker.add_subscriptions(registration.id(), vec!["pipeline_event".into()]);
     let host = PipelineEventHost::new(broker);
     let frames = corpus();
     let frames = frames["events"].as_array().expect("recorded event frames");
