@@ -11,6 +11,8 @@ use postgres::error::SqlState;
 use postgres::{Client, Config, NoTls};
 use uuid::Uuid;
 
+#[path = "code_index_write_fence_schema.rs"]
+mod code_index_write_fence_schema;
 #[path = "project_update_schema.rs"]
 mod project_update_schema;
 
