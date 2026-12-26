@@ -53,12 +53,19 @@ async fn replay(name: &str, probe: Option<ScopeProbe>) -> Result<Value> {
         request = request.header("X-Gobby-Project-Id", Uuid::from_u128(99).to_string());
     }
     let mut request = request.body(Body::empty())?;
-    let reply = if matches!(probe, Some(ScopeProbe::Agent)) {
-        use gobby_core::admission::{Admission, Caller};
+    let reply = if let Some(probe) = probe {
+        use gobby_core::admission::{Admission, Caller, Confinement};
 
-        request
-            .extensions_mut()
-            .insert(Admission::Admitted(Caller::Agent(AgentClaims {
+        // Exercise the native claim with an already-verified caller.
+        let caller = match probe {
+            ScopeProbe::ConfinedBrowser => Caller::BrowserConfined(Confinement {
+                user_id: USER.to_string(),
+                project_id: case.project.to_string(),
+                session_id: Some(SESSION.to_string()),
+                run_id: None,
+                expires_at: 1_700_003_600,
+            }),
+            ScopeProbe::Agent => Caller::Agent(AgentClaims {
                 kind: "session".into(),
                 session_id: SESSION.to_string(),
                 project_id: case.project.to_string(),
@@ -67,7 +74,9 @@ async fn replay(name: &str, probe: Option<ScopeProbe>) -> Result<Value> {
                 managed_execution_id: None,
                 iat: 1_700_000_000,
                 exp: 1_700_003_600,
-            })));
+            }),
+        };
+        request.extensions_mut().insert(Admission::Admitted(caller));
         let Err(response) =
             RouteFamily::<()>::serve_claim(&gobby_obs::OBS, &(), PEER.parse()?, request).await
         else {
