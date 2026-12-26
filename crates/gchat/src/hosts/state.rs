@@ -147,8 +147,16 @@ impl Session {
             .mode;
         // When nested, take the host session lock before chat state, then notifications.
         let mode = hooks.event_mode().unwrap_or(stored_mode);
-        let context = state.plan.context(mode);
-        let feedback = context.as_ref().and_then(|_| state.plan.feedback.clone());
+        let approved = state.plan.approved;
+        let feedback = state
+            .plan
+            .feedback
+            .as_ref()
+            .filter(|_| mode == ChatMode::Plan && !approved);
+        let context = self
+            .provider
+            .mode_context(mode, approved, feedback.map(AsRef::as_ref));
+        let feedback = context.as_ref().and(feedback).cloned();
         let token = Arc::new(());
         state.active = Some(ActiveTurn {
             token: token.clone(),

@@ -334,7 +334,8 @@ impl ProviderHost for Provider {
         Box::pin(async move {
             self.1.record(&format!("stream {}", request.request_id));
             assert!(callbacks.hooks(&request.request_id).is_ok());
-            let plan_mode = self.1.plan_mode.load(Ordering::SeqCst);
+            let track_prompt = self.1.plan_mode.load(Ordering::SeqCst)
+                || self.1.provider_mode_context.load(Ordering::SeqCst);
             self.1
                 .prompts
                 .lock()
