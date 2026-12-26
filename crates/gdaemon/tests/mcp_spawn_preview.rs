@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 
 const SERVER: &str = "gobby-agents";
 const PROJECT: &str = "a4100000-0000-4000-8000-000000000001";
+const OTHER_PROJECT: &str = "a4100000-0000-4000-8000-000000000002";
 const SESSION: &str = "a4200000-0000-4000-8000-000000000001";
+const OTHER_SESSION: &str = "a4200000-0000-4000-8000-000000000002";
 const CAN_SPAWN: &str =
     include_str!("../../../tests/contracts/v3/agents_mcp_ag1_can_spawn_success.json");
 const EXPLICIT: &str =
@@ -143,6 +145,27 @@ fn spawn_preview_native_calls_replay_corpus_without_writes() {
                     "reason": "No parent_session_id provided and no context available",
                 }),
             );
+            let explicit_parent = registry
+                .call(
+                    SERVER,
+                    "can_spawn_agent",
+                    caller,
+                    json!({"parent_session_id": OTHER_SESSION}),
+                )
+                .await
+                .expect("explicit parent result");
+            assert_eq!(
+                explicit_parent,
+                json!({
+                    "can_spawn": false,
+                    "reason": "Max agent depth (5) exceeded. Current depth: 5",
+                }),
+            );
+            assert_eq!(
+                spawn_state(&pool).await,
+                before,
+                "refusals changed spawn state"
+            );
         });
     database.teardown().expect("drop the spawn preview fixture");
 }
@@ -156,9 +179,11 @@ async fn seed(pool: &Pool) {
              INSERT INTO machines (id, hostname, owner_user_id)
                VALUES ('a4400000-0000-4000-8000-000000000001', 'spawn-preview-fixture', 'a4300000-0000-4000-8000-000000000001');
              INSERT INTO projects (id, name)
-               VALUES ('{PROJECT}', 'spawn-preview-fixture');
-             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
-               VALUES ('{SESSION}', 'spawn-preview-caller', 'a4400000-0000-4000-8000-000000000001', 'claude', '{PROJECT}', 1, 'active');"
+               VALUES ('{PROJECT}', 'spawn-preview-fixture'),
+                      ('{OTHER_PROJECT}', 'spawn-preview-other');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status, agent_depth)
+               VALUES ('{SESSION}', 'spawn-preview-caller', 'a4400000-0000-4000-8000-000000000001', 'claude', '{PROJECT}', 1, 'active', 0),
+                      ('{OTHER_SESSION}', 'spawn-preview-other', 'a4400000-0000-4000-8000-000000000001', 'claude', '{OTHER_PROJECT}', 1, 'active', 5);"
         ))
         .await
         .expect("seed caller and project");
@@ -186,7 +211,9 @@ async fn spawn_state(pool: &Pool) -> Value {
         .query_one(
             "SELECT jsonb_build_object(
                 'sessions', (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM sessions s),
+                'session_variables', (SELECT jsonb_agg(to_jsonb(v) ORDER BY to_jsonb(v)) FROM session_variables v),
                 'agent_runs', (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM agent_runs r),
+                'dispatch_leases', (SELECT jsonb_agg(to_jsonb(l) ORDER BY to_jsonb(l)) FROM task_dispatch_mutex l),
                 'worktrees', (SELECT jsonb_agg(to_jsonb(w) ORDER BY w.id) FROM worktrees w),
                 'clones', (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM clones c),
                 'terminals', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM terminals t)
