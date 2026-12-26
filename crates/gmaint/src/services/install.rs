@@ -298,4 +298,115 @@ esac
         assert!(!error.contains("synthetic-marker"));
         Ok(())
     }
+
+    fn postgres_install_fixture()
+    -> Result<(tempfile::TempDir, Services), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?;
+        let services = home.join("services");
+        let files = home.join("files");
+        fs::create_dir_all(services.join("postgres-pgsearch"))?;
+        fs::create_dir(&files)?;
+        gobby_core::durable_file::durable_replace(
+            &home.join("bootstrap.yaml"),
+            format!("files_home: {}\n", files.display()).as_bytes(),
+            0o600,
+        )?;
+        fs::write(
+            services.join(compose::TEMPLATE),
+            include_bytes!("../../../../src/gobby/data/docker-compose.services.yml"),
+        )?;
+        fs::write(
+            services.join("postgres-pgsearch/version.json"),
+            include_bytes!("../../../../src/gobby/data/postgres-pgsearch/version.json"),
+        )?;
+        let docker = home.join("docker");
+        fs::write(
+            &docker,
+            r#"#!/bin/sh
+case "$1" in
+    ps) : > "${0%/*}/preflight-complete"; exit 0 ;;
+    volume) test -f "${0%/*}/volume-exists" && printf '%s\n' gobby_postgres_data; exit 0 ;;
+    compose)
+        : > "${0%/*}/compose-called"
+        if test "$GOBBY_POSTGRES_PASSWORD" = newer-synthetic-marker; then
+            : > "${0%/*}/newer-value-used"
+        fi
+        exit 93
+        ;;
+    *) exit 97 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o700))?;
+        fs::write(home.join("volume-exists"), [])?;
+        let environment = ProviderEnvironment::from([("PATH".into(), home.as_os_str().into())]);
+        Ok((root, Services::new(home, services, environment)))
+    }
+
+    #[tokio::test]
+    async fn postgres_install_with_existing_volume_and_no_dsn_preserves_bootstrap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_root, installer) = postgres_install_fixture()?;
+        let bootstrap = installer.home.join("bootstrap.yaml");
+        let before = fs::read(&bootstrap)?;
+        let result = installer
+            .install(InstallTarget::Postgres, &CancelSignal::new())
+            .await;
+        let error = result
+            .err()
+            .ok_or("without a DSN the install must refuse")?;
+        assert!(installer.home.join("volume-exists").is_file());
+        assert!(
+            fs::read(bootstrap)? == before,
+            "existing bootstrap was replaced"
+        );
+        assert!(!installer.home.join("compose-called").exists());
+        assert!(error.contains("no database_url") && error.contains("gobby install"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn postgres_install_waits_for_a_bootstrap_writer_and_uses_its_latest_dsn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_root, installer) = postgres_install_fixture()?;
+        let home = installer.home.clone();
+        let bootstrap = home.join("bootstrap.yaml");
+        let sidecar = gobby_core::durable_file::exclusive_file_lock(&bootstrap)?;
+        let mut install = tokio::spawn(async move {
+            installer
+                .install(InstallTarget::Postgres, &CancelSignal::new())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !home.join("preflight-complete").is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let waiting = tokio::time::timeout(Duration::from_millis(300), &mut install)
+            .await
+            .is_err();
+        let new_url = "postgresql://example:newer-synthetic-marker@127.0.0.1:1/example";
+        let written = format!(
+            "files_home: {}\ndatabase_url: {new_url}\napi_key_id: keep-this-id\n",
+            home.join("files").display()
+        );
+        gobby_core::durable_file::durable_replace(&bootstrap, written.as_bytes(), 0o600)?;
+        drop(sidecar);
+        assert!(waiting, "installer ignored the shared bootstrap sidecar");
+        assert!(
+            install.await?.is_err(),
+            "fake Compose always terminates the install"
+        );
+        let updated: Value = serde_yaml::from_str(&fs::read_to_string(bootstrap)?)?;
+        assert!(
+            updated["database_url"].as_str() == Some(new_url),
+            "the newer DSN was overwritten"
+        );
+        assert_eq!(updated["api_key_id"].as_str(), Some("keep-this-id"));
+        assert!(updated["postgres_pool"].is_mapping());
+        assert!(home.join("newer-value-used").is_file());
+        Ok(())
+    }
 }
