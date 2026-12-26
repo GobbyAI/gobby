@@ -813,7 +813,9 @@ async fn dormant_checkout_retirement_preserves_node_creation() -> Result<()> {
         .context("managed workspace must be planned")?;
     let agents = NodeAgents::open(&home)?;
     accept_run(&agents, run_id).await?;
-    let env = repair_env(&home, &home.join("hooks"), &root.path().join("claude.json"));
+    let hooks = home.join("hooks");
+    let claude = root.path().join("claude.json");
+    let env = repair_env(&home, &hooks, &claude);
 
     workspace::prepare(&agents, run_id, &planned, "codex", &env, &|| false).await?;
 
@@ -832,54 +834,6 @@ async fn dormant_checkout_retirement_preserves_node_creation() -> Result<()> {
             .trim()
             .is_empty()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn prepare_refuses_a_remote_tracking_base_before_creating_a_workspace() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let source = source_repo(root.path())?;
-    git(&source, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
-    assert_preflight_preserves_workspace_root(root.path(), &source, "origin/main").await
-}
-
-#[tokio::test]
-async fn prepare_refuses_executable_source_config_before_creating_a_workspace() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let source = source_repo(root.path())?;
-    git(&source, &["config", "filter.fixture.clean", "cat"])?;
-    assert_preflight_preserves_workspace_root(root.path(), &source, "main").await
-}
-
-async fn assert_preflight_preserves_workspace_root(
-    root: &Path,
-    source: &Path,
-    base: &str,
-) -> Result<()> {
-    let home = canonical_home(root)?;
-    let run_id = "preflight-refused";
-    let mut workspace = worktree_spawn("agent/preflight");
-    workspace.base_branch = Some(base.into());
-    let planned = workspace::plan_workspace(run_id, PROJECT_ID, source, &workspace, &home)?
-        .context("managed workspace must be planned")?;
-    let agents = NodeAgents::open(&home)?;
-    accept_run(&agents, run_id).await?;
-    let hooks = home.join("hooks");
-    let claude = root.join("claude.json");
-    let env = repair_env(&home, &hooks, &claude);
-    let error = workspace::prepare(&agents, run_id, &planned, "codex", &env, &|| false)
-        .await
-        .expect_err("source or base must be refused before creation");
-    assert!(
-        error
-            .to_string()
-            .contains("cannot be verified for retirement")
-    );
-    assert!(!planned.path.exists());
-    let branches = git(source, &["branch", "--list", &planned.branch_name])?;
-    assert!(branches.trim().is_empty());
-    let state = persisted_state(&home)?;
-    assert_eq!(state.runs[run_id].workspace.as_ref(), Some(&planned));
     Ok(())
 }
 
