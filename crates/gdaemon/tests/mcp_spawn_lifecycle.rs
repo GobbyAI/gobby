@@ -1187,12 +1187,22 @@ fn recovery_stops_a_live_process_when_its_terminal_cannot_be_finalized() -> Resu
 
 #[test]
 fn recovery_cannot_finalize_when_the_run_points_to_another_terminal() -> Result<()> {
+    recovery_refuses_stale_terminal_observation(false)
+}
+
+#[test]
+fn recovery_cannot_fail_a_run_from_its_previous_dead_terminal() -> Result<()> {
+    recovery_refuses_stale_terminal_observation(true)
+}
+
+fn recovery_refuses_stale_terminal_observation(dead: bool) -> Result<()> {
     let health = Arc::new(Pause::default());
     fixture(
         FakeIo {
             lost_hub_replies: 1,
             health_checks: AtomicUsize::new(1),
             health_pause: Some(Arc::clone(&health)),
+            dead_after_launch: dead,
             ..FakeIo::default()
         },
         async |pool, registry, io| {
@@ -1213,6 +1223,11 @@ fn recovery_cannot_finalize_when_the_run_points_to_another_terminal() -> Result<
                 let moved = async {
                     notified(&health.entered).await?;
                     let client = pool.get().await?;
+                    let already_probed: bool = client.query_one(
+                        "SELECT resume_metadata_json ? 'native_spawn_last_probe' FROM agent_runs WHERE id = $1",
+                        &[&run],
+                    ).await?.get(0);
+                    assert!(!already_probed, "the run must still have its first probe in flight");
                     client.execute(
                         "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id)
                          SELECT $1, backend, ownership, 'pending', 'replacement-fixture', machine_id, project_id
