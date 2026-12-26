@@ -8,6 +8,7 @@ use tokio::time::timeout;
 
 use super::Chat;
 use super::hooks::{TURN_OVER, Turn, subagent};
+use super::plan_file::read_plan;
 use crate::hosts::interactions::{PlanOutcome, QUESTION_TIMED_OUT};
 use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolRefusal, TurnHooks};
 use crate::ws_config::ChatMode;
@@ -26,9 +27,12 @@ const BATCHED_EDIT: &str = "MultiEdit is not available. Use Edit for each change
 const SUBAGENT_PLAN: &str = "A subagent cannot enter or leave plan mode";
 const NO_PLAN: &str = "No plan content found. Include the plan in ExitPlanMode, or write it to \
     a .gobby/plans/*.md or .claude/plans/*.md file first, then call ExitPlanMode.";
+const PLAN_CHANGED: &str =
+    "The plan file changed while the user decided. Call ExitPlanMode again to show the new plan";
 const PLAN_TIMED_OUT: &str = "Plan approval timed out; the turn was stopped.";
 
-/// Built-in tools whose effects the shared rules know. Any other asks in every mode.
+/// Built-in tools whose effects the shared rules know. Any other asks, except in normal mode
+/// where the rules allow it.
 const KNOWN_TOOLS: [&str; 22] = [
     "Agent",
     "AskUserQuestion",
@@ -120,6 +124,13 @@ async fn permit(
         }
     }
 
+    // Only there does a stored approval cover a tool whose effects the rules do not know. An
+    // unsettled mode, or one that changes while the rules judge the call, does not count.
+    let is_normal = || {
+        let state = callbacks.permission_state(&turn.request_id);
+        matches!(state, Ok((ChatMode::Normal, _)))
+    };
+    let was_normal = is_normal();
     let (judged, ask) = match hooks.before_tool(call.clone()).await.gate {
         ToolGate::Refuse(refusal) => return Err(reason(refusal)),
         ToolGate::Allow(input) => (released(&input).clone(), None),
@@ -128,7 +139,7 @@ async fn permit(
     // Plan mode only tightens, so nobody is asked to enter it.
     let asks = call.name != "EnterPlanMode"
         && (ask.is_some()
-            || !is_known(&call.name)
+            || !(is_known(&call.name) || (was_normal && is_normal()))
             || matches!(call.name.as_str(), "AskUserQuestion" | "ExitPlanMode"));
     let mut input = judged.clone();
     if asks {
@@ -198,20 +209,34 @@ async fn ask_user(
             if let Ok((_, true)) = callbacks.permission_state(request) {
                 return Ok(judged.clone());
             }
-            let content = judged["plan"]
+            let given = judged["plan"]
                 .as_str()
-                .filter(|plan| !plan.trim().is_empty())
+                .filter(|plan| !plan.trim().is_empty());
+            let file = match given {
+                Some(_) => None,
+                None => chat.state().plan_file.clone(),
+            };
+            let content = given
                 .map(str::to_owned)
-                .or_else(|| chat.written_plan())
+                .or_else(|| read_plan(file.as_deref()?))
                 .ok_or(NO_PLAN)?;
             hooks.plan_permission(id).await.map_err(reason)?;
             let plan = ReconnectPlan {
-                content,
+                content: content.clone(),
                 allowed_prompts: judged["allowedPrompts"].clone(),
                 source: None,
                 options: Vec::new(),
             };
             return match callbacks.plan(request, id, plan).await.map_err(reason)? {
+                PlanOutcome::Approved
+                    if file
+                        .as_deref()
+                        .is_some_and(|file| read_plan(file).as_ref() != Some(&content)) =>
+                {
+                    // The approval already counts. Without this the next call would pass unasked.
+                    callbacks.enter_plan(request).map_err(reason)?;
+                    Err(PLAN_CHANGED.into())
+                }
                 PlanOutcome::Approved => Ok(judged.clone()),
                 PlanOutcome::Changes(feedback) => {
                     let feedback = feedback.unwrap_or_default();

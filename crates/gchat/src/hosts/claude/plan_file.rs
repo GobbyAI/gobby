@@ -1,6 +1,7 @@
 //! The plan file this chat wrote, for a model that leaves plan mode without the plan's text.
 use std::fs::{self, File};
 use std::io::Read;
+use std::path::Path;
 
 use gobby_sessions::approval_policy::{PlanScratch, are_plan_mode_write_paths_allowed};
 use serde_json::Value;
@@ -43,18 +44,17 @@ impl Chat {
             self.state().plan_file = Some(path);
         }
     }
+}
 
-    /// What is in that file now. None when it became a link, or cannot be shown as a plan.
-    pub(super) fn written_plan(&self) -> Option<String> {
-        let path = self.state().plan_file.clone()?;
-        if path.canonicalize().ok()? != path || !fs::metadata(&path).ok()?.is_file() {
-            return None;
-        }
-        let mut text = String::new();
-        let file = File::open(&path).ok()?;
-        file.take(PLAN_FILE_LIMIT + 1)
-            .read_to_string(&mut text)
-            .ok()?;
-        (text.len() as u64 <= PLAN_FILE_LIMIT && !text.trim().is_empty()).then_some(text)
+/// What is in a noted plan file now. None when it became a link, or cannot be shown as a plan.
+pub(super) fn read_plan(path: &Path) -> Option<String> {
+    if path.canonicalize().ok()? != path || !fs::metadata(path).ok()?.is_file() {
+        return None;
     }
+    let mut text = String::new();
+    let file = File::open(path).ok()?;
+    file.take(PLAN_FILE_LIMIT + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= PLAN_FILE_LIMIT && !text.trim().is_empty()).then_some(text)
 }
