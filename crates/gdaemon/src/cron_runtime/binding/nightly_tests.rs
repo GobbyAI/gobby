@@ -7,6 +7,9 @@ use tokio::sync::mpsc;
 
 const HANDLER: &str = "code-index:nightly-repair";
 
+#[cfg(unix)]
+mod lease_loss;
+
 #[tokio::test]
 async fn nightly_claim_enters_the_native_producer_only_when_owned() -> Result<()> {
     let fixture = cron_fixture::TestDb::open()
