@@ -110,13 +110,15 @@ def _cargo_workspace_target(path: Path, *, idle_hours: int = 0) -> Path:
     deps.mkdir(parents=True)
     tag = path / "CACHEDIR.TAG"
     tag.write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    rustc_info = path / ".rustc_info.json"
+    rustc_info.write_text("{}")
     lock = deps.parent / ".cargo-lock"
     lock.touch()
     artifact = deps / "example-0123456789abcdef.d"
     artifact.write_text("build data\n")
     if idle_hours:
         mtime = time.time() - idle_hours * 3600
-        for entry in (artifact, tag, lock, deps, deps.parent, path):
+        for entry in (artifact, tag, rustc_info, lock, deps, deps.parent, path):
             os.utime(entry, (mtime, mtime))
     return path
 
@@ -166,6 +168,7 @@ def test_apply_removes_only_inactive_cargo_output_in_the_selected_project(
     mixed = _cargo_workspace_target(ended_dir / "mixed")
     notes = mixed / "debug" / "notes.txt"
     notes.write_text("keep this")
+    (notes.parent / ".git").mkdir()
     other = _cargo_workspace_target(root / "other" / "seat" / "session-7" / "target")
     link = ended_dir / "linked-target"
     link.symlink_to(other, target_is_directory=True)
@@ -184,8 +187,9 @@ def test_apply_removes_only_inactive_cargo_output_in_the_selected_project(
     assert not archived.exists()
     assert not stale.exists()
     assert all(
-        path.is_dir() for path in (fresh, busy, mixed, other, nested_link, unknown, impostor)
+        path.is_dir() for path in (fresh, busy, mixed, other, unknown, impostor)
     )
+    assert not nested_link.exists()
     assert link.is_symlink()
     assert notes.read_text() == "keep this"
 
@@ -257,6 +261,99 @@ def test_cargo_profiles_own_their_generated_output_directories(
 
     assert result.exit_code == 0, result.output
     assert not target.exists(), result.output
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="requires a local Cargo build")
+def test_apply_removes_real_cargo_profile_without_following_links(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = project / "seat" / "session-7" / "target"
+    target.parent.mkdir(parents=True)
+    source = tmp_path / "crate"
+    (source / "src").mkdir(parents=True)
+    (source / "Cargo.toml").write_text(
+        '[package]\nname = "sweep-fixture"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (source / "src" / "main.rs").write_text("fn main() {}\n")
+    (source / "build.rs").write_text(
+        'fn main() {\n'
+        '    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());\n'
+        '    std::fs::write(out.join("payload"), b"generated").unwrap();\n'
+        '}\n'
+    )
+    subprocess.run(
+        ["cargo", "build", "--offline", "--jobs", "1", "--target-dir", str(target)],
+        cwd=source,
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    profile = target / "debug"
+    binary = profile / "sweep-fixture"
+    assert binary.is_file()
+    generated = next(profile.glob("build/*/out/payload"))
+    assert generated.read_bytes() == b"generated"
+    helper = profile / ".sweep-helper"
+    os.link(binary, helper)
+    assert binary.samefile(helper)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "file"
+    outside_file.write_bytes(b"external file\x00")
+    outside_dir = outside / "directory"
+    outside_dir.mkdir()
+    outside_child = outside_dir / "payload"
+    outside_child.write_bytes(b"external directory payload\xff")
+    (generated.parent / "linked-file").symlink_to(outside_file)
+    (generated.parent / "linked-directory").symlink_to(outside_dir, target_is_directory=True)
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert outside_file.read_bytes() == b"external file\x00"
+    assert list(outside_dir.iterdir()) == [outside_child]
+    assert outside_child.read_bytes() == b"external directory payload\xff"
+    assert not target.exists(), result.output
+
+
+def test_cargo_tag_requires_rustc_metadata(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    (target / ".rustc_info.json").unlink()
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert target.is_dir(), result.output
+    assert "missing Cargo rustc metadata" in result.output
+
+
+def test_cargo_profile_with_a_tracked_file_is_kept(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    checkout = project / "seat" / "session-7" / "checkout"
+    target = _cargo_workspace_target(checkout / "target")
+    tracked = target / "debug" / "deps" / "example-0123456789abcdef.d"
+    subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, capture_output=True, timeout=10)
+    subprocess.run(
+        ["git", "add", "--", str(tracked)], cwd=checkout, check=True, capture_output=True, timeout=10
+    )
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert tracked.read_text() == "build data\n", result.output
+    assert "Git tracks files in the Cargo target" in result.output
 
 
 def test_unavailable_process_probe_keeps_the_target(
@@ -445,7 +542,9 @@ def test_cargo_hard_links_are_counted_once_and_removed_completely(
     incremental = target / "debug" / "incremental" / "example-123" / "s-abc-def-ghi"
     incremental.mkdir(parents=True)
     os.link(original, incremental / "abc.o")
-    unique_files = (target / "CACHEDIR.TAG", original, original.with_suffix(".d"))
+    unique_files = (
+        target / "CACHEDIR.TAG", target / ".rustc_info.json", original, original.with_suffix(".d")
+    )
     size = sum(path.stat().st_size for path in unique_files)
     _use_workspace(monkeypatch, project, {7: True})
     monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
