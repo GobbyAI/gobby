@@ -3,6 +3,9 @@
 //! edits notified while a queued whole-tree run is in flight are indexed after it, and the
 //! registered step runs its batches under the published settings.
 
+#[path = "job_trigger/order.rs"]
+mod job_trigger_order;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +24,8 @@ use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
+
+use job_trigger_order::{EditLockKeys, wait_for_independent_root};
 
 const MACHINE: &str = "6f0b7a52-3c1e-4c55-9d1e-2b8f1c7d4a01";
 const OWNER: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
@@ -950,7 +955,7 @@ fn overlay(hub: &Hub, root: &Path, file: &Path) -> String {
     gobby_code::node::hub::job_trigger::overlay_project_id(root).expect("overlay id")
 }
 
-fn edit_barrier_locks(hub: &Hub, first_project: i64, first_file: i64) -> String {
+fn edit_barrier_locks(hub: &Hub, keys: &EditLockKeys, notified_at: Option<f64>) -> String {
     let Ok(mut connection) = connect_readwrite_without_grant(hub.run.url()) else {
         return "observer connection unavailable".to_owned();
     };
@@ -958,15 +963,18 @@ fn edit_barrier_locks(hub: &Hub, first_project: i64, first_file: i64) -> String 
         "SELECT coalesce(jsonb_agg(to_jsonb(observed))::text, '[]')
          FROM (
            SELECT a.pid, a.state, a.wait_event_type, a.wait_event,
+                  extract(epoch FROM a.backend_start - to_timestamp($6)) AS backend_started_s,
+                  extract(epoch FROM a.xact_start - to_timestamp($6)) AS transaction_started_s,
+                  extract(epoch FROM a.state_change - to_timestamp($6)) AS state_changed_s,
                   pg_blocking_pids(a.pid) AS blockers,
                   l.locktype, l.mode, l.granted,
                   CASE WHEN l.locktype = 'advisory' AND l.objsubid = 1 THEN
                     CASE (l.classid::bigint << 32) | l.objid::bigint
                       WHEN $1 THEN 'first project'
                       WHEN $2 THEN 'first file'
-                      WHEN ('x' || left(encode(sha256(convert_to(
-                        'gcode:index:' || $3::text, 'UTF8')), 'hex'), 16))::bit(64)::bigint
-                        THEN 'second project'
+                      WHEN $3 THEN 'second project'
+                      WHEN $4 THEN 'second file'
+                      WHEN $5 THEN 'lease fence'
                     END
                   END AS fixture_lock
            FROM pg_stat_activity a LEFT JOIN pg_locks l
@@ -975,7 +983,14 @@ fn edit_barrier_locks(hub: &Hub, first_project: i64, first_file: i64) -> String 
            ORDER BY l.granted NULLS LAST, a.pid, l.locktype, l.mode
            LIMIT 48
          ) observed",
-        &[&first_project, &first_file, &OTHER],
+        &[
+            &keys.first_project,
+            &keys.first_file,
+            &keys.second_project,
+            &keys.second_file,
+            &keys.fence,
+            &notified_at,
+        ],
     );
     snapshot.map_or_else(
         |_| "observer snapshot unavailable".to_owned(),
@@ -1016,11 +1031,16 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
         .expect("derive the index lock key")
         .get(0)
     };
-    let key = lock_key(&format!("gcode:index-file:{project}:src/edited.rs"));
-    let project_key = lock_key(&format!("gcode:index:{project}"));
-    let barrier_diagnostic = |phase: &str, returned: bool| {
+    let keys = EditLockKeys {
+        first_project: lock_key(&format!("gcode:index:{project}")),
+        first_file: lock_key(&format!("gcode:index-file:{project}:src/edited.rs")),
+        second_project: lock_key(&format!("gcode:index:{OTHER}")),
+        second_file: lock_key(&format!("gcode:index-file:{OTHER}:src/other.rs")),
+        fence: WriteFence::new(&token, 1).key(),
+    };
+    let barrier_diagnostic = |phase: &str, returned: bool, notified_at: Option<f64>| {
         let trigger_ready = trigger.is_ready(Instant::now());
-        let locks = edit_barrier_locks(&hub, project_key, key);
+        let locks = edit_barrier_locks(&hub, &keys, notified_at);
         format!(
             "{phase}; interruption={interruption:?}; driver returned={returned}; \
              trigger ready={trigger_ready}; PostgreSQL activity and locks={locks}"
@@ -1043,12 +1063,19 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
             "fixture must have a live overlay selector"
         );
     }
-    conn.query_one("SELECT pg_advisory_lock($1)", &[&key])
-        .expect("hold the file");
+    conn.query_one("SELECT pg_advisory_lock($1)", &[&keys.first_file])
+        .expect("hold the first file");
+    let independent = interruption == EditInterruption::IndependentRoot;
+    let mut observer = connect_readwrite_without_grant(hub.run.url()).expect("observer");
+    if independent {
+        conn.query_one("SELECT pg_advisory_lock($1)", &[&keys.second_file])
+            .expect("hold the second file until both workers are observed");
+    }
     trigger.notify_file_changed(root, file);
     let rt = runtime();
     let (stopper, stop) = tokio::sync::watch::channel(false);
     let mut run = step.run(NativeStop(stop));
+    let mut first_pid = None;
     let returned = wait_for_barrier(
         &rt,
         &mut run,
@@ -1056,31 +1083,28 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
         || {
             // The only path in the batch is the held file. The indexer polls
             // its exclusive key on the same connection holding the project key.
-            conn
-            .query_one(
-                "SELECT EXISTS (
-                   SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+            first_pid = conn
+            .query_opt(
+                "SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
                    WHERE l.locktype = 'advisory' AND l.objsubid = 1
                      AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
                      AND l.classid::bigint = (($1::bigint >> 32) & 4294967295)
                      AND l.objid::bigint = ($1::bigint & 4294967295)
                      AND l.mode = 'ShareLock' AND l.granted
-                     AND a.query = 'SELECT pg_try_advisory_lock($1)')",
-                &[&project_key],
+                     AND a.query = 'SELECT pg_try_advisory_lock($1)'",
+                &[&keys.first_project],
             )
             .expect("observe the worker polling the file under its project lock")
-            .get(0)
+            .map(|row| row.get::<_, i32>(0));
+            first_pid.is_some()
         },
-        |returned| barrier_diagnostic("first root polling its held file lock", returned),
+        |returned| barrier_diagnostic("first root polling its held file lock", returned, None),
     );
     let mut lease = conn.transaction().expect("successor transaction");
     let until = Instant::now() + Duration::from_secs(1);
     loop {
         let available: bool = lease
-            .query_one(
-                "SELECT pg_try_advisory_xact_lock($1)",
-                &[&WriteFence::new(&token, 1).key()],
-            )
+            .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&keys.fence])
             .expect("check successor access")
             .get(0);
         if available {
@@ -1114,8 +1138,63 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     if interruption == EditInterruption::Stopped {
         let _ = stopper.send(true);
     }
-    trigger.notify_file_changed(&second, Path::new("src/other.rs"));
-    let mut observer = connect_readwrite_without_grant(hub.run.url()).expect("observer");
+    if independent {
+        assert!(
+            !returned,
+            "the edit driver exited before the second notification"
+        );
+        let first_pid = first_pid.expect("original first worker");
+        let notified_at = observer
+            .query_one("SELECT extract(epoch FROM clock_timestamp())::float8", &[])
+            .expect("read the database clock before the second notify")
+            .get(0);
+        wait_for_independent_root(
+            &rt,
+            &mut run,
+            || {
+                let row = observer
+                    .query_one(
+                        "SELECT coalesce(bool_or(pid = $1 AND lock_key = $2), false),
+                                coalesce(bool_or(lock_key = $3), false),
+                                EXISTS (SELECT 1 FROM code_indexed_file_states
+                                        WHERE project_id::text = $4 AND file_path = 'src/other.rs')
+                           FROM (SELECT pid, (classid::bigint << 32) | objid::bigint AS lock_key
+                                   FROM pg_locks
+                                  WHERE locktype = 'advisory' AND objsubid = 1
+                                    AND database = (SELECT oid FROM pg_database
+                                                     WHERE datname = current_database())
+                                    AND mode = 'ShareLock' AND granted) locks",
+                        &[
+                            &first_pid,
+                            &keys.first_project,
+                            &keys.second_project,
+                            &OTHER,
+                        ],
+                    )
+                    .expect("observe both workers in the same lock snapshot");
+                (row.get(0), row.get(1), row.get(2))
+            },
+            || {
+                let released: bool = conn
+                    .query_one("SELECT pg_advisory_unlock($1)", &[&keys.second_file])
+                    .expect("release only the second file")
+                    .get(0);
+                assert!(
+                    released,
+                    "the fixture must hold the second file until overlap"
+                );
+            },
+            || trigger.notify_file_changed(&second, Path::new("src/other.rs")),
+            |phase, returned| {
+                format!(
+                    "{}; original first pid={first_pid}",
+                    barrier_diagnostic(phase, returned, Some(notified_at))
+                )
+            },
+        );
+    } else {
+        trigger.notify_file_changed(&second, Path::new("src/other.rs"));
+    }
     let mut indexed_other = || -> bool {
         observer
             .query_one(
@@ -1127,22 +1206,16 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
             .get(0)
     };
     let mut early = returned;
-    if !returned {
-        if interruption == EditInterruption::IndependentRoot {
-            early = wait_for_barrier(
-                &rt,
-                &mut run,
-                Duration::from_secs(3),
-                &mut indexed_other,
-                |returned| barrier_diagnostic("second root publishing its selector", returned),
-            );
-        } else if interruption == EditInterruption::Disabled {
+    if !returned && !independent {
+        if interruption == EditInterruption::Disabled {
             early = wait_for_barrier(
                 &rt,
                 &mut run,
                 Duration::from_secs(3),
                 || !trigger.is_ready(Instant::now()),
-                |returned| barrier_diagnostic("disabled trigger clearing pending edits", returned),
+                |returned| {
+                    barrier_diagnostic("disabled trigger clearing pending edits", returned, None)
+                },
             );
         } else {
             early = rt.block_on(async {
@@ -1155,7 +1228,7 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
         }
     }
     let started_while_locked = indexed_other();
-    conn.query_one("SELECT pg_advisory_unlock($1)", &[&key])
+    conn.query_one("SELECT pg_advisory_unlock($1)", &[&keys.first_file])
         .expect("release the file");
     let outcome = (!early).then(|| {
         rt.block_on(async {
@@ -1165,7 +1238,10 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
         })
     });
     let finished: bool = conn
-        .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&project_key])
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock($1)",
+            &[&keys.first_project],
+        )
         .expect("check that the worker released its project lock")
         .get(0);
     wait_for_batch(&hub, &trigger);
@@ -1178,7 +1254,7 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
         "a worker still held the project lock after {interruption:?}"
     );
     let outcome = outcome.unwrap();
-    let permitted = interruption == EditInterruption::IndependentRoot;
+    let permitted = independent;
     assert_eq!(
         started_while_locked, permitted,
         "second start at {interruption:?}"
