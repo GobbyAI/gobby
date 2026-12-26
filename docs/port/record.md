@@ -11049,3 +11049,38 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **Found Work** `crates/gdaemon/src/state_services.rs` publishes the existing fenced active pool for hook barrier classification after service startup, and clears the binding before service teardown. `crates/gdaemon/src/native_pools.rs` shares the existing two-second database wait bound with front-door authentication.
 - A latched Notification waited for a session row while barrier classification waited for an agent run row. Both operations used the serve pool. Classification now uses the lease-scoped active pool and the Notification drain keeps its serve connection. A fresh key lookup can reach the existing admission gate while both recovery operations are waiting.
 - If the serve pool is occupied anyway, the key lookup returns the existing typed unavailable response within the CLI deadline. Key usage bookkeeping runs separately with the captured write fence. Shutdown after admission opens still has the protected-runs wait in `crates/gdaemon/src/admin_lifecycle/bindings.rs` and the handoff guard in `crates/gdaemon/src/admin_lifecycle/handlers.rs`.
+
+### CHAT-2 AGY launch boundary (#27271)
+
+The native AGY host stays dormant. Before spawn it consumes the launch proof
+against the final launch inputs and the executable's current path and file
+identity. A same-user process with write access to the executable or its
+containing directories can still replace it between that check and exec, even
+on hosts with native file identity. Security accepted this residual for the
+dormant host only (`a11e6431`). Fake process validation exercises the Unix
+fixture path. Windows file-identity behavior is unverified in this slice.
+
+Before issuing the production proof, #27437 must verify the installed hook and
+ensure the executable and its parent directories are unwritable by the agent
+sandbox. An SRT launch also requires the proof to bind the exact immutable
+configuration bytes loaded by the wrapper.
+
+Before registering the host, require it to refuse every sandbox policy other
+than `Enabled`, even with a matching launch proof. A fake-child test must verify
+the refusal and confirm that no child starts. See “AGY launch proof and web-chat
+tool decisions (#27437)” for the production issuer's launch binding and
+enforcement requirements.
+
+AGY output has no per-prompt correlation ID. A duplicate terminal result that
+arrives after the next prompt write begins can appear to belong to that prompt.
+The host requires a terminal result to have been read before reusing the process
+and checks for unread stdout during preparation and immediately before writing.
+Before activation, run the host with real AGY to determine whether delayed
+terminal results occur, and obtain Windows runtime evidence for the host.
+
+Web chat Plan mode currently admits only `plans/*.md` directly in the provider's
+own directory (#27267, `990ff6e1`). Before activating AGY, verify where AGY
+1.1.21 actually writes its plans. The fixture uses
+`antigravity-cli/brain/<conversation>/`. If real AGY uses that location, admit
+only Markdown belonging to the chat's own conversation and test both admission
+and refusal.

@@ -42,22 +42,6 @@ pub(super) fn hook(hook_type: &str) -> Option<&'static HookCapability> {
     provider_capabilities(PROVIDER)?.get_hook(hook_type)
 }
 
-/// `normalize_agy_tool_name`: AGY's own table only.
-fn tool_name(name: &str) -> &str {
-    TOOL_NAMES
-        .iter()
-        .find_map(|&(from, to)| (from == name).then_some(to))
-        .unwrap_or(name)
-}
-
-/// `decode_agy_tool_args`.
-fn decode_args(value: &Value) -> Value {
-    match value {
-        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
-        _ => value.clone(),
-    }
-}
-
 fn normalize_file_args(raw_name: &str, args: &mut Map<String, Value>) {
     if let Some(path @ Value::String(_)) = args.get("Path").cloned() {
         match args.get("file_path") {
