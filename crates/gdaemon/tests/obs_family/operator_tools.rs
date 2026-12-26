@@ -93,7 +93,7 @@ async fn observe(address: SocketAddr, invocation: &Value) -> Result<Value> {
     if invocation["transport"] == "rest" {
         let reply = reqwest::Client::new()
             .post(format!("http://{address}/api/mcp/tools/call"))
-            .bearer_auth(replay_bearer())
+            .header(axum::http::header::AUTHORIZATION, replay_bearer())
             .json(&json!({
                 "server_name": invocation["server"],
                 "tool_name": invocation["tool"],

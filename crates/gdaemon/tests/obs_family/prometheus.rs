@@ -12,12 +12,17 @@ const WORKER: &str = concat!(
     "automation_events_total{component=\"cron\",outcome=\"fired\",project=\"second-private-fixture\"} 3\n",
     "# TYPE background_tasks_active gauge\n",
     "background_tasks_active 2\n",
-    "# TYPE daemon_uptime_seconds gauge\n",
-    "daemon_uptime_seconds 42\n",
+    "# TYPE memory_saves_succeeded_total counter\n",
+    "memory_saves_succeeded_total 42\n",
 );
+const RULE_SECONDS: &str = "rule_evaluation_duration_seconds";
+const PYTHON_BOUNDS: [&str; 14] = [
+    "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5", "5.0", "10.0", "30.0",
+    "60.0", "300.0",
+];
 
 enum WorkerReply {
-    Text(&'static str),
+    Text(String),
     NeverReady,
     Unavailable,
 }
@@ -47,10 +52,10 @@ impl InternalCall for Worker {
             assert_eq!(outbound.path, PATH);
             assert!(outbound.query.is_none());
             self.calls.fetch_add(1, Ordering::Relaxed);
-            match self.reply {
+            match &self.reply {
                 WorkerReply::Text(text) => Ok(Response::builder()
                     .header(CONTENT_TYPE, FORMAT)
-                    .body(Body::from(text))
+                    .body(Body::from(text.clone()))
                     .expect("fixture response")),
                 WorkerReply::NeverReady => std::future::pending().await,
                 WorkerReply::Unavailable => Err(InternalCallError::Unavailable),
@@ -75,7 +80,7 @@ fn metric(body: &str, series: &str) -> Result<f64> {
 async fn merges_native_and_python_series_once_after_privacy_filtering() -> Result<()> {
     let db = open_db().await?;
     seed_operator(&db).await?;
-    let worker = Worker::new(WorkerReply::Text(WORKER));
+    let worker = Worker::new(WorkerReply::Text(WORKER.to_owned()));
     let door = ObsDoor::with_metrics(&db, true, true, Some(worker.clone())).await?;
     Telemetry::global().inc_counter(
         "automation_events_total",
@@ -104,7 +109,7 @@ async fn merges_native_and_python_series_once_after_privacy_filtering() -> Resul
         15.0
     );
     assert_eq!(metric(body, "background_tasks_active")?, 1.0);
-    assert_eq!(metric(body, "daemon_uptime_seconds")?, 42.0);
+    assert_eq!(metric(body, "memory_saves_succeeded_total")?, 42.0);
     assert!(!body.contains(PRIVATE));
     assert!(!body.contains("second-private-fixture"));
     assert_eq!(worker.calls.load(Ordering::Relaxed), 1);
@@ -118,7 +123,9 @@ async fn keeps_native_metrics_when_the_worker_is_invalid_slow_or_unavailable() -
     let cookie = format!("gobby_session={TOKEN}");
     Telemetry::global().set_gauge("background_tasks_active", &[], 1.0);
     for worker_reply in [
-        WorkerReply::Text("daemon_uptime_seconds{session=\"private-python-project-fixture\" 42\n"),
+        WorkerReply::Text(
+            "daemon_uptime_seconds{session=\"private-python-project-fixture\" 42\n".to_owned(),
+        ),
         WorkerReply::NeverReady,
         WorkerReply::Unavailable,
     ] {
@@ -148,7 +155,7 @@ async fn both_export_switches_and_missing_auth_prevent_a_worker_scrape() -> Resu
         (true, false, "obs_admin_metrics_prometheus_off"),
         (true, true, "obs_admin_metrics_none"),
     ] {
-        let worker = Worker::new(WorkerReply::Text(WORKER));
+        let worker = Worker::new(WorkerReply::Text(WORKER.to_owned()));
         let door = ObsDoor::with_metrics(&db, metrics, prometheus, Some(worker.clone())).await?;
         let authenticated = !metrics || !prometheus;
         let reply = door
@@ -162,6 +169,65 @@ async fn both_export_switches_and_missing_auth_prevent_a_worker_scrape() -> Resu
             assert_eq!(reply.json()?["code"], "missing_auth");
         }
         assert_eq!(worker.calls.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+fn worker_histogram(bounds: &[&str]) -> Result<String> {
+    use std::fmt::Write;
+
+    let mut text = format!("# TYPE {RULE_SECONDS} histogram\n");
+    for le in bounds {
+        let count = u8::from(le.parse::<f64>()? >= 0.02);
+        writeln!(
+            text,
+            "{RULE_SECONDS}_bucket{{le=\"{le}\",result=\"allow\",rule=\"{PRIVATE}\"}} {count}"
+        )?;
+    }
+    writeln!(
+        text,
+        "{RULE_SECONDS}_bucket{{le=\"+Inf\",result=\"allow\",rule=\"{PRIVATE}\"}} 1"
+    )?;
+    writeln!(
+        text,
+        "{RULE_SECONDS}_count{{result=\"allow\",rule=\"{PRIVATE}\"}} 1"
+    )?;
+    writeln!(
+        text,
+        "{RULE_SECONDS}_sum{{result=\"allow\",rule=\"{PRIVATE}\"}} 0.02"
+    )?;
+    Ok(text)
+}
+
+#[tokio::test]
+async fn sums_compatible_histogram_buckets_and_retains_native_on_incompatible_bounds() -> Result<()>
+{
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    Telemetry::global().observe_histogram(RULE_SECONDS, &[("result", "allow")], 0.003);
+    let cookie = format!("gobby_session={TOKEN}");
+
+    for (bounds, count, sum) in [
+        (PYTHON_BOUNDS.as_slice(), 2.0, 0.023),
+        (&PYTHON_BOUNDS[..2], 1.0, 0.003),
+    ] {
+        let worker = Worker::new(WorkerReply::Text(worker_histogram(bounds)?));
+        let door = ObsDoor::with_metrics(&db, true, true, Some(worker.clone())).await?;
+        let reply = door.get(PATH, Some(&cookie)).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        let body = std::str::from_utf8(&reply.bytes)?;
+        let count_series = format!("{RULE_SECONDS}_count{{result=\"allow\"}}");
+        let sum_series = format!("{RULE_SECONDS}_sum{{result=\"allow\"}}");
+        let infinite_bucket = format!("{RULE_SECONDS}_bucket{{le=\"+Inf\",result=\"allow\"}}");
+        let first_bucket = format!("{RULE_SECONDS}_bucket{{le=\"0.005\",result=\"allow\"}}");
+        let third_bucket = format!("{RULE_SECONDS}_bucket{{le=\"0.025\",result=\"allow\"}}");
+        assert_eq!(metric(body, &count_series)?, count);
+        assert_eq!(metric(body, &infinite_bucket)?, count);
+        assert_eq!(metric(body, &first_bucket)?, 1.0);
+        assert_eq!(metric(body, &third_bucket)?, count);
+        assert!((metric(body, &sum_series)? - sum).abs() < 1e-12);
+        assert!(!body.contains(PRIVATE));
+        assert_eq!(worker.calls.load(Ordering::Relaxed), 1);
     }
     Ok(())
 }
