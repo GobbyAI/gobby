@@ -867,6 +867,80 @@ async fn expiry_pages_past_fifty_refused_worktrees() -> Result<()> {
 }
 
 #[tokio::test]
+async fn expiry_continues_after_one_candidate_statement_is_cancelled() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let blocked = fixture.checkout(Kind::Worktree, "admission-timeout")?;
+    let eligible = fixture.checkout(Kind::Worktree, "after-timeout")?;
+    let blocked_id = fixture
+        .register_expired(Kind::Worktree, "admission-timeout", &blocked)
+        .await?;
+    fixture
+        .register_expired(Kind::Worktree, "after-timeout", &eligible)
+        .await?;
+    let mut conn = fixture.pool.get().await?;
+    conn.execute(
+        "UPDATE worktrees SET cleanup_after = '2019-01-01T00:00:00+00:00' WHERE id = $1",
+        &[&blocked_id],
+    )
+    .await?;
+    let barrier = conn.transaction().await?;
+    barrier
+        .query_one(
+            "SELECT id FROM worktrees WHERE id = $1 FOR UPDATE",
+            &[&blocked_id],
+        )
+        .await?;
+
+    // A PostgreSQL statement timeout uses the same SQLSTATE as an explicit cancellation.
+    // Cancel the fixture's blocked admission query without waiting for a wall-clock timeout.
+    let cancel_blocked_query = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(waiter) = barrier
+                .query_opt(
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                     AND application_name = 'gobby-gdaemon-hourly-isolation-test'
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                    &[],
+                )
+                .await?
+            {
+                let pid = waiter.get::<_, i32>(0);
+                let cancelled = barrier
+                    .query_one("SELECT pg_cancel_backend($1)", &[&pid])
+                    .await?
+                    .get::<_, bool>(0);
+                ensure!(cancelled, "cancel the fixture's candidate recheck");
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let expiry = fixture.run(EXPIRED_WORKTREES);
+    tokio::pin!(expiry);
+    tokio::select! {
+        result = &mut expiry => {
+            result?;
+            anyhow::bail!("expiry finished before reaching the blocked checkout");
+        }
+        result = cancel_blocked_query => result.context("wait for candidate admission")??,
+    }
+    barrier.commit().await?;
+    expiry.await?;
+
+    assert!(blocked.join("tracked.txt").is_file());
+    assert!(
+        !eligible.exists(),
+        "checkout after the cancelled row survived"
+    );
+    assert_eq!(
+        fixture.rows(Kind::Worktree).await?,
+        BTreeSet::from([blocked_id])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_cleanup_continues_after_a_database_error_for_one_row() -> Result<()> {
     let fixture = Fixture::new().await?;
     let blocked = fixture.home.join("blocked-absent");
