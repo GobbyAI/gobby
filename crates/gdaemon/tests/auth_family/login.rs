@@ -605,13 +605,15 @@ fn db_error_503() {
 /// Login catches no database error in Python, so the global handler logs it once: an error
 /// record for a failed statement, a warning for a hub pool outage
 /// (`src/gobby/servers/routes/auth.py:145-160`, `src/gobby/servers/exception_handlers.py:107-132`).
-/// Only the answer is the front door's 503.
+/// The front door answers with 503 and adds a fixed error class to the log record.
 #[test]
-fn db_errors_are_logged_as_the_global_handler_logs_them() {
+fn db_errors_are_logged_with_fixed_error_classes() {
     const UNHANDLED: &str = "ERROR gobby_daemon::auth_family::status: \
-         Unhandled exception in HTTP server method=\"POST\" path=\"/api/auth/login\"";
+         Unhandled exception in HTTP server method=\"POST\" path=\"/api/auth/login\" \
+         error_class=\"database\"";
     const OUTAGE: &str = "WARN gobby_daemon::auth_family::status: \
-         Hub temporarily unavailable for HTTP request method=\"POST\" path=\"/api/auth/login\"";
+         Hub temporarily unavailable for HTTP request method=\"POST\" path=\"/api/auth/login\" \
+         error_class=\"pool\"";
     let Some(mut fx) = Fixture::open(&stand_in_hash(PASSWORD)) else {
         return;
     };
