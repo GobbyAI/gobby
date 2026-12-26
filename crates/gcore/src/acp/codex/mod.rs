@@ -295,6 +295,14 @@ impl CodexClient {
         self.shared.unsubscribe(subscription.0);
     }
 
+    #[cfg(test)]
+    fn register_notification_observer(
+        &self,
+        _method: &str,
+        _observer: Arc<dyn Fn(&Value) + Send + Sync>,
+    ) {
+    }
+
     /// Answer server requests that have no exact handler.
     pub fn register_approval_handler(&self, handler: CodexApprovalCallback) {
         lock(&self.shared.handlers).approval = Some(handler);
