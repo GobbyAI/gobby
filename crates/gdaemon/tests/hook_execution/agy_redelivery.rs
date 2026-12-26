@@ -2,7 +2,8 @@ use super::*;
 use gobby_core::write_fence::WriteFence;
 
 fn envelope(call: u32) -> String {
-    format!("n-1767225600000-agy-redelivery-{call}")
+    let timestamp = 1_767_225_500_000 + i64::from(call);
+    format!("n-{timestamp}-agy-redelivery-{call}")
 }
 
 fn receipt_store(hub: &Hub) -> Result<Arc<dyn ReceiptPreparation>> {
@@ -343,6 +344,66 @@ fn an_older_turn_start_does_not_refill_the_current_turn() -> Result<()> {
         ],
         [0, 1, 1, 2],
         "an older envelope cannot reset a newer turn",
+    );
+    Ok(())
+}
+
+#[test]
+fn an_older_turn_start_first_seen_late_does_not_refill_the_current_turn() -> Result<()> {
+    let hub = agy_hub()?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let store = receipt_store(&hub)?;
+    assert!(forces(&post_invocation(&hub, &store, 1, 7)?));
+
+    let newer = agy(&hub, "PreInvocation", invocation_fields(0)).envelope(&envelope(4));
+    invoke_delivery(&hub, &store, &newer, allow)?;
+    let after_newer = budget(&mut admin, SESSION)?;
+    assert!(forces(&post_invocation(&hub, &store, 5, 7)?));
+
+    // This start has a distinct durable envelope ID, and has never reached the store.
+    let older = agy(&hub, "PreInvocation", invocation_fields(0)).envelope(&envelope(2));
+    invoke_delivery(&hub, &store, &older, allow)?;
+    assert_eq!(
+        [after_newer, budget(&mut admin, SESSION)?],
+        [0, 1],
+        "the current turn resets once and an unseen older start leaves it charged",
+    );
+    Ok(())
+}
+
+#[test]
+fn a_continuation_older_than_the_receipt_retention_window_cannot_spend() -> Result<()> {
+    let hub = agy_hub()?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let store = receipt_store(&hub)?;
+    let cutoff = "2025-12-31T00:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()?
+        .timestamp_millis();
+    let eligible = agy(&hub, "PostInvocation", json!({"executionNum": 7}))
+        .envelope(&format!("n-{cutoff}-agy-at-retention-boundary"));
+    assert!(forces(&invoke_delivery(&hub, &store, &eligible, deny)?));
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+
+    let expired = agy(&hub, "PostInvocation", json!({"executionNum": 7}))
+        .envelope(&format!("n-{}-agy-before-retention-boundary", cutoff - 1));
+    let (answer, _, _) = run_passes(&hub, &expired, (allow, deny), Some(store))?;
+    let refused = match answer {
+        Err(AdapterExecutionError::Unavailable { .. }) => true,
+        Ok((response, _)) => {
+            !forces(&response) && response.get("_gobby_delivery_receipt").is_none()
+        }
+        Err(error) => anyhow::bail!("unexpected expired delivery result: {error:?}"),
+    };
+    let rows: i64 = admin
+        .query_one(
+            "SELECT COUNT(*) FROM hook_receipt_effects WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )?
+        .get(0);
+    assert_eq!(
+        (refused, budget(&mut admin, SESSION)?, rows),
+        (true, 1, 1),
+        "an expired delivery cannot spend budget or change the receipt inventory",
     );
     Ok(())
 }
