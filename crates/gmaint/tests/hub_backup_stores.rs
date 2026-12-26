@@ -498,13 +498,13 @@ async fn qdrant_rejects_snapshot_names_with_path_components() {
     .await
     .unwrap()
     .expect_err("a snapshot name with a path component must be refused");
+    assert!(error.to_string().contains("snapshot name"), "{error}");
     let requests = tokio::time::timeout(WAIT, server)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(requests.len(), 4);
-    assert!(error.to_string().contains("snapshot name"));
     assert!(!error.to_string().contains(API_KEY));
     assert!(!root.path().join("qdrant/memory.snapshot").exists());
 }
@@ -531,6 +531,7 @@ async fn qdrant_refuses_redirect_and_reports_failed_snapshot_cleanup() {
     .await
     .unwrap()
     .expect_err("snapshot download cannot follow a redirect");
+    assert!(error.to_string().contains("ours.snapshot"), "{error}");
     let requests = tokio::time::timeout(WAIT, server)
         .await
         .unwrap()
@@ -546,7 +547,6 @@ async fn qdrant_refuses_redirect_and_reports_failed_snapshot_cleanup() {
             .await
             .is_err()
     );
-    assert!(error.to_string().contains("ours.snapshot"));
     assert!(!error.to_string().contains(API_KEY));
     assert!(!root.path().join("qdrant/memory.snapshot").exists());
 }
@@ -562,10 +562,10 @@ async fn a_stuck_save_times_out() {
     .await
     .unwrap()
     .expect_err("a stuck BGSAVE must fail at its own limit");
+    assert!(error.to_string().contains("BGSAVE"), "{error}");
     let calls = fake.calls("redis-argv");
     assert!(calls.contains("<BGSAVE>"));
     assert!(calls.contains("<persistence>"));
-    assert!(error.to_string().contains("BGSAVE"));
     assert!(!fake.calls("docker-argv").contains("<cp>"));
     assert!(!root.path().join("falkordb/dump.rdb").exists());
 }
@@ -583,10 +583,10 @@ async fn falkor_requires_both_fresh_timestamp_and_success_status() {
         .await
         .unwrap()
         .expect_err("both freshness and successful completion are required");
+        assert!(error.to_string().contains(diagnostic), "{error}");
         let calls = fake.calls("redis-argv");
         assert!(calls.contains("<BGSAVE>"));
         assert!(calls.matches("<LASTSAVE>").count() >= 2);
-        assert!(error.to_string().contains(diagnostic), "{error}");
         assert!(!fake.calls("docker-argv").contains("<cp>"));
     }
 }
