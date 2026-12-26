@@ -8,3 +8,247 @@ pub struct Options {}
 pub fn run(_options: Options, caller: Caller) -> i32 {
     not_ported("postgres-admin", caller)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::Path;
+
+    use gobby_core::postgres::connect_readwrite_without_grant;
+    use gobby_test_support::database::start_run_database;
+    use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+
+    use super::{AdminConnection, Operation, Options, dispatch};
+
+    #[test]
+    fn an_unmarked_caller_without_a_credential_cannot_open_the_hub() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let result = dispatch(
+            Options {
+                operation: Operation::ScopedRoles,
+            },
+            || gobby_core::activation::refusal_for_test("postgres-admin", home.path()),
+            || panic!("a caller without an operator credential reached hub setup"),
+        );
+        let failure = result.expect_err("an unmarked caller without a credential must be refused");
+        assert_eq!(failure.class(), "spawned_agent_refused");
+        Ok(())
+    }
+
+    #[test]
+    fn repair_holds_one_lock() -> anyhow::Result<()> {
+        let url = database_url_for_tests()?;
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+        let database = start_run_database(&guard)?;
+        let mut connection = connect_readwrite_without_grant(database.url())
+            .map_err(|_| io::Error::other("could not connect to the isolated repair fixture"))?;
+        connection.batch_execute(
+            "CREATE SCHEMA pdb;
+             CREATE TABLE repair_fixture (id bigint);
+             CREATE INDEX code_symbols_search_bm25 ON repair_fixture (id);
+             CREATE INDEX code_content_search_bm25 ON repair_fixture (id);
+             CREATE TABLE repair_observation (index_oid oid, owns_lock boolean);
+             CREATE TABLE repair_initial_node AS
+             SELECT pg_relation_filenode('code_symbols_search_bm25'::regclass) AS node;
+             CREATE FUNCTION pdb.verify_index(index_name regclass, on_error_stop boolean)
+             RETURNS TABLE(check_name text, passed boolean, details text)
+             LANGUAGE SQL VOLATILE AS $$
+               INSERT INTO repair_observation
+               SELECT index_name::oid, EXISTS (
+                 SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid()
+                   AND locktype = 'advisory' AND granted
+                   AND classid::bigint = ((hashtextextended('gobby:code-index-bm25-repair', 0) >> 32) & 4294967295)
+                   AND objid::bigint = (hashtextextended('gobby:code-index-bm25-repair', 0) & 4294967295)
+               );
+               SELECT 'fixture-health'::text,
+                    index_name <> 'code_symbols_search_bm25'::regclass
+                    OR pg_relation_filenode(index_name) <> (SELECT node FROM repair_initial_node),
+                    NULL::text;
+             $$;",
+        )?;
+        let home = tempfile::tempdir()?;
+        let result = run_as_operator(home.path(), database.url(), Operation::RepairCodeIndex);
+        let report =
+            result.map_err(|_| io::Error::other("repair did not produce a status report"))?;
+        assert_eq!(report["healthy"], true);
+        let indexes = report["indexes"]
+            .as_array()
+            .expect("repair index status list");
+        let repaired: Vec<_> = indexes
+            .iter()
+            .filter(|index| index["repaired"] == true)
+            .filter_map(|index| index["name"].as_str())
+            .collect();
+        assert_eq!(repaired, ["public.code_symbols_search_bm25"]);
+        let observed = connection.query_one(
+            "SELECT count(*), count(DISTINCT index_oid), bool_and(owns_lock)
+             FROM repair_observation",
+            &[],
+        )?;
+        assert_eq!(observed.get::<_, i64>(0), 4, "two checks before and after");
+        assert_eq!(
+            observed.get::<_, i64>(1),
+            2,
+            "both required indexes checked"
+        );
+        assert!(
+            observed.get::<_, bool>(2),
+            "every check held the repair lock"
+        );
+        drop(connection);
+        database.teardown()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_revoke_touches_one_execution() -> anyhow::Result<()> {
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime};
+
+        use gobby_core::postgres_pool::{Pool, PoolSettings};
+        use gobby_core::schema::{SchemaRunner, schema_identity};
+        use gobby_runtime::managed::{IssueRequest, ManagedCredentials, OwnerKind};
+        use gobby_test_support::database::start_migrated_run_database;
+        use uuid::Uuid;
+
+        let url = database_url_for_tests()?;
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+        let identity = schema_identity();
+        let database = start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut connection = connect_readwrite_without_grant(url)
+                    .map_err(|_| io::Error::other("could not connect to the role fixture"))?;
+                SchemaRunner::new(&mut connection, "public")?.apply()?;
+                Ok(())
+            },
+        )?;
+        let home = tempfile::tempdir()?;
+        let machine = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        let project = Uuid::new_v4();
+        let runs = [Uuid::new_v4(), Uuid::new_v4()];
+        let sessions = [Uuid::new_v4(), Uuid::new_v4()];
+        std::fs::write(home.path().join("machine_id"), machine.to_string())?;
+        let mut connection = connect_readwrite_without_grant(database.url())
+            .map_err(|_| io::Error::other("could not connect to the isolated role fixture"))?;
+        connection.execute(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ($1, 'postgres-admin-fixture@example.invalid', 'fixture', 'unused')",
+            &[&owner],
+        )?;
+        connection.execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&machine, &owner],
+        )?;
+        connection.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'postgres-admin-fixture')",
+            &[&project],
+        )?;
+        for (run, session) in runs.iter().zip(&sessions) {
+            connection.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id) \
+                 VALUES ($1, $2, $3, 'postgres-admin-fixture', $4)",
+                &[session, &session.to_string(), &machine, &project],
+            )?;
+            connection.execute(
+                "INSERT INTO agent_runs (id, parent_session_id, machine_id, provider, prompt) \
+                 VALUES ($1, $2, $3, 'postgres-admin-fixture', 'fixture')",
+                &[run, session, &machine],
+            )?;
+            connection.execute(
+                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+                &[run, session],
+            )?;
+        }
+
+        let manager = ManagedCredentials::new(
+            Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-postgres-admin-fixture".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?),
+            database.url().to_owned(),
+            machine,
+            home.path().join("runtime/managed-executions"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let issue = |index: usize| {
+            runtime
+                .block_on(manager.issue(IssueRequest {
+                    managed_execution_id: runs[index],
+                    owner_kind: OwnerKind::AgentRun,
+                    session_id: sessions[index],
+                    agent_run_id: Some(runs[index]),
+                    expires_at: SystemTime::now() + Duration::from_secs(60),
+                    requested_project_path: None,
+                }))
+                .map_err(|_| io::Error::other("could not issue the isolated role fixture"))
+        };
+        let named = issue(0)?;
+        let sibling = issue(1)?;
+
+        let result = run_as_operator(
+            home.path(),
+            database.url(),
+            Operation::ForceRevokeRun {
+                execution_id: runs[0],
+                release: false,
+            },
+        );
+        let named_retired = !named.bootstrap_path.exists();
+        let sibling_kept = sibling.bootstrap_path.exists();
+        let live = |run| {
+            runtime
+                .block_on(manager.live_binding_generation(run))
+                .ok()
+                .flatten()
+        };
+        let generations = (live(runs[0]), live(runs[1]));
+        for run in runs {
+            runtime
+                .block_on(manager.revoke(run, None, "test-cleanup"))
+                .map_err(|_| io::Error::other("could not revoke the isolated role fixture"))?;
+        }
+        drop(manager);
+        drop(runtime);
+        drop(connection);
+        database.teardown()?;
+
+        let output =
+            result.map_err(|_| io::Error::other("force-revoke did not return a status"))?;
+        assert_eq!(output["revoked_count"], 1);
+        assert!(named_retired && sibling_kept);
+        assert_eq!(generations, (None, Some(1)));
+        Ok(())
+    }
+
+    fn run_as_operator(
+        home: &Path,
+        url: &str,
+        operation: Operation,
+    ) -> Result<serde_json::Value, super::Failure> {
+        let bootstrap = home.join(".gobby");
+        std::fs::create_dir(&bootstrap).expect("create the fixture account directory");
+        std::fs::write(bootstrap.join("bootstrap.yaml"), "mode: standalone\n")
+            .expect("write the fixture operator credential");
+        dispatch(
+            Options { operation },
+            || gobby_core::activation::refusal_for_test("postgres-admin", home),
+            || {
+                Ok(AdminConnection {
+                    home: home.to_path_buf(),
+                    url: url.into(),
+                })
+            },
+        )
+    }
+}
