@@ -53,6 +53,7 @@ impl Rereads {
     fn read(&self) -> HubPorts {
         let rereads = self.clone();
         HubPorts {
+            pool: None,
             pending: Arc::new(move |run_id| {
                 let rereads = rereads.clone();
                 Box::pin(async move {
@@ -104,7 +105,10 @@ pub(crate) async fn attempt_for_worker_test<C: WorkerChannel + Send + 'static>(
     } else {
         existing(run_id)
     };
-    attempt(ops, pending, &handoff).await
+    matches!(
+        attempt(ops, pending, &handoff, None).await,
+        Attempt::Settled
+    )
 }
 
 fn existing_frame(run_id: Uuid) -> (String, Value) {
@@ -177,7 +181,12 @@ async fn a_completion_retry_keeps_the_authority_captured_at_admission() -> Resul
         let rereads = Rereads::answering([Ok(1), Ok(0)]);
         let lease_pool = pool("postgresql://unused@127.0.0.1/unused")?;
         lease_pool.rebind_fence(WriteFence::new("completion-retry-fixture", 1));
-        let (delivery, stop) = completion_delivery(attached(&worker), rereads.read(), recovered());
+        let lease_pool = Arc::new(lease_pool);
+        let ports = HubPorts {
+            pool: Some(Arc::clone(&lease_pool)),
+            ..rereads.read()
+        };
+        let (delivery, stop) = completion_delivery(attached(&worker), ports, recovered());
 
         assert_eq!(delivery.deliver_completion(handoff).await, Ok(()));
         sleep(Duration::from_secs(1)).await;

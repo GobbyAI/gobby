@@ -118,7 +118,11 @@ async fn lease_loss_during_a_late_completion_prevents_the_followup_write() -> Re
     let lease_pool = pool("postgresql://unused@127.0.0.1/unused")?;
     let fence = WriteFence::new("completion-late-loss", 1);
     lease_pool.rebind_fence(fence.clone());
-    let (delivery, stop) = completion_delivery(attached(&worker), pending.read(), recovered());
+    let ports = HubPorts {
+        pool: Some(Arc::new(lease_pool)),
+        ..pending.read()
+    };
+    let (delivery, stop) = completion_delivery(attached(&worker), ports, recovered());
     assert_eq!(delivery.deliver_completion(existing(RUN)).await, Ok(()));
     sleep(Duration::from_secs(36)).await;
     fence.mark_lost();
