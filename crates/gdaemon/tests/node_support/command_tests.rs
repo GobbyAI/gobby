@@ -763,7 +763,12 @@ async fn stop_exact_requires_original_epoch_to_prove_absence() -> Result<()> {
 
 #[tokio::test]
 async fn stop_exact_kills_only_the_present_pair_at_the_original_epoch() -> Result<()> {
-    let (reply, kills) = stop_exact_present(Some(fake_gterm::EPOCH)).await?;
+    let (reply, kills) = stop_exact_present(
+        Some(fake_gterm::EPOCH),
+        "KILL",
+        fake_gterm::KillOutcome::Stopped,
+    )
+    .await?;
     ok(
         &reply,
         "stop-present",
@@ -777,7 +782,12 @@ async fn stop_exact_kills_only_the_present_pair_at_the_original_epoch() -> Resul
 
 #[tokio::test]
 async fn stop_exact_leaves_a_present_pair_at_an_unproven_changed_epoch() -> Result<()> {
-    let (reply, kills) = stop_exact_present(Some("previous-host-epoch")).await?;
+    let (reply, kills) = stop_exact_present(
+        Some("previous-host-epoch"),
+        "KILL",
+        fake_gterm::KillOutcome::Stopped,
+    )
+    .await?;
     ok(
         &reply,
         "stop-present",
@@ -789,13 +799,49 @@ async fn stop_exact_leaves_a_present_pair_at_an_unproven_changed_epoch() -> Resu
 
 #[tokio::test]
 async fn stop_exact_leaves_a_present_pair_without_an_epoch_witness() -> Result<()> {
-    let (reply, kills) = stop_exact_present(None).await?;
+    let (reply, kills) = stop_exact_present(None, "KILL", fake_gterm::KillOutcome::Stopped).await?;
     ok(
         &reply,
         "stop-present",
         json!({"status":"unproven","observed_host_epoch":fake_gterm::EPOCH}),
     );
     assert!(kills.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_is_unproven_after_term_if_pair_is_still_listed() -> Result<()> {
+    let (reply, kills) = stop_exact_present(
+        Some(fake_gterm::EPOCH),
+        "TERM",
+        fake_gterm::KillOutcome::StillListed,
+    )
+    .await?;
+    ok(
+        &reply,
+        "stop-present",
+        json!({"status":"unproven","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0]["signal"], "TERM");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_is_unproven_if_killed_false_and_pair_is_absent() -> Result<()> {
+    let (reply, kills) = stop_exact_present(
+        Some(fake_gterm::EPOCH),
+        "TERM",
+        fake_gterm::KillOutcome::AbsentWithoutProof,
+    )
+    .await?;
+    ok(
+        &reply,
+        "stop-present",
+        json!({"status":"unproven","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0]["signal"], "TERM");
     Ok(())
 }
 
@@ -839,9 +885,10 @@ async fn stop_exact_reconnects_and_stops_the_carried_pair_after_handover() -> Re
         .filter_map(|request| request["method"].as_str())
         .filter(|method| matches!(*method, "list" | "hello" | "kill"))
         .collect();
-    assert_eq!(methods, ["list", "hello", "list", "kill"]);
-    let kill = requests
-        .last()
+    assert_eq!(methods, ["list", "hello", "list", "kill", "list"]);
+    let kill = requests[request_offset..]
+        .iter()
+        .find(|request| request["method"] == "kill")
         .context("carried slot gets a kill request")?;
     assert_eq!(kill["host_terminal_id"], "carried-slot");
     let after = control.call(|client| Box::pin(client.ping())).await?;
@@ -932,11 +979,16 @@ async fn stop_exact_is_unproven_when_the_host_cannot_be_reached() -> Result<()> 
     Ok(())
 }
 
-async fn stop_exact_present(expected_epoch: Option<&str>) -> Result<(Value, Vec<Value>)> {
+async fn stop_exact_present(
+    expected_epoch: Option<&str>,
+    signal: &str,
+    kill_outcome: fake_gterm::KillOutcome,
+) -> Result<(Value, Vec<Value>)> {
     let fixture = CommandsFixture::new(false).await?;
     let run_id = uuid::Uuid::new_v4().to_string();
     let terminal_id = uuid::Uuid::new_v4().to_string();
     fixture.known(&run_id, &terminal_id).await?;
+    fixture.launch.host.set_kill_outcome(kill_outcome);
     fixture.launch.host.set_inventory(vec![
         json!({
             "terminal_id": terminal_id, "spawn_key": uuid::Uuid::new_v4().to_string(),
@@ -953,7 +1005,7 @@ async fn stop_exact_present(expected_epoch: Option<&str>) -> Result<(Value, Vec<
             "agent.stop_exact",
             json!({
                 "run_id": run_id, "terminal_id": terminal_id,
-                "expected_host_epoch": expected_epoch, "signal": "KILL",
+                "expected_host_epoch": expected_epoch, "signal": signal,
             }),
         ))
         .await;
