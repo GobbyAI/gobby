@@ -620,6 +620,68 @@ async fn leaving_plan_mode_without_a_plan_is_denied_unasked() {
     assert_eq!(rig.count(LifecycleEvent::PlanPermissionRequest), 0);
 }
 
+/// The CLI has written `text` to a file of the project and reports it.
+const WROTE: &str = r#"
+os.makedirs(inside('.gobby/plans'), exist_ok=True)
+PLAN = inside('.gobby/plans/plan.md')
+
+def wrote(path, text):
+    with open(path, 'w') as file:
+        file.write(text)
+    answer(hook("PostToolUse", tool_name="Write", tool_input={"file_path": path, "content": text},
+                tool_response="text", tool_use_id="w1"))
+
+"#;
+
+#[tokio::test]
+async fn a_plan_the_chat_wrote_to_a_file_is_shown_and_can_be_approved() {
+    let rig = rig(
+        ChatMode::Plan,
+        &format!(
+            "{WROTE}opening()\nrequest()\nwrote(PLAN, 'the plan')\ndone()\n\
+             opening()\nrequest()\ncall('ExitPlanMode', {{}}, 'p1')\ndone()\nidle()\n"
+        ),
+    );
+    rig.turn("first").await;
+    rig.send("chat_message", "second").await;
+    let approve = PlanDecision::Approve { option_id: None };
+    assert!(rig.decide_plan("p1", approve).await);
+    assert!(rig.finished("second").await);
+    assert_eq!(rig.answers("permission"), [allowed(json!({}))]);
+    let mut shown = rig.frames();
+    shown.retain(|frame| frame["type"] == "plan_pending_approval");
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["plan_content"], "the plan");
+}
+
+#[tokio::test]
+async fn only_a_plan_file_the_chat_wrote_itself_is_read() {
+    for (case, body) in [
+        (
+            "written by another chat",
+            "with open(PLAN, 'w') as file:\n    file.write('the plan')\n",
+        ),
+        ("no plan file", "wrote(inside('notes.md'), 'the plan')\n"),
+        ("empty", "wrote(PLAN, ' ')\n"),
+        (
+            "replaced by a link",
+            "wrote(PLAN, 'the plan')\nwrote(inside('notes.md'), 'other')\n\
+             os.remove(PLAN)\nos.symlink(inside('notes.md'), PLAN)\n",
+        ),
+    ] {
+        let rig = one_turn(
+            ChatMode::Plan,
+            &format!("{WROTE}{body}call('ExitPlanMode', {{}}, 'p1')"),
+        );
+        rig.turn("first").await;
+        let answers = rig.answers("permission");
+        assert_eq!(answers.len(), 1, "{case}");
+        assert!(denied(&answers[0]), "{case}");
+        let asked = rig.count(LifecycleEvent::PlanPermissionRequest);
+        assert_eq!(asked, 0, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_model_that_enters_plan_mode_can_no_longer_write() {
     let rig = one_turn(
