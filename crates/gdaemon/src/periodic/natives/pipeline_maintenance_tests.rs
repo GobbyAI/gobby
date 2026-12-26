@@ -95,7 +95,7 @@ impl Fixture {
             database.url(),
             PoolSettings {
                 max_size: 4,
-                application_name: "pipeline-maintenance-test".into(),
+                application_name: "gobby-gdaemon-pipeline-maintenance-test".into(),
                 acquire_timeout: Duration::from_secs(10),
             },
         )?);
