@@ -415,7 +415,12 @@ fn only_the_session_on_the_execution_row_is_closed() {
     for (case, live, unowned) in [("mismatch", foreign, false), ("null", LIVE_CHILD, true)] {
         for decision in ["reject", "expiry"] {
             let token = format!("synthetic-token-{case}-{decision}");
-            let (run, _) = overdue(&fx, PROJECT, "gated", &token, 60);
+            let (run, step) = overdue(&fx, PROJECT, "gated", &token, 60);
+            if decision == "reject" {
+                fx.sql(&format!(
+                    "UPDATE step_executions SET started_at = clock_timestamp() WHERE id = '{step}'"
+                ));
+            }
             if unowned {
                 fx.sql(&format!(
                     "UPDATE pipeline_executions SET session_id = NULL WHERE id = '{run}'"
