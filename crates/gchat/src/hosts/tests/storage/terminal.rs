@@ -126,6 +126,7 @@ async fn completion_after_last_socket_rebinds_still_saves_history_usage_and_idle
         .expect("fixture turn starts");
     rig.receive_frames(&mut Vec::new(), |frame| frame["content"] == "ready to stop")
         .await?;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
     let mut other = rig.runtime.conversation(ID).context("live conversation")?;
     other.session_id = "22222222-0000-4000-8000-000000000099".into();
     rig.runtime.register_conversation("other".into(), other);
@@ -160,8 +161,12 @@ async fn completion_after_last_socket_rebinds_still_saves_history_usage_and_idle
     assert_eq!(row.try_get::<_, &str>(0)?, "idle");
     assert_eq!(row.try_get::<_, &str>(1)?, "finished-without-recipients");
     assert_eq!(row.try_get::<_, i64>(2)?, 3);
-    assert!(rig.frames().is_empty());
+    let frames = rig.frames();
     rig.start().await;
+    assert!(
+        frames.is_empty(),
+        "old turn reached rebound socket: {frames:?}"
+    );
     Ok(())
 }
 
@@ -176,6 +181,7 @@ async fn disconnect_during_stream_saves_partial_before_the_successor() -> Result
     rig.send("chat_message", lifecycle::ORPHAN_CANCEL).await;
     rig.receive_frames(&mut Vec::new(), |frame| frame["content"] == "ready to stop")
         .await?;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
     rig.runtime
         .disconnected(&rig.connection, WsDisconnectReason::SocketClose)
         .await
