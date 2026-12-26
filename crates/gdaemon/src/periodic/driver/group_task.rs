@@ -252,9 +252,9 @@ impl GroupTask {
                 .await
             {
                 Ok(iteration) => {
-                    let delay = iteration
-                        .next_delay
-                        .unwrap_or_else(|| self.cadence_delay(context.as_ref(), &iteration.result));
+                    let delay = iteration.next_delay.unwrap_or_else(|| {
+                        self.cadence_delay(context.as_ref(), &iteration.result, worker.is_none())
+                    });
                     let failure = (!iteration.result.ok).then_some(iteration.result.timed_out);
                     if let Some(timed_out) = failure.filter(|_| failure != previous_failure) {
                         tracing::warn!(
@@ -295,16 +295,25 @@ impl GroupTask {
         }
     }
 
-    /// The delay after an iteration that reported no explicit one. A group with a captured
-    /// cadence takes its interval from the attempt's epoch, and a failed run retries at the
-    /// lesser of that interval and its declared retry. Any other group keeps its fixed cadence.
-    fn cadence_delay(&self, context: Option<&AttemptContext>, result: &LastResult) -> Duration {
+    /// The delay after an iteration that reported no explicit one. The owning step's cadence
+    /// takes precedence, including its shorter failure retry. Workerless runs then use the
+    /// group's interval rule, with the fixed cadence as the default.
+    fn cadence_delay(
+        &self,
+        context: Option<&AttemptContext>,
+        result: &LastResult,
+        workerless: bool,
+    ) -> Duration {
         let captured = self.registry.captured_cadence(&self.spec.group);
         let Some((interval, retry)) = captured
             .zip(context)
             .map(|(resolve, context)| resolve(&context.epoch))
         else {
-            return self.spec.cadence.next;
+            return context
+                .filter(|_| workerless)
+                .map_or(self.spec.cadence.next, |context| {
+                    self.spec.native_interval(&context.epoch)
+                });
         };
         match retry {
             Some(retry) if !result.ok => interval.min(retry),
