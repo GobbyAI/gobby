@@ -48,6 +48,8 @@ struct Found {
     proven: Proven,
     /// The other thread that holds the pane.
     holder: Option<Uuid>,
+    /// The holder's transcript showed no open turn. It is never read under the locks.
+    holder_idle: bool,
 }
 
 impl NativeSeatRepair {
@@ -129,13 +131,19 @@ impl NativeSeatRepair {
         let (window, proven) =
             single_candidate(candidates).ok_or(Abort::Refused(Refusal::NoUniqueCandidate))?;
         let holder = other_holder(&proven.terminal, session.id);
+        let mut holder_idle = false;
         if let Some(holder) = holder {
             let holder = self
                 .pool
                 .transaction(None, async |tx| read_session(tx, holder).await)
                 .await?;
-            if let Some(holder) = &holder {
-                self.yields(claim, window, holder).await?;
+            if let Some(holder) = &holder
+                && self.needs_idle_holder(claim, window, holder)?
+            {
+                holder_idle = claim.turn.turn_open(holder.id).await == Some(false);
+                if !holder_idle {
+                    return Err(Abort::Refused(Refusal::HolderBusy));
+                }
             }
         }
         Ok(Found {
@@ -143,6 +151,7 @@ impl NativeSeatRepair {
             window,
             proven,
             holder,
+            holder_idle,
         })
     }
 
@@ -173,17 +182,18 @@ impl NativeSeatRepair {
             .flatten()
     }
 
-    /// Whether `holder` gives its pane up to the thread that `window` shows now. A holder that
-    /// runs elsewhere keeps it. So does one that may be in a turn, whose own agent may have put
-    /// the code on this screen.
-    async fn yields(
+    /// Whether `holder` gives its pane up only while its transcript shows no open turn: in a
+    /// turn, its own agent may have put the code on this screen. A holder that runs elsewhere
+    /// or sent a hook since the code keeps the pane. This reads no transcript and no row, so
+    /// it can run again under the row locks.
+    fn needs_idle_holder(
         &self,
         claim: &WindowClaim<'_>,
         window: Seat,
         holder: &SessionRow,
-    ) -> Result<(), Abort> {
+    ) -> Result<bool, Abort> {
         if !owner_status(holder.status.as_deref()) {
-            return Ok(());
+            return Ok(false);
         }
         let recorded = holder
             .terminal_context
@@ -193,15 +203,15 @@ impl NativeSeatRepair {
         if let Some((pid, start)) = recorded
             && !(pid == window.pid && create_time_matches(window.create_time, start))
         {
-            return self.process_gone(pid, start).map_err(Abort::Refused);
+            return self
+                .process_gone(pid, start)
+                .map(|()| false)
+                .map_err(Abort::Refused);
         }
-        let idle = claim.turn.turn_open(holder.id).await == Some(false)
-            && !claim.codes.hook_since(holder.id, claim.code.made);
-        if idle {
-            Ok(())
-        } else {
-            Err(Abort::Refused(Refusal::HolderBusy))
+        if claim.codes.hook_since(holder.id, claim.code.made) {
+            return Err(Abort::Refused(Refusal::HolderBusy));
         }
+        Ok(true)
     }
 
     /// Finds everything the search proved again under the row locks and binds the pane. The
@@ -232,7 +242,9 @@ impl NativeSeatRepair {
             .ok_or(Abort::Refused(Refusal::TerminalChanged))?;
         let rows = HookRows::new(&self.pool, &self.status, None, self.machine);
         for holder in locked.iter().filter(|row| row.id != session.id) {
-            self.yields(claim, found.window, holder).await?;
+            if self.needs_idle_holder(claim, found.window, holder)? && !found.holder_idle {
+                return Err(Abort::Refused(Refusal::HolderBusy));
+            }
             rows.replace_terminal_context_in(tx, holder.id, &without_window(holder))
                 .await?;
         }

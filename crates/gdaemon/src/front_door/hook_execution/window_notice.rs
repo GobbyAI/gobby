@@ -56,7 +56,11 @@ impl HookExecution {
         {
             Ok(Some(row)) => linker.codes.hook_arrived(row.id),
             Ok(None) => {}
-            Err(_) => tracing::warn!("The session of a Codex hook cannot be read"),
+            // Any holder may be the one in a turn now, so no open code may take a pane.
+            Err(_) => {
+                linker.codes.void_open();
+                tracing::warn!("The session of a Codex hook cannot be read");
+            }
         }
     }
 

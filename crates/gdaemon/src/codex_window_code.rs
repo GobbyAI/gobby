@@ -175,7 +175,11 @@ impl WindowCodes {
     }
 
     /// Ends every code that is open now.
-    pub fn void_open(&self) {}
+    pub fn void_open(&self) {
+        for thread in locked(&self.threads).values_mut() {
+            thread.newest = None;
+        }
+    }
 
     /// Notes that a hook of `session` arrived.
     pub fn hook_arrived(&self, session: Uuid) {
