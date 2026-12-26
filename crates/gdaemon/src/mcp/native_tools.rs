@@ -25,6 +25,11 @@ pub struct NativeTools {
 }
 
 impl NativeTools {
+    /// Supplies the external backend explicitly. The default has no native external backend.
+    pub fn with_external(self, _backend: Arc<super::external::ExternalBackend>) -> Self {
+        self
+    }
+
     /// Native tools over `registry`, routed by `table`, with caller sessions resolved by
     /// `sessions` and the post-dispatch hook that does nothing.
     pub fn new(
