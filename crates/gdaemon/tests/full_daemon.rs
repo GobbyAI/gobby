@@ -1,7 +1,6 @@
 //! Full-daemon harness tests: this checkout's gdaemon
 //! and Python worker on a per-run database of the isolated test hub. When `DATABASE_URL` is
-//! unset, older database-backed cases print a skip line and return. The `rust_runner_periodic`
-//! cases panic because they require the hub.
+//! unset, the database-backed cases fail.
 
 use std::fs;
 #[cfg(unix)]
@@ -17,7 +16,7 @@ use gobby_test_support::corpus_v2::{load_all_cases, load_manifest};
 use gobby_test_support::database::{create_database, database_exists};
 use gobby_test_support::full_daemon::{
     FullDaemon, FullDaemonError, SeedContext, TeardownStep, pid_alive, processes_in_run,
-    test_hub_url_or_skip,
+    required_test_hub_url,
 };
 #[cfg(unix)]
 use gobby_test_support::http_sender::post_json;
@@ -60,9 +59,9 @@ const DORMANCY_CASES: [&str; 13] = [
     "hooks_execute_bad_schema",
 ];
 
-/// The test hub URL from the process environment, or `None` after printing the skip line.
+/// The test hub URL from the process environment. Always `Some`: a missing hub panics.
 fn test_hub() -> Option<String> {
-    test_hub_url_or_skip(&|name| std::env::var(name).ok())
+    Some(required_test_hub_url())
 }
 
 /// The e2e fixture's database state, applied to the run database outside pytest: the canonical

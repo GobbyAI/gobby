@@ -70,7 +70,7 @@ use gobby_daemon::mcp::surface::GatewayMount;
 #[cfg(unix)]
 use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
 use gobby_test_support::database::RunDatabase;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -439,11 +439,7 @@ fn pairs(headers: &Value) -> Vec<(String, String)> {
 
 /// A fresh run database with the schema applied.
 fn run_database() -> RunDatabase {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => panic!("DATABASE_URL must name the isolated test hub"),
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     migrated_database(&guard).expect("start a migrated run database")

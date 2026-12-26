@@ -1,5 +1,5 @@
 //! Commit-link authority: path ownership (pure), claim authority and auto-link admission
-//! (hub-backed; skipped without `DATABASE_URL`, like every gtasks hub test).
+//! (hub-backed).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

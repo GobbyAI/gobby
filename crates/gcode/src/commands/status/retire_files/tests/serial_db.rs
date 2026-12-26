@@ -7,13 +7,13 @@ use serde_json::json;
 #[cfg(unix)]
 type IsolatedProjections = (FalkorConfig, reqwest::Url);
 
-/// The projection endpoints, or `Ok(None)` when either is unconfigured and the test skips. The
-/// graph store comes from the isolated-store helper, which refuses the live store's address.
+/// The projection endpoints, or `Ok(None)` when the vector store is unconfigured and the test
+/// skips. The graph store comes from the isolated-store helper, which refuses the live store's
+/// address; without its password the test fails.
 #[cfg(unix)]
 fn isolated_projections() -> anyhow::Result<Option<IsolatedProjections>> {
-    let Some(graph) = isolated_graph_config(&|name| std::env::var(name).ok())? else {
-        return Ok(None);
-    };
+    let graph = isolated_graph_config(&|name| std::env::var(name).ok())?
+        .expect("GOBBY_TEST_FALKOR_PASSWORD is not set: this test needs the isolated graph store");
     let Ok(raw_vector_url) = std::env::var("GCODE_RETIRE_TEST_QDRANT_URL") else {
         return Ok(None);
     };

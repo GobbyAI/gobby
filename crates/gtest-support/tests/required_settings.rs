@@ -4,7 +4,7 @@
 use std::process::Command;
 
 use gobby_test_support::{
-    falkor_store::isolated_falkor, full_daemon::test_hub_url_or_skip,
+    falkor_store::isolated_falkor, full_daemon::required_test_hub_url,
     hub_guard::database_url_for_tests,
 };
 
@@ -46,7 +46,7 @@ fn child_shared_hub_url() {
 #[ignore = "a child row: the_full_daemon_hub_url_is_required runs it"]
 fn child_full_daemon_hub_url() {
     // test-quality: allow NO_ASSERTION -- a child row whose result the parent row asserts on
-    let _ = test_hub_url_or_skip(&|name| std::env::var(name).ok());
+    let _ = required_test_hub_url();
 }
 
 #[test]

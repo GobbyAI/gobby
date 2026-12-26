@@ -2243,11 +2243,8 @@ mod falkor_store {
     )]
     #[serial_test::serial(serial_db)]
     fn production_sweep_closure_runs_end_to_end_on_the_isolated_store() {
-        let Some(store) =
-            gobby_test_support::falkor_store::isolated_falkor().expect("isolated graph store")
-        else {
-            return;
-        };
+        let store =
+            gobby_test_support::falkor_store::isolated_falkor().expect("isolated graph store");
         let graph = crate::config::FalkorConfig {
             host: store.host,
             port: store.port,

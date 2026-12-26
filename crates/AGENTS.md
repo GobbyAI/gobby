@@ -28,7 +28,9 @@ cargo fmt -p <package> -- --check         # drop --check to auto-format
 # (.config/nextest.toml routes DB-backed tests into a serial group; bare
 # `cargo test` bypasses that and flakes). Scope with -p or a filter —
 # workspace-wide runs are slow and mostly irrelevant to your change.
-cargo nextest run -p gobby-code
+# A test that needs a store fails when its setting is missing: DATABASE_URL for the
+# isolated test hub, GOBBY_TEST_FALKOR_PASSWORD for the isolated graph store. Without the
+# stores, select tests that need none with a filter, as here:
 cargo nextest run -p gobby-core -E 'test(grant)'
 cargo test --doc -p <package>             # nextest does not run doctests
 

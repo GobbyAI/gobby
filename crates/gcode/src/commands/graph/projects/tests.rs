@@ -60,9 +60,7 @@ mod falkor_store {
     /// node of another label or with no project is never listed.
     #[test]
     fn graph_projects_lists_namespaces() -> anyhow::Result<()> {
-        let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-            return Ok(());
-        };
+        let store = gobby_test_support::falkor_store::isolated_falkor()?;
         let config = gobby_core::config::FalkorConfig {
             host: store.host,
             port: store.port,
@@ -102,9 +100,7 @@ mod falkor_store {
     /// An absent graph has no namespaces, and listing it does not create it.
     #[test]
     fn listing_an_absent_graph_does_not_create_it() -> anyhow::Result<()> {
-        let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-            return Ok(());
-        };
+        let store = gobby_test_support::falkor_store::isolated_falkor()?;
         let config = gobby_core::config::FalkorConfig {
             host: store.host,
             port: store.port,

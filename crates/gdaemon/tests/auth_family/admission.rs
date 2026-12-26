@@ -76,7 +76,7 @@ struct Doors {
 }
 
 impl Doors {
-    /// `None` after a skip line when `DATABASE_URL` is unset.
+    /// Always `Some`: a missing hub panics.
     fn open() -> Option<Self> {
         let fx = Fixture::open()?;
         let runtime = runtime();

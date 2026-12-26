@@ -447,14 +447,7 @@ fn database_url_comes_from_the_shared_entry() {
 }
 
 pub(super) fn scratch_database() -> anyhow::Result<Option<(ScratchDatabase, Client)>> {
-    let database_url = match database_url_from(&|name| env::var(name).ok()) {
-        Ok(url) => url,
-        Err(gobby_test_support::hub_guard::DbUrlError::Unset) => {
-            eprintln!("DATABASE_URL is unset; skipping PostgreSQL schema test");
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let database_url = gobby_test_support::hub_guard::database_url_for_tests()?;
     ScratchDatabase::create(&database_url).map(Some)
 }
 

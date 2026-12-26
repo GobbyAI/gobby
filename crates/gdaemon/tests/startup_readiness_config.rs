@@ -52,8 +52,8 @@ const SENTINEL_QUERY: &str = "sentinel-query-3d";
 /// does not show it.
 const GRAPH_MARKER_NAME: &str = "graph-marker-sentinel-4e7c";
 
-/// A fresh run database on the test hub, or `None` after printing a skip line. The log capture is
-/// installed first, so every record a later read emits is captured.
+/// A fresh run database on the test hub. The log capture is installed first, so every record a
+/// later read emits is captured.
 fn run_database() -> Option<RunDatabase> {
     let _ = logs();
     ready_database()
@@ -586,7 +586,7 @@ struct Refusal {
 }
 
 /// The refusal a start reaches for `rows` beside a password reference whose unseal would fail
-/// (the home's key file is not the vector's), or `None` when no test hub is configured.
+/// (the home's key file is not the vector's).
 fn refusal_for(rows: &[(&str, String)], key: &str, value: &str) -> Option<Refusal> {
     let run = run_database()?;
     let home = home(Kek::Wrong);

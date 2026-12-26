@@ -335,9 +335,7 @@ impl Drop for GraphNamespace {
 /// overlay file also deletes its graph versions.
 #[test]
 fn a_deleted_overlay_file_leaves_the_graph() {
-    let store = isolated_falkor()
-        .expect("graph store guard")
-        .expect("graph retirement needs the isolated graph store: set GOBBY_TEST_FALKOR_PASSWORD");
+    let store = isolated_falkor().expect("graph store guard");
     let falkor = FalkorConfig {
         host: store.host,
         port: store.port,

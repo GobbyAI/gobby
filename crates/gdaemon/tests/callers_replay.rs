@@ -52,7 +52,7 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_test_support::credentials::write_capability_signing_key;
 use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token, mint_session_token};
 use gobby_test_support::database::RunDatabase;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
@@ -1096,11 +1096,7 @@ fn compare(case: &Case, credential: &str, observed: &Observed) -> Vec<String> {
 /// The run database the class A verifier reads, with the schema applied and the user and the
 /// cookie rows the callers recordings need. A logged-out cookie's row is removed again.
 fn hub_run_database() -> (RunDatabase, postgres::Client) {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => panic!("DATABASE_URL must name the isolated test hub"),
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = migrated_database(&guard).expect("start a migrated run database");
@@ -1438,16 +1434,16 @@ fn grant_routes_unclaimed_unless_runtime_grant_bound() {
     );
 }
 
-/// The code-index recordings on the runtime-grant routes, and whether each needs the graph
-/// store. The invalidation is last, because it ends the project's selection.
+/// The code-index recordings on the runtime-grant routes. The invalidation is last, because it
+/// ends the project's selection.
 #[cfg(unix)]
-const CODE_INDEX_GRANT_CASES: [(&str, bool); 6] = [
-    ("code_index_graph_clear_missing_project", false),
-    ("code_index_graph_rebuild_unknown_project", false),
-    ("code_index_invalidate_missing_project", false),
-    ("code_index_graph_clear_ok", true),
-    ("code_index_graph_rebuild_ok", true),
-    ("code_index_invalidate_ok", false),
+const CODE_INDEX_GRANT_CASES: [&str; 6] = [
+    "code_index_graph_clear_missing_project",
+    "code_index_graph_rebuild_unknown_project",
+    "code_index_invalidate_missing_project",
+    "code_index_graph_clear_ok",
+    "code_index_graph_rebuild_ok",
+    "code_index_invalidate_ok",
 ];
 
 /// The front door's answer in the form a recording holds it.
@@ -1491,19 +1487,11 @@ fn code_index_grant_dispatch_matches_python() {
     let fixture = Fixture::new();
     let home = fixture.home(true);
     let falkor = isolated_falkor().expect("the graph store's settings");
-    let graph = falkor.is_some();
-    if !graph {
-        eprintln!("the recorded graph successes require GOBBY_TEST_FALKOR_PASSWORD");
-    }
-    let project = falkor.as_ref().map_or_else(
-        || PROJECT.to_owned(),
-        |falkor| fixture.projected_checkout(falkor),
-    );
-    let _projection = falkor.map(|falkor| Projection::new(&project, falkor));
+    let project = fixture.projected_checkout(&falkor);
+    let _projection = Projection::new(&project, falkor);
     let cases: Vec<Value> = CODE_INDEX_GRANT_CASES
         .iter()
-        .filter(|(_, needs_graph)| graph || !needs_graph)
-        .map(|(name, _)| {
+        .map(|name| {
             let case = recording(name).to_string().replace(PROJECT, &project);
             serde_json::from_str(&case).expect("a recording of the fixture's project")
         })

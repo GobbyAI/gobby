@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext, required_test_hub_url};
 use gobby_test_support::http_sender::{agent, post_json};
 use serde_json::{Value, json};
 
@@ -110,7 +110,7 @@ fn wait_for_open_admission(front_door: &str) {
 /// Start the isolated front door with Projects routed native, and connect to its run database
 /// once the worker's admission is open.
 fn start() -> (FullDaemon, postgres::Client) {
-    test_hub_url_or_skip(&|name| std::env::var(name).ok()).expect("isolated test hub required");
+    required_test_hub_url();
     let database_url = Arc::new(OnceLock::<String>::new());
     let seeded_url = Arc::clone(&database_url);
     let daemon = FullDaemon::builder(

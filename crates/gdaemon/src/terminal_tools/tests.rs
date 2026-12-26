@@ -12,7 +12,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_sessions::transcript_service::{HubTranscripts, HubTranscriptsSource};
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -62,11 +62,7 @@ enum State<'a> {
 }
 
 fn open_database() -> Result<Option<RunDatabase>> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     ensure!(
         std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "terminal tool tests require the protected test hub"

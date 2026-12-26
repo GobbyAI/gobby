@@ -4,8 +4,7 @@
 //! The `examples/rust_runner_serve_fixture` starts the Python worker with the recovery park
 //! bootstrap. Its `drain` directive records the worker's signal, shutdown
 //! entry, clean exit and channel frames, and parks one drain point. Rows are seeded and read back
-//! through `tests/e2e/recovery_seed.py`. Tests print the skip line and return when `DATABASE_URL`
-//! is unset.
+//! through `tests/e2e/recovery_seed.py`. Tests fail when `DATABASE_URL` is unset.
 
 mod before_ready;
 mod late_marker;
@@ -22,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{
-    FullDaemon, SeedContext, checkout_python, pid_alive, test_hub_url_or_skip,
+    FullDaemon, SeedContext, checkout_python, pid_alive, required_test_hub_url,
 };
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
@@ -72,8 +71,9 @@ const PARK_WAIT: Duration = Duration::from_secs(120);
 const EXIT_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 
+/// Always `Some`: a missing hub panics.
 fn test_hub() -> Option<String> {
-    test_hub_url_or_skip(&|name| std::env::var(name).ok())
+    Some(required_test_hub_url())
 }
 
 /// One drain case: a name, the seeded sessions, the snapshot tables and the drain directive.

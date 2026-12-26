@@ -13,9 +13,29 @@ jobs:
     name: Test before release
     runs-on: ubuntu-latest
     steps:
+      - name: Initialize isolated test machine identity
+        run: |
+          mkdir -p "${RUNNER_TEMP}/gobby-home"
+          uuidgen | tr '[:upper:]' '[:lower:]' > "${RUNNER_TEMP}/gobby-home/machine_id"
+          echo "GOBBY_HOME=${RUNNER_TEMP}/gobby-home" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+
+      - name: Start isolated Rust test database
+        uses: ./.github/actions/test-postgres
+
+      - name: Start isolated graph store
+        uses: ./.github/actions/test-falkordb
+
+      - name: Install uv for Python interoperability tests
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          enable-cache: true
+
+      - name: Install Python interoperability dependencies
+        run: uv sync --dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
@@ -30,6 +50,17 @@ jobs:
 
       - name: Clippy
         run: cargo clippy -p gobby-core --all-targets -- -D warnings
+
+      # The daemon tests' nextest setup script builds a vt-engine gterm.
+      - name: Setup Zig 0.16.0
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+
+      - name: Prepare the daemon tests
+        run: |
+          GOBBY_DATABASE_URL="$DATABASE_URL" cargo run -p gobby-daemon --bin gdaemon -- schema apply
+          cargo build -p gobby-daemon --example backend_supervisor_fixture --example no_worker_serve_fixture
 
       - name: Run tests
         # Catalog freshness runs in rust-ci's isolated PostgreSQL job.

@@ -528,9 +528,7 @@ mod falkor_store {
     /// projects that share its labels and ids are left exactly as they were.
     #[test]
     fn clear_bounded_with_hub_callee() -> anyhow::Result<()> {
-        let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-            return Ok(());
-        };
+        let store = gobby_test_support::falkor_store::isolated_falkor()?;
         let config = gobby_core::config::FalkorConfig {
             host: store.host,
             port: store.port,

@@ -187,10 +187,7 @@ impl TestDb {
 }
 
 async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<()> {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL unset; skipping isolated PostgreSQL lifecycle test");
-        return Ok(());
-    };
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
     let mut config: tokio_postgres::Config = url.parse()?;
     ensure!(
         config.get_dbname() == Some("gobby_test")
@@ -351,10 +348,7 @@ async fn exit_78_refusal_serves_no_child_output_before_authentication() -> Resul
 /// writes it to its stderr, which only a separate process can show.
 #[test]
 fn exit_78_child_line_still_reaches_the_daemon_stderr() -> Result<()> {
-    if std::env::var_os("DATABASE_URL").is_none() {
-        eprintln!("DATABASE_URL unset; skipping isolated PostgreSQL lifecycle test");
-        return Ok(());
-    }
+    gobby_test_support::hub_guard::database_url_for_tests()?;
     let output = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",

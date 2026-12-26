@@ -179,9 +179,7 @@ fn pinned_hashes(
 )]
 #[serial_test::serial(serial_db)]
 fn missing_source_retire_drops_copy() -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let config = FalkorConfig {
         host: store.host,
         port: store.port,

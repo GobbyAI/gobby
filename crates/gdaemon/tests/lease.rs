@@ -319,10 +319,7 @@ async fn fixture_key_timeout_names_the_holder_and_leaves_no_waiter() -> Result<(
 // Each nextest case is a separate process. A second advisory namespace serializes
 // these tests across processes while the production lock stays database-wide.
 async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<()> {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL unset; skipping isolated PostgreSQL lease test");
-        return Ok(());
-    };
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
     let mut config: tokio_postgres::Config = url.parse()?;
     ensure!(
         config.get_dbname() == Some("gobby_test")

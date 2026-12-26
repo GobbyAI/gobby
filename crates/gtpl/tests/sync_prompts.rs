@@ -10,7 +10,7 @@ use gobby_templates::prompt_loader::{PromptError, list_prompt_names, load_prompt
 use gobby_templates::sync::prompts::{PromptFile, sync_bundled_prompts};
 use gobby_templates::sync::startup::sync_no_worker_startup_content;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use postgres::Client;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
@@ -25,14 +25,7 @@ const NOTICE: &str = "synth/notice";
 type Tree = BTreeMap<String, String>;
 
 fn isolated_database() -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let identity = schema_identity();
