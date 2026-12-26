@@ -647,7 +647,9 @@ async fn sentences_stream_to_the_sink_in_order() {
     let first = first.as_str().unwrap();
     let second = second.as_str().unwrap();
     let pcm: Vec<_> = trace
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             assert_eq!(pair[0]["phase"], "tts_audio");
             assert_eq!(pair[1]["phase"], "binary");

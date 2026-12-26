@@ -254,8 +254,10 @@ fn wire_keeps_web_metadata_pcm_pair() {
         row["request"]["text"].as_str().unwrap(),
     );
     let mut wire = WebWire::default();
-    let pcm: Vec<_> = trace
-        .chunks_exact(2)
+    let (pairs, remainder) = trace.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    let pcm: Vec<_> = pairs
+        .iter()
         .map(|pair| {
             STANDARD
                 .decode(pair[1]["base64"].as_str().unwrap())
@@ -268,7 +270,7 @@ fn wire_keeps_web_metadata_pcm_pair() {
         streams.written(wire.audio[index].0);
     }
     assert_eq!(wire.audio.len() * 2, trace.len());
-    for (((_, frames), pair), bytes) in wire.audio.iter().zip(trace.chunks_exact(2)).zip(pcm) {
+    for (((_, frames), pair), bytes) in wire.audio.iter().zip(pairs).zip(pcm) {
         let [WsFrame::Text(metadata), WsFrame::Binary(actual)] = frames else {
             panic!("expected metadata followed by PCM");
         };
