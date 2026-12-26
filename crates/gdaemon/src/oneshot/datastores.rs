@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use gobby_maintenance::rotation::FalkorDbStore;
+use gobby_core::child::{CancelSignal, ProviderEnvironment};
+use gobby_maintenance::rotation::{FalkorDbStore, RotationError};
 
 use super::{Caller, not_ported};
 
@@ -46,6 +47,16 @@ pub fn run(_options: Options, caller: Caller) -> i32 {
 pub fn run_admitted(_options: Options, _refusal: impl FnOnce(&str) -> Option<&'static str>) -> i32 {
     crate::logging::raw_stderr("not written yet");
     1
+}
+
+/// Does the action on the hub that `home` names, and returns the line that reports its success.
+async fn perform(
+    _action: Action,
+    _home: &Path,
+    _environment: &ProviderEnvironment,
+    _cancel: &CancelSignal,
+) -> Result<String, RotationError> {
+    Err(RotationError::Failed("not written yet".to_owned()))
 }
 
 /// The settings and secrets of the hub that `home` names.

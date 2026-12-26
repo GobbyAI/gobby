@@ -12,9 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
+use gobby_core::durable_file::exclusive_file_lock;
 use gobby_maintenance::rotation::{
     FalkorDbStore, PostgresRotation, RotationError, rotate_falkordb,
 };
+use gobby_maintenance::services::lock;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -313,13 +315,17 @@ impl Fixture {
     }
 
     async fn rotate(&self) -> Result<(), RotationError> {
+        self.rotate_until(&CancelSignal::new()).await
+    }
+
+    async fn rotate_until(&self, cancel: &CancelSignal) -> Result<(), RotationError> {
         PostgresRotation {
             home: self.root.path(),
             environment: &ProviderEnvironment::new(),
             lock_limit: LIMIT,
             alter_limit: LIMIT,
         }
-        .run(&CancelSignal::new())
+        .run(cancel)
         .await
     }
 
@@ -381,13 +387,14 @@ async fn the_pending_record_comes_first() {
     let seen = fixture.wire.at_alter.lock().expect("at_alter").take();
     let (bootstrap, mode) = seen.expect("ALTER ROLE was sent");
     assert_eq!(mode, 0o600);
-    assert_eq!(
-        bootstrap["credential_rotation"],
-        json!({
-            "role": fixture.role,
-            "pending_password": password,
-            "previous_password": OLD_PASSWORD,
-        })
+    let pending = json!({
+        "role": fixture.role,
+        "pending_password": password,
+        "previous_password": OLD_PASSWORD,
+    });
+    assert!(
+        bootstrap["credential_rotation"] == pending,
+        "the pending record differs"
     );
     let url = bootstrap["database_url"].as_str().expect("a URL");
     assert!(url.contains(&encode(OLD_PASSWORD)), "the URL changed early");
@@ -418,13 +425,16 @@ async fn every_crash_point_keeps_a_working_credential() {
 
         // The file alone must open the hub, whichever password the server has now.
         let pending = fixture.pending().expect("a pending password");
-        assert_eq!(fixture.stored(), OLD_PASSWORD, "{at:?}");
+        assert!(fixture.stored() == OLD_PASSWORD, "{at:?}: the URL changed");
         assert_eq!(fixture.opens(&pending).await, committed, "{at:?}");
         assert_eq!(fixture.opens(OLD_PASSWORD).await, !committed, "{at:?}");
 
         // The next rotation finishes the one that crashed, with the same password.
         fixture.rotate().await.expect("a resumed rotation");
-        assert_eq!(fixture.assert_rotated().await, pending, "{at:?}");
+        assert!(
+            fixture.assert_rotated().await == pending,
+            "{at:?}: another password"
+        );
     }
 }
 
@@ -445,7 +455,10 @@ async fn a_lost_answer_is_observed() {
         assert_eq!(fixture.opens(&pending).await, committed, "{at:?}");
 
         fixture.rotate().await.expect("a resumed rotation");
-        assert_eq!(fixture.assert_rotated().await, pending, "{at:?}");
+        assert!(
+            fixture.assert_rotated().await == pending,
+            "{at:?}: another password"
+        );
     }
 
     // A first rotation connects once. Only a pending pair allows the second password.
@@ -463,6 +476,95 @@ async fn a_lost_answer_is_observed() {
     );
     assert!(fixture.opens("changed elsewhere").await);
     assert!(!fixture.wire.sent().contains("ALTER ROLE"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_rotation_is_resumed() {
+    let unobserved = format!(
+        "phase=alter COMMIT outcome unobserved; the pending pair is preserved. \
+         Re-run {RESUME} to resume. (Interrupted)"
+    );
+    let failed = format!(
+        "phase=alter PostgreSQL password rotation failed: Interrupted. Re-run {RESUME} to resume."
+    );
+    for (at, committed, expected) in [
+        (At::Alter, false, &failed),
+        (At::Commit, false, &unobserved),
+        (At::Answer, true, &unobserved),
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.wire.stop(at, Then::Hold);
+        let cancel = CancelSignal::new();
+        let interrupt = async {
+            fixture.wire.reached.notified().await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(LIMIT * 2, async {
+            tokio::join!(fixture.rotate_until(&cancel), interrupt)
+        })
+        .await
+        .expect("the statement is reached");
+        assert_eq!(failure(result), *expected, "{at:?}");
+        let pending = fixture.pending().expect("a pending password");
+        assert!(fixture.stored() == OLD_PASSWORD, "{at:?}: the URL changed");
+        assert_eq!(fixture.opens(&pending).await, committed, "{at:?}");
+
+        fixture.rotate().await.expect("a resumed rotation");
+        assert!(
+            fixture.assert_rotated().await == pending,
+            "{at:?}: another password"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unstarted_rotation_changes_nothing() {
+    let home = tempfile::tempdir().expect("home");
+    let bootstrap = home.path().join("bootstrap.yaml");
+    let original = json!({
+        "hub_backend": "postgres",
+        "files_home": home.path().join("files"),
+        "database_url": "postgresql://gobby:secret-7f3a@127.0.0.1:1/hub",
+    })
+    .to_string();
+    fs::write(&bootstrap, &original).expect("bootstrap");
+    fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o600)).expect("mode");
+    let environment = ProviderEnvironment::new();
+    let rotation = PostgresRotation {
+        home: home.path(),
+        environment: &environment,
+        lock_limit: LIMIT,
+        alter_limit: LIMIT,
+    };
+
+    // Interrupted while another holds the services lock, and then the lock of the file.
+    let cancel = CancelSignal::new();
+    let services = lock::acquire(home.path(), "other", Duration::ZERO, &cancel).await;
+    cancel.cancel();
+    assert_eq!(
+        failure(rotation.run(&cancel).await),
+        "Interrupted while waiting for the managed-services lock"
+    );
+    drop(services.expect("the services lock"));
+    let file = exclusive_file_lock(&bootstrap).expect("the file's lock");
+    assert_eq!(
+        failure(rotation.run(&cancel).await),
+        "Interrupted while waiting for the bootstrap.yaml lock"
+    );
+    drop(file);
+    let unchanged = || fs::read_to_string(&bootstrap).is_ok_and(|text| text == original);
+    assert!(unchanged(), "the bootstrap file changed");
+
+    let irregular = "phase=validate bootstrap.yaml must be a regular file";
+    let target = home.path().join("target.yaml");
+    fs::rename(&bootstrap, &target).expect("target");
+    std::os::unix::fs::symlink(&target, &bootstrap).expect("symlink");
+    assert_eq!(failure(rotation.run(&CancelSignal::new()).await), irregular);
+    assert_eq!(fs::read_link(&bootstrap).expect("the link"), target);
+    assert!(unchanged(), "the link's target changed");
+    fs::remove_file(&bootstrap).expect("remove");
+    fs::create_dir(&bootstrap).expect("directory");
+    assert_eq!(failure(rotation.run(&CancelSignal::new()).await), irregular);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -560,7 +662,7 @@ async fn a_second_rotation_waits_for_the_first() {
             error.contains("waiting for managed-services lock"),
             "{error}"
         );
-        assert_eq!(fixture.bootstrap(), before);
+        assert!(fixture.bootstrap() == before, "the bootstrap file changed");
         assert_eq!(statements(), 1);
         fixture.wire.release.notify_one();
     };
@@ -586,7 +688,8 @@ async fn an_indirect_target_is_refused() {
     let ambiguous = "phase=validate database_url contains ambiguous URI characters";
     let environment = "phase=validate unset libpq environment indirection before rotating \
                        credentials";
-    for (url, variable, expected) in [
+    // A failure names the case by its place in this list: the URL holds a password.
+    for (case, (url, variable, expected)) in [
         (DIRECT, Some("PGSERVICE"), environment),
         (DIRECT, Some("PGHOSTADDR"), environment),
         (DIRECT, Some("PGOPTIONS"), environment),
@@ -614,7 +717,10 @@ async fn an_indirect_target_is_refused() {
             endpoint,
         ),
         ("postgresql://gobby:secret-7f3a@a:1,b:2/hub", None, endpoint),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let home = tempfile::tempdir().expect("home");
         let bootstrap = home.path().join("bootstrap.yaml");
         let original = json!({
@@ -637,8 +743,11 @@ async fn an_indirect_target_is_refused() {
         }
         .run(&CancelSignal::new())
         .await;
-        assert_eq!(failure(result), expected, "{url} {variable:?}");
-        assert_eq!(fs::read_to_string(&bootstrap).expect("bootstrap"), original);
+        assert_eq!(failure(result), expected, "case {case} {variable:?}");
+        assert!(
+            fs::read_to_string(&bootstrap).expect("bootstrap") == original,
+            "case {case}: the bootstrap file changed"
+        );
     }
 }
 

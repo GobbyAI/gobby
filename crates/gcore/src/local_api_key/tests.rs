@@ -15,7 +15,7 @@ use super::{
 };
 use crate::api_key_format::parse;
 use crate::bootstrap::{parse_files_home_view, parse_hub_database_bootstrap};
-use crate::durable_file::exclusive_file_lock;
+use crate::durable_file::{FileLock, exclusive_file_lock};
 use crate::postgres::connect_readwrite_without_grant;
 use crate::schema::SchemaRunner;
 use crate::test_log::Captured;
@@ -410,6 +410,53 @@ fn a_publication_needs_the_expected_credentials() {
         Err(CREDENTIAL_STATE_CHANGED.to_owned())
     );
     assert!(!path.exists(), "a refusal made the file");
+}
+
+#[test]
+fn a_publication_needs_its_own_lock_and_a_regular_file() {
+    let home = tempfile::tempdir().expect("home");
+    let path = home.path().join("bootstrap.yaml");
+    let mut mapping = Mapping::new();
+    set(&mut mapping, "database_url", text(FIXTURE_DATABASE_URL));
+    set(&mut mapping, "hub_backend", text("postgres"));
+    let files_home = home.path().join("files");
+    set(
+        &mut mapping,
+        "files_home",
+        text(files_home.to_str().expect("a UTF-8 path")),
+    );
+    let publish = |lock: &FileLock| {
+        publish_bootstrap_expecting(lock, &path, &mapping, &mapping)
+            .map_err(|error| error.to_string())
+    };
+
+    // The file is no YAML, so an answer about its text would show that it was read.
+    fs::write(&path, "[").expect("bootstrap");
+    let other = exclusive_file_lock(&home.path().join("other.yaml")).expect("lock");
+    let unnamed = FileLock::from_locked(fs::File::open(&path).expect("bootstrap"));
+    for lock in [other, unnamed] {
+        assert_eq!(
+            publish(&lock),
+            Err("the lock is not the lock of this bootstrap.yaml".to_owned())
+        );
+        assert_eq!(fs::read(&path).expect("bootstrap"), b"[");
+    }
+
+    let lock = exclusive_file_lock(&path).expect("lock");
+    let irregular = Err("bootstrap.yaml must be a regular file".to_owned());
+    fs::remove_file(&path).expect("remove");
+    let target = home.path().join("target.yaml");
+    let original = serde_yaml::to_string(&mapping).expect("YAML");
+    fs::write(&target, &original).expect("target");
+    std::os::unix::fs::symlink(&target, &path).expect("symlink");
+    assert_eq!(publish(&lock), irregular);
+    assert_eq!(fs::read_link(&path).expect("the link"), target);
+    assert_eq!(fs::read_to_string(&target).expect("target"), original);
+
+    fs::remove_file(&path).expect("remove");
+    fs::create_dir(&path).expect("directory");
+    assert_eq!(publish(&lock), irregular);
+    assert!(path.is_dir());
 }
 
 #[test]

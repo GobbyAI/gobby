@@ -69,6 +69,9 @@ impl Machine {
                 "for word in \"$@\"; do case \"$word\" in ps|up|stop) verb=$word; break;; esac; done\n\
                  echo \"$GOBBY_SERVICES_BIND_ADDRESS $verb\" >> '{here}/calls'\n\
                  if [ \"$verb\" = ps ]; then echo \"$@\" > '{here}/ps'; {listed}; exit 0; fi\n\
+                 if [ \"$verb\" = up ] && [ -e '{here}/hang' ]; then\n\
+                   mv '{here}/hang' '{here}/hung'; sleep 300\n\
+                 fi\n\
                  left='{here}/fail-'$verb\n\
                  if [ -s \"$left\" ]; then\n\
                    sed 1d \"$left\" > \"$left.next\"; mv \"$left.next\" \"$left\"\n\
@@ -122,6 +125,16 @@ impl Machine {
         fs::write(self.at(&format!("fail-{verb}")), "once\n".repeat(times)).expect("failures");
     }
 
+    /// Cancels once the `up` that the file `hang` asked for is running.
+    async fn cancel_when_hung(&self, cancel: &CancelSignal) {
+        let began = Instant::now();
+        while !self.at("hung").exists() {
+            assert!(began.elapsed() < Duration::from_secs(20), "no `up` runs");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+    }
+
     async fn expose(&self, hub: &FakeHub) -> Result<Exposed, String> {
         expose(&self.services, hub, TAILSCALE, HOST, &CancelSignal::new()).await
     }
@@ -130,6 +143,8 @@ impl Machine {
 struct FakeHub {
     home: PathBuf,
     refusal: Option<&'static str>,
+    /// Cancelled when the schema is applied, which is after the first `up`.
+    interrupt: Option<CancelSignal>,
     published: Mutex<Vec<String>>,
 }
 
@@ -138,6 +153,7 @@ impl FakeHub {
         Self {
             home: machine.at("home"),
             refusal: None,
+            interrupt: None,
             published: Mutex::default(),
         }
     }
@@ -149,6 +165,9 @@ impl FakeHub {
 
 impl Hub for FakeHub {
     async fn apply_schema(&self, _require_owner: bool) -> Result<(), String> {
+        if let Some(cancel) = &self.interrupt {
+            cancel.cancel();
+        }
         Ok(())
     }
 
@@ -324,7 +343,7 @@ async fn the_services_are_bound_and_then_published() {
     let mut expected = before;
     expected["services_bind_address"] = json!(TAILSCALE);
     expected["hub"] = json!(true);
-    assert_eq!(machine.bootstrap(), expected);
+    assert!(machine.bootstrap() == expected, "the bootstrap file");
     let mode = fs::metadata(machine.at("home/bootstrap.yaml"))
         .expect("bootstrap")
         .permissions()
@@ -420,12 +439,93 @@ async fn a_failure_restores_the_services() {
 
         let error = machine.expose(&hub).await.expect_err("a failure");
         assert_eq!(error.replace('\n', ""), expected);
-        assert_eq!(machine.bootstrap(), before, "{expected}");
+        assert!(machine.bootstrap() == before, "{expected}");
         assert!(hub.published().is_empty(), "{expected}");
         let calls = machine.calls();
         assert_eq!(calls[0], "127.0.0.1 ps", "{expected}");
         assert_eq!(calls[1..], *after, "{expected}");
     }
+}
+
+#[tokio::test]
+async fn an_interrupted_exposure_is_undone() {
+    // Interrupted while the first `up` runs, and between the first and the second.
+    for hangs in [true, false] {
+        for (running, restored, after) in [
+            (
+                true,
+                "running",
+                &["100.64.0.7 up", "127.0.0.1 up", "127.0.0.1 up"][..],
+            ),
+            (false, "stopped", &["100.64.0.7 up", "127.0.0.1 stop"]),
+        ] {
+            let machine = Machine::new(running);
+            let mut hub = FakeHub::new(&machine);
+            let cancel = CancelSignal::new();
+            if hangs {
+                fs::write(machine.at("hang"), "").expect("hang");
+            } else {
+                hub.interrupt = Some(cancel.clone());
+            }
+            let before = machine.bootstrap();
+            let interrupt = async {
+                if hangs {
+                    machine.cancel_when_hung(&cancel).await;
+                }
+            };
+            let exposure = expose(&machine.services, &hub, TAILSCALE, HOST, &cancel);
+            let (result, ()) = tokio::join!(exposure, interrupt);
+            assert_eq!(
+                result,
+                Err(format!(
+                    "Exposure staging failed: Docker compose up was interrupted; \
+                     prior bind and {restored} compose state restored"
+                ))
+            );
+            assert!(machine.bootstrap() == before, "the bootstrap file changed");
+            assert!(hub.published().is_empty(), "{hangs} {running}");
+            assert_eq!(machine.calls()[1..], *after, "{hangs} {running}");
+            let free = CancelSignal::new();
+            let next = lock::acquire(&machine.at("home"), "next", Duration::ZERO, &free).await;
+            drop(next.expect("the lock"));
+        }
+    }
+
+    // Interrupted while another change holds the lock.
+    let machine = Machine::new(true);
+    let hub = FakeHub::new(&machine);
+    let before = machine.bootstrap();
+    let cancel = CancelSignal::new();
+    let held = lock::acquire(&machine.at("home"), "other", Duration::ZERO, &cancel).await;
+    cancel.cancel();
+    let refused = expose(&machine.services, &hub, "127.0.0.1", HOST, &cancel).await;
+    assert_eq!(
+        refused,
+        Err("Interrupted while waiting for the managed-services lock".to_owned())
+    );
+    assert!(machine.bootstrap() == before, "the bootstrap file changed");
+    assert!(machine.calls().is_empty());
+    drop(held.expect("the lock"));
+}
+
+#[tokio::test]
+async fn an_irregular_bootstrap_is_refused() {
+    let machine = Machine::new(true);
+    let hub = FakeHub::new(&machine);
+    let path = machine.at("home/bootstrap.yaml");
+    let target = machine.at("target.yaml");
+    let refusal = Err("bootstrap.yaml must be a regular file".to_owned());
+    fs::rename(&path, &target).expect("target");
+    let original = fs::read(&target).expect("target");
+    std::os::unix::fs::symlink(&target, &path).expect("symlink");
+    assert_eq!(machine.expose(&hub).await, refusal);
+    assert_eq!(fs::read_link(&path).expect("the link"), target);
+    assert!(fs::read(&target).expect("target") == original);
+
+    fs::remove_file(&path).expect("remove");
+    fs::create_dir(&path).expect("directory");
+    assert_eq!(machine.expose(&hub).await, refusal);
+    assert!(machine.calls().is_empty());
 }
 
 #[tokio::test]
