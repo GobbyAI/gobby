@@ -1,9 +1,11 @@
 //! Replay the spawn rows with a dead Python backend and a guarded hub.
 
 use super::*;
+use crate::mcp_registry_hook::mcp_spawn_agent::FakeIo;
 use gobby_agents::family::AgentsFamily;
 use gobby_core::family::{FramePublisher, LeaseState, PublishRefused};
 use gobby_core::write_fence::WriteFence;
+use gobby_daemon::agent_spawn::SpawnHost;
 use std::sync::Mutex;
 use tokio::sync::watch;
 
@@ -13,6 +15,11 @@ const PATHS: [&str; 3] = [
     "/api/agents/spawn/prompt-preview",
 ];
 const TEST_POOL: &str = "gobby-gdaemon-spawn-http-replay";
+
+#[path = "spawn_http/boundaries.rs"]
+mod boundaries;
+#[path = "spawn_http/managed.rs"]
+mod managed;
 
 #[derive(Default)]
 struct Frames(Mutex<Vec<String>>);
@@ -44,6 +51,15 @@ async fn spawn_door(
     run: &RunContext<'_>,
     family: &'static AgentsFamily,
     lease: watch::Receiver<LeaseState>,
+) -> Result<(FrontDoor, Arc<Frames>, Arc<Pool>), String> {
+    spawn_door_with_host(run, family, lease, None).await
+}
+
+async fn spawn_door_with_host(
+    run: &RunContext<'_>,
+    family: &'static AgentsFamily,
+    lease: watch::Receiver<LeaseState>,
+    io: Option<Arc<FakeIo>>,
 ) -> Result<(FrontDoor, Arc<Frames>, Arc<Pool>), String> {
     let pool = Arc::new(
         Pool::build(
@@ -83,6 +99,19 @@ async fn spawn_door(
     );
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let frames = Arc::new(Frames::default());
+    let mut extensions = ContextExtensions::new();
+    if let Some(io) = io {
+        let host = SpawnHost::new(
+            Arc::clone(&pool),
+            MACHINE.parse().expect("fixture machine UUID"),
+            io,
+            Duration::from_millis(50),
+        )
+        .map_err(|error| error.to_string())?;
+        let (sender, receiver) = watch::channel(Some(Arc::new(host)));
+        extensions.insert(receiver);
+        extensions.insert(sender);
+    }
     state.context = Arc::new(FamilyContext::new(ContextParts {
         publisher: frames.clone(),
         backend: None,
@@ -94,7 +123,7 @@ async fn spawn_door(
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
-        extensions: ContextExtensions::new(),
+        extensions,
     }));
     <AgentsFamily as RouteFamily<FrontDoorState>>::start(family, &state.context)
         .await
@@ -543,22 +572,26 @@ fn spawn_http_batch_shares_five_slots_across_requests() {
         block_task_lookup(run.db).await?;
         let check = async {
             let waiters = wait_for_blocked(run.db, 5).await;
+            // Fail immediately if a sixth item reaches the same barrier while five hold it.
+            let excess =
+                tokio::time::timeout(Duration::from_millis(400), wait_for_blocked(run.db, 6)).await;
             // The locked queries keep their pool connections checked out. Any item
             // entering the lookup also occupies a connection before waiting on SQL.
             let status = pool.status();
             let active = status.size - status.available;
             run.db.batch_execute("ROLLBACK").await?;
-            Ok::<_, tokio_postgres::Error>((waiters, active))
+            Ok::<_, tokio_postgres::Error>((waiters, excess, active))
         };
         let (first, second, held) = tokio::join!(
             exchange(&door, &request, &headers),
             exchange(&door, &request, &headers),
             check,
         );
-        let (first_count, final_count) = held.map_err(|error| error.to_string())?;
+        let (first_count, excess, final_count) = held.map_err(|error| error.to_string())?;
         assert_eq!(first.status, 200, "first native batch");
         assert_eq!(second.status, 200, "second native batch");
         assert_eq!(first_count?, 5);
+        assert!(excess.is_err(), "a sixth batch item reached the lookup");
         assert_eq!(final_count, 5, "neither batch starts a sixth item");
         assert_eq!(first.json()["succeeded"], 4);
         assert_eq!(second.json()["succeeded"], 4);
@@ -716,15 +749,28 @@ fn spawn_http_losing_the_lease_while_claim_waits_leaves_task_and_frames_untouche
             .get(0);
         let lose = async {
             let reached = wait_for_blocked(run.db, 1).await;
+            let sessions = web_chat_sessions(run.db).await;
             lease.send_replace(LeaseState::Lost);
             run.db
                 .batch_execute("ROLLBACK")
                 .await
                 .map_err(|error| error.to_string())?;
-            reached
+            Ok::<_, String>((reached, sessions?))
         };
-        let (_, reached) = tokio::join!(exchange(&door, &request, &headers), lose);
+        let (answer, crossing) = tokio::join!(exchange(&door, &request, &headers), lose);
+        let (reached, committed_sessions) = crossing?;
+        assert_eq!(answer.status, 503);
+        assert_eq!(
+            answer.json(),
+            json!({"detail": "Active daemon lease required"})
+        );
         assert_eq!(reached?, 1);
+        assert_eq!(
+            committed_sessions.len(),
+            1,
+            "registration preceded the claim"
+        );
+        assert_eq!(web_chat_sessions(run.db).await?, committed_sessions);
         let after: Value = run
             .db
             .query_one(
@@ -738,4 +784,14 @@ fn spawn_http_losing_the_lease_while_claim_waits_leaves_task_and_frames_untouche
         assert!(frames.0.lock().expect("frame log").is_empty());
         Ok(())
     });
+}
+
+async fn web_chat_sessions(db: &Client) -> Result<Vec<String>, String> {
+    db.query(
+        "SELECT id::text FROM sessions WHERE session_type = 'web_chat' ORDER BY id",
+        &[],
+    )
+    .await
+    .map(|rows| rows.into_iter().map(|row| row.get(0)).collect())
+    .map_err(|error| error.to_string())
 }
