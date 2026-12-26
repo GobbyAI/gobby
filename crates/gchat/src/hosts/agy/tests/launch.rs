@@ -33,7 +33,7 @@ use crate::lifecycle::{
 use crate::turn_hooks::ContextQueue;
 use crate::ws_config::{ChatMode, LiveConfig};
 use crate::ws_heartbeat::{ChatRuntime, LiveConversation};
-use crate::ws_turn::{TurnEnd, TurnHost, TurnIdentity, TurnOwner, TurnRequest};
+use crate::ws_turn::{TurnEnd, TurnHost, TurnIdentity, TurnRequest};
 
 use super::super::Host;
 
@@ -370,7 +370,7 @@ async fn run_turn(
             request.target.conversation_id.clone(),
             request,
             output,
-            TurnOwner::Caller,
+            None,
         )
         .await
         .map_err(anyhow::Error::msg)
