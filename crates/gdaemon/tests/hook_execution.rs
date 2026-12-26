@@ -3842,6 +3842,10 @@ fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Res
 mod agy {
     use super::*;
 
+    mod redelivery {
+        include!("hook_execution/agy_redelivery.rs");
+    }
+
     /// What one rule pass saw. `released` counts the admission's releases when it began.
     #[derive(Debug, PartialEq)]
     struct Pass {
