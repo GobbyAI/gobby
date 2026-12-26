@@ -1,9 +1,13 @@
 use super::*;
+use gobby_daemon::front_door::internal_call::InternalCaller;
+use gobby_daemon::mcp::compat_client::{CALL_REPLY_MAX_BYTES, CompatClient, LARGE_REPLY_PERMITS};
 use gobby_daemon::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
 };
 use gobby_daemon::mcp::intercept::NativeTools;
+use gobby_daemon::mcp::preflight::WorkerHandle;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::serve_proxy;
 use gobby_daemon::mcp::surface::GatewayMount;
 use std::sync::atomic::AtomicUsize;
 
@@ -47,12 +51,26 @@ async fn replay(case_name: &str, operator: bool) -> Result<(Observed, Value, usi
         [(ToolKey::new(server, tool), Backend::Native)],
         Some(Arc::new(AllowOperatorReads)),
     )?;
-    let mut extensions = Extensions::new();
-    extensions.insert(NativeTools::new(
-        registry,
-        routes,
-        Arc::new(FixtureSessions),
+    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let target = relay.local_addr()?;
+    let fixture_auth = Arc::new(AuthState::new(
+        "synthetic-operator-replay".into(),
+        None,
+        Default::default(),
+    )?);
+    let internal = InternalCaller::new(FrontDoorState::new(
+        target,
+        BackendState::Down,
+        fixture_auth,
     ));
+    let compat = CompatClient::new(internal.clone(), CALL_REPLY_MAX_BYTES, LARGE_REPLY_PERMITS);
+    let worker: WorkerHandle = WorkerHandle::new(tokio::sync::watch::channel(None).1);
+    let mut extensions = Extensions::new();
+    extensions.insert(Arc::new(internal) as Arc<dyn InternalCall>);
+    extensions.insert(
+        NativeTools::new(registry, routes, Arc::new(FixtureSessions))
+            .with_proxy(serve_proxy(worker, compat)),
+    );
     extensions.insert(gobby_obs::MetricsStarted(
         Instant::now() - Duration::from_secs(45),
     ));
@@ -67,19 +85,32 @@ async fn replay(case_name: &str, operator: bool) -> Result<(Observed, Value, usi
         context: Some(Arc::new(context)),
         presents: Presents::ReplayKey,
     };
-    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let target = relay.local_addr()?;
     let worker_calls = Arc::new(AtomicUsize::new(0));
+    let context_calls = Arc::new(AtomicUsize::new(0));
+    let handshakes = Arc::new(AtomicUsize::new(0));
     let observed_rest_calls = Arc::clone(&worker_calls);
     let observed_mcp_calls = Arc::clone(&worker_calls);
+    let observed_context_calls = Arc::clone(&context_calls);
+    let observed_handshakes = Arc::clone(&handshakes);
     let stub = Router::new()
+        .route(
+            "/api/internal/mcp-compat/tools/context",
+            axum::routing::post(move || {
+                observed_context_calls.fetch_add(1, Ordering::Relaxed);
+                async { axum::Json(json!({"session_id": null, "project_id": null, "dispatch_project_id": null})) }
+            }),
+        )
         .route(
             "/mcp",
             axum::routing::post(move |headers: HeaderMap, body: Bytes| {
-                observed_mcp_calls.fetch_add(1, Ordering::Relaxed);
+                let message: Value = serde_json::from_slice(&body).expect("worker gets JSON-RPC");
+                match message["method"].as_str() {
+                    Some("initialize") => { observed_handshakes.fetch_add(1, Ordering::Relaxed); }
+                    Some("tools/call") => { observed_mcp_calls.fetch_add(1, Ordering::Relaxed); }
+                    _ => {}
+                }
                 async move {
                     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
-                    let message = serde_json::from_slice(&body).expect("worker gets JSON-RPC");
                     let unexpected = json!({"jsonrpc": "2.0", "id": 2, "error": {
                         "code": -32601, "message": "operator tool fell through to the worker"
                     }});
@@ -109,6 +140,15 @@ async fn replay(case_name: &str, operator: bool) -> Result<(Observed, Value, usi
     let reply = observe(address, invocation, operator).await;
     door_task.abort();
     relay_task.abort();
+    let rest = invocation["transport"] == "rest";
+    assert_eq!(
+        context_calls.load(Ordering::Relaxed),
+        usize::from(operator && rest)
+    );
+    assert_eq!(
+        handshakes.load(Ordering::Relaxed),
+        usize::from(operator && !rest)
+    );
     Ok((
         reply?,
         case.fixture["response"].clone(),
@@ -194,12 +234,18 @@ async fn hub_stats_unknown_argument_matches_the_recording() -> Result<()> {
 
 #[tokio::test]
 async fn mcp_status_operator_matches_the_recording() -> Result<()> {
-    let (Observed::Mcp(reply), expected, _) = replay("obs_mcp_status_operator", true).await? else {
+    let (Observed::Mcp(reply), expected, worker_calls) =
+        replay("obs_mcp_status_operator", true).await?
+    else {
         anyhow::bail!("expected an MCP response");
     };
     assert_eq!(reply["jsonrpc"], expected["jsonrpc"]);
     assert_eq!(reply["id"], expected["id"]);
     assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        worker_calls, 0,
+        "direct status must not execute in the worker"
+    );
     assert_eq!(reply["result"]["content"][0]["type"], "text");
     let mut actual = reply["result"]["structuredContent"].clone();
     for key in ["http_port", "websocket_port", "uptime_seconds"] {
