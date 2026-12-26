@@ -2,21 +2,13 @@ use std::future::pending;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gobby_core::family::websocket::{WsFrame, WsSendRefused, WsSender};
-use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
-use super::super::permission_callback;
-use super::{TIMEOUT, permission_exchange};
+use super::{CALL, PERMISSION_TIMEOUT, Rig, TURN, permission_callback, start_grok, target};
+use crate::hosts::acp::tests::permission_exchange;
 use crate::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
     LifecyclePort, LifecycleSession, PromptDelivery,
-};
-use crate::turn_hooks::{TurnHooks, TurnPolicy};
-use crate::turn_output::{TurnNotifications, TurnStreamError};
-use crate::ws_heartbeat::ChatState;
-use crate::ws_turn::{
-    TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
 };
 
 #[derive(Clone, Copy)]
@@ -34,7 +26,7 @@ struct Port {
     events: Mutex<Vec<LifecycleEvent>>,
 }
 
-pub(in crate::hosts) fn replacing_port() -> Arc<dyn LifecyclePort> {
+pub(super) fn replacing_port() -> Arc<dyn LifecyclePort> {
     Arc::new(Port {
         hook: Hook::Replace,
         events: Mutex::default(),
@@ -50,10 +42,11 @@ impl LifecyclePort for Port {
         _: Instant,
     ) -> LifecycleFuture<'a, LifecyclePass> {
         Box::pin(async move {
-            self.events.lock().unwrap().push(event);
             let decision = if event == LifecycleEvent::BeforeTool {
+                self.events.lock().unwrap().push(event);
                 assert_eq!(data["tool_name"], "Read");
                 assert_eq!(data["tool_input"], json!({"path":"original.txt"}));
+                assert_eq!(data["tool_use_id"], CALL);
                 match self.hook {
                     Hook::Failure => LifecycleDecision::Blocked {
                         reason: "fixture hook failed",
@@ -91,88 +84,44 @@ impl LifecyclePort for Port {
     }
 }
 
-struct ReadPolicy;
-
-impl TurnHost for ReadPolicy {
-    fn resolve<'a>(
-        &'a self,
-        _: &'a str,
-        _: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
-        panic!("permission test does not resolve a conversation")
-    }
-
-    fn prepare<'a>(&'a self, _: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
-        panic!("permission test does not prepare a turn")
-    }
-
-    fn stream<'a>(
-        &'a self,
-        _: &'a TurnRequest,
-        _: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
-        panic!("permission test uses the local ACP exchange")
-    }
-
-    fn end<'a>(&'a self, _: &'a TurnIdentity, _: TurnEnd) -> BoxFut<'a, Result<(), String>> {
-        panic!("permission test does not end a conversation")
-    }
-
-    fn tool_policy(&self, _: &TurnIdentity) -> TurnPolicy {
-        TurnPolicy {
-            approved_tools: vec!["tool:Read".into()],
-            ..TurnPolicy::default()
-        }
-    }
-}
-
-impl WsSender for ReadPolicy {
-    fn send(&self, _: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 async fn exchange(hook: Hook, offer_once: bool) -> (Value, Vec<LifecycleEvent>) {
-    let request = TurnRequest {
-        target: TurnIdentity {
-            conversation_id: "fixture-conversation".into(),
-            project_id: "fixture-project".into(),
-            session_id: "22222222-0000-4000-8000-000000000001".into(),
-        },
-        request_id: "fixture-turn".into(),
-        message_id: None,
-        provider: Some("grok".into()),
-        model: None,
-        content: "read".into(),
-        content_blocks: Vec::new(),
-        pending: None,
-        live_config: None,
-        injected_context: None,
-    };
     let port = Arc::new(Port {
         hook,
         events: Mutex::default(),
     });
-    let hooks = TurnHooks::new(
-        Arc::new(Mutex::new(ChatState::default())),
-        Arc::new(ReadPolicy),
-        Some(port.clone()),
-        request.target.clone(),
-        "grok".into(),
-        Arc::new(Mutex::default()),
-        TurnNotifications::new(Arc::new(ReadPolicy), &request, "fixture-message".into()),
-    );
-    let callback = permission_callback(hooks, None, request.request_id);
-    let timeout = if matches!(hook, Hook::Timeout) {
+    let mut rig = Rig::new();
+    rig.runtime = rig.runtime.with_lifecycle(port.clone());
+    let callbacks = start_grok(&rig).await;
+    let hooks = callbacks.hooks(TURN).expect("active Grok hooks");
+    rig.hosts
+        .session(&target())
+        .expect("live fixture host")
+        .state()
+        .approved
+        .push("tool:Read".into());
+    let callback = permission_callback(hooks, Some(callbacks), TURN.into());
+    let timeout = if matches!(hook, Hook::Ask | Hook::Timeout) {
         Duration::from_secs(1)
     } else {
-        TIMEOUT
+        PERMISSION_TIMEOUT
     };
     let outcome = permission_exchange(callback, offer_once, timeout).await;
+    assert!(rig.pending().await.is_none(), "approval must have retired");
+    rig.fake.finish.notify_one();
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("fixture turn finishes");
+    if matches!(hook, Hook::Ask) {
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["status"] == "pending_approval")
+                .map(|frame| &frame["tool_call_id"])
+                .collect::<Vec<_>>(),
+            [&json!(CALL)]
+        );
+    }
     let events = port.events.lock().unwrap().clone();
     (outcome, events)
 }

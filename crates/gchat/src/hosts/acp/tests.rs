@@ -15,9 +15,6 @@ use uuid::Uuid;
 use super::permission_reply;
 use crate::turn_hooks::ToolInput;
 
-mod hook_gate;
-pub(in crate::hosts) use hook_gate::replacing_port;
-
 const PEER: &str = include_str!("permission_peer.sh");
 const TIMEOUT: Duration = Duration::from_secs(10);
 

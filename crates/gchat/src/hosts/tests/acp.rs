@@ -1,5 +1,4 @@
 use std::fs;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -7,13 +6,29 @@ use uuid::Uuid;
 
 use super::super::acp::{
     permission_callback,
-    tests::{Scratch, permission_exchanges, replacing_port},
+    tests::{Scratch, permission_exchanges},
 };
-use super::{Rig, TURN, request, target};
-use crate::turn_hooks::TurnHooks;
-use crate::turn_output::TurnNotifications;
+use super::{ID, Rig, TURN, WAIT, target};
+use crate::hosts::state::Callbacks;
 use crate::ws_decisions::{ChatDecision, DecisionOutcome, ToolDecision};
-use crate::ws_heartbeat::ChatState;
+
+mod hook_gate;
+
+async fn start_grok(rig: &Rig) -> Callbacks {
+    let message = "chat_message";
+    let frame = json!({
+        "type": message, "conversation_id": ID, "request_id": TURN,
+        "content": "read", "provider": "grok"
+    });
+    rig.runtime
+        .handle(&rig.connection, message, frame)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, rig.fake.started.notified())
+        .await
+        .expect("Grok fixture stream started");
+    rig.hosts.callbacks(&target()).expect("active fixture turn")
+}
 
 const CALL: &str = "read-1";
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(4);
@@ -36,19 +51,12 @@ fn tool_decision(decision: ToolDecision) -> ChatDecision<'static> {
 }
 
 async fn approval_exchange(interaction: Interaction) -> Vec<Value> {
-    let rig = Rig::new();
-    let callbacks = rig.start().await;
-    let request = request("grok");
-    let port = matches!(interaction, Interaction::Replaced).then(replacing_port);
-    let hooks = TurnHooks::new(
-        Arc::new(Mutex::new(ChatState::default())),
-        rig.hosts.clone(),
-        port,
-        target(),
-        "grok".into(),
-        Arc::new(Mutex::default()),
-        TurnNotifications::new(rig.output.clone(), &request, "fixture-message".into()),
-    );
+    let mut rig = Rig::new();
+    if matches!(interaction, Interaction::Replaced) {
+        rig.runtime = rig.runtime.with_lifecycle(hook_gate::replacing_port());
+    }
+    let callbacks = start_grok(&rig).await;
+    let hooks = callbacks.hooks(TURN).expect("active Grok hooks");
     let callback = permission_callback(hooks, Some(callbacks), TURN.into());
     let changed_project =
         Scratch(std::env::temp_dir().join(format!("acp-policy-{}", Uuid::new_v4())));
