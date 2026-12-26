@@ -26,6 +26,7 @@ use gobby_core::family::{
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, Credential, Gate, PathMatch, RouteClaim, RouteFamily};
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -693,6 +694,20 @@ fn source_request(method: Method, target: &str, body: &'static str) -> Result<Re
         .body(Body::from(body))?)
 }
 
+async fn arm_checkout_fence(pool: &Pool) -> Result<()> {
+    let token = "source-checkout-fixture";
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) \
+             VALUES ($1, 1, 'fixture')",
+            &[&token],
+        )
+        .await?;
+    pool.rebind_fence(WriteFence::new(token, 1));
+    Ok(())
+}
+
 #[test]
 fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Result<()> {
     with_checkout_database(|pool| async move {
@@ -729,8 +744,9 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
                 &[&root.as_ref(), &PROJECT],
             )
             .await?;
+        arm_checkout_fence(&pool).await?;
         let (addr, mut rx) = stub_backend().await?;
-        let family = started_family(pool).await?;
+        let family = started_family(Arc::clone(&pool)).await?;
         let state = source_state(addr, OWNER)?;
         assert!(family.claim_enabled(&state));
         let door = native_door(family, state);
@@ -859,7 +875,7 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
             serde_json::json!({
                 "success": true,
                 "current_branch": "topic/fixture",
-                "repo_path": root.as_ref(),
+                "repo_path": &*root,
             })
         );
         assert!(
@@ -868,6 +884,26 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
         );
         assert_eq!(git(&["branch", "--show-current"])?, b"topic/fixture\n");
         assert!(git(&["status", "--porcelain=v2"])?.is_empty());
+
+        let untracked = repo.path().join("untracked.txt");
+        std::fs::write(&untracked, "local draft\n")?;
+        let switched = git(&["status", "--porcelain=v2", "--branch"])?;
+        let refs = git(&["show-ref", "--heads"])?;
+        pool.revoke_fence();
+        let request = source_request(
+            Method::POST,
+            &format!("{CHECKOUT}?project_id={PROJECT}"),
+            r#"{"branch_name":"main"}"#,
+        )?;
+        let response = door.handle(request, PEER, false).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            rx.try_recv().is_err(),
+            "revoked checkout reached the worker"
+        );
+        assert_eq!(git(&["status", "--porcelain=v2", "--branch"])?, switched);
+        assert_eq!(git(&["show-ref", "--heads"])?, refs);
+        assert_eq!(std::fs::read_to_string(untracked)?, "local draft\n");
         Ok(())
     })
 }
@@ -930,6 +966,7 @@ fn native_checkout_replays_python_refusals_without_changing_git_state() -> Resul
                 &[&root.as_ref(), &PROJECT],
             )
             .await?;
+        arm_checkout_fence(&pool).await?;
         let (addr, mut rx) = stub_backend().await?;
         let door = native_door(started_family(pool).await?, source_state(addr, OWNER)?);
         let target = format!("{CHECKOUT}?project_id={PROJECT}");
