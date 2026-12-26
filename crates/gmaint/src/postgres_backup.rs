@@ -22,7 +22,7 @@ use crate::hub_backup::integrity::{digest_reader, open_exclusive_binary, open_re
 use crate::services::docker_guard::{Docker, DockerError, Invocation, value};
 
 mod files;
-mod hub;
+pub(crate) mod hub;
 pub mod target;
 
 pub use hub::HubDatabase;
@@ -317,11 +317,11 @@ impl PostgresBackup {
         })
     }
 
-    fn docker(&self) -> Result<Docker, String> {
+    pub(crate) fn docker(&self) -> Result<Docker, String> {
         Docker::find(&self.environment).ok_or_else(|| "Docker executable is unavailable".into())
     }
 
-    fn dump_limit(&self) -> Result<Duration, String> {
+    pub(crate) fn dump_limit(&self) -> Result<Duration, String> {
         let text = value(&self.environment, DUMP_LIMIT_ENV)
             .map(|text| text.to_string_lossy().trim().to_owned())
             .unwrap_or_default();
@@ -335,7 +335,7 @@ impl PostgresBackup {
     }
 
     /// Lets `pg_restore` read the archive's list. It does not notice every cut archive.
-    async fn check_archive(
+    pub(crate) async fn check_archive(
         &self,
         docker: &Docker,
         target: &Target,
@@ -350,7 +350,7 @@ impl PostgresBackup {
             .map_err(|failure| failure.shown("Docker pg_restore --list"))
     }
 
-    async fn exec(
+    pub(crate) async fn exec(
         &self,
         docker: &Docker,
         args: &[&str],
@@ -391,14 +391,14 @@ impl PostgresBackup {
 }
 
 /// Why a docker command failed.
-struct Failure {
+pub(crate) struct Failure {
     reason: String,
     stderr: String,
 }
 
 impl Failure {
     /// With the command's own text, when it left one.
-    fn shown(self, action: &str) -> String {
+    pub(crate) fn shown(self, action: &str) -> String {
         let detail = if self.stderr.is_empty() {
             self.reason
         } else {
@@ -414,7 +414,7 @@ impl Failure {
 }
 
 /// The user and the database of an allowed target.
-fn account(target: &Target) -> Result<(String, String), String> {
+pub(crate) fn account(target: &Target) -> Result<(String, String), String> {
     let config = target.database_url.parse::<Config>().ok();
     config
         .as_ref()

@@ -577,7 +577,8 @@ async fn artifacts_are_created_private() {
         LIST,
         "",
     );
-    // Nothing but the code itself keeps the files private.
+    // Nothing but the code itself keeps the files private. The umask belongs to the whole process,
+    // so this test counts only under nextest, which gives every test its own.
     let before = rustix::process::umask(rustix::fs::Mode::empty());
     let result = machine.capture(database.url()).await;
     rustix::process::umask(before);
@@ -608,7 +609,7 @@ async fn a_failed_client_fails_the_capture() {
         return;
     };
     let fails = "echo 'no such role' >&2; exit 3";
-    let hangs = ": > started; exec sleep 30";
+    let hangs = "echo $$ > pid; : > started; exec sleep 30";
     for (dump, globals, list, action, cause, clients) in [
         (
             fails,
@@ -642,19 +643,34 @@ async fn a_failed_client_fails_the_capture() {
             "interrupted",
             1,
         ),
+        (
+            PRINT_DUMP,
+            hangs,
+            LIST,
+            "Docker pg_dumpall ",
+            "interrupted",
+            2,
+        ),
     ] {
         let machine = Machine::new(dump, globals, list, "");
         let cancel = CancelSignal::new();
         let target = target(database.url());
         let capture = capture(&machine.runner, &target, &machine.staging, &cancel);
-        let result = if dump == hangs {
+        let result = if cause == "interrupted" {
             let stop = async {
                 let started = machine.started().await;
                 cancel.cancel();
                 started
             };
             let (result, started) = tokio::join!(capture, stop);
-            assert!(started, "pg_dump never ran: {result:?}");
+            assert!(started, "{action}: never ran: {result:?}");
+            let pid = machine.read("pid").trim().parse().expect("pid");
+            let pid = rustix::process::Pid::from_raw(pid).expect("pid");
+            assert_eq!(
+                rustix::process::test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH),
+                "{action}: the client is still there"
+            );
             result
         } else {
             capture.await
@@ -663,6 +679,86 @@ async fn a_failed_client_fails_the_capture() {
         assert!(refusal.starts_with(action), "{action}: {refusal}");
         assert!(refusal.ends_with(cause), "{action}: {refusal}");
         assert_eq!(machine.calls().len(), clients, "{action}");
+        assert_eq!(
+            machine.staging.join(GLOBALS_PATH).exists(),
+            clients == 3,
+            "{action}: only a finished pg_dumpall leaves a script"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_untrusted_globals_script_is_refused() {
+    let Some(database) = run_database().await else {
+        return;
+    };
+    let open = "PostgreSQL globals end inside a quoted string or a comment";
+    let password = "PostgreSQL globals still set a role password";
+    for (script, refusal) in [
+        ("CREATE ROLE gobby;\nCOMMENT ON ROLE gobby IS 'cut;\n", open),
+        (
+            "CREATE ROLE gobby;\nCOMMENT ON ROLE gobby IS E'cut\\';\n",
+            open,
+        ),
+        ("CREATE ROLE gobby;\nCREATE ROLE \"cut;\n", open),
+        ("CREATE ROLE gobby;\n/* cut;\n", open),
+        // Not the form that pg_dumpall writes, so the filter does not find it.
+        ("CREATE ROLE gobby password 'cut';\n", password),
+    ] {
+        let machine = Machine::new(PRINT_DUMP, "cat script.sql", LIST, "");
+        let source = machine.path("script.sql");
+        fs::write(&source, script).expect("script");
+        let result = machine.capture(database.url()).await;
+        assert_eq!(result.expect_err(script), refusal, "{script}");
+        assert!(!machine.staging.join(GLOBALS_PATH).exists(), "{script}");
+
+        // A restore refuses the same script before psql runs.
+        let (digest, _) = file_digest(&source).expect("digest");
+        let target = target(database.url());
+        let calls = machine.calls().len();
+        let result = replay(
+            &machine.runner,
+            &target,
+            &source,
+            &digest,
+            &CancelSignal::new(),
+        )
+        .await;
+        assert_eq!(result.expect_err(script), refusal, "{script}");
+        assert_eq!(machine.calls().len(), calls, "{script}: psql ran");
+    }
+}
+
+#[tokio::test]
+async fn a_database_error_names_only_the_step() {
+    let Some(database) = run_database().await else {
+        return;
+    };
+    let config: Config = database.url().parse().expect("run database URL");
+    let port = config.get_ports()[0];
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+        listener.local_addr().expect("port").port()
+    };
+    let name = database.name().expect("run database name");
+    for (port, cause) in [
+        (port, "SQLSTATE 28P01"),
+        (closed, "the database did not answer"),
+    ] {
+        let url = format!("postgresql://gobby_test:{VERIFIER}@127.0.0.1:{port}/{name}");
+        let machine = Machine::new(PRINT_DUMP, PRINT_GLOBALS, LIST, "");
+        // The whole text is compared, so no address, user or password is in it.
+        assert_eq!(
+            inventory(&url).await.expect_err(cause),
+            format!("Unable to read PostgreSQL source identity: {cause}")
+        );
+        let drain = format!("Unable to drain scoped PostgreSQL roles: {cause}");
+        assert_eq!(
+            drain_restored_principals(&url).await.expect_err(cause),
+            drain
+        );
+        assert_eq!(machine.capture(&url).await.expect_err(cause), drain);
+        assert!(machine.calls().is_empty(), "{cause}: a client ran");
     }
 }
 

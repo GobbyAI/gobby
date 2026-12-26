@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{Database, Inspection};
 
-const CONNECT_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const EPOCH_CONNECT_LIMIT: Duration = Duration::from_secs(5);
 
 /// The database that an allowed target names.
@@ -18,7 +18,7 @@ pub struct HubDatabase;
 
 /// Why a database step failed. The driver's own text can hold the address or row values, so only
 /// the class goes out.
-pub(super) struct Failure(Option<String>);
+pub(crate) struct Failure(Option<String>);
 
 impl From<tokio_postgres::Error> for Failure {
     fn from(error: tokio_postgres::Error) -> Self {
@@ -27,7 +27,7 @@ impl From<tokio_postgres::Error> for Failure {
 }
 
 impl Failure {
-    fn during(self, step: &str) -> String {
+    pub(crate) fn during(self, step: &str) -> String {
         match self.0 {
             Some(state) => format!("{step}: SQLSTATE {state}"),
             None => format!("{step}: the database did not answer"),
@@ -35,7 +35,7 @@ impl Failure {
     }
 }
 
-pub(super) async fn connect(config: &Config, limit: Duration) -> Result<Client, Failure> {
+pub(crate) async fn connect(config: &Config, limit: Duration) -> Result<Client, Failure> {
     let (client, connection) = tokio::time::timeout(limit, config.connect(NoTls))
         .await
         .map_err(|_| Failure(None))??;
@@ -44,7 +44,7 @@ pub(super) async fn connect(config: &Config, limit: Duration) -> Result<Client, 
     Ok(client)
 }
 
-fn parse(database_url: &str) -> Result<Config, String> {
+pub(crate) fn parse(database_url: &str) -> Result<Config, String> {
     database_url
         .parse()
         .map_err(|_| "The PostgreSQL address is malformed".into())
