@@ -1,3 +1,5 @@
+use std::{future::Future, pin::Pin};
+
 use gobby_core::{
     domain_error::DomainError,
     postgres_pool::{Pool, Transaction},
@@ -123,7 +125,9 @@ fn prepare_named_rule(
     })
 }
 
-/// Import a single rule or one grouped file atomically.
+type RuleAdmission =
+    for<'a> fn(&'a str, &'a Value) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
 /// Imports a landed rule file. `admit` is the engine's per-rule check: a refused rule is not
 /// written, a grouped file still writes its admitted siblings, and the file then fails as a
 /// validation error, as Python's `sync_rule_file` reports it.
@@ -132,7 +136,7 @@ pub async fn upsert_landed_rule_file(
     project_id: Option<&str>,
     body: Value,
     extract: RegexExtractor,
-    admit: fn(&Value) -> bool,
+    admit: RuleAdmission,
 ) -> Result<(), DomainError> {
     import_rules(pool, project_id, body, extract, admit)
         .await
@@ -144,11 +148,11 @@ async fn import_rules(
     project_id: Option<&str>,
     body: Value,
     extract: RegexExtractor,
-    admit: fn(&Value) -> bool,
+    admit: RuleAdmission,
 ) -> Result<(), ImportError> {
     let entry = document(&body)?;
     let grouped = !entry.contains_key("name") && entry.contains_key("rules");
-    let mut rules = if grouped {
+    let prepared = if grouped {
         document(&entry["rules"])?
             .iter()
             .map(|(name, rule)| prepare_rule(name, document(rule)?, entry, true))
@@ -161,9 +165,15 @@ async fn import_rules(
             false,
         )?]
     };
-    let prepared = rules.len();
-    rules.retain(|rule| admit(&rule.definition.body));
-    let refused = rules.len() != prepared;
+    let mut rules = Vec::with_capacity(prepared.len());
+    let mut refused = false;
+    for rule in prepared {
+        if admit(rule.name, &rule.definition.body).await {
+            rules.push(rule);
+        } else {
+            refused = true;
+        }
+    }
     if refused && !grouped {
         return Err(ImportError::validation("Invalid rule definition"));
     }
