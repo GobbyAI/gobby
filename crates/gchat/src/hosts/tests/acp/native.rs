@@ -498,7 +498,11 @@ async fn repeated_permission_for_one_call_id_cannot_select_another_option() {
     assert_eq!(result.hooks.len(), 2);
 }
 
-async fn observe_without_permission(name: &str) -> (Vec<Value>, Arc<Port>) {
+async fn observe_without_permission(
+    name: &str,
+    status: &str,
+    content: Value,
+) -> (Vec<Value>, Arc<Port>) {
     let (workspace, rig, host, port) = fixture(false);
     let root = &workspace.0;
     let event = |update| {
@@ -512,8 +516,8 @@ async fn observe_without_permission(name: &str) -> (Vec<Value>, Arc<Port>) {
         "rawInput": {"file_path":"target.txt"}
     }));
     let result = event(json!({
-        "sessionUpdate": "tool_call_update", "toolCallId": "observed-1", "status": "completed",
-        "content": [{"content": {"type": "text", "text": "fixture result"}}]
+        "sessionUpdate": "tool_call_update", "toolCallId": "observed-1", "status": status,
+        "content": content,
     }));
     fs::write(
         root.join("tool-events.jsonl"),
@@ -532,9 +536,13 @@ async fn observe_without_permission(name: &str) -> (Vec<Value>, Arc<Port>) {
     (frames, port)
 }
 
+fn result_text() -> Value {
+    json!([{"type":"content","content":{"type":"text","text":"fixture result"}}])
+}
+
 #[tokio::test]
 async fn notification_only_read_is_gated_and_observed_once() {
-    let (frames, port) = observe_without_permission("Read").await;
+    let (frames, port) = observe_without_permission("Read", "completed", result_text()).await;
     let hooks = port.tools.lock().unwrap();
     assert_eq!(hooks.len(), 2);
     assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
@@ -546,7 +554,7 @@ async fn notification_only_read_is_gated_and_observed_once() {
 
 #[tokio::test]
 async fn notification_only_shell_ends_the_turn_without_observing_the_effect() {
-    let (frames, port) = observe_without_permission("Bash").await;
+    let (frames, port) = observe_without_permission("Bash", "completed", result_text()).await;
     assert!(port.tools.lock().unwrap().is_empty());
     assert!(
         frames
@@ -559,4 +567,60 @@ async fn notification_only_shell_ends_the_turn_without_observing_the_effect() {
             .any(|frame| frame["message"] == crate::turn_output::STREAM_UNAVAILABLE)
     );
     assert!(frames.iter().all(|frame| frame["done"] != true));
+}
+
+#[tokio::test]
+async fn grok_tool_failed_with_text_is_reported_as_failure() {
+    let (frames, port) = observe_without_permission("Read", "failed", result_text()).await;
+    let result = frames
+        .iter()
+        .find(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "error")
+        .expect("a failed tool reports a failed result");
+    assert_eq!(result["result"]["output"], "fixture result");
+    let hooks = port.tools.lock().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+}
+
+#[tokio::test]
+async fn grok_tool_completed_without_text_finishes_once() {
+    let (frames, port) = observe_without_permission("Read", "completed", json!({})).await;
+    let results = frames
+        .iter()
+        .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "completed")
+        .count();
+    assert_eq!(results, 1);
+    let hooks = port.tools.lock().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+}
+
+#[tokio::test]
+async fn grok_tool_failed_without_text_finishes_once() {
+    let (frames, port) = observe_without_permission("Read", "failed", json!({})).await;
+    let results = frames
+        .iter()
+        .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "error")
+        .count();
+    assert_eq!(results, 1);
+    let hooks = port.tools.lock().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
+    assert_eq!(hooks[1].1["is_error"], true);
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+}
+
+#[tokio::test]
+async fn grok_tool_in_progress_with_text_does_not_finish() {
+    let (frames, port) = observe_without_permission("Read", "in_progress", result_text()).await;
+    assert!(frames.iter().all(|frame| {
+        frame["tool_call_id"] != "observed-1"
+            || !matches!(frame["status"].as_str(), Some("completed" | "error"))
+    }));
+    let hooks = port.tools.lock().unwrap();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+    assert!(frames.iter().any(|frame| frame["done"] == true));
 }
