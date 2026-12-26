@@ -71,12 +71,46 @@ fn absent(backend: Backend, args: &[&OsStr]) -> Output {
             )
         }
         Backend::Systemd => {
-            assert_eq!(args.get(1), Some(&OsStr::new("show")));
-            (b"LoadState=not-found\n".to_vec(), Vec::new())
+            let stdout = match (args[1].to_str(), args[2].to_str()) {
+                (Some("show"), Some("--all")) => b"LoadState=not-found\n".to_vec(),
+                (Some("show"), Some("--property=ActiveState")) => {
+                    assert_eq!(
+                        args,
+                        [
+                            "--user",
+                            "show",
+                            "--property=ActiveState",
+                            "gobby-daemon.service"
+                        ]
+                        .map(OsStr::new)
+                    );
+                    b"ActiveState=inactive\n".to_vec()
+                }
+                (Some("list-jobs"), Some("--no-pager")) => {
+                    assert_eq!(
+                        args,
+                        [
+                            "--user",
+                            "list-jobs",
+                            "--no-pager",
+                            "--no-legend",
+                            "gobby-daemon.service"
+                        ]
+                        .map(OsStr::new)
+                    );
+                    Vec::new()
+                }
+                _ => panic!("unexpected systemd command"),
+            };
+            (stdout, Vec::new())
         }
     };
     Output {
-        status: ExitStatus::from_raw(1 << 8),
+        status: ExitStatus::from_raw(if matches!(backend, Backend::Launchd) {
+            113 << 8
+        } else {
+            0
+        }),
         stdout,
         stderr,
     }
@@ -96,7 +130,11 @@ fn a_direct_exit_requires_manager_absence_under_the_checked_claim() -> anyhow::R
             })?,
             UnitDisposition::Absent
         );
-        assert_eq!(probes, [ProbeState::Absent, ProbeState::Maintenance]);
+        let expected = match backend {
+            Backend::Launchd => vec![ProbeState::Absent, ProbeState::Maintenance],
+            Backend::Systemd => [[ProbeState::Absent; 3], [ProbeState::Maintenance; 3]].concat(),
+        };
+        assert_eq!(probes, expected);
     }
     Ok(())
 }
@@ -175,6 +213,87 @@ fn a_launchd_error_that_does_not_name_the_service_and_domain_refuses() -> anyhow
     });
     assert_eq!(attempts, 1);
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}
+
+#[test]
+fn systemd_missing_configuration_can_still_have_a_live_service_or_job() -> anyhow::Result<()> {
+    for (active, becomes_busy_under_claim) in [(true, false), (false, false), (true, true)] {
+        let home = tempfile::tempdir()?;
+        let paths = paths(home.path());
+        let stopped = publish_stopped(&paths)?;
+        let mut calls = Vec::new();
+        let outcome = post_exit_disposition(&paths, Backend::Systemd, &stopped, &mut |_, args| {
+            let state = probe_daemon_lock(&paths.pid_file())?;
+            calls.push((args[1].to_owned(), state));
+            let busy = !becomes_busy_under_claim || state == ProbeState::Maintenance;
+            let stdout = match (args[1].to_str(), args.get(2).and_then(|arg| arg.to_str())) {
+                (Some("show"), Some("--all")) => b"LoadState=not-found\n".to_vec(),
+                (Some("show"), Some("--property=ActiveState")) if busy && active => {
+                    b"ActiveState=active\n".to_vec()
+                }
+                (Some("show"), Some("--property=ActiveState")) => {
+                    b"ActiveState=inactive\n".to_vec()
+                }
+                (Some("list-jobs"), _) if busy => {
+                    b"27 gobby-daemon.service start waiting\n".to_vec()
+                }
+                (Some("list-jobs"), _) => Vec::new(),
+                _ => panic!("unexpected manager command"),
+            };
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout,
+                stderr: Vec::new(),
+            })
+        });
+        assert!(outcome
+            .unwrap_err()
+            .to_string()
+            .contains("active or pending"));
+        let last = calls.last().context("manager was queried")?;
+        assert_eq!(last.0, if active { "show" } else { "list-jobs" });
+        assert_eq!(
+            last.1,
+            if becomes_busy_under_claim {
+                ProbeState::Maintenance
+            } else {
+                ProbeState::Absent
+            }
+        );
+        assert_eq!(probe_daemon_lock(&paths.pid_file())?, ProbeState::Absent);
+    }
+    Ok(())
+}
+
+#[test]
+fn systemd_requires_a_definitive_inactive_reply() -> anyhow::Result<()> {
+    for (code, runtime_state) in [
+        (0, "ActiveState=deactivating\n"),
+        (0, ""),
+        (1, "ActiveState=inactive\n"),
+    ] {
+        let home = tempfile::tempdir()?;
+        let paths = paths(home.path());
+        let stopped = publish_stopped(&paths)?;
+        let mut calls = 0;
+        let outcome = post_exit_disposition(&paths, Backend::Systemd, &stopped, &mut |_, args| {
+            calls += 1;
+            let mut reply = absent(Backend::Systemd, args);
+            if calls == 2 {
+                assert_eq!(args[2], OsStr::new("--property=ActiveState"));
+                reply.status = ExitStatus::from_raw(code << 8);
+                reply.stdout = runtime_state.as_bytes().to_vec();
+            }
+            Ok(reply)
+        });
+        assert!(outcome
+            .unwrap_err()
+            .to_string()
+            .contains("active or pending"));
+        assert_eq!(calls, 2);
+        assert_eq!(probe_daemon_lock(&paths.pid_file())?, ProbeState::Absent);
+    }
     Ok(())
 }
 
