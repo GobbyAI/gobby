@@ -12,6 +12,7 @@ use gobby_core::periodic::{
 };
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::SessionVariableMutation;
+use gobby_core::telemetry::Telemetry;
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::{
     ExecutionFilter, ExecutionStatus, ExecutionStore, PipelineExecution,
@@ -83,17 +84,20 @@ impl NativeStep for Step {
         Box::pin(maintenance.lease.clone().run(async move {
             let result = match job {
                 Job::Expiry(sink) => maintenance.expire(at, Some(&stop), &sink).await,
-                Job::Heartbeat => maintenance.heartbeat(at, Some(&stop)).await.map(|pass| {
-                    tracing::info!(
-                        target: "gobby.workflows",
-                        stalled_failed = pass.stalled_failed,
-                        stale_task_candidates = pass.stale_task_candidates,
-                        stale_tasks_recovered = pass.stale_tasks_recovered,
-                        running = pass.running,
-                        "pipeline maintenance completed"
-                    );
-                    pass.running
-                }),
+                Job::Heartbeat => maintenance
+                    .heartbeat(at, Some(&stop), Telemetry::global())
+                    .await
+                    .map(|pass| {
+                        tracing::info!(
+                            target: "gobby.workflows",
+                            stalled_failed = pass.stalled_failed,
+                            stale_task_candidates = pass.stale_task_candidates,
+                            stale_tasks_recovered = pass.stale_tasks_recovered,
+                            running = pass.running,
+                            "pipeline maintenance completed"
+                        );
+                        pass.running
+                    }),
             };
             let (count, error) = match result {
                 Ok(count) => (Some(count), None),
@@ -212,6 +216,7 @@ impl Maintenance {
         &self,
         at: DateTime<Utc>,
         stop: Option<&NativeStop>,
+        telemetry: &Telemetry,
     ) -> Result<HeartbeatPass> {
         self.fenced(async {
             let mut pass = HeartbeatPass::default();
@@ -221,7 +226,7 @@ impl Maintenance {
                     for execution in stalled {
                         self.check_running(stop)?;
                         match self.handle_stalled(&execution).await {
-                            Ok(failed) => pass.stalled_failed += u64::from(failed),
+                            Ok(failed) => pass.stalled_failed += record_outcome(telemetry, "failed", failed),
                             Err(error) => tracing::warn!(target: "gobby.workflows", execution_id = %execution.id, %error, "could not repair stalled execution"),
                         }
                     }
@@ -235,7 +240,7 @@ impl Maintenance {
                     for (task_id, owner) in candidates {
                         self.check_running(stop)?;
                         match release_stale_pipeline_claim(self.lease.pool(), task_id, owner, at).await {
-                            Ok(recovered) => pass.stale_tasks_recovered += u64::from(recovered),
+                            Ok(recovered) => pass.stale_tasks_recovered += record_outcome(telemetry, "recovered", recovered),
                             Err(error) => tracing::warn!(target: "gobby.workflows", %task_id, %error, "could not recover a stale pipeline claim"),
                         }
                     }
@@ -324,4 +329,16 @@ impl Maintenance {
         })
         .await
     }
+}
+
+fn record_outcome(telemetry: &Telemetry, outcome: &str, changed: bool) -> u64 {
+    let amount = u64::from(changed);
+    if amount > 0 {
+        telemetry.inc_counter(
+            "automation_events_total",
+            &[("component", "pipeline-heartbeat"), ("outcome", outcome)],
+            amount,
+        );
+    }
+    amount
 }

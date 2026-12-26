@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::{ExecutionStore, StepStatus};
 use gobby_test_support::database::RunDatabase;
@@ -297,9 +298,13 @@ async fn superseded_lease_cannot_write_even_after_rebind() -> Result<()> {
             &[&pending, &PROJECT, &updated_at],
         )
         .await?;
+    let telemetry = Telemetry::new();
     let check_stale = async || -> Result<[bool; 3]> {
         let expiry = run_expiry(&fixture.maintenance, fixture.at).await;
-        let heartbeat = fixture.maintenance.heartbeat(fixture.at, None).await;
+        let heartbeat = fixture
+            .maintenance
+            .heartbeat(fixture.at, None, &telemetry)
+            .await;
         let recovery = fixture
             .maintenance
             .recover_stale_claim(STOPPED_CLAIM, STOPPED_OWNER, fixture.at)
@@ -345,6 +350,7 @@ async fn superseded_lease_cannot_write_even_after_rebind() -> Result<()> {
         [[true; 3]; 2],
         "revoked and superseded leases must reject expiry, heartbeat, and claim recovery"
     );
+    assert!(telemetry.snapshot().is_empty());
     let new_lease = Maintenance::new(Arc::clone(&fixture.pool), &new_fence).context("new lease")?;
     run_expiry(&new_lease, fixture.at).await?;
     assert_eq!(fixture.expiry_row(expired).await?["execution"], "cancelled");
@@ -373,7 +379,11 @@ async fn heartbeat_replays_the_python_execution_claim_and_count_results() -> Res
         )
         .await?;
     drop(client);
-    let observed = fixture.maintenance.heartbeat(fixture.at, None).await?;
+    let telemetry = Telemetry::new();
+    let observed = fixture
+        .maintenance
+        .heartbeat(fixture.at, None, &telemetry)
+        .await?;
     let cases = oracle();
     let expected = &cases["heartbeat"];
     assert_eq!(json!(observed.running), expected["running"]);
@@ -386,6 +396,25 @@ async fn heartbeat_replays_the_python_execution_claim_and_count_results() -> Res
         json!(observed.stale_tasks_recovered),
         expected["stale_tasks_recovered"]
     );
+    let outcomes = expected["outcomes"]
+        .as_array()
+        .context("recorded heartbeat outcomes")?;
+    let expected_samples = ["failed", "recovered"].map(|outcome| {
+        let count = outcomes
+            .iter()
+            .filter(|value| value.as_str() == Some(outcome))
+            .map(|_| 1_u64)
+            .sum();
+        Sample {
+            name: "automation_events_total",
+            labels: vec![
+                ("component", "pipeline-heartbeat".into()),
+                ("outcome", outcome.into()),
+            ],
+            value: SampleValue::Counter(count),
+        }
+    });
+    assert_eq!(telemetry.snapshot(), expected_samples);
     let client = fixture.pool.get().await?;
     let executions = client
         .query(
