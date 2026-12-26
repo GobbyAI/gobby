@@ -117,6 +117,10 @@ impl Asked {
     async fn new(native: &Native, name: &str) -> Result<Self> {
         let holder = native.seat("active").await?;
         let channel = native.saved_channel(name, holder).await?;
+        Self::on(native, channel, holder).await
+    }
+
+    async fn on(native: &Native, channel: ChannelConfig, holder: Uuid) -> Result<Self> {
         native.lease(1).await?;
         native.start(&channel).await?;
         let questions = native.rig.activation.telegram_questions();
@@ -341,17 +345,69 @@ async fn shared_channel(native: &Native, name: &str) -> Result<ChannelConfig> {
     Ok(channel)
 }
 
-/// Delivers a message of 4999 and returns the session its row was stored with.
-async fn stored_session(native: &Native, channel: &ChannelConfig, id: i64) -> Result<Uuid> {
-    let update = json!({
+/// A rig that creates sessions for ordinary senders.
+async fn registering() -> Result<Native> {
+    let create = Map::from_iter([("communications.auto_create_sessions".into(), json!(true))]);
+    let native = Native::configured(create).await?;
+    let client = native.rig.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, '_personal') ON CONFLICT DO NOTHING",
+            &[&PERSONAL],
+        )
+        .await?;
+    drop(client);
+    Ok(native)
+}
+
+/// A message in the sender's own private chat.
+fn message_of(sender: i64, id: i64, text: &str) -> Value {
+    json!({
         "update_id": id,
         "message": {
             "message_id": id,
-            "chat": {"id": 4999, "type": "private"},
-            "from": {"id": 4999},
-            "text": "hello",
+            "chat": {"id": sender, "type": "private"},
+            "from": {"id": sender},
+            "text": text,
         },
-    });
+    })
+}
+
+/// The sender's sessions, how many identities it has, and the session of each inbound message.
+async fn traces(
+    native: &Native,
+    channel: &ChannelConfig,
+    sender: i64,
+) -> Result<(Vec<Uuid>, i64, Vec<Option<Uuid>>)> {
+    let client = native.rig.pool.get().await?;
+    let key = format!("comms:{}:{sender}", channel.id);
+    let sessions = client
+        .query("SELECT id FROM sessions WHERE external_id = $1", &[&key])
+        .await?;
+    let identities = client
+        .query_one(
+            "SELECT count(*) FROM comms_identities \
+             WHERE channel_id = $1 AND external_user_id = $2",
+            &[&channel.id, &sender.to_string()],
+        )
+        .await?;
+    let messages = client
+        .query(
+            "SELECT session_id FROM comms_messages \
+             WHERE channel_id = $1 AND direction = 'inbound'",
+            &[&channel.id],
+        )
+        .await?;
+    Ok((
+        sessions.iter().map(|row| row.get(0)).collect(),
+        identities.get(0),
+        messages.iter().map(|row| row.get(0)).collect(),
+    ))
+}
+
+/// Delivers a message of 4999 and returns the session its row was stored with.
+async fn stored_session(native: &Native, channel: &ChannelConfig, id: i64) -> Result<Uuid> {
+    let update = message_of(4999, id, "hello");
     deliver_telegram_update(&native.rig, channel, &update)
         .await
         .context("an ordinary sender's message is stored")?;
@@ -368,20 +424,13 @@ async fn stored_session(native: &Native, channel: &ChannelConfig, id: i64) -> Re
 
 #[tokio::test]
 async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
-    let create = Map::from_iter([("communications.auto_create_sessions".into(), json!(true))]);
-    let native = Native::configured(create).await?;
+    let native = registering().await?;
     let rig = &native.rig;
     let channel = shared_channel(&native, "register-first").await?;
     let other = shared_channel(&native, "register-second").await?;
     let key = format!("comms:{}:4999", channel.id);
     let elsewhere = Uuid::new_v4();
     let client = rig.pool.get().await?;
-    client
-        .execute(
-            "INSERT INTO projects (id, name) VALUES ($1, '_personal') ON CONFLICT DO NOTHING",
-            &[&PERSONAL],
-        )
-        .await?;
     client
         .execute(
             "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, $2, $3)",
@@ -430,5 +479,124 @@ async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
     }
     drop(client);
     rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_admitted_sender_is_registered() -> Result<()> {
+    let native = registering().await?;
+    let channel = shared_channel(&native, "register-stranger").await?;
+    let stranger = message_of(5999, 901, "hello");
+    deliver_telegram_update(&native.rig, &channel, &stranger).await?;
+    let (sessions, identities, messages) = traces(&native, &channel, 5999).await?;
+    assert!(sessions.is_empty(), "{sessions:?}");
+    assert_eq!(identities, 0);
+    assert!(messages.iter().all(Option::is_none), "{messages:?}");
+    assert!(native.sends().is_empty(), "{:?}", native.sends());
+
+    stored_session(&native, &channel, 902).await?;
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_first_messages_at_once_share_one_session() -> Result<()> {
+    let native = registering().await?;
+    let channel = shared_channel(&native, "register-race").await?;
+    let (first, second) = (message_of(4999, 901, "one"), message_of(4999, 902, "two"));
+    let (first, second) = tokio::join!(
+        deliver_telegram_update(&native.rig, &channel, &first),
+        deliver_telegram_update(&native.rig, &channel, &second),
+    );
+    first.and(second)?;
+    let (sessions, identities, messages) = traces(&native, &channel, 4999).await?;
+    assert_eq!((sessions.len(), identities), (1, 1));
+    assert_eq!(messages, [Some(sessions[0]); 2]);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// The lease is replaced or revoked before the write. The next lease stores the session and its
+/// message once.
+#[tokio::test]
+async fn a_registration_from_a_lost_lease_stores_nothing() -> Result<()> {
+    for replaced in [true, false] {
+        let native = registering().await?;
+        let channel = shared_channel(&native, "register-fence").await?;
+        native.lease(1).await?;
+        let update = message_of(4999, 901, "hello");
+        let delivery = deliver_telegram_update(&native.rig, &channel, &update);
+        let refused = if replaced {
+            let lost = native.rig.pool.capture_fence();
+            native.lease(2).await?;
+            lost.scope(delivery).await
+        } else {
+            native.rig.pool.revoke_fence();
+            delivery.await
+        };
+        assert!(refused.is_err(), "replaced: {replaced}");
+        let (sessions, identities, messages) = traces(&native, &channel, 4999).await?;
+        assert!(sessions.is_empty(), "replaced: {replaced}: {sessions:?}");
+        assert_eq!(identities, 0, "replaced: {replaced}");
+        assert!(messages.is_empty(), "replaced: {replaced}: {messages:?}");
+
+        native.lease(2).await?;
+        let session = stored_session(&native, &channel, 901).await?;
+        let stored = (vec![session], 1, vec![Some(session)]);
+        let found = traces(&native, &channel, 4999).await?;
+        assert_eq!(found, stored, "replaced: {replaced}");
+        native.rig.activation.runtime().stop().await;
+    }
+    Ok(())
+}
+
+/// The sender is admitted and has a session, on a channel that also carries an agent's question.
+#[tokio::test]
+async fn a_registered_sender_has_no_operator_rights() -> Result<()> {
+    let native = registering().await?;
+    let holder = native.seat("active").await?;
+    let mut channel = native.saved_channel("register-rights", holder).await?;
+    let senders = json!(["4200", "4999"]);
+    let client = native.rig.pool.get().await?;
+    client
+        .execute(
+            "UPDATE comms_channels \
+             SET config_json = jsonb_set(config_json, '{allow_from}', $2) WHERE id = $1",
+            &[&channel.id, &senders],
+        )
+        .await?;
+    drop(client);
+    channel.config_json.insert("allow_from".into(), senders);
+    let asked = Asked::on(&native, channel, holder).await?;
+    let session = stored_session(&native, &asked.channel, 901).await?;
+    assert_ne!(session, holder);
+
+    let before = native.sends().len();
+    let command = message_of(4999, 902, "/agent");
+    deliver_telegram_update(&native.rig, &asked.channel, &command).await?;
+    let sent = native.sends().split_off(before);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let refusal = "Agent controls require an authorized private chat.";
+    assert!(says(&sent[0], refusal), "{}", sent[0]);
+    assert!(keyboard(&sent[0]).is_empty(), "{}", sent[0]);
+
+    for chat in [4999, 4200] {
+        let update = asked.press(&native, "Left", 4999, chat).await?;
+        deliver_telegram_update(&native.rig, &asked.channel, &update).await?;
+        assert!(asked.pending.attempts().is_empty(), "chat {chat}");
+        assert!(!asked.answer.is_finished(), "chat {chat}");
+    }
+    assert!(native.mailbox().await?.is_empty(), "no agent got a message");
+
+    let before = native.sends().len();
+    let questions = native.rig.activation.telegram_questions();
+    let questions = questions.context("the native owner's questions")?;
+    let input = input();
+    let own = questions.ask(asked.pending.clone(), session, "call-2", &input);
+    let own = timeout(WAIT, own).await.context("a question was asked")??;
+    assert_eq!(own, None);
+    assert_eq!(native.sends().len(), before, "{:?}", native.sends());
+    asked.answer.abort();
+    native.rig.activation.runtime().stop().await;
     Ok(())
 }

@@ -12,6 +12,7 @@ use gobby_comms::adapter::AdapterError;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::store::StoreError;
 use gobby_comms::telegram_questions::{QuestionComms, TelegramQuestionController};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_ingress::adapter_execution::InteractionAuthority;
@@ -333,35 +334,52 @@ async fn serial_db_a_question_without_a_proof_is_not_asked() -> Result<()> {
     Ok(())
 }
 
+/// Ends the lease `fence` is bound to: replaced by the next lifetime, or revoked with none.
+fn end_lease(pool: &Pool, fence: &WriteFence, replaced: bool) {
+    if replaced {
+        pool.rebind_fence(fence.clone());
+    } else {
+        pool.revoke_fence();
+    }
+}
+
 #[tokio::test]
-async fn serial_db_a_lease_replaced_before_the_question_asks_nobody() -> Result<()> {
-    let rig = Rig::new().await?;
-    let proof = rig.proof();
-    rig.db.pool.rebind_fence(rig.fence.clone());
-    let answer = rig.ask(Some(&proof)).await;
-    assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
-    assert_eq!((rig.rows().await?, rig.sent()), (0, 0));
+async fn serial_db_a_lease_lost_before_the_question_asks_nobody() -> Result<()> {
+    for replaced in [true, false] {
+        let rig = Rig::new().await?;
+        let proof = rig.proof();
+        end_lease(&rig.db.pool, &rig.fence, replaced);
+        let answer = rig.ask(Some(&proof)).await;
+        assert!(!matches!(answer, Ok(Some(_))), "{replaced}: {answer:?}");
+        assert_eq!((rig.rows().await?, rig.sent()), (0, 0), "{replaced}");
+    }
     Ok(())
 }
 
-/// The turn wait is entered after the row's commit, so the lease changes hands between the row
-/// and its message.
+/// The turn wait is entered after the row's commit, so the lease ends between the row and its
+/// message. With no lease left nothing may be written, so the next lease's startup closes the row.
 #[tokio::test]
-async fn serial_db_a_lease_replaced_after_the_row_expires_it_unsent() -> Result<()> {
-    let rig = Rig::new().await?;
-    let proof = rig.proof();
-    let (pool, fence) = (Arc::clone(&rig.db.pool), rig.fence.clone());
-    rig.db.turns.observe(move |call| {
-        if matches!(call, TurnCall::Enter { .. }) {
-            pool.rebind_fence(fence.clone());
+async fn serial_db_a_lease_lost_after_the_row_expires_it_unsent() -> Result<()> {
+    for replaced in [true, false] {
+        let rig = Rig::new().await?;
+        let proof = rig.proof();
+        let (pool, fence) = (Arc::clone(&rig.db.pool), rig.fence.clone());
+        rig.db.turns.observe(move |call| {
+            if matches!(call, TurnCall::Enter { .. }) {
+                end_lease(&pool, &fence, replaced);
+            }
+        });
+        let answer = rig.ask(Some(&proof)).await;
+        assert!(!matches!(answer, Ok(Some(_))), "{replaced}: {answer:?}");
+        assert_eq!(rig.sent(), 0, "{replaced}");
+        assert_eq!(rig.rows().await?, 1, "{replaced}: the row was stored first");
+        if !replaced {
+            rig.db.pool.rebind_fence(rig.fence.clone());
+            rig.db.store.expire_all_pending().await?;
         }
-    });
-    let answer = rig.ask(Some(&proof)).await;
-    assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
-    assert_eq!(rig.sent(), 0);
-    assert_eq!(rig.rows().await?, 1, "the row was stored first");
-    let open = rig.db.store.count_pending(SESSION).await?;
-    assert_eq!(open, 0, "the row is expired");
+        let open = rig.db.store.count_pending(SESSION).await?;
+        assert_eq!(open, 0, "{replaced}: the row is expired");
+    }
     Ok(())
 }
 
