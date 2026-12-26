@@ -20,6 +20,8 @@ mod node;
 mod production;
 mod reconcile;
 mod record;
+#[cfg(test)]
+mod replay;
 mod state;
 mod subscription;
 mod terminal;
