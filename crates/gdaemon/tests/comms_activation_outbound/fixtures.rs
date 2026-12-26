@@ -461,6 +461,7 @@ impl Rig {
                     content: CONTENT.into(),
                     session_id: session,
                     metadata,
+                    callback_project_id: None,
                 },
                 Kind::Proactive => SendRequest::Proactive {
                     channel_name,

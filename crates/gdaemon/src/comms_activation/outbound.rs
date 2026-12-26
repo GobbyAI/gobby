@@ -514,6 +514,7 @@ impl CommsSend for NativeSend {
                     content,
                     session_id,
                     metadata,
+                    callback_project_id,
                     ..
                 } => self
                     .prepare(
@@ -524,10 +525,18 @@ impl CommsSend for NativeSend {
                         false,
                     )
                     .await
-                    .and_then(|outgoing| {
+                    .and_then(|mut outgoing| {
                         if let Some(ttl) = outgoing.metadata.get("callback_ttl_seconds") {
                             bounded_callback_ttl(ttl)
                                 .map_err(|error| Unsent::Invalid(error.to_string()))?;
+                        }
+                        if let Some(project) = callback_project_id
+                            && outgoing.metadata.contains_key("inline_keyboard")
+                        {
+                            outgoing.metadata.insert(
+                                "callback_project_id".to_owned(),
+                                Value::String(project.clone()),
+                            );
                         }
                         Ok(outgoing)
                     }),
@@ -566,10 +575,14 @@ impl CommsSend for NativeSend {
                     ))
                 }
                 Ok(message) => {
-                    let fields = match serde_json::to_value(&message) {
+                    let mut fields = match serde_json::to_value(&message) {
                         Ok(Value::Object(fields)) => fields,
                         _ => Map::new(),
                     };
+                    fields.insert(
+                        "created_at".to_owned(),
+                        Value::String(message.python_created_at()),
+                    );
                     Ok(if message.status == "sent" {
                         SendOutcome::Sent(fields)
                     } else {

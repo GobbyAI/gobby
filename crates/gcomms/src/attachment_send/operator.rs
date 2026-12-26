@@ -103,22 +103,12 @@ pub trait OperatorDirectory: Send + Sync {
     /// The active channel the manager holds under `name` (Python's `_channel_by_name`).
     fn active_channel<'a>(&'a self, name: &'a str) -> DirectoryCall<'a, Option<ChannelConfig>>;
 
-    /// The `metadata_json` of the identity of `external_user_id` on `channel_id`, or `None`
-    /// when no identity has them (Python's `get_identity_by_external`).
-    fn identity_metadata<'a>(
+    /// The linked identity and its metadata on the selected channel.
+    fn identity<'a>(
         &'a self,
         channel_id: Uuid,
         external_user_id: &'a str,
-    ) -> DirectoryCall<'a, Option<Map<String, Value>>>;
-
-    /// The linked identity used by the conversation discovery tool.
-    fn identity<'a>(
-        &'a self,
-        _channel_id: Uuid,
-        _external_user_id: &'a str,
-    ) -> DirectoryCall<'a, Option<OperatorIdentity>> {
-        Box::pin(async { Ok(None) })
-    }
+    ) -> DirectoryCall<'a, Option<OperatorIdentity>>;
 
     /// The active session attached to a conversation, when one exists.
     fn attached_session<'a>(
@@ -185,35 +175,53 @@ pub async fn operator_destination(
         return refuse(NOT_PERMITTED_ON_CHANNEL);
     }
 
+    Ok(operator_conversation(directory, &permitted.name)
+        .await?
+        .chat_id)
+}
+
+pub(crate) struct OperatorConversation {
+    pub channel: ChannelConfig,
+    pub identity_id: Uuid,
+    pub chat_id: String,
+}
+
+pub(crate) async fn operator_conversation(
+    directory: &dyn OperatorDirectory,
+    channel: &str,
+) -> Result<OperatorConversation, String> {
+    let unavailable = |_: DirectoryError| DIRECTORY_UNAVAILABLE.to_owned();
     let active = directory
-        .active_channel(&permitted.name)
+        .active_channel(channel)
         .await
-        .map_err(unavailable)?;
-    let Some(active) = active.filter(|active| active.channel_type == "telegram") else {
-        return refuse(ACTIVE_TELEGRAM_REQUIRED);
-    };
+        .map_err(unavailable)?
+        .filter(|active| active.channel_type == "telegram")
+        .ok_or_else(|| ACTIVE_TELEGRAM_REQUIRED.to_owned())?;
     let senders = allowed_senders(&active.config_json);
     let mut senders = senders.iter();
     let (Some(sender), None) = (senders.next(), senders.next()) else {
-        return refuse(ONE_ENROLLED_OPERATOR_REQUIRED);
+        return Err(ONE_ENROLLED_OPERATOR_REQUIRED.to_owned());
     };
-    let Some(metadata) = directory
-        .identity_metadata(active.id, sender)
+    let identity = directory
+        .identity(active.id, sender)
         .await
         .map_err(unavailable)?
-    else {
-        return refuse(NO_LINKED_IDENTITY);
-    };
-    let chat_id = match metadata.get("telegram_dm_conversation_id") {
-        Some(Value::Null) | None => metadata
+        .ok_or_else(|| NO_LINKED_IDENTITY.to_owned())?;
+    let chat_id = match identity.metadata.get("telegram_dm_conversation_id") {
+        Some(Value::Null) | None => identity
+            .metadata
             .get("conversation_reference")
             .and_then(Value::as_object)
             .and_then(|reference| reference.get("conversation_id")),
         recorded => recorded,
     };
     match chat_id.and_then(Value::as_str) {
-        Some(chat_id) if positive_decimal(chat_id) => Ok(chat_id.to_owned()),
-        _ => refuse(NO_RECORDED_DM),
+        Some(chat_id) if positive_decimal(chat_id) => Ok(OperatorConversation {
+            channel: active,
+            identity_id: identity.id,
+            chat_id: chat_id.to_owned(),
+        }),
+        _ => Err(NO_RECORDED_DM.to_owned()),
     }
 }
 

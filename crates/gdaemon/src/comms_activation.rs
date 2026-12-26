@@ -3,6 +3,7 @@
 pub mod attachment_delivery;
 mod inbound_store;
 pub mod ingress;
+pub mod operator_directory;
 mod operator_io;
 pub mod outbound;
 pub mod providers;

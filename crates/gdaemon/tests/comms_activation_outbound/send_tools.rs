@@ -78,14 +78,6 @@ impl OperatorDirectory for Directory {
         })
     }
 
-    fn identity_metadata<'a>(
-        &'a self,
-        _: Uuid,
-        _: &'a str,
-    ) -> DirectoryCall<'a, Option<Map<String, Value>>> {
-        Box::pin(async { Ok(Some(chat_metadata())) })
-    }
-
     fn identity<'a>(&'a self, _: Uuid, _: &'a str) -> DirectoryCall<'a, Option<OperatorIdentity>> {
         Box::pin(async {
             Ok(Some(OperatorIdentity {

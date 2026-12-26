@@ -6,6 +6,7 @@ use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::attachment_send::operator::OperatorIdentity;
 use crate::inbound::files::StoredInboundAttachment;
 use crate::inbound::{InboundIdentity, OperatorQuestionClaim, insert_with_attachments};
 use crate::inbound_access::allowed_senders;
@@ -163,6 +164,32 @@ pub async fn identity_id_by_external(
         )
         .await?;
     Ok(row.map(|row| row.try_get("id")).transpose()?)
+}
+
+/// The linked identity and metadata used to find the enrolled operator's DM.
+pub async fn operator_identity(
+    pool: &Pool,
+    channel_id: Uuid,
+    external_user_id: &str,
+) -> Result<Option<OperatorIdentity>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT id, metadata_json FROM comms_identities \
+             WHERE channel_id = $1 AND external_user_id = $2",
+            &[&channel_id, &external_user_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let Value::Object(metadata) = row.try_get("metadata_json")? else {
+        return Ok(None);
+    };
+    Ok(Some(OperatorIdentity {
+        id: row.try_get("id")?,
+        metadata,
+    }))
 }
 
 /// The identities on `channel_id`, or every identity, in no stated order: Python's
