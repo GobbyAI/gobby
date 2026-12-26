@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+use tokio::time::Instant;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -28,19 +30,19 @@ pub(crate) enum Kind {
     Clone,
 }
 impl Kind {
-    fn table(self) -> &'static str {
+    pub(crate) fn table(self) -> &'static str {
         match self {
             Self::Worktree => "worktrees",
             Self::Clone => "clones",
         }
     }
-    fn path_column(self) -> &'static str {
+    pub(crate) fn path_column(self) -> &'static str {
         match self {
             Self::Worktree => "worktree_path",
             Self::Clone => "clone_path",
         }
     }
-    fn mode(self) -> WorkspaceMode {
+    pub(crate) fn mode(self) -> WorkspaceMode {
         match self {
             Self::Worktree => WorkspaceMode::Worktree,
             Self::Clone => WorkspaceMode::Clone,
@@ -71,6 +73,7 @@ pub(crate) enum Cleanup<'a> {
     StaleWorktree(&'a str),
     ExpiredWorktree(&'a str),
     StaleClone(&'a str),
+    Hourly(&'a Candidate),
 }
 
 impl Cleanup<'_> {
@@ -79,6 +82,7 @@ impl Cleanup<'_> {
             Self::StaleWorktree(version) => ("abandoned", version),
             Self::ExpiredWorktree(version) => ("merged", version),
             Self::StaleClone(version) => ("stale", version),
+            Self::Hourly(candidate) => ("merged", candidate.version.as_str()),
         };
         status == expected && version == selected
     }
@@ -204,6 +208,7 @@ pub(crate) async fn remove_cleanup(
     let kind = match cleanup {
         Cleanup::StaleWorktree(_) | Cleanup::ExpiredWorktree(_) => Kind::Worktree,
         Cleanup::StaleClone(_) => Kind::Clone,
+        Cleanup::Hourly(candidate) => candidate.kind,
     };
     remove(
         ctx,
@@ -214,20 +219,38 @@ pub(crate) async fn remove_cleanup(
         Removal::Cleanup(cleanup),
     )
     .await
+    .map_err(|error| error.0)
+}
+
+pub(crate) async fn remove_hourly(
+    ctx: &FamilyContext,
+    candidate: &Candidate,
+) -> Result<Outcome, WriteError> {
+    remove(
+        ctx,
+        (candidate.kind, candidate.id),
+        Some(candidate.project),
+        None,
+        Options::default(),
+        LocalRemovalSurface::HourlyExpiry,
+        Some(Cleanup::Hourly(candidate)),
+    )
+    .await
 }
 
 /// Keep domain refusals distinct from storage errors across the transaction boundary.
-struct WriteError(DomainError);
+pub(crate) struct WriteError(pub(crate) DomainError, pub(crate) Option<&'static str>);
 
 impl From<TransactionError> for WriteError {
     fn from(error: TransactionError) -> Self {
-        Self(DomainError::internal(error))
+        let row_failure = hourly_isolation::row_failure(&error);
+        Self(DomainError::internal(error), row_failure)
     }
 }
 
 impl From<DomainError> for WriteError {
     fn from(error: DomainError) -> Self {
-        Self(error)
+        Self(error, None)
     }
 }
 
@@ -285,7 +308,7 @@ async fn remove(
     let retained_removal = if matches!(cleanup, Some(Cleanup::StaleWorktree(_))) {
         Some(
             effects
-                .prepare_retained_worktree_removal()
+                .prepare_local_workspace_removal()
                 .await
                 .ok_or_else(|| unavailable("retained checkout removal unavailable"))?,
         )
@@ -293,8 +316,26 @@ async fn remove(
         None
     };
     let retain = retained_removal.is_some();
-    let reserved = pool
-        .transaction(None, async |tx| -> Result<_, WriteError> {
+    let hourly_local_removal = if hourly.is_some_and(|candidate| candidate.machine == local) {
+        Some(
+            effects
+                .prepare_local_workspace_removal()
+                .await
+                .ok_or_else(|| unavailable("hourly checkout removal unavailable"))?,
+        )
+    } else {
+        None
+    };
+    let reserve = {
+        async |tx: &Transaction<'_>| -> Result<_, WriteError> {
+            if hourly.is_some() {
+                tx.query_one(
+                    "SELECT set_config('lock_timeout', '5s', true),
+                            set_config('statement_timeout', '10s', true)",
+                    &[],
+                )
+                .await?;
+            }
             let expiry = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
                 format!(" AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}")
             } else {
@@ -313,7 +354,8 @@ async fn remove(
                     ),
                     &[&id],
                 )
-                .await?;
+                .await
+                .map_err(WriteError::row_statement)?;
             let Some(row) = row else {
                 return Ok(Err(Outcome::Missing));
             };
@@ -361,7 +403,7 @@ async fn remove(
             if remote && branch.is_none() {
                 return Ok(Err(Outcome::Refused(refusal("branch_required"))));
             }
-            if !remote {
+            if !remote && hourly.is_none() {
                 let bound = if matches!(kind, Kind::Worktree) {
                     row.get::<_, Option<Uuid>>(8)
                 } else {
@@ -419,9 +461,16 @@ async fn remove(
                 prior,
                 version,
             }))
-        })
-        .await
-        .map_err(|error| error.0)?;
+        }
+    };
+    let reserved = if hourly.is_some() {
+        // Do not cancel an in-flight local mutation and release its row locks.
+        // The SQL waits and local Git commands have separate bounds.
+        pool.fenced_transaction_until(Instant::now() + Duration::from_secs(10), None, reserve)
+            .await?
+    } else {
+        pool.transaction(None, reserve).await?
+    };
     let Reservation {
         row_project,
         machine,
@@ -517,22 +566,17 @@ async fn remove(
         None
     };
     let result = if remote {
-        match effects
-            .workspace_remove(
-                machine,
-                WorkspaceRemove {
-                    project_id: row_project.to_string(),
-                    mode: kind.mode(),
-                    path: path.clone(),
-                    branch_name: branch.clone().unwrap_or_default(),
-                    source_root: source,
-                    force: options.force,
-                    force_delete_branch: options.force_delete_branch,
-                    merged_into: options.merged_into,
-                },
-            )
-            .await
-        {
+        let request = WorkspaceRemove {
+            project_id: row_project.to_string(),
+            mode: kind.mode(),
+            path: path.clone(),
+            branch_name: branch.clone().unwrap_or_default(),
+            source_root: source,
+            force: options.force,
+            force_delete_branch: options.force_delete_branch,
+            merged_into: options.merged_into,
+        };
+        match effects.workspace_remove(machine, request).await {
             Ok(RemoveOutcome::Removed) => None,
             Ok(outcome) => Some(Outcome::Refused(refusal(match outcome {
                 RemoveOutcome::Dirty => "dirty",
@@ -676,7 +720,6 @@ async fn remove(
         })
     })
     .await
-    .map_err(|error| error.0)
 }
 
 pub(crate) async fn resolve_reference(

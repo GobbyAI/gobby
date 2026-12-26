@@ -4,6 +4,7 @@ mod agent_cleanup;
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
+mod hourly_isolation;
 mod memory_background;
 mod model_metadata;
 mod observability;
@@ -695,6 +696,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .atomic_row()
     .cut(model_metadata::CUT, model_metadata::cut_active),
+    hourly_isolation::entry(
+        hourly_isolation::EXPIRED_WORKTREES,
+        hourly_isolation::worktrees,
+    ),
+    hourly_isolation::entry(hourly_isolation::EXPIRED_CLONES, hourly_isolation::clones),
+    hourly_isolation::entry(hourly_isolation::REMOTE_EXPIRY, hourly_isolation::remote),
+    hourly_isolation::entry(hourly_isolation::MISSING_RECORDS, hourly_isolation::missing),
+    hourly_isolation::entry(hourly_isolation::RECONCILE, hourly_isolation::reconcile),
     NativeEntry::existing(
         provider_capabilities::STEP,
         provider_capabilities::STEP,
@@ -846,6 +855,9 @@ mod compact_workflow_prune_tests {
         assert!((entry.construct)(&context).is_err());
     }
 }
+
+#[cfg(test)]
+mod hourly_isolation_tests;
 
 #[cfg(test)]
 mod chat_attachment_cleanup_tests {

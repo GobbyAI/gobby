@@ -36,6 +36,7 @@ pub mod effects;
 pub mod failure_categories;
 pub mod family;
 pub mod host;
+pub mod hourly_isolation;
 pub mod idle_activity;
 pub mod init_timeout;
 pub mod mcp;

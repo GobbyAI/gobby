@@ -38,6 +38,11 @@ const HELD_BACK: &[(&str, &str)] = &[
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),
     ("session-expire", "prompt-file-cleanup"),
+    ("expired-isolation-cleanup", "expired-worktrees"),
+    ("expired-isolation-cleanup", "expired-clones"),
+    ("expired-isolation-cleanup", "remote-workspace-expiry"),
+    ("expired-isolation-cleanup", "missing-isolation-records"),
+    ("expired-isolation-cleanup", "isolation-registry-reconcile"),
 ];
 
 fn slots(value: &Value) -> Vec<String> {

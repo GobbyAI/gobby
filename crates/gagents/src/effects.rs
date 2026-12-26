@@ -83,6 +83,10 @@ pub enum LocalRemovalSurface {
     Http,
     /// The start-time recovery pass.
     Recovery,
+    /// Unattended expiry, which requires proof that all local work is merged.
+    HourlyExpiry,
+    /// Remove derived build targets for an already absent checkout.
+    MissingRegistry,
 }
 
 /// A removal of a checkout this machine owns.
@@ -380,6 +384,19 @@ pub trait MachineEffects: Send + Sync {
         Box::pin(async { Err("checkout_adoption_not_bound".into()) })
     }
 
+    /// Inspect a checkout without running repository-configured helpers during maintenance.
+    fn local_checkout_inspect_for_reconciliation(
+        &self,
+        request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        self.local_checkout_inspect(request)
+    }
+
+    /// Acquire the same path guard used by local removal. Dropping the lease releases it.
+    fn local_checkout_removal_guard(&self, _path: PathBuf) -> BoxFut<'_, Option<Box<dyn Send>>> {
+        Box::pin(async { None })
+    }
+
     /// Returns each canonical directory checked by this daemon's sandbox policy.
     fn local_external_write_roots(
         &self,
@@ -394,9 +411,9 @@ pub trait MachineEffects: Send + Sync {
         request: LocalWorkspaceRemove,
     ) -> BoxFut<'_, LocalRemoveOutcome>;
 
-    /// Resolves configuration before the caller reserves a retained worktree.
+    /// Resolves configuration before the caller locks a checkout row for local removal.
     /// The prepared removal must not acquire a database connection.
-    fn prepare_retained_worktree_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
+    fn prepare_local_workspace_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
         Box::pin(async { None })
     }
 }
