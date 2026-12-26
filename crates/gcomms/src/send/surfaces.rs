@@ -11,8 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::{CommsSend, SendError, SendOutcome, SendRequest};
 use crate::attachment_send::operator::{
-    DAEMON_RUN_REFUSED, DIRECTORY_UNAVAILABLE, OperatorDirectory, operator_conversation,
-    operator_destination,
+    DIRECTORY_UNAVAILABLE, OperatorDirectory, operator_conversation, operator_destination,
 };
 use crate::attachment_send::outbound_session;
 use crate::mcp::{CommsTools, SERVER_DESCRIPTION};
@@ -148,7 +147,8 @@ fn refusal(error: &str) -> Value {
 }
 
 fn daemon_free_text_refusal() -> Value {
-    json!({"success": false, "code": "forbidden", "error": DAEMON_RUN_REFUSED})
+    json!({"success": false, "code": "forbidden",
+           "error": "Daemon-run steps may send only operator attachments"})
 }
 
 async fn send_message(
@@ -249,7 +249,7 @@ async fn resolve_conversation(directory: &dyn OperatorDirectory, channel: &str) 
     else {
         return refusal(DIRECTORY_UNAVAILABLE);
     };
-    json!({"success": true, "channel": destination.channel.name, "conversation_id": conversation_id,
+    json!({"channel": destination.channel.name, "conversation_id": conversation_id,
            "identity_id": destination.identity_id, "session_id": session})
 }
 
@@ -276,11 +276,19 @@ fn tool_result(
         Err(SendError::Unavailable) => return refusal("Communications manager not available"),
         Err(SendError::Unknown) => return refusal("Communications send outcome is unknown"),
     };
-    if proactive {
-        json!({"success": success, "message_id": message.get("id"),
-               "platform_message_id": message.get("platform_message_id"),
-               "status": message.get("status"), "error": error})
-    } else {
-        json!({"success": success, "message_id": message.get("id"), "error": error})
+    let mut response = Map::from_iter([
+        ("message_id".to_owned(), json!(message.get("id"))),
+        ("error".to_owned(), json!(error)),
+    ]);
+    if !success {
+        response.insert("success".to_owned(), Value::Bool(false));
     }
+    if proactive {
+        response.insert(
+            "platform_message_id".to_owned(),
+            json!(message.get("platform_message_id")),
+        );
+        response.insert("status".to_owned(), json!(message.get("status")));
+    }
+    Value::Object(response)
 }
