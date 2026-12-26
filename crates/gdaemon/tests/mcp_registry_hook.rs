@@ -265,6 +265,13 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .collect();
     let mut expected = task_and_project_fragments();
     expected.extend(session_fragments());
+    expected.insert(
+        expected
+            .iter()
+            .position(|(server, _)| server == "gobby-sessions")
+            .expect("session fragments"),
+        ("gobby-hub".to_owned(), vec!["hub_stats".to_owned()]),
+    );
     #[cfg(unix)]
     expected.push((
         "gobby-sessions".to_owned(),
@@ -378,6 +385,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "list_all_projects",
             "list_cross_project_tasks",
             "list_cross_project_sessions",
+            "hub_stats",
         ]
     );
     let workflows: Vec<String> = registry

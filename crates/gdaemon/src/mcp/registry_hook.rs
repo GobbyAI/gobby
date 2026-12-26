@@ -151,6 +151,10 @@ fn production_families_with_broker(
         slot: Slot::HubCrossProjectSessions,
         family: Box::new(sessions::hub_tools(&deps.pool)),
     });
+    fragments.push(Fragment {
+        slot: Slot::HubStats,
+        family: gobby_obs::hub_stats::family(Arc::clone(&deps.pool), HUB_DESCRIPTION),
+    });
     let mut families = compose(fragments);
     let mut tools = sessions::tools(&deps.pool);
     if let Some(port) = deps.composer_release.clone() {
