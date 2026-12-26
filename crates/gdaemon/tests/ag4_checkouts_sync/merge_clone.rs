@@ -1160,7 +1160,7 @@ async fn unchanged_head_alone_does_not_authorize_retry_after_index_changes() -> 
     Ok(())
 }
 
-async fn interrupted_stash(effect: Effect) -> Result<()> {
+async fn interrupted_stash(effect: Effect, index_flag: Option<&str>) -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
     let target = fixture.root.join("checkout");
     let source = commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
@@ -1207,26 +1207,74 @@ async fn interrupted_stash(effect: Effect) -> Result<()> {
     }
 
     git(&target, &["stash", "apply", "--index", &stash])?;
+    if let Some(flag) = index_flag {
+        let stage = git(&target, &["ls-files", "--stage", "-z"])?;
+        let status = git(&target, &["status", "--porcelain=v1", "-z"])?;
+        let diff = git(&target, &["diff", "--", "."])?;
+        let normal_entry = git(&target, &["ls-files", "-v", "--", "tracked.txt"])?;
+        git(
+            &target,
+            &["update-index", &format!("--{flag}"), "--", "tracked.txt"],
+        )?;
+        assert_ne!(
+            git(&target, &["ls-files", "-v", "--", "tracked.txt"])?,
+            normal_entry
+        );
+        assert_eq!(git(&target, &["ls-files", "--stage", "-z"])?, stage);
+        assert_eq!(git(&target, &["status", "--porcelain=v1", "-z"])?, status);
+        assert_eq!(git(&target, &["diff", "--", "."])?, diff);
+
+        let refused = merge(&fixture).await;
+        assert_eq!(refused["error_code"], "merge_unsettled", "{refused}");
+        assert_recovery(&refused, &operation_record(&fixture), &reference);
+        assert_eq!(refused["stash_sha"], stash, "{refused}");
+        assert_eq!(git(&target, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(git(&target, &["rev-parse", &reference])?, source);
+        assert_eq!(git(&target, &["rev-parse", "refs/stash"])?, stash);
+        assert_eq!(fixture.rows().await?, rows);
+
+        git(
+            &target,
+            &["update-index", &format!("--no-{flag}"), "--", "tracked.txt"],
+        )?;
+        assert_eq!(
+            git(&target, &["ls-files", "-v", "--", "tracked.txt"])?,
+            normal_entry
+        );
+    }
     let recovered = merge(&fixture).await;
     assert_eq!(recovered["success"], true, "{recovered}");
     if effect == Effect::Restore {
         assert_eq!(recovered["merge_sha"], head, "{recovered}");
         assert_eq!(git(&target, &["rev-parse", "HEAD"])?, head);
+    } else {
+        assert_eq!(git(&target, &["rev-parse", "HEAD^2"])?, source);
     }
     assert_eq!(std::fs::read_to_string(metadata)?, "retain these changes\n");
     assert_eq!(git(&target, &["rev-parse", "refs/stash"])?, stash);
     assert_no_temporary_refs(&target)?;
+    assert_eq!(clone_status(&fixture).await?, "merged");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_stash_reports_and_retains_its_exact_oid_before_retry() -> Result<()> {
-    interrupted_stash(Effect::Merge).await
+    interrupted_stash(Effect::Merge, None).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interruption_after_landing_reports_exact_stash_and_commit_until_restored() -> Result<()> {
-    interrupted_stash(Effect::Restore).await
+    interrupted_stash(Effect::Restore, None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_refuses_changed_assume_unchanged_index_flag() -> Result<()> {
+    interrupted_stash(Effect::Merge, Some("assume-unchanged")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_refuses_changed_skip_worktree_index_flag() -> Result<()> {
+    interrupted_stash(Effect::Merge, Some("skip-worktree")).await
 }
 
 async fn worktree_call(fixture: &Fixture, tool: &str) -> Value {
