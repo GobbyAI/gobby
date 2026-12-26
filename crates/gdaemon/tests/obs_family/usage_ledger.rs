@@ -5,7 +5,7 @@ enum ScopeProbe {
     Agent,
 }
 
-async fn replay(name: &str, probe: Option<ScopeProbe>) -> Result<()> {
+async fn replay(name: &str, probe: Option<ScopeProbe>) -> Result<Value> {
     let mut case = Case::load(format!("obs_usage_ledger_{name}"))?;
     let holder_session = case.fixture["request"]["query"]["session_id"] == "@session_id:holder@";
     if holder_session {
@@ -83,8 +83,9 @@ async fn replay(name: &str, probe: Option<ScopeProbe>) -> Result<()> {
         door.request(request).await?
     };
     case.assert_status(&reply);
-    case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
-    Ok(())
+    let body = reply.json()?;
+    case.assert_body(&case.fixture["response"]["body"], &body);
+    Ok(body)
 }
 
 macro_rules! ledger_cases {
@@ -92,7 +93,8 @@ macro_rules! ledger_cases {
         $(
             #[tokio::test]
             async fn $name() -> Result<()> {
-                replay(stringify!($name), None).await
+                replay(stringify!($name), None).await?;
+                Ok(())
             }
         )+
     };
@@ -117,10 +119,14 @@ ledger_cases!(
 
 #[tokio::test]
 async fn conflicting_selector_keeps_confined_browser_project() -> Result<()> {
-    replay("browser_own_session", Some(ScopeProbe::ConfinedBrowser)).await
+    let body = replay("browser_own_session", Some(ScopeProbe::ConfinedBrowser)).await?;
+    assert_eq!(body["scope"]["session_id"], json!(SESSION));
+    Ok(())
 }
 
 #[tokio::test]
 async fn conflicting_selector_keeps_agent_project() -> Result<()> {
-    replay("browser_own_session", Some(ScopeProbe::Agent)).await
+    let body = replay("browser_own_session", Some(ScopeProbe::Agent)).await?;
+    assert_eq!(body["scope"]["session_id"], json!(SESSION));
+    Ok(())
 }
