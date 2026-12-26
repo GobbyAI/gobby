@@ -876,7 +876,10 @@ async fn ingress_forwarding_warning_omits_the_envelope_header() -> anyhow::Resul
     let marker = "synthetic-envelope-header-marker";
     let hub = FakeHub::start().await?;
     let node = NodeHome::new(&hub)?;
-    hub.shutdown().await;
+    let inbox = &node.node.hook_ledger.inbox;
+    fs::create_dir_all(inbox.parent().expect("receipt inbox parent"))?;
+    // The receipt sweep fails before relay when the inbox is a regular file.
+    fs::write(inbox, "fixture: regular file in place of receipt directory")?;
     let (log, subscriber) = hook_log()?;
     // The ingress forwards the request in a task on this test's current-thread runtime.
     let recording = tracing::subscriber::set_default(subscriber);
@@ -888,6 +891,8 @@ async fn ingress_forwarding_warning_omits_the_envelope_header() -> anyhow::Resul
     drop(recording);
     assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(node.node.hook_ledger.marker(marker).await?.is_none());
+    assert!(hub.requests().is_empty());
+    hub.shutdown().await;
     let rendered = fs::read_to_string(log.path())?;
     assert!(rendered.contains("gobby.hooks") && rendered.contains("forwarding failed"));
     assert!(
