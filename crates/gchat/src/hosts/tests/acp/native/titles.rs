@@ -1,5 +1,99 @@
-use super::{exchange_tool_shapes, json, play_tool_notifications, result_text, tool_update};
+use super::{
+    exchange_tool_shapes, json, play_tool_notifications, play_tool_notifications_with_read_policy,
+    result_text, tool_update,
+};
 use crate::lifecycle::LifecycleEvent;
+
+#[tokio::test]
+async fn descriptive_titles_preserve_admitted_edits_and_commands() {
+    for (name, kind, title, input) in [
+        (
+            "Edit",
+            "edit",
+            "Edit target.txt",
+            json!({"file_path":"target.txt"}),
+        ),
+        (
+            "Bash",
+            "execute",
+            "Run the fixture command",
+            json!({"command":"printf fixture"}),
+        ),
+    ] {
+        let result = exchange_tool_shapes(
+            json!({"name":name,"kind":kind,"rawInput":input}),
+            json!({"title":title,"kind":kind,"rawInput":input}),
+            json!({"title":title}),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
+        assert!(result.frames.iter().any(|frame| frame["done"] == true));
+        assert_eq!(result.hooks.len(), 2, "{name}");
+        assert_eq!(result.hooks[1].0, LifecycleEvent::AfterTool);
+    }
+}
+
+#[tokio::test]
+async fn descriptive_titles_cannot_hide_conflicting_kind_or_arguments() {
+    for report in [
+        json!({"title":"Edit target.txt","kind":"execute"}),
+        json!({"title":"Edit target.txt","rawInput":{"file_path":"different.txt"}}),
+        json!({"title":"Bash"}),
+    ] {
+        let input = json!({"file_path":"target.txt"});
+        let result = exchange_tool_shapes(
+            json!({"name":"Edit","kind":"edit","rawInput":input}),
+            json!({"name":"Edit","kind":"edit","rawInput":input}),
+            report,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
+        assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+        assert_eq!(result.hooks.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn terminal_text_does_not_hide_conflicting_grok_arguments() {
+    let input = json!({"file_path":"target.txt"});
+    let result = exchange_tool_shapes(
+        json!({"name":"Edit","kind":"edit","rawInput":input}),
+        json!({"name":"Edit","kind":"edit","rawInput":input}),
+        json!({
+            "title":"Edit target.txt", "rawInput":{"file_path":"elsewhere.txt"},
+            "content":[{"type":"content","content":{"type":"text","text":"result"}}]
+        }),
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
+    assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(result.hooks.len(), 1);
+}
+
+#[tokio::test]
+async fn descriptive_terminal_title_preserves_admitted_and_suppressed_reads() {
+    for refuse in [false, true] {
+        let call = json!({"name":"Read","kind":"read","rawInput":{"file_path":"target.txt"}});
+        let mut update = tool_update(Some("completed"), None);
+        update["title"] = "Read target.txt".into();
+        let (frames, port) =
+            play_tool_notifications_with_read_policy(Some(call), [update.clone(), update], refuse)
+                .await;
+        assert!(frames.iter().any(|frame| frame["done"] == true));
+        let completed = frames
+            .iter()
+            .filter(|frame| frame["status"] == "completed")
+            .count();
+        assert_eq!(completed, usize::from(!refuse));
+        assert_eq!(port.tools.lock().unwrap().len(), 1 + usize::from(!refuse));
+    }
+}
 
 #[tokio::test]
 async fn grok_search_replace_title_keeps_the_edit_admission() {

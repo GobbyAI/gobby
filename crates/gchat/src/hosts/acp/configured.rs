@@ -69,6 +69,13 @@ impl ConfiguredAcpHost {
             .map_err(|_| LifecycleError::Internal)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_operation_stops(&self, failures: usize) {
+        self.operations
+            .stop_failures
+            .store(failures, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) async fn operate(
         &self,
         target: TurnIdentity,

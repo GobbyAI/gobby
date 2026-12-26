@@ -3,6 +3,7 @@ use super::{
     target,
 };
 use crate::acp_lifecycle::LifecycleError;
+use crate::ws_turn::TurnHost;
 use gobby_core::family::websocket::WsClaimPort;
 use tokio::time::timeout;
 
@@ -37,6 +38,29 @@ fn release_turn(root: &Path) {
     fs::write(root.join("send-content"), "").unwrap();
 }
 
+async fn lose_provider_during_turn(root: &Path, rig: &Rig) {
+    fs::write(root.join("die-after-prompt"), "").unwrap();
+    send_turn(rig, "provider-exit").await;
+    let frames = outcome(rig, "provider-exit").await;
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    fs::remove_file(root.join("die-after-prompt")).unwrap();
+}
+
+async fn wait_for_record(path: &Path) -> String {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if let Ok(record) = fs::read_to_string(path)
+                && !record.trim().is_empty()
+            {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing fixture record {path:?}"))
+}
+
 #[tokio::test]
 async fn provider_death_does_not_replay_and_next_turn_launches() {
     let (workspace, rig, host, port) = fixture(false);
@@ -66,6 +90,7 @@ async fn provider_death_does_not_replay_and_next_turn_launches() {
 async fn unapproved_tool_retires_the_peer_and_next_turn_launches() {
     let (workspace, rig, host, _) = fixture(false);
     let root = &workspace.0;
+    fs::write(root.join("can-resume"), "").unwrap();
     *rig.fake.system_prompt_override.lock().unwrap() = Some("fresh session context".into());
     let report = json!({
         "jsonrpc":"2.0","method":"_x.ai/session_notification",
@@ -93,7 +118,59 @@ async fn unapproved_tool_retires_the_peer_and_next_turn_launches() {
     assert_eq!(launches(root).len(), 2);
     assert_eq!(prompts(root), 2);
     let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
-    assert_eq!(requests.matches("fresh session context").count(), 2);
+    assert_eq!(requests.matches("fresh session context").count(), 1);
+    assert!(requests.contains("\"method\":\"session/resume\""));
+}
+
+#[tokio::test]
+async fn exit_before_first_prompt_can_start_fresh_with_the_system_context() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    *rig.fake.system_prompt_override.lock().unwrap() = Some("first context after restart".into());
+    fs::write(root.join("die-after-attach"), "").unwrap();
+    rig.hosts
+        .prepare(&super::super::super::request("grok"))
+        .await
+        .unwrap();
+    let _ = wait_for_record(&root.join("exits")).await;
+    assert_eq!(prompts(root), 0);
+    fs::remove_file(root.join("die-after-attach")).unwrap();
+
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    let frames = outcome(&rig, TURN).await;
+    host.stop(&target()).await.unwrap();
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 2);
+    assert_eq!(requests.matches("first context after restart").count(), 1);
+    assert_eq!(prompts(root), 1);
+}
+
+#[tokio::test]
+async fn lost_provider_cannot_replace_completed_history_with_an_empty_session() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("can-resume"), "").unwrap();
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    assert!(
+        outcome(&rig, TURN)
+            .await
+            .iter()
+            .any(|frame| frame["done"] == true)
+    );
+    lose_provider_during_turn(root, &rig).await;
+    fs::remove_file(root.join("can-resume")).unwrap();
+
+    send_turn(&rig, "history-unavailable").await;
+    let frames = outcome(&rig, "history-unavailable").await;
+    host.stop(&target()).await.unwrap();
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(launches(root).len(), 2);
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
+    assert_eq!(prompts(root), 2);
 }
 
 #[tokio::test]
@@ -138,6 +215,97 @@ async fn lifecycle_rpc_refusal_allows_a_new_turn_after_confirmed_stop() {
 }
 
 #[tokio::test]
+async fn unconfirmed_lifecycle_peer_blocks_chat_with_a_different_conversation_id() {
+    for cached in [false, true] {
+        let (workspace, rig, host, _) = fixture(false);
+        let root = &workspace.0;
+        fs::write(root.join("can-resume"), "").unwrap();
+        release_turn(root);
+        if cached {
+            send_turn(&rig, TURN).await;
+            assert!(
+                outcome(&rig, TURN)
+                    .await
+                    .iter()
+                    .any(|frame| frame["done"] == true)
+            );
+        }
+        let mut identity = target();
+        identity.conversation_id.clear();
+        let lease = host.reserve_lifecycle(&identity.session_id).unwrap();
+        host.fail_operation_stops(2);
+        let operation = host
+            .operate(
+                identity,
+                host.config.options(root, None),
+                host.config.callbacks(0, 0),
+                async { Ok(()) },
+                "session/close",
+                json!({"sessionId":"local-acp"}),
+            )
+            .await;
+        drop(lease);
+        assert!(matches!(operation, Err(LifecycleError::Internal)));
+        let starts = usize::from(cached) + 1;
+        assert_eq!(launches(root).len(), starts);
+
+        send_turn(&rig, "operation-unconfirmed").await;
+        let refused = outcome(&rig, "operation-unconfirmed").await;
+        assert!(refused.iter().any(|frame| frame["type"] == "error"));
+        assert_eq!(launches(root).len(), starts);
+
+        send_turn(&rig, "operation-confirmed").await;
+        let next = outcome(&rig, "operation-confirmed").await;
+        host.stop(&target()).await.unwrap();
+        assert!(next.iter().any(|frame| frame["done"] == true));
+        assert_eq!(launches(root).len(), starts + 1);
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_lifecycle_peer_of_another_session_does_not_block_chat() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    release_turn(root);
+    let mut foreign = target();
+    foreign.conversation_id.clear();
+    foreign.session_id = uuid::Uuid::new_v4().to_string();
+    let lease = host.reserve_lifecycle(&foreign.session_id).unwrap();
+    host.fail_operation_stops(2);
+    let args = json!({"sessionId":"other-provider-session"});
+    let result = host
+        .operate(
+            foreign.clone(),
+            host.config.options(root, None),
+            host.config.callbacks(0, 0),
+            async { Ok(()) },
+            "session/close",
+            args.clone(),
+        )
+        .await;
+    assert!(matches!(result, Err(LifecycleError::Internal)));
+    drop(lease);
+
+    send_turn(&rig, TURN).await;
+    let frames = outcome(&rig, TURN).await;
+    host.stop(&target()).await.unwrap();
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+    assert_eq!(launches(root).len(), 2);
+    host.fail_operation_stops(0);
+    let _lease = host.reserve_lifecycle(&foreign.session_id).unwrap();
+    let _ = host
+        .operate(
+            foreign,
+            host.config.options(root, None),
+            host.config.callbacks(0, 0),
+            async { Ok(()) },
+            "session/close",
+            args,
+        )
+        .await;
+}
+
+#[tokio::test]
 async fn switch_model_without_resume_or_load_keeps_old_peer() {
     let (workspace, rig, host, _) = fixture(false);
     let root = &workspace.0;
@@ -174,7 +342,11 @@ async fn switch_model_on_resume_only_provider_reuses_history() {
             .any(|frame| frame["done"] == true)
     );
 
-    host.switch_model(&target(), "new-model").await.unwrap();
+    rig.hosts
+        .switch_model(&target(), "new-model")
+        .await
+        .unwrap();
+    assert_eq!(launches(root).len(), 2);
     send_turn(&rig, "after-switch").await;
     let next = outcome(&rig, "after-switch").await;
     host.stop(&target()).await.unwrap();
@@ -202,11 +374,13 @@ async fn switch_model_refuses_replacement_that_cannot_attach_and_keeps_old_model
             .any(|frame| frame["done"] == true)
     );
 
-    host.switch_model(&target(), "new-model").await.unwrap();
     fs::remove_file(root.join("resume-only")).unwrap();
-    send_turn(&rig, "capabilities-lost").await;
-    let refused = outcome(&rig, "capabilities-lost").await;
-    assert!(refused.iter().any(|frame| frame["type"] == "error"));
+    assert!(
+        rig.hosts
+            .switch_model(&target(), "new-model")
+            .await
+            .is_err()
+    );
     assert_eq!(launches(root).len(), 2);
     assert_eq!(prompts(root), 1);
     let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
@@ -236,19 +410,12 @@ async fn stop_waits_for_the_relaunch_to_be_owned_and_reaped() {
             .iter()
             .any(|frame| frame["done"] == true)
     );
-    host.switch_model(&target(), "new-model").await.unwrap();
+    lose_provider_during_turn(root, &rig).await;
 
     fs::write(root.join("hold-initialize"), "").unwrap();
     send_turn(&rig, "relaunch").await;
     let marker = root.join("initializing");
-    timeout(Duration::from_secs(4), async {
-        while !marker.is_file() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("replacement initializes");
-    let pid = fs::read_to_string(marker).unwrap();
+    let pid = wait_for_record(&marker).await;
     let stop_frame = json!({"type":"stop_chat","conversation_id":ID,"request_id":"stop"});
     let mut stop = std::pin::pin!(rig.runtime.handle(&rig.connection, "stop_chat", stop_frame));
     let still_waiting = timeout(Duration::from_millis(150), &mut stop)
@@ -269,7 +436,47 @@ async fn stop_waits_for_the_relaunch_to_be_owned_and_reaped() {
     assert!(exits.lines().any(|exit| exit == pid.trim()));
     let launches = launches(root);
     assert_eq!(launches.len(), 2);
-    assert!(launches[1].contains("--model new-model"));
+    assert!(launches[1].contains("--model old"));
+    assert_eq!(prompts(root), 2);
+    host.stop(&target()).await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_joins_a_cancelled_model_switch_and_reaps_the_replacement() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("can-resume"), "").unwrap();
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    assert!(
+        outcome(&rig, TURN)
+            .await
+            .iter()
+            .any(|frame| frame["done"] == true)
+    );
+
+    fs::write(root.join("hold-initialize"), "").unwrap();
+    let hosts = rig.hosts.clone();
+    let switch = tokio::spawn(async move { hosts.switch_model(&target(), "new-model").await });
+    let pid = wait_for_record(&root.join("initializing")).await;
+    switch.abort();
+    assert!(switch.await.unwrap_err().is_cancelled());
+    let identity = target();
+    let mut stop = host.stop(&identity);
+    let waited = timeout(Duration::from_millis(150), &mut stop)
+        .await
+        .is_err();
+    fs::write(root.join("release-initialize"), "").unwrap();
+    if waited {
+        timeout(Duration::from_secs(6), stop)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(waited);
+    let exits = fs::read_to_string(root.join("exits")).unwrap();
+    assert!(exits.lines().any(|exit| exit == pid.trim()));
+    assert_eq!(launches(root).len(), 2);
     assert_eq!(prompts(root), 1);
 }
 

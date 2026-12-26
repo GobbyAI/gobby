@@ -18,6 +18,7 @@ use crate::lifecycle::{
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 
+mod events;
 mod recovery;
 mod titles;
 
@@ -68,6 +69,7 @@ while IFS= read -r frame; do
                 continue
             fi
             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"local-acp"}}\n' "$(request_id "$frame")"
+            if [ -f die-after-attach ]; then exit 23; fi
             ;;
         *'"method":"session/close"'*|*'"method":"session/delete"'*)
             printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture refuses lifecycle RPC"}}\n' "$(request_id "$frame")"
@@ -158,6 +160,13 @@ impl LifecyclePort for Port {
 }
 
 fn fixture(plan_mode: bool) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>) {
+    fixture_for_provider(plan_mode, "grok")
+}
+
+fn fixture_for_provider(
+    plan_mode: bool,
+    provider: &'static str,
+) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>) {
     let workspace =
         Scratch(std::env::temp_dir().join(format!("gchat-native-acp-{}", Uuid::new_v4())));
     fs::create_dir(&workspace.0).unwrap();
@@ -167,7 +176,7 @@ fn fixture(plan_mode: bool) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>)
         std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR").expect("nextest ACP supervisor fixture");
     let host = Arc::new(
         ConfiguredAcpHost::new(AcpProviderConfig {
-            name: "grok".into(),
+            name: provider.into(),
             display_name: "local ACP turn peer".into(),
             executable: PathBuf::from("/bin/sh"),
             args: vec![script.into_os_string(), "acp".into()],
@@ -186,7 +195,7 @@ fn fixture(plan_mode: bool) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>)
     fake.plan_mode.store(plan_mode, Ordering::SeqCst);
     let hosts = Arc::new(ChatHosts::with_providers(
         fake.clone(),
-        [("grok", host.clone() as Arc<dyn ProviderHost>)].into(),
+        [(provider, host.clone() as Arc<dyn ProviderHost>)].into(),
     ));
     let mut rig = Rig::with_hosts(fake, hosts);
     let port = Arc::new(Port::default());
@@ -195,9 +204,13 @@ fn fixture(plan_mode: bool) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>)
 }
 
 async fn send_turn(rig: &Rig, request_id: &str) {
+    send_turn_for_provider(rig, request_id, "grok").await;
+}
+
+async fn send_turn_for_provider(rig: &Rig, request_id: &str, provider: &str) {
     let frame = json!({
         "type": "chat_message", "conversation_id": ID, "request_id": request_id,
-        "content": "send once", "provider": "grok"
+        "content": "send once", "provider": provider
     });
     rig.runtime
         .handle(&rig.connection, "chat_message", frame)
@@ -332,10 +345,25 @@ async fn configured_attach_uses_load_when_resume_is_unavailable() {
 }
 
 #[tokio::test]
-async fn configured_attach_opens_new_when_neither_resume_nor_load_is_available() {
-    let request = attach_method(None).await;
-    assert_eq!(request["method"], "session/new");
-    assert!(request["params"].get("sessionId").is_none());
+async fn configured_attach_refuses_saved_history_without_resume_or_load() {
+    let (workspace, rig, host, _) = fixture(false);
+    *rig.fake.provider_resume_id.lock().unwrap() = Some("saved-fixture-id".into());
+    let root = &workspace.0;
+    fs::write(root.join("send-content"), "").unwrap();
+    fs::write(root.join("send-result"), "").unwrap();
+    send_turn(&rig, TURN).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["done"] == true || frame["type"] == "error"
+    })
+    .await
+    .unwrap();
+    host.stop(&target()).await.unwrap();
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert!(requests.contains("\"method\":\"initialize\""));
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert!(!requests.contains("\"method\":\"session/new\""));
+    assert!(!root.join("prompt.json").is_file());
 }
 
 #[tokio::test]
