@@ -1,0 +1,562 @@
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gobby_core::acp::SupervisorCommand;
+use gobby_core::family::websocket::WsClaimPort;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::super::{Fake, ID, Rig, TURN, target};
+use crate::hosts::acp::tests::Scratch;
+use crate::hosts::{AcpProviderConfig, ChatHosts, ConfiguredAcpHost, ProviderHost};
+use crate::lifecycle::{
+    LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
+    LifecyclePort, LifecycleSession, PromptDelivery,
+};
+
+const PEER: &str = r#"
+set -eu
+request_id() {
+    printf '%s\n' "$1" | sed -n 's/.*"id":[[:space:]]*\([0-9][0-9]*\).*/\1/p'
+}
+wait_for_marker() {
+    for attempt in $(seq 1 200); do
+        [ ! -f "$1" ] || return 0
+        sleep 0.05
+    done
+    return 1
+}
+while IFS= read -r frame; do
+    printf '%s\n' "$frame" >> provider-input.jsonl
+    case "$frame" in
+        *'"method":"initialize"'*)
+            capabilities='{}'
+            if [ -f can-resume ]; then
+                capabilities='{"loadSession":true,"sessionCapabilities":{"resume":{}}}'
+            elif [ -f can-load ]; then
+                capabilities='{"loadSession":true}'
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s}}\n' "$(request_id "$frame")" "$capabilities"
+            ;;
+        *'"method":"session/new"'*|*'"method":"session/resume"'*|*'"method":"session/load"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"local-acp"}}\n' "$(request_id "$frame")"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '%s\n' "$frame" > prompt.json
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local-acp","update":{"sessionUpdate":"session_info_update","sessionInfo":{"updatedAt":"2026-12-26T00:00:00Z"}}}}'
+            wait_for_marker send-content
+            if [ -f reject-prompt ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"raw-private-peer-error"}}\n' "$(request_id "$frame")"
+                continue
+            fi
+            if [ -f tool-request.json ]; then
+                cat tool-request.json
+                IFS= read -r reply
+                printf '%s\n' "$reply" > tool-reply.json
+                case "$reply" in
+                    *'"optionId":"once"'*) : > tool-effect ;;
+                esac
+                if [ -f tool-replay.json ]; then
+                    cat tool-replay.json
+                    IFS= read -r reply
+                    printf '%s\n' "$reply" > tool-replay-reply.json
+                fi
+            fi
+            if [ -f tool-events.jsonl ]; then cat tool-events.jsonl; fi
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"proof from local peer"}}}}'
+            wait_for_marker send-result
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$(request_id "$frame")"
+            ;;
+    esac
+done
+"#;
+
+#[derive(Default)]
+struct Port {
+    acknowledgements: AtomicUsize,
+    tools: Mutex<Vec<(LifecycleEvent, Map<String, Value>)>>,
+}
+
+impl LifecyclePort for Port {
+    fn evaluate<'a>(
+        &'a self,
+        session: &'a LifecycleSession,
+        event: LifecycleEvent,
+        data: Map<String, Value>,
+        _deadline: Instant,
+    ) -> LifecycleFuture<'a, LifecyclePass> {
+        Box::pin(async move {
+            if matches!(
+                event,
+                LifecycleEvent::BeforeTool | LifecycleEvent::AfterTool
+            ) {
+                self.tools.lock().unwrap().push((event, data));
+            }
+            let prompt_delivery = (event == LifecycleEvent::BeforeAgent).then(|| {
+                PromptDelivery::new(session.session_id, Map::new(), vec!["owed-context".into()])
+            });
+            LifecyclePass {
+                decision: LifecycleDecision::NoDecision,
+                prompt_delivery,
+            }
+        })
+    }
+
+    fn acknowledge_prompt<'a>(
+        &'a self,
+        delivery: &'a mut PromptDelivery,
+        _deadline: Instant,
+    ) -> LifecycleFuture<'a, Result<(), LifecycleError>> {
+        Box::pin(async move {
+            self.acknowledgements.fetch_add(1, Ordering::SeqCst);
+            delivery.mark_acknowledged();
+            Ok(())
+        })
+    }
+}
+
+fn fixture(plan_mode: bool) -> (Scratch, Rig, Arc<ConfiguredAcpHost>, Arc<Port>) {
+    let workspace =
+        Scratch(std::env::temp_dir().join(format!("gchat-native-acp-{}", Uuid::new_v4())));
+    fs::create_dir(&workspace.0).unwrap();
+    let script = workspace.0.join("peer.sh");
+    fs::write(&script, PEER).unwrap();
+    let supervisor =
+        std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR").expect("nextest ACP supervisor fixture");
+    let host = Arc::new(
+        ConfiguredAcpHost::new(AcpProviderConfig {
+            name: "grok".into(),
+            display_name: "local ACP turn peer".into(),
+            executable: PathBuf::from("/bin/sh"),
+            args: vec![script.into_os_string(), "acp".into()],
+            environment: [(OsString::from("PATH"), OsString::from("/bin:/usr/bin"))].into(),
+            supervisor: SupervisorCommand {
+                executable: supervisor.into(),
+                dispatch_arg: "--acp-supervisor".into(),
+            },
+            sandbox_prepare: None,
+            supports_cached_auth: false,
+        })
+        .unwrap(),
+    );
+    let fake = Arc::new(Fake::default());
+    *fake.root.lock().unwrap() = Some(workspace.0.canonicalize().unwrap());
+    fake.plan_mode.store(plan_mode, Ordering::SeqCst);
+    let hosts = Arc::new(ChatHosts::with_providers(
+        fake.clone(),
+        [("grok", host.clone() as Arc<dyn ProviderHost>)].into(),
+    ));
+    let mut rig = Rig::with_hosts(fake, hosts);
+    let port = Arc::new(Port::default());
+    rig.runtime = rig.runtime.with_lifecycle(port.clone());
+    (workspace, rig, host, port)
+}
+
+async fn begin_turn(rig: &Rig, workspace: &Path, request_id: &str) -> (Vec<Value>, Value) {
+    let frame = json!({
+        "type": "chat_message", "conversation_id": ID, "request_id": request_id,
+        "content": "send once", "provider": "grok"
+    });
+    rig.runtime
+        .handle(&rig.connection, "chat_message", frame)
+        .await
+        .unwrap();
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["updated_at"].is_string() || frame["type"] == "error"
+    })
+    .await
+    .unwrap_or_else(|_| panic!("configured provider did not report metadata: {frames:?}"));
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["updated_at"] == "2026-12-26T00:00:00Z"),
+        "provider metadata missing from {frames:?}, peer input: {:?}",
+        fs::read_to_string(workspace.join("provider-input.jsonl")),
+    );
+    let prompt: Value =
+        serde_json::from_slice(&fs::read(workspace.join("prompt.json")).unwrap()).unwrap();
+    assert_eq!(prompt["params"]["sessionId"], "local-acp");
+    (frames, prompt)
+}
+
+async fn start(rig: &Rig, workspace: &Path, plan_mode: bool) -> Vec<Value> {
+    let (frames, prompt) = begin_turn(rig, workspace, TURN).await;
+    let blocks = prompt["params"]["prompt"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["type"], "text");
+    let text = blocks[0]["text"].as_str().unwrap();
+    if plan_mode {
+        assert!(text.starts_with("<plan-mode status=\"active\">"));
+        assert_eq!(text.matches("<plan-mode").count(), 1);
+        assert!(text.ends_with("\n\nsend once"));
+    } else {
+        assert_eq!(text, "send once");
+    }
+    frames
+}
+
+#[tokio::test]
+async fn configured_system_prompt_survives_rejection_and_retires_on_delivery() {
+    let (workspace, rig, host, port) = fixture(false);
+    let root = &workspace.0;
+    *rig.fake.system_prompt_override.lock().unwrap() = Some("system fixture context".into());
+    let (mut first, prompt) = begin_turn(&rig, root, TURN).await;
+    assert_eq!(
+        prompt["params"]["prompt"],
+        json!([{
+            "type":"text","text":"system fixture context\n\nsend once"
+        }])
+    );
+    fs::write(root.join("reject-prompt"), "").unwrap();
+    fs::write(root.join("send-content"), "").unwrap();
+    rig.receive_frames(&mut first, |frame| frame["type"] == "error")
+        .await
+        .unwrap();
+    assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 0);
+    fs::remove_file(root.join("reject-prompt")).unwrap();
+
+    let (mut second, prompt) = begin_turn(&rig, root, "second").await;
+    assert_eq!(
+        prompt["params"]["prompt"],
+        json!([{
+            "type":"text","text":"system fixture context\n\nsend once"
+        }])
+    );
+    fs::write(root.join("send-result"), "").unwrap();
+    rig.receive_frames(&mut second, |frame| frame["done"] == true)
+        .await
+        .unwrap();
+    assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 1);
+
+    let (mut third, prompt) = begin_turn(&rig, root, "third").await;
+    assert_eq!(
+        prompt["params"]["prompt"],
+        json!([{"type":"text","text":"send once"}])
+    );
+    rig.receive_frames(&mut third, |frame| frame["done"] == true)
+        .await
+        .unwrap();
+    assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 2);
+    host.stop(&target()).await.unwrap();
+}
+
+async fn attach_method(capability_marker: Option<&str>) -> Value {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    *rig.fake.provider_resume_id.lock().unwrap() = Some("saved-fixture-id".into());
+    if let Some(marker) = capability_marker {
+        fs::write(root.join(marker), "").unwrap();
+    }
+    let mut frames = start(&rig, root, false).await;
+    fs::write(root.join("send-result"), "").unwrap();
+    fs::write(root.join("send-content"), "").unwrap();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .unwrap();
+    host.stop(&target()).await.unwrap();
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    let attaches = requests
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|request| {
+            matches!(
+                request["method"].as_str(),
+                Some("session/new" | "session/resume" | "session/load")
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(attaches.len(), 1);
+    attaches.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn configured_attach_prefers_resume_when_load_is_also_available() {
+    let request = attach_method(Some("can-resume")).await;
+    assert_eq!(request["method"], "session/resume");
+    assert_eq!(request["params"]["sessionId"], "saved-fixture-id");
+    assert_eq!(request["params"]["model"], "old");
+}
+
+#[tokio::test]
+async fn configured_attach_uses_load_when_resume_is_unavailable() {
+    let request = attach_method(Some("can-load")).await;
+    assert_eq!(request["method"], "session/load");
+    assert_eq!(request["params"]["sessionId"], "saved-fixture-id");
+}
+
+#[tokio::test]
+async fn configured_attach_opens_new_when_neither_resume_nor_load_is_available() {
+    let request = attach_method(None).await;
+    assert_eq!(request["method"], "session/new");
+    assert!(request["params"].get("sessionId").is_none());
+}
+
+#[tokio::test]
+async fn configured_prompt_acknowledges_first_content_before_provider_finishes() {
+    let (workspace, rig, host, port) = fixture(false);
+    let mut frames = start(&rig, &workspace.0, false).await;
+    assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 0);
+    fs::write(workspace.0.join("send-content"), "").unwrap();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["content"] == "proof from local peer"
+    })
+    .await
+    .expect("configured provider forwards content");
+    assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 1);
+    assert!(frames.iter().all(|frame| frame["done"] != true));
+    fs::write(workspace.0.join("send-result"), "").unwrap();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .unwrap();
+    assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(6), host.stop(&target()))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn configured_prompt_error_after_metadata_does_not_acknowledge_delivery() {
+    let (workspace, rig, host, port) = fixture(false);
+    let mut frames = start(&rig, &workspace.0, false).await;
+    fs::write(workspace.0.join("reject-prompt"), "").unwrap();
+    fs::write(workspace.0.join("send-content"), "").unwrap();
+    rig.receive_frames(&mut frames, |frame| frame["type"] == "error")
+        .await
+        .unwrap();
+    assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 0);
+    let error = frames
+        .iter()
+        .find(|frame| frame["type"] == "error")
+        .unwrap();
+    assert_eq!(error["message"], crate::turn_output::STREAM_UNAVAILABLE);
+    tokio::time::timeout(Duration::from_secs(6), host.stop(&target()))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+struct ToolExchange {
+    reply: Value,
+    replay: Option<Value>,
+    effect: bool,
+    hooks: Vec<(LifecycleEvent, Map<String, Value>)>,
+    frames: Vec<Value>,
+}
+
+async fn exchange_tool(name: &str, input: Value, plan_mode: bool, replay: bool) -> ToolExchange {
+    let (workspace, rig, host, port) = fixture(plan_mode);
+    let root = &workspace.0;
+    fs::write(root.join("target.txt"), "fixture content").unwrap();
+    let request = json!({
+        "jsonrpc": "2.0", "id": 401, "method": "session/request_permission",
+        "params": {"sessionId": "local-acp", "toolCall": {
+            "toolCallId": "write-1", "name": name, "kind": "edit", "rawInput": input
+        }, "options": [
+            {"optionId": "always", "kind": "allow_always", "name": "Always"},
+            {"optionId": "once", "kind": "allow_once", "name": "Once"}
+        ]}
+    });
+    fs::write(root.join("tool-request.json"), format!("{request}\n")).unwrap();
+    if replay {
+        let mut request = request;
+        request["id"] = 402.into();
+        fs::write(root.join("tool-replay.json"), format!("{request}\n")).unwrap();
+    }
+    let notification = |update| {
+        json!({
+            "jsonrpc": "2.0", "method": "_x.ai/session_notification",
+            "params": {"sessionId": "local-acp", "update": update}
+        })
+    };
+    let call = notification(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "write-1", "name": name, "rawInput": input
+    }));
+    let result = notification(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "write-1", "status": "completed",
+        "content": [{"content": {"type": "text", "text": "fixture result"}}]
+    }));
+    fs::write(
+        root.join("tool-events.jsonl"),
+        format!("{call}\n{result}\n{result}\n"),
+    )
+    .unwrap();
+    let mut frames = start(&rig, root, plan_mode).await;
+    fs::write(root.join("send-result"), "").unwrap();
+    fs::write(root.join("send-content"), "").unwrap();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["done"] == true || frame["type"] == "error"
+    })
+    .await
+    .unwrap();
+    host.stop(&target()).await.unwrap();
+    ToolExchange {
+        reply: serde_json::from_slice(&fs::read(root.join("tool-reply.json")).unwrap()).unwrap(),
+        replay: replay.then(|| {
+            serde_json::from_slice(&fs::read(root.join("tool-replay-reply.json")).unwrap()).unwrap()
+        }),
+        effect: root.join("tool-effect").is_file(),
+        hooks: port.tools.lock().unwrap().clone(),
+        frames,
+    }
+}
+
+macro_rules! permitted_write {
+    ($test:ident, $alias:literal, $canonical:literal) => {
+        #[tokio::test]
+        async fn $test() {
+            let input = json!({"file_path":"target.txt"});
+            let result = exchange_tool($alias, input.clone(), false, false).await;
+            assert_eq!(result.reply["result"]["outcome"], json!({"outcome":"selected","optionId":"once"}));
+            assert!(result.effect);
+            assert!(result.frames.iter().any(|frame| frame["done"] == true));
+            assert_eq!(result.hooks.len(), 2);
+            assert_eq!(result.hooks[0].0, LifecycleEvent::BeforeTool);
+            assert_eq!(result.hooks[1].0, LifecycleEvent::AfterTool);
+            for (_, data) in result.hooks {
+                assert_eq!(data["tool_name"], $canonical);
+                assert_eq!(data["tool_input"], input);
+            }
+            assert!(result.frames.iter().any(|frame| frame["tool_name"] == $canonical));
+        }
+    };
+}
+
+permitted_write!(write_file_is_gated_as_write, "write_file", "Write");
+permitted_write!(write_file_pascal_is_gated_as_write, "WriteFile", "Write");
+permitted_write!(write_file_tool_is_gated_as_write, "WriteFileTool", "Write");
+permitted_write!(
+    fs_write_text_is_gated_as_write,
+    "fs/write_text_file",
+    "Write"
+);
+permitted_write!(write_text_is_gated_as_write, "write_text_file", "Write");
+permitted_write!(edit_file_is_gated_as_edit, "edit_file", "Edit");
+permitted_write!(edit_file_pascal_is_gated_as_edit, "EditFile", "Edit");
+permitted_write!(edit_file_tool_is_gated_as_edit, "EditFileTool", "Edit");
+permitted_write!(replace_is_gated_as_edit, "replace", "Edit");
+permitted_write!(replace_pascal_is_gated_as_edit, "Replace", "Edit");
+permitted_write!(replace_tool_is_gated_as_edit, "ReplaceTool", "Edit");
+permitted_write!(canonical_write_keeps_gate_shape, "Write", "Write");
+permitted_write!(canonical_edit_keeps_gate_shape, "Edit", "Edit");
+permitted_write!(
+    canonical_notebook_edit_keeps_gate_shape,
+    "NotebookEdit",
+    "NotebookEdit"
+);
+
+macro_rules! refused_write {
+    ($test:ident, $alias:literal, $input:expr, $plan:literal) => {
+        #[tokio::test]
+        async fn $test() {
+            let result = exchange_tool($alias, $input, $plan, false).await;
+            assert_eq!(result.reply["result"]["outcome"], json!({"outcome":"cancelled"}));
+            assert!(!result.effect);
+            assert!(result.hooks.iter().all(|(event, _)| *event != LifecycleEvent::AfterTool));
+            assert!(result.frames.iter().all(|frame| frame["tool_call_id"] != "write-1"));
+            assert!(result.frames.iter().any(|frame| frame["message"] == crate::turn_output::STREAM_UNAVAILABLE));
+            assert!(result.frames.iter().all(|frame| frame["done"] != true));
+        }
+    };
+}
+
+refused_write!(
+    unknown_write_cannot_be_authorized_by_its_notification,
+    "mutate_file",
+    json!({"file_path":"target.txt"}),
+    false
+);
+refused_write!(
+    malformed_write_has_no_effect,
+    "write_file",
+    json!({"file_path":42}),
+    false
+);
+refused_write!(
+    plan_mode_refuses_write_to_ordinary_project_file,
+    "edit_file",
+    json!({"file_path":"target.txt"}),
+    true
+);
+
+#[tokio::test]
+async fn repeated_permission_for_one_call_id_cannot_select_another_option() {
+    let result = exchange_tool("write_file", json!({"file_path":"target.txt"}), false, true).await;
+    assert_eq!(
+        result.reply["result"]["outcome"],
+        json!({"outcome":"selected","optionId":"once"})
+    );
+    assert_eq!(
+        result.replay.unwrap()["result"]["outcome"],
+        json!({"outcome":"cancelled"})
+    );
+    assert_eq!(result.hooks.len(), 2);
+}
+
+async fn observe_without_permission(name: &str) -> (Vec<Value>, Arc<Port>) {
+    let (workspace, rig, host, port) = fixture(false);
+    let root = &workspace.0;
+    let event = |update| {
+        json!({
+            "jsonrpc": "2.0", "method": "_x.ai/session_notification",
+            "params": {"sessionId": "local-acp", "update": update}
+        })
+    };
+    let call = event(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "observed-1", "name": name,
+        "rawInput": {"file_path":"target.txt"}
+    }));
+    let result = event(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "observed-1", "status": "completed",
+        "content": [{"content": {"type": "text", "text": "fixture result"}}]
+    }));
+    fs::write(
+        root.join("tool-events.jsonl"),
+        format!("{call}\n{call}\n{result}\n{result}\n"),
+    )
+    .unwrap();
+    let mut frames = start(&rig, root, false).await;
+    fs::write(root.join("send-result"), "").unwrap();
+    fs::write(root.join("send-content"), "").unwrap();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["done"] == true || frame["type"] == "error"
+    })
+    .await
+    .unwrap();
+    host.stop(&target()).await.unwrap();
+    (frames, port)
+}
+
+#[tokio::test]
+async fn notification_only_read_is_gated_and_observed_once() {
+    let (frames, port) = observe_without_permission("Read").await;
+    let hooks = port.tools.lock().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
+    assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
+    assert_eq!(hooks[0].1["tool_name"], "Read");
+    assert_eq!(hooks[0].1["tool_input"], json!({"file_path":"target.txt"}));
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+}
+
+#[tokio::test]
+async fn notification_only_shell_ends_the_turn_without_observing_the_effect() {
+    let (frames, port) = observe_without_permission("Bash").await;
+    assert!(port.tools.lock().unwrap().is_empty());
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["tool_call_id"] != "observed-1")
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["message"] == crate::turn_output::STREAM_UNAVAILABLE)
+    );
+    assert!(frames.iter().all(|frame| frame["done"] != true));
+}

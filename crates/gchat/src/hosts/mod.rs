@@ -15,6 +15,7 @@ use crate::ws_turn::{
 };
 
 mod acp;
+pub use acp::{AcpProviderConfig, ConfiguredAcpHost};
 mod agy;
 mod claude;
 mod codex;

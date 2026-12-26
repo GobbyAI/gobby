@@ -470,6 +470,8 @@ impl AcpClient {
     }
 
     /// Stop the provider and require confirmation that its process tree is gone.
+    /// Use checked shutdown from the first stop on this client so the watchdog's
+    /// receipt channel remains available to a caller that needs confirmation.
     pub async fn stop_checked(&mut self) -> Result<(), ClientError> {
         self.stop_inner(true).await
     }

@@ -13,7 +13,10 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
-use super::{DeleteOutcome, LifecycleError, StatusSink, delete};
+use super::{AcpSession, DeleteOutcome, LifecycleError, StatusSink};
+
+#[cfg(unix)]
+mod native;
 
 const SESSION: Uuid = Uuid::from_u128(0x32000000000040008000000000000001);
 const PROJECT: Uuid = Uuid::from_u128(0x32000000000040008000000000000002);
@@ -23,6 +26,22 @@ const TOKEN: &str = "0123456789abcdef";
 const LIMIT: Duration = Duration::from_secs(10);
 const REFERENCE: &str = "CREATE TABLE fixture_reference (session_id uuid REFERENCES sessions(id));
     INSERT INTO fixture_reference SELECT id FROM sessions;";
+
+async fn delete(pool: &Pool, id: Uuid, sink: StatusSink) -> Result<DeleteOutcome, LifecycleError> {
+    let expected = AcpSession {
+        id: id.to_string(),
+        project_id: PROJECT.to_string(),
+        source: "grok".into(),
+        session_type: "web_chat".into(),
+        external_id: "fixture-session".into(),
+        workspace_path: None,
+        workspace_generation: 0,
+        sandbox_enabled: false,
+        sandbox_policy_hash: None,
+        wire: Default::default(),
+    };
+    super::delete(pool, id, MACHINE, &expected, sink).await
+}
 
 fn fixture<T>(extra: &str, test: impl AsyncFnOnce(Arc<Pool>, Client) -> Result<T>) -> Result<T> {
     let url = database_url_for_tests()?;
@@ -118,12 +137,37 @@ fn delete_foreign_key_rolls_back_statement_and_expires_once_after_commit() -> Re
             "the retained reference must expire the row in the same transaction: {outcome:?}"
         );
         assert_eq!(status(&observer).await?.as_deref(), Some("expired"));
+        let Ok(DeleteOutcome::Expired(wire)) = outcome else {
+            unreachable!("checked above");
+        };
+        assert_eq!(wire["id"], SESSION.to_string());
+        assert_eq!(wire["external_id"], "fixture-session");
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event, "session_expired");
         assert_eq!(events[0].session_id, SESSION);
         Ok(())
     })
+}
+
+#[test]
+fn unrelated_delete_error_does_not_expire_or_publish() -> Result<()> {
+    fixture(
+        "CREATE FUNCTION fixture_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture refuses delete' USING ERRCODE = '23514'; END $$;
+         CREATE TRIGGER refuse BEFORE DELETE ON sessions FOR EACH ROW
+         EXECUTE FUNCTION fixture_refuse_delete();",
+        async |pool, observer| {
+            let (sink, events) = capture();
+            assert!(matches!(
+                delete(&pool, SESSION, sink).await,
+                Err(LifecycleError::Internal)
+            ));
+            assert_eq!(status(&observer).await?.as_deref(), Some("active"));
+            assert!(events.lock().unwrap().is_empty());
+            Ok(())
+        },
+    )
 }
 
 #[test]
