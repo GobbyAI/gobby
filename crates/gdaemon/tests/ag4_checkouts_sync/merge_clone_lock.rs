@@ -145,7 +145,7 @@ fn owner(root: &Path, role: &str) -> Result<()> {
     until("owner release", || Ok(root.join("release").exists()))
 }
 
-fn git_owner(root: &Path) -> Result<()> {
+fn git_owner(root: &Path, role: &str) -> Result<()> {
     let target = lock_file(root, "target.lock")?;
     let clone = lock_file(root, "clone.lock")?;
     assert!(try_exclusive_lock(&target)?);
@@ -154,13 +154,24 @@ fn git_owner(root: &Path) -> Result<()> {
     let input = OwnedFd::from(stream.try_clone()?);
     let output = OwnedFd::from(stream);
     let mut git = Command::new("git");
+    if role == "git-owner" {
+        git.args(["update-ref", "--stdin"]);
+    } else {
+        git.args([
+            "-c",
+            "alias.lock-witness=!git update-ref --stdin <&0 &",
+            "lock-witness",
+        ]);
+    }
     git.current_dir(root)
-        .args(["update-ref", "--stdin"])
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output));
-    inherit_mutation_locks(&mut git, &[&target, &clone])?;
+    if role != "git-descendant-without-inheritance" {
+        inherit_mutation_locks(&mut git, &[&target, &clone])?;
+    }
     ensure!(git.status()?.success(), "Git transaction failed");
-    Ok(())
+    std::fs::write(root.join("initial-git-exited"), b"")?;
+    until("owner release", || Ok(root.join("release").exists()))
 }
 
 fn writer(root: &Path) -> Result<()> {
@@ -192,7 +203,9 @@ fn lock_subprocess() -> Result<()> {
         role @ ("owner" | "owner-without-inheritance" | "direct-owner" | "direct-dup-owner") => {
             owner(root, role)
         }
-        "git-owner" => git_owner(root),
+        role @ ("git-owner" | "git-descendant" | "git-descendant-without-inheritance") => {
+            git_owner(root, role)
+        }
         "writer" => writer(root),
         _ => anyhow::bail!("unknown lock witness role"),
     }
@@ -307,14 +320,14 @@ fn directly_execed_writer_inherits_fresh_non_cloexec_duplicates() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn direct_git_mutator_keeps_both_locks_until_it_exits() -> Result<()> {
+fn git_transaction_after_owner_death(role: &str) -> Result<[bool; 2]> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
+    let _release = Release(root.join("release"));
     let (original, incoming) = prepare_ref(root)?;
     let listener = UnixListener::bind(root.join(GIT_SOCKET))?;
     listener.set_nonblocking(true)?;
-    let mut owner = subprocess(root, "git-owner")?.spawn()?;
+    let mut owner = subprocess(root, role)?.spawn()?;
     let mut connection = None;
     until("Git transaction stream", || match listener.accept() {
         Ok((stream, _)) => {
@@ -336,6 +349,11 @@ fn direct_git_mutator_keeps_both_locks_until_it_exits() -> Result<()> {
     let mut reply = String::new();
     replies.read_line(&mut reply)?;
     assert_eq!(reply, "start: ok\n");
+    if role != "git-owner" {
+        until("intermediate Git exit", || {
+            Ok(root.join("initial-git-exited").exists())
+        })?;
+    }
     owner.kill()?;
     assert!(!owner.wait()?.success());
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), original);
@@ -353,6 +371,32 @@ fn direct_git_mutator_keeps_both_locks_until_it_exits() -> Result<()> {
         || Ok(held_locks(root)? == [false, false]),
     )?;
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), incoming);
-    assert_eq!(held, [true, true], "Git lost both locks at exec");
+    Ok(held)
+}
+
+#[test]
+fn direct_git_mutator_keeps_both_locks_until_it_exits() -> Result<()> {
+    assert_eq!(
+        git_transaction_after_owner_death("git-owner")?,
+        [true, true]
+    );
+    Ok(())
+}
+
+#[test]
+fn surviving_git_mutator_keeps_both_locks_after_its_parents_exit() -> Result<()> {
+    assert_eq!(
+        git_transaction_after_owner_death("git-descendant")?,
+        [true, true]
+    );
+    Ok(())
+}
+
+#[test]
+fn surviving_git_mutator_without_inheritance_leaves_both_locks_free() -> Result<()> {
+    assert_eq!(
+        git_transaction_after_owner_death("git-descendant-without-inheritance")?,
+        [false, false]
+    );
     Ok(())
 }
