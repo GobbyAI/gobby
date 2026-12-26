@@ -949,6 +949,36 @@ fn diagnostic(
 }
 
 #[test]
+fn hook_runtime_rejects_an_oversized_valid_stamp() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin)?;
+    let stamp = bin.join(".ghook-runtime.json");
+    let mut contents = format!(
+        r#"{{"schema_version":1,"ghook_version":"{}","response_capability":"oversized-fixture-marker"}}"#,
+        ghook_pin()
+    )
+    .into_bytes();
+    contents.resize(128 * 1024, b' ');
+    std::fs::write(stamp, contents)?;
+
+    let observation = hook_runtime::read(home.path());
+    assert_eq!(
+        observation.to_json(),
+        diagnostic(
+            home.path(),
+            "malformed",
+            "Runtime stamp could not be read (OSError).",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        )
+    );
+    assert!(observation.is_degraded());
+    Ok(())
+}
+
+#[test]
 fn hook_runtime_classifies_the_stamp_as_python_does() -> Result<()> {
     let home = tempfile::tempdir()?;
     let bin = home.path().join("bin");
