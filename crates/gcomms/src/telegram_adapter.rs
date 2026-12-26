@@ -627,7 +627,7 @@ impl TelegramAdapter {
         Ok(message_ids)
     }
 
-    /// Report a Telegram rate limit, including one returned by a single attempt.
+    /// Report a Telegram rate limit, including the native transcript sender's one-shot reply.
     pub fn rate_limited(&self, wait: Duration) {
         tracing::warn!(
             wait_seconds = wait.as_secs_f64(),

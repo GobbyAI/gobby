@@ -5,8 +5,7 @@
 //!
 //! Python's manager owns every live connection until COMMS-2 activates, so nothing starts
 //! this runtime yet. `is_polling` reads the [`PollingManager`], which a deactivation or stop
-//! halts for the channel, as Python's does; starting a channel's poll on activation, rate
-//! limits and Telegram target restore come with their own pairs.
+//! halts for the channel, as Python's does. Adapter rate limits feed the shared send limiter.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -717,8 +716,8 @@ impl ChannelRuntime {
             state.connecting.remove(name);
             state.init_errors.remove(name);
             let active = state.active.remove(name);
-            if let Some(active) = &active {
-                self.inner.limiter.forget_channel(active.channel.id);
+            if let Some(channel) = channel.or(active.as_ref().map(|active| &active.channel)) {
+                self.inner.limiter.remove_channel(channel.id);
             }
             (
                 retry,

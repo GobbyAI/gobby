@@ -239,11 +239,4 @@ impl TokenBucketRateLimiter {
     pub fn remove_channel(&self, channel_id: Uuid) {
         self.limits().buckets.remove(&channel_id);
     }
-
-    /// Forget both the bucket and a platform hold when a channel is deactivated.
-    pub(crate) fn forget_channel(&self, channel_id: Uuid) {
-        let mut limits = self.limits();
-        limits.buckets.remove(&channel_id);
-        limits.backoffs.remove(&channel_id);
-    }
 }
