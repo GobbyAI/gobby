@@ -23,6 +23,8 @@ use super::operator::{escape_terminal_text, OperatorOutput};
 use until::{fromisoformat, isoformat, microseconds, relative_until};
 
 #[cfg(test)]
+mod hold_clear_tests;
+#[cfg(test)]
 mod tests;
 mod until;
 
