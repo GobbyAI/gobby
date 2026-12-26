@@ -28,6 +28,7 @@ pub async fn hold_target_lock(
 pub enum Effect {
     Fetch,
     Merge,
+    ImportSyncedSource,
     Restore,
     DeleteTemporaryRef,
     Settle,

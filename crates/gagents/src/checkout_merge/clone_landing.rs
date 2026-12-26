@@ -818,6 +818,11 @@ async fn land(
             save(operation, record)?;
         }
         if operation.incoming != operation.source_oid {
+            #[cfg(feature = "checkout-merge-test-support")]
+            crate::checkout_merge_test::before(
+                crate::checkout_merge_test::Effect::ImportSyncedSource,
+            )
+            .await;
             target
                 .import_objects(
                     source,

@@ -517,10 +517,19 @@ async fn replaced_row_reports_landed_oid_and_retry_does_not_commit_again() -> Re
 }
 
 fn observe_effect(fixture: &Arc<Fixture>, effect: Effect) -> (JoinHandle<Value>, Observer) {
+    observe_clone_call(fixture, effect, json!({"clone_id": CLONE}))
+}
+
+fn observe_clone_call(
+    fixture: &Arc<Fixture>,
+    effect: Effect,
+    arguments: Value,
+) -> (JoinHandle<Value>, Observer) {
     let (gate, observer) = checkout_merge_test::arm(effect);
     let capture = fixture.pool.capture_fence();
     let fixture = Arc::clone(fixture);
-    let operation = tokio::spawn(capture.scope(gate.scope(async move { merge(&fixture).await })));
+    let operation =
+        tokio::spawn(capture.scope(gate.scope(async move { call(&fixture, &arguments).await })));
     (operation, observer)
 }
 
@@ -533,11 +542,15 @@ async fn observed(
         .await
         .context("waiting for initial clone merge admission")?
         .context("observe initial clone merge admission")?;
-    let actual = tokio::select! {
+    let arrived = tokio::select! {
         biased;
-        reply = operation => anyhow::bail!("merge answered before {expected:?}: {}", reply?),
-        result = &mut observer.reached => result.context("observe clone merge effect")?,
+        reply = &mut *operation => anyhow::bail!("merge answered before {expected:?}: {}", reply?),
+        result = &mut observer.reached => result,
         _ = tokio::time::sleep(Duration::from_secs(15)) => anyhow::bail!("timed out before {expected:?}"),
+    };
+    let actual = match arrived {
+        Ok(effect) => effect,
+        Err(_) => anyhow::bail!("merge answered before {expected:?}: {}", operation.await?),
     };
     assert_eq!(actual, expected);
     Ok(())
@@ -574,7 +587,7 @@ fn assert_recovery(reply: &Value, record: &Path, reference: &str) {
     assert!(
         reply["recovery"]
             .as_str()
-            .is_some_and(|guidance| guidance.contains("restore")),
+            .is_some_and(|guidance| guidance.contains("Restore the recorded checkout state")),
         "{reply}"
     );
 }
@@ -820,8 +833,7 @@ async fn replacing_the_admitted_clone_with_an_ordinary_repository_refuses_fetch(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replacing_the_locked_target_directory_refuses_the_admitted_fetch() -> Result<()> {
+async fn replace_locked_target(metadata_only: bool) -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
     let target = fixture.root.join("checkout");
     let head = git(&target, &["rev-parse", "HEAD"])?;
@@ -840,20 +852,49 @@ async fn replacing_the_locked_target_directory_refuses_the_admitted_fetch() -> R
     let (mut operation, mut observer) = observe_effect(&fixture, Effect::Fetch);
     observed(&mut operation, &mut observer, Effect::Fetch).await?;
     let original = fixture.root.join("original-target");
-    std::fs::rename(&target, &original)?;
-    std::fs::rename(&replacement, &target)?;
+    if metadata_only {
+        std::fs::rename(target.join(".git"), &original)?;
+        std::fs::rename(replacement.join(".git"), target.join(".git"))?;
+    } else {
+        std::fs::rename(&target, &original)?;
+        std::fs::rename(&replacement, &target)?;
+    }
     observer.release.send(()).expect("release clone fetch");
 
     let reply = operation.await?;
     assert_ne!(reply["success"], true, "{reply}");
-    for checkout in [&target, &original] {
+    for checkout in [&target, if metadata_only { &target } else { &original }] {
         assert_eq!(git(checkout, &["rev-parse", "HEAD"])?, head);
         assert_no_temporary_refs(checkout)?;
         assert!(!checkout.join("from-clone.txt").exists());
         assert!(git(checkout, &["cat-file", "-e", &incoming]).is_err());
     }
+    if metadata_only {
+        let git_dir = original.to_str().context("original Git directory")?;
+        assert_eq!(
+            git(&target, &["--git-dir", git_dir, "rev-parse", "HEAD"])?,
+            head
+        );
+        assert!(
+            git(
+                &target,
+                &["--git-dir", git_dir, "cat-file", "-e", &incoming]
+            )
+            .is_err()
+        );
+    }
     assert_eq!(fixture.rows().await?, rows);
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_the_locked_target_directory_refuses_the_admitted_fetch() -> Result<()> {
+    replace_locked_target(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_directory_metadata_replacement_refuses_the_admitted_fetch() -> Result<()> {
+    replace_locked_target(true).await
 }
 
 #[tokio::test]
@@ -878,6 +919,82 @@ async fn requested_local_branch_lands_and_restores_the_original_checkout_branch(
     );
     assert_eq!(git(&target, &["rev-parse", "destination^2"])?, source);
     assert_eq!(clone_status(&fixture).await?, "merged");
+    assert_no_temporary_refs(&target)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_after_branch_switch_reports_unsettled_before_fetch() -> Result<()> {
+    let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
+    let target = fixture.root.join("checkout");
+    let base = git(&target, &["rev-parse", "HEAD"])?;
+    let source = commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
+    git(&target, &["branch", "destination", "main"])?;
+    let arguments = json!({"clone_id": CLONE, "target_branch": "destination"});
+    let rows = fixture.rows().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let (mut operation, mut observer) =
+        observe_clone_call(&fixture, Effect::Fetch, arguments.clone());
+    observed(&mut operation, &mut observer, Effect::Fetch).await?;
+    assert_eq!(
+        git(&target, &["symbolic-ref", "--short", "HEAD"])?,
+        "destination"
+    );
+    rebind(&owner, &fixture.pool).await?;
+    observer.release.send(()).expect("release clone fetch");
+
+    let reply = operation.await?;
+    let reference = format!("refs/heads/clone-merge/{CLONE}/{source}");
+    assert_recovery(&reply, &operation_record(&fixture), &reference);
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, base);
+    assert_eq!(fixture.rows().await?, rows);
+    assert_no_temporary_refs(&target)?;
+    let retry = call(&fixture, &arguments).await;
+    assert_eq!(retry["success"], true, "{retry}");
+    assert_eq!(git(&target, &["symbolic-ref", "--short", "HEAD"])?, "main");
+    assert_eq!(git(&target, &["rev-parse", "destination^2"])?, source);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_import_after_staged_source_sync_reports_and_preserves_source_commit() -> Result<()>
+{
+    let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
+    let target = fixture.root.join("checkout");
+    let source = commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
+    let target_head = commit_file(&target, "target-only.txt", "target tip\n")?;
+    std::fs::write(target.join("staged.txt"), "keep staged\n")?;
+    git(&target, &["add", "--", "staged.txt"])?;
+    let rows = fixture.rows().await?;
+    let (mut operation, mut observer) = observe_effect(&fixture, Effect::ImportSyncedSource);
+    observed(&mut operation, &mut observer, Effect::ImportSyncedSource).await?;
+    let reference = temporary_ref(&target)?;
+    let synced = git(&fixture.clone, &["rev-parse", "HEAD"])?;
+    assert_ne!(synced, source);
+    assert_eq!(git(&fixture.clone, &["rev-parse", "HEAD^2"])?, target_head);
+    git(
+        &fixture.clone,
+        &["config", "filter.synthetic.required", "true"],
+    )?;
+    observer
+        .release
+        .send(())
+        .expect("release synced source import");
+
+    let reply = operation.await?;
+    assert_recovery(&reply, &operation_record(&fixture), &reference);
+    assert_eq!(reply["source_sha"], synced, "{reply}");
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, target_head);
+    assert_eq!(git(&target, &["rev-parse", &reference])?, source);
+    assert_eq!(fixture.rows().await?, rows);
+    git(
+        &fixture.clone,
+        &["config", "--unset", "filter.synthetic.required"],
+    )?;
+    let retry = merge(&fixture).await;
+    assert_eq!(retry["success"], true, "{retry}");
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, synced);
+    assert_eq!(git(&fixture.clone, &["rev-parse", "HEAD"])?, synced);
     assert_no_temporary_refs(&target)?;
     Ok(())
 }

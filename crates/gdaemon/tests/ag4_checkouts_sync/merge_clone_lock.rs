@@ -52,12 +52,23 @@ fn owner(root: &Path, inherit: bool) -> Result<()> {
     let clone = lock_file(root, "clone.lock")?;
     assert!(try_exclusive_lock(&target)?);
     assert!(try_exclusive_lock(&clone)?);
-    let mut child = subprocess(root, "child")?;
+    let mut child = Command::new("/bin/sh");
+    child
+        .args([
+            "-c",
+            "\"$1\" --ignored --exact \"$2\" >/dev/null &",
+            "checkout-lock-witness",
+        ])
+        .arg(std::env::current_exe()?)
+        .arg(SUBPROCESS)
+        .env(ROOT, root)
+        .env(ROLE, "writer")
+        .stdin(Stdio::null());
     if inherit {
         inherit_mutation_locks(&mut child, &[&target, &clone])?;
     }
     ensure!(child.status()?.success(), "inherited lock child failed");
-    Ok(())
+    until("owner release", || Ok(root.join("release").exists()))
 }
 
 fn writer(root: &Path) -> Result<()> {
@@ -81,13 +92,6 @@ fn lock_subprocess() -> Result<()> {
     match std::env::var(ROLE)?.as_str() {
         "owner" => owner(root, true),
         "owner-without-inheritance" => owner(root, false),
-        "child" => {
-            ensure!(
-                subprocess(root, "writer")?.status()?.success(),
-                "writer failed"
-            );
-            Ok(())
-        }
         "writer" => writer(root),
         _ => anyhow::bail!("unknown lock witness role"),
     }
