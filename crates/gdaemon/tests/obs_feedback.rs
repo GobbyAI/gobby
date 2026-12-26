@@ -567,6 +567,35 @@ async fn obs_feedback_missing_cited_path_marks_the_premise_unverified() -> Resul
 }
 
 #[tokio::test]
+async fn obs_feedback_task_priority_keeps_validated_whole_number_value() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let mut result = answer()?;
+    result.findings["clusters"][0]["proposed_task"]["priority"] = json!(3.0);
+    result.findings["clusters"][1]["theme"] = json!("scheduler clock drift");
+    result.findings["clusters"][1]["classification"] = json!("defect");
+    result.findings["clusters"][1]["proposed_task"] = json!({
+        "title": "Correct scheduler drift",
+        "description": "Synthetic scheduler description.",
+        "verification_evidence": "Synthetic scheduler evidence.",
+        "priority": 3,
+    });
+    let reviewer = FakeReviewer::new(Ok(result));
+    let outcome = fixture
+        .service()
+        .run_review(&reviewer, RUN, false, started_at())
+        .await?;
+    let tasks = fixture.tasks().await?;
+    assert_eq!(outcome["tasks_filed"], 2);
+    assert_eq!(tasks[1]["title"], "Synthetic filed fix");
+    assert_eq!(tasks[1]["priority"], 3);
+    assert_eq!(tasks[2]["title"], "Correct scheduler drift");
+    assert_eq!(tasks[2]["priority"], 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn obs_feedback_open_task_duplicate_updates_observations_in_place() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
