@@ -2934,12 +2934,28 @@ fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Res
             .first()
             .and_then(|ask| ask.staged_effects["session_variables"].get(variable.as_ref()));
         let rendered = outcome.ok().map(|outcome| json!(outcome.response));
+        let delivered = rendered.as_ref().and_then(|response| match channel {
+            "additionalContext" => response["hookSpecificOutput"][channel].as_str(),
+            "injectSteps" => response[channel][0]["ephemeralMessage"].as_str(),
+            _ => response[channel].as_str(),
+        });
+        let queued = staged.and_then(Value::as_array);
+        let line_count = |text: &str| {
+            text.lines()
+                .filter(|line| *line == "synthetic context line")
+                .count()
+        };
+        let delivered_lines = delivered.map_or(0, line_count);
+        let queued_lines = queued
+            .into_iter()
+            .flatten()
+            .map(|row| row.get(1).and_then(Value::as_str).map_or(0, line_count))
+            .sum::<usize>();
         if !rendered.as_ref().is_some_and(|response| {
             response.get("_gobby_delivery_receipt") == Some(&prepared_receipt())
-                && response.to_string().contains("synthetic context line")
-        }) || !staged
-            .and_then(Value::as_array)
-            .is_some_and(|rows| !rows.is_empty())
+        }) || delivered_lines == 0
+            || queued_lines == 0
+            || delivered_lines + queued_lines != two_pages().lines().count()
             || asks.len() != 1
             || asks.first().is_none_or(|ask| ask.session_id != session)
         {
@@ -2949,6 +2965,138 @@ fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Res
     assert!(
         failures.is_empty(),
         "context and receipt remainder: {failures:?}"
+    );
+    Ok(())
+}
+
+/// Python's context paging corpus drains older text before fresh text, in order, with each
+/// rendered page below the limit. The native hub makes the queue visible at acknowledgment.
+#[test]
+fn acknowledging_a_context_page_drains_the_queue_once() -> Result<()> {
+    use gobby_core::write_fence::WriteFence;
+    use gobby_daemon::hook_receipt_ack::{HubReceiptAck, ReceiptAck, ReceiptAckOutcome};
+
+    const FENCE: &str = "carried-context-fixture";
+    const VARIABLE: &str = "_carried_context";
+    const QUEUED: &str = "ordered line queued";
+    fn fresh() -> String {
+        (0..240)
+            .map(|index| format!("ordered line {index:03} {}", "x".repeat(72)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.variables(SESSION, &json!({ VARIABLE: [["older", QUEUED]] }))?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, 1, 'synthetic')",
+        &[&FENCE],
+    )?;
+    let pool = Pool::build(
+        hub.database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-carried-context-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(FENCE, 1));
+    let ack = HubReceiptAck::new(Arc::new(pool));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let hub_id = uuid(HUB)?;
+    let mut queue = || -> Result<Value> {
+        let row = admin.query_one(
+            "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        let vars: Value = row.try_get(0)?;
+        Ok(vars[VARIABLE].clone())
+    };
+
+    let mut lines = Vec::new();
+    let mut first_receipt = None;
+    for page in 0..8 {
+        let reply: Reply = if page == 0 {
+            || carrying(allow(), fresh())
+        } else {
+            allow
+        };
+        let pass = Recorder::new(reply);
+        let execution = binding(
+            &hub,
+            Parts {
+                receipts: Some(receipt_store(Arc::clone(&hub.pool)).0),
+                ..Parts::with(&pass)
+            },
+        );
+        let envelope = format!("n-1767225600000-context-page-{page}");
+        let delivery =
+            bound("claude", "pre-tool-use", SESSION, &hub.project_dir).envelope(&envelope);
+        let before = queue()?;
+        let response = run(&execution, &delivery)?
+            .map_err(|error| anyhow::anyhow!("page {page} did not render: {error:?}"))?
+            .response;
+        let text = response["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .context("a rendered context page")?;
+        ensure!(text.len() <= ADDITIONAL_CONTEXT_LIMIT, "page {page} fits");
+        lines.extend(
+            text.lines()
+                .filter(|line| line.starts_with("ordered line "))
+                .map(str::to_owned),
+        );
+        assert_eq!(queue()?, before, "preparation leaves the queue untouched");
+
+        let receipt = &response["_gobby_delivery_receipt"];
+        let id = uuid(
+            receipt["receipt_id"]
+                .as_str()
+                .context("a prepared receipt")?,
+        )?;
+        let generation = i32::try_from(
+            receipt["delivery_generation"]
+                .as_i64()
+                .context("receipt generation")?,
+        )?;
+        if page == 0 {
+            let refusal = runtime.block_on(ack.acknowledge(hub_id, id, generation + 1, &envelope));
+            ensure!(
+                matches!(refusal, ReceiptAckOutcome::Unknown),
+                "an unissued receipt generation cannot commit: {refusal:?}"
+            );
+            assert_eq!(queue()?, before, "refused acknowledgment loses nothing");
+        }
+        let outcome = runtime.block_on(ack.acknowledge(hub_id, id, generation, &envelope));
+        ensure!(
+            matches!(outcome, ReceiptAckOutcome::Committed { .. }),
+            "page {page} commits: {outcome:?}"
+        );
+        if page == 0 {
+            first_receipt = Some((id, generation, envelope));
+            ensure!(queue()?.is_array(), "page one leaves a remainder");
+        }
+        if queue()?.is_null() {
+            break;
+        }
+    }
+
+    assert_eq!(lines.join("\n"), format!("{QUEUED}\n{}", fresh()));
+    assert_eq!(queue()?, Value::Null, "the queue drains");
+    let (id, generation, envelope) = first_receipt.context("the first receipt")?;
+    let outcome = runtime.block_on(ack.acknowledge(hub_id, id, generation, &envelope));
+    ensure!(
+        matches!(outcome, ReceiptAckOutcome::Committed { .. }),
+        "first receipt acknowledgment is idempotent"
+    );
+    assert_eq!(
+        queue()?,
+        Value::Null,
+        "duplicate acknowledgment cannot restore the first remainder"
     );
     Ok(())
 }
