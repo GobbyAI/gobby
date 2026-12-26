@@ -391,6 +391,72 @@ async fn registered_voice_audio_uses_the_context_engine() {
 }
 
 #[tokio::test]
+async fn native_voice_audio_reports_sanitized_unavailability() {
+    struct UnavailableStt(Option<&'static str>);
+
+    impl SttEngine for UnavailableStt {
+        fn is_available(&self) -> bool {
+            false
+        }
+
+        fn transcribe<'a>(
+            &'a self,
+            _request: TranscribeRequest<'a>,
+        ) -> BoxFut<'a, Result<Transcription, SttError>> {
+            Box::pin(async { Err(SttError::Unavailable) })
+        }
+
+        fn cache_permissions_reason(&self) -> Option<&'static str> {
+            self.0
+        }
+    }
+
+    let permission_reason =
+        "Whisper cache folder permissions are unsafe. Restrict access to the daemon user.";
+    for (diagnostic, expected) in [
+        (
+            None,
+            "Native speech-to-text is unavailable. Check ffmpeg and Whisper model availability.",
+        ),
+        (Some(permission_reason), permission_reason),
+    ] {
+        let host = Arc::new(Host::default());
+        let mut services = extensions(Some(&host), Some(&speech()));
+        services.insert(Arc::new(UnavailableStt(diagnostic)) as Arc<dyn SttEngine>);
+        let context = context(services);
+        context
+            .config_publisher()
+            .reload(|| async {
+                Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                    revision: 1,
+                    active_values: Arc::new(Map::from_iter([
+                        ("voice.enabled".into(), Value::Bool(true)),
+                        ("voice.stt_enabled".into(), Value::Bool(true)),
+                    ])),
+                })
+            })
+            .await
+            .unwrap();
+        let socket = Arc::new(Socket::default());
+        ports(&context)
+            .claims
+            .expect("Voice registers its claim port")
+            .handle(
+                &connection(browser(), &socket),
+                "voice_audio",
+                json!({"conversation_id": "conversation", "audio_data": "YQ=="}),
+            )
+            .await
+            .unwrap();
+
+        let frames = socket.0.lock().unwrap();
+        let reply = frames.last().expect("native unavailable status");
+        assert_eq!(reply["status"], "error");
+        assert_eq!(reply["error"], expected);
+    }
+}
+
+#[tokio::test]
 async fn confined_browser_refused_through_registered_ports() {
     let host = Arc::new(Host::default());
     let speech = speech();

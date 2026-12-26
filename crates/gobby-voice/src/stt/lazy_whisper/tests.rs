@@ -322,6 +322,68 @@ async fn a_failed_fetch_can_retry_after_its_cooldown() -> io::Result<()> {
 }
 
 #[tokio::test]
+async fn stale_failure_retries_in_the_next_request_after_the_waiter_left() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    fs::remove_file(cache.join(MODEL.filename))?;
+    let engine = fixture::<Vec<u8>>(&cache);
+    let (release, body) = oneshot::channel();
+    let body = Mutex::new(Some(body));
+    let server = ModelServer::with_body(move |_| {
+        let gate = body.lock().unwrap().take();
+        let chunks = stream::once(async move {
+            if let Some(gate) = gate {
+                gate.await.map_err(io::Error::other)?;
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            Ok::<_, io::Error>(Bytes::from_static(b"abc"))
+        });
+        (StatusCode::OK, Body::from_stream(chunks))
+    })
+    .await?;
+
+    let first = engine
+        .initialize_with_fetch(
+            Instant::now() + Duration::from_secs(1),
+            server.fetch(),
+            server.fetch(),
+            read_model,
+        )
+        .await
+        .expect_err("the first waiter expires before the fetch fails");
+    assert_eq!(first.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+
+    release.send(()).expect("the fetch still owns the body");
+    timeout_at(fixture_deadline(), async {
+        let mut observations = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            if matches!(&*engine.fetch.lock().await, super::FetchState::Running(worker) if worker.is_finished())
+            {
+                break;
+            }
+            observations.tick().await;
+        }
+    })
+    .await
+    .expect("the abandoned fetch finishes with a failure");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+
+    let second = engine
+        .initialize_with_fetch(
+            fixture_deadline(),
+            server.fetch(),
+            server.fetch(),
+            read_model,
+        )
+        .await?;
+    assert_eq!(second.as_slice(), b"abc");
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_vad_uses_the_same_verified_fetch() -> io::Result<()> {
     let (_root, cache) = verified_cache()?;
     fs::remove_file(cache.join(VAD.filename))?;

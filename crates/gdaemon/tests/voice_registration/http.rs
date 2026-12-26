@@ -378,6 +378,58 @@ async fn native_http_transcribes_with_the_context_engine() {
 }
 
 #[tokio::test]
+async fn expired_local_transcription_never_reaches_remote_fallback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct StalledStt(AtomicBool);
+
+    impl SttEngine for StalledStt {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn transcribe<'a>(
+            &'a self,
+            request: TranscribeRequest<'a>,
+        ) -> BoxFut<'a, Result<Transcription, SttError>> {
+            Box::pin(async move {
+                if request.audio == b"stalled local fetch" {
+                    tokio::time::pause();
+                    tokio::time::sleep_until(request.deadline.into()).await;
+                    tokio::time::resume();
+                    self.0.store(true, Ordering::Relaxed);
+                }
+                Err(SttError::Unavailable)
+            })
+        }
+    }
+
+    let (seen, mut calls) = unbounded_channel();
+    let remote = listen(audio_provider_router(seen, StatusCode::OK)).await;
+    let config = active_config(json!({
+        "voice.enabled": true,
+        "voice.stt_enabled": true,
+        "voice.transcription_timeout_seconds": 1.0,
+        "voice.openai_compatible_audio": [audio_binding("fixture", remote.address, true)],
+    }));
+    let engine = Arc::new(StalledStt::default());
+    let mut services = Extensions::new();
+    services.insert(engine.clone() as Arc<dyn SttEngine>);
+    let fixture = voice_http_fixture_with_services(None, config, services, |state| state).await;
+    let grant = status_grant(AiCapability::Daemon {});
+
+    let available = transcribe(&fixture, &grant, Some(b"early local fetch failure")).await;
+    assert_eq!(available.status(), StatusCode::OK);
+    assert_eq!(calls.try_recv().unwrap().1, "/v1/audio/transcriptions");
+
+    let expired = transcribe(&fixture, &grant, Some(b"stalled local fetch")).await;
+    assert!(engine.0.load(Ordering::Relaxed));
+    assert_eq!(expired.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(matches!(calls.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
 async fn selection_fallback_and_secret_fail_closed() {
     let (seen_first, mut first_calls) = unbounded_channel();
     let (seen_second, mut second_calls) = unbounded_channel();
