@@ -27,17 +27,28 @@ const CMD_EXE_METACHARACTERS: &str = "&|<>^%!\"";
 
 /// `_build_command` (`:562-783`) for the options the chat call site sets, minus the
 /// executable. `permission_prompt` is the SDK's `can_use_tool` presence, which
-/// selects `--permission-prompt-tool stdio` (`client.py`).
+/// selects `--permission-prompt-tool stdio` (`client.py`). `system_prompt_file` and
+/// `strict_mcp_config` have no SDK caller; unset, they leave the argv as the SDK's.
 pub(super) fn build_flags(
     options: &ClaudeLaunchOptions,
     permission_prompt: bool,
 ) -> Result<Vec<OsString>, ClientError> {
+    let (prompt_flag, prompt): (_, OsString) =
+        match (&options.system_prompt, &options.system_prompt_file) {
+            (Some(_), Some(_)) => {
+                return Err(ClientError::Launch(
+                    "Claude takes a system prompt or a system prompt file, never both".into(),
+                ));
+            }
+            (None, Some(file)) => ("--system-prompt-file", file.into()),
+            (prompt, None) => ("--system-prompt", prompt.clone().unwrap_or_default().into()),
+        };
     let mut argv: Vec<OsString> = vec![
         "--output-format".into(),
         "stream-json".into(),
         "--verbose".into(),
-        "--system-prompt".into(),
-        options.system_prompt.clone().unwrap_or_default().into(),
+        prompt_flag.into(),
+        prompt,
     ];
     if !options.allowed_tools.is_empty() {
         argv.extend([
@@ -74,6 +85,9 @@ pub(super) fn build_flags(
     }
     if let Some(config) = mcp_config(options.mcp_servers.as_ref())? {
         argv.extend(["--mcp-config".into(), config.into()]);
+    }
+    if options.strict_mcp_config {
+        argv.push("--strict-mcp-config".into());
     }
     if options.include_partial_messages {
         argv.push("--include-partial-messages".into());
