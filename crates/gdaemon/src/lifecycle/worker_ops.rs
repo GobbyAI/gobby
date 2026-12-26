@@ -68,7 +68,6 @@ pub(crate) enum ComposerOp {
     OpenWait,
     CloseWait,
     Block,
-    HandoffDelivery,
 }
 
 pub(crate) const HANDOFF_DELIVERY_OP: &str = "handoff_delivery";
@@ -81,7 +80,6 @@ impl ComposerOp {
             Self::OpenWait => "composer.open_wait",
             Self::CloseWait => "composer.close_wait",
             Self::Block => "composer.block",
-            Self::HandoffDelivery => HANDOFF_DELIVERY_OP,
         }
     }
 }
@@ -184,6 +182,17 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         deadline: Instant,
     ) -> Result<Value, OpError> {
         self.call(op.name(), params, deadline, Admission::Composer)
+            .await
+    }
+
+    /// Delivers a handoff using the composer exchange bound. Identical pending requests
+    /// are refused without writing a second frame.
+    pub(crate) async fn invoke_handoff_delivery(
+        &self,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        self.call(HANDOFF_DELIVERY_OP, params, deadline, Admission::Composer)
             .await
     }
 
