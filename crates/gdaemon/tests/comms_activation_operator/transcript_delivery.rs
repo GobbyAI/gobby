@@ -131,20 +131,7 @@ async fn a_rejected_managed_detach_preserves_the_target_and_transcript_queue() -
         before["telegram_agent_targets"][&conversation],
         json!(session)
     );
-    let expected = [(Uuid::new_v4(), "pending"), (Uuid::new_v4(), "failed")];
-    for (id, status) in expected {
-        let metadata = json!({"transcript_message_id": format!("retain-{status}")});
-        rig.pool
-            .get()
-            .await?
-            .execute(
-                "INSERT INTO comms_messages \
-                 (id, channel_id, direction, content, content_type, session_id, status, metadata_json) \
-                 VALUES ($1, $2, 'outbound', 'queued transcript', 'text', $3, $4, $5)",
-                &[&id, &channel.id, &session, &status, &metadata],
-            )
-            .await?;
-    }
+    let expected = seed_transcript_queue(&rig, channel.id, session).await?;
     fixture_schema_change(
         &rig,
         format!(
@@ -194,6 +181,93 @@ async fn a_rejected_managed_detach_preserves_the_target_and_transcript_queue() -
     assert!(telegram.calls("sendMessage").is_empty());
     rig.activation.runtime().stop().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn an_unknown_detach_commit_refuses_admission_and_keeps_the_queue() -> Result<()> {
+    let (rig, telegram, session) = rig_with_channel(true).await?;
+    let channel = store::channel_by_name(&rig.pool, "native-transcript")
+        .await?
+        .context("stored transcript channel")?;
+    let project = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
+    let operator = rig.activation.operator_io().context("native operator")?;
+    let tools = binding_registry(operator)?;
+    let conversation = format!("dm:{CHAT}");
+    let before = rig.config(&channel).await?;
+    let expected = seed_transcript_queue(&rig, channel.id, session).await?;
+    fixture_schema_change(
+        &rig,
+        "CREATE SEQUENCE transcript_detach_fault_fired;
+         CREATE FUNCTION transcript_detach_fault() RETURNS trigger LANGUAGE plpgsql
+         SECURITY DEFINER AS $$ BEGIN
+             PERFORM nextval('transcript_detach_fault_fired');
+             PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER transcript_detach_fault AFTER UPDATE ON comms_channels
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         EXECUTE FUNCTION transcript_detach_fault();"
+            .to_owned(),
+    )
+    .await?;
+
+    let result = tools
+        .call(
+            "gobby-communications",
+            "detach_conversation",
+            binding_context(&rig, project, session),
+            json!({"channel": channel.name, "conversation_id": conversation}),
+        )
+        .await?;
+    assert_eq!(result["success"], json!(false));
+    let fired: bool = rig
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT is_called FROM transcript_detach_fault_fired", &[])
+        .await?
+        .try_get(0)?;
+    assert!(fired, "the deferred fault fired at commit");
+    assert_eq!(rig.config(&channel).await?, before);
+    let listed = tools
+        .call(
+            "gobby-communications",
+            "list_conversation_attachments",
+            binding_context(&rig, project, session),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(listed["attachments"], json!([]));
+    for (id, status) in expected {
+        let queued = store::get_message(&rig.pool, id)
+            .await?
+            .context("rolled-back transcript row")?;
+        assert_eq!(queued.status, status, "queue shares the target transaction");
+    }
+    assert!(telegram.calls("sendMessage").is_empty());
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+async fn seed_transcript_queue(
+    rig: &Rig,
+    channel_id: Uuid,
+    session: Uuid,
+) -> Result<[(Uuid, &'static str); 2]> {
+    let rows = [(Uuid::new_v4(), "pending"), (Uuid::new_v4(), "failed")];
+    for (id, status) in rows {
+        let metadata = json!({"transcript_message_id": format!("queued-{status}")});
+        rig.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO comms_messages \
+                 (id, channel_id, direction, content, content_type, session_id, status, metadata_json) \
+                 VALUES ($1, $2, 'outbound', 'queued transcript', 'text', $3, $4, $5)",
+                &[&id, &channel_id, &session, &status, &metadata],
+            )
+            .await?;
+    }
+    Ok(rows)
 }
 
 fn block_order(index: u32) -> Map<String, serde_json::Value> {
