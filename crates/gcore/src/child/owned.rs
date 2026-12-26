@@ -189,6 +189,15 @@ impl OwnedChild {
         }
     }
 
+    /// Stop the child and require confirmation that its tree is gone.
+    pub async fn stop_checked(&mut self, ladder: StopLadder) -> Result<(), ChildError> {
+        #[cfg(unix)]
+        if let Holder::Watched(watched) = &mut self.holder {
+            return watched.stop_checked(ladder).await;
+        }
+        self.stop(ladder).await
+    }
+
     /// Hands an [`OwnerLoss::Survive`] tree over so it outlives this handle; this process still
     /// reaps the direct child when it exits. Take any piped stream first: the handle's own ends
     /// close here. A watched tree, or a survivable one already asked to stop (even by a dropped

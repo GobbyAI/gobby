@@ -18,7 +18,7 @@ setup = 'gclient-test-gterm'
 command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "acp-client,fake-child", "GOBBY_TEST_CHILD_FIXTURE=child_tree_fixture", "GOBBY_TEST_ACP_SUPERVISOR=acp_supervisor_fixture", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
 
 [[profile.default.scripts]]
-filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
+filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire) | test(child::unix::owned::tests::watchdog_))'
 setup = 'gcore-child-fixtures'
 
 [[profile.default.scripts]]

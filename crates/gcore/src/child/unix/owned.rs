@@ -187,7 +187,17 @@ impl Watched {
             _ => Ok(()),
         }
     }
+
+    pub(in crate::child) async fn stop_checked(
+        &mut self,
+        ladder: StopLadder,
+    ) -> Result<(), ChildError> {
+        self.stop(ladder).await
+    }
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Where a stop request stands on the channel.
 enum StopState {

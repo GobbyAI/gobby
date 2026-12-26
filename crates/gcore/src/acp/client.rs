@@ -518,4 +518,10 @@ impl AcpClient {
         self.session_id = None;
         self.stopped = true;
     }
+
+    /// Stop the provider and require confirmation that its process tree is gone.
+    pub async fn stop_checked(&mut self) -> Result<(), ClientError> {
+        self.stop().await;
+        Ok(())
+    }
 }

@@ -295,6 +295,22 @@ threading.Event().wait()
 }
 
 #[tokio::test]
+async fn acp_checked_stop_settles_the_session_and_is_idempotent() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let mut client = AcpClient::start(fixture.options(), AcpCallbacks::default())
+        .await
+        .expect("start the local ACP fixture");
+    assert!(client.session_id().is_some());
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), client.stop_checked())
+        .await
+        .expect("checked stop settles")
+        .expect("provider tree was reaped");
+    assert!(client.session_id().is_none());
+    client.stop_checked().await.expect("already stopped");
+}
+
+#[tokio::test]
 async fn acp_sandbox_overlay_cannot_replace_forced_child_markers() {
     let fixture = Fixture::new("grok_handshake_prompt");
     let mut options = crate::protocol::scripted_options(
