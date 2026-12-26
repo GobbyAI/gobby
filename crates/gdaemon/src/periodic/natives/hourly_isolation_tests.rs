@@ -922,7 +922,7 @@ async fn expiry_continues_after_one_candidate_statement_is_cancelled() -> Result
                 ensure!(cancelled, "cancel the fixture's candidate recheck");
                 return Ok::<_, anyhow::Error>(());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     });
     let expiry = fixture.run(EXPIRED_WORKTREES);
