@@ -478,6 +478,36 @@ fn spawned_project_switch_preserves_tool_refusal_during_outage() -> TestResult {
 }
 
 #[test]
+fn spawned_claude_refuses_tool_when_daemon_rejects_run_credential() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let gobby_home = tempfile::tempdir()?;
+    let (daemon_url, daemon) = start_daemon(http_json_status(401, "Unauthorized", "{}"))?;
+
+    let output = run_ghook_with_dirs(
+        home.path(),
+        gobby_home.path(),
+        Some("claude"),
+        Some("PreToolUse"),
+        &daemon_url,
+        VALID_STDIN,
+        &[
+            ("GOBBY_IS_SPAWNED_AGENT", "1"),
+            ("GOBBY_AGENT_RUN_ID", "3fbc517c-9e1c-4ea3-9a2f-f21b2035c764"),
+            ("GOBBY_AGENT_API_TOKEN", "fixture-wrong-run-capability"),
+        ],
+    )?;
+    let request = join_daemon(daemon)?;
+    assert!(request.lines().any(|line| {
+        line.eq_ignore_ascii_case("Authorization: Bearer fixture-wrong-run-capability")
+    }));
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(inbox_envelopes(gobby_home.path())?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn spawned_project_switch_is_ignored_for_agy_workspace_paths() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;

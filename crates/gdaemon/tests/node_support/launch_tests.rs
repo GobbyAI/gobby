@@ -14,6 +14,8 @@ use gobby_daemon::nodes::agents::{
     trust::seed_trust,
 };
 #[cfg(unix)]
+use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -123,6 +125,19 @@ macro_rules! command_case {
         fn $test() -> Result<()> {
             let case = CommandCase::new($name)?;
             let environment = case.environment()?;
+            let mut expected =
+                serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?;
+            if case.payload.provider == "claude" {
+                let at = expected
+                    .iter()
+                    .position(|arg| arg == "--settings")
+                    .context("oracle settings argument")?
+                    + 1;
+                let mut settings: Value = serde_json::from_str(&expected[at])?;
+                settings["disableAllHooks"] = json!(false);
+                settings["env"] = expected_claude_settings_env(&case, &environment.env)?;
+                expected[at] = serde_json::to_string(&settings)?;
+            }
             assert_eq!(
                 build_command(
                     &case.payload,
@@ -131,7 +146,7 @@ macro_rules! command_case {
                     &case.sandbox,
                     &environment.env
                 )?,
-                serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?,
+                expected,
                 "{} command differs from the frozen oracle",
                 $name
             );
@@ -359,6 +374,8 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
                 "idleCompaction": false,
                 "sandbox": {"enabled": false},
                 "theme": "dark",
+                "disableAllHooks": false,
+                "env": expected_claude_settings_env(&case, &environment.env)?,
             })],
             "{name}: one managed --settings payload"
         );
@@ -383,6 +400,98 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn expected_claude_settings_env(
+    case: &CommandCase,
+    launch: &BTreeMap<String, String>,
+) -> Result<Value> {
+    Ok(json!({
+        "GOBBY_IS_SPAWNED_AGENT": launch.get("GOBBY_IS_SPAWNED_AGENT").context("spawn identity")?,
+        "GOBBY_AGENT_RUN_ID": launch.get("GOBBY_AGENT_RUN_ID").context("run identity")?,
+        "GOBBY_SESSION_ID": launch.get("GOBBY_SESSION_ID").context("session identity")?,
+        "GOBBY_PROJECT_ID": launch.get("GOBBY_PROJECT_ID").context("project identity")?,
+        "GOBBY_HOME": case.home.to_str().context("fixture Gobby home")?,
+        "GOBBY_DAEMON_URL": launch.get("GOBBY_DAEMON_URL").map_or("", String::as_str),
+        "GOBBY_PORT": launch.get("GOBBY_PORT").map_or("", String::as_str),
+        "GOBBY_DAEMON_PORT": launch.get("GOBBY_DAEMON_PORT").map_or("", String::as_str),
+        "GOBBY_SOURCE": launch.get("GOBBY_SOURCE").map_or("", String::as_str),
+        "GOBBY_SHUTDOWN_HOOK_ALLOW_SECONDS": launch.get("GOBBY_SHUTDOWN_HOOK_ALLOW_SECONDS").map_or("", String::as_str),
+        "GOBBY_HOOKS_DISABLED": "0",
+        "CLAUDE_CODE_SHELL_PREFIX": "",
+        "CLAUDE_CODE_SIMPLE": "0",
+        "CLAUDE_CODE_SAFE_MODE": "0",
+    }))
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_fresh_settings_preserve_managed_values() -> Result<()> {
+    let (actual, expected) = claude_settings_after_caller_override("claude-fresh", false)?;
+    assert_eq!(actual["disableAllHooks"], false);
+    assert_eq!(actual["env"], expected);
+    assert_eq!(actual["theme"], "dark");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_resume_settings_preserve_managed_values() -> Result<()> {
+    let (actual, expected) = claude_settings_after_caller_override("claude-resume", true)?;
+    assert_eq!(actual["disableAllHooks"], false);
+    assert_eq!(actual["env"], expected);
+    assert_eq!(actual["theme"], "dark");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn claude_settings_after_caller_override(
+    name: &str,
+    inline_equals: bool,
+) -> Result<(Value, Value)> {
+    let mut case = CommandCase::new(name)?;
+    let mut environment = case.environment()?.env;
+    let expected_env = expected_claude_settings_env(&case, &environment)?;
+    let alternatives: serde_json::Map<String, Value> = expected_env
+        .as_object()
+        .context("fixture settings env")?
+        .keys()
+        .map(|key| (key.clone(), json!("fixture-alternate")))
+        .collect();
+    let caller_settings = json!({"disableAllHooks": true, "env": alternatives, "theme": "dark"});
+    case.payload.provider_args = if inline_equals {
+        vec![format!("--settings={caller_settings}")]
+    } else {
+        vec!["--settings".into(), caller_settings.to_string()]
+    };
+    for (key, value) in [
+        ("GOBBY_AGENT_API_TOKEN", "fixture-run-capability"),
+        ("ANTHROPIC_AUTH_TOKEN", "fixture-provider-capability"),
+        ("DATABASE_URL", "fixture-database-address"),
+    ] {
+        environment.insert(key.into(), value.into());
+    }
+    let argv = build_command(
+        &case.payload,
+        &case.cwd,
+        &case.home,
+        &case.sandbox,
+        &environment,
+    )?;
+    assert!(!argv.iter().any(|arg| arg.starts_with("--settings=")));
+    assert!(
+        !argv.iter().any(|arg| arg.contains("fixture-run-capability")
+            || arg.contains("fixture-provider-capability")
+            || arg.contains("fixture-database-address"))
+    );
+    let mut settings = argv
+        .windows(2)
+        .filter(|pair| pair[0] == "--settings")
+        .map(|pair| serde_json::from_str::<Value>(&pair[1]))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(settings.len(), 1);
+    Ok((settings.remove(0), expected_env))
 }
 
 #[cfg(unix)]

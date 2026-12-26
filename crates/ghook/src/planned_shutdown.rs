@@ -301,6 +301,7 @@ mod tests {
     #[test]
     fn env_freshness_override_uses_positive_parseable_values() {
         assert_eq!(allow_seconds_from_env(None), DEFAULT_ALLOW_SECONDS);
+        assert_eq!(allow_seconds_from_env(Some("")), DEFAULT_ALLOW_SECONDS);
         assert_eq!(allow_seconds_from_env(Some("2.5")), 2.5);
         assert_eq!(allow_seconds_from_env(Some("0")), DEFAULT_ALLOW_SECONDS);
         assert_eq!(allow_seconds_from_env(Some("-1")), DEFAULT_ALLOW_SECONDS);
