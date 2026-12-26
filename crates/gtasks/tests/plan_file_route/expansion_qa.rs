@@ -87,13 +87,17 @@ impl Case {
     }
 
     async fn call(&self, extra: Value) -> Result<Value> {
+        self.call_as(session_context(CALLER, self.project), extra)
+            .await
+    }
+
+    async fn call_as(&self, context: ToolContext, extra: Value) -> Result<Value> {
         let mut arguments = json!({"run_id": self.run});
         let extra = extra.as_object().context("arguments")?.clone();
         arguments
             .as_object_mut()
             .context("arguments")?
             .extend(extra);
-        let context = session_context(CALLER, self.project);
         Ok(self.registry.call(OPS, TOOL, context, arguments).await?)
     }
 
@@ -121,8 +125,13 @@ impl Case {
 
     /// Refuses the call and leaves the rows and the checkout as they were.
     async fn refuses(&self, extra: Value, message: &str) -> Result<()> {
+        self.refuses_as(session_context(CALLER, self.project), extra, message)
+            .await
+    }
+
+    async fn refuses_as(&self, context: ToolContext, extra: Value, message: &str) -> Result<()> {
         let before = self.stored().await?;
-        let answer = self.call(extra).await?;
+        let answer = self.call_as(context, extra).await?;
         assert_eq!(answer["ok"], false, "{answer}");
         let error = answer["error"].as_str().context("error text")?;
         assert!(error.contains(message), "{error}");
@@ -369,6 +378,59 @@ fn a_plan_or_project_outside_the_run_is_refused() -> Result<()> {
             "does not belong to project",
         )
         .await
+    })
+}
+
+/// Native only: a call that proves no project writes nothing.
+#[test]
+fn a_caller_without_a_verified_project_is_refused() -> Result<()> {
+    database(async |client, pool| {
+        let case = Case::new(client, pool, OK).await?;
+        let unverified = ToolContext {
+            caller: None,
+            ..session_context(CALLER, case.project)
+        };
+        for context in [unverified, operator_context(None)] {
+            case.refuses_as(context, json!({}), "no verified caller project")
+                .await?;
+        }
+        Ok(())
+    })
+}
+
+/// The project the caller's token names decides, whatever project the call is dispatched for.
+#[test]
+fn a_caller_bound_to_another_project_is_refused() -> Result<()> {
+    database(async |client, pool| {
+        let case = Case::new(client, pool, OK).await?;
+        let foreign = ToolContext {
+            project_id: Some(case.project.to_owned()),
+            ..session_context(CALLER, FOREIGN_PROJECT)
+        };
+        case.refuses_as(foreign, json!({}), "does not belong to project")
+            .await
+    })
+}
+
+#[test]
+fn a_daemon_owned_call_works_in_the_project_of_the_run() -> Result<()> {
+    database(async |client, pool| {
+        let case = Case::new(client, pool, OK).await?;
+        let daemon = ToolContext {
+            machine_id: Some(MACHINE.to_owned()),
+            caller: Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::unbound(),
+            }),
+            ..Default::default()
+        };
+        let answer = case.call_as(daemon, json!({})).await?;
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(
+            answer["qa_result"]["scope"]["project_id"],
+            json!(case.project)
+        );
+        assert!(case.manifest(&case.root).exists());
+        Ok(())
     })
 }
 
