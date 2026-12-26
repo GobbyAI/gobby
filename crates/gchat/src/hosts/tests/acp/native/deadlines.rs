@@ -3,6 +3,7 @@ use tokio::time::timeout;
 use super::recovery::wait_for_record;
 use super::*;
 use crate::hosts::StopOutcome;
+use crate::ws_turn::TurnHost;
 
 #[tokio::test]
 async fn configured_attach_deadline_retires_the_peer_before_retry() {
@@ -39,10 +40,10 @@ async fn configured_attach_deadline_retires_the_peer_before_retry() {
             assert!(rig.hosts.prepare(&request).await.is_err());
             assert_eq!(launches(), 1);
         } else {
-            assert_eq!(
+            assert!(matches!(
                 host.stop(&target()).await.unwrap(),
                 StopOutcome::AlreadyGone
-            );
+            ));
         }
         rig.hosts.prepare(&request).await.unwrap();
         host.stop(&target()).await.unwrap();

@@ -448,6 +448,7 @@ for _ in sys.stdin:
 "#,
     );
     options.request_timeout = std::time::Duration::from_millis(750);
+    options.auto_session = false;
     options
 }
 
