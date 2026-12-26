@@ -961,7 +961,11 @@ impl std::io::Write for Logs {
 fn an_archived_hook_logs_its_event_type_and_age_once() {
     const TEXT: &str = "queued hook archived as superseded";
     let Some(hub) = hub() else { return };
-    let runtime = runtime();
+    // The drain spawns its pass, and only the test thread's log is collected.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
     let logs = Logs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -991,6 +995,7 @@ fn an_archived_hook_logs_its_event_type_and_age_once() {
                 Dispatches::default(),
                 no_acks(),
             );
+            assert_eq!(inbox.quarantined(), vec!["superseded_hook"], "{hook_type}");
             let text = String::from_utf8(std::mem::take(&mut *logs.0.lock().unwrap())).unwrap();
             let lines: Vec<_> = text.lines().filter(|line| line.contains(TEXT)).collect();
             assert_eq!(lines.len(), expected, "{hook_type}: {text}");
@@ -1011,7 +1016,6 @@ fn an_archived_hook_logs_its_event_type_and_age_once() {
                 assert!(!line.contains(private), "{private} in {line}");
             }
         }
-        assert_eq!(inbox.quarantined(), vec!["superseded_hook"]);
     }
 }
 
