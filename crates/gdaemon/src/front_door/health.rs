@@ -16,6 +16,9 @@ use serde_json::json;
 use super::FrontDoorState;
 use super::proxy;
 
+#[cfg(all(test, any(unix, windows)))]
+mod port_tests;
+
 /// Response header naming the gdaemon handler that answered a native route.
 pub const SERVED_BY_HEADER: &str = "x-gobby-served-by";
 
@@ -125,8 +128,7 @@ pub(crate) fn json_response(
     response
 }
 
-/// `/api/health`: the first native family. While Python is down it answers with the
-/// typed 503; once Python listens, Python's own health body passes through untouched.
+/// `/api/health` uses the proxy by default. Native mode answers from local observations.
 pub struct HealthFamily;
 
 impl RouteFamily<FrontDoorState> for HealthFamily {
@@ -165,11 +167,93 @@ impl BrowserScope for HealthScope {
 }
 
 async fn native_health(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
-    let mut response = proxy::forward(&state, request).await;
+    let mut response = if request.method() == Method::GET
+        && let Some(response) = native_body(&state)
+    {
+        response
+    } else {
+        proxy::forward(&state, request).await
+    };
     response
         .headers_mut()
         .insert(SERVED_BY_HEADER, HeaderValue::from_static("gdaemon"));
     response
+}
+
+/// The public terminal host fields Python's health route exposes.
+#[derive(serde::Serialize)]
+pub struct GtermHostHealth {
+    pub enabled: bool,
+    pub running: bool,
+    pub adopted: bool,
+    pub host_epoch: Option<String>,
+    pub protocol_version: Option<u32>,
+    pub frame_protocol_version: Option<u32>,
+    pub capabilities: Vec<String>,
+    pub restart_count: u64,
+    pub backoff_seconds: f64,
+    pub live_terminals: usize,
+    pub orphaned_terminals: usize,
+    pub last_error: Option<String>,
+    pub host_mismatch: Option<String>,
+    pub failure_reason: Option<String>,
+}
+
+/// An optional in-process snapshot provider. A missing provider omits `gterm_host`.
+pub struct GtermHealthPort(pub Box<dyn Fn() -> Option<GtermHostHealth> + Send + Sync>);
+
+#[cfg(any(unix, windows))]
+fn native_body(state: &FrontDoorState) -> Option<Response<Body>> {
+    use gobby_core::{bootstrap::RunMode, family::BackendStatus};
+
+    // A detached front door has no daemon facts to compose. Keep its proxy behavior.
+    let runtime = state.runtime.as_ref()?;
+    let has_worker = state.client.forwards();
+    let backend_unavailable = match *runtime.backend.borrow() {
+        BackendStatus::Starting { .. } => false,
+        BackendStatus::Refused { .. } => true,
+        _ => has_worker,
+    };
+    if backend_unavailable || runtime.standby() {
+        return Some(state.backend_unavailable());
+    }
+
+    let mode = match runtime.mode {
+        RunMode::Standalone => "standalone",
+        RunMode::Hub => "hub",
+        RunMode::Node => "node",
+    };
+    let startup = state
+        .context
+        .extension::<crate::startup::progress::StartupProgress>()
+        .map(|progress| progress.health_snapshot())
+        .unwrap_or_default();
+    let services = state.context.degraded().names();
+    let hook = gobby_obs::hook_runtime::read(state.context.home());
+    let status = if hook.is_degraded() || !services.is_empty() {
+        "degraded"
+    } else {
+        "ok"
+    };
+    let mut payload = json!({
+        "status": status,
+        "mode": mode,
+        "degraded_services": services,
+        "hook_runtime": hook.to_json(),
+        "install_dir": startup.install_dir,
+        "restart_recovery_pending": !(startup.recovery_ready || (!has_worker && startup.done)),
+    });
+    if let Some(terminal) = state.context.extension::<GtermHealthPort>()
+        && let Some(snapshot) = (terminal.0)()
+    {
+        payload["gterm_host"] = json!(snapshot);
+    }
+    Some(json_response(StatusCode::OK, payload, false))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn native_body(_: &FrontDoorState) -> Option<Response<Body>> {
+    None
 }
 
 /// Adds native diagnostics to the public health response after any Compare diff.
