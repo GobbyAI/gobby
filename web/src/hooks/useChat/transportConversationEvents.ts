@@ -336,7 +336,7 @@ export function handleSessionContinued(
     ]);
   }
   if (import.meta.env.DEV) {
-    console.debug("Session continued:", data);
+    console.debug("Session continued:");
   }
 }
 

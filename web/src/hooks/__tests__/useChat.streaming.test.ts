@@ -76,6 +76,9 @@ describe("useChat streaming and event handling", () => {
     "Prompt blocked by workflow",
     "Failed to start chat session. Please try again.",
   ])("ends only the matching request with the chat error %s", async (error) => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const trace = vi.spyOn(console, "trace").mockImplementation(() => {});
+    const consoleSpies = [...Object.values(context.consoleSpy), info, trace];
     await loadModule();
     const { result } = renderHook(() => useChat());
     const ws = mockWs.instances[0];
@@ -120,8 +123,10 @@ describe("useChat streaming and event handling", () => {
       result.current.messages.find(({ id }) => id === message_id)?.content,
     ).toBe("Partial reply");
     expect(
-      context.consoleSpy.error.mock.calls.some((args: unknown[]) =>
-        JSON.stringify(args).includes(errorDetail),
+      consoleSpies.some((spy) =>
+        spy.mock.calls.some((args: unknown[]) =>
+          JSON.stringify(args).includes(errorDetail),
+        ),
       ),
     ).toBe(false);
   });

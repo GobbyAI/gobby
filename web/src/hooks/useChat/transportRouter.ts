@@ -113,7 +113,7 @@ export function routeTransportMessage(
   }
   const data = parsed as Record<string, unknown> & { type: string };
   if (import.meta.env.DEV) {
-    console.debug("WebSocket message:", data.type, data);
+    console.debug("WebSocket message:", data.type);
   }
 
   switch (data.type) {
