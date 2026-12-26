@@ -69,16 +69,20 @@ impl Translator {
         match block["type"].as_str()? {
             "thinking" => Some(TurnEvent::Thinking(string(&block["thinking"]))),
             "text" => {
-                self.spoke = true;
                 let mut text = string(&block["text"]);
-                // The shared output separates text from a tool result. A denied tool
-                // can have none, so only that gap is filled here.
-                if self.tool_used && !self.tool_answered {
+                if self.tool_used || self.tool_answered {
                     text = text.trim_start_matches('\n').to_owned();
-                    if !text.is_empty() {
+                    if text.is_empty() {
+                        // The paragraph starts with the first text that shows something.
+                        return None;
+                    }
+                    // The shared output separates text from a tool result. A denied tool
+                    // can have none, so only that gap is filled here.
+                    if !self.tool_answered {
                         text.insert_str(0, "\n\n");
                     }
                 }
+                self.spoke = true;
                 self.tool_used = false;
                 self.tool_answered = false;
                 Some(TurnEvent::Text(TurnChunk {
@@ -342,10 +346,10 @@ mod tests {
             texts(&[text("a"), tool("t1"), text("\nb"), text("c")]),
             [json!("a"), json!("\n\nb"), json!("c")]
         );
-        // Text that is only newlines stays empty and uses the paragraph up.
+        // Text that is only newlines shows nothing and leaves the paragraph to the next text.
         assert_eq!(
             texts(&[tool("t1"), text("\n\n"), text("b")]),
-            [json!(""), json!("b")]
+            [json!("\n\nb")]
         );
     }
 
@@ -354,6 +358,10 @@ mod tests {
         let result =
             || tool_result(json!({"type": "tool_result", "tool_use_id": "t1", "content": "done"}));
         assert_eq!(texts(&[tool("t1"), result(), text("b")]), [json!("b")]);
+        assert_eq!(
+            texts(&[tool("t1"), result(), text("\n"), text("\nb")]),
+            [json!("b")]
+        );
         // A denied second tool must not add the same paragraph twice.
         assert_eq!(
             texts(&[tool("t1"), result(), tool("t2"), text("b")]),
