@@ -5,7 +5,7 @@ use super::{Caller, not_ported};
 #[derive(Debug, clap::Args)]
 pub struct Options {
     #[command(subcommand)]
-    operation: Operation,
+    operation: Option<Operation>,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -35,6 +35,7 @@ struct AdminConnection {
 enum Failure {
     Refused,
     NotPorted,
+    HubUnavailable,
 }
 
 #[cfg(test)]
@@ -43,8 +44,18 @@ impl Failure {
         match self {
             Self::Refused => "spawned_agent_refused",
             Self::NotPorted => "not_ported",
+            Self::HubUnavailable => "postgres_unavailable",
         }
     }
+}
+
+#[cfg(test)]
+fn write_outcome(
+    _outcome: Result<serde_json::Value, Failure>,
+    _stdout: &mut impl std::io::Write,
+    _stderr: &mut impl std::io::Write,
+) -> i32 {
+    1
 }
 
 #[cfg(test)]
@@ -70,20 +81,52 @@ mod tests {
     use gobby_test_support::database::start_run_database;
     use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
-    use super::{AdminConnection, Operation, Options, dispatch};
+    use super::{AdminConnection, Failure, Operation, Options, dispatch, write_outcome};
 
     #[test]
     fn an_unmarked_caller_without_a_credential_cannot_open_the_hub() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let result = dispatch(
             Options {
-                operation: Operation::ScopedRoles,
+                operation: Some(Operation::ScopedRoles),
             },
             || gobby_core::activation::refusal_for_test("postgres-admin", home.path()),
             || panic!("a caller without an operator credential reached hub setup"),
         );
         let failure = result.expect_err("an unmarked caller without a credential must be refused");
         assert_eq!(failure.class(), "spawned_agent_refused");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_hub_connection_has_fixed_diagnostics() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        prepare_operator(home.path());
+        let result = dispatch(
+            Options {
+                operation: Some(Operation::ScopedRoles),
+            },
+            || gobby_core::activation::refusal_for_test("postgres-admin", home.path()),
+            || {
+                connect_readwrite_without_grant(
+                    "host=127.0.0.1 port=0 user=fixture-user connect_timeout=1",
+                )
+                .map_err(|_| Failure::HubUnavailable)?;
+                panic!("an invalid fixture hub endpoint accepted a connection");
+            },
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = write_outcome(result, &mut stdout, &mut stderr);
+        assert_ne!(exit, 0);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stdout).ok(),
+            Some(serde_json::json!({"error": "postgres_unavailable"}))
+        );
+        assert_eq!(
+            stderr,
+            b"PostgreSQL administration could not connect to the hub\n"
+        );
         Ok(())
     }
 
@@ -160,7 +203,9 @@ mod tests {
 
         use gobby_core::postgres_pool::{Pool, PoolSettings};
         use gobby_core::schema::{SchemaRunner, schema_identity};
-        use gobby_runtime::managed::{IssueRequest, ManagedCredentials, OwnerKind};
+        use gobby_runtime::managed::{
+            CredentialError, IssueRequest, ManagedCredentials, OwnerKind,
+        };
         use gobby_test_support::database::start_migrated_run_database;
         use uuid::Uuid;
 
@@ -234,16 +279,14 @@ mod tests {
             .enable_all()
             .build()?;
         let issue = |index: usize| {
-            runtime
-                .block_on(manager.issue(IssueRequest {
-                    managed_execution_id: runs[index],
-                    owner_kind: OwnerKind::AgentRun,
-                    session_id: sessions[index],
-                    agent_run_id: Some(runs[index]),
-                    expires_at: SystemTime::now() + Duration::from_secs(60),
-                    requested_project_path: None,
-                }))
-                .map_err(|_| io::Error::other("could not issue the isolated role fixture"))
+            runtime.block_on(manager.issue(IssueRequest {
+                managed_execution_id: runs[index],
+                owner_kind: OwnerKind::AgentRun,
+                session_id: sessions[index],
+                agent_run_id: Some(runs[index]),
+                expires_at: SystemTime::now() + Duration::from_secs(60),
+                requested_project_path: None,
+            }))
         };
         let mut issued = Vec::new();
         let observation = (|| -> anyhow::Result<_> {
@@ -251,6 +294,8 @@ mod tests {
             issued.push(runs[0]);
             let sibling = issue(1)?;
             issued.push(runs[1]);
+            let role_names = [named.role_name, sibling.role_name];
+            let listed = run_as_operator(home.path(), database.url(), Operation::ScopedRoles);
 
             let result = run_as_operator(
                 home.path(),
@@ -268,7 +313,24 @@ mod tests {
                     .map_err(|_| io::Error::other("could not read the fixture binding generation"))
             };
             let generations = (live(runs[0])?, live(runs[1])?);
-            Ok((result, named_retired, sibling_kept, generations))
+            let blocked = matches!(issue(0), Err(CredentialError::Authorization));
+            let released = run_as_operator(
+                home.path(),
+                database.url(),
+                Operation::ForceRevokeRun {
+                    execution_id: runs[0],
+                    release: true,
+                },
+            );
+            let reissued = issue(0).is_ok();
+            // The execution is already tracked for cleanup, including a reissued generation.
+            Ok((
+                listed,
+                result,
+                (named_retired, sibling_kept, generations),
+                (blocked, released, reissued),
+                role_names,
+            ))
         })();
         let cleanup_failures = issued
             .into_iter()
@@ -291,12 +353,54 @@ mod tests {
         }
         teardown?;
 
-        let (result, named_retired, sibling_kept, generations) = observation?;
+        let (listed, result, (named_retired, sibling_kept, generations), release, role_names) =
+            observation?;
         let output =
             result.map_err(|_| io::Error::other("force-revoke did not return a status"))?;
         assert_eq!(output["revoked_count"], 1);
         assert!(named_retired && sibling_kept);
         assert_eq!(generations, (None, Some(1)));
+        let (blocked, released, reissued) = release;
+        assert!(blocked, "operator revocation must block role issuance");
+        let released = released.map_err(|_| io::Error::other("release returned no status"))?;
+        assert_eq!(released["released"], true);
+        assert!(
+            reissued,
+            "release must allow the named execution to re-handshake"
+        );
+        let listed = listed.map_err(|_| io::Error::other("scoped roles returned no status"))?;
+        let rows = listed.as_array().expect("scoped role metadata list");
+        assert_eq!(rows.len(), 2);
+        for ((execution, session), role_name) in runs.iter().zip(sessions).zip(role_names) {
+            let execution = execution.to_string();
+            let row = rows
+                .iter()
+                .find(|row| row["managed_execution_id"] == execution)
+                .expect("missing scoped execution");
+            let keys = [
+                "active_sessions",
+                "agent_run_id",
+                "expires_at",
+                "login_capable",
+                "managed_execution_id",
+                "owner_kind",
+                "project_id",
+                "role_name",
+                "session_id",
+            ];
+            assert_eq!(
+                row.as_object().expect("role metadata object").len(),
+                keys.len()
+            );
+            assert!(keys.into_iter().all(|key| row.get(key).is_some()));
+            assert_eq!(row["agent_run_id"], execution);
+            assert_eq!(row["session_id"], session.to_string());
+            assert_eq!(row["project_id"], project.to_string());
+            assert!(row["role_name"] == role_name, "wrong scoped role name");
+            assert_eq!(row["login_capable"], true);
+            assert_eq!(row["active_sessions"], 0);
+            assert!(row["expires_at"].as_str().is_some());
+        }
         Ok(())
     }
 
@@ -305,12 +409,11 @@ mod tests {
         url: &str,
         operation: Operation,
     ) -> Result<serde_json::Value, super::Failure> {
-        let bootstrap = home.join(".gobby");
-        std::fs::create_dir(&bootstrap).expect("create the fixture account directory");
-        std::fs::write(bootstrap.join("bootstrap.yaml"), "mode: standalone\n")
-            .expect("write the fixture operator credential");
+        prepare_operator(home);
         dispatch(
-            Options { operation },
+            Options {
+                operation: Some(operation),
+            },
             || gobby_core::activation::refusal_for_test("postgres-admin", home),
             || {
                 Ok(AdminConnection {
@@ -319,5 +422,12 @@ mod tests {
                 })
             },
         )
+    }
+
+    fn prepare_operator(home: &Path) {
+        let bootstrap = home.join(".gobby");
+        std::fs::create_dir_all(&bootstrap).expect("create the fixture account directory");
+        std::fs::write(bootstrap.join("bootstrap.yaml"), "mode: standalone\n")
+            .expect("write the fixture operator credential");
     }
 }

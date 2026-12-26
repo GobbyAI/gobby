@@ -89,6 +89,20 @@ fn schema_refuses_before_dispatch() -> anyhow::Result<()> {
 }
 
 #[test]
+fn marked_seat_cannot_dispatch_schema_apply() {
+    let arguments = ["apply".to_owned()];
+    let output = schema::run_with(
+        &arguments,
+        || gobby_core::activation::refusal("schema apply", true),
+        |_| panic!("a marked seat reached schema dispatch"),
+    );
+    assert_ne!(output.exit, 0);
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.contains("spawned_agent_refused"));
+    assert!(output.stderr.contains("spawned agents may not"));
+}
+
+#[test]
 fn force_revoke_honors_confirmation_and_release() {
     let execution = "00000000-0000-4000-8000-0000000000a1";
     let mut args = vec!["force-revoke-run".to_owned(), execution.to_owned()];
@@ -107,7 +121,23 @@ fn force_revoke_honors_confirmation_and_release() {
     assert_eq!(aborted.exit, 0);
     assert_eq!(aborted.stdout, "Aborted.\n");
 
-    args.extend(["--release".to_owned(), "--yes".to_owned()]);
+    args.push("--release".to_owned());
+    let aborted_release = super::run_with(
+        &args,
+        || None,
+        |prompt| {
+            assert_eq!(
+                prompt,
+                format!("Release operator revocation for managed execution {execution}?")
+            );
+            Ok(false)
+        },
+        |_| panic!("an unconfirmed release reached dispatch"),
+    );
+    assert_eq!(aborted_release.exit, 0);
+    assert_eq!(aborted_release.stdout, "Aborted.\n");
+
+    args.push("--yes".to_owned());
     let released = super::run_with(
         &args,
         || None,
@@ -127,6 +157,55 @@ fn force_revoke_honors_confirmation_and_release() {
     assert_eq!(
         released.stdout,
         "Released operator revocation; the run may re-handshake.\n"
+    );
+}
+
+#[test]
+fn pending_revocation_is_a_fixed_failure() {
+    let args = [
+        "force-revoke-run".to_owned(),
+        "00000000-0000-4000-8000-0000000000a1".to_owned(),
+        "--yes".to_owned(),
+    ];
+    let output = super::run_with(
+        &args,
+        || None,
+        |_| panic!("--yes should suppress the prompt"),
+        |_| {
+            Ok(OperatorOutput {
+                stdout: r#"{"completed":false,"revoked_count":0}"#.into(),
+                ..OperatorOutput::default()
+            })
+        },
+    );
+    assert_ne!(output.exit, 0);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        "Error: Scoped-role revocation is pending retry; no credential material was displayed\n"
+    );
+}
+
+#[test]
+fn hub_failure_does_not_forward_child_diagnostics() {
+    let args = ["scoped-roles".to_owned()];
+    let output = super::run_with(
+        &args,
+        || None,
+        |_| panic!("listing requires no confirmation"),
+        |_| {
+            Ok(OperatorOutput {
+                exit: 1,
+                stdout: r#"{"error":"postgres_unavailable"}"#.into(),
+                stderr: "fixture-driver: fixture-user at fixture-host.invalid".into(),
+            })
+        },
+    );
+    assert_ne!(output.exit, 0);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        "Error: PostgreSQL administration could not connect to the hub\n"
     );
 }
 
