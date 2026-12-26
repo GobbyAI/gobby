@@ -1400,15 +1400,16 @@ async fn launch_rollback_keeps_a_tree_another_remover_holds() -> Result<()> {
     drop(held);
     // A child another test forks shares the lock's descriptor until it execs, so the release
     // can trail the drop; a busy retry keeps the record, as the next pass would.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        workspace::retry_removals(&fixture.launch.agents).await?;
-        if !tree.exists() || tokio::time::Instant::now() >= deadline {
-            break;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut retries = tokio::time::interval(Duration::from_millis(20));
+        while tree.exists() {
+            retries.tick().await;
+            workspace::retry_removals(&fixture.launch.agents).await?;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!tree.exists(), "the retry removes the rolled-back tree");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("the retry removes the rolled-back tree")??;
     assert!(
         !persisted_state(&fixture.launch.agents.home)?
             .removals
