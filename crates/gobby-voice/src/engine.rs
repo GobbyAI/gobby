@@ -11,6 +11,8 @@ use crate::stt::artifact::PinnedArtifact;
 
 mod local;
 mod model_pins;
+#[cfg(all(test, unix))]
+mod model_tests;
 mod runtime;
 
 pub use runtime::SpeechRuntime;
@@ -69,7 +71,9 @@ pub struct LocalSpeechPaths {
     /// Directory of model files used by the executable.
     pub model_dir: PathBuf,
     watchdog: Option<PathBuf>,
-    pins: &'static [PinnedArtifact],
+    pins: &'static [(PinnedArtifact, u64)],
+    #[cfg(all(test, unix))]
+    test_download: Option<model_tests::DownloadSource>,
 }
 
 impl LocalSpeechPaths {
@@ -78,12 +82,18 @@ impl LocalSpeechPaths {
         Self::from_pins(executable, model_dir, model_pins::MODEL_PINS)
     }
 
-    fn from_pins(executable: PathBuf, model_dir: PathBuf, pins: &'static [PinnedArtifact]) -> Self {
+    fn from_pins(
+        executable: PathBuf,
+        model_dir: PathBuf,
+        pins: &'static [(PinnedArtifact, u64)],
+    ) -> Self {
         Self {
             executable,
             model_dir,
             watchdog: None,
             pins,
+            #[cfg(all(test, unix))]
+            test_download: None,
         }
     }
 
@@ -131,7 +141,7 @@ impl LocalSpeechPaths {
             && self
                 .pins
                 .first()
-                .is_some_and(|pin| self.model_dir.join(pin.filename).is_file())
+                .is_some_and(|(pin, _)| self.model_dir.join(pin.filename).is_file())
     }
 }
 

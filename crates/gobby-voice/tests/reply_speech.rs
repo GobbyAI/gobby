@@ -19,7 +19,8 @@ use gobby_voice::engine::{LocalSpeechPaths, SpeechEngine};
 use gobby_voice::local_engine::{EngineLimits, LocalEngine};
 use gobby_voice::reply_speech::{EngineSpeech, ReplyAudio, SpeechOutcome, SpeechVoice};
 use gobby_voice_wire::{
-    Command, Event, FailureClass, PROTOCOL_VERSION, read_command, write_command, write_event,
+    Command, Event, FailureClass, MAX_FRAME_BYTES, PROTOCOL_VERSION, read_command, write_command,
+    write_event,
 };
 use tempfile::TempDir;
 use tokio::sync::Mutex;
@@ -555,19 +556,93 @@ async fn advance_clock(duration: Duration) {
     resume();
 }
 
+#[tokio::test]
+async fn selected_local_speech_refuses_unverified_cached_weights_before_spawn() {
+    let fake = FakeEngine::new(&(ready().await + &shutdown().await));
+    let paths = fake.speech_paths(true, true);
+    assert_eq!(cached_warmup(&fake, paths).await, (true, false));
+}
+
+#[tokio::test]
+async fn selected_local_speech_refuses_a_cached_weight_symlink_before_spawn() {
+    let fake = FakeEngine::new(&(ready().await + &shutdown().await));
+    let paths = fake.speech_paths(true, false);
+    let outside_model = fake.dir.path().join("outside-model");
+    std::fs::write(&outside_model, b"fixture outside cache").unwrap();
+    std::os::unix::fs::symlink(&outside_model, paths.model_dir.join("model.safetensors")).unwrap();
+    assert_eq!(cached_warmup(&fake, paths).await, (true, false));
+}
+
+async fn cached_warmup(fake: &FakeEngine, paths: LocalSpeechPaths) -> (bool, bool) {
+    let refused = match paths.select("local", selection_settings()) {
+        Ok(engine) => {
+            let ready = timeout(TEST_BOUND, engine.ready()).await;
+            timeout(TEST_BOUND, engine.unload())
+                .await
+                .expect("fixture engine unloads after the readiness probe");
+            ready.expect("readiness probe completed").is_err()
+        }
+        Err(_) => true,
+    };
+    (refused, fake.dir.path().join("starts").exists())
+}
+
+#[tokio::test]
+async fn selected_local_speech_unload_reaps_a_child_blocked_mid_speak_write() {
+    // Consume only the frame header. Keep stdin open without reading the body.
+    // The child exits on its own just after the unload bound, allowing RED to
+    // reap it too without calling an external kill command.
+    let script = ready().await
+        + "/bin/dd bs=1 count=5 > speak.header 2>/dev/null || exit 1\n"
+        + ": > speak.blocked\nexec /bin/sleep 10\n";
+    let fake = FakeEngine::new(&script);
+    let engine = fake
+        .speech_paths(true, true)
+        .select("local", selection_settings())
+        .expect("fixture paths select local speech");
+    let sentence = "x".repeat(MAX_FRAME_BYTES * 3 / 4);
+    let stream = engine.synthesize(&sentence).await.unwrap();
+    let blocked = fake.dir.path().join("speak.blocked");
+    wait_for_fixture(async || blocked.exists().then_some(()))
+        .await
+        .expect("child started reading the Speak frame");
+    let header = std::fs::read(fake.dir.path().join("speak.header")).unwrap();
+    assert_eq!(header.len(), 5);
+    let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+    assert!((sentence.len()..=MAX_FRAME_BYTES).contains(&length));
+
+    let unloaded = timeout(TEST_BOUND, engine.unload()).await;
+    if unloaded.is_err() {
+        timeout(TEST_BOUND, engine.unload())
+            .await
+            .expect("the fixture exits and the supervisor reaps it");
+    }
+    fake.wait_reaped().await;
+    drop(stream);
+    unloaded.expect("unload must interrupt the blocked Speak write and reap the child");
+}
+
 async fn wait_for_command(path: &Path) -> Command {
+    wait_for_fixture(async || {
+        let bytes = std::fs::read(path).ok()?;
+        read_command(&mut bytes.as_slice()).await.ok().flatten()
+    })
+    .await
+    .expect("backpressure must trigger cancel within the test bound")
+}
+
+async fn wait_for_fixture<T>(
+    mut observe: impl AsyncFnMut() -> Option<T>,
+) -> Result<T, tokio::time::error::Elapsed> {
     timeout(TEST_BOUND, async {
         loop {
-            if let Ok(bytes) = std::fs::read(path)
-                && let Ok(Some(command)) = read_command(&mut bytes.as_slice()).await
-            {
-                return command;
+            if let Some(observation) = observe().await {
+                return observation;
             }
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("backpressure must trigger cancel within the test bound")
 }
 
 #[tokio::test]
