@@ -36,6 +36,8 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 #[path = "extended_tests.rs"]
 mod extended_tests;
+#[path = "approve_always_tests.rs"]
+mod approve_always_tests;
 
 fn target() -> TurnIdentity {
     TurnIdentity {
@@ -68,6 +70,7 @@ struct Ports {
     agent_context: Mutex<Option<String>>,
     acknowledgements: Mutex<usize>,
     persisted_approvals: Mutex<usize>,
+    stored_approval_keys: Mutex<Option<Vec<String>>>,
     tool_calls: Mutex<Vec<Map<String, Value>>>,
 }
 
@@ -134,11 +137,16 @@ impl HostPorts for Ports {
     fn persist_approval<'a>(
         &'a self,
         _: &'a TurnIdentity,
-        _: &'a str,
+        key: &'a str,
     ) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async {
+        Box::pin(async move {
             *self.persisted_approvals.lock().unwrap() += 1;
-            Err("unexpected stored approval".into())
+            let mut keys = self.stored_approval_keys.lock().unwrap();
+            let Some(keys) = keys.as_mut() else {
+                return Err("fixture rejected approval persistence".into());
+            };
+            keys.push(key.to_owned());
+            Ok(())
         })
     }
 
@@ -328,6 +336,7 @@ impl Fixture {
             agent_context: Mutex::new(None),
             acknowledgements: Mutex::new(0),
             persisted_approvals: Mutex::new(0),
+            stored_approval_keys: Mutex::new(None),
             tool_calls: Mutex::new(Vec::new()),
         });
         let provider = Arc::new(host_with_executable(
