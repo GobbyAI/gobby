@@ -281,23 +281,7 @@ impl ExecutionStore {
         &self,
         limit: i64,
     ) -> Result<Vec<StepExecution>, DomainError> {
-        let waiting = StepStatus::WaitingApproval.as_str();
-        let rows = self
-            .read(
-                "SELECT se.* FROM step_executions se
-                 JOIN pipeline_executions pe ON se.execution_id = pe.id
-                 WHERE se.status = $1
-                   AND se.approval_timeout_seconds IS NOT NULL
-                   AND se.started_at IS NOT NULL
-                   AND se.started_at + (se.approval_timeout_seconds * INTERVAL '1 second') < NOW()
-                   AND ($2::uuid IS NULL OR pe.project_id = $2)
-                   AND pe.status NOT IN ('completed', 'failed', 'cancelled')
-                 ORDER BY se.started_at ASC
-                 LIMIT $3",
-                &[&waiting, &self.project_id, &limit],
-            )
-            .await?;
-        steps(&rows)
+        self.expired_approval_steps(limit, None).await
     }
 
     /// Fails an overdue waiting step with `Approval timed out` and cancels its execution in
@@ -448,6 +432,40 @@ impl ExecutionStore {
             .read(
                 "SELECT * FROM step_executions WHERE execution_id = $1 ORDER BY id",
                 &[&execution_id],
+            )
+            .await?;
+        steps(&rows)
+    }
+
+    /// Scan using the periodic attempt's UTC anchor for every approval.
+    pub async fn get_expired_approval_steps_at(
+        &self,
+        limit: i64,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<StepExecution>, DomainError> {
+        self.expired_approval_steps(limit, Some(at)).await
+    }
+
+    async fn expired_approval_steps(
+        &self,
+        limit: i64,
+        at: Option<DateTime<Utc>>,
+    ) -> Result<Vec<StepExecution>, DomainError> {
+        let waiting = StepStatus::WaitingApproval.as_str();
+        let rows = self
+            .read(
+                "SELECT se.* FROM step_executions se
+                 JOIN pipeline_executions pe ON se.execution_id = pe.id
+                 WHERE se.status = $1
+                   AND se.approval_timeout_seconds IS NOT NULL
+                   AND se.started_at IS NOT NULL
+                   AND se.started_at + (se.approval_timeout_seconds * INTERVAL '1 second')
+                       < COALESCE($4::timestamptz, NOW())
+                   AND ($2::uuid IS NULL OR pe.project_id = $2)
+                   AND pe.status NOT IN ('completed', 'failed', 'cancelled')
+                 ORDER BY se.started_at ASC
+                 LIMIT $3",
+                &[&waiting, &self.project_id, &limit, &at],
             )
             .await?;
         steps(&rows)

@@ -1,5 +1,4 @@
-use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -11,38 +10,17 @@ use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::provider_capabilities::tests::migrated_database;
+use super::{pipeline_maintenance::Maintenance, provider_capabilities::tests::migrated_database};
 use crate::periodic::registry::SegmentSpec;
-use crate::periodic::run_lease::RunLease;
 
 const DEPLOYMENT: &str = "pipeline-maintenance-fixture";
 const PROJECT: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000001);
 const STOPPED_OWNER: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000005);
 const STOPPED_CLAIM: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000007);
 
-async fn run_expiry(_lease: &RunLease, _at: DateTime<Utc>) -> io::Result<()> {
-    Ok(())
-}
-
-#[derive(Default)]
-struct HeartbeatPass {
-    stalled_failed: i64,
-    stale_task_candidates: i64,
-    stale_tasks_recovered: i64,
-    running: i64,
-}
-
-async fn run_heartbeat(_lease: &RunLease, _at: DateTime<Utc>) -> io::Result<HeartbeatPass> {
-    Ok(HeartbeatPass::default())
-}
-
-async fn recover_stale_claim(
-    _lease: &RunLease,
-    _task: Uuid,
-    _owner: Uuid,
-    _at: DateTime<Utc>,
-) -> io::Result<bool> {
-    Ok(false)
+async fn run_expiry(maintenance: &Maintenance, at: DateTime<Utc>) -> Result<u64> {
+    let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
+    maintenance.expire(at, None, &sink).await
 }
 
 fn oracle() -> Value {
@@ -83,7 +61,7 @@ fn overlays_match_the_default_python_slots_and_pipeline_cut() {
 
 struct Fixture {
     pool: Arc<Pool>,
-    lease: RunLease,
+    maintenance: Maintenance,
     at: DateTime<Utc>,
     database: RunDatabase,
 }
@@ -116,11 +94,12 @@ impl Fixture {
         drop(client);
         let fence = WriteFence::new(DEPLOYMENT, 1);
         pool.rebind_fence(fence.clone());
-        let lease = RunLease::new(Arc::clone(&pool), &fence).context("admit fixture lease")?;
+        let maintenance =
+            Maintenance::new(Arc::clone(&pool), &fence).context("admit fixture lease")?;
         let at = "2030-01-01T00:00:00Z".parse()?;
         Ok(Self {
             pool,
-            lease,
+            maintenance,
             at,
             database,
         })
@@ -189,6 +168,7 @@ impl Fixture {
 #[tokio::test]
 async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure() -> Result<()> {
     let fixture = Fixture::open().await?;
+    fixture.seed_claim_owners().await?;
     fixture
         .database
         .name()
@@ -215,12 +195,47 @@ async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure()
     ] {
         cases.push((name, fixture.seed_expiry(name, age).await?));
     }
-    run_expiry(&fixture.lease, fixture.at).await?;
+    let child = Uuid::new_v4();
+    let expired_id = cases[1].1;
+    let external_id = format!("pipeline-{expired_id}");
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ($1, $2, 'd0274470-0000-4000-8000-000000000003', 'pipeline', $3, 'active')",
+            &[&child, &external_id, &PROJECT],
+        )
+        .await?;
+    let emitted = Arc::new(Mutex::new(Vec::new()));
+    let sink: gobby_sessions::mutate::StatusSink = {
+        let emitted = Arc::clone(&emitted);
+        Arc::new(move |effect| {
+            emitted
+                .lock()
+                .unwrap()
+                .push((effect.session_id, effect.event))
+        })
+    };
+    assert_eq!(
+        fixture.maintenance.expire(fixture.at, None, &sink).await?,
+        1
+    );
     let mut observed = Map::new();
     for (name, id) in cases {
         observed.insert(name.into(), fixture.expiry_row(id).await?);
     }
     assert_eq!(Value::Object(observed), oracle()["expiry"]["rows"]);
+    let status: String = fixture
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&child])
+        .await?
+        .try_get(0)?;
+    assert_eq!(status, "deleted");
+    assert_eq!(*emitted.lock().unwrap(), [(child, "session_updated")]);
     Ok(())
 }
 
@@ -237,7 +252,7 @@ async fn approval_and_expiry_cannot_both_win() -> Result<()> {
     );
     let racing = fixture.seed_expiry("same-step-race", 61).await?;
     let (pass, decision) = tokio::join!(
-        run_expiry(&fixture.lease, fixture.at),
+        run_expiry(&fixture.maintenance, fixture.at),
         store.consume_step_approval("same-step-race", StepStatus::Pending, None, None),
     );
     pass?;
@@ -250,7 +265,7 @@ async fn approval_and_expiry_cannot_both_win() -> Result<()> {
     );
 
     let expired = fixture.seed_expiry("expiry-wins", 61).await?;
-    run_expiry(&fixture.lease, fixture.at).await?;
+    run_expiry(&fixture.maintenance, fixture.at).await?;
     assert!(
         store
             .consume_step_approval("expiry-wins", StepStatus::Pending, None, None)
@@ -283,10 +298,12 @@ async fn superseded_lease_cannot_write_even_after_rebind() -> Result<()> {
         )
         .await?;
     let check_stale = async || -> Result<[bool; 3]> {
-        let expiry = run_expiry(&fixture.lease, fixture.at).await;
-        let heartbeat = run_heartbeat(&fixture.lease, fixture.at).await;
-        let recovery =
-            recover_stale_claim(&fixture.lease, STOPPED_CLAIM, STOPPED_OWNER, fixture.at).await;
+        let expiry = run_expiry(&fixture.maintenance, fixture.at).await;
+        let heartbeat = fixture.maintenance.heartbeat(fixture.at, None).await;
+        let recovery = fixture
+            .maintenance
+            .recover_stale_claim(STOPPED_CLAIM, STOPPED_OWNER, fixture.at)
+            .await;
         assert_eq!(
             fixture.expiry_row(expired).await?["execution"],
             "waiting_approval"
@@ -328,7 +345,7 @@ async fn superseded_lease_cannot_write_even_after_rebind() -> Result<()> {
         [[true; 3]; 2],
         "revoked and superseded leases must reject expiry, heartbeat, and claim recovery"
     );
-    let new_lease = RunLease::new(Arc::clone(&fixture.pool), &new_fence).context("new lease")?;
+    let new_lease = Maintenance::new(Arc::clone(&fixture.pool), &new_fence).context("new lease")?;
     run_expiry(&new_lease, fixture.at).await?;
     assert_eq!(fixture.expiry_row(expired).await?["execution"], "cancelled");
     Ok(())
@@ -356,7 +373,7 @@ async fn heartbeat_replays_the_python_execution_claim_and_count_results() -> Res
         )
         .await?;
     drop(client);
-    let observed = run_heartbeat(&fixture.lease, fixture.at).await?;
+    let observed = fixture.maintenance.heartbeat(fixture.at, None).await?;
     let cases = oracle();
     let expected = &cases["heartbeat"];
     assert_eq!(json!(observed.running), expected["running"]);
@@ -428,7 +445,12 @@ async fn stale_claim_recovery_rechecks_the_owner_after_candidate_selection() -> 
             &[&owner],
         )
         .await?;
-    assert!(!recover_stale_claim(&fixture.lease, STOPPED_CLAIM, owner, fixture.at).await?);
+    assert!(
+        !fixture
+            .maintenance
+            .recover_stale_claim(STOPPED_CLAIM, owner, fixture.at)
+            .await?
+    );
     let retained: Option<Uuid> = client
         .query_one(
             "SELECT claimed_by_session_id FROM tasks WHERE id = $1",
@@ -443,6 +465,11 @@ async fn stale_claim_recovery_rechecks_the_owner_after_candidate_selection() -> 
             &[&owner],
         )
         .await?;
-    assert!(recover_stale_claim(&fixture.lease, STOPPED_CLAIM, owner, fixture.at).await?);
+    assert!(
+        fixture
+            .maintenance
+            .recover_stale_claim(STOPPED_CLAIM, owner, fixture.at)
+            .await?
+    );
     Ok(())
 }
