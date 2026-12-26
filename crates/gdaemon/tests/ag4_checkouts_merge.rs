@@ -489,16 +489,20 @@ async fn gobby_only_dirt_and_a_preexisting_stash_survive_landing() -> Result<()>
         .await?;
     let target_ref = target.join(".git/refs/heads/main");
     let before = std::fs::read_to_string(&target_ref)?;
-    let mut merge = start_merge(&fixture);
-    wait_for_ref_move(&target_ref, &before, &mut merge).await?;
-    let operation = git(&target, &["rev-parse", "refs/stash"])?;
-    assert_ne!(operation, earlier, "the merge produced its own stash");
-
-    std::fs::write(fixture.worktree.join("tracked.txt"), "other writer\n")?;
-    git(&fixture.worktree, &["stash", "push", "-m", "other writer"])?;
-    let concurrent = git(&fixture.worktree, &["rev-parse", "refs/stash"])?;
+    let merge = start_merge(&fixture);
+    let observed = async {
+        wait_for_ref_move(&target_ref, &before, &merge).await?;
+        let operation = git(&target, &["rev-parse", "refs/stash"])?;
+        std::fs::write(fixture.worktree.join("tracked.txt"), "other writer\n")?;
+        git(&fixture.worktree, &["stash", "push", "-m", "other writer"])?;
+        let concurrent = git(&fixture.worktree, &["rev-parse", "refs/stash"])?;
+        Ok::<_, anyhow::Error>((operation, concurrent))
+    }
+    .await;
     owner.batch_execute("ROLLBACK").await?;
     let answer = merge.await?;
+    let (operation, concurrent) = observed.with_context(|| format!("merge response: {answer}"))?;
+    assert_ne!(operation, earlier, "the merge produced its own stash");
     assert_eq!(answer["result"]["landing"], "merge", "{answer}");
     assert_eq!(answer["result"]["merged"], true, "{answer}");
     assert_eq!(answer["result"]["stash_sha"], operation.trim(), "{answer}");
@@ -715,21 +719,21 @@ fn start_merge(fixture: &std::sync::Arc<Fixture>) -> tokio::task::JoinHandle<Val
 async fn wait_for_ref_move(
     target_ref: &Path,
     before: &str,
-    merge: &mut tokio::task::JoinHandle<Value>,
+    merge: &tokio::task::JoinHandle<Value>,
 ) -> Result<String> {
     use std::time::Duration;
 
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            tokio::select! {
-                reply = &mut *merge => anyhow::bail!("merge answered before moving the ref: {}", reply?),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                    let observed = std::fs::read_to_string(target_ref)?;
-                    if observed != before {
-                        return Ok(observed);
-                    }
-                }
+            let observed = std::fs::read_to_string(target_ref)?;
+            if observed != before {
+                return Ok(observed);
             }
+            anyhow::ensure!(
+                !merge.is_finished(),
+                "merge completed without moving the ref"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -752,12 +756,12 @@ async fn merge_can_settle_under_a_new_lease_without_a_second_commit() -> Result<
     owner
         .batch_execute("BEGIN; LOCK TABLE worktrees IN SHARE MODE")
         .await?;
-    let mut merge = start_merge(&fixture);
-    let landed = wait_for_ref_move(&target_ref, &before, &mut merge).await;
+    let merge = start_merge(&fixture);
+    let landed = wait_for_ref_move(&target_ref, &before, &merge).await;
     fixture.pool.revoke_fence();
     owner.batch_execute("ROLLBACK").await?;
-    let landed = landed?;
     let reply = merge.await?;
+    let landed = landed.with_context(|| format!("merge response: {reply}"))?;
     assert_unsettled(&reply);
     assert_retained_stash(&target, &reply)?;
     assert_eq!(fixture.rows().await?, rows);
