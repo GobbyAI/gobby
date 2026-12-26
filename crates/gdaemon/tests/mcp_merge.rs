@@ -588,7 +588,7 @@ fn verification_marker(commands: Value) -> Value {
             "id": "fixture-build",
             "label": "Fixture build commands",
             "categories": ["build"],
-            "prefixes": ["/bin/pwd", "make -f Verify.mk"],
+            "prefixes": ["/bin/pwd", "make -f Verify.mk", "/usr/bin/perl -e"],
         }]},
     })
 }
@@ -614,19 +614,23 @@ fn register_verification(gateway: &Gateway, commands: Value) -> Result<()> {
 #[test]
 fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result<()> {
     let gateway = Gateway::open()?;
+    let env_names = r#"/usr/bin/perl -e 'print "$_\n" for sort keys %ENV'"#;
     register_verification(
         &gateway,
-        json!({"build": "make -f Verify.mk output", "custom": {"timeout": "make -f Verify.mk timeout"}}),
+        json!({
+            "build": "make -f Verify.mk output",
+            "custom": {"environment": env_names, "timeout": "make -f Verify.mk timeout"},
+        }),
     )?;
     fs::write(
         gateway.root.join("Verify.mk"),
         concat!(
             "output:\n",
-            "\t@test -z \"$$DATABASE_URL\" && test -z \"$$GOBBY_WRITE_FENCE_TOKEN\"\n",
             "\t@head -c 1048576 /dev/zero | tr '\\000' x\n",
+            "\t@head -c 1048576 /dev/zero | tr '\\000' y >&2\n",
             "timeout:\n",
             "\t@touch verification-started\n",
-            "\t@(sleep 2; touch verification-finished) & wait\n",
+            "\t@(sleep 5; touch verification-finished) & wait\n",
         ),
     )?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -638,22 +642,38 @@ fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result
             &json!({"worktree_id": WORKTREE, "command": command, "timeout": timeout}),
         ))
     };
+    assert!(std::env::var_os("DATABASE_URL").is_some());
+    let environment = run(env_names, 5);
+    assert_eq!(environment["success"], true, "{environment}");
+    let names = environment["stdout"]
+        .as_str()
+        .context("environment names")?;
+    assert!(names.lines().any(|name| name == "PATH"), "{names}");
+    assert!(
+        names.lines().all(|name| matches!(
+            name,
+            "HOME" | "LANG" | "LC_ALL" | "PATH" | "TERM" | "TMPDIR"
+        )),
+        "{names}"
+    );
     let output = run("make -f Verify.mk output", 5);
     assert_eq!(output["success"], true, "{output}");
-    assert!(
-        output["stdout"]
-            .as_str()
-            .is_some_and(|stdout| { stdout.starts_with('x') && stdout.len() < 1_048_576 })
-    );
+    for (stream, expected_byte) in [("stdout", b'x'), ("stderr", b'y')] {
+        let captured = output[stream].as_str().context("captured stream")?;
+        assert_eq!(captured.len(), 64 * 1024, "{stream}");
+        assert!(captured.bytes().all(|byte| byte == expected_byte));
+    }
     let timeout_args = json!({
-        "worktree_id": WORKTREE, "command": "make -f Verify.mk timeout", "timeout": 1,
+        "worktree_id": WORKTREE, "command": "make -f Verify.mk timeout", "timeout": 3,
     });
     let (timed_out, unlocked) = runtime.block_on(async {
         tokio::join!(gateway.call("verify_in_worktree", &timeout_args), async {
-            tokio::time::timeout(Duration::from_millis(800), async {
+            tokio::time::timeout(Duration::from_millis(2_500), async {
+                let mut observations = tokio::time::interval(Duration::from_millis(10));
                 while !gateway.root.join("verification-started").is_file() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    observations.tick().await;
                 }
+                let observed = tokio::time::Instant::now();
                 gateway
                     .pool
                     .get()
@@ -663,17 +683,28 @@ fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result
                         &[&Uuid::parse_str(WORKTREE)?],
                     )
                     .await?;
-                anyhow::Ok(())
+                anyhow::Ok(observed)
             })
             .await
             .context("verification child did not start")?
         })
     });
-    unlocked.context("verification must release the worktree row lock before starting")?;
+    let started_at =
+        unlocked.context("verification must release the worktree row lock before starting")?;
     assert_eq!(timed_out["failure_category"], "timeout", "{timed_out}");
     assert_eq!(timed_out["timed_out"], true);
     assert!(gateway.root.join("verification-started").is_file());
-    std::thread::sleep(Duration::from_millis(2_100));
+    // A surviving descendant would write its marker five seconds after launch.
+    let late_write = runtime.block_on(async {
+        tokio::time::timeout_at(started_at + Duration::from_millis(5_100), async {
+            let mut observations = tokio::time::interval(Duration::from_millis(10));
+            while !gateway.root.join("verification-finished").exists() {
+                observations.tick().await;
+            }
+        })
+        .await
+    });
+    assert!(late_write.is_err(), "a timed-out child survived");
     assert!(!gateway.root.join("verification-finished").exists());
     Ok(())
 }
@@ -711,20 +742,31 @@ fn merge_start_uses_the_hunk_tier_for_a_new_conflict() -> Result<()> {
 fn merge_resolve_falls_back_to_the_whole_file_after_an_invalid_hunk_reply() -> Result<()> {
     let model = Arc::new(Model::default());
     let gateway = Gateway::with_model(Some(model.clone()))?;
+    let unrelated_text = "synthetic unconflicted private marker";
+    fs::write(gateway.root.join("unconflicted.txt"), unrelated_text)?;
+    git(&gateway.root, &["add", "unconflicted.txt"])?;
+    git(&gateway.root, &["commit", "-m", "unconflicted fixture"])?;
     incoming(&gateway, true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
-    let status = runtime.block_on(gateway.call(
-        "merge_status",
-        &json!({"resolution_id": started["resolution_id"]}),
-    ));
+    let status_args = json!({"resolution_id": started["resolution_id"], "include_content": true});
+    let status = runtime.block_on(gateway.call("merge_status", &status_args));
     let conflict = status["conflicts"][0]["id"]
         .as_str()
         .context("pending conflict")?;
     let index = fs::read(gateway.root.join(".git/index"))?;
     let file = fs::read(gateway.root.join("README.md"))?;
+    let resolve_args = json!({"conflict_id": conflict, "use_ai": true});
+    let failed = runtime.block_on(gateway.call("merge_resolve", &resolve_args));
+    assert_eq!(failed["needs_human_review"], true, "{failed}");
+    assert_eq!(
+        runtime.block_on(gateway.call("merge_status", &status_args)),
+        status
+    );
+    assert_eq!(fs::read(gateway.root.join(".git/index"))?, index);
+    assert_eq!(fs::read(gateway.root.join("README.md"))?, file);
     let combined = "Synthetic whole-file resolution.\n";
     model.prompts.lock().unwrap().clear();
     model.answers.lock().unwrap().extend([
@@ -732,10 +774,7 @@ fn merge_resolve_falls_back_to_the_whole_file_after_an_invalid_hunk_reply() -> R
         Some("<<<<<<< HEAD\ninvalid hunk".to_owned()),
     ]);
 
-    let result = runtime.block_on(gateway.call(
-        "merge_resolve",
-        &json!({"conflict_id": conflict, "use_ai": true}),
-    ));
+    let result = runtime.block_on(gateway.call("merge_resolve", &resolve_args));
     assert_eq!(result["success"], true, "{result}");
     assert_eq!(result["tier"], "full_file_ai");
     assert_eq!(result["conflict"]["resolved_content"], combined);
@@ -743,6 +782,11 @@ fn merge_resolve_falls_back_to_the_whole_file_after_an_invalid_hunk_reply() -> R
     assert_eq!(prompts.len(), 2);
     assert!(prompts[0].contains("---HUNK SEPARATOR---"));
     assert!(prompts[1].contains("README.md"));
+    assert!(
+        prompts
+            .iter()
+            .all(|prompt| !prompt.contains(unrelated_text))
+    );
     assert_eq!(fs::read(gateway.root.join(".git/index"))?, index);
     assert_eq!(fs::read(gateway.root.join("README.md"))?, file);
     Ok(())
