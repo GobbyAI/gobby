@@ -280,6 +280,35 @@ fn the_worktree_of_the_root_task_gets_the_manifest() -> Result<()> {
     })
 }
 
+/// `coverage_manifest.py:114-124`: a manifest of another plan hash stays until the caller asks to
+/// regenerate it.
+#[test]
+fn only_regenerate_replaces_the_manifest_of_another_hash() -> Result<()> {
+    database(async |client, pool| {
+        let case = Case::new(client, pool, OK).await?;
+        case.call(json!({})).await?;
+        let published = fs::read_to_string(case.manifest(&case.root))?;
+        let edited = format!("{}\nEdited.\n", case.plan);
+        fs::write(case.root.join(PLAN_FILE), &edited)?;
+        let hash = sha256(edited.as_bytes());
+        case.client
+            .execute("UPDATE plans SET plan_hash = $1", &[&hash])
+            .await?;
+        let before = case.stored().await?;
+        let answer = case.call(json!({})).await?;
+        assert_eq!(answer["ok"], false, "{answer}");
+        let error = answer["error"].as_str().context("error text")?;
+        assert!(error.contains("already exists with plan hash"), "{error}");
+        assert_eq!(case.stored().await?, before);
+        assert_eq!(fs::read_to_string(case.manifest(&case.root))?, published);
+
+        let answer = case.call(json!({"regenerate": true})).await?;
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert!(fs::read_to_string(case.manifest(&case.root))?.contains(&hash));
+        Ok(())
+    })
+}
+
 /// `_expansion_registry.py:222-253`: the run names the plan only when exactly one active
 /// registration covers its task.
 #[test]

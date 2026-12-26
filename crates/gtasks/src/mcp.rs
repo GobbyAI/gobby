@@ -26,6 +26,7 @@ mod observed_files;
 mod ops;
 mod ops_expansion;
 mod ops_expansion_output;
+mod ops_expansion_qa;
 mod ops_plan;
 mod ops_reindex;
 mod ops_write;
@@ -511,6 +512,7 @@ pub fn expansion_candidate_fragments(
             }),
         },
         reads(Slot::OpsExpansion, ops_expansion::tools),
+        reads(Slot::OpsExpansion, ops_expansion_qa::tools),
         reads(Slot::OpsAffectedFiles, ops_expansion_output::wire_tool),
     ]
 }

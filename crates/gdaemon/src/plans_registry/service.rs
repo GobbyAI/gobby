@@ -646,6 +646,7 @@ async fn generate(
             &input.bytes,
             &record,
             payload,
+            true,
         )?)
     })
     .await

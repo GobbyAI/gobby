@@ -9,7 +9,9 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::annotations::{set_artifacts_in, set_source_files_in};
-use super::create::{Extras, NewTask, TaskSeqAllocation, checked, create_in, rewrite_in};
+use super::create::{
+    Extras, NewTask, TaskSeqAllocation, checked, create_in, lock_existing, rewrite_in,
+};
 use super::dependencies::{DependencyType, TaskDependencyMutation, add_in};
 use super::labels::SECURITY_REVIEW;
 use super::transitions::{lock_closed_ancestors, withdraw_memory_reviews};
@@ -17,10 +19,14 @@ use super::{WriteError, column};
 
 mod deferrals;
 mod output;
+#[cfg(unix)]
+mod qa;
 mod reconcile;
 
 pub use output::ResetOutput;
 pub(crate) use output::{reset_in, wire_files};
+#[cfg(unix)]
+pub(crate) use qa::{QaRequest, qa_coverage};
 use reconcile::{Adopted, Reconciliation, holders, reusable_phase};
 
 const OUTPUT_EXISTS: &str = "Expansion output already exists for this task. \
@@ -330,7 +336,9 @@ async fn lock_roots(
     Ok(())
 }
 
-/// The run and its compiled spec, checked before any lock is taken.
+/// The run and its compiled spec, checked before any lock is taken. Neither the spec nor the parent
+/// can change afterwards: a spec is stored once, by a `running` run, and a run that has one never
+/// runs again.
 async fn load(pool: &Pool, run_id: Uuid) -> Result<(ExpansionRun, Value, Uuid), WriteError> {
     let (run, spec, project) = pool
         .transaction(None, async |tx| {
@@ -408,6 +416,7 @@ async fn apply_in(
     let mut prior_holders = BTreeMap::new();
     let mut reused_phases = HashMap::new();
     if let (Some(plan), Some(prior)) = (&mut plan, &prior) {
+        lock_existing(tx, &plan.prior_leaves(tasks)).await?;
         for item in tasks {
             if let (Some(id), Some(leaf)) = (text(item, "id"), plan.adopt(tx, item).await?) {
                 adopted.insert(id, leaf);

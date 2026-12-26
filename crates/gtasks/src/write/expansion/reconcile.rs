@@ -144,7 +144,15 @@ impl Reconciliation {
         }
     }
 
-    /// Locks the existing leaf of a spec entry and decides its fate from the row as it is then.
+    /// The existing leaves that `tasks` name, for one ordered lock before the first [`Self::adopt`].
+    pub(super) fn prior_leaves(&self, tasks: &[Value]) -> Vec<String> {
+        let leaves = tasks
+            .iter()
+            .filter_map(|item| self.prior.get(section(item)?));
+        leaves.map(Uuid::to_string).collect()
+    }
+
+    /// Decides the fate of a spec entry's existing leaf from its locked row.
     /// This needs Read Committed, which the pool always opens: a snapshot would predate a claim
     /// or close that committed during the wait.
     pub(super) async fn adopt(
