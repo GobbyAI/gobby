@@ -581,7 +581,9 @@ fn plans_registry_explicit_project_uses_that_projects_registered_checkout() -> R
     let caller = Fixture::seed(&hub.harness, caller_project, &caller_case)?;
     let target_case = recording("archive_plan_ok")?;
     let args = target_case["invocation"]["arguments"].clone();
-    let target_project = args["project"].as_str().context("target project")?;
+    let target_project = target_case["invocation"]["arguments"]["project"]
+        .as_str()
+        .context("target project")?;
     let target = Fixture::seed(&hub.harness, target_project, &target_case)?;
     let caller_before = caller.rows(&hub.harness);
     let caller_bytes = fs::read(caller.root().join(FILE))?;
@@ -616,10 +618,8 @@ fn plans_registry_refuses_unknown_unregistered_and_foreign_machine_targets() -> 
         hub.runtime
             .block_on(registry.call(SERVER, "archive_plan", context, args))
     };
-    for selector in [
-        "unknown-registry-project",
-        fixture.root().join(".gobby/plans").to_str().unwrap(),
-    ] {
+    let unregistered = fixture.root().join(".gobby/plans");
+    for selector in ["unknown-registry-project", unregistered.to_str().unwrap()] {
         let reply = call(
             fixture.context.clone(),
             json!({"plan_id": PLAN, "project": selector}),
