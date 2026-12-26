@@ -55,12 +55,16 @@ impl ExpansionCleanup {
     /// Run the startup sweep, returning the number of runs committed as failed.
     pub async fn run(&self) -> Result<usize, TransactionError> {
         let failed = expansion_runs::cleanup_stale_runs(&self.pool, STALE_MINUTES, None).await?;
+        let count = failed.len();
+        if count > 0 {
+            tracing::warn!("Failed {count} stale expansion runs");
+        }
         for run in &failed {
             // The write fence covers the commit. A refusal or failed commit cannot reach here.
             if let Some(result) = run.completion() {
                 self.waiter.notify(run.id, &result);
             }
         }
-        Ok(failed.len())
+        Ok(count)
     }
 }
