@@ -86,7 +86,6 @@ impl Host {
             || connection.client.state() != CodexConnectionState::Connected
         {
             connection
-                .client
                 .stop()
                 .await
                 .map_err(|_| TurnStreamError::Connection)?;
@@ -212,7 +211,7 @@ impl ProviderHost for Host {
             };
             session.interrupt();
             let connection = session.state.lock().await.connection.clone();
-            connection.client.stop().await.map_err(|_| UNAVAILABLE)?;
+            connection.stop().await.map_err(|_| UNAVAILABLE)?;
             Ok(StopOutcome::Stopped)
         })
     }

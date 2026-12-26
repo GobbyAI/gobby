@@ -2,13 +2,15 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use gobby_core::acp::codex::{
     CodexCallbacks, CodexClient, CodexLaunchOptions, CodexSandboxAuthority, CodexThread,
     CodexThreadOptions,
 };
 use gobby_core::acp::{
-    ChildEnvironment, SandboxOptions, SandboxPrepare, SandboxRequest, SessionId,
+    ChildEnvironment, ClientError, SandboxOptions, SandboxPrepare, SandboxRequest, SessionId,
 };
 use gobby_core::child::{BASE_ENV_ALLOW, EnvPolicy, compose_env};
 use serde_json::json;
@@ -31,6 +33,20 @@ pub(super) struct Connection {
     pub(super) authority: Arc<Authority>,
     pub(super) retired: AtomicBool,
     pub(super) transcript_root: Option<PathBuf>,
+    #[cfg(test)]
+    pub(super) refuse_next_stop: AtomicBool,
+}
+
+impl Connection {
+    pub(super) async fn stop(&self) -> Result<(), ClientError> {
+        #[cfg(test)]
+        if self.refuse_next_stop.swap(false, Ordering::AcqRel) {
+            return Err(ClientError::Io(std::io::Error::other(
+                "fixture stop refused",
+            )));
+        }
+        self.client.stop().await
+    }
 }
 
 impl ProcessConfig {
@@ -152,6 +168,8 @@ impl ProcessConfig {
                 authority,
                 retired: AtomicBool::new(false),
                 transcript_root,
+                #[cfg(test)]
+                refuse_next_stop: AtomicBool::new(false),
             });
         }
         let _ = client.stop().await;

@@ -1,7 +1,5 @@
 use super::*;
 
-const COMPLETED: &str = r#"event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#;
-
 fn wire_frames(wire: &str) -> impl Iterator<Item = Value> + '_ {
     wire.lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -13,13 +11,6 @@ fn response(wire: &str, id: u64) -> Value {
             frame["id"] == id && (frame.get("result").is_some() || frame.get("error").is_some())
         })
         .unwrap_or_else(|| panic!("missing fixture response for request {id}"))
-}
-
-async fn finished(turn: impl std::future::Future<Output = CallerTurnEnd>) {
-    assert_eq!(
-        tokio::time::timeout(LIMIT, turn).await.unwrap(),
-        CallerTurnEnd::Finished
-    );
 }
 
 #[tokio::test]

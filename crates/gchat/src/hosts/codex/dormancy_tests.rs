@@ -1,6 +1,9 @@
 use std::process::Command;
+use std::sync::atomic::Ordering;
 
 use super::*;
+use crate::hosts::StopOutcome;
+use crate::turn_output::TurnStreamError;
 
 const MARKER_PATH: &str = "GOBBY_CODEX_TEST_DORMANCY_MARKER";
 
@@ -63,4 +66,52 @@ async fn default_registry_and_empty_executable_refuse_without_launching_codex() 
         );
         assert_eq!(*fixture.output.ports.acknowledgements.lock().unwrap(), 0);
     }
+}
+
+fn process_markers(wire: &str) -> Vec<&str> {
+    wire.lines()
+        .filter(|line| matches!(*line, "start" | "stop"))
+        .collect()
+}
+
+#[tokio::test]
+async fn failed_stop_keeps_the_same_connection_available_for_retry() {
+    let fixture = Fixture::new(COMPLETED, None);
+    finished(fixture.turn()).await;
+    let target = target();
+    let session = fixture.provider.session(&target).unwrap();
+    let connection = session.state.lock().await.connection.clone();
+    connection.refuse_next_stop.store(true, Ordering::Release);
+
+    assert!(fixture.provider.stop(&target).await.is_err());
+    assert_eq!(process_markers(&fixture.wire()), ["start"]);
+    assert!(matches!(
+        fixture.provider.stop(&target).await,
+        Ok(StopOutcome::Stopped)
+    ));
+    assert_eq!(process_markers(&fixture.wire()), ["start", "stop"]);
+}
+
+#[tokio::test]
+async fn ready_waits_for_stop_before_connecting_a_replacement() {
+    let fixture = Fixture::new(COMPLETED, None);
+    finished(fixture.turn()).await;
+    let target = target();
+    let session = fixture.provider.session(&target).unwrap();
+    let connection = session.state.lock().await.connection.clone();
+    connection.retired.store(true, Ordering::Release);
+    connection.refuse_next_stop.store(true, Ordering::Release);
+
+    assert!(matches!(
+        fixture.provider.ready(&target, &session).await,
+        Err(TurnStreamError::Connection)
+    ));
+    assert!(Arc::ptr_eq(
+        &session.state.lock().await.connection,
+        &connection
+    ));
+    assert_eq!(process_markers(&fixture.wire()), ["start"]);
+    let (replacement, _) = fixture.provider.ready(&target, &session).await.unwrap();
+    assert!(!Arc::ptr_eq(&replacement, &connection));
+    assert_eq!(process_markers(&fixture.wire()), ["start", "stop", "start"]);
 }

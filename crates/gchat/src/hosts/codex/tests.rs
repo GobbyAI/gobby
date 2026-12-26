@@ -33,6 +33,7 @@ const ID: &str = "codex-test";
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
 const LIMIT: Duration = Duration::from_secs(30);
+const COMPLETED: &str = r#"event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#;
 
 #[path = "approve_always_tests.rs"]
 mod approve_always_tests;
@@ -47,6 +48,13 @@ fn target() -> TurnIdentity {
         session_id: SESSION.into(),
         project_id: PROJECT.into(),
     }
+}
+
+async fn finished(turn: impl std::future::Future<Output = CallerTurnEnd>) {
+    assert_eq!(
+        tokio::time::timeout(LIMIT, turn).await.unwrap(),
+        CallerTurnEnd::Finished
+    );
 }
 
 fn host_with_executable(
@@ -262,6 +270,7 @@ struct Fixture {
     wire: PathBuf,
     runtime: ChatRuntime,
     hosts: Arc<ChatHosts>,
+    provider: Arc<Host>,
     output: Arc<Output>,
 }
 
@@ -348,10 +357,10 @@ impl Fixture {
             Some(launch.parent_env.unwrap_or_else(|| {
                 ChildEnvironment::from([("CODEX_HOME".into(), root.as_os_str().to_owned())])
             })),
-        )) as Arc<dyn ProviderHost>;
+        ));
         let hosts = Arc::new(ChatHosts::with_providers(
             ports.clone(),
-            HashMap::from([("codex", provider)]),
+            HashMap::from([("codex", provider.clone() as Arc<dyn ProviderHost>)]),
         ));
         let output = Arc::new(Output {
             frames: Mutex::new(Vec::new()),
@@ -366,6 +375,7 @@ impl Fixture {
             wire,
             runtime,
             hosts,
+            provider,
             output,
         }
     }
