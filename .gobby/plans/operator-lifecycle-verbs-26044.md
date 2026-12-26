@@ -444,7 +444,7 @@ Targets:
 - 3.1.2 - Each distinct backend state prints once, and a timeout names the last one. test: `crates/gclient/src/command/health/tests.rs::startup_states_print_once`.
 - 3.1.3 - A first Standby answer keeps waiting, and a standby that stays is refused. test: `crates/gclient/src/command/health/tests.rs::the_lease_window_is_not_a_failure`.
 
-### 3.2 stop (depends: 1.2, 1.3, 2.1, 3.1, 4.1)
+### 3.2 stop (depends: 1.2, 1.3, 2.1, 3.1, 3.5, 4.1)
 `kind: deliverable`
 
 Category: code. Implementation domain: backend.
@@ -462,6 +462,7 @@ Targets:
 - The answer of the protected-run check can belong to a daemon that is replaced before the stop. The verb records the daemon's process and generation before admission and requires the same identity when it stops. If it changed, the verb stops nothing and asks again or returns. This holds with `--force` too, and the server's own check without force stays. An address from the environment can point away from the recorded daemon, so a refused connection alone never proves that no daemon runs.
 - `Probe::Refused` is a hint only. The probe resolves the host again after the request, and its bind check accepts an unspecified address, or any address where the system allows nonlocal binds. Before a lifecycle decision uses it, pin the resolved addresses to the request and leave an unspecified or unproven target unanswered, with a control for a wildcard and for a changed address. 3.3 needs the singleton record in the same way (readers, 2026-12-25).
 - `gdaemon handoff-guard` (2.1) releases its handoff lock before it exits, so its answer is old when the signal is sent. Before the signal fallback is activated, this leaf proves that no handoff can be staged between the successful check and the signal, and that the signal reaches the daemon generation that was checked (lead's gate, 2026-12-25).
+- Intended difference from Python, which unloads the service job as part of its stop: this verb first ends the daemon that it admitted, bound to that daemon's identity, and only then calls 3.5's `service_stop`. After a forced end, launchd or systemd may start a new daemon after about 10 seconds. When that daemon takes the singleton first, `service_stop` refuses and the verb reports an incomplete stop. A service-manager failure is never reported as a successful stop (lead's ruling, 2026-12-26).
 - A plain stop leaves the terminal host running. `--docker` calls `gdaemon managed-services stop` (4.1).
 - Goldens: `cli_v1a_stop_not_running`, `cli_v1a_stop_unknown_option`. Tests to replay: `tests/cli/test_daemon_singleton.py`, `tests/cli/test_lifecycle_daemon_commands.py`. Security read required.
 
@@ -476,6 +477,7 @@ Targets:
 - 3.2.5 - A seat is refused before any request is sent. test: `crates/gclient/src/command/stop/tests.rs::a_seat_sends_nothing`.
 - 3.2.6 - A listener that is replaced between the check and the stop is not stopped, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::a_replaced_daemon_is_not_stopped`.
 - 3.2.7 - A handoff that is staged after the guard's check and before the signal holds the signal, and a daemon generation that changes in that window gets no signal, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::nothing_opens_between_the_guard_and_the_signal`.
+- 3.2.8 - The service job is stopped only after the admitted daemon has exited. A replacement that takes the singleton after a forced end, and a failing service manager, each give an incomplete stop and a failure exit. test: `crates/gclient/src/command/stop/tests.rs::a_stop_that_leaves_a_daemon_is_incomplete`.
 
 ### 3.3 start (depends: 1.2, 1.3, 1.4, 1.5, 2.2, 2.3, 3.1, 3.5, 4.1)
 `kind: deliverable`
@@ -555,7 +557,7 @@ Targets:
 - Install and enable reserve the commanded start (1.2). When the service manager never starts the unit, release the reservation; Python leaves it live for 30 seconds (`docs/port/record.md`, line 2664).
 - 1.2 has only the operator's unconditional cancellation, which could remove a newer reservation. This leaf adds a cancellation to gobby-core that compares the issued nonce and nonce path with the current reservation under its lock. A mismatch leaves both files untouched. The wire format and the unconditional cancellation stay.
 - Intended difference from Python: install, uninstall and disable refuse while a daemon runs and name `gobby stop`, because Python's versions stop it without the handoff and protected-run checks. Reinstalling the service under a live daemon therefore takes two commands. The PID record and the singleton lock decide, never HTTP, and a malformed record refuses. The check stays in force through the call that changes the service, so no daemon starts in between. enable changes nothing when a daemon already runs. Every verb that changes something takes the activation admission first (lead's ruling, 2026-12-25).
-- `service.rs` exports the start, stop and restart calls that 3.2, 3.3 and 3.4 use.
+- `service.rs` exports the start, stop and restart calls that 3.2, 3.3 and 3.4 use. The service manager's stop cannot name a daemon, so the exported stop and restart run only after the caller has ended the admitted daemon. They take the singleton maintenance claim before any manager call and hold it through the manager's stop. When a daemon already holds the singleton, they refuse with an error that differs from a manager failure, and call no manager. Restart converts the held claim into its start reservation with no unclaimed interval, and cleans up only that reservation. Every managed start path honors the claim. A manager failure is returned (lead's ruling, 2026-12-26).
 - Goldens: every `cli_v1a_service` case; install takes a fixture copy (D9). Test to replay: `tests/cli/test_cli_service.py`. Path values are quoted for XML and for systemd. Security read required.
 
 **Granularity:** launchd and systemd are two managers behind one verb and one unit text. The goldens and the reservation rule are shared, so they stay in one leaf.
@@ -571,6 +573,8 @@ Targets:
 - 3.5.7 - A cancellation with the issued nonce removes that reservation, and a newer reservation survives it. test: `crates/gcore/tests/pid_file_record.rs::a_late_cancel_keeps_a_newer_reservation`.
 - 3.5.8 - With a live daemon or a malformed record, install, uninstall and disable refuse, name `gobby stop` and make no service-manager call; enable with a live daemon makes none either. test: `crates/gclient/src/command/service/tests.rs::a_live_daemon_is_left_alone`.
 - 3.5.9 - A daemon start is refused from the check until the service change is done. test: `crates/gclient/src/command/service/tests.rs::no_daemon_starts_during_a_service_change`.
+- 3.5.10 - The exported stop holds the singleton claim through the manager's stop and returns a manager failure. When a daemon holds the singleton, stop and restart refuse and call no manager. test: `crates/gclient/src/command/service/tests.rs::a_service_stop_holds_the_singleton`.
+- 3.5.11 - The exported restart turns its claim into the start reservation without an unclaimed interval, and a failed restart removes only that reservation. test: `crates/gclient/src/command/service/tests.rs::a_service_restart_hands_its_claim_to_the_start`.
 
 ### 3.6 status (depends: 1.4, 2.3, 3.1, 3.5)
 `kind: deliverable`
