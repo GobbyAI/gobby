@@ -691,16 +691,15 @@ fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
             let pass = if ended {
                 let settled = writer.transaction().await?;
                 settled.execute("UPDATE sessions SET status = 'expired' WHERE id = $1", &[&SESSION]).await?;
-                let observer = fixture.pool.get().await?;
                 let (pass, committed) = tokio::join!(
                     tokio::time::timeout(Duration::from_secs(10), drain.drain_once(HORIZON)),
                     async move {
                         tokio::time::timeout(Duration::from_secs(5), async {
                             loop {
-                                let waiting: bool = observer.query_one(
+                                let waiting: bool = settled.query_one(
                                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                                     WHERE datname = current_database() AND wait_event_type = 'Lock'
-                                       AND query LIKE '%SELECT workspace_path%' AND query LIKE '%FOR SHARE%')",
+                                     WHERE datname = current_database()
+                                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
                                     &[],
                                 ).await?.get(0);
                                 if waiting {
