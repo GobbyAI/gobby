@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,8 @@ while IFS= read -r frame; do
             capabilities='{"sessionCapabilities":{"close":{},"delete":{}}}'
             if [ -f can-resume ]; then
                 capabilities='{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{},"delete":{}}}'
+            elif [ -f resume-only ]; then
+                capabilities='{"sessionCapabilities":{"resume":{}}}'
             elif [ -f can-load ]; then
                 capabilities='{"loadSession":true}'
             fi
@@ -104,6 +106,7 @@ done
 #[derive(Default)]
 struct Port {
     acknowledgements: AtomicUsize,
+    refuse_read: AtomicBool,
     tools: Mutex<Vec<(LifecycleEvent, Map<String, Value>)>>,
 }
 
@@ -116,6 +119,9 @@ impl LifecyclePort for Port {
         _deadline: Instant,
     ) -> LifecycleFuture<'a, LifecyclePass> {
         Box::pin(async move {
+            let refused = event == LifecycleEvent::BeforeTool
+                && data["tool_name"] == "Read"
+                && self.refuse_read.load(Ordering::SeqCst);
             if matches!(
                 event,
                 LifecycleEvent::BeforeTool | LifecycleEvent::AfterTool
@@ -126,7 +132,13 @@ impl LifecyclePort for Port {
                 PromptDelivery::new(session.session_id, Map::new(), vec!["owed-context".into()])
             });
             LifecyclePass {
-                decision: LifecycleDecision::NoDecision,
+                decision: if refused {
+                    LifecycleDecision::Blocked {
+                        reason: "fixture read refusal",
+                    }
+                } else {
+                    LifecycleDecision::NoDecision
+                },
                 prompt_delivery,
             }
         })
@@ -383,7 +395,7 @@ async fn exchange_tool(name: &str, input: Value, plan_mode: bool, replay: bool) 
     exchange_tool_shapes(
         json!({"name":name,"kind":"edit","rawInput":input}),
         json!({"name":name,"rawInput":input}),
-        json!([{"content":{"type":"text","text":"fixture result"}}]),
+        json!({"content":[{"content":{"type":"text","text":"fixture result"}}]}),
         plan_mode,
         replay,
     )
@@ -393,7 +405,7 @@ async fn exchange_tool(name: &str, input: Value, plan_mode: bool, replay: bool) 
 async fn exchange_tool_shapes(
     mut requested: Value,
     mut observed: Value,
-    result_content: Value,
+    mut result: Value,
     plan_mode: bool,
     replay: bool,
 ) -> ToolExchange {
@@ -423,10 +435,10 @@ async fn exchange_tool_shapes(
     observed["sessionUpdate"] = "tool_call".into();
     observed["toolCallId"] = "write-1".into();
     let call = notification(observed);
-    let result = notification(json!({
-        "sessionUpdate": "tool_call_update", "toolCallId": "write-1", "status": "completed",
-        "content": result_content,
-    }));
+    result["sessionUpdate"] = "tool_call_update".into();
+    result["toolCallId"] = "write-1".into();
+    result["status"] = "completed".into();
+    let result = notification(result);
     fs::write(
         root.join("tool-events.jsonl"),
         format!("{call}\n{result}\n{result}\n"),
@@ -572,7 +584,16 @@ async fn play_tool_notifications(
     call: Option<Value>,
     updates: [Value; 2],
 ) -> (Vec<Value>, Arc<Port>) {
+    play_tool_notifications_with_read_policy(call, updates, false).await
+}
+
+async fn play_tool_notifications_with_read_policy(
+    call: Option<Value>,
+    updates: [Value; 2],
+    refuse_read: bool,
+) -> (Vec<Value>, Arc<Port>) {
     let (workspace, rig, host, port) = fixture(false);
+    port.refuse_read.store(refuse_read, Ordering::SeqCst);
     let root = &workspace.0;
     let event = |update| {
         json!({
@@ -722,19 +743,24 @@ async fn grok_terminal_update_without_admission_fails_closed() {
 
 #[tokio::test]
 async fn grok_tool_text_without_status_keeps_legacy_completion() {
-    let update = tool_update(None, result_text());
-    let call = json!({"name":"Read","rawInput":{"file_path":"target.txt"}});
-    let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
-    let mut results = frames
-        .iter()
-        .filter(|frame| frame["tool_call_id"] == "observed-1" && frame["status"] == "completed");
-    assert_eq!(
-        results.next().unwrap()["result"]["output"],
-        "fixture result"
-    );
-    assert!(results.next().is_none());
-    assert_eq!(port.tools.lock().unwrap()[1].0, LifecycleEvent::AfterTool);
-    assert!(frames.iter().any(|frame| frame["done"] == true));
+    for explicit_null in [false, true] {
+        let mut update = tool_update(None, result_text());
+        if explicit_null {
+            update["status"] = Value::Null;
+        }
+        let call = json!({"name":"Read","rawInput":{"file_path":"target.txt"}});
+        let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
+        let mut results = frames.iter().filter(|frame| {
+            frame["tool_call_id"] == "observed-1" && frame["status"] == "completed"
+        });
+        assert_eq!(
+            results.next().unwrap()["result"]["output"],
+            "fixture result"
+        );
+        assert!(results.next().is_none());
+        assert_eq!(port.tools.lock().unwrap()[1].0, LifecycleEvent::AfterTool);
+        assert!(frames.iter().any(|frame| frame["done"] == true));
+    }
 }
 
 #[tokio::test]
@@ -758,4 +784,22 @@ async fn grok_tool_progress_cannot_replace_the_completed_output() {
     assert_eq!(hooks.len(), 2);
     assert_eq!(hooks[1].0, LifecycleEvent::AfterTool);
     assert_eq!(hooks[1].1["tool_response"]["output"], "fixture result");
+}
+
+#[tokio::test]
+async fn grok_suppressed_read_ignores_progress_with_text_and_terminal_result() {
+    let call = json!({"name":"Read","rawInput":{"file_path":"target.txt"}});
+    let progress = tool_update(Some("in_progress"), result_text());
+    let completed = tool_update(Some("completed"), result_text());
+    let (frames, port) =
+        play_tool_notifications_with_read_policy(Some(call), [progress, completed], true).await;
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["tool_call_id"] != "observed-1")
+    );
+    let hooks = port.tools.lock().unwrap();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0].0, LifecycleEvent::BeforeTool);
 }

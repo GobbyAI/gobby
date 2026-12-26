@@ -66,6 +66,7 @@ async fn provider_death_does_not_replay_and_next_turn_launches() {
 async fn unapproved_tool_retires_the_peer_and_next_turn_launches() {
     let (workspace, rig, host, _) = fixture(false);
     let root = &workspace.0;
+    *rig.fake.system_prompt_override.lock().unwrap() = Some("fresh session context".into());
     let report = json!({
         "jsonrpc":"2.0","method":"_x.ai/session_notification",
         "params":{"sessionId":"local-acp","update":{
@@ -78,7 +79,11 @@ async fn unapproved_tool_retires_the_peer_and_next_turn_launches() {
     release_turn(root);
     let first = outcome(&rig, TURN).await;
     assert!(first.iter().any(|frame| frame["type"] == "error"));
-    assert_eq!(launches(root).len(), 1);
+    let starts = launches(root);
+    assert_eq!(starts.len(), 1);
+    let first_pid = starts[0].split_whitespace().next().unwrap();
+    let exits = fs::read_to_string(root.join("exits")).unwrap();
+    assert!(exits.lines().any(|pid| pid == first_pid));
 
     fs::remove_file(root.join("tool-events.jsonl")).unwrap();
     send_turn(&rig, "after-tool-refusal").await;
@@ -87,6 +92,8 @@ async fn unapproved_tool_retires_the_peer_and_next_turn_launches() {
     assert!(second.iter().any(|frame| frame["done"] == true));
     assert_eq!(launches(root).len(), 2);
     assert_eq!(prompts(root), 2);
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("fresh session context").count(), 2);
 }
 
 #[tokio::test]
@@ -150,6 +157,69 @@ async fn switch_model_without_resume_or_load_keeps_old_peer() {
     assert!(switched.is_err());
     assert!(next.iter().any(|frame| frame["done"] == true));
     assert_eq!(launches(root).len(), 1);
+    assert_eq!(prompts(root), 2);
+}
+
+#[tokio::test]
+async fn switch_model_on_resume_only_provider_reuses_history() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("resume-only"), "").unwrap();
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    assert!(
+        outcome(&rig, TURN)
+            .await
+            .iter()
+            .any(|frame| frame["done"] == true)
+    );
+
+    host.switch_model(&target(), "new-model").await.unwrap();
+    send_turn(&rig, "after-switch").await;
+    let next = outcome(&rig, "after-switch").await;
+    host.stop(&target()).await.unwrap();
+    assert!(next.iter().any(|frame| frame["done"] == true));
+    let starts = launches(root);
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1].contains("--model new-model"));
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
+    assert!(requests.contains("\"method\":\"session/resume\""));
+    assert!(requests.contains("\"model\":\"new-model\""));
+}
+
+#[tokio::test]
+async fn switch_model_refuses_replacement_that_cannot_attach_and_keeps_old_model() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("resume-only"), "").unwrap();
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    assert!(
+        outcome(&rig, TURN)
+            .await
+            .iter()
+            .any(|frame| frame["done"] == true)
+    );
+
+    host.switch_model(&target(), "new-model").await.unwrap();
+    fs::remove_file(root.join("resume-only")).unwrap();
+    send_turn(&rig, "capabilities-lost").await;
+    let refused = outcome(&rig, "capabilities-lost").await;
+    assert!(refused.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(launches(root).len(), 2);
+    assert_eq!(prompts(root), 1);
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
+
+    fs::write(root.join("resume-only"), "").unwrap();
+    send_turn(&rig, "old-model").await;
+    let next = outcome(&rig, "old-model").await;
+    host.stop(&target()).await.unwrap();
+    assert!(next.iter().any(|frame| frame["done"] == true));
+    let starts = launches(root);
+    assert_eq!(starts.len(), 3);
+    assert!(starts[2].contains("--model old"));
     assert_eq!(prompts(root), 2);
 }
 
