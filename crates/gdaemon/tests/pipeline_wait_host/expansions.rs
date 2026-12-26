@@ -71,19 +71,27 @@ fn assert_pending(wait: Pin<&mut impl Future>) {
 }
 
 #[test]
-fn expansion_slot_reads_only_durable_terminal_outcomes() {
+fn expansion_slot_leaves_unfinished_runs_pending_and_reads_terminal_outcomes() {
     let fixture = fixture();
     let reads = CompletionReads::native(Arc::clone(&fixture.pool));
     for (status, auto_apply) in [
         ("pending", true),
         ("running", true),
         ("compiled", true),
-        ("compiled", false),
         ("applying", true),
     ] {
         let id = run(&fixture, status, 60, auto_apply);
         assert_eq!(fixture.run(reads.read(id)), Ok(DurableCompletion::Pending));
     }
+    let legacy = run(&fixture, "compiled", 60, true);
+    fixture.query(
+        "UPDATE expansion_runs SET options_json = '{}' WHERE id = $1",
+        &[&legacy],
+    );
+    assert_eq!(
+        fixture.run(reads.read(legacy)),
+        Ok(DurableCompletion::Pending)
+    );
     for status in ["completed", "failed", "cancelled"] {
         let id = run(&fixture, status, 60, true);
         let Ok(DurableCompletion::Settled(outcome)) = fixture.run(reads.read(id)) else {
@@ -99,6 +107,23 @@ fn expansion_slot_reads_only_durable_terminal_outcomes() {
         fixture.run(reads.read(DONE)),
         Ok(DurableCompletion::Missing)
     );
+}
+
+#[test]
+fn compile_only_expansion_settles_a_durable_wait_at_compiled() {
+    let fixture = fixture();
+    let id = run(&fixture, "compiled", 60, false);
+    let reads = CompletionReads::native(Arc::clone(&fixture.pool));
+
+    let read = fixture.run(reads.read(id));
+    let Ok(DurableCompletion::Settled(outcome)) = read else {
+        panic!("a committed compile-only run must settle its waiter: {read:?}");
+    };
+    assert_eq!(outcome["status"], "compiled");
+    assert_eq!(outcome["run"]["id"], id.to_string());
+    assert_eq!(outcome["run"]["status"], "compiled");
+    assert_eq!(outcome["run"]["options"]["auto_apply"], false);
+    assert_eq!(row(&fixture, id).0, "compiled");
 }
 
 #[test]
