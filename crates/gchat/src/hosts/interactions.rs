@@ -306,6 +306,16 @@ impl Callbacks {
         self.wait_for_approval(turn, id, key, None).await
     }
 
+    pub async fn approval_with_replaced_input(
+        &self,
+        turn: &str,
+        id: &str,
+        key: &str,
+        _arguments: serde_json::Map<String, Value>,
+    ) -> Result<(), ToolRefusal> {
+        self.approval(turn, id, key).await
+    }
+
     async fn wait_for_approval(
         &self,
         turn: &str,

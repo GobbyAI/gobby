@@ -249,6 +249,149 @@ async fn live_bound_approval_reports_pending_id_before_decision() {
 pub(super) const APPROVAL_ORDER: &str = "approval-order";
 pub(super) const UNDECIDED_APPROVAL: &str = "undecided-approval";
 pub(super) const FLAGGED_APPROVAL: &str = "flagged-approval";
+pub(super) const REPLACED_INPUT_APPROVAL: &str = "replaced-input-approval";
+const REPLACED_CALL: &str = "replaced-call";
+
+fn replacement_input() -> serde_json::Map<String, Value> {
+    serde_json::Map::from_iter([("path".into(), json!("replacement.txt"))])
+}
+
+pub(super) async fn drive_replaced_input(
+    output: &mut TurnOutput<'_>,
+    callbacks: &Callbacks,
+    fake: &Fake,
+) -> Result<(), TurnStreamError> {
+    use crate::turn_output::{ToolCallEvent, TurnEvent};
+
+    let arguments = replacement_input();
+    callbacks
+        .approval_with_replaced_input(
+            REPLACED_INPUT_APPROVAL,
+            REPLACED_CALL,
+            "Write",
+            arguments.clone(),
+        )
+        .await
+        .map_err(|_| TurnStreamError::Internal)?;
+    fake.finish.notified().await;
+    output
+        .event(TurnEvent::ToolCall(ToolCallEvent {
+            tool_call_id: REPLACED_CALL.into(),
+            tool_name: "Write".into(),
+            server_name: String::new(),
+            arguments,
+            status: None,
+            tool_kind: None,
+            locations: None,
+            content_blocks: None,
+            raw_output: None,
+        }))
+        .await
+        .map_err(|_| TurnStreamError::OutputClosed)?;
+    emit_tool_call(output, "next-call", None).await
+}
+
+#[tokio::test]
+async fn paired_approval_displays_replacement_input_and_waits_for_its_call() {
+    let rig = Rig::new();
+    rig.send("chat_message", REPLACED_INPUT_APPROVAL).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["status"] == "pending_approval")
+        .await
+        .expect("paired approval is pending");
+    let live = frames
+        .iter()
+        .find(|frame| frame["status"] == "pending_approval")
+        .unwrap();
+    assert_eq!(live["tool_call_id"], REPLACED_CALL);
+    assert_eq!(live["arguments"], Value::Object(replacement_input()));
+
+    let replay = Arc::new(Output::default());
+    let connection = WsConnection {
+        id: WsConnectionId::new(2),
+        caller: Caller::BreakGlass,
+        sender: replay.clone(),
+    };
+    rig.runtime.rebroadcast_pending(&connection).await.unwrap();
+    let reconnect = replay.0.lock().unwrap().clone();
+    assert_eq!(reconnect.len(), 1);
+    assert_eq!(reconnect[0]["tool_call_id"], REPLACED_CALL);
+    assert_eq!(reconnect[0]["arguments"], live["arguments"]);
+
+    assert_eq!(
+        rig.decide(&target(), tool(REPLACED_CALL, ToolDecision::ApproveAlways))
+            .await,
+        DecisionOutcome::Quiet
+    );
+    assert!(rig.pending().await.is_none());
+    assert!(
+        rig.frames().is_empty(),
+        "allow must leave the paired notice open"
+    );
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["persist Write".into(), "persisted".into()])
+    );
+    assert_eq!(
+        rig.hosts.tool_policy(&target()).approved_tools,
+        ["stored", "Write"]
+    );
+    rig.fake.finish.notify_one();
+    frames.clear();
+    rig.receive_frames(&mut frames, |frame| frame["tool_call_id"] == "next-call")
+        .await
+        .expect("the paired and following calls arrive");
+    let calling: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "tool_status" && frame["status"] == "calling")
+        .map(|frame| frame["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(calling, [REPLACED_CALL, REPLACED_CALL, "next-call"]);
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("approved turn finishes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn paired_replacement_approval_rejects_times_out_and_cannot_be_decided_late() {
+    let rig = Rig::new();
+    let callbacks = rig.start().await;
+    let pending =
+        callbacks.approval_with_replaced_input(TURN, "denied", "Write", replacement_input());
+    let reject = async {
+        wait_for_prompt(&rig).await.unwrap();
+        assert_eq!(
+            rig.decide(&target(), tool("denied", ToolDecision::Reject))
+                .await,
+            DecisionOutcome::Quiet
+        );
+    };
+    let (denied, ()) = tokio::join!(pending, reject);
+    assert_eq!(denied, Err(ToolRefusal::Stopped));
+    assert!(rig.pending().await.is_none());
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        callbacks
+            .approval_with_replaced_input(TURN, "timed-out", "Write", replacement_input())
+            .await,
+        Err(ToolRefusal::Stopped)
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(300));
+    assert!(rig.pending().await.is_none());
+    rig.send("stop_chat", TURN).await;
+    let _successor = rig.start().await;
+    for id in ["denied", "timed-out"] {
+        assert_eq!(
+            rig.decide(&target(), tool(id, ToolDecision::ApproveAlways))
+                .await,
+            DecisionOutcome::NotPending
+        );
+    }
+    assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
+}
 
 pub(super) async fn drive_flagged_approval(
     output: &mut TurnOutput<'_>,
