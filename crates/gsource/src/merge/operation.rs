@@ -75,6 +75,12 @@ impl Error {
             Self::Store => {
                 json!({"success": false, "error": "Merge storage or write authority unavailable", "error_code": "merge_storage_unavailable"})
             }
+            Self::Git(GitVerificationError::RefusedSetting(name)) => mutation_unavailable(
+                &format!("{action}: the repository's Git setting {name} is not admitted"),
+            ),
+            Self::Git(GitVerificationError::RefusedLink(path)) => mutation_unavailable(&format!(
+                "{action}: the symbolic link {path} differs between the branches"
+            )),
             Self::Git(_) | Self::Refused => mutation_unavailable(action),
         }
     }
@@ -158,8 +164,9 @@ impl<'a> Checkout<'a> {
     }
 
     /// Runs `f` in one transaction. A failure after a changing command reads the binding once
-    /// more, before the rollback: a loss answers [`Error::Unsettled`], and anything else, a
-    /// failed read included, keeps the original failure.
+    /// more, before the rollback: a loss answers [`Error::Unsettled`], and so does a `Denied` or
+    /// `Missing` from `f` itself. Anything else, a failed read included, keeps the original
+    /// failure.
     pub async fn transaction<T>(
         &self,
         f: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,

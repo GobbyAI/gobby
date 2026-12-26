@@ -1,5 +1,6 @@
 //! Live Git runs are anchored to the observed checkout, including across awaits.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -17,9 +18,36 @@ use serde_json::{Value, json};
 
 use super::GitVerificationError as Error;
 
+/// The daemon's limit for reading a checkout, `OUTPUT_MAX` in `checkout_read.rs`.
 const OUTPUT_MAX: u64 = 8 * 1024 * 1024;
+/// The daemon's limit for one file, `FILE_MAX` in `checkout_create_effects.rs`.
 const FILE_MAX: u64 = 1024 * 1024;
+/// The Python merge resolver's limit for one Git merge, in `worktrees/merge/resolver.py`.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+/// The mode Git gives a tracked symbolic link.
+const LINK: &str = "120000 ";
+/// Names one `git check-attr` process gets.
+const ATTR_BATCH: usize = 1024;
+
+/// What every child runs with, whatever the repository sets. The guard reads the same table.
+const FIXED: [(&str, &str); 16] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.attributesFile", "/dev/null"),
+    ("core.useReplaceRefs", "false"),
+    ("core.untrackedCache", "false"),
+    ("core.splitIndex", "false"),
+    ("core.sparseCheckout", "false"),
+    ("core.protectHFS", "true"),
+    ("core.protectNTFS", "true"),
+    ("commit.gpgSign", "false"),
+    ("merge.autoStash", "false"),
+    ("rerere.enabled", "false"),
+    ("submodule.recurse", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("protocol.allow", "never"),
+];
 
 pub(super) struct Repository {
     root: OwnedFd,
@@ -141,32 +169,11 @@ impl Repository {
             .envs(env.iter().copied())
             .env("LC_ALL", "C")
             .env("GIT_EDITOR", "false")
-            .args([
-                "-c",
-                "core.untrackedCache=false",
-                "-c",
-                "core.splitIndex=false",
-                "-c",
-                "core.sparseCheckout=false",
-                "-c",
-                "core.protectHFS=true",
-                "-c",
-                "core.protectNTFS=true",
-                "-c",
-                "commit.gpgSign=false",
-                "-c",
-                "merge.autoStash=false",
-                "-c",
-                "rerere.enabled=false",
-                "-c",
-                "submodule.recurse=false",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "maintenance.auto=false",
-                "-c",
-                "protocol.allow=never",
-            ])
+            .args(
+                FIXED
+                    .iter()
+                    .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
+            )
             .args(args);
         let output = run_git_in_held_directory_capped(
             &self.root,
@@ -280,68 +287,11 @@ impl Repository {
         for record in raw.split_terminator('\0') {
             let (key, value) = record.split_once('\n').unwrap_or((record, ""));
             let key = key.to_ascii_lowercase();
-            let allowed = matches!(
-                key.as_str(),
-                "core.repositoryformatversion"
-                    | "core.filemode"
-                    | "core.bare"
-                    | "core.logallrefupdates"
-                    | "core.ignorecase"
-                    | "core.precomposeunicode"
-                    | "core.autocrlf"
-                    | "core.safecrlf"
-                    | "core.eol"
-                    | "core.symlinks"
-                    | "user.name"
-                    | "user.email"
-                    | "user.useconfigonly"
-                    | "commit.gpgsign"
-                    | "extensions.objectformat"
-                    | "extensions.refstorage"
-                    | "init.defaultbranch"
-                    | "pull.rebase"
-                    | "pull.ff"
-                    | "push.default"
-                    | "core.hookspath"
-                    | "core.fsmonitor"
-                    | "core.attributesfile"
-                    | "core.usereplacerefs"
-                    | "core.untrackedcache"
-                    | "core.splitindex"
-                    | "core.sparsecheckout"
-                    | "core.protecthfs"
-                    | "core.protectntfs"
-                    | "merge.autostash"
-                    | "rerere.enabled"
-                    | "submodule.recurse"
-                    | "gc.auto"
-                    | "maintenance.auto"
-                    | "protocol.allow"
-            ) || (key.starts_with("branch.")
-                && (key.ends_with(".remote") || key.ends_with(".merge")))
-                || (key.starts_with("remote.")
-                    && (key.ends_with(".url") || key.ends_with(".fetch")));
-            if !allowed
-                || value.contains(['\n', '\r'])
-                || (matches!(key.as_str(), "core.hookspath" | "core.attributesfile")
-                    && value != "/dev/null")
-                || (matches!(
-                    key.as_str(),
-                    "core.fsmonitor"
-                        | "core.usereplacerefs"
-                        | "core.untrackedcache"
-                        | "core.splitindex"
-                        | "core.sparsecheckout"
-                        | "merge.autostash"
-                        | "rerere.enabled"
-                        | "submodule.recurse"
-                        | "maintenance.auto"
-                ) && value != "false")
-                || (key == "protocol.allow" && value != "never")
-                || (matches!(key.as_str(), "core.protecthfs" | "core.protectntfs")
-                    && value != "true")
-            {
-                return Err(Error::ExecutionUnavailable);
+            if !admitted_setting(&key, value) {
+                // The middle part may name a branch, a remote or a private path.
+                let section = key.split('.').next().unwrap_or_default();
+                let last = key.rsplit('.').next().unwrap_or_default();
+                return Err(Error::RefusedSetting(format!("{section}.{last}")));
             }
         }
         Ok(())
@@ -356,52 +306,78 @@ impl Repository {
         let mut names = Vec::new();
         for line in paths.split_terminator('\0') {
             let (mode, name) = line.split_once('\t').ok_or(Error::RefusedCheckout)?;
-            if !mode.starts_with("100") || !safe_git_path(name) {
+            // A tracked link is admitted here and compared by `preflight`; a gitlink never is.
+            let link = mode.starts_with(LINK) && !is_attributes_file(name);
+            if !(mode.starts_with("100") || link) || !safe_git_path(name) {
                 return refused();
             }
-            if name.ends_with(".gitattributes") {
+            if is_attributes_file(name) {
                 let data = if let Some(target) = target {
                     self.text(&["show", &format!("{target}:{name}")]).await?
                 } else {
                     self.read_file(name).await?
                 };
-                if data
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with('#'))
-                    .flat_map(str::split_whitespace)
-                    .any(|token| {
-                        token.starts_with("filter=")
-                            || token.starts_with("merge=")
-                            || token.starts_with("diff=")
-                            || token.starts_with("working-tree-encoding=")
-                    })
-                {
+                if !data.lines().all(admitted_attributes) {
                     return Err(Error::ExecutionUnavailable);
                 }
             }
             names.push(name);
         }
-        for batch in names.chunks(64) {
-            let mut args = vec![
-                "check-attr",
-                "-z",
-                "filter",
-                "diff",
-                "merge",
-                "working-tree-encoding",
-                "--",
-            ];
+        // `diff` is left out: a named diff driver runs only through a `diff` setting, and
+        // `config` admits none.
+        const ATTRS: [&str; 3] = ["filter", "merge", "working-tree-encoding"];
+        for batch in names.chunks(ATTR_BATCH) {
+            let mut args = vec!["check-attr", "-z"];
+            args.extend(ATTRS);
+            args.push("--");
             args.extend_from_slice(batch);
             let attrs = self.text(&args).await?;
             let fields = attrs.split_terminator('\0').collect::<Vec<_>>();
-            if fields.len() != batch.len() * 12
-                || fields
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .any(|a| !matches!(a[2], "unspecified" | "set" | "unset"))
+            let asked = batch
+                .iter()
+                .flat_map(|name| ATTRS.map(|attribute| (*name, attribute)));
+            if fields.len() != batch.len() * ATTRS.len() * 3
+                || !fields.as_chunks::<3>().0.iter().zip(asked).all(
+                    |([path, attribute, value], asked)| {
+                        (*path, *attribute) == asked
+                            && (matches!(*value, "unspecified" | "set" | "unset")
+                                || (*attribute == "merge" && built_in_merge(value)))
+                    },
+                )
             {
                 return Err(Error::ExecutionUnavailable);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every tracked link of a commit, with the blob that holds its target.
+    async fn links(&self, commit: &str) -> Result<BTreeSet<(String, String)>, Error> {
+        let tree = self.text(&["ls-tree", "-r", "-z", commit]).await?;
+        tree.split_terminator('\0')
+            .filter(|line| line.starts_with(LINK))
+            .map(|line| {
+                let (entry, name) = line.split_once('\t').ok_or(Error::RefusedCheckout)?;
+                let blob = entry.rsplit(' ').next().ok_or(Error::RefusedCheckout)?;
+                Ok((name.to_owned(), blob.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Refuses a change to any tracked link between HEAD, the target and their merge bases. With
+    /// the same links at the same paths on every side, no path above one has changed either.
+    async fn links_unchanged(&self, target: &str) -> Result<(), Error> {
+        let bases = self.run(&["merge-base", "--all", "HEAD", target]).await?;
+        let bases = match bases.status {
+            // Histories without a common commit have no base to compare.
+            GitExit::Code(1) if bases.stdout.is_empty() => String::new(),
+            _ => stdout(bases)?,
+        };
+        let head = self.links("HEAD").await?;
+        for commit in std::iter::once(target).chain(bases.split_ascii_whitespace()) {
+            let other = self.links(commit).await?;
+            if let Some((path, _)) = head.symmetric_difference(&other).next() {
+                return Err(Error::RefusedLink(path.clone()));
             }
         }
         Ok(())
@@ -546,6 +522,7 @@ impl Repository {
         self.config().await?;
         self.check_attrs(None).await?;
         self.check_attrs(Some(target)).await?;
+        self.links_unchanged(target).await?;
         let changed = self
             .text(&[
                 "diff",
@@ -634,6 +611,80 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+/// Whether a lowercase key may hold this value. The list is closed: a setting is here because
+/// every child overrides it, or because Git runs nothing and converts nothing on its account.
+fn admitted_setting(key: &str, value: &str) -> bool {
+    if value.contains(['\n', '\r']) {
+        return false;
+    }
+    if let Some((name, fixed)) = FIXED
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        return match *name {
+            "core.hooksPath" => !value.is_empty(),
+            "commit.gpgSign" | "gc.auto" => true,
+            // Old Git reads a boolean here as the path of a program, so `fsmonitor` stays strict.
+            _ => value == *fixed,
+        };
+    }
+    let part = |section: &str, last: &str| {
+        key.strip_prefix(section)
+            .and_then(|rest| rest.strip_suffix(last))
+            .is_some_and(|name| !name.is_empty())
+    };
+    match key {
+        "core.repositoryformatversion"
+        | "core.filemode"
+        | "core.bare"
+        | "core.logallrefupdates"
+        | "core.ignorecase"
+        | "core.precomposeunicode"
+        | "core.autocrlf"
+        | "core.safecrlf"
+        | "core.eol"
+        | "core.symlinks"
+        | "user.name"
+        | "user.email"
+        | "user.useconfigonly"
+        | "extensions.objectformat"
+        | "extensions.refstorage"
+        | "init.defaultbranch"
+        | "pull.rebase"
+        | "pull.ff"
+        | "push.default" => true,
+        // Other tools write these; Git reads none of them.
+        "coderabbit.basebranch" | "coderabbit.defaultbranch" => !value.is_empty(),
+        _ if part("branch.", ".vscode-merge-base") => !value.is_empty(),
+        _ => {
+            part("branch.", ".remote")
+                || part("branch.", ".merge")
+                || part("remote.", ".url")
+                || part("remote.", ".fetch")
+        }
+    }
+}
+
+/// Whether one line of an attributes file is free of attributes that hide an overlap, run a
+/// filter or convert text. Split as Git splits it, so no other blank can hide one.
+fn admitted_attributes(line: &str) -> bool {
+    let blanks = [' ', '\t', '\r'];
+    line.trim_start_matches(blanks).starts_with('#')
+        || line.split(blanks).all(|token| {
+            token.strip_prefix("merge=").is_none_or(built_in_merge)
+                && !token.starts_with("filter=")
+                && !token.starts_with("working-tree-encoding=")
+        })
+}
+
+fn built_in_merge(name: &str) -> bool {
+    matches!(name, "text" | "binary")
+}
+
+fn is_attributes_file(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".gitattributes")
 }
 
 /// The output of a command that must have succeeded, without its last line ending.

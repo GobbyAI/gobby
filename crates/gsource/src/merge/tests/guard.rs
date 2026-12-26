@@ -74,36 +74,65 @@ fn settings_that_cannot_reach_a_child_are_admitted() -> Result<()> {
 #[test]
 fn every_other_setting_is_refused() -> Result<()> {
     let repo = plain()?;
-    let snippets = [
+    // Each snippet with the name its refusal gives.
+    let cases = [
         // Near misses of the admitted names.
-        "[branch \"main\"]\n\tvscode-merge-base-extra = origin/main",
-        "[branch \"main\"]\n\tdescription = text",
-        "[vscode-merge-base]\n\tmain = origin/main",
-        "[coderabbit]\n\tother = main",
-        "[coderabbit \"nested\"]\n\tbaseBranch = main",
+        (
+            "[branch \"main\"]\n\tvscode-merge-base-extra = origin/main",
+            "branch.vscode-merge-base-extra",
+        ),
+        (
+            "[branch \"main\"]\n\tdescription = text",
+            "branch.description",
+        ),
+        (
+            "[vscode-merge-base]\n\tmain = origin/main",
+            "vscode-merge-base.main",
+        ),
+        ("[coderabbit]\n\tother = main", "coderabbit.other"),
+        (
+            "[coderabbit \"nested\"]\n\tbaseBranch = main",
+            "coderabbit.basebranch",
+        ),
         // Malformed values of admitted names.
-        "[core]\n\thooksPath",
-        "[core]\n\thooksPath = \"one\\ntwo\"",
-        "[branch \"main\"]\n\tvscode-merge-base = \"one\\ntwo\"",
-        "[coderabbit]\n\tbaseBranch = \"one\\ntwo\"",
+        ("[core]\n\thooksPath", "core.hookspath"),
+        ("[core]\n\thooksPath = \"one\\ntwo\"", "core.hookspath"),
+        (
+            "[branch \"main\"]\n\tvscode-merge-base = \"one\\ntwo\"",
+            "branch.vscode-merge-base",
+        ),
+        (
+            "[coderabbit]\n\tbaseBranch = \"one\\ntwo\"",
+            "coderabbit.basebranch",
+        ),
         // Old Git reads a boolean here as the path of a hook.
-        "[core]\n\tfsmonitor = true",
-        "[core]\n\tfsmonitor = .githooks/monitor",
-        "[core]\n\tsparseCheckout = true",
+        ("[core]\n\tfsmonitor = true", "core.fsmonitor"),
+        ("[core]\n\tfsmonitor = .githooks/monitor", "core.fsmonitor"),
+        ("[core]\n\tsparseCheckout = true", "core.sparsecheckout"),
         // Settings that name a program.
-        "[diff]\n\texternal = fixture",
-        "[diff \"python\"]\n\tcommand = fixture",
-        "[diff \"python\"]\n\ttextconv = fixture",
-        "[merge \"fixture\"]\n\tdriver = fixture",
-        "[filter \"fixture\"]\n\tclean = fixture",
-        "[filter \"fixture\"]\n\tprocess = fixture",
-        "[gpg]\n\tprogram = fixture",
-        "[include]\n\tpath = fixture",
-        "[extensions]\n\tworktreeConfig = true",
+        ("[diff]\n\texternal = fixture", "diff.external"),
+        ("[diff \"python\"]\n\tcommand = fixture", "diff.command"),
+        ("[diff \"python\"]\n\ttextconv = fixture", "diff.textconv"),
+        ("[merge \"fixture\"]\n\tdriver = fixture", "merge.driver"),
+        ("[filter \"fixture\"]\n\tclean = fixture", "filter.clean"),
+        (
+            "[filter \"fixture\"]\n\tprocess = fixture",
+            "filter.process",
+        ),
+        ("[gpg]\n\tprogram = fixture", "gpg.program"),
+        ("[include]\n\tpath = fixture", "include.path"),
+        (
+            "[extensions]\n\tworktreeConfig = true",
+            "extensions.worktreeconfig",
+        ),
     ];
+    let expected = cases.map(|(snippet, name)| {
+        let refusal = GitVerificationError::RefusedSetting(name.to_owned());
+        (snippet, Some(refusal))
+    });
     assert_eq!(
-        refusals(repo.path(), CONFIG, &snippets)?,
-        unavailable(&snippets)
+        refusals(repo.path(), CONFIG, &cases.map(|(snippet, _)| snippet))?,
+        expected
     );
     Ok(())
 }
@@ -159,6 +188,73 @@ fn attributes_that_hide_overlaps_or_convert_text_are_refused() -> Result<()> {
         refusals(repo.path(), ".git/info/attributes", &snippets)?,
         unavailable(&snippets)
     );
+    Ok(())
+}
+
+/// Only Git's own blanks separate attributes and indent a comment.
+#[test]
+fn an_unusual_blank_or_file_name_hides_no_attribute() -> Result<()> {
+    let repo = plain()?;
+    let snippets = [
+        "\u{a0}# filter=fixture",
+        "*.txt merge=text\u{c}fixture",
+        "*.txt merge=text\u{a0}fixture",
+    ];
+    fs::write(repo.path().join(".gitattributes"), "")?;
+    git(repo.path(), &["add", "."], 0)?;
+    assert_eq!(
+        refusals(repo.path(), ".gitattributes", &snippets)?,
+        unavailable(&snippets)
+    );
+    // A file system that ignores case gives Git this file for `.gitattributes`.
+    fs::create_dir(repo.path().join("nested"))?;
+    fs::write(
+        repo.path().join("nested/.GitAttributes"),
+        "*.none filter=fixture\n",
+    )?;
+    git(repo.path(), &["add", "."], 0)?;
+    assert_eq!(
+        status(repo.path()),
+        Some(GitVerificationError::ExecutionUnavailable)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_diff_with_a_named_attribute_runs_no_program() -> Result<()> {
+    let repo = plain()?;
+    let root = repo.path().canonicalize()?;
+    fs::write(root.join(".gitattributes"), "*.txt diff=fixture\n")?;
+    git(&root, &["add", "."], 0)?;
+    git(&root, &["commit", "-m", "attributes"], 0)?;
+    fs::write(root.join("file.txt"), "changed\n")?;
+    let program = root.join(".git/fixture-driver");
+    let marker = root.join(".git/fixture-driver-ran");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n: > '{}'\n",
+            marker.to_str().expect("UTF-8 root")
+        ),
+    )?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+
+    let open = Repository::open(&root, TIMEOUT).await.expect("admitted");
+    let diff = open.text(&["diff", "HEAD"]).await.expect("diff");
+    assert!(diff.contains("-text\n+changed"), "{diff}");
+
+    let program = program.to_str().expect("UTF-8 root");
+    git(&root, &["config", "diff.fixture.command", program], 0)?;
+    git(&root, &["diff", "HEAD"], 0)?;
+    assert!(marker.exists(), "the driver runs under an ordinary Git");
+    fs::remove_file(&marker)?;
+    assert_eq!(
+        Repository::open(&root, TIMEOUT).await.err(),
+        Some(GitVerificationError::RefusedSetting(
+            "diff.command".to_owned()
+        ))
+    );
+    assert!(!marker.exists());
     Ok(())
 }
 
@@ -233,6 +329,12 @@ fn a_tracked_link_is_admitted_and_a_gitlink_is_not() -> Result<()> {
     assert_eq!(status(root), None);
     let entry = format!("160000,{},nested", oid(root, "HEAD")?);
     git(root, &["update-index", "--add", "--cacheinfo", &entry], 0)?;
+    assert_eq!(status(root), Some(GitVerificationError::RefusedCheckout));
+
+    let attributes = plain()?;
+    let root = attributes.path();
+    symlink("file.txt", root.join(".gitattributes"))?;
+    git(root, &["add", ".gitattributes"], 0)?;
     assert_eq!(status(root), Some(GitVerificationError::RefusedCheckout));
     Ok(())
 }
@@ -359,6 +461,12 @@ async fn a_merge_that_turns_a_link_into_a_directory_is_refused() -> Result<()> {
 async fn a_merge_that_replaces_the_directory_above_a_link_is_refused() -> Result<()> {
     let above = replace_the_directory_above_a_link;
     assert_link_change_refused(no_change, above, "nested/inner-link").await
+}
+
+/// Both tips agree on the link here; only the merge base does not have it.
+#[tokio::test]
+async fn a_link_added_alike_on_both_sides_is_refused() -> Result<()> {
+    assert_link_change_refused(add_link, add_link, "added-link").await
 }
 
 #[tokio::test]

@@ -103,6 +103,10 @@ pub enum GitVerificationError {
     Metadata(MetadataRefusal),
     /// Git configuration trust has yet to be established for execution.
     ExecutionUnavailable,
+    /// The repository sets something the guard does not admit, named by section and last part.
+    RefusedSetting(String),
+    /// The merge would add, change or remove the tracked link at this path.
+    RefusedLink(String),
 }
 
 /// Check the dormant Git status policy without starting a process.
