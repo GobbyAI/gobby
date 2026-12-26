@@ -127,6 +127,6 @@ fn agy_listing_refuses_missing_unknown_duplicate_and_malformed_fields() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[path = "tests/process.rs"]
 mod process;

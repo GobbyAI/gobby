@@ -51,11 +51,15 @@ fi
 
 const WRAPPER: &str = r#"#!/bin/sh
 printf '%s\n' child >> children
+test "$1" = "$PWD/runner.mjs" || exit 2
+shift
 test "$1" = --settings && test "$2" = "$PWD/srt.json" && test -f "$2" &&
 test "$3" = --violations && test "$5" = -- || exit 2
 shift 5
 exec "$@"
 "#;
+
+const RUNTIME_PACKAGE: &str = "node_modules/@anthropic-ai/sandbox-runtime/package.json";
 
 struct Fixture {
     _directory: TempDir,
@@ -72,13 +76,22 @@ impl Fixture {
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             .expect("fixture executable timestamp");
         script(&root.join("srt"), WRAPPER);
+        fs::write(root.join("runner.mjs"), "// fixture runner\n").expect("fixture runner");
+        fs::create_dir_all(root.join("node_modules/@anthropic-ai/sandbox-runtime"))
+            .expect("fixture package directory");
+        fs::write(
+            root.join(RUNTIME_PACKAGE),
+            r#"{"name":"@anthropic-ai/sandbox-runtime","version":"0.0.79"}"#,
+        )
+        .expect("fixture package manifest");
         script(
             &root.join("ghook"),
             "#!/bin/sh\nprintf '%s\\n' \"$1\" >> hook-attempts\n\
              test \"$GOBBY_HOOKS_DISABLED\" = 1 || printf '%s\\n' \"$1\" >> hook-ingress\n",
         );
         fs::write(root.join("version"), "1.1.21\n").expect("fixture version");
-        let config = json!({"filesystem": {"denyWrite": [root.join("srt.json")]}});
+        let config =
+            json!({"filesystem": {"allowWrite": [], "denyWrite": [root.join("srt.json")]}});
         fs::write(root.join("srt.json"), config.to_string()).expect("fixture sandbox");
         let managed = format!(
             "{} --cli agy --type PreToolUse",
@@ -115,6 +128,7 @@ impl Fixture {
             executable_hash: hash(&executable),
             sandbox_argv: vec![
                 self.root.join("srt").into_os_string(),
+                self.root.join("runner.mjs").into_os_string(),
                 "--settings".into(),
                 srt_config.as_os_str().into(),
                 "--violations".into(),
@@ -192,6 +206,18 @@ fn binding(prepared: &PreparedAgyProbe) -> AgyLaunchBinding {
         hook_environment: hook_environment_hash(&prepared.chat_environment),
         sandbox_policy: sandbox_policy_hash(&prepared.sandbox),
     }
+}
+
+fn protected_files(fixture: &Fixture) -> [PathBuf; 7] {
+    [
+        fixture.root.join("hooks.json"),
+        fixture.root.join("ghook"),
+        fixture.root.join("srt.json"),
+        fixture.root.join("srt"),
+        fixture.root.join("runner.mjs"),
+        fixture.root.join("agy"),
+        fixture.root.join(RUNTIME_PACKAGE),
+    ]
 }
 
 #[tokio::test]
@@ -344,28 +370,61 @@ async fn agy_probe_refuses_changed_executable_bytes_before_probing() {
 }
 
 #[tokio::test]
-async fn agy_probe_refuses_writable_gate_files() {
-    for file in ["hooks.json", "ghook", "srt.json"] {
+async fn agy_probe_refuses_missing_or_unwitnessed_srt_version() {
+    for manifest in [
+        None,
+        Some(r#"{"name":"@anthropic-ai/sandbox-runtime","version":"0.0.80"}"#),
+    ] {
         let fixture = Fixture::new();
+        let path = fixture.root.join(RUNTIME_PACKAGE);
+        if let Some(manifest) = manifest {
+            fs::write(path, manifest).expect("fixture package version");
+        } else {
+            fs::remove_file(path).expect("remove fixture package manifest");
+        }
+        assert_eq!(
+            issue_agy_hook_proof(fixture.prepared()).await.err(),
+            Some(ProbeError::UnpinnedSandbox)
+        );
+        assert!(!fixture.root.join("children").exists());
+        assert_eq!(fixture.probe_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_gate_under_implicit_srt_write_grant() {
+    let fixture = Fixture::new();
+    let mut prepared = fixture.prepared();
+    let implicit_grant = fixture.root.join(".npm/_logs");
+    fs::create_dir_all(&implicit_grant).expect("default writable subtree");
+    let registration = implicit_grant.join("hooks.json");
+    fs::rename(&prepared.hook_registration, &registration).expect("move fixture registration");
+    prepared.hook_registration = registration;
+
+    assert_eq!(
+        issue_agy_hook_proof(prepared).await.err(),
+        Some(ProbeError::UnpinnedSandbox)
+    );
+    assert_eq!(fixture.probe_count(), 0);
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_writable_gate_files() {
+    let fixture = Fixture::new();
+    let protected = protected_files(&fixture);
+    for writable in &protected {
         let mut prepared = fixture.prepared();
-        let protected = [
-            prepared.hook_registration.clone(),
-            prepared.installed_ghook.clone(),
-            prepared.srt_config.clone(),
-        ];
-        let deny: Vec<_> = protected
-            .iter()
-            .filter(|path| path.file_name() != Some(OsStr::new(file)))
-            .collect();
+        let deny: Vec<_> = protected.iter().filter(|path| *path != writable).collect();
         let config = json!({"filesystem": {"allowWrite": [&fixture.root], "denyWrite": deny}});
         fs::write(&prepared.srt_config, config.to_string()).expect("fixture sandbox");
         prepared.srt_config_hash = hash(&prepared.srt_config);
         assert_eq!(
             issue_agy_hook_proof(prepared).await.err(),
             Some(ProbeError::UnpinnedSandbox),
-            "writable {file}"
+            "writable {}",
+            writable.display()
         );
-        assert_eq!(fixture.probe_count(), 0, "writable {file}");
+        assert_eq!(fixture.probe_count(), 0, "writable {}", writable.display());
     }
 }
 
@@ -377,11 +436,7 @@ async fn agy_probe_accepts_denies_under_grant_and_files_outside_grants() {
         let (allow, deny) = if granted {
             (
                 vec![fixture.root.clone()],
-                vec![
-                    prepared.hook_registration.clone(),
-                    prepared.installed_ghook.clone(),
-                    prepared.srt_config.clone(),
-                ],
+                protected_files(&fixture).to_vec(),
             )
         } else {
             let grant = fixture.root.join("hooks");
@@ -397,6 +452,30 @@ async fn agy_probe_accepts_denies_under_grant_and_files_outside_grants() {
             .expect("protected launch proof");
         assert!(proof.matches(&expected));
         assert_eq!(fixture.probe_count(), 1, "grant present: {granted}");
+    }
+}
+
+#[tokio::test]
+async fn agy_probe_refuses_unreadable_write_arrays_and_noncanonical_denies() {
+    let fixture = Fixture::new();
+    let alias = fixture.root.join("registration-alias");
+    std::os::unix::fs::symlink(fixture.root.join("hooks.json"), &alias).expect("deny alias");
+    for filesystem in [
+        json!({"denyWrite": []}),
+        json!({"allowWrite": []}),
+        json!({"allowWrite": "*", "denyWrite": []}),
+        json!({"allowWrite": [], "denyWrite": "*"}),
+        json!({"allowWrite": [], "denyWrite": [alias]}),
+    ] {
+        let mut prepared = fixture.prepared();
+        let config = json!({"filesystem": filesystem});
+        fs::write(&prepared.srt_config, config.to_string()).expect("fixture sandbox");
+        prepared.srt_config_hash = hash(&prepared.srt_config);
+        assert_eq!(
+            issue_agy_hook_proof(prepared).await.err(),
+            Some(ProbeError::UnpinnedSandbox)
+        );
+        assert_eq!(fixture.probe_count(), 0);
     }
 }
 
