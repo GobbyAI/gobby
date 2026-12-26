@@ -12,7 +12,45 @@ use tokio::net::TcpListener;
 use super::audio::Task;
 use super::openai::{self, AudioRequest};
 use super::upload::{self, AudioFile, UploadError};
-use super::upload_error;
+use super::{configured_status, upload_error};
+
+#[test]
+fn voice_status_preserves_tts_provider_refusal_reasons() {
+    for (provider, reason) in [
+        ("crane", "Crane requires a nonempty reference transcript"),
+        ("chatterbox", "Unknown TTS provider: chatterbox"),
+        ("other", "Unknown TTS provider: other"),
+    ] {
+        let values = serde_json::Map::from_iter([
+            ("voice.enabled".into(), true.into()),
+            ("voice.tts_enabled".into(), true.into()),
+            ("voice.tts_provider".into(), provider.into()),
+        ]);
+        let status = configured_status(None, &values);
+        assert_eq!(status["tts_provider"], provider);
+        assert_eq!(status["tts_available"], false);
+        assert_eq!(status["tts_reason"], reason, "provider {provider}");
+    }
+}
+
+#[test]
+fn voice_status_reports_unprovisioned_local_speech_without_a_path() {
+    const REFERENCE: &str = "/synthetic/local-voice-status-marker.wav";
+    let values = serde_json::Map::from_iter([
+        ("voice.enabled".into(), true.into()),
+        ("voice.tts_enabled".into(), true.into()),
+        ("voice.tts_provider".into(), "local".into()),
+        ("voice.tts_reference_audio".into(), REFERENCE.into()),
+    ]);
+    let status = configured_status(None, &values);
+    assert_eq!(status["tts_provider"], "local");
+    assert_eq!(status["tts_available"], false);
+    assert!(!status.to_string().contains(REFERENCE));
+    assert_eq!(
+        status["tts_reason"],
+        "Local speech engine is not provisioned"
+    );
+}
 
 #[tokio::test]
 async fn total_upload_budget_includes_ignored_and_duplicate_files() {
