@@ -42,6 +42,8 @@ use crate::hook_handlers::shell_receipts::{
 use crate::hook_handlers::tool::{BeforeToolAdmission, BeforeToolPorts, BeforeToolTurn};
 
 mod owner_failures;
+#[cfg(unix)]
+mod shell_cutoff;
 
 const HUB: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0001);
 const NODE: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0002);
@@ -697,19 +699,20 @@ async fn with_tools<T>(
         turns,
         binding,
         execution_id,
-        Instant::now() + Duration::from_secs(30),
+        (Instant::now() + Duration::from_secs(30), None),
         NoLedger,
         case,
     )
     .await
 }
 
+/// Run `case` over the tool ports, with the delivery's deadline and its shell settlement cutoff.
 async fn with_tools_at<T, L: ShellWriteLedger>(
     pool: &Arc<Pool>,
     turns: &dyn TurnComposer,
     binding: Option<WakeBinding<'_>>,
     execution_id: Option<&str>,
-    deadline: Instant,
+    (deadline, cutoff): (Instant, Option<Instant>),
     ledger: L,
     case: impl AsyncFnOnce(&NativeTools<'_, ScriptedCheckout, L>) -> T,
 ) -> T {
@@ -733,7 +736,8 @@ async fn with_tools_at<T, L: ShellWriteLedger>(
         deadline,
     );
     let services = services(pool, HUB);
-    let receipts = ShellReceiptOwner::new(Arc::clone(pool), ledger, owner().scope, HUB);
+    let receipts =
+        ShellReceiptOwner::new(Arc::clone(pool), ledger, owner().scope, HUB).with_cutoff(cutoff);
     let tools = NativeTools {
         pool,
         turns,
@@ -1081,7 +1085,7 @@ impl ShellWait {
             &turns,
             Some(owner()),
             Some(SHELL_CALL),
-            deadline,
+            (deadline, None),
             LaneShellLedger,
             async |tools| {
                 let session = SESSION.to_string();
