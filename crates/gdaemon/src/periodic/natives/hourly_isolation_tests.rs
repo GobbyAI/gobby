@@ -587,7 +587,10 @@ async fn unproven_checkout_results(
             assert!(safe.join("tracked.txt").is_file());
         }
     }
-    assert_eq!(fs::read_to_string(&notes)?, "private checkout notes");
+    assert_eq!(
+        fs::read_to_string(&notes).context("ignored checkout notes must survive expiry")?,
+        "private checkout notes"
+    );
     assert!(!fixture.home.join("expiry-filter-ran").exists());
     let removed = [
         &dirty,
@@ -874,20 +877,23 @@ async fn missing_cleanup_continues_after_a_database_error_for_one_row() -> Resul
     let eligible_id = fixture
         .register_expired(Kind::Worktree, "eligible-absent", &eligible)
         .await?;
-    let conn = fixture.pool.get().await?;
-    conn.batch_execute("CREATE TABLE isolation_delete_block (id uuid REFERENCES worktrees(id))")
-        .await?;
-    conn.execute(
-        "INSERT INTO isolation_delete_block (id) VALUES ($1)",
-        &[&blocked_id],
-    )
-    .await?;
-    conn.execute(
-        "UPDATE worktrees SET created_at = '2020-01-01T00:00:00+00:00' WHERE id = $1",
-        &[&eligible_id],
-    )
-    .await?;
-    drop(conn);
+    let url = fixture.database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut admin = connect_readwrite_without_grant(&url)?;
+        admin.batch_execute(
+            "CREATE TABLE isolation_delete_block (id uuid REFERENCES worktrees(id))",
+        )?;
+        admin.execute(
+            "INSERT INTO isolation_delete_block (id) VALUES ($1)",
+            &[&blocked_id],
+        )?;
+        admin.execute(
+            "UPDATE worktrees SET created_at = '2020-01-01T00:00:00+00:00' WHERE id = $1",
+            &[&eligible_id],
+        )?;
+        Ok(())
+    })
+    .await??;
 
     fixture.run(MISSING_RECORDS).await?;
 
@@ -921,12 +927,13 @@ async fn reconciliation_continues_after_a_database_error_for_one_checkout() -> R
         blocked_entry < eligible_entry,
         "blocked checkout must be visited first"
     );
-    fixture
-        .pool
-        .get()
-        .await?
-        .batch_execute("ALTER TABLE worktrees ADD CHECK (branch_name <> 'a-blocked')")
-        .await?;
+    let url = fixture.database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut admin = connect_readwrite_without_grant(&url)?;
+        admin.batch_execute("ALTER TABLE worktrees ADD CHECK (branch_name <> 'a-blocked')")?;
+        Ok(())
+    })
+    .await??;
 
     fixture.run(RECONCILE).await?;
 
@@ -1166,12 +1173,17 @@ async fn expiry_keeps_files_after_the_candidate_list(change: LateGuard) -> Resul
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
     let safe = fixture.checkout(Kind::Worktree, "unclaimed")?;
-    let protected = fixture.checkout(Kind::Worktree, "late-claim")?;
+    let protected_branch = if matches!(change, LateGuard::LeaseLost) {
+        "late-authority"
+    } else {
+        "late-claim"
+    };
+    let protected = fixture.checkout(Kind::Worktree, protected_branch)?;
     let safe_id = fixture
         .register_expired(Kind::Worktree, "unclaimed", &safe)
         .await?;
     let protected_id = fixture
-        .register_expired(Kind::Worktree, "late-claim", &protected)
+        .register_expired(Kind::Worktree, protected_branch, &protected)
         .await?;
     let task = Uuid::new_v4();
     let conn = fixture.pool.get().await?;
