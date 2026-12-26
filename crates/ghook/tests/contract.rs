@@ -1120,6 +1120,96 @@ fn daemon_success_maps_deny_and_block_bodies() -> TestResult {
 }
 
 #[test]
+fn agy_chat_pre_tool_use_denies_when_daemon_is_unavailable() -> TestResult {
+    let (exit, output, ran) = run_agy_chat_gate(&closed_local_url()?)?;
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "deny");
+    assert!(!ran);
+    Ok(())
+}
+
+#[test]
+fn agy_chat_pre_tool_use_denies_when_daemon_times_out() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let daemon = thread::spawn(move || -> io::Result<String> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let request = read_http_request(&mut stream)?;
+        stream.read_to_end(&mut Vec::new())?;
+        Ok(request)
+    });
+    let (exit, output, ran) = run_agy_chat_gate(&url)?;
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "deny");
+    assert!(!ran);
+    assert!(join_daemon(daemon)?.contains("\"hook_type\":\"PreToolUse\""));
+    Ok(())
+}
+
+#[test]
+fn agy_chat_pre_tool_use_denies_when_daemon_refuses() -> TestResult {
+    let (url, daemon) = start_daemon(http_ok_json(
+        r#"{"decision":"deny","reason":"fixture refusal"}"#,
+    ))?;
+    let (exit, output, ran) = run_agy_chat_gate(&url)?;
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "deny");
+    assert_eq!(output["reason"], "fixture refusal");
+    assert!(!ran);
+    assert!(join_daemon(daemon)?.contains("\"hook_type\":\"PreToolUse\""));
+    Ok(())
+}
+
+#[test]
+fn agy_chat_pre_tool_use_allow_control_runs_the_fake_tool() -> TestResult {
+    let (url, daemon) = start_daemon(http_ok_json(
+        r#"{"decision":"allow","reason":"fixture allowance"}"#,
+    ))?;
+    let (exit, output, ran) = run_agy_chat_gate(&url)?;
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "allow");
+    assert_eq!(output["reason"], "fixture allowance");
+    assert!(ran);
+    assert!(join_daemon(daemon)?.contains("\"hook_type\":\"PreToolUse\""));
+    Ok(())
+}
+
+fn run_agy_chat_gate(
+    daemon_url: &str,
+) -> Result<(Option<i32>, Value, bool), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let gobby_home = tempfile::tempdir()?;
+    let output = run_ghook_with_dirs_and_args(
+        home.path(),
+        gobby_home.path(),
+        Some("agy"),
+        Some("PreToolUse"),
+        daemon_url,
+        r#"{"session_id":"fixture-agy","tool_name":"fixture_tool","tool_input":{}}"#,
+        RunGhookExtras {
+            cwd: Some(home.path()),
+            args: &[],
+            env: &[
+                ("GOBBY_WEB_CHAT_CHILD", "1"),
+                ("GOBBY_SESSION_ID", "22222222-0000-4000-8000-000000000001"),
+                ("GOBBY_PROJECT_ID", "33333333-0000-4000-8000-000000000001"),
+                (
+                    "GOBBY_AGY_LAUNCH_NONCE",
+                    "ad65d6e6-a9f2-40db-b552-20e653a948d1",
+                ),
+            ],
+        },
+    )?;
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let marker = home.path().join("fake-tool-ran");
+    if output.status.success() && answer["decision"] != "deny" {
+        fs::write(&marker, b"ran")?;
+    }
+    Ok((output.status.code(), answer, marker.exists()))
+}
+
+#[test]
 fn daemon_post_includes_local_machine_identity() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
