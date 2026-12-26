@@ -728,6 +728,8 @@ fn code_index_group(group: &str, step: &str, hub_only: bool) -> GroupSpec {
 }
 
 #[cfg(test)]
+mod agent_cleanup_tests;
+#[cfg(test)]
 mod compact_workflow_prune_tests {
     use std::path::Path;
 
