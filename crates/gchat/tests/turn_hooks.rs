@@ -384,7 +384,8 @@ impl Output {
             loop {
                 let ended = self.frames.lock().expect("frames").iter().any(|frame| {
                     frame["request_id"] == request
-                        && (frame["done"] == true || frame["type"] == "error")
+                        && (frame["done"] == true
+                            || matches!(frame["type"].as_str(), Some("error" | "chat_error")))
                 });
                 if ended {
                     return;
@@ -1170,6 +1171,19 @@ async fn a_prompt_is_acknowledged_only_after_the_host_reports_it_delivered() {
         .send(Err(TurnStreamError::Internal))
         .expect("the turn runs");
     chat.output.ended("failed").await;
+    assert!(
+        chat.output
+            .frames
+            .lock()
+            .expect("frames")
+            .iter()
+            .any(|frame| {
+                frame["request_id"] == "failed"
+                    && frame["type"] == "chat_error"
+                    && frame["code"] == "INTERNAL_ERROR"
+                    && frame["error"] == "An error occurred. Check daemon logs for details."
+            })
+    );
     assert_eq!(chat.port.acknowledged(), 0, "the host failed first");
 
     let live = chat.turn("delivered").await;

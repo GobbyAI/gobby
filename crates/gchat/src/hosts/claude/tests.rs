@@ -663,7 +663,8 @@ impl Rig {
         let last = || {
             self.frames().into_iter().find(|frame| {
                 frame["request_id"] == request
-                    && (frame["done"] == true || frame["type"] == "error")
+                    && (frame["done"] == true
+                        || matches!(frame["type"].as_str(), Some("error" | "chat_error")))
             })
         };
         eventually(|| last().is_some()).await;
@@ -800,7 +801,12 @@ async fn a_process_that_dies_after_the_prompt_is_not_started_again_in_that_turn(
     rig.queue(&["queued"]);
     let last = rig.turn("first").await;
     assert_eq!(rig.results(), [Some(TurnStreamError::Connection)]);
-    assert_eq!(last["message"], "Chat provider unavailable");
+    assert_eq!(last["type"], "chat_error");
+    assert_eq!(last["code"], "CONNECTION_ERROR");
+    assert_eq!(
+        last["error"],
+        "Connection to Claude API failed. Please try again."
+    );
     assert_eq!(rig.logged("start").len(), 1);
     assert!(rig.contexts("UserPromptSubmit")[0].contains("queued"));
     // The answer was lost, so nothing is settled and the next turn sends it again.
@@ -1042,7 +1048,7 @@ async fn a_stop_that_is_cut_short_can_be_repeated_until_the_process_is_gone() {
     let target = target();
     let cut = tokio::time::timeout(Duration::from_millis(200), rig.host.stop(&target)).await;
     assert!(cut.is_err() && first_runs(&rig));
-    assert_eq!(rig.turn("second").await["type"], "error");
+    assert_start_failure(&rig.turn("second").await);
     assert_eq!(rig.logged("start").len(), 1);
 
     let stopped = rig.host.stop(&target).await;
@@ -1600,7 +1606,11 @@ impl Rig {
         self.fake.state().settings = Some(file);
         let last = self.turn("first").await;
         let started = !self.logged("start").is_empty();
-        assert_eq!(last["type"] == "error", !started, "{settings}");
+        if started {
+            assert_eq!(last["done"], true, "{settings}");
+        } else {
+            assert_start_failure(&last);
+        }
         started
     }
 }
@@ -1749,12 +1759,12 @@ async fn settings_with_anything_but_the_permitted_keys_start_nothing() {
         fs::write(&file, &settings).unwrap();
         rig.fake.state().settings = Some(file);
         let last = rig.turn("first").await;
-        assert_eq!(last["type"], "error", "{settings}");
+        assert_start_failure(&last);
         assert!(rig.logged("start").is_empty(), "{settings}");
     }
     let missing = Rig::new(TURNS);
     missing.fake.state().settings = Some(missing.root.0.join("absent.json"));
-    assert_eq!(missing.turn("first").await["type"], "error");
+    assert_start_failure(&missing.turn("first").await);
     assert!(missing.logged("start").is_empty());
 }
 
@@ -1813,7 +1823,7 @@ async fn an_enabled_sandbox_that_cannot_be_prepared_starts_nothing() {
         rig.fake.state().sandbox = Some(json!({"enabled": true}));
         rig.fake.state().sandbox_prepare = prepare;
         let last = rig.turn("first").await;
-        assert_eq!(last["type"], "error");
+        assert_start_failure(&last);
         assert!(rig.logged("start").is_empty());
         assert!(!json!(rig.frames()).to_string().contains(PROVIDER_TEXT));
     }
@@ -1843,7 +1853,7 @@ async fn an_enabled_sandbox_that_wraps_nothing_starts_nothing() {
                 })
             })
         }));
-        assert_eq!(rig.turn("first").await["type"], "error");
+        assert_start_failure(&rig.turn("first").await);
         assert!(rig.logged("start").is_empty());
         assert_eq!(*cleaned.lock().unwrap(), 1);
     }
@@ -1920,9 +1930,18 @@ async fn a_failed_start_leaves_no_system_prompt_file() {
     let rig = Rig::new(TURNS);
     rig.touch("refuse");
     let last = rig.turn("first").await;
-    assert_eq!(last["type"], "error");
+    assert_start_failure(&last);
     let file = rig.prompt_file();
     assert!(file.is_some_and(|file| !file.parent().unwrap().exists()));
+}
+
+fn assert_start_failure(frame: &Value) {
+    assert_eq!(frame["type"], "chat_error");
+    assert_eq!(frame["code"], "INTERNAL_ERROR");
+    assert_eq!(
+        frame["error"],
+        "Failed to start chat session. Please try again."
+    );
 }
 
 #[tokio::test]

@@ -359,9 +359,11 @@ pub(super) async fn drive(
 async fn finish_probe(rig: &Rig) -> Vec<Value> {
     rig.fake.finish.notify_one();
     let mut frames = Vec::new();
-    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
-        .await
-        .expect("mode probe finishes");
+    rig.receive_frames(&mut frames, |frame| {
+        frame["done"] == true && frame["interrupted"] != true
+    })
+    .await
+    .expect("mode probe finishes");
     frames
 }
 

@@ -725,7 +725,11 @@ async fn a_runtime_without_a_lifecycle_port_behaves_as_today() {
             Step::Done("turn".into()),
             Step::Prepared("running".into()),
             Step::Streamed("running".into()),
+            Step::Done("running".into()),
             Step::Ended(OTHER_SESSION.into(), TurnEnd::Stop),
         ]
     );
+    assert!(fixture.output.frames().iter().any(|frame| {
+        frame["request_id"] == "running" && frame["done"] == true && frame["interrupted"] == true
+    }));
 }
