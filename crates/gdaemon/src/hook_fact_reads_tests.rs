@@ -1674,6 +1674,8 @@ async fn ownership_in_flight_filters_persisted_calls() -> Result<()> {
             "edit:request:/fixture/own": {"root": "/fixture/own", "started_at": now},
             "other-request": {"root": "/fixture/foreground", "started_at": now},
             "stale": {"root": "/fixture/stale", "started_at": 1},
+            // Completed, and only its file credit is still owed (#27453).
+            "uncredited": {"root": "/fixture/uncredited", "started_at": now, "completed_at": now},
             "ignored": false
         }
     });
@@ -1704,10 +1706,11 @@ async fn ownership_in_flight_filters_persisted_calls() -> Result<()> {
         reads.has_calls_in_flight("/fixture/pending", None).await,
         reads.has_calls_in_flight("/fixture/notice", None).await,
         reads.has_calls_in_flight("/fixture/missing", None).await,
+        reads.has_calls_in_flight("/fixture/uncredited", None).await,
     ];
     assert_eq!(
         actual,
-        [false, true, true, false, true, true, false].map(Read::Available)
+        [false, true, true, false, true, true, false, false].map(Read::Available)
     );
     Ok(())
 }

@@ -170,33 +170,139 @@ fn a_retried_credit_leaves_a_file_another_session_took() -> Result<()> {
     })
 }
 
-/// RED: nothing reads the completion time. Without a usable one, or ten minutes after it, the hook
-/// is settled, the files stay uncredited and one line says so.
+/// RED: nothing reads the completion time. The file changed while the call ran, so only the time
+/// decides. Without a usable one, or ten minutes after it, the hook is settled, the file stays
+/// uncredited and one line says so. The call started days ago, which counts for nothing.
 #[test]
-fn a_credit_is_not_retried_without_a_current_completion_time() -> Result<()> {
-    for completed_at in [
-        json!(now() - 601.0),
-        json!(now() + 3_600.0),
-        json!("unreadable"),
-        Value::Null,
-    ] {
+fn a_credit_is_retried_only_with_a_current_completion_time() -> Result<()> {
+    let cases: [(&str, fn() -> Value); 5] = [
+        ("590 s ago", || json!(now() - 590.0)),
+        ("601 s ago", || json!(now() - 601.0)),
+        ("in the future", || json!(now() + 3_600.0)),
+        ("unreadable", || json!("unreadable")),
+        ("missing", || Value::Null),
+    ];
+    let mut seen = Vec::new();
+    for (case, completed_at) in cases {
         with_inbox(async |seat| {
             let (logs, _guard) = seat.logs()?;
-            seat.store(SESSION, &completed_call(&seat.root, completed_at.clone()))
-                .await?;
             write(seat, CHANGED, "changed")?;
+            fs::File::options()
+                .write(true)
+                .open(Path::new(&seat.root).join(CHANGED))?
+                .set_modified(SystemTime::now() - std::time::Duration::from_secs(700))?;
             seat.queue(FILE, &own_result(seat))?;
+            seat.store(SESSION, &completed_call(&seat.root, completed_at()))
+                .await?;
 
-            assert!(seat.pass_runs(FILE).await?, "{completed_at}: settled");
-            let after = seat.variables(SESSION).await?;
-            assert!(!credited(&after), "{completed_at}: {after}");
+            let settled = seat.pass_runs(FILE).await?;
+            let credit = credited(&seat.variables(SESSION).await?);
             let lines = logged(&logs, UNCREDITED)?;
-            assert_eq!(lines.len(), 1, "{completed_at}: {lines:?}");
-            assert!(!lines[0].contains("synthetic"), "{lines:?}");
+            assert!(
+                !lines.iter().any(|line| line.contains("synthetic")),
+                "{lines:?}"
+            );
+            seen.push((case, settled, credit, lines.len()));
             Ok(())
         })?;
     }
+    assert_eq!(
+        seen,
+        cases.map(|(case, _)| {
+            let current = case == "590 s ago";
+            (case, true, current, usize::from(!current))
+        }),
+        "settled, credited, warnings"
+    );
     Ok(())
+}
+
+/// Waits until another connection tries a checkout lock. False once the pass ended without a try.
+async fn tries_a_checkout(
+    client: &tokio_postgres::Client,
+    drained: &std::cell::Cell<bool>,
+) -> Result<bool> {
+    while !drained.get() {
+        client
+            .batch_execute("SELECT pg_stat_clear_snapshot()")
+            .await?;
+        let tried = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database() AND pid <> pg_backend_pid()
+                       AND query LIKE '%pg_try_advisory_xact_lock%')",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        if tried {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// RED: the hook is not tried again. The lease is taken over while the retry waits for the
+/// checkout, in the transaction that frees it: the retry writes no credit, and the entry and the
+/// hook stay for the successor.
+#[test]
+fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> {
+    with_inbox(async |seat| {
+        let failed = refused_credit(seat).await?;
+        credit_works(seat).await?;
+        let held = seat.pool.get().await?;
+        held.batch_execute(&format!(
+            "BEGIN; SELECT pg_advisory_xact_lock(
+                 hashtextextended('hook-shell:{}:{PROJECT}:{}', 0))",
+            seat.fixture.hub, seat.root
+        ))
+        .await?;
+        let drained = std::cell::Cell::new(false);
+        let (_, superseded) = tokio::join!(
+            async {
+                // The pass itself may refuse as well.
+                let _ = seat.drain().await;
+                drained.set(true);
+            },
+            async {
+                let tried = tries_a_checkout(&held, &drained).await?;
+                held.batch_execute(&format!(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2
+                     WHERE deployment_token = '{DEPLOYMENT}'; COMMIT"
+                ))
+                .await?;
+                anyhow::Ok(tried)
+            }
+        );
+        let tried = superseded?;
+        drop(held);
+        assert!(seat.queued(FILE), "the hook waits for the successor");
+        assert!(!seat.ran(FILE).await?);
+        let after = seat.variables(SESSION).await?;
+        assert!(!credited(&after), "{after}");
+        assert_eq!(
+            after["worktree_shell_calls"][CALL],
+            failed["worktree_shell_calls"][CALL]
+        );
+        assert!(tried, "the retry waited for the checkout");
+        Ok(())
+    })
+}
+
+/// How many messages were sent and how many task links and claims exist.
+async fn sent_and_claimed(seat: &Seat) -> Result<(i64, i64, i64)> {
+    let row = seat
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT (SELECT count(*) FROM inter_session_messages),
+                    (SELECT count(*) FROM session_tasks),
+                    (SELECT count(*) FROM tasks WHERE claimed_by_session_id IS NOT NULL)",
+            &[],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
 }
 
 /// What happens between a refused adoption and its retry.
@@ -237,6 +343,7 @@ fn a_refused_adoption_is_tried_again_until_its_time_ends() -> Result<()> {
                 failed["claimed_shell_snapshots"][CALL]["completed_at"].is_f64(),
                 "{failed}"
             );
+            let sent = sent_and_claimed(seat).await?;
 
             credit_works(seat).await?;
             match meanwhile {
@@ -263,6 +370,11 @@ fn a_refused_adoption_is_tried_again_until_its_time_ends() -> Result<()> {
                 "{meanwhile:?}: {after}"
             );
             assert!(after["claimed_shell_snapshots"][CALL].is_null(), "{after}");
+            assert_eq!(
+                sent_and_claimed(seat).await?,
+                sent,
+                "a repeated pass sends and claims nothing"
+            );
             Ok(())
         })?;
     }

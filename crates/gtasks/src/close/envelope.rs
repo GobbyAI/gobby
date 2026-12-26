@@ -901,3 +901,20 @@ impl GitEvidence {
         Ok(self.admitted.clone())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RED (#27453): a credit that is still owed changes what a close was judged on. A call that
+    /// merely runs does not, or no close could finish beside one.
+    #[test]
+    fn an_owed_file_credit_changes_the_attribution_state() {
+        let state = |calls: Value| attribution_state(&json!({"worktree_shell_calls": calls}), "t");
+        let running = json!({"root": "/fixture", "started_at": 1.0});
+        let mut owed = running.clone();
+        owed["completed_at"] = json!(2.0);
+        assert_eq!(state(Value::Null), state(json!({"exec-1": running})));
+        assert_ne!(state(Value::Null), state(json!({"exec-1": owed})));
+    }
+}

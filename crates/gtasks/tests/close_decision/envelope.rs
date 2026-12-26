@@ -221,6 +221,71 @@ fn preview_uses_per_commit_scope_and_attributed_dirty_paths() -> Result<()> {
     })
 }
 
+/// RED (#27453): the gate reads no shell entry. A completed call of the attribution owner that
+/// still owes its file credit makes the attribution incomplete and is named by its call id and
+/// checkout. A credit removes the entry, and ten minutes after the completion no credit can come
+/// any more, so neither state blocks a close.
+#[test]
+fn an_uncredited_shell_call_blocks_the_close_until_its_credit_or_its_time_ends() -> Result<()> {
+    const ROOT: &str = "/fixture/checkout";
+    with_close_database(async |client, pool| {
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&CHILD, &CALLER],
+            )
+            .await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs_f64();
+        let running = json!({"exec-1": {"root": ROOT, "started_at": now}});
+        let mut owed = running.clone();
+        owed["exec-1"]["completed_at"] = json!(now);
+        let mut ended = running.clone();
+        ended["exec-1"]["completed_at"] = json!(now - 601.0);
+        // The task's own step of the credit is owed on the snapshot entry.
+        let adoption = json!({"exec-1": {"checkout_root": ROOT, "completed_at": now}});
+        let mut seen = Vec::new();
+        for (calls, snapshots) in [
+            (running, Value::Null),
+            (owed, Value::Null),
+            (Value::Null, adoption),
+            (ended, Value::Null),
+            (Value::Null, Value::Null),
+        ] {
+            let stored =
+                json!({"worktree_shell_calls": calls, "claimed_shell_snapshots": snapshots});
+            client
+                .execute(
+                    "UPDATE session_variables SET variables = variables || $2
+                     WHERE session_id = $1::text::uuid",
+                    &[&CALLER, &stored],
+                )
+                .await?;
+            let preview = prepare_close_envelope(&pool, &envelope()).await?;
+            let facts = &preview.snapshot.facts;
+            seen.push((
+                facts["attribution_complete"].clone(),
+                facts.get("uncredited_calls").cloned(),
+            ));
+        }
+        let clear = (json!(true), Some(json!({})));
+        let blocked = (json!(false), Some(json!({ROOT: ["exec-1"]})));
+        assert_eq!(
+            seen,
+            [
+                clear.clone(),
+                blocked.clone(),
+                blocked,
+                clear.clone(),
+                clear
+            ],
+            "in flight, credit owed, adoption owed, time ended, credited"
+        );
+        Ok(())
+    })
+}
+
 #[derive(Default)]
 struct RecordingPublisher(Mutex<Vec<Value>>);
 
