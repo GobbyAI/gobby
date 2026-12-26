@@ -1117,8 +1117,11 @@ fn merge_loses_model_authority(tool: &str, fence_held: bool) -> Result<Value> {
                     Err(elapsed) => {
                         // The rotation is still pending here, so its blocker is visible.
                         let url = gateway._database.url().to_owned();
-                        let blockers =
-                            tokio::task::spawn_blocking(move || blocked_backends(&url)).await;
+                        let blockers = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            tokio::task::spawn_blocking(move || blocked_backends(&url)),
+                        )
+                        .await;
                         Err(elapsed).with_context(|| {
                             format!(
                                 "model must run without holding the deployment fence; blocked: {blockers:?}"
