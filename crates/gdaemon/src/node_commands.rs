@@ -53,7 +53,7 @@ literal_string!(WorkspaceRemoveName, "workspace.remove");
 literal_string!(CheckoutStatusName, "checkout.status");
 literal_string!(StaleReportCode, "stale_report");
 
-mod checkout_read;
+pub(crate) mod checkout_read;
 mod frame_dispatch;
 pub mod skills;
 mod workspace;

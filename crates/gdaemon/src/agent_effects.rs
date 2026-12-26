@@ -33,6 +33,9 @@ mod adoption;
 #[path = "agent_effects/cargo_target.rs"]
 pub(crate) mod cargo_target;
 
+#[path = "agent_effects/checkout_read.rs"]
+mod checkout_read;
+
 /// Uses the same hub node registry as the listener and the same local per-tree lock as the node.
 pub struct AgentEffects {
     home: PathBuf,
@@ -178,11 +181,10 @@ impl MachineEffects for AgentEffects {
     }
     fn checkout_read(
         &self,
-        _machine: Uuid,
-        _request: CheckoutRead,
+        machine: Uuid,
+        request: CheckoutRead,
     ) -> BoxFut<'_, Result<CheckoutReadReply, EffectFailure>> {
-        // Checkpoint 3 binds checkout read rows.
-        Box::pin(async { Err(failure("effect_not_bound", Some(DeliveryStage::None))) })
+        Box::pin(checkout_read::send(self.nodes.as_deref(), machine, request))
     }
 }
 
