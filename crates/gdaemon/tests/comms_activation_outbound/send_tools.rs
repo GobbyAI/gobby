@@ -267,6 +267,7 @@ async fn operator_sends_need_a_grant_but_conversation_discovery_does_not() -> Re
         installed: Some(InstalledAgent {
             enabled: true,
             operator_messaging: false,
+            communications_admin: false,
         }),
         attached: Some(rig.session),
     };
@@ -339,6 +340,7 @@ async fn an_installed_operator_grant_sends_to_the_enrolled_dm() -> Result<()> {
             installed: Some(InstalledAgent {
                 enabled: true,
                 operator_messaging: true,
+                communications_admin: false,
             }),
             ..Directory::default()
         },
@@ -369,10 +371,12 @@ async fn operator_sends_require_an_enabled_definition_and_one_bound_channel() ->
     let enabled = Some(InstalledAgent {
         enabled: true,
         operator_messaging: true,
+        communications_admin: false,
     });
     let disabled = Some(InstalledAgent {
         enabled: false,
         operator_messaging: true,
+        communications_admin: false,
     });
     let grant_error = "Caller is not permitted to message the operator";
     let channel_error = "Operator messaging requires exactly one project-bound Telegram channel";

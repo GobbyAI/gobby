@@ -10594,6 +10594,19 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   3. The operator grant, enrolled DM lookup and final text or attachment delivery use the same stored channel ID, including when a replacement reuses the channel name.
   4. Keyboard callbacks use the admitted caller's project and ignore a supplied project.
   5. Gateway refusals leave no stored message and cause no provider call.
+- **Dormant native channel tools and routes (#27278 pair 3, ruling `4107e58e`).** The channel tools and `/api/comms/channels` routes stay unregistered until #27264. They differ from Python as follows.
+  1. Secrets and the channel row are stored together or not at all.
+  2. A new secret under a store name that another channel uses is refused, with 409 on PUT. Channels that already share one keep working.
+  3. PUT answers a fixed 409 for a name that is taken.
+  4. PUT keeps a stored credential whose key is missing, where Python drops it. Null or an empty text removes an optional credential and is refused for a required one.
+  5. PUT refuses a change that would switch on a default secret. The add_channel tool refuses secret references and default secrets. The operator routes accept both when adding a channel.
+  6. A list or object as a secret value is refused.
+  7. Answers mask plain credentials, and PUT keeps the stored value behind a mask.
+  8. `init_error` is a fixed class, and store failures and a refused request body answer fixed texts.
+  9. `set_channel_project` changes only the project and cannot overwrite a config change made in between.
+  10. The gobby_chat type cannot be added (D28).
+  11. A failed DELETE keeps the running adapter. A successful one disconnects that channel after the commit.
+  12. When changes to one channel overlap, the adapter follows the last stored row.
 
 - **Dormant native Telegram adapter (#26755 pair 4g, landing 1116).** GREEN `83e31f9e`, candidate `a5cde21f92`, landed at `3a03b80fbf`. Lane difference report `032c5d2f` records the following behavior against Python.
 

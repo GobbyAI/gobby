@@ -75,7 +75,8 @@ pub async fn channel_id_by_name(pool: &Pool, name: &str) -> Result<Option<Uuid>,
     Ok(row.map(|row| row.try_get("id")).transpose()?)
 }
 
-const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
+/// The columns [`channel`] reads.
+pub const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
 
 /// Bind the first Telegram sender without replacing another writer's channel settings.
 pub async fn bind_first_sender(
@@ -134,7 +135,8 @@ pub async fn list_channels(
     rows.iter().map(channel).collect()
 }
 
-fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
+/// The channel of a row with [`CHANNEL_COLUMNS`].
+pub fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
     let config: Value = row.try_get("config_json")?;
     Ok(ChannelConfig {
         id: row.try_get("id")?,

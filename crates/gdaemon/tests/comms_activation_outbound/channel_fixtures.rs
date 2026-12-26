@@ -513,7 +513,8 @@ impl ChannelRig {
         Ok(holder)
     }
 
-    /// Waits until `count` backends of this database wait for a lock.
+    /// Waits until `count` backends of this database wait for a lock. The pool's role may not
+    /// read their wait events.
     pub(super) async fn waiting(&self, count: i64) -> Result<()> {
         let client = self.pool.get().await?;
         let deadline = tokio::time::Instant::now() + WAIT;
@@ -521,7 +522,7 @@ impl ChannelRig {
             let waiting: i64 = client
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity \
-                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                     WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
                     &[],
                 )
                 .await?

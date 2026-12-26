@@ -223,6 +223,7 @@ impl HubDirectory {
                     InstalledAgent {
                         enabled: true,
                         operator_messaging: agent["definition"]["operator_messaging"] == true,
+                        communications_admin: false,
                     },
                 ))
             })

@@ -58,6 +58,9 @@ pub const DAEMON_RUN_REFUSED: &str =
 /// driver detail, so it is never answered.
 pub const DIRECTORY_UNAVAILABLE: &str = "Operator messaging lookup is unavailable";
 
+/// Python's refusal of a channel change by a definition without `communications_admin`.
+pub const NOT_CHANNEL_ADMIN: &str = "Caller is not permitted to administer communication channels";
+
 /// The installed agent definition the caller's `_agent_type` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstalledAgent {
@@ -65,6 +68,8 @@ pub struct InstalledAgent {
     pub enabled: bool,
     /// The validated body's `operator_messaging`.
     pub operator_messaging: bool,
+    /// The validated body's `communications_admin`.
+    pub communications_admin: bool,
 }
 
 /// A failed directory lookup. It carries nothing, so no store text can reach an answer.
@@ -120,13 +125,12 @@ pub trait OperatorDirectory: Send + Sync {
     }
 }
 
-/// Python's `operator_destination(channel, caller)` for a caller that is not daemon-run: the
-/// enrolled operator's DM chat id (without `dm:`), or the refusal's text.
-pub async fn operator_destination(
+/// Python's `installed_caller`: the project of the registered `caller` and its enabled
+/// installed agent definition, or the refusal's text.
+async fn installed_caller(
     directory: &dyn OperatorDirectory,
     caller: Option<&str>,
-    channel: &str,
-) -> Result<String, String> {
+) -> Result<(String, InstalledAgent), String> {
     let refuse = |text: &str| Err(text.to_owned());
     let unavailable = |_: DirectoryError| DIRECTORY_UNAVAILABLE.to_owned();
     let Some(caller) = caller.filter(|caller| !caller.is_empty()) else {
@@ -154,8 +158,32 @@ pub async fn operator_destination(
     let Some(installed) = installed.filter(|installed| installed.enabled) else {
         return refuse(NOT_PERMITTED);
     };
+    Ok((project, installed))
+}
+
+/// Python's `require_channel_admin`: refuses a caller whose installed agent definition does
+/// not grant `communications_admin`. A daemon-run step passes by the grant of its session.
+pub async fn require_channel_admin(
+    directory: &dyn OperatorDirectory,
+    caller: Option<&str>,
+) -> Result<(), String> {
+    let (_, installed) = installed_caller(directory, caller).await?;
+    if !installed.communications_admin {
+        return Err(NOT_CHANNEL_ADMIN.to_owned());
+    }
+    Ok(())
+}
+
+/// Python's `operator_destination(channel, caller)` for a caller that is not daemon-run: the
+/// enrolled operator's DM chat id (without `dm:`), or the refusal's text.
+pub async fn operator_destination(
+    directory: &dyn OperatorDirectory,
+    caller: Option<&str>,
+    channel: &str,
+) -> Result<String, String> {
+    let (project, installed) = installed_caller(directory, caller).await?;
     if !installed.operator_messaging {
-        return refuse(NOT_PERMITTED_ON_CHANNEL);
+        return Err(NOT_PERMITTED_ON_CHANNEL.to_owned());
     }
 
     let permitted = operator_channel(directory, &project, channel).await?;

@@ -31,7 +31,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const SECRET: &str = "$secret:";
+pub(super) const SECRET: &str = "$secret:";
 const STORE_ONLY: &str = "communications credentials must be store references";
 /// The two refusals of a missing credential. Channel answers name them `credentials`.
 pub const UNRESOLVED: &str = "a referenced communications credential did not resolve";
@@ -289,7 +289,7 @@ impl AdapterFactory for ProviderAdapters {
 }
 
 /// The credential settings of each type, resolved from the store only.
-fn credential_keys(channel_type: &str) -> &'static [&'static str] {
+pub(super) fn credential_keys(channel_type: &str) -> &'static [&'static str] {
     match channel_type {
         "slack" => &["bot_token", "signing_secret"],
         "teams" => &["app_id", "app_password"],
@@ -307,7 +307,7 @@ fn credential_keys(channel_type: &str) -> &'static [&'static str] {
 }
 
 /// Each `(setting, store name)` the channel references, `webhook_secret` included.
-fn references(channel: &ChannelConfig) -> Vec<(&'static str, &str)> {
+pub(super) fn references(channel: &ChannelConfig) -> Vec<(&'static str, &str)> {
     let mut names = Vec::new();
     let setting = |key: &str| channel.config_json.get(key).and_then(Value::as_str);
     for key in credential_keys(&channel.channel_type) {
