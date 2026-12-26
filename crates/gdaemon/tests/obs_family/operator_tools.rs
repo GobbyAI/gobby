@@ -91,14 +91,12 @@ async fn replay(case_name: &str) -> Result<(Value, Value)> {
 
 async fn observe(address: SocketAddr, invocation: &Value) -> Result<Value> {
     if invocation["transport"] == "rest" {
+        let server = invocation["server"].as_str().context("recorded server")?;
+        let tool = invocation["tool"].as_str().context("recorded tool")?;
         let reply = reqwest::Client::new()
-            .post(format!("http://{address}/api/mcp/tools/call"))
+            .post(format!("http://{address}/api/mcp/{server}/tools/{tool}"))
             .header(axum::http::header::AUTHORIZATION, replay_bearer())
-            .json(&json!({
-                "server_name": invocation["server"],
-                "tool_name": invocation["tool"],
-                "arguments": invocation["arguments"],
-            }))
+            .json(&invocation["arguments"])
             .timeout(Duration::from_secs(10))
             .send()
             .await?;

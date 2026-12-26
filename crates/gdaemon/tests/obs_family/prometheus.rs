@@ -199,35 +199,58 @@ fn worker_histogram(bounds: &[&str]) -> Result<String> {
     Ok(text)
 }
 
-#[tokio::test]
-async fn sums_compatible_histogram_buckets_and_retains_native_on_incompatible_bounds() -> Result<()>
-{
+struct Histogram {
+    count: f64,
+    first_bucket: f64,
+    third_bucket: f64,
+    sum: f64,
+}
+
+async fn scrape_histogram(bounds: &[&str]) -> Result<Histogram> {
     let db = open_db().await?;
     seed_operator(&db).await?;
     Telemetry::global().observe_histogram(RULE_SECONDS, &[("result", "allow")], 0.003);
     let cookie = format!("gobby_session={TOKEN}");
 
-    for (bounds, count, sum) in [
-        (PYTHON_BOUNDS.as_slice(), 2.0, 0.023),
-        (&PYTHON_BOUNDS[..2], 1.0, 0.003),
-    ] {
-        let worker = Worker::new(WorkerReply::Text(worker_histogram(bounds)?));
-        let door = ObsDoor::with_metrics(&db, true, true, Some(worker.clone())).await?;
-        let reply = door.get(PATH, Some(&cookie)).await?;
-        assert_eq!(reply.status, StatusCode::OK);
-        let body = std::str::from_utf8(&reply.bytes)?;
-        let count_series = format!("{RULE_SECONDS}_count{{result=\"allow\"}}");
-        let sum_series = format!("{RULE_SECONDS}_sum{{result=\"allow\"}}");
-        let infinite_bucket = format!("{RULE_SECONDS}_bucket{{le=\"+Inf\",result=\"allow\"}}");
-        let first_bucket = format!("{RULE_SECONDS}_bucket{{le=\"0.005\",result=\"allow\"}}");
-        let third_bucket = format!("{RULE_SECONDS}_bucket{{le=\"0.025\",result=\"allow\"}}");
-        assert_eq!(metric(body, &count_series)?, count);
-        assert_eq!(metric(body, &infinite_bucket)?, count);
-        assert_eq!(metric(body, &first_bucket)?, 1.0);
-        assert_eq!(metric(body, &third_bucket)?, count);
-        assert!((metric(body, &sum_series)? - sum).abs() < 1e-12);
-        assert!(!body.contains(PRIVATE));
-        assert_eq!(worker.calls.load(Ordering::Relaxed), 1);
-    }
+    let worker = Worker::new(WorkerReply::Text(worker_histogram(bounds)?));
+    let door = ObsDoor::with_metrics(&db, true, true, Some(worker.clone())).await?;
+    let reply = door.get(PATH, Some(&cookie)).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = std::str::from_utf8(&reply.bytes)?;
+    let count = metric(body, &format!("{RULE_SECONDS}_count{{result=\"allow\"}}"))?;
+    let bucket = |le| {
+        metric(
+            body,
+            &format!("{RULE_SECONDS}_bucket{{le=\"{le}\",result=\"allow\"}}"),
+        )
+    };
+    assert_eq!(bucket("+Inf")?, count);
+    assert!(!body.contains(PRIVATE));
+    assert_eq!(worker.calls.load(Ordering::Relaxed), 1);
+    Ok(Histogram {
+        count,
+        first_bucket: bucket("0.005")?,
+        third_bucket: bucket("0.025")?,
+        sum: metric(body, &format!("{RULE_SECONDS}_sum{{result=\"allow\"}}"))?,
+    })
+}
+
+#[tokio::test]
+async fn sums_compatible_histogram_buckets() -> Result<()> {
+    let histogram = scrape_histogram(&PYTHON_BOUNDS).await?;
+    assert_eq!(histogram.count, 2.0);
+    assert_eq!(histogram.first_bucket, 1.0);
+    assert_eq!(histogram.third_bucket, 2.0);
+    assert!((histogram.sum - 0.023).abs() < 1e-12);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retains_native_histogram_with_incompatible_worker_bounds() -> Result<()> {
+    let histogram = scrape_histogram(&PYTHON_BOUNDS[..2]).await?;
+    assert_eq!(histogram.count, 1.0);
+    assert_eq!(histogram.first_bucket, 1.0);
+    assert_eq!(histogram.third_bucket, 1.0);
+    assert!((histogram.sum - 0.003).abs() < 1e-12);
     Ok(())
 }
