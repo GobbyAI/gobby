@@ -2965,9 +2965,11 @@ fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Res
             .flatten()
             .map(|row| row.get(1).and_then(Value::as_str).map_or(0, line_count))
             .sum::<usize>();
-        if !rendered.as_ref().is_some_and(|response| {
+        let receipted = rendered.as_ref().is_some_and(|response| {
             response.get("_gobby_delivery_receipt") == Some(&prepared_receipt())
-        }) || delivered_lines == 0
+        });
+        if !receipted
+            || delivered_lines == 0
             || queued_lines == 0
             || delivered_lines + queued_lines != two_pages().lines().count()
             || delivered.is_some_and(|text| {
@@ -2980,12 +2982,19 @@ fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Res
             || asks.len() != 1
             || asks.first().is_none_or(|ask| ask.session_id != session)
         {
-            failures.push((source, hook));
+            failures.push((
+                source,
+                hook,
+                receipted,
+                delivered_lines,
+                queued_lines,
+                asks.len(),
+            ));
         }
     }
     assert!(
         failures.is_empty(),
-        "context and receipt remainder: {failures:?}"
+        "context and receipt remainder (source, hook, receipted, delivered, queued, preparations): {failures:?}"
     );
     Ok(())
 }
@@ -4577,12 +4586,13 @@ mod agy {
         let hub = agy_hub()?;
         let allowed: Reply = || carrying(staging(), two_pages());
         let denied: Reply = || carrying(staging_deny(), two_pages());
+        let unbroken: Reply = || carrying(staging_deny(), "x".repeat(10_000));
         let mut wrong = Vec::new();
         for (name, hook_type, reply, want) in [
             (
                 "denied turn end",
                 "PostInvocation",
-                denied,
+                unbroken,
                 Ok((receipted(forced()), false)),
             ),
             ("allowed turn end", "PostInvocation", allowed, uncarried()),
@@ -4590,8 +4600,12 @@ mod agy {
         ] {
             let receipts = Receipts::new(|| counted(1));
             let delivery = agy(&hub, hook_type, json!({"executionNum": 7}));
-            let (answer, _, _) =
-                run_passes(&hub, &delivery, (allow, reply), Some(receipts.clone()))?;
+            let (answer, _, _) = run_passes(
+                &hub,
+                &delivery,
+                (allow, reply),
+                want.is_ok().then(|| receipts.clone()),
+            )?;
             let asks = want
                 .is_ok()
                 .then(|| Prepared {
