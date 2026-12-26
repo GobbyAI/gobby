@@ -330,6 +330,13 @@ async fn joined_context_wraps_plan_tool_hook_and_explicit_text_once() -> Result<
             last_activity: chrono::Utc::now(),
         },
     );
+    rig.runtime
+        .state()
+        .conversations
+        .get_mut(ID)
+        .expect("registered conversation")
+        .1
+        .mode = ChatMode::Plan;
     rig.runtime.state().tool_contexts.insert(
         ID.into(),
         (
