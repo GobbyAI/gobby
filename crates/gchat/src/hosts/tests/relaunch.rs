@@ -511,8 +511,9 @@ async fn unchanged_effective_mode_on_relaunch_preserves_plan_state() {
 #[tokio::test]
 async fn relaunch_restores_the_users_mode_after_a_provider_restriction() {
     let (provider, rig) = rig();
-    let workspace = tempfile::tempdir().unwrap();
-    let root = workspace.path().canonicalize().unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
     *rig.fake.root.lock().unwrap() = Some(root.clone());
     rig.fake.normal_mode.store(true, Ordering::SeqCst);
     let first = "provider-mode-tighten-before-restore";
