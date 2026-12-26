@@ -268,12 +268,14 @@ async fn feedback_tool_gateway_matches_recorded_reads() -> Result<()> {
 
 #[tokio::test]
 async fn feedback_tool_gateway_matches_recorded_sessionless_submit() -> Result<()> {
-    replay_tool("obs_mcp_feedback_tool_submit_no_session").await
+    replay_tool("obs_mcp_feedback_tool_submit_no_session").await?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn feedback_tool_gateway_matches_recorded_unknown_run_submit() -> Result<()> {
-    replay_tool("obs_mcp_feedback_tool_submit_unknown_run").await
+    replay_tool("obs_mcp_feedback_tool_submit_unknown_run").await?;
+    Ok(())
 }
 
 #[tokio::test]
