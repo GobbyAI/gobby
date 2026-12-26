@@ -607,6 +607,14 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         Some(client)
     }
 
+    pub(crate) fn serves_generation(&self, generation: u64) -> bool {
+        self.attached.borrow().as_ref().is_some_and(|client| {
+            client.generation() == generation
+                && !client.stop_flag().is_set()
+                && client.client.is_open()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_for_attachment(&self) -> Result<(), watch::error::RecvError> {
         self.attached

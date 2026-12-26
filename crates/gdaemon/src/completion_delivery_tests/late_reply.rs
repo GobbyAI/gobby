@@ -13,8 +13,8 @@ use uuid::Uuid;
 use super::revoke::Captured;
 use super::revoke_hub::Hub;
 use super::{
-    EXISTING_OP, HubPorts, OTHER_RUN, PendingRead, RUN, Rereads, attached, completion_delivery,
-    existing, existing_frame, pool, recovered,
+    EXISTING_OP, HubPorts, OTHER_RUN, PendingRead, RUN, RereadFailed, Rereads, attached,
+    completion_delivery, existing, existing_frame, pool, recovered,
 };
 use crate::lifecycle::worker_ops::tests::{Answer, rig};
 
@@ -233,4 +233,44 @@ async fn a_late_completion_with_a_still_pending_retry_logs_once_and_stops_writin
     assert!(!errors[0].contains("fixture-private-completion-message"));
     assert_eq!(frames, [EXISTING_OP, EXISTING_OP]);
     assert_eq!(reads, vec![RUN; 3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_count_after_a_late_reply_is_retried_before_another_write() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual exchange and retry time only
+    let worker = rig([Answer::Held(json!(true)), Answer::Reply(json!(true))]);
+    let pending = Rereads::answering([Ok(1), Err(RereadFailed), Ok(1), Ok(0)]);
+    let (delivery, stop) = completion_delivery(attached(&worker), pending.read(), recovered());
+    assert_eq!(delivery.deliver_completion(existing(RUN)).await, Ok(()));
+    sleep(Duration::from_secs(36)).await;
+    worker.worker.release();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(worker.worker.frames(), [existing_frame(RUN)]);
+    assert_eq!(pending.calls(), [RUN, RUN]);
+
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(worker.worker.frames(), vec![existing_frame(RUN); 2]);
+    assert_eq!(pending.calls(), [RUN; 4]);
+    stop.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_count_after_the_retry_is_logged_once() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual exchange and retry time only
+    let (logs, _capture) = Captured::start();
+    let worker = rig([Answer::Held(json!(true)), Answer::Reply(json!(true))]);
+    let pending = Rereads::answering([Ok(1), Ok(1), Err(RereadFailed)]);
+    let (delivery, stop) = completion_delivery(attached(&worker), pending.read(), recovered());
+    assert_eq!(delivery.deliver_completion(existing(RUN)).await, Ok(()));
+    sleep(Duration::from_secs(36)).await;
+    worker.worker.release();
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(worker.worker.frames(), vec![existing_frame(RUN); 2]);
+    assert_eq!(pending.calls(), [RUN; 3]);
+    stop.stop().await;
+
+    let errors = logs.completion_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(&format!("completion_id={RUN}")));
+    assert!(errors[0].contains("subscribers could not be counted"));
 }

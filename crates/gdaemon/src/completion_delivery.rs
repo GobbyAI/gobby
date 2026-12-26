@@ -46,7 +46,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_runtime::managed::ManagedCredentials;
 use gobby_runtime::managed_credentials_for_home;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
@@ -357,6 +357,7 @@ struct Kept {
     due: Option<Instant>,
     admitted: u64,
     retry_generation: Option<u64>,
+    late_cancel: Option<oneshot::Sender<()>>,
 }
 
 struct LateCompletion {
@@ -374,6 +375,7 @@ fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, delivery: AdmittedHa
         admitted: *admitted,
         delivery,
         retry_generation: None,
+        late_cancel: None,
     };
     kept.insert(run_of(&entry.delivery.handoff), entry);
 }
@@ -401,10 +403,14 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
                 keep(&mut kept, &mut admitted, handoff);
                 continue;
             }
-            Some(LateCompletion { run_id, admitted, retry_on, count }) = late.next(), if !late.is_empty() => {
+            Some(report) = late.next(), if !late.is_empty() => {
+                let Some(LateCompletion { run_id, admitted, retry_on, count }) = report else {
+                    continue;
+                };
                 let Some(entry) = kept.get_mut(&run_id).filter(|entry| entry.admitted == admitted) else {
                     continue;
                 };
+                drop(entry.late_cancel.take());
                 if entry.retry_generation.is_some() {
                     log_pending(run_id, count);
                     kept.remove(&run_id);
@@ -474,17 +480,31 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
             Attempt::Late { generation, reply } => {
                 entry.due = None;
                 let pending = Arc::clone(&pending);
+                let capture = entry.delivery.capture.clone();
+                let worker = ops.clone();
+                let (cancel, cancelled) = oneshot::channel();
+                entry.late_cancel = Some(cancel);
                 late.push(async move {
-                    let replied = matches!(
-                        reply.await,
-                        Ok(_) | Err(ExchangeError::OpFailed(_) | ExchangeError::Refused(_))
-                    );
-                    let count = pending(run_id).await;
-                    LateCompletion {
-                        run_id,
-                        admitted: called,
-                        retry_on: (replied && matches!(count, Ok(1..))).then_some(generation),
-                        count,
+                    tokio::select! {
+                        biased;
+                        _ = cancelled => None,
+                        result = async {
+                            let replied = matches!(
+                                reply.await,
+                                Ok(_) | Err(ExchangeError::OpFailed(_) | ExchangeError::Refused(_))
+                            );
+                            let count = reread_late(
+                                &pending, run_id, replied && retry_generation.is_none(),
+                                || worker.serves_generation(generation)
+                                    && capture.as_ref().is_none_or(FenceCapture::is_current),
+                            ).await;
+                            LateCompletion {
+                                run_id,
+                                admitted: called,
+                                retry_on: (replied && matches!(count, Ok(1..))).then_some(generation),
+                                count,
+                            }
+                        } => Some(result),
                     }
                 });
             }
@@ -510,10 +530,34 @@ enum Attempt {
 }
 
 fn log_pending(run_id: Uuid, count: Result<i64, RereadFailed>) {
-    if let Ok(count @ 1..) = count {
-        tracing::error!(target: "gobby.agents", completion_id = %run_id, pending_subscribers = count,
-            "completion delivery retry left subscribers pending");
+    match count {
+        Ok(count @ 1..) => {
+            tracing::error!(target: "gobby.agents", completion_id = %run_id, pending_subscribers = count,
+                "completion delivery retry left subscribers pending");
+        }
+        Err(RereadFailed) => {
+            tracing::error!(target: "gobby.agents", completion_id = %run_id,
+                "completion delivery retry subscribers could not be counted");
+        }
+        Ok(_) => {}
     }
+}
+
+async fn reread_late(
+    pending: &PendingRead,
+    run_id: Uuid,
+    retry_read: bool,
+    still_serves: impl Fn() -> bool,
+) -> Result<i64, RereadFailed> {
+    let mut count = pending(run_id).await;
+    while retry_read && count.is_err() && still_serves() {
+        tokio::time::sleep(RETRY).await;
+        if !still_serves() {
+            break;
+        }
+        count = pending(run_id).await;
+    }
+    count
 }
 
 async fn attempt<C: WorkerChannel + Send + 'static>(
