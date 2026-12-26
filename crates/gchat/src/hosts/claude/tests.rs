@@ -1,0 +1,1164 @@
+//! The Claude host against a fake CLI that speaks the stream-json protocol.
+use std::collections::VecDeque;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use gobby_core::admission::Caller;
+use gobby_core::family::websocket::{
+    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+};
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use super::Host;
+use super::ports::{ClaudePort, ClaudeProcess, StagedContext};
+use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
+use crate::hosts::ports::{HostPorts, StoredChat};
+use crate::hosts::{ChatHosts, ProviderHost};
+use crate::lifecycle::{
+    LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
+    LifecyclePort, LifecycleSession, PromptDelivery,
+};
+use crate::turn_hooks::TurnPolicy;
+use crate::turn_output::TurnStreamError;
+use crate::wire::{HistoryMessage, decode_optional_fields};
+use crate::ws_config::{ChatMode, LiveConfig};
+use crate::ws_heartbeat::ChatRuntime;
+use crate::ws_turn::{
+    TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
+};
+
+const SESSION: &str = "22222222-0000-4000-8000-000000000001";
+const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
+const ID: &str = "conversation";
+const SYSTEM_PROMPT: &str = "private system prompt";
+const PROVIDER_TEXT: &str = "private provider text";
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// Answers the version probe and the handshake, and logs what the host sends.
+const CLI: &str = r#"#!/usr/bin/env -S python3 -I
+import json, os, stat, sys, time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+LOG = os.path.join(ROOT, "log.jsonl")
+
+if sys.argv[1:] in (["-v"], ["--version"]):
+    print("2.1.0 (Claude Code)")
+    sys.exit(0)
+
+def log(**entry):
+    with open(LOG, "a") as out:
+        out.write(json.dumps(entry) + "\n")
+
+def starts():
+    if not os.path.exists(LOG):
+        return 0
+    with open(LOG) as entries:
+        return sum(json.loads(entry)["event"] == "start" for entry in entries)
+
+def send(frame):
+    print(json.dumps(frame), flush=True)
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        log(event="eof")
+        sys.exit(0)
+    return json.loads(line)
+
+def reply(frame):
+    send({"type": "control_response", "response": {
+        "subtype": "success", "request_id": frame["request_id"], "response": {}}})
+
+inbox = []
+interrupts = 0
+serial = 0
+
+def pump():
+    global interrupts
+    frame = read()
+    if frame["type"] == "control_request":
+        log(event="control", request=frame["request"])
+        interrupts += frame["request"]["subtype"] == "interrupt"
+        reply(frame)
+    else:
+        inbox.append(frame)
+
+def take(matches):
+    while True:
+        for index, frame in enumerate(inbox):
+            if matches(frame):
+                return inbox.pop(index)
+        pump()
+
+def idle():
+    take(lambda frame: False)
+
+def interrupted():
+    while not interrupts:
+        pump()
+
+def until(name):
+    while not os.path.exists(os.path.join(ROOT, name)):
+        time.sleep(0.01)
+
+def prompt():
+    frame = take(lambda frame: frame["type"] == "user")
+    log(event="prompt", content=frame["message"]["content"])
+
+def ask(name, request):
+    global serial
+    serial += 1
+    send({"type": "control_request", "request_id": f"cli-{serial}", "request": request})
+    return name, f"cli-{serial}"
+
+def hook(name, **fields):
+    request = {"hook_event_name": name, "session_id": "fixture", "cwd": ROOT,
+               "transcript_path": os.path.join(ROOT, "main.jsonl"), **fields}
+    return ask(name, {"subtype": "hook_callback", "input": request,
+                      "tool_use_id": fields.get("tool_use_id"),
+                      "callback_id": HOOKS[name][0]["hookCallbackIds"][0]})
+
+def permission(tool, arguments, **fields):
+    return ask("permission", {"subtype": "can_use_tool", "tool_name": tool,
+                              "input": arguments, **fields})
+
+def answer(asked):
+    name, request_id = asked
+    frame = take(lambda frame: frame["type"] == "control_response"
+                 and frame["response"]["request_id"] == request_id)
+    log(event="answer", name=name, response=frame["response"].get("response"))
+
+def post_tool(tool_use_id, **fields):
+    return hook("PostToolUse", tool_name="Read", tool_input={}, tool_response="text",
+                tool_use_id=tool_use_id, **fields)
+
+def init(session):
+    send({"type": "system", "subtype": "init", "session_id": session})
+
+def compacted():
+    send({"type": "system", "subtype": "compact_boundary"})
+
+def stream(event, parent=None):
+    send({"type": "stream_event", "session_id": "fixture", "parent_tool_use_id": parent,
+          "event": event})
+
+def request(parent=None):
+    stream({"type": "message_start", "message": {"usage": {"input_tokens": 1}}}, parent)
+
+def assistant(content, **fields):
+    send({"type": "assistant", "parent_tool_use_id": None, "session_id": "fixture",
+          "message": {"model": "old", "content": content}, **fields})
+
+def tool(tool_use_id):
+    assistant([{"type": "tool_use", "id": tool_use_id, "name": "Read", "input": {}}])
+
+def done(session="fixture", **fields):
+    send({"type": "result", "subtype": "success", "is_error": False, "session_id": session,
+          "duration_ms": 1, "num_turns": 1, "usage": {"input_tokens": 1, "output_tokens": 1},
+          **fields})
+
+def opening():
+    prompt()
+    answer(hook("UserPromptSubmit", prompt="hello"))
+
+def turn(session="fixture"):
+    opening()
+    request()
+    done(session)
+
+START = starts() + 1
+flags = sys.argv[1:]
+entry = {"event": "start", "argv": flags}
+if "--system-prompt-file" in flags:
+    path = flags[flags.index("--system-prompt-file") + 1]
+    with open(path) as text:
+        entry["prompt"] = {
+            "path": path, "text": text.read(),
+            "file": stat.S_IMODE(os.stat(path).st_mode),
+            "directory": stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode)}
+initialize = read()
+HOOKS = initialize["request"].get("hooks") or {}
+log(**entry, hooks=HOOKS)
+if os.path.exists(os.path.join(ROOT, "refuse")):
+    sys.exit(1)
+reply(initialize)
+"#;
+
+/// Every turn runs to its Result.
+const TURNS: &str = "while True:\n    turn()\n";
+
+struct State {
+    mode: ChatMode,
+    /// The launch value holds the first entry; every later read takes the next one.
+    history: VecDeque<LaunchHistory>,
+    queue: Vec<Value>,
+    /// Queued entries that fit one answer.
+    limit: usize,
+    page_fails: bool,
+    commits: Vec<StagedContext>,
+    contexts: Vec<(LifecycleEvent, &'static str)>,
+    evaluated: Vec<LifecycleEvent>,
+    transcripts: Vec<PathBuf>,
+    /// Prompt acknowledgements and ended streams, in order.
+    steps: Vec<&'static str>,
+    results: Vec<Option<TurnStreamError>>,
+    hold_tools: bool,
+}
+
+/// Every boundary around the host: stores, launch inputs and lifecycle rules.
+struct Fake {
+    root: PathBuf,
+    state: Mutex<State>,
+    release_tools: Notify,
+}
+
+impl Fake {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+}
+
+fn target() -> TurnIdentity {
+    TurnIdentity {
+        conversation_id: ID.into(),
+        project_id: PROJECT.into(),
+        session_id: SESSION.into(),
+    }
+}
+
+impl HostPorts for Fake {
+    fn read<'a>(
+        &'a self,
+        _conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<StoredChat>, String>> {
+        Box::pin(async move {
+            Ok(Some(StoredChat {
+                target: target(),
+                config: LiveConfig {
+                    provider: Some("claude".into()),
+                    mode: self.state().mode,
+                    ..LiveConfig::default()
+                },
+                model: Some("old".into()),
+                project_root: Some(self.root.clone()),
+                approved_tools: Vec::new(),
+                ended: false,
+            }))
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        _provider: &'a str,
+        _request: &'a TurnRequest,
+        row: &'a StoredChat,
+    ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
+        Box::pin(async move {
+            Ok(ProviderLaunch {
+                cwd: self.root.clone(),
+                workspace_generation: 0,
+                model: row.model.clone(),
+                reasoning_effort: None,
+                permission_mode: row.config.mode,
+                sandbox: SandboxSnapshot {
+                    policy_hash: "fixture-policy".into(),
+                    policy: SandboxPolicy::Disabled,
+                },
+                daemon_port: 1,
+                websocket_port: 2,
+                provider_resume_id: None,
+                session_ref: Some("#1".into()),
+                source_session_id: None,
+                history: self
+                    .state()
+                    .history
+                    .pop_front()
+                    .unwrap_or(LaunchHistory::None),
+                system_prompt_override: None,
+                agy_hook_proof: None,
+            })
+        })
+    }
+
+    fn activate<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn persist_approval<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn global_rules(&self) -> Option<Value> {
+        None
+    }
+
+    fn set_context_route(&self, _: &TurnIdentity, _: &str) {}
+
+    fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl ClaudePort for Fake {
+    fn process<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: &'a ProviderLaunch,
+    ) -> BoxFut<'a, Result<ClaudeProcess, String>> {
+        Box::pin(async move {
+            let path = std::env::var_os("PATH").expect("PATH");
+            Ok(ClaudeProcess {
+                cli_path: self.root.join("claude"),
+                sandbox: None,
+                parent_env: [("PATH".into(), path)].into(),
+                env_overrides: Default::default(),
+                required_env: Default::default(),
+                settings: None,
+                mcp_servers: json!({"gobby": {"command": "gobby", "args": []}}),
+                system_prompt: SYSTEM_PROMPT.into(),
+                current_branch: None,
+                worktree_path: None,
+            })
+        })
+    }
+
+    fn history<'a>(&'a self, _: &'a TurnIdentity, _: Option<&'a str>) -> BoxFut<'a, LaunchHistory> {
+        Box::pin(async move {
+            self.state()
+                .history
+                .pop_front()
+                .unwrap_or(LaunchHistory::None)
+        })
+    }
+
+    fn page<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        staged: Option<&'a StagedContext>,
+        parts: Vec<String>,
+    ) -> BoxFut<'a, Result<(Option<String>, StagedContext), String>> {
+        Box::pin(async move {
+            let state = self.state();
+            if state.page_fails {
+                return Err(PROVIDER_TEXT.into());
+            }
+            let mut staged = staged.cloned().unwrap_or_else(|| StagedContext {
+                stored: state.queue.clone(),
+                rest: state.queue.clone(),
+            });
+            let fitting = state.limit.min(staged.rest.len());
+            let text: Vec<String> = staged
+                .rest
+                .drain(..fitting)
+                .map(|entry| entry.as_str().unwrap().to_owned())
+                .chain(parts)
+                .collect();
+            Ok(((!text.is_empty()).then(|| text.join("\n\n")), staged))
+        })
+    }
+
+    fn commit<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        staged: &'a StagedContext,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut state = self.state();
+            state.queue = staged.rest.clone();
+            // A commit that changes nothing is of no interest to any row.
+            if staged.stored != staged.rest {
+                state.commits.push(staged.clone());
+            }
+            Ok(())
+        })
+    }
+
+    fn transcript<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        path: &'a Path,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.state().transcripts.push(path.into());
+            Ok(())
+        })
+    }
+
+    fn same_endpoint(&self, _from: Option<&str>, to: &str) -> bool {
+        to != "elsewhere"
+    }
+
+    fn context_window(&self, _model: &str) -> Option<u64> {
+        None
+    }
+}
+
+impl LifecyclePort for Fake {
+    fn evaluate<'a>(
+        &'a self,
+        session: &'a LifecycleSession,
+        event: LifecycleEvent,
+        _data: Map<String, Value>,
+        _deadline: Instant,
+    ) -> LifecycleFuture<'a, LifecyclePass> {
+        Box::pin(async move {
+            let (context, hold) = {
+                let mut state = self.state();
+                state.evaluated.push(event);
+                let context = state
+                    .contexts
+                    .iter()
+                    .find(|(owner, _)| *owner == event)
+                    .map(|(_, context)| *context);
+                (
+                    context,
+                    state.hold_tools && event == LifecycleEvent::BeforeTool,
+                )
+            };
+            if hold {
+                self.release_tools.notified().await;
+            }
+            LifecyclePass {
+                decision: context.map_or(LifecycleDecision::NoDecision, |context| {
+                    LifecycleDecision::Response(Map::from_iter([(
+                        "context".into(),
+                        context.into(),
+                    )]))
+                }),
+                prompt_delivery: (event == LifecycleEvent::BeforeAgent).then(|| {
+                    PromptDelivery::new(session.session_id, Map::new(), vec!["message".into()])
+                }),
+            }
+        })
+    }
+
+    fn acknowledge_prompt<'a>(
+        &'a self,
+        delivery: &'a mut PromptDelivery,
+        _deadline: Instant,
+    ) -> LifecycleFuture<'a, Result<(), LifecycleError>> {
+        Box::pin(async move {
+            self.state().steps.push("acknowledged");
+            delivery.mark_acknowledged();
+            Ok(())
+        })
+    }
+}
+
+/// Keeps each typed stream result, which the chat frames do not show.
+struct Recorder {
+    hosts: ChatHosts,
+    fake: Arc<Fake>,
+}
+
+impl TurnHost for Recorder {
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        self.hosts.resolve(conversation, session_hint)
+    }
+
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        self.hosts.prepare(request)
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async move {
+            let result = self.hosts.stream(request, output).await;
+            let mut state = self.fake.state();
+            state.steps.push("streamed");
+            state.results.push(result.as_ref().err().copied());
+            result
+        })
+    }
+
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.hosts.end(target, reason)
+    }
+
+    fn live_model(&self, target: &TurnIdentity) -> Option<String> {
+        self.hosts.live_model(target)
+    }
+
+    fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {
+        self.hosts.tool_policy(target)
+    }
+}
+
+#[derive(Default)]
+struct Output(Mutex<Vec<Value>>);
+
+impl WsSender for Output {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async move {
+            if let WsFrame::Text(text) = frame {
+                let frame = serde_json::from_str(&text).unwrap();
+                self.0.lock().unwrap().push(frame);
+            }
+            Ok(())
+        })
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The fixture's private directory, removed at the end of the test.
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Rig {
+    fake: Arc<Fake>,
+    recorder: Arc<Recorder>,
+    runtime: ChatRuntime,
+    connection: WsConnection,
+    output: Arc<Output>,
+    root: Root,
+}
+
+impl Rig {
+    /// `body` is what the fake CLI does after the handshake.
+    fn new(body: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("gchat-claude-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let cli = root.join("claude");
+        fs::write(&cli, format!("{CLI}\n{body}")).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let fake = Arc::new(Fake {
+            root: root.clone(),
+            state: Mutex::new(State {
+                mode: ChatMode::Bypass,
+                history: VecDeque::new(),
+                queue: Vec::new(),
+                limit: 1,
+                page_fails: false,
+                commits: Vec::new(),
+                contexts: Vec::new(),
+                evaluated: Vec::new(),
+                transcripts: Vec::new(),
+                steps: Vec::new(),
+                results: Vec::new(),
+                hold_tools: false,
+            }),
+            release_tools: Notify::new(),
+        });
+        let host: Arc<dyn ProviderHost> = Arc::new(Host::new(fake.clone()));
+        let recorder = Arc::new(Recorder {
+            hosts: ChatHosts::with_providers(fake.clone(), [("claude", host)].into()),
+            fake: fake.clone(),
+        });
+        let output = Arc::new(Output::default());
+        Self {
+            runtime: ChatRuntime::default()
+                .with_turn_host(recorder.clone())
+                .with_lifecycle(fake.clone()),
+            connection: WsConnection {
+                id: WsConnectionId::new(1),
+                caller: Caller::BreakGlass,
+                sender: output.clone(),
+            },
+            fake,
+            recorder,
+            output,
+            root: Root(root),
+        }
+    }
+
+    fn queue(&self, entries: &[&str]) {
+        self.fake.state().queue = entries.iter().map(|entry| json!(entry)).collect();
+    }
+
+    async fn send(&self, kind: &'static str, request: &str) {
+        let frame = json!({
+            "type": kind, "conversation_id": ID, "request_id": request, "content": "hello",
+        });
+        self.runtime
+            .handle(&self.connection, kind, frame)
+            .await
+            .unwrap();
+    }
+
+    /// Run one turn to its last frame, which is `Null` when none arrives in time.
+    async fn turn(&self, request: &str) -> Value {
+        self.send("chat_message", request).await;
+        let last = || {
+            self.frames().into_iter().find(|frame| {
+                frame["request_id"] == request
+                    && (frame["done"] == true || frame["type"] == "error")
+            })
+        };
+        eventually(|| last().is_some()).await;
+        last().unwrap_or_default()
+    }
+
+    fn frames(&self) -> Vec<Value> {
+        self.output.0.lock().unwrap().clone()
+    }
+
+    /// What the CLI logged under `event`.
+    fn logged(&self, event: &str) -> Vec<Value> {
+        let log = fs::read_to_string(self.root.0.join("log.jsonl")).unwrap_or_default();
+        log.lines()
+            // The last line can still be in writing.
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["event"] == event)
+            .collect()
+    }
+
+    /// The answers the CLI received for `name`, in order.
+    fn answers(&self, name: &str) -> Vec<Value> {
+        self.logged("answer")
+            .into_iter()
+            .filter(|entry| entry["name"] == name)
+            .map(|entry| entry["response"].clone())
+            .collect()
+    }
+
+    /// The context in each answer to the hook `name`.
+    fn contexts(&self, name: &str) -> Vec<String> {
+        self.answers(name)
+            .iter()
+            .map(|answer| {
+                let text = &answer["hookSpecificOutput"]["additionalContext"];
+                text.as_str().unwrap_or_default().to_owned()
+            })
+            .collect()
+    }
+
+    fn acknowledged(&self) -> usize {
+        let steps = &self.fake.state().steps;
+        steps.iter().filter(|step| **step == "acknowledged").count()
+    }
+
+    fn results(&self) -> Vec<Option<TurnStreamError>> {
+        self.fake.state().results.clone()
+    }
+
+    fn touch(&self, name: &str) {
+        fs::write(self.root.0.join(name), "").unwrap();
+    }
+
+    /// The prompt file the first process was started with.
+    fn prompt_file(&self) -> Option<PathBuf> {
+        let start = self.logged("start").into_iter().next()?;
+        start["prompt"]["path"].as_str().map(PathBuf::from)
+    }
+}
+
+/// Whether `condition` holds within the limit.
+async fn eventually(condition: impl Fn() -> bool) -> bool {
+    let end = Instant::now() + LIMIT;
+    loop {
+        if condition() {
+            return true;
+        }
+        if Instant::now() > end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The value after `flag` in the arguments of one start.
+fn argument<'a>(start: &'a Value, flag: &str) -> Option<&'a str> {
+    let argv = start["argv"].as_array()?;
+    let index = argv.iter().position(|argument| argument == flag)?;
+    argv.get(index + 1)?.as_str()
+}
+
+fn denied(answer: &Value) -> bool {
+    answer["behavior"] == "deny" || answer["hookSpecificOutput"]["permissionDecision"] == "deny"
+}
+
+fn said(text: &str) -> LaunchHistory {
+    LaunchHistory::Loaded(vec![HistoryMessage {
+        id: Uuid::nil(),
+        conversation_id: ID.into(),
+        role: "user".into(),
+        content: text.into(),
+        seq: 1,
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        optional: decode_optional_fields(None, None, None),
+    }])
+}
+
+// Delivery
+
+#[tokio::test]
+async fn a_prompt_is_delivered_once_and_before_the_turn_ends() {
+    let rig = Rig::new("opening()\nrequest()\nrequest()\ndone()\nidle()\n");
+    rig.fake.state().contexts = vec![(LifecycleEvent::BeforeAgent, "agent context")];
+    let last = rig.turn("first").await;
+    assert_eq!(last["sdk_session_id"], "fixture");
+    assert_eq!(rig.logged("prompt")[0]["content"], "hello");
+    let contexts = rig.contexts("UserPromptSubmit");
+    assert_eq!(contexts.len(), 1);
+    assert!(contexts[0].contains("agent context"), "{contexts:?}");
+    assert!(
+        contexts[0].contains("You are in YOLO MODE."),
+        "{contexts:?}"
+    );
+    assert_eq!(rig.fake.state().steps, ["acknowledged", "streamed"]);
+}
+
+#[tokio::test]
+async fn a_prompt_hook_that_never_ran_leaves_the_context_owed() {
+    let rig = Rig::new("prompt()\nrequest()\ndone()\nidle()\n");
+    let last = rig.turn("first").await;
+    assert_eq!(last["sdk_session_id"], "fixture");
+    assert_eq!(rig.acknowledged(), 0);
+}
+
+#[tokio::test]
+async fn a_process_that_dies_after_the_prompt_is_not_started_again_in_that_turn() {
+    let rig = Rig::new("if START == 1:\n    opening()\n    sys.exit(0)\nturn()\nidle()\n");
+    rig.queue(&["queued"]);
+    let last = rig.turn("first").await;
+    assert_eq!(rig.results(), [Some(TurnStreamError::Connection)]);
+    assert_eq!(last["message"], "Chat provider unavailable");
+    assert_eq!(rig.logged("start").len(), 1);
+    assert!(rig.contexts("UserPromptSubmit")[0].contains("queued"));
+    // The answer was lost, so nothing is settled and the next turn sends it again.
+    assert_eq!(rig.acknowledged(), 0);
+    assert!(rig.fake.state().commits.is_empty());
+    let last = rig.turn("second").await;
+    assert_eq!(last["sdk_session_id"], "fixture");
+    assert!(rig.contexts("UserPromptSubmit")[1].contains("queued"));
+}
+
+#[tokio::test]
+async fn only_a_request_of_the_main_agent_after_the_answer_settles() {
+    let rig = Rig::new(concat!(
+        "opening()\ninit('fixture')\nstream({'type': 'content_block_delta'})\n",
+        "request(parent='tool')\nsys.exit(0)\n",
+    ));
+    rig.queue(&["queued"]);
+    rig.turn("first").await;
+    let contexts = rig.contexts("UserPromptSubmit");
+    assert_eq!(contexts.len(), 1);
+    assert!(contexts[0].contains("queued"));
+    assert_eq!(rig.acknowledged(), 0);
+    assert!(rig.fake.state().commits.is_empty());
+}
+
+// Dropped turns and late callbacks
+
+#[tokio::test]
+async fn a_stopped_turn_is_read_to_its_result_before_the_next_one() {
+    let rig = Rig::new(concat!(
+        "opening()\nrequest()\nlog(event='held')\ninterrupted()\ndone('old')\n",
+        "turn('new')\nidle()\n",
+    ));
+    rig.send("chat_message", "first").await;
+    assert!(eventually(|| !rig.logged("held").is_empty()).await);
+    rig.send("stop_chat", "stop").await;
+    let last = rig.turn("second").await;
+    assert_eq!(last["sdk_session_id"], "new");
+    assert_eq!(rig.logged("start").len(), 1);
+}
+
+#[tokio::test]
+async fn a_stopped_turn_without_a_result_reconnects_with_resume() {
+    let rig = Rig::new(concat!(
+        "if START == 1:\n    init('old')\n    opening()\n    request()\n",
+        "    log(event='held')\n    idle()\n",
+        "turn('new')\nidle()\n",
+    ));
+    rig.send("chat_message", "first").await;
+    assert!(eventually(|| !rig.logged("held").is_empty()).await);
+    rig.send("stop_chat", "stop").await;
+    let last = rig.turn("second").await;
+    assert_eq!(last["sdk_session_id"], "new");
+    let starts = rig.logged("start");
+    assert_eq!(starts.len(), 2);
+    assert_eq!(argument(&starts[0], "--resume"), None);
+    assert_eq!(argument(&starts[1], "--resume"), Some("old"));
+}
+
+#[tokio::test]
+async fn a_callback_without_a_turn_is_denied() {
+    let rig = Rig::new(concat!(
+        "turn()\nuntil('go')\n",
+        "answer(hook('PreToolUse', tool_name='Read', tool_input={}, tool_use_id='t1'))\n",
+        "answer(permission('Read', {}, tool_use_id='t2'))\nidle()\n",
+    ));
+    let last = rig.turn("first").await;
+    assert_eq!(last["sdk_session_id"], "fixture");
+    rig.touch("go");
+    assert!(eventually(|| !rig.answers("permission").is_empty()).await);
+    assert!(denied(&rig.answers("PreToolUse")[0]));
+    assert!(denied(&rig.answers("permission")[0]));
+    let evaluated = &rig.fake.state().evaluated;
+    assert!(!evaluated.contains(&LifecycleEvent::BeforeTool));
+}
+
+#[tokio::test]
+async fn a_callback_that_outlives_its_turn_is_denied() {
+    let rig = Rig::new(concat!(
+        "opening()\nrequest()\n",
+        "late = hook('PreToolUse', tool_name='Read', tool_input={}, tool_use_id='t1')\n",
+        "interrupted()\ndone()\nanswer(late)\nturn()\nidle()\n",
+    ));
+    rig.fake.state().hold_tools = true;
+    rig.send("chat_message", "first").await;
+    let judged = || {
+        let evaluated = &rig.fake.state().evaluated;
+        evaluated.contains(&LifecycleEvent::BeforeTool)
+    };
+    assert!(eventually(judged).await);
+    rig.send("stop_chat", "stop").await;
+    rig.fake.release_tools.notify_one();
+    assert!(eventually(|| !rig.answers("PreToolUse").is_empty()).await);
+    assert!(denied(&rig.answers("PreToolUse")[0]));
+}
+
+#[tokio::test]
+async fn a_permission_request_whose_input_is_no_object_is_denied_unasked() {
+    let rig = Rig::new(concat!(
+        "opening()\nrequest()\nanswer(permission('Write', 'text', tool_use_id='t1'))\n",
+        "done()\nidle()\n",
+    ));
+    let last = rig.turn("first").await;
+    assert_eq!(last["sdk_session_id"], "fixture");
+    assert!(denied(&rig.answers("permission")[0]));
+    let evaluated = &rig.fake.state().evaluated;
+    assert!(!evaluated.contains(&LifecycleEvent::BeforeTool));
+    assert!(!evaluated.contains(&LifecycleEvent::ToolPermissionRequest));
+}
+
+// Failures
+
+#[tokio::test]
+async fn a_failed_turn_ends_in_a_typed_error_without_the_provider_text() {
+    use TurnStreamError::{Auth, Connection, Internal, RateLimited};
+    let failure = |fields: &str| format!("done(result='{PROVIDER_TEXT}', {fields})");
+    let cases = [
+        (failure("is_error=True, api_error_status=429"), RateLimited),
+        (failure("is_error=True, api_error_status=401"), Auth),
+        (failure("is_error=True"), Internal),
+        // The CLI can report a limit without the error flag.
+        (failure("subtype='error_max_turns'"), Internal),
+        (
+            format!(
+                "assistant([{{'type': 'text', 'text': '{PROVIDER_TEXT}'}}], error='unknown')\n\
+                 sys.exit(0)"
+            ),
+            Connection,
+        ),
+    ];
+    for (ending, expected) in cases {
+        let rig = Rig::new(&format!("opening()\nrequest()\n{ending}\nidle()\n"));
+        rig.turn("first").await;
+        assert_eq!(rig.results(), [Some(expected)], "{ending}");
+        let frames = json!(rig.frames()).to_string();
+        assert!(!frames.contains(PROVIDER_TEXT), "{ending}");
+    }
+}
+
+// Models and shutdown
+
+#[tokio::test]
+async fn a_model_on_the_same_endpoint_keeps_the_process() {
+    let rig = Rig::new(TURNS);
+    rig.turn("first").await;
+    let switched = rig.recorder.hosts.switch_model(&target(), "next").await;
+    assert_eq!(switched, Ok(()));
+    rig.turn("second").await;
+    let controls = rig.logged("control");
+    assert!(
+        controls.iter().any(|control| {
+            control["request"]["subtype"] == "set_model" && control["request"]["model"] == "next"
+        }),
+        "{controls:?}"
+    );
+    assert_eq!(rig.logged("start").len(), 1);
+    assert_eq!(rig.results(), [None, None]);
+}
+
+#[tokio::test]
+async fn a_model_on_another_endpoint_reconnects_with_resume() {
+    let rig = Rig::new(TURNS);
+    rig.turn("first").await;
+    let switched = rig
+        .recorder
+        .hosts
+        .switch_model(&target(), "elsewhere")
+        .await;
+    assert_eq!(switched, Ok(()));
+    rig.turn("second").await;
+    let starts = rig.logged("start");
+    assert_eq!(starts.len(), 2);
+    assert_eq!(argument(&starts[0], "--model"), Some("old"));
+    assert_eq!(argument(&starts[1], "--model"), Some("elsewhere"));
+    assert_eq!(argument(&starts[1], "--resume"), Some("fixture"));
+}
+
+#[tokio::test]
+async fn clearing_the_chat_ends_the_process() {
+    let rig = Rig::new(TURNS);
+    rig.turn("first").await;
+    rig.send("clear_chat", "clear").await;
+    assert_eq!(rig.logged("eof").len(), 1);
+    let frames = rig.frames();
+    assert!(frames.iter().any(|frame| frame["type"] == "chat_cleared"));
+}
+
+// History
+
+#[tokio::test]
+async fn history_is_sent_until_a_request_proves_that_it_arrived() {
+    let rig = Rig::new("opening()\ndone()\nwhile True:\n    turn()\n");
+    rig.fake.state().history = [said("earlier question")].into();
+    for request in ["first", "second", "third"] {
+        rig.turn(request).await;
+    }
+    let sent: Vec<bool> = rig
+        .contexts("UserPromptSubmit")
+        .iter()
+        .map(|context| context.contains("**User:** earlier question"))
+        .collect();
+    assert_eq!(sent, [true, true, false]);
+}
+
+#[tokio::test]
+async fn history_that_cannot_be_read_stays_owed() {
+    let rig = Rig::new(TURNS);
+    // The launch value and the first prompt both fail to read it.
+    rig.fake.state().history = [
+        LaunchHistory::Unreadable,
+        LaunchHistory::Unreadable,
+        said("earlier question"),
+    ]
+    .into();
+    for request in ["first", "second", "third"] {
+        rig.turn(request).await;
+    }
+    let sent: Vec<bool> = rig
+        .contexts("UserPromptSubmit")
+        .iter()
+        .map(|context| context.contains("**User:** earlier question"))
+        .collect();
+    assert_eq!(sent, [false, true, false]);
+}
+
+// Queued context
+
+#[tokio::test]
+async fn queued_context_that_does_not_fit_follows_with_the_next_prompt() {
+    let rig = Rig::new(TURNS);
+    rig.queue(&["page one", "page two"]);
+    rig.turn("first").await;
+    rig.turn("second").await;
+    let contexts = rig.contexts("UserPromptSubmit");
+    assert_eq!(contexts.len(), 2);
+    assert!(contexts[0].contains("page one") && !contexts[0].contains("page two"));
+    assert!(contexts[1].contains("page two") && !contexts[1].contains("page one"));
+    let state = rig.fake.state();
+    let commits: Vec<_> = state
+        .commits
+        .iter()
+        .map(|staged| (staged.stored.len(), staged.rest.len()))
+        .collect();
+    assert_eq!(commits, [(2, 1), (1, 0)]);
+}
+
+#[tokio::test]
+async fn overlapping_answers_carry_different_pages_and_settle_together() {
+    let rig = Rig::new(concat!(
+        "opening()\nrequest()\ntool('t1')\ntool('t2')\n",
+        "asked = [post_tool('t1'), post_tool('t2')]\n",
+        "for each in asked:\n    answer(each)\n",
+        "request()\ndone()\nidle()\n",
+    ));
+    rig.queue(&["page one", "page two", "page three"]);
+    rig.turn("first").await;
+    let mut contexts = rig.contexts("PostToolUse");
+    contexts.sort();
+    assert_eq!(contexts, ["page three", "page two"]);
+    let state = rig.fake.state();
+    assert_eq!(state.commits.len(), 2);
+    assert!(state.commits[1].rest.is_empty());
+}
+
+#[tokio::test]
+async fn a_queue_that_cannot_be_read_fails_the_turn() {
+    let rig = Rig::new(TURNS);
+    rig.fake.state().page_fails = true;
+    rig.turn("first").await;
+    assert_eq!(rig.results(), [Some(TurnStreamError::Internal)]);
+    assert_eq!(rig.acknowledged(), 0);
+    assert!(!json!(rig.frames()).to_string().contains(PROVIDER_TEXT));
+}
+
+#[tokio::test]
+async fn a_subagents_hook_answer_takes_nothing_from_the_queue() {
+    for signal in [
+        "agent_id='subagent'",
+        "transcript_path=os.path.join(ROOT, 'subagents', 'agent-1.jsonl')",
+    ] {
+        let rig = Rig::new(&format!(
+            "opening()\nrequest()\ntool('t1')\nanswer(post_tool('t1', {signal}))\n\
+             request()\ndone()\nturn()\nidle()\n"
+        ));
+        rig.queue(&["page one", "page two"]);
+        rig.fake.state().contexts = vec![(LifecycleEvent::AfterTool, "own context")];
+        rig.turn("first").await;
+        assert_eq!(rig.contexts("PostToolUse"), ["own context"], "{signal}");
+        assert_eq!(rig.fake.state().commits.len(), 1, "{signal}");
+        rig.turn("second").await;
+        assert!(
+            rig.contexts("UserPromptSubmit")[1].contains("page two"),
+            "{signal}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_manual_compaction_takes_queued_context() {
+    for (trigger, takes) in [("auto", false), ("manual", true)] {
+        let rig = Rig::new(&format!(
+            "opening()\nrequest()\nanswer(hook('PreCompact', trigger='{trigger}'))\n\
+             compacted()\nrequest()\ndone()\nwhile True:\n    turn()\n"
+        ));
+        rig.queue(&["page one", "page two"]);
+        rig.fake.state().contexts = vec![(LifecycleEvent::PreCompact, "own context")];
+        for request in ["first", "second", "third"] {
+            rig.turn(request).await;
+        }
+        let answers = rig.contexts("PreCompact");
+        assert_eq!(answers.len(), 1, "{trigger}");
+        assert!(answers[0].contains("own context"), "{trigger}");
+        assert_eq!(answers[0].contains("page two"), takes, "{trigger}");
+        // Exactly one of the two paths delivers it.
+        let prompts = rig.contexts("UserPromptSubmit");
+        let sent = prompts.iter().filter(|text| text.contains("page two"));
+        assert_eq!(sent.count(), usize::from(!takes), "{trigger}");
+    }
+}
+
+#[tokio::test]
+async fn the_transcript_path_is_reported_once() {
+    let rig = Rig::new(TURNS);
+    rig.turn("first").await;
+    rig.turn("second").await;
+    let transcripts = rig.fake.state().transcripts.clone();
+    assert_eq!(transcripts, [rig.root.0.join("main.jsonl")]);
+}
+
+// Launch
+
+#[tokio::test]
+async fn a_start_loads_only_what_gobby_passes() {
+    for (mode, expected) in [
+        (ChatMode::Bypass, "default"),
+        (ChatMode::Normal, "default"),
+        (ChatMode::Plan, "plan"),
+    ] {
+        let rig = Rig::new(TURNS);
+        rig.fake.state().mode = mode;
+        rig.turn("first").await;
+        let starts = rig.logged("start");
+        assert_eq!(starts.len(), 1);
+        let start = &starts[0];
+        assert_eq!(argument(start, "--permission-mode"), Some(expected));
+        let argv: Vec<&str> = start["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(argv.contains(&"--strict-mcp-config"));
+        assert!(argv.contains(&"--include-partial-messages"));
+        assert!(!argv.iter().any(|argument| {
+            argument.to_lowercase().starts_with("--allowed") || argument.contains("bypass")
+        }));
+        assert!(!argv.iter().any(|argument| {
+            ["user", "project", "local"]
+                .iter()
+                .any(|source| argument.trim_start_matches("--setting-sources=") == *source)
+        }));
+        assert!(!argv.iter().any(|argument| argument.contains(SYSTEM_PROMPT)));
+        for hook in [
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PreCompact",
+        ] {
+            // An answer can wait 600 seconds for the user.
+            let timeout = start["hooks"][hook][0]["timeout"].as_f64();
+            assert!(timeout.is_some_and(|limit| limit > 600.0), "{hook}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_system_prompt_file_is_private_and_goes_with_the_process() {
+    let rig = Rig::new(TURNS);
+    rig.turn("first").await;
+    let file = rig.prompt_file();
+    assert!(file.is_some());
+    let prompt = rig.logged("start")[0]["prompt"].clone();
+    assert_eq!(prompt["text"], SYSTEM_PROMPT);
+    assert_eq!(prompt["file"], 0o600);
+    assert_eq!(prompt["directory"], 0o700);
+    rig.send("clear_chat", "clear").await;
+    assert!(file.is_some_and(|file| !file.parent().unwrap().exists()));
+}
+
+#[tokio::test]
+async fn a_failed_start_leaves_no_system_prompt_file() {
+    let rig = Rig::new(TURNS);
+    rig.touch("refuse");
+    let last = rig.turn("first").await;
+    assert_eq!(last["type"], "error");
+    let file = rig.prompt_file();
+    assert!(file.is_some_and(|file| !file.parent().unwrap().exists()));
+}
+
+#[tokio::test]
+async fn dropping_the_host_removes_the_system_prompt_file() {
+    let rig = Rig::new(TURNS);
+    rig.turn("first").await;
+    let file = rig.prompt_file();
+    assert!(file.is_some());
+    let Rig {
+        recorder,
+        runtime,
+        root: _root,
+        ..
+    } = rig;
+    drop(runtime);
+    drop(recorder);
+    let gone = || {
+        file.as_deref()
+            .is_some_and(|file| !file.parent().unwrap().exists())
+    };
+    assert!(eventually(gone).await);
+}
