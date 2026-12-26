@@ -54,16 +54,31 @@ fn post_exit_disposition(
     if check_unit(backend, &unit, paths)?.is_some() {
         return Ok(UnitDisposition::Installed);
     }
+    let mut checked_manager = |program: &Path, args: &[&OsStr]| {
+        let reply = manager(program, args)?;
+        validate_reply(backend, args, &reply)?;
+        Ok(reply)
+    };
     let mut require_absence = || {
-        let loaded = check_loaded(backend, &unit, paths, None, &mut |program, args| {
-            let reply = manager(program, args)?;
-            validate_reply(backend, args, &reply)?;
-            Ok(reply)
-        })?;
+        let loaded = check_loaded(backend, &unit, paths, None, &mut checked_manager)?;
         if loaded.is_some() {
             return Err(io::Error::other(
                 "a loaded Gobby service has no installed unit file",
             ));
+        }
+        if matches!(backend, Backend::Systemd) {
+            // LoadState describes unit configuration. An active service or a pending
+            // start job can outlive its unit file.
+            if !backend.stop_settled(&mut checked_manager)? {
+                return Err(io::Error::other(
+                    "the Gobby service may still be active or pending in systemd",
+                ));
+            }
+            if check_unit(backend, &unit, paths)?.is_some() {
+                return Err(io::Error::other(
+                    "the Gobby service unit changed during stop",
+                ));
+            }
         }
         Ok(())
     };

@@ -74,9 +74,32 @@ fn absent(backend: Backend, args: &[&OsStr]) -> Output {
             let stdout = match (args[1].to_str(), args[2].to_str()) {
                 (Some("show"), Some("--all")) => b"LoadState=not-found\n".to_vec(),
                 (Some("show"), Some("--property=ActiveState")) => {
+                    assert_eq!(
+                        args,
+                        [
+                            "--user",
+                            "show",
+                            "--property=ActiveState",
+                            "gobby-daemon.service"
+                        ]
+                        .map(OsStr::new)
+                    );
                     b"ActiveState=inactive\n".to_vec()
                 }
-                (Some("list-jobs"), Some("--no-pager")) => Vec::new(),
+                (Some("list-jobs"), Some("--no-pager")) => {
+                    assert_eq!(
+                        args,
+                        [
+                            "--user",
+                            "list-jobs",
+                            "--no-pager",
+                            "--no-legend",
+                            "gobby-daemon.service"
+                        ]
+                        .map(OsStr::new)
+                    );
+                    Vec::new()
+                }
                 _ => panic!("unexpected systemd command"),
             };
             (stdout, Vec::new())
@@ -212,7 +235,9 @@ fn systemd_missing_configuration_can_still_have_a_live_service_or_job() -> anyho
                 (Some("show"), Some("--property=ActiveState")) => {
                     b"ActiveState=inactive\n".to_vec()
                 }
-                (Some("list-jobs"), _) if busy => b"27 gobby-daemon.service start waiting\n".to_vec(),
+                (Some("list-jobs"), _) if busy => {
+                    b"27 gobby-daemon.service start waiting\n".to_vec()
+                }
                 (Some("list-jobs"), _) => Vec::new(),
                 _ => panic!("unexpected manager command"),
             };
@@ -236,6 +261,37 @@ fn systemd_missing_configuration_can_still_have_a_live_service_or_job() -> anyho
                 ProbeState::Absent
             }
         );
+        assert_eq!(probe_daemon_lock(&paths.pid_file())?, ProbeState::Absent);
+    }
+    Ok(())
+}
+
+#[test]
+fn systemd_requires_a_definitive_inactive_reply() -> anyhow::Result<()> {
+    for (code, runtime_state) in [
+        (0, "ActiveState=deactivating\n"),
+        (0, ""),
+        (1, "ActiveState=inactive\n"),
+    ] {
+        let home = tempfile::tempdir()?;
+        let paths = paths(home.path());
+        let stopped = publish_stopped(&paths)?;
+        let mut calls = 0;
+        let outcome = post_exit_disposition(&paths, Backend::Systemd, &stopped, &mut |_, args| {
+            calls += 1;
+            let mut reply = absent(Backend::Systemd, args);
+            if calls == 2 {
+                assert_eq!(args[2], OsStr::new("--property=ActiveState"));
+                reply.status = ExitStatus::from_raw(code << 8);
+                reply.stdout = runtime_state.as_bytes().to_vec();
+            }
+            Ok(reply)
+        });
+        assert!(outcome
+            .unwrap_err()
+            .to_string()
+            .contains("active or pending"));
+        assert_eq!(calls, 2);
         assert_eq!(probe_daemon_lock(&paths.pid_file())?, ProbeState::Absent);
     }
     Ok(())
