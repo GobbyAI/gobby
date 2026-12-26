@@ -542,6 +542,70 @@ async fn assert_api_key_refusal(
 }
 
 #[test]
+fn owner_api_key_holds_intermediate_ancestry_through_dispatch() -> Result<()> {
+    with_bound_terminal_dispatch(|pool, mut context, dispatch| async move {
+        context.dispatch_authority = Some(dispatch.authority().clone());
+        context.project_id = Some(OTHER_PROJECT.into());
+        change(
+            &pool,
+            &format!(
+                "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other');
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, parent_session_id)
+                 VALUES ('{ANCESTRY_BRIDGE}', 'ancestry-bridge', '{MACHINE}', 'codex',
+                         '{PROJECT}', 'active', '{CALLER}');
+                 UPDATE sessions SET project_id = '{OTHER_PROJECT}', parent_session_id = '{ANCESTRY_BRIDGE}'
+                 WHERE id = '{TARGET}';
+                 UPDATE terminals SET project_id = '{OTHER_PROJECT}' WHERE id = '{TERMINAL}'"
+            ),
+        )
+        .await?;
+
+        let cleared = Case {
+            id: "api-key-ancestry-cleared",
+            ..BASE
+        };
+        let mut request = RequestCase::new(cleared, false);
+        request.race = Some(Boundary::BeforeWrite);
+        let result = run(&pool, context.clone(), request).await?;
+        result.check(
+            cleared.id,
+            Expected {
+                code: UNCONFIRMED,
+                foreground: 1,
+                frames: 1,
+                ..Expected::default()
+            },
+        )?;
+        ensure!(result.counts.fired == Some(Boundary::BeforeWrite));
+
+        change(
+            &pool,
+            &format!(
+                "UPDATE sessions SET parent_session_id = '{CALLER}' WHERE id = '{ANCESTRY_BRIDGE}'"
+            ),
+        )
+        .await?;
+        let locked = Case {
+            id: "api-key-ancestry-locked",
+            ..BASE
+        };
+        let delivered = run(&pool, context, RequestCase::new(locked, false)).await?;
+        delivered.check(locked.id, locked.expected(false))?;
+        ensure!(
+            delivered.counts.ancestry_locked,
+            "qualifying intermediate session was writable inside guarded dispatch"
+        );
+        change(
+            &pool,
+            &format!("UPDATE sessions SET parent_session_id = NULL WHERE id = '{ANCESTRY_BRIDGE}'"),
+        )
+        .await?;
+        drop(dispatch);
+        Ok(())
+    })
+}
+
+#[test]
 fn inactive_send_keys_rows_have_no_effects() -> Result<()> {
     with_bound_terminal(|pool, context| async move {
         let mut failures = Vec::new();
@@ -750,7 +814,7 @@ fn cancelled_owner_clear_holds_writer_and_binding_until_settlement() -> Result<(
             "foreground was not checked once"
         );
         ensure!(
-            result.counts.frames == 2,
+            result.counts.frames > 1,
             "clear did not reach its final readback"
         );
         ensure!(

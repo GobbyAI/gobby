@@ -26,6 +26,7 @@ use cases::{Case, Composer};
 use process_cases::Processes;
 
 const FENCE_DEPLOYMENT: &str = "owner-gate-fence";
+const ANCESTRY_BRIDGE: &str = "26000000-0000-4000-8000-000000000017";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Counts {
@@ -34,6 +35,7 @@ struct Counts {
     clears: Vec<String>,
     writes: Vec<Step>,
     fired: Option<Boundary>,
+    ancestry_locked: bool,
 }
 
 #[derive(Default)]
@@ -98,7 +100,24 @@ impl Runtime for Host {
         Box::pin(async move {
             assert_eq!(terminal.id.to_string(), TERMINAL);
             assert_eq!(terminal.host_epoch.as_deref(), Some("fixture-host-epoch"));
+            let ancestry_locked = if self.case.id == "api-key-ancestry-locked" {
+                self.pool
+                    .get()
+                    .await
+                    .expect("isolated fixture client")
+                    .query_one(
+                        "SELECT id FROM sessions WHERE id = $1::text::uuid FOR NO KEY UPDATE NOWAIT",
+                        &[&ANCESTRY_BRIDGE],
+                    )
+                    .await
+                    .is_err_and(|error| {
+                        error.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                    })
+            } else {
+                false
+            };
             let mut counts = self.counts.lock().expect("host counters");
+            counts.ancestry_locked = ancestry_locked;
             if self.drain {
                 counts.clears.push(step.payload.clone());
             } else {
@@ -191,6 +210,16 @@ impl GateIo for Host {
             let prior = self.counts.lock().expect("host counters").fired.replace(at);
             assert!(prior.is_none(), "refused effect retried");
             match at {
+                Boundary::BeforeWrite if self.case.id == "api-key-ancestry-cleared" => {
+                    change(
+                        &self.pool,
+                        &format!(
+                            "UPDATE sessions SET parent_session_id = NULL WHERE id = '{ANCESTRY_BRIDGE}'"
+                        ),
+                    )
+                    .await
+                    .expect("fixture ancestry change");
+                }
                 Boundary::BeforeForeground if self.case.id == "owner-fence-lost" => {
                     change(
                         &self.pool,
