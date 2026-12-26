@@ -29,7 +29,14 @@ async fn at_removal<T>(
     gate: &PausedRemoval,
     ready: impl AsyncFnOnce() -> Result<T>,
 ) -> Result<T> {
-    let expiry = fixture.run(EXPIRED_WORKTREES);
+    at_expiry(fixture.run(EXPIRED_WORKTREES), gate, ready).await
+}
+
+async fn at_expiry<T>(
+    expiry: impl Future<Output = Result<()>>,
+    gate: &PausedRemoval,
+    ready: impl AsyncFnOnce() -> Result<T>,
+) -> Result<T> {
     tokio::pin!(expiry);
     tokio::select! {
         result = &mut expiry => {

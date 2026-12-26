@@ -255,7 +255,7 @@ fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result
 }
 
 async fn compensate_spawn(
-    pool: &Pool,
+    pool: &Arc<Pool>,
     credentials: &ManagedCredentials,
     machine: Uuid,
     run: Uuid,

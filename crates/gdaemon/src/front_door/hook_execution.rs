@@ -312,6 +312,9 @@ impl HookExecution {
             Some(scope) => Some(replay::scoped_row(&rows, scope).await?),
             None => None,
         };
+        if let Some(row) = &replay_row {
+            replay::admit_replayed_start(&pool, self.context.home(), row, &envelope).await?;
+        }
         let tool_decision = is_tool_decision(&source, &envelope.hook_type);
         if !tool_decision
             && let Some(door) = self.door()

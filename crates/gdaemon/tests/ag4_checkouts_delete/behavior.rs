@@ -17,6 +17,7 @@ use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, c
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
+use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -192,15 +193,24 @@ impl Fixture {
                 )?;
             }
         }
+        const FIXTURE_DEPLOYMENT: &str = "checkout-delete-fixture-default";
+        db.execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'fixture-signing-placeholder')",
+            &[&FIXTURE_DEPLOYMENT],
+        )?;
         drop(db);
-        let pool = Arc::new(Pool::build(
-            database.url(),
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-ag4-delete-fixture".into(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )?);
+        let pool = Arc::new(
+            Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-ag4-delete-fixture".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?
+            .with_fence(WriteFence::new(FIXTURE_DEPLOYMENT, 1)),
+        );
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let mut extensions = Extensions::new();
         let effects = effects.unwrap_or_else(|| {
@@ -442,9 +452,7 @@ async fn confirmed_worktree_removal_retires_only_its_proved_index_selector() -> 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn confirmed_worktree_removal_preserves_selectors_when_its_path_is_a_symlink() -> Result<()> {
-    // Let the removal effect report success to exercise finalization independently of Git's
-    // own path checks.
+async fn symlinked_worktree_is_refused_before_removal_and_preserves_selectors() -> Result<()> {
     let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
     let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
     let target = fixture.checkout.with_file_name("live-overlay");
@@ -459,11 +467,18 @@ async fn confirmed_worktree_removal_preserves_selectors_when_its_path_is_a_symli
 
     let (status, _) = fixture.http_delete().await?;
 
-    assert_eq!(status, 200);
+    assert_eq!(status, 409);
+    assert!(
+        effects
+            .local_calls
+            .lock()
+            .expect("fixture calls")
+            .is_empty()
+    );
     assert_eq!(
         fixture.row_status().await?,
-        None,
-        "confirmed deletion still finalizes"
+        Some("active".into()),
+        "the unresolved path keeps its registry row"
     );
     assert!(selector_exists(&fixture, fixture.machine, recorded_id).await?);
     assert!(selector_exists(&fixture, fixture.machine, target_id).await?);
@@ -476,6 +491,7 @@ async fn confirmed_worktree_removal_preserves_selectors_when_its_path_is_a_symli
         .await?
         .get(0);
     assert_eq!(retained, 2);
+    assert!(std::fs::symlink_metadata(&fixture.checkout)?.is_symlink());
     assert_eq!(
         std::fs::read_to_string(target.join("tracked.txt"))?,
         "fixture\n"

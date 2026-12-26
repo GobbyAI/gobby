@@ -82,6 +82,8 @@ pub enum LocalRemovalSurface {
     Http,
     /// The start-time recovery pass.
     Recovery,
+    /// Retry a reservation from the missing registry sweep without removing a tree.
+    RecoverMissing,
     /// Unattended expiry, which requires proof that all local work is merged.
     HourlyExpiry,
     /// Remove derived build targets for an already absent checkout.
@@ -111,6 +113,11 @@ pub struct LocalWorkspaceRemove {
     pub merged_into: Option<String>,
     /// The surface the reply is shaped for.
     pub surface: LocalRemovalSurface,
+    /// A live standalone session explicitly leaving its worktree through the hook.
+    pub leaving_session: Option<Uuid>,
+    /// Exact reservation to revalidate in the local effect runner.
+    #[cfg(unix)]
+    pub admission: Option<gobby_core::checkout_admission::removal::Reservation>,
 }
 
 /// The result of a local removal.

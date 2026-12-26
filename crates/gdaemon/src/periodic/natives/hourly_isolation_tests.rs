@@ -635,6 +635,9 @@ async fn unproven_checkout_results(
                 force_delete_branch: false,
                 merged_into: None,
                 surface: LocalRemovalSurface::HourlyExpiry,
+                leaving_session: None,
+                #[cfg(unix)]
+                admission: None,
             })
             .await;
         refusals.push((checkout.clone(), outcome));
@@ -1099,6 +1102,12 @@ async fn interrupted_local_removal_finishes_only_the_missing_checkout_record() -
         )
         .await?;
     git(&fixture.source, &["worktree", "remove", path(&removed)?])?;
+    fixture.run(MISSING_RECORDS).await?;
+    assert_eq!(
+        fixture.rows(Kind::Worktree).await?,
+        BTreeSet::from([removed_id, current_id])
+    );
+    git(&fixture.source, &["branch", "-d", "interrupted"])?;
 
     for _ in 0..2 {
         for step in STEPS {

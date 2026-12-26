@@ -13,6 +13,13 @@ fn receipt(fixture: &Fixture, id: Uuid) -> PathBuf {
     receipts(fixture).join(format!("{id}.json"))
 }
 
+async fn run_captured_expiry(fixture: &Fixture) -> Result<()> {
+    use gobby_agents::hourly_isolation::{self, Step};
+
+    hourly_isolation::run(&fixture.family, Step::ExpiredWorktrees, || false).await?;
+    Ok(())
+}
+
 /// Dropping the expiry future at the effect seam simulates a stop after the
 /// reservation commits, before the removal runner starts.
 async fn interrupt_before_effect(fixture: &Fixture, gate: &PausedRemoval) -> Result<()> {
@@ -216,12 +223,16 @@ async fn receipt_does_not_let_a_revoked_capture_remove_the_checkout() -> Result<
     let capture = fixture.pool.capture_fence();
     let outcome = capture
         .clone()
-        .scope(at_removal(&fixture, &gate, async || {
-            assert!(receipt(&fixture, id).is_file());
-            assert_eq!(status(&fixture, id).await?, "deleting");
-            fixture.pool.revoke_fence();
-            Ok(())
-        }))
+        .scope(at_expiry(
+            run_captured_expiry(&fixture),
+            &gate,
+            async || {
+                assert!(receipt(&fixture, id).is_file());
+                assert_eq!(status(&fixture, id).await?, "deleting");
+                fixture.pool.revoke_fence();
+                Ok(())
+            },
+        ))
         .await;
     assert!(outcome.is_err());
     assert!(capture.refused());
@@ -255,6 +266,43 @@ async fn abandoned_receipt_and_temporary_file_do_not_block_new_expiry() -> Resul
     assert!(!checkout.exists());
     assert!(!file.exists());
     assert!(!fixture.rows(Kind::Worktree).await?.contains(&id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_and_cleanup_serialize_even_when_a_reservation_moves() -> Result<()> {
+    use gobby_core::checkout_admission::removal::{Receipt, ReceiptError};
+    use gobby_core::durable_file::try_exclusive_lock;
+
+    let (fixture, gate, _, id) = setup("receipt-publish-lock").await?;
+    interrupt_before_effect(&fixture, &gate).await?;
+    let original: Receipt = serde_json::from_slice(&fs::read(receipt(&fixture, id))?)?;
+    let mut successor = original.clone();
+    successor.reservation.version = "successor".into();
+    successor.reservation.path = fixture.home.join("moved-checkout");
+
+    let directory = fs::File::open(receipts(&fixture))?;
+    assert!(try_exclusive_lock(&directory)?);
+    assert_eq!(successor.save(&fixture.home), Err(ReceiptError::Busy));
+    assert_eq!(
+        original.remove_completed(&fixture.home),
+        Err(ReceiptError::Busy)
+    );
+    assert_eq!(
+        Receipt::load(&fixture.home, &original.reservation)?,
+        original
+    );
+    drop(directory);
+
+    successor.save(&fixture.home)?;
+    assert_eq!(
+        original.remove_completed(&fixture.home),
+        Err(ReceiptError::Changed)
+    );
+    assert_eq!(
+        Receipt::load(&fixture.home, &successor.reservation)?,
+        successor
+    );
     Ok(())
 }
 
@@ -334,17 +382,26 @@ async fn one_missing_receipt_is_reported_without_stopping_other_recovery() -> Re
 async fn changed_branch_witness_preserves_the_existing_tree() -> Result<()> {
     let (fixture, gate, checkout, id) = setup("receipt-branch-moved").await?;
     interrupt_before_effect(&fixture, &gate).await?;
+    let changed = Command::new("git")
+        .current_dir(&fixture.source)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "changed removal ref",
+        ])
+        .output()?;
+    assert!(changed.status.success());
+    let changed = std::str::from_utf8(&changed.stdout)?.trim();
     git(
         &fixture.source,
-        &["commit", "--allow-empty", "-m", "changed removal ref"],
-    )?;
-    git(
-        &fixture.source,
-        &[
-            "update-ref",
-            "refs/heads/receipt-branch-moved",
-            "refs/heads/main",
-        ],
+        &["update-ref", "refs/heads/receipt-branch-moved", changed],
     )?;
 
     let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
@@ -356,13 +413,73 @@ async fn changed_branch_witness_preserves_the_existing_tree() -> Result<()> {
         .current_dir(&fixture.source)
         .args(["rev-parse", "--verify", "refs/heads/receipt-branch-moved"])
         .output()?;
-    let main = Command::new("git")
-        .current_dir(&fixture.source)
-        .args(["rev-parse", "--verify", "refs/heads/main"])
-        .output()?;
     assert!(revisions.status.success());
-    assert!(main.status.success());
-    assert_eq!(revisions.stdout, main.stdout);
+    assert_eq!(std::str::from_utf8(&revisions.stdout)?.trim(), changed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reused_branch_at_the_same_oid_is_kept_for_the_other_worktree() -> Result<()> {
+    let (fixture, gate, checkout, id) = setup("receipt-branch-reused").await?;
+    interrupt_before_effect(&fixture, &gate).await?;
+    git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
+    let other = checkout.with_file_name("other-worktree");
+    git(
+        &fixture.source,
+        &["worktree", "add", path(&other)?, "receipt-branch-reused"],
+    )?;
+
+    let report = gobby_agents::recovery::recover_deleting(&fixture.family).await;
+
+    assert_eq!(report.completed, 0);
+    assert_eq!(status(&fixture, id).await?, "deleting");
+    assert!(other.join("tracked.txt").is_file());
+    git(
+        &fixture.source,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/receipt-branch-reused",
+        ],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ref_transaction_refuses_a_base_moved_after_the_final_read() -> Result<()> {
+    use gobby_core::checkout_admission::{Kind as CheckoutKind, removal::Witness};
+
+    let (fixture, _, checkout, _) = setup("conditional-ref-delete").await?;
+    let witness = Witness::observe(
+        CheckoutKind::Worktree,
+        &checkout,
+        &fixture.source,
+        Some("conditional-ref-delete"),
+        Some("main"),
+    )?;
+    git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
+    let mut reached = false;
+    let removal = witness.delete_branch(&checkout, &fixture.source, || {
+        reached = true;
+        git(
+            &fixture.source,
+            &["commit", "--allow-empty", "-m", "late base move"],
+        )
+        .expect("fixture moves the base after verification");
+        true
+    });
+    assert!(reached);
+    assert!(removal.is_err());
+    git(
+        &fixture.source,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/conditional-ref-delete",
+        ],
+    )?;
     Ok(())
 }
 
@@ -372,9 +489,12 @@ async fn receipt_does_not_let_a_superseded_capture_remove_the_checkout() -> Resu
     let capture = fixture.pool.capture_fence();
     let outcome = capture
         .clone()
-        .scope(at_removal(&fixture, &gate, async || {
-            assert!(receipt(&fixture, id).is_file());
-            fixture
+        .scope(at_expiry(
+            run_captured_expiry(&fixture),
+            &gate,
+            async || {
+                assert!(receipt(&fixture, id).is_file());
+                fixture
                 .pool
                 .get()
                 .await?
@@ -383,9 +503,10 @@ async fn receipt_does_not_let_a_superseded_capture_remove_the_checkout() -> Resu
                     &[&DEPLOYMENT],
                 )
                 .await?;
-            fixture.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
-            Ok(())
-        }))
+                fixture.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+                Ok(())
+            },
+        ))
         .await;
 
     assert!(outcome.is_err());

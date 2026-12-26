@@ -112,6 +112,14 @@ impl FenceCapture {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
     }
 
+    /// The epoch observed at admission, including on a superseded capture.
+    pub fn captured_epoch(&self) -> Option<i64> {
+        match &self.binding {
+            Binding::Armed(fence) => Some(fence.epoch()),
+            Binding::Dormant | Binding::Revoked => None,
+        }
+    }
+
     /// Whether the pool still hands out the fence this capture holds: armed, its lease not lost,
     /// and neither revoked nor rebound to another lease since.
     pub fn is_current_for(&self, pool: &Pool) -> bool {

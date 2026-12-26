@@ -2,19 +2,31 @@ use super::*;
 
 #[tokio::test]
 async fn active_checkout_retirement_refuses_a_remote_tracking_base() -> Result<()> {
-    assert_active_preflight_refuses(
+    let error = refused_creation(
         "origin/main",
         &["update-ref", "refs/remotes/origin/main", "HEAD"],
     )
-    .await
+    .await?;
+    assert!(
+        error
+            .to_string()
+            .contains("cannot be verified for retirement")
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn active_checkout_retirement_refuses_an_executable_filter() -> Result<()> {
-    assert_active_preflight_refuses("main", &["config", "filter.fixture.clean", "cat"]).await
+    let error = refused_creation("main", &["config", "filter.fixture.clean", "cat"]).await?;
+    assert!(
+        error
+            .to_string()
+            .contains("cannot be verified for retirement")
+    );
+    Ok(())
 }
 
-async fn assert_active_preflight_refuses(base: &str, config: &[&str]) -> Result<()> {
+async fn refused_creation(base: &str, config: &[&str]) -> Result<anyhow::Error> {
     let root = tempfile::tempdir()?;
     let root = root.path().canonicalize()?;
     let source = root.join("source");
@@ -48,15 +60,10 @@ async fn assert_active_preflight_refuses(base: &str, config: &[&str]) -> Result<
         removal_witness: None,
     };
 
-    let error = create(&record)
+    let error = create_for_retirement(&record, true)
         .await
         .expect_err("active preflight must refuse creation");
 
-    assert!(
-        error
-            .to_string()
-            .contains("cannot be verified for retirement")
-    );
     assert!(!record.path.exists());
     let branches = creation_git(
         &git,
@@ -65,5 +72,5 @@ async fn assert_active_preflight_refuses(base: &str, config: &[&str]) -> Result<
     )
     .await?;
     assert!(branches.trim().is_empty());
-    Ok(())
+    Ok(error)
 }

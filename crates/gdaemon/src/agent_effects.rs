@@ -18,7 +18,7 @@ use gobby_agents::effects::{
 };
 use gobby_core::{
     git_child::{GitExit, GitOutput, run_git_for_local_removal},
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool},
     route_family::BoxFut,
 };
 use serde_json::json;
@@ -35,6 +35,8 @@ use uuid::Uuid;
 mod adoption;
 #[path = "agent_effects/expiry_safety.rs"]
 mod expiry_safety;
+#[cfg(unix)]
+mod retirement;
 
 #[path = "agent_effects/cargo_target.rs"]
 pub(crate) mod cargo_target;
@@ -169,15 +171,19 @@ impl MachineEffects for AgentEffects {
     ) -> BoxFut<'_, LocalRemoveOutcome> {
         let home = self.home.clone();
         let pool = Arc::clone(&self.pool);
-        Box::pin(run_local_removal(home, request, move |home| {
-            cargo_target::build_root(home, &pool)
-        }))
+        Box::pin(run_local_removal(
+            home,
+            request,
+            Arc::clone(&pool),
+            move |home| cargo_target::build_root(home, &pool),
+        ))
     }
 
     fn prepare_local_workspace_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
         let home = self.home.clone();
         let configuration_home = home.clone();
         let pool = Arc::clone(&self.pool);
+        let effect_pool = Arc::clone(&pool);
         Box::pin(async move {
             let build_root = tokio::task::spawn_blocking(move || {
                 cargo_target::build_root(&configuration_home, &pool)
@@ -185,7 +191,9 @@ impl MachineEffects for AgentEffects {
             .await
             .unwrap_or_else(|error| Err(error.into()));
             let remove: PreparedLocalRemoval = Box::new(move |request| {
-                Box::pin(run_local_removal(home, request, move |_| build_root))
+                Box::pin(run_local_removal(home, request, effect_pool, move |_| {
+                    build_root
+                }))
             });
             Some(remove)
         })
@@ -262,9 +270,11 @@ fn git_text(root: &Path, args: &[&str]) -> Option<String> {
 async fn run_local_removal(
     home: PathBuf,
     request: LocalWorkspaceRemove,
+    pool: Arc<Pool>,
     build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf> + Send + 'static,
 ) -> LocalRemoveOutcome {
-    tokio::task::spawn_blocking(move || remove_local(&home, &request, build_root))
+    let capture = pool.effective_capture();
+    tokio::task::spawn_blocking(move || remove_local(&home, &request, pool, capture, build_root))
         .await
         .unwrap_or_else(|_| {
             incomplete(
@@ -278,6 +288,8 @@ async fn run_local_removal(
 fn remove_local(
     home: &Path,
     request: &LocalWorkspaceRemove,
+    pool: Arc<Pool>,
+    capture: FenceCapture,
     build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
     if request.surface == LocalRemovalSurface::MissingRegistry {
@@ -339,8 +351,15 @@ fn remove_local(
         }
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
-    let deadline = (request.surface == LocalRemovalSurface::HourlyExpiry)
-        .then(|| Instant::now() + Duration::from_secs(60));
+    #[cfg(unix)]
+    let guard = match retirement::Guard::begin(home, request, pool, capture) {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
+    };
+    #[cfg(not(unix))]
+    let _ = (pool, capture);
+    let hourly = request.surface == LocalRemovalSurface::HourlyExpiry;
+    let deadline = hourly.then(|| Instant::now() + Duration::from_secs(60));
     if let Some(deadline) = deadline
         && !expiry_safety::all_work_merged(request, deadline)
     {
@@ -350,12 +369,27 @@ fn remove_local(
         );
     }
     let outcome = if request.mode == WorkspaceMode::Clone {
-        remove_clone(request)
+        remove_clone(
+            request,
+            #[cfg(unix)]
+            guard.as_ref(),
+        )
     } else {
-        remove_worktree(request, deadline)
+        remove_worktree(
+            request,
+            deadline,
+            #[cfg(unix)]
+            guard.as_ref(),
+        )
     };
     if request.surface == LocalRemovalSurface::HourlyExpiry
         || !matches!(outcome, LocalRemoveOutcome::Removed)
+    {
+        return outcome;
+    }
+    #[cfg(unix)]
+    if let Some(guard) = &guard
+        && let Err(outcome) = guard.before_target_cleanup()
     {
         return outcome;
     }
@@ -390,7 +424,10 @@ fn cleanup_targets(
     LocalRemoveOutcome::Removed
 }
 
-fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
+fn remove_clone(
+    request: &LocalWorkspaceRemove,
+    #[cfg(unix)] guard: Option<&retirement::Guard>,
+) -> LocalRemoveOutcome {
     if !request.path.exists() {
         return LocalRemoveOutcome::Removed;
     }
@@ -410,6 +447,12 @@ fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             }
         }
     }
+    #[cfg(unix)]
+    if let Some(guard) = guard
+        && let Err(outcome) = guard.before_tree_effect()
+    {
+        return outcome;
+    }
     match fs::remove_dir_all(&request.path) {
         Ok(()) => LocalRemoveOutcome::Removed,
         Err(error) => incomplete(error.to_string(), "clone_removal_incomplete", false),
@@ -419,7 +462,10 @@ fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
 fn remove_worktree(
     request: &LocalWorkspaceRemove,
     deadline: Option<Instant>,
+    #[cfg(unix)] guard: Option<&retirement::Guard>,
 ) -> LocalRemoveOutcome {
+    #[cfg(unix)]
+    let deadline = deadline.or_else(|| guard.map(|_| Instant::now() + Duration::from_secs(60)));
     let git = |root: &Path, args: &[&str]| worktree_git(root, args, deadline);
     let git_ok = |root: &Path, args: &[&str]| {
         git(root, args).is_some_and(|output| output.status == GitExit::Code(0))
@@ -649,6 +695,11 @@ fn remove_worktree(
     }
     #[cfg(unix)]
     for path in generated {
+        if let Some(guard) = guard
+            && let Err(outcome) = guard.before_tree_effect()
+        {
+            return outcome;
+        }
         if let Err(error) = clear_generated(&request.path, Path::new(&path)) {
             return incomplete(
                 error.to_string(),
@@ -658,6 +709,12 @@ fn remove_worktree(
         }
     }
     if exists {
+        #[cfg(unix)]
+        if let Some(guard) = guard
+            && let Err(outcome) = guard.before_tree_effect()
+        {
+            return outcome;
+        }
         let mut args = vec!["worktree", "remove"];
         if force_tree {
             args.push("--force");
@@ -670,6 +727,13 @@ fn remove_worktree(
                 false,
             );
         }
+    }
+    #[cfg(unix)]
+    if let Some(guard) = guard {
+        return match guard.delete_branch() {
+            Ok(()) => LocalRemoveOutcome::Removed,
+            Err(outcome) => outcome,
+        };
     }
     // Interactive deletion uses its explicit merge proof or force option. Unattended
     // expiry also honors Git's own branch deletion check.

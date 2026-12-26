@@ -30,6 +30,7 @@ pub mod coordination_wait;
 pub mod definition_changes;
 pub mod definitions;
 mod deletion;
+pub use deletion::{HookCheckoutRemoval, remove_hook_checkout};
 pub mod effects;
 pub mod failure_categories;
 pub mod family;

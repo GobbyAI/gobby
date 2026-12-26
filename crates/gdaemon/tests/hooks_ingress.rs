@@ -204,6 +204,9 @@ async fn unsupported_file_effects_preserve_unowned_paths() -> anyhow::Result<()>
                 force_delete_branch: false,
                 merged_into: None,
                 surface,
+                leaving_session: None,
+                #[cfg(unix)]
+                admission: None,
             })
             .await;
         assert!(

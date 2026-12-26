@@ -11,6 +11,9 @@ use crate::deployment::resolve_user_path;
 use crate::host_usage::file_identity;
 use crate::postgres_pool::{FromRow, RowError, Transaction, TransactionError};
 
+#[cfg(all(unix, feature = "child-process"))]
+pub mod removal;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the checkout is busy")]
@@ -43,13 +46,20 @@ impl Key {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Worktree,
     Clone,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+/// The admitted checkout and whether a supplied comparison path belongs to it.
+pub struct PathAdmission {
+    pub kind: Kind,
+    pub id: Uuid,
+    pub matches_path: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Entry {
     id: Uuid,
     kind: Kind,
@@ -111,6 +121,19 @@ pub async fn admit_path(
     project: Uuid,
     path: &str,
 ) -> Result<Option<(Kind, Uuid)>, Error> {
+    Ok(admit_matching_path(tx, machine, project, path, None)
+        .await?
+        .map(|selected| (selected.kind, selected.id)))
+}
+
+/// Require an existing binding to name the same managed checkout before taking its key.
+pub async fn admit_matching_path(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    project: Uuid,
+    path: &str,
+    matching: Option<&str>,
+) -> Result<Option<PathAdmission>, Error> {
     if path.is_empty() || !Path::new(path).is_absolute() {
         return Ok(None);
     }
@@ -129,17 +152,21 @@ pub async fn admit_path(
     }
     let path = PathBuf::from(path);
     let selection_path = path.clone();
-    let candidate = tokio::task::spawn_blocking(move || candidate(entries, &selection_path))
-        .await
-        .map_err(|_| Error::Stale)??;
-    let Some(candidate) = candidate else {
+    let matching = matching.map(PathBuf::from);
+    let (selected, entries) = tokio::task::spawn_blocking(move || {
+        let selected = candidate(&entries, &selection_path)?;
+        Ok::<_, Error>((selected, entries))
+    })
+    .await
+    .map_err(|_| Error::Stale)??;
+    let Some(admitted) = selected else {
         return Ok(None);
     };
-    if candidate.entry.project != project {
+    if admitted.entry.project != project {
         return Err(Error::Stale);
     }
-    Key::new(machine, &candidate.root)?.try_acquire(tx).await?;
-    let statement = match candidate.entry.kind {
+    Key::new(machine, &admitted.root)?.try_acquire(tx).await?;
+    let statement = match admitted.entry.kind {
         Kind::Worktree => {
             "SELECT id, false, project_id, worktree_path, status FROM worktrees
              WHERE id = $1 AND machine_id = $2 AND project_id = $3"
@@ -150,19 +177,39 @@ pub async fn admit_path(
         }
     };
     let selected = tx
-        .query_opt_as::<Entry>(statement, &[&candidate.entry.id, &machine, &project])
+        .query_opt_as::<Entry>(statement, &[&admitted.entry.id, &machine, &project])
         .await?;
-    if selected.as_ref() != Some(&candidate.entry) {
+    if selected.as_ref() != Some(&admitted.entry) {
         return Err(Error::Stale);
     }
-    let identity = (candidate.entry.kind, candidate.entry.id);
-    tokio::task::spawn_blocking(move || candidate.confirm(&path))
-        .await
-        .map_err(|_| Error::Stale)??;
-    Ok(Some(identity))
+    let (kind, id) = (admitted.entry.kind, admitted.entry.id);
+    let matches_path = tokio::task::spawn_blocking(move || -> Result<bool, Error> {
+        if let Some(matching) = matching.as_deref() {
+            if !matching.is_absolute() {
+                return Err(Error::Stale);
+            }
+            if candidate(&entries, matching)?.is_none_or(|matched| {
+                matched.entry.id != admitted.entry.id
+                    || matched.entry.kind != admitted.entry.kind
+                    || matched.root != admitted.root
+            }) {
+                admitted.confirm(&path, None)?;
+                return Ok(false);
+            }
+        }
+        admitted.confirm(&path, matching.as_deref())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|_| Error::Stale)??;
+    Ok(Some(PathAdmission {
+        kind,
+        id,
+        matches_path,
+    }))
 }
 
-fn candidate(entries: Vec<Entry>, path: &Path) -> Result<Option<Candidate>, Error> {
+fn candidate(entries: &[Entry], path: &Path) -> Result<Option<Candidate>, Error> {
     let path = resolve_user_path(path);
     let mut best: Option<Candidate> = None;
     for entry in entries {
@@ -183,19 +230,24 @@ fn candidate(entries: Vec<Entry>, path: &Path) -> Result<Option<Candidate>, Erro
             }
         }
         let stamp = DirectoryStamp::observe(&root);
-        best = Some(Candidate { entry, root, stamp });
+        best = Some(Candidate {
+            entry: entry.clone(),
+            root,
+            stamp,
+        });
     }
     Ok(best)
 }
 
 impl Candidate {
-    fn confirm(self, path: &Path) -> Result<(), Error> {
+    fn confirm(self, path: &Path, matching: Option<&Path>) -> Result<(), Error> {
         let root = resolve_user_path(Path::new(&self.entry.path));
         if !matches!(
             self.entry.status.as_deref(),
             Some("active" | "merged" | "cleanup")
         ) || root != self.root
             || !resolve_user_path(path).starts_with(&root)
+            || matching.is_some_and(|path| !resolve_user_path(path).starts_with(&root))
             || self.stamp.is_none()
             || DirectoryStamp::observe(&root) != self.stamp
         {
@@ -203,4 +255,107 @@ impl Candidate {
         }
         Ok(())
     }
+}
+
+/// Read current occupancy while the caller holds admission to the checkout.
+/// A terminal run in a dispatch or stop phase still owns the path it may use.
+pub async fn occupied(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    worktree: Option<Uuid>,
+    bound_session: Option<Uuid>,
+    path: &str,
+) -> Result<bool, TransactionError> {
+    occupied_except(tx, machine, worktree, bound_session, path, None).await
+}
+
+pub async fn occupied_except(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    worktree: Option<Uuid>,
+    bound_session: Option<Uuid>,
+    path: &str,
+    leaving_session: Option<Uuid>,
+) -> Result<bool, TransactionError> {
+    occupied_paths(
+        tx,
+        machine,
+        worktree,
+        bound_session,
+        path,
+        leaving_session,
+        None,
+    )
+    .await
+}
+
+/// An existing binding counts only while this session is a live checkout occupant.
+pub async fn occupied_by_session(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    session: Uuid,
+    path: &str,
+) -> Result<bool, TransactionError> {
+    occupied_paths(tx, machine, None, Some(session), path, None, Some(session)).await
+}
+
+async fn occupied_paths(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    worktree: Option<Uuid>,
+    bound_session: Option<Uuid>,
+    path: &str,
+    leaving_session: Option<Uuid>,
+    required_session: Option<Uuid>,
+) -> Result<bool, TransactionError> {
+    let rows = tx
+        .query(
+            "SELECT s.workspace_path, COALESCE(s.id = $3, false) FROM sessions s
+             WHERE s.machine_id = $1
+               AND s.id IS DISTINCT FROM $4
+               AND ($5::uuid IS NULL OR s.id = $5)
+               AND s.status IN ('active','paused','waiting','idle','interrupted',
+                                'awaiting_input','awaiting_approval','awaiting_handoff')
+               AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id = s.id)
+             UNION ALL
+             SELECT s.workspace_path, COALESCE(r.worktree_id = $2 OR s.id = $3, false)
+             FROM agent_runs r LEFT JOIN sessions s ON s.id = r.child_session_id
+             WHERE r.machine_id = $1
+               AND ($5::uuid IS NULL OR s.id = $5)
+               AND (r.status IN ('queued','pending','running')
+                    OR r.resume_metadata_json ->> 'native_spawn_phase'
+                       IN ('prepare','requested','uncertain','stop','stop_retry','retire'))",
+            &[
+                &machine,
+                &worktree,
+                &bound_session,
+                &leaving_session,
+                &required_session,
+            ],
+        )
+        .await?;
+    let mut paths = Vec::new();
+    for row in rows {
+        if row.try_get::<_, bool>(1)? {
+            return Ok(true);
+        }
+        if let Some(path) = row.try_get::<_, Option<String>>(0)? {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                paths.push(path);
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let root = PathBuf::from(path);
+    Ok(tokio::task::spawn_blocking(move || {
+        let root = resolve_user_path(&root);
+        paths
+            .iter()
+            .any(|path| resolve_user_path(path).starts_with(&root))
+    })
+    .await
+    .unwrap_or(true))
 }

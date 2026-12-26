@@ -57,6 +57,13 @@ pub trait Registry {
     ) -> Effect<Self::Permit<'a>>;
 
     fn clean_cargo(&self, owner: Owner, record: &Record) -> Effect<()>;
+    fn remove_via_admission(
+        &self,
+        _owner: Owner,
+        _request: &RemoveCheckout<'_>,
+    ) -> Option<Effect<()>> {
+        None
+    }
     /// Replace the expected scoped row and insert the new checkout atomically.
     fn replace(
         &self,

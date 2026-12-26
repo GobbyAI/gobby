@@ -638,13 +638,25 @@ fn busy_checkout_session_start_remains_in_the_inbox_until_admission() -> Result<
 #[cfg(unix)]
 #[test]
 fn moved_checkout_session_start_records_a_refusal() -> Result<()> {
-    assert_replay_refuses_stale_checkout_binding(false)
+    let refusal = replay_stale_checkout_binding(false)?;
+    assert!(
+        refusal
+            .to_string()
+            .contains("Managed checkout session is no longer bound for replay")
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn checkout_session_ended_during_replay_records_a_refusal() -> Result<()> {
-    assert_replay_refuses_stale_checkout_binding(true)
+    let refusal = replay_stale_checkout_binding(true)?;
+    assert!(
+        refusal
+            .to_string()
+            .contains("Managed checkout session is no longer bound for replay")
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -680,7 +692,7 @@ impl ReplayDispatch for EndBeforeReplay {
 }
 
 #[cfg(unix)]
-fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
+fn replay_stale_checkout_binding(ended: bool) -> Result<Value> {
     use std::process::Command;
 
     with_hook_database_on(
@@ -738,11 +750,6 @@ fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
                 .terminal_response(ENVELOPE, None)
                 .await?
                 .context("recorded refusal")?;
-            assert!(
-                refusal
-                    .to_string()
-                    .contains("Managed checkout session is no longer bound for replay")
-            );
             assert_eq!(
                 drain
                     .drain_once(HORIZON)
@@ -777,7 +784,7 @@ fn assert_replay_refuses_stale_checkout_binding(ended: bool) -> Result<()> {
             assert!(!resumed.exists());
             assert!(ledger.is_processed("n-1767225600001-resumed").await?);
             door.shutdown(Duration::from_secs(1)).await;
-            Ok(())
+            Ok(refusal)
         },
     )
 }
