@@ -233,7 +233,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         }
         let now = ledger::epoch(OffsetDateTime::now_utc());
-        let refusal = retry_edit_calls(self.pool, || async {
+        let refusal = retry_edit_calls(&self.pool, || async {
             self.pool
                 .transaction(None, async |tx| -> anyhow::Result<_> {
                     let roots = match id {
@@ -287,7 +287,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         };
         let now = ledger::epoch(OffsetDateTime::now_utc());
-        retry_edit_calls(self.pool, || async {
+        retry_edit_calls(&self.pool, || async {
             self.pool
                 .transaction(None, async |tx| {
                     // This read only names the checkouts to lock. The one under the locks decides.
