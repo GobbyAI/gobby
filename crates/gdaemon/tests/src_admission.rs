@@ -1007,6 +1007,15 @@ fn native_checkout_replays_python_refusals_without_changing_git_state() -> Resul
             assert_eq!(checked(&["show-ref", "--heads"])?, refs);
             assert_eq!(std::fs::read_to_string(&tracked)?, "local edits\n");
         }
+        let target_lock = repo.path().join(".git/refs/heads/topic.lock");
+        std::fs::write(&target_lock, "existing lock\n")?;
+        let request = source_request(Method::POST, &target, r#"{"branch_name":"topic"}"#)?;
+        let response = door.handle(request, PEER, false).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(checked(&["status", "--porcelain=v2", "--branch"])?, before);
+        assert_eq!(checked(&["show-ref", "--heads"])?, refs);
+        assert_eq!(std::fs::read_to_string(&tracked)?, "local edits\n");
+        assert_eq!(std::fs::read_to_string(target_lock)?, "existing lock\n");
         assert!(rx.try_recv().is_err(), "checkout reached the worker");
         Ok(())
     })
