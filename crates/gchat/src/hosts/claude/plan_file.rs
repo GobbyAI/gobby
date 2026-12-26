@@ -1,9 +1,9 @@
 //! The plan file this chat wrote, for a model that leaves plan mode without the plan's text.
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use gobby_sessions::approval_policy::{PlanScratch, are_plan_mode_write_paths_allowed};
+use gobby_sessions::approval_policy::resolved_write_targets;
 use serde_json::Value;
 
 use super::Chat;
@@ -16,33 +16,37 @@ const PLAN_FILE_LIMIT: u64 = 1024 * 1024;
 impl Chat {
     /// Remember the plan file a finished tool wrote. Python takes the newest plan it finds
     /// instead, which another chat can have written.
-    pub(super) async fn note_plan_file(&self, turn: &Turn, tool: &str, input: &Value) {
+    pub(super) async fn note_plan_file(
+        &self,
+        turn: &Turn,
+        tool: &str,
+        input: &Value,
+        admitted: Option<Vec<PathBuf>>,
+    ) {
         let mode = turn.callbacks.permission_state(&turn.request_id);
         let (Ok((ChatMode::Plan, _)), "Write" | "Edit") = (mode, tool) else {
             return;
         };
-        let (Some(fields), Some(path), Some(home)) = (
-            input.as_object(),
-            input["file_path"].as_str(),
-            std::env::home_dir(),
-        ) else {
+        let (Some(fields), Some(admitted)) = (input.as_object(), admitted) else {
             return;
         };
         let root = self.launch.lock().await.cwd.clone();
-        // Plan mode also admits writes in temporary directories. No plan is taken from there.
-        let scratch = PlanScratch {
-            provider: "claude",
-            home: &home,
-            temp_roots: &[],
-            conversation: None,
+        let written = resolved_write_targets(tool, fields, &root);
+        let Some([path]) = written.as_deref() else {
+            return;
         };
-        if !are_plan_mode_write_paths_allowed(tool, fields, &root, &scratch) {
+        if !admitted.contains(path) || path.extension().is_none_or(|suffix| suffix != "md") {
             return;
         }
-        if let Ok(path) = root.join(path).canonicalize()
-            && path.extension().is_some_and(|suffix| suffix == "md")
-        {
-            self.state().plan_file = Some(path);
+        // Plan mode also admits writes in temporary directories. No plan is taken from there,
+        // unless the project itself lies in one.
+        let below = |folder: &Path| {
+            folder
+                .canonicalize()
+                .is_ok_and(|folder| path.starts_with(folder))
+        };
+        if below(&root) || !(below(&std::env::temp_dir()) || below(Path::new("/tmp"))) {
+            self.state().plan_file = Some(path.clone());
         }
     }
 }

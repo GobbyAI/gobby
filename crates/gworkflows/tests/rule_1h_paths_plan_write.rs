@@ -1003,6 +1003,35 @@ fn a_plan_file_of_another_conversation_counts_only_where_the_id_is_unchecked() {
     }
 }
 
+/// The file stands where a check that joined the id onto the path would look.
+#[test]
+fn a_conversation_id_that_is_a_path_opens_no_place() {
+    for (provider, directory, folder, name) in [
+        ("grok", ".grok", "sessions/cwd", "plan.md"),
+        ("agy", ".gemini", "antigravity-cli/brain", "new.md"),
+    ] {
+        for (id, expected) in [
+            ("own", true),
+            ("", false),
+            (".", false),
+            ("..", false),
+            ("own/sub", false),
+            ("../../agents", false),
+        ] {
+            let host = PathHost {
+                plan_provider_dirs: all_dirs(),
+                plan_conversation: PlanConversation::Own(id.into()),
+                ..PathHost::default()
+            };
+            let replies = both(&host, |home| {
+                let file = home.join(directory).join(folder).join(id).join(name);
+                listed(input(file), provider, &plan_files())
+            });
+            assert_both(&format!("{provider}, {id:?}"), replies, expected);
+        }
+    }
+}
+
 #[test]
 fn hub_refuses_a_link_in_place_of_a_plan_file_or_its_folders() {
     let mut wrong = Vec::new();

@@ -2,7 +2,7 @@
 //! exemptions and allowlist matching, ported from `src/gobby/servers/tool_approvals.py`.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -322,103 +322,6 @@ pub fn is_tool_auto_allowed(
         || matches_allowlist(&key, global_rules)
 }
 
-/// Whose plan file a write may name, for the providers that keep plan files per conversation.
-#[derive(Clone, Copy)]
-pub enum PlanConversation<'a> {
-    /// The caller does not know which conversation writes, so every one is admitted.
-    Unchecked,
-    /// The provider's own id of the writing conversation. None is admitted before it is known.
-    Own(Option<&'a str>),
-}
-
-/// Whether `target` is where `provider` keeps its own plan files. `root` is the provider's
-/// directory in the user's home. Both paths must be absolute and resolved, so a link anywhere
-/// on the way is judged by where it leads. A provider without a known place has none.
-pub fn is_provider_plan_file(
-    provider: &str,
-    root: &Path,
-    target: &Path,
-    conversation: PlanConversation<'_>,
-) -> bool {
-    let Ok(relative) = target.strip_prefix(root) else {
-        return false;
-    };
-    let Some(parts) = relative
-        .components()
-        .map(|part| match part {
-            Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let markdown = |name: &str| Path::new(name).extension().is_some_and(|it| it == "md");
-    let admitted = |id: &str| match conversation {
-        PlanConversation::Unchecked => true,
-        PlanConversation::Own(own) => own == Some(id),
-    };
-    match (provider, parts.as_slice()) {
-        ("claude", ["plans", file]) | ("droid", ["specs", file]) => markdown(file),
-        // The folder above the session names its working directory.
-        ("grok", ["sessions", _, session, "plan.md"]) => admitted(session),
-        ("agy", ["antigravity-cli", "brain", id, file]) => admitted(id) && markdown(file),
-        _ => false,
-    }
-}
-
-/// Where the active provider may keep scratch files in plan mode.
-pub struct PlanScratch<'a> {
-    pub provider: &'a str,
-    pub home: &'a Path,
-    pub temp_roots: &'a [PathBuf],
-    /// The provider's own id of this conversation, once it is known. Grok and AGY keep plan
-    /// files per conversation.
-    pub conversation: Option<&'a str>,
-}
-
-/// Providers and their directory in the user's home (`provider_metadata`, providers/registry.py).
-const PROVIDER_DIRECTORIES: [(&str, &str); 5] = [
-    ("claude", ".claude"),
-    ("codex", ".codex"),
-    ("droid", ".factory"),
-    ("grok", ".grok"),
-    ("agy", ".gemini"),
-];
-
-impl PlanScratch<'_> {
-    /// `is_plan_scratch_path` (providers/path_policy.py:89) for a path that is already absolute
-    /// and resolved. A provider directory takes precedence over the temporary directories. Python
-    /// admits all of it, with the settings that name commands for other sessions. Here only the
-    /// provider's own plan files count.
-    fn admits(&self, target: &Path) -> bool {
-        let Some(home) = resolve_path(self.home) else {
-            return false;
-        };
-        let mut roots = Vec::new();
-        for (provider, directory) in PROVIDER_DIRECTORIES {
-            let Some(root) = resolve_path(&home.join(directory)) else {
-                return false;
-            };
-            roots.push((provider == self.provider, root));
-        }
-        let Some((_, own)) = roots.iter().find(|(active, _)| *active) else {
-            return false;
-        };
-        if !own.starts_with(&home) {
-            return false;
-        }
-        if let Some((_, root)) = roots.iter().find(|(_, root)| target.starts_with(root)) {
-            let conversation = PlanConversation::Own(self.conversation);
-            return root == own && is_provider_plan_file(self.provider, own, target, conversation);
-        }
-        self.temp_roots
-            .iter()
-            .filter_map(|root| resolve_path(root))
-            .any(|root| target.starts_with(root))
-    }
-}
-
 /// `_WRITE_PATH_KEYS` (tool_approvals.py:111-117).
 const WRITE_PATH_KEYS: [&str; 5] = [
     "file_path",
@@ -539,35 +442,19 @@ fn resolve_target(path: &str, root: &Path) -> Option<PathBuf> {
     resolve_path(&root.join(path))
 }
 
-/// `is_project_plan_artifact_path` (providers/path_policy.py:182) for resolved paths.
-fn is_plan_artifact(target: &Path, root: &Path) -> bool {
-    target
-        .strip_prefix(root.join(".gobby/plans"))
-        .is_ok_and(|plan| plan.extension().is_some_and(|suffix| suffix == "md"))
-}
-
-/// Whether plan mode admits a structured write (`are_plan_mode_write_paths_allowed`,
-/// tool_approvals.py:451).
-pub fn are_plan_mode_write_paths_allowed(
+/// Where every file of a structured write lands. None when one of them is unknown, or when the
+/// call names no file.
+pub fn resolved_write_targets(
     tool_name: &str,
     input: &Map<String, Value>,
     root: &Path,
-    scratch: &PlanScratch<'_>,
-) -> bool {
-    let paths = guarded_paths(tool_name, input);
-    let Some(root) = resolve_path(root) else {
-        return false;
-    };
-    is_structured_write(tool_name)
-        && !paths.is_empty()
-        && paths.iter().all(|path| {
-            resolve_target(path, &root).is_some_and(|target| {
-                is_plan_artifact(&target, &root)
-                    || (Path::new(path).is_absolute()
-                        && !target.starts_with(&root)
-                        && scratch.admits(&target))
-            })
-        })
+) -> Option<Vec<PathBuf>> {
+    let root = resolve_path(root)?;
+    let targets = guarded_paths(tool_name, input)
+        .iter()
+        .map(|path| resolve_target(path, &root))
+        .collect::<Option<Vec<_>>>()?;
+    (is_structured_write(tool_name) && !targets.is_empty()).then_some(targets)
 }
 
 /// The first written path outside the repository (`find_out_of_repo_write_path`,
@@ -576,18 +463,13 @@ pub fn find_out_of_repo_write_path(
     tool_name: &str,
     input: &Map<String, Value>,
     root: &Path,
-    scratch: Option<&PlanScratch<'_>>,
 ) -> Option<String> {
     let resolved_root = resolve_path(root);
     guarded_paths(tool_name, input).into_iter().find(|path| {
         let Some(root) = &resolved_root else {
             return true;
         };
-        !resolve_target(path, root).is_some_and(|target| {
-            target.starts_with(root)
-                || (Path::new(path).is_absolute()
-                    && scratch.is_some_and(|scratch| scratch.admits(&target)))
-        })
+        !resolve_target(path, root).is_some_and(|target| target.starts_with(root))
     })
 }
 

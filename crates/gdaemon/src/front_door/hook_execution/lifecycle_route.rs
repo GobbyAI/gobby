@@ -92,8 +92,14 @@ impl HookExecution {
             .door()
             .ok_or_else(|| unavailable("no hook lanes are bound"))?;
         // The payload names no session or project: the bound row's identity stands in for them.
+        // Nor its mode, which the chat runtime alone knows.
         data.remove("session_id");
+        data.remove("chat_mode");
         data.insert("project_id".to_owned(), json!(row.project_id));
+        let mut metadata = Map::from_iter([("session_type".to_owned(), json!("web_chat"))]);
+        if let Some(mode) = trusted.chat_mode {
+            metadata.insert("chat_mode".to_owned(), json!(mode));
+        }
         let cwd = data.get("cwd").and_then(Value::as_str).map(str::to_owned);
         let mut event = HookEvent {
             event_type,
@@ -107,7 +113,7 @@ impl HookExecution {
             project_id: Some(row.project_id.to_string()),
             task_id: None,
             workflow_id: None,
-            metadata: Map::new(),
+            metadata,
             lifecycle: HookLifecycle::default(),
         };
         let picked = OnceLock::new();
@@ -160,7 +166,9 @@ impl HookExecution {
         Ok(LifecycleRun {
             outcome,
             staged,
-            plan_write: None,
+            plan_write: response
+                .plan_write
+                .filter(|_| response.decision != HookDecision::Block),
         })
     }
 }

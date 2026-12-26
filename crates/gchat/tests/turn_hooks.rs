@@ -961,6 +961,7 @@ async fn the_new_place_of_a_moved_file_is_judged() {
         };
         // A tool may trim the new name, so the guard cannot tell where this one lands.
         let spaced = format!(" {}", chat.project.outside("new.rs"));
+        let plans = [from, inside].map(|name| chat.project.resolved(&format!("root/{name}")));
         for (to, expected) in [
             (json!(inside), "allow"),
             (Value::Null, "allow"),
@@ -968,6 +969,9 @@ async fn the_new_place_of_a_moved_file_is_judged() {
             (json!(spaced), "refuse OutsideProject"),
         ] {
             for call in moves(from, to) {
+                if mode == ChatMode::Plan {
+                    chat.port.admit(plain_allow(), &plans);
+                }
                 let label = format!("{mode:?} {}", call.input);
                 assert_eq!(judge(&live.hooks, call).await, expected, "{label}");
             }

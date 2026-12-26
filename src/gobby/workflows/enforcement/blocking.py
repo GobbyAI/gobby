@@ -15,8 +15,10 @@ from typing import Any
 from gobby.hooks.checkout_reads import CheckoutReadUnavailable, node_origin, path_facts
 from gobby.providers import provider_metadata
 from gobby.providers.path_policy import (
+    PlanFile,
     is_plan_scratch_path,
     is_project_plan_artifact_path,
+    listed_plan_files,
 )
 
 logger = logging.getLogger(__name__)
@@ -585,6 +587,7 @@ def _node_plan_write_paths_allowed(
     artifact_path: str | None,
     require_current_artifact: bool,
     project_path: str | None,
+    listed: tuple[PlanFile, ...],
 ) -> bool:
     """Plan-mode check over the node's resolved paths; the hub filesystem is never read."""
     project = (
@@ -625,6 +628,7 @@ def _node_plan_write_paths_allowed(
             posix_tmp_root=posix_tmp,
             provider_roots=provider_roots,
             resolved=True,
+            plan_files=listed,
         ):
             continue
         return False
@@ -641,14 +645,21 @@ def plan_write_paths_allowed(
     event_data: dict[str, Any] | None = None,
     plan_files: object = None,
 ) -> bool:
-    """Return whether every structured write target is plan-mode approved."""
+    """Return whether every structured write target is plan-mode approved.
+
+    ``plan_files`` is the rule's list of the files that count in each provider's folder.
+    Without one none does, and a bad list refuses every write.
+    """
     paths = get_write_file_paths(tool_input, event_data)
     if not paths:
+        return False
+    listed = () if plan_files is None else listed_plan_files(plan_files, provider)
+    if listed is None:
         return False
     if node_origin():
         try:
             return _node_plan_write_paths_allowed(
-                paths, provider, artifact_path, require_current_artifact, project_path
+                paths, provider, artifact_path, require_current_artifact, project_path, listed
             )
         except CheckoutReadUnavailable:
             return False
@@ -670,7 +681,7 @@ def plan_write_paths_allowed(
                     return False
             except (OSError, ValueError):
                 return False
-        if is_plan_scratch_path(path, provider):
+        if is_plan_scratch_path(path, provider, plan_files=listed):
             continue
         return False
     return True

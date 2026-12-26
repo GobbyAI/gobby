@@ -1,10 +1,9 @@
 use std::path::{Component, Path, PathBuf};
 
 use gobby_core::admission::py_strip;
-use gobby_sessions::approval_policy::{PlanConversation, is_provider_plan_file};
 
 use super::task_requirement::{is_resolved_plan_artifact, resolve_plan_path};
-use super::{PathHost, write_file_paths};
+use super::{PathHost, PlanConversation, write_file_paths};
 use crate::condition::helpers::{bind, bind_with};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, HelperError};
@@ -62,12 +61,21 @@ fn normalize_artifact(artifact: &str) -> String {
     normpath(py_strip(artifact)).replace('\\', "/")
 }
 
-pub(in crate::condition::helpers) fn allowed<B: NodeCheckoutBackend>(
+/// The answer of `plan_write_paths_allowed`.
+#[derive(Default)]
+pub(crate) struct PlanWriteCheck {
+    pub(crate) allowed: bool,
+    /// Where every write of the call lands, admitted or not. `None` without a valid list, or
+    /// when a target cannot be resolved.
+    pub(crate) targets: Option<Vec<PathBuf>>,
+}
+
+pub(in crate::condition::helpers) fn check<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     host: &PathHost,
     args: &Args,
-) -> Result<Value, HelperError> {
-    let [tool, provider, artifact, require_current, _plan_files] = bind_with(
+) -> Result<PlanWriteCheck, HelperError> {
+    let [tool, provider, artifact, require_current, plan_files] = bind_with(
         args,
         &[
             "tool_input",
@@ -80,39 +88,63 @@ pub(in crate::condition::helpers) fn allowed<B: NodeCheckoutBackend>(
     )?;
     let paths = write_file_paths(&tool, host.plan_canonical_file_path.as_deref());
     if paths.is_empty() {
-        return Ok(Value::Bool(false));
+        return Ok(PlanWriteCheck::default());
     }
     let current_only = truthy(&require_current);
-    let artifact = match artifact {
-        Value::Str(artifact) => Some(artifact),
-        other if current_only && truthy(&other) => return Err(HelperError::Exception),
+    let artifact = match &artifact {
+        Value::Str(artifact) => Some(artifact.as_ref()),
+        other if current_only && truthy(other) => return Err(HelperError::Exception),
         _ => None,
     };
     let provider = match provider {
         Value::Str(provider) => Some(py_strip(&provider).to_lowercase()),
         _ => None,
     };
-    Ok(Value::Bool(
-        check_targets(
-            reads,
-            host,
-            &paths,
-            provider.as_deref(),
-            artifact.as_deref(),
-            current_only,
-        )
-        .unwrap_or(false),
-    ))
+    let listed = !matches!(plan_files, Value::None);
+    let plan_files = if listed {
+        let Some(own) = plan_files_for(&plan_files, provider.as_deref(), host) else {
+            return Ok(PlanWriteCheck::default());
+        };
+        own
+    } else {
+        Vec::new()
+    };
+    let admits = Admits {
+        provider: provider.as_deref(),
+        artifact,
+        current_only,
+        plan_files: &plan_files,
+    };
+    let mut targets = Vec::new();
+    let allowed = check_targets(reads, host, &paths, &admits, &mut targets).unwrap_or(false);
+    let resolved = listed && targets.len() == paths.len();
+    Ok(PlanWriteCheck {
+        allowed,
+        targets: resolved.then_some(targets),
+    })
+}
+
+/// What the rule's arguments let through.
+struct Admits<'a> {
+    provider: Option<&'a str>,
+    artifact: Option<&'a str>,
+    current_only: bool,
+    plan_files: &'a [PlanFile],
 }
 
 fn check_targets<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     host: &PathHost,
     paths: &[String],
-    provider: Option<&str>,
-    artifact: Option<&str>,
-    current_only: bool,
+    admits: &Admits<'_>,
+    targets: &mut Vec<PathBuf>,
 ) -> Option<bool> {
+    let &Admits {
+        provider,
+        artifact,
+        current_only,
+        plan_files,
+    } = admits;
     let project_path = host.plan_project_path.as_deref();
     let project = match project_path
         .filter(|path| !path.is_empty() || (!reads.node_origin() && !current_only))
@@ -134,10 +166,13 @@ fn check_targets<B: NodeCheckoutBackend>(
     };
 
     for (index, path) in paths.iter().enumerate() {
-        let candidate = match &remote {
+        targets.push(match &remote {
             Some(facts) => absolute(PathBuf::from(&facts.files[index].resolved))?,
             None => resolve_local_target(reads, host, path, project.as_deref())?,
-        };
+        });
+    }
+
+    for (path, candidate) in paths.iter().zip(targets.iter()) {
         if let Some(project) = project.as_deref() {
             let plan = if current_only {
                 let hub_spelling = remote.is_none()
@@ -158,7 +193,7 @@ fn check_targets<B: NodeCheckoutBackend>(
                 }
                 resolved_match && (remote.is_some() || hub_spelling)
             } else {
-                is_resolved_plan_artifact(&candidate, project, false)
+                is_resolved_plan_artifact(candidate, project, false)
             };
             if plan {
                 continue;
@@ -181,7 +216,10 @@ fn check_targets<B: NodeCheckoutBackend>(
         if scratch.is_none() {
             scratch = Some(resolve_hub_scratch(reads, host)?);
         }
-        if !scratch.as_ref()?.contains(&candidate, provider, directory) {
+        if !scratch
+            .as_ref()?
+            .contains(candidate, directory, plan_files, &host.plan_conversation)
+        {
             return Some(false);
         }
     }
@@ -226,6 +264,104 @@ fn resolve<B: NodeCheckoutBackend>(
     absolute(resolve_plan_path(reads, path, base).ok().flatten()?)
 }
 
+/// One entry of the rule's `plan_files`, as path parts below the provider's directory.
+struct PlanFile(Vec<PlanPart>);
+
+enum PlanPart {
+    Name(String),
+    /// `*`
+    AnyName,
+    /// `*.md`, the last part only.
+    AnyMarkdown,
+    /// `{conversation}`
+    Conversation,
+}
+
+impl PlanFile {
+    /// `None` when the entry is not `~/<directory>/`, then whole parts, then a file ending in
+    /// `.md`. A provider reads its settings and hooks from other files, so no entry names them.
+    fn parse(entry: &str, directory: &str) -> Option<Self> {
+        let below = entry
+            .strip_prefix("~/")?
+            .strip_prefix(directory)?
+            .strip_prefix('/')?;
+        let (folders, file) = below.rsplit_once('/').unwrap_or(("", below));
+        let mut parts = Vec::new();
+        if below.contains('/') {
+            for part in folders.split('/') {
+                parts.push(match part {
+                    "*" => PlanPart::AnyName,
+                    "{conversation}" => PlanPart::Conversation,
+                    name => PlanPart::Name(plain_name(name)?),
+                });
+            }
+        }
+        parts.push(match file.strip_suffix(".md")? {
+            "*" => PlanPart::AnyMarkdown,
+            stem => {
+                plain_name(stem)?;
+                PlanPart::Name(file.to_owned())
+            }
+        });
+        Some(Self(parts))
+    }
+
+    /// Whether the resolved `file`, relative to the provider's directory, is this plan file.
+    fn matches(&self, file: &Path, conversation: &PlanConversation) -> bool {
+        let names: Option<Vec<&str>> = file
+            .components()
+            .map(|part| match part {
+                Component::Normal(name) => name.to_str(),
+                _ => None,
+            })
+            .collect();
+        names.is_some_and(|names| {
+            names.len() == self.0.len()
+                && self.0.iter().zip(names).all(|(part, name)| match part {
+                    PlanPart::Name(own) => own == name,
+                    PlanPart::AnyName => true,
+                    PlanPart::AnyMarkdown => name
+                        .strip_suffix(".md")
+                        .is_some_and(|stem| !stem.is_empty()),
+                    PlanPart::Conversation => match conversation {
+                        PlanConversation::Unchecked => true,
+                        PlanConversation::Own(own) => own == name,
+                        PlanConversation::Unknown => false,
+                    },
+                })
+        })
+    }
+}
+
+/// A name that stands for itself alone.
+fn plain_name(name: &str) -> Option<String> {
+    let plain = !matches!(name, "" | "." | "..")
+        && !name.contains(['*', '?', '[', ']', '{', '}', '\\', '\0']);
+    plain.then(|| name.to_owned())
+}
+
+/// The rule's plan files for `provider`. One bad entry, for any provider, makes the whole list
+/// bad (`None`), so that a typing error is noticed.
+fn plan_files_for(list: &Value, provider: Option<&str>, host: &PathHost) -> Option<Vec<PlanFile>> {
+    let list = list.to_json();
+    let mut own = Vec::new();
+    for (name, entries) in list.as_object()? {
+        let (_, directory) = host
+            .plan_provider_dirs
+            .iter()
+            .find(|(known, _)| known == name)?;
+        let files = entries
+            .as_array()?
+            .iter()
+            .map(|entry| PlanFile::parse(entry.as_str()?, directory))
+            .collect::<Option<Vec<_>>>()?;
+        if provider == Some(name) {
+            own = files;
+        }
+    }
+    Some(own)
+}
+
 struct ScratchRoots<'a> {
     home: PathBuf,
     providers: Vec<(&'a str, PathBuf)>,
@@ -233,10 +369,15 @@ struct ScratchRoots<'a> {
 }
 
 impl ScratchRoots<'_> {
-    /// Python admits the provider's whole directory, with the settings that name commands for
-    /// other sessions. Here only the provider's own plan files count. The host carries no
-    /// provider session id, so the conversation goes unchecked.
-    fn contains(&self, candidate: &Path, provider: &str, directory: &str) -> bool {
+    /// A provider directory also holds the settings that name commands for other sessions, so
+    /// only the rule's plan files count there, and only in the active provider's directory.
+    fn contains(
+        &self,
+        candidate: &Path,
+        directory: &str,
+        plan_files: &[PlanFile],
+        conversation: &PlanConversation,
+    ) -> bool {
         let Some((_, active)) = self.providers.iter().find(|(name, _)| *name == directory) else {
             return false;
         };
@@ -248,9 +389,12 @@ impl ScratchRoots<'_> {
             .iter()
             .find(|(_, root)| candidate.starts_with(root))
         {
-            let conversation = PlanConversation::Unchecked;
             return root == active
-                && is_provider_plan_file(provider, active, candidate, conversation);
+                && candidate.strip_prefix(root).is_ok_and(|file| {
+                    plan_files
+                        .iter()
+                        .any(|plan| plan.matches(file, conversation))
+                });
         }
         self.temp.iter().any(|root| candidate.starts_with(root))
     }

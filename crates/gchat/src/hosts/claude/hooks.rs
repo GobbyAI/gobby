@@ -173,8 +173,10 @@ impl Chat {
             return json!({});
         };
         let name = input["tool_name"].as_str().unwrap_or_default();
-        self.note_plan_file(turn, name, &input["tool_input"]).await;
         let id = input["tool_use_id"].as_str().map(str::to_owned);
+        let admitted = id.as_deref().and_then(|id| hooks.admitted_write(id));
+        self.note_plan_file(turn, name, &input["tool_input"], admitted)
+            .await;
         let mcp = name
             .strip_prefix("mcp__")
             .and_then(|name| name.split_once("__"));

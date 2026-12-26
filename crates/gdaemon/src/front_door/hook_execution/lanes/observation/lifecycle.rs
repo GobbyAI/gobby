@@ -248,7 +248,9 @@ impl LifecyclePort for DoorLifecycle {
             };
             let run = self.execution.execute_lifecycle(delivery, trusted);
             let Ok(Ok(LifecycleRun {
-                outcome, staged, ..
+                outcome,
+                staged,
+                plan_write,
             })) = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), run).await
             else {
                 return failed();
@@ -267,7 +269,7 @@ impl LifecyclePort for DoorLifecycle {
             LifecyclePass {
                 decision: LifecycleDecision::Response(outcome.response),
                 prompt_delivery,
-                plan_write: None,
+                plan_write,
             }
         })
     }
