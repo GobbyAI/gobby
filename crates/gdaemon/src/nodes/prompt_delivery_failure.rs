@@ -9,7 +9,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use gobby_agents::capture::TerminalIncarnation;
-use gobby_agents::remote_stop::{prompt_failure_stop_pending_in, record_terminal_stopped_in};
+use gobby_agents::remote_stop::{
+    mark_prompt_retry_in, prompt_failure_candidates_in, prompt_failure_recovery_in,
+    prompt_failure_stop_pending_in, record_prompt_revoked_in, record_terminal_stopped_in,
+};
 use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::termination::{
@@ -38,6 +41,10 @@ use crate::node_commands::{
 
 const EFFECT_TIMEOUT_MS: u64 = 5_000;
 const EFFECT_TIMEOUT: Duration = Duration::from_millis(EFFECT_TIMEOUT_MS);
+// Bound both the number of database rows visited and the time a periodic pass
+// can spend on slow nodes or a blocked completion handoff.
+const REPLAY_BATCH_LIMIT: i64 = 16;
+const REPLAY_PASS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// One instance shared by prompt-failure admission and replay for the hub.
 #[derive(Default)]
@@ -79,37 +86,72 @@ pub async fn replay_held_prompt_failure(
     run_id: Uuid,
 ) -> Result<(), RunReadError> {
     let _lane = services.lanes.lock(run_id).await;
-    let fence = services.pool.capture_fence();
+    let fence =
+        FenceCapture::current_for(services.pool).unwrap_or_else(|| services.pool.capture_fence());
     fence
         .clone()
         .scope(async {
-            let held = services
+            let effects = services
                 .pool
                 .fenced_transaction_until(deadline(), None, async |tx| {
-                    let Some((terminal, stop_pending)) = locked_prompt_hold(tx, run_id).await?
-                    else {
+                    let Some(record) = prompt_failure_recovery_in(tx, run_id).await? else {
                         return Ok::<_, RunReadError>(None);
                     };
+                    let terminal =
+                        locked_prompt_hold(tx, run_id)
+                            .await?
+                            .and_then(|(row, pending)| {
+                                pending.then(|| TerminalIncarnation::from(&row))
+                            });
                     let subscribers = pending_subscribers(tx, run_id).await?;
-                    Ok((stop_pending || subscribers).then_some((terminal, stop_pending)))
+                    Ok((record.revoke_pending || terminal.is_some() || subscribers)
+                        .then_some(terminal))
                 })
                 .await?;
-            if let Some((terminal, stop_pending)) = held {
-                finish_prompt_failure(
-                    services,
-                    &fence,
-                    run_id,
-                    terminal.machine_id,
-                    stop_pending
-                        .then(|| TerminalIncarnation::from(&terminal))
-                        .as_ref(),
-                    true,
-                )
-                .await?;
+            if let Some(terminal) = effects {
+                finish_prompt_failure(services, &fence, run_id, terminal.as_ref(), true).await?;
             }
             Ok(())
         })
         .await
+}
+
+/// Run one bounded recovery pass for the future startup and live worker.
+/// Refused records retain their obligations and get an attempt time so one
+/// batch of unreadable records cannot repeatedly precede later work.
+pub async fn replay_prompt_failure_pass(
+    services: &PromptFailureServices<'_>,
+) -> Result<usize, RunReadError> {
+    let fence = services.pool.capture_fence();
+    fence.clone().scope(async {
+        let pass_deadline = Instant::now() + REPLAY_PASS_TIMEOUT;
+        let candidates = services.pool.fenced_transaction_until(deadline(), None, async |tx| {
+            prompt_failure_candidates_in(tx, REPLAY_BATCH_LIMIT).await
+        }).await?;
+        let mut attempted = 0;
+        for run_id in candidates {
+            if Instant::now() >= pass_deadline {
+                break;
+            }
+            check_capture(&fence)?;
+            let marked = services.pool.fenced_transaction_until(deadline().min(pass_deadline), None, async |tx| {
+                mark_prompt_retry_in(tx, run_id).await
+            }).await?;
+            if !marked {
+                continue;
+            }
+            attempted += 1;
+            match tokio::time::timeout_at(pass_deadline, replay_held_prompt_failure(services, run_id)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn_effects(run_id, &error),
+                Err(_) => {
+                    tracing::warn!(%run_id, "Remote prompt-delivery failure replay reached its pass deadline");
+                    break;
+                }
+            }
+        }
+        Ok(attempted)
+    }).await
 }
 
 /// The hub front door binds admission before calling this handler.
@@ -167,17 +209,11 @@ pub async fn serve(
                 }
                 Ok(RemotePromptFailureOutcome::Ineligible) => result(false),
                 Ok(RemotePromptFailureOutcome::Settled { terminal }) => {
-                    if let Err(error) = finish_prompt_failure(
-                        services,
-                        &fence,
-                        run_id,
-                        machine_id_parsed,
-                        terminal.as_ref(),
-                        false,
-                    )
-                    .await
+                    if let Err(error) =
+                        finish_prompt_failure(services, &fence, run_id, terminal.as_ref(), false)
+                            .await
                     {
-                        tracing::warn!(%run_id, %error, "Remote prompt-delivery failure effects interrupted");
+                        warn_effects(run_id, &error);
                     }
                     result(true)
                 }
@@ -185,6 +221,15 @@ pub async fn serve(
             }
         })
         .await
+}
+
+fn warn_effects(run_id: Uuid, error: &RunReadError) {
+    let class = match error {
+        RunReadError::Decode { .. } => "invalid_record",
+        RunReadError::Transaction(TransactionError::Stale(_)) => "stale_authority",
+        _ => "storage_failure",
+    };
+    tracing::warn!(%run_id, class, "Remote prompt-delivery failure effects interrupted");
 }
 
 fn deadline() -> Instant {
@@ -238,21 +283,32 @@ async fn finish_prompt_failure(
     services: &PromptFailureServices<'_>,
     fence: &FenceCapture,
     run_id: Uuid,
-    machine_id: Uuid,
     terminal: Option<&TerminalIncarnation>,
     replay: bool,
 ) -> Result<(), RunReadError> {
     let pool = services.pool;
-    if let Some(revoke) = services.revoke {
-        // The transaction prelude checks the captured database fence. Release its
-        // lock before external I/O and check that the local owner is still current.
-        pool.fenced_transaction_until(deadline(), None, async |_| Ok::<_, RunReadError>(()))
-            .await?;
+    let Some(record) = pool
+        .fenced_transaction_until(deadline(), None, async |tx| {
+            prompt_failure_recovery_in(tx, run_id).await
+        })
+        .await?
+    else {
+        return Ok(());
+    };
+    let machine_id = record.machine_id;
+    if let Some(revoke) = services.revoke.filter(|_| record.revoke_pending) {
+        // Release database locks before calling the credential owner. A fresh
+        // fenced transaction stores success against the same observed record.
         check_capture(fence)?;
-        if !matches!(
+        if matches!(
             tokio::time::timeout(EFFECT_TIMEOUT, revoke(run_id)).await,
             Ok(Ok(()))
         ) {
+            pool.fenced_transaction_until(deadline(), None, async |tx| {
+                record_prompt_revoked_in(tx, record).await
+            })
+            .await?;
+        } else {
             tracing::warn!(%run_id, "Remote prompt-delivery failure revocation was not confirmed");
         }
     }

@@ -913,7 +913,7 @@ async fn proven_stop_names_a_last_turn_that_ended_without_completing() -> Result
     assert_eq!(
         applied,
         Some(settled(
-            false,
+            true,
             Some(DeadTerminalReason::EndedWithoutCompleting(
                 TurnDisposition::UserInterrupted
             )),
@@ -947,7 +947,7 @@ async fn proven_stop_fails_a_completion_that_did_not_settle() -> Result<()> {
     assert_eq!(
         applied,
         Some(settled(
-            false,
+            true,
             Some(DeadTerminalReason::CompletionUnsettled),
             true
         ))
@@ -980,7 +980,7 @@ async fn proven_stop_preserves_clean_exit_and_termination_ownership() -> Result<
     assert_eq!(
         applied,
         Some(settled(
-            false,
+            true,
             Some(DeadTerminalReason::CompleteRun {
                 attested_turns: Some(3)
             }),
@@ -1032,7 +1032,13 @@ async fn proven_stop_preserves_clean_exit_and_termination_ownership() -> Result<
             false
         ))
     );
-    assert_eq!(fixture.rows().await?, before);
+    assert_eq!(
+        fixture.rows().await?,
+        Rows {
+            terminal_state: "exited".to_owned(),
+            ..before
+        }
+    );
     Ok(())
 }
 
@@ -1116,7 +1122,7 @@ async fn dead_reason_inputs_read_from_the_rows_fail_safe() -> Result<()> {
         .await?;
         assert_eq!(
             applied,
-            Some(settled(false, Some(DeadTerminalReason::Died), true)),
+            Some(settled(true, Some(DeadTerminalReason::Died), true)),
             "{case}"
         );
         assert_eq!(
@@ -1627,10 +1633,10 @@ async fn a_proven_fence_still_fails_an_active_run_after_its_terminal_started() -
     .await?;
     assert_eq!(
         applied,
-        Some(settled(false, Some(DeadTerminalReason::Died), true))
+        Some(settled(true, Some(DeadTerminalReason::Died), true))
     );
     let rows = fixture.rows().await?;
-    assert_eq!(rows.terminal_state, "live");
+    assert_eq!(rows.terminal_state, "exited");
     assert_eq!(rows.run_error.as_deref(), Some(DIED));
     assert_untouched_sibling(&rows);
     Ok(())

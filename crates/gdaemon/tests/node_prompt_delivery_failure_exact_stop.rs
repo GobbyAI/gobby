@@ -8,7 +8,9 @@ use gobby_daemon::node_commands::{
     CommandFrame, OkReply, ReplyFrame, ReplyResult, ReplyTag, StopExactCommand, StopExactResult,
     StopExactStatus, TrueFlag,
 };
-use gobby_daemon::nodes::prompt_delivery_failure::replay_held_prompt_failure;
+use gobby_daemon::nodes::prompt_delivery_failure::{
+    replay_held_prompt_failure, replay_prompt_failure_pass,
+};
 
 use super::*;
 
@@ -1030,6 +1032,68 @@ async fn prompt_failure_replay_refuses_an_owed_revoke_for_another_machine() -> R
         .await?
         .get(0);
     assert_eq!(still_owed, mismatched);
+    let matching = json!({ "run_id": RUN, "machine_id": NODE, "revoke_pending": true });
+    client
+        .execute(
+            "UPDATE agent_runs SET resume_metadata_json =
+             jsonb_set(resume_metadata_json, '{remote_prompt_failure}', $2) WHERE id = $1",
+            &[&RUN, &matching],
+        )
+        .await?;
+    replay_held_prompt_failure(&services, RUN).await?;
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN), Effect::Completion(RUN)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_replay_pass_rotates_refused_records_behind_later_work() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    commit_failure_without_effects(&fixture).await?;
+    let client = fixture.pool.get().await?;
+    client.execute(
+        "WITH refused AS MATERIALIZED (SELECT gen_random_uuid() AS id, n FROM generate_series(1, 17) AS n)
+         INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt, status,
+                                 completed_at, resume_metadata_json)
+         SELECT id, $1, $2, 'codex', 'fixture', 'error', '2024-01-01',
+                jsonb_build_object('remote_prompt_failure', CASE WHEN n % 2 = 0
+                    THEN to_jsonb('malformed'::text)
+                    ELSE jsonb_build_object('run_id', id, 'machine_id', $3::uuid, 'revoke_pending', true)
+                END)
+         FROM refused",
+        &[&NODE, &PARENT, &HUB],
+    ).await?;
+    let revoke = observe_retry(&fixture, false);
+    let delivery = AcknowledgingCompletion(&fixture);
+    let services = PromptFailureServices {
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+    assert_eq!(replay_prompt_failure_pass(&services).await?, 16);
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+    assert_eq!(replay_prompt_failure_pass(&services).await?, 16);
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN), Effect::Completion(RUN)]
+    );
+    let (unattempted, refused): (i64, i64) = {
+        let row = client.query_one(
+            "SELECT count(*) FILTER (WHERE NOT (resume_metadata_json ? 'remote_prompt_retry_at')),
+                    count(*) FILTER (WHERE resume_metadata_json ->> 'remote_prompt_failure' = 'malformed' OR
+                     resume_metadata_json #> '{remote_prompt_failure,revoke_pending}' = 'true'::jsonb)
+             FROM agent_runs WHERE id <> $1 AND resume_metadata_json ? 'remote_prompt_failure'",
+            &[&RUN],
+        ).await?;
+        (row.get(0), row.get(1))
+    };
+    assert_eq!(unattempted, 0);
+    assert_eq!(refused, 17);
+    assert_exact_marker(&prompt_stop_marker(&fixture.pool, RUN).await?.1, true);
     Ok(())
 }
 

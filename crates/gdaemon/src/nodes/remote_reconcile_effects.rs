@@ -593,7 +593,7 @@ async fn settle_exact_stop(
             return Ok(None);
         }
         // A stop for an old terminal cannot settle its run after replacement (#27047).
-        if moved_off(&run, row) {
+        if run.terminal_id != Some(row.terminal_id) {
             tracing::debug!(run_id = %row.run_id, terminal_id = %row.terminal_id, "run moved off");
             return Ok(None);
         }
@@ -613,6 +613,15 @@ async fn settle_exact_stop(
         } else {
             (None, DeadRunState::Terminal)
         };
+        let terminal_changed = if held {
+            false
+        } else {
+            match terminal.state {
+                State::Pending => fail_pending_in(tx, terminal.id).await?,
+                State::Live | State::Orphaned => mark_exited_in(tx, terminal.id).await?,
+                State::Exited => false,
+            }
+        };
         let reason = dead.and_then(|dead| dead.dead_reason());
         let run_failed = match select_dead_cleanup(run_state, reason.as_deref()) {
             Some(reason) => fail_run_in(tx, sessions, row.run_id, reason).await?,
@@ -630,11 +639,11 @@ async fn settle_exact_stop(
             )
             .await?;
         }
-        if dead.is_none() {
+        if dead.is_none() && !terminal_changed {
             return Ok(None);
         }
         Ok(Some(AbsentSettled {
-            terminal_changed: false,
+            terminal_changed,
             dead,
             run_failed,
         }))

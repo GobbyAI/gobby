@@ -2,7 +2,8 @@
 
 use gobby_core::postgres_pool::Transaction;
 use gobby_terminals::repository::Terminal;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::runs::RunReadError;
@@ -13,6 +14,122 @@ const NORMALIZE_METADATA: &str = "CASE
     THEN (resume_metadata_json #>> '{}')::jsonb
     ELSE resume_metadata_json
 END";
+
+/// Durable prompt-failure effects, independent of the terminal's stop obligation.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptFailureRecovery {
+    pub run_id: Uuid,
+    pub machine_id: Uuid,
+    pub revoke_pending: bool,
+}
+
+pub(crate) async fn record_prompt_failure_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    machine_id: Uuid,
+) -> Result<(), RunReadError> {
+    let record = json!(PromptFailureRecovery {
+        run_id,
+        machine_id,
+        revoke_pending: true
+    });
+    let sql = format!(
+        "UPDATE agent_runs SET resume_metadata_json = jsonb_set(
+             CASE WHEN jsonb_typeof({NORMALIZE_METADATA}) = 'object' THEN {NORMALIZE_METADATA}
+                  ELSE '{{}}'::jsonb END,
+             '{{remote_prompt_failure}}', $2)
+         WHERE id = $1"
+    );
+    tx.execute(&sql, &[&run_id, &record]).await?;
+    Ok(())
+}
+
+/// Read and authenticate the recovery record against its locked run row.
+pub async fn prompt_failure_recovery_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<Option<PromptFailureRecovery>, RunReadError> {
+    let sql = format!(
+        "SELECT machine_id, ({NORMALIZE_METADATA}) -> 'remote_prompt_failure'
+         FROM agent_runs WHERE id = $1 AND status = 'error' FOR UPDATE"
+    );
+    let Some(row) = tx.query_opt(&sql, &[&run_id]).await? else {
+        return Ok(None);
+    };
+    let Some(value) = row.get::<_, Option<Value>>(1) else {
+        return Ok(None);
+    };
+    let invalid = || RunReadError::Decode {
+        column: "remote_prompt_failure",
+    };
+    let record: PromptFailureRecovery = serde_json::from_value(value).map_err(|_| invalid())?;
+    if record.run_id != run_id || Some(record.machine_id) != row.get::<_, Option<Uuid>>(0) {
+        return Err(invalid());
+    }
+    Ok(Some(record))
+}
+
+/// Settle only the revoke obligation for the same observed, locked record.
+pub async fn record_prompt_revoked_in(
+    tx: &Transaction<'_>,
+    record: PromptFailureRecovery,
+) -> Result<(), RunReadError> {
+    let sql = format!(
+        "UPDATE agent_runs SET resume_metadata_json = jsonb_set(
+             {NORMALIZE_METADATA}, '{{remote_prompt_failure,revoke_pending}}', 'false'::jsonb)
+         WHERE id = $1 AND machine_id = $2 AND status = 'error'
+           AND ({NORMALIZE_METADATA}) -> 'remote_prompt_failure' = $3"
+    );
+    tx.execute(&sql, &[&record.run_id, &record.machine_id, &json!(record)])
+        .await?;
+    Ok(())
+}
+
+/// Read one oldest-first batch of prompt-failure recovery candidates.
+pub async fn prompt_failure_candidates_in(
+    tx: &Transaction<'_>,
+    limit: i64,
+) -> Result<Vec<Uuid>, RunReadError> {
+    let sql = format!(
+        "SELECT id FROM agent_runs, LATERAL (SELECT {NORMALIZE_METADATA} AS metadata) normalized
+         WHERE status = 'error' AND jsonb_typeof(metadata) = 'object'
+           AND metadata ? 'remote_prompt_failure'
+           AND (metadata -> 'remote_prompt_failure' IS DISTINCT FROM
+                    jsonb_build_object('run_id', id, 'machine_id', machine_id, 'revoke_pending', false)
+                OR (metadata #> '{{remote_stop,prompt_failure}}' = 'true'::jsonb
+                    AND metadata #> '{{remote_stop,terminal_stop_pending}}' IS DISTINCT FROM 'false'::jsonb)
+                OR EXISTS (SELECT 1 FROM completion_subscribers WHERE completion_id = agent_runs.id))
+         ORDER BY metadata -> 'remote_prompt_retry_at' NULLS FIRST, completed_at, id
+         LIMIT $1 FOR UPDATE OF agent_runs SKIP LOCKED"
+    );
+    Ok(tx
+        .query(&sql, &[&limit])
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+/// Record a scheduled attempt even if its recovery record cannot be trusted.
+pub async fn mark_prompt_retry_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<bool, RunReadError> {
+    let sql = format!(
+        "WITH candidate AS (
+             SELECT id FROM agent_runs WHERE id = $1 AND status = 'error'
+               AND jsonb_typeof({NORMALIZE_METADATA}) = 'object'
+               AND ({NORMALIZE_METADATA}) ? 'remote_prompt_failure'
+             FOR UPDATE SKIP LOCKED
+         )
+         UPDATE agent_runs SET resume_metadata_json = jsonb_set(
+             {NORMALIZE_METADATA}, '{{remote_prompt_retry_at}}',
+             to_jsonb(extract(epoch from clock_timestamp())))
+         WHERE id = (SELECT id FROM candidate)"
+    );
+    Ok(tx.execute(&sql, &[&run_id]).await? == 1)
+}
 
 /// Read a run's workspace hold while the caller holds that run's row lock.
 pub async fn run_workspace_held_in(
