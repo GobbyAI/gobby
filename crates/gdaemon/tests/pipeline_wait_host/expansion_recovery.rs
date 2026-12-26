@@ -132,6 +132,17 @@ fn notices_for(fixture: &Fixture, session: Uuid, run: Uuid) -> i64 {
     .get(0)
 }
 
+fn control_pool(fixture: &Fixture) -> Result<Pool> {
+    Ok(Pool::build(
+        fixture._database.url(),
+        PoolSettings {
+            application_name: "gobby-expansion-test-control".into(),
+            max_size: 3,
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?)
+}
+
 fn seed_checkout(fixture: &Fixture, root: &Path) -> Result<(Uuid, String)> {
     let root = root.canonicalize()?;
     fs::create_dir_all(root.join(".gobby/plans"))?;
@@ -496,9 +507,10 @@ fn exhausted_prepare_checkout_busy_settles_once_without_a_checkpoint() -> Result
     let waiter = Arc::new(CompletionWaiter::default());
     let (runtime, wake) = runtime(&pool, &waiter);
     let reads = CompletionReads::native(Arc::clone(&pool));
+    let controls = control_pool(&fixture)?;
 
     fixture.run(async {
-        let mut client = pool.get().await?;
+        let mut client = controls.get().await?;
         let lock = client.transaction().await?;
         lock.query_one(
             "SELECT project_id FROM project_checkouts WHERE project_id = $1 AND machine_id = $2
@@ -683,8 +695,9 @@ fn lease_loss_before_prepare_leaves_the_run_for_the_successor() -> Result<()> {
     seed_checkout(&fixture, checkout.path())?;
     let pool = pool(&fixture);
     let (runtime, wake) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+    let controls = control_pool(&fixture)?;
     let id = fixture.run(async {
-        let mut client = pool.get().await?;
+        let mut client = controls.get().await?;
         let lock = client.transaction().await?;
         lock.query_one(
             "SELECT project_id FROM project_checkouts WHERE machine_id = $1 AND project_id = $2
@@ -697,7 +710,7 @@ fn lease_loss_before_prepare_leaves_the_run_for_the_successor() -> Result<()> {
             .await
             .expect("the lease admits the run before it is revoked");
         timeout(Duration::from_secs(2), async {
-            let observer = pool.get().await?;
+            let observer = controls.get().await?;
             loop {
                 let row = observer
                     .query_one(
@@ -759,9 +772,10 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
     let waiter = Arc::new(CompletionWaiter::default());
     let (runtime, wake) = runtime(&pool, &waiter);
     let reads = CompletionReads::native(Arc::clone(&pool));
+    let controls = control_pool(&fixture)?;
 
     fixture.run(async {
-        let mut client = pool.get().await?;
+        let mut client = controls.get().await?;
         let lock = client.transaction().await?;
         lock.query_one(
             "SELECT project_id FROM project_checkouts WHERE machine_id = $1 AND project_id = $2
@@ -772,7 +786,37 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
         let first = runtime.start(FIRST, start_request(Some(PLAN_PATH), false));
         let second = runtime.start(FIRST, start_request(Some(PLAN_PATH), false));
         let (first, second) = if concurrent {
-            tokio::join!(first, second)
+            let mut parent_client = controls.get().await?;
+            let parent_lock = parent_client.transaction().await?;
+            parent_lock
+                .query_one("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", &[&ROOT])
+                .await?;
+            let mut starts = std::pin::pin!(async { tokio::join!(first, second) });
+            let both_waiting = async {
+                let observer = controls.get().await?;
+                loop {
+                    let row = observer
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity
+                             WHERE datname = current_database() AND application_name = $1
+                               AND wait_event_type = 'Lock' AND query ILIKE '%FOR NO KEY UPDATE%'",
+                            &[&"gobby-gdaemon-expansion-cleanup-test"],
+                        )
+                        .await?;
+                    if row.get::<_, i64>(0) == 2 {
+                        break;
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::select! {
+                result = &mut starts => panic!("concurrent starts bypassed parent lock: {result:?}"),
+                waiting = timeout(Duration::from_secs(2), both_waiting) => {
+                    waiting.context("both starts reached the locked parent")??;
+                }
+            }
+            parent_lock.rollback().await?;
+            starts.await
         } else {
             (first.await, second.await)
         };
@@ -821,15 +865,16 @@ fn reused_run_settling_before_subscription_commit_is_visible_to_the_caller() -> 
          FOR EACH ROW EXECUTE FUNCTION pause_expansion_subscription();",
     );
     let pool = pool(&fixture);
-    let (runtime, wake) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+    let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
+    let controls = control_pool(&fixture)?;
     fixture.run(async {
-        let mut client = pool.get().await?;
+        let mut client = controls.get().await?;
         let gate = client.transaction().await?;
         gate.query_one("SELECT pg_advisory_xact_lock(72817)", &[])
             .await?;
         let mut start = std::pin::pin!(runtime.start(SECOND, start_request(None, false)));
         let subscription_blocked = async {
-            let observer = pool.get().await?;
+            let observer = controls.get().await?;
             loop {
                 let locks = observer
                     .query(
@@ -860,11 +905,16 @@ fn reused_run_settling_before_subscription_commit_is_visible_to_the_caller() -> 
         let reused = start.await.expect("reused start commits its subscription");
 
         assert_eq!(reused.id, id);
-        if reused.status != ExpansionStatus::Cancelled {
-            timeout(Duration::from_secs(2), wake.0.notified()).await?;
-            assert_eq!(notices_for(&fixture, SECOND, id), 1);
-        }
-        assert!(notices_for(&fixture, SECOND, id) <= 1);
+        assert_eq!(reused.status, ExpansionStatus::Cancelled);
+        assert_eq!(notices_for(&fixture, SECOND, id), 0);
+        assert!(
+            fixture
+                .query(
+                    "SELECT 1 FROM completion_subscribers WHERE completion_id = $1 AND session_id = $2",
+                    &[&id, &SECOND],
+                )
+                .is_empty()
+        );
         Ok::<_, anyhow::Error>(())
     })?;
     Ok(())
