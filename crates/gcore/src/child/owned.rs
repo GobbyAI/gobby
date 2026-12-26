@@ -190,12 +190,12 @@ impl OwnedChild {
     }
 
     /// Stop the child and require confirmation that its tree is gone.
+    /// A survivable child uses the same one-shot confirmation as [`Self::stop`], even on retry.
     pub async fn stop_checked(&mut self, ladder: StopLadder) -> Result<(), ChildError> {
-        #[cfg(unix)]
-        if let Holder::Watched(watched) = &mut self.holder {
-            return watched.stop_checked(ladder).await;
+        match &mut self.holder {
+            Holder::Watched(watched) => watched.stop_checked(ladder).await,
+            Holder::Survivable(survivable) => survivable.stop(ladder).await,
         }
-        self.stop(ladder).await
     }
 
     /// Hands an [`OwnerLoss::Survive`] tree over so it outlives this handle; this process still

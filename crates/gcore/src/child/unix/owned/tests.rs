@@ -12,7 +12,7 @@ use tokio::time::timeout;
 use super::{ChildError, LaunchReply, ReapDuty, StopLadder, StopState, Watched, read_reply};
 use crate::child::{ChildSpec, StdioSpec, Watchdog};
 
-const LIMIT: Duration = Duration::from_secs(3);
+const LIMIT: Duration = Duration::from_secs(10);
 
 fn fixture() -> (Watched, UnixStream) {
     watchdog_fixture(false)
@@ -72,7 +72,7 @@ async fn read_stop(peer: &mut UnixStream) {
 #[tokio::test]
 async fn checked_stop_reads_confirmation_after_an_unconfirmed_reply() {
     let (mut watched, mut peer) = fixture();
-    let ladder = StopLadder::immediate_force(LIMIT);
+    let ladder = StopLadder::immediate_force(Duration::from_millis(100));
     let (result, ()) = timeout(LIMIT, async {
         tokio::join!(watched.stop_checked(ladder), async {
             read_stop(&mut peer).await;
@@ -94,6 +94,10 @@ async fn checked_stop_reads_confirmation_after_an_unconfirmed_reply() {
         "retry retains the same supervisor"
     );
     peer.write_all(&reply(true)).await.unwrap();
+    timeout(LIMIT, watched.channel.as_ref().unwrap().readable())
+        .await
+        .expect("affirmative receipt becomes readable")
+        .expect("watchdog socket is readable");
     assert_eq!(
         timeout(LIMIT, watched.stop_checked(ladder)).await.unwrap(),
         Ok(())
@@ -110,9 +114,12 @@ async fn checked_stop_reads_confirmation_after_an_unconfirmed_reply() {
     );
 }
 
+fn fixture_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("GOBBY_TEST_CHILD_FIXTURE").expect("nextest child fixture"))
+}
+
 async fn launch_watchdog() -> (Watched, std::process::ChildStdin) {
-    let fixture =
-        PathBuf::from(std::env::var_os("GOBBY_TEST_CHILD_FIXTURE").expect("nextest child fixture"));
+    let fixture = fixture_path();
     let cwd = tempfile::tempdir().unwrap();
     let spec = ChildSpec::new(&fixture, cwd.path())
         .args(["--stdio-echo", "7"])
@@ -139,6 +146,38 @@ async fn watchdog_sends_an_unasked_receipt_after_provider_exit() {
         matches!(receipt, Ok(LaunchReply::Stopped { confirmed: true })),
         "watchdog sends proof without a request"
     );
+}
+
+#[tokio::test]
+async fn watchdog_confirms_only_after_the_providers_descendant_is_gone() {
+    let fixture = fixture_path();
+    let cwd = tempfile::tempdir().unwrap();
+    let spec = ChildSpec::new(&fixture, cwd.path()).args([
+        std::ffi::OsStr::new("--exit-pipeless"),
+        cwd.path().as_os_str(),
+    ]);
+    let (mut watched, _) = timeout(LIMIT, Watched::launch(spec, Watchdog::new(&fixture)))
+        .await
+        .expect("watchdog launch settles")
+        .expect("launch watchdog and provider");
+    let group = i32::try_from(watched.provider().unwrap()).unwrap();
+    let mut line = Vec::new();
+    let receipt = timeout(
+        LIMIT,
+        read_reply(watched.channel.as_mut().unwrap(), &mut line),
+    )
+    .await
+    .expect("watchdog reports tree cleanup");
+    assert!(matches!(
+        receipt,
+        Ok(LaunchReply::Stopped { confirmed: true })
+    ));
+    assert!(cwd.path().join("grandchild.pid").is_file());
+    assert!(
+        !super::super::group_alive(group),
+        "receipt preceded tree cleanup"
+    );
+    assert!(watched.wait().await.unwrap().success());
 }
 
 #[tokio::test]

@@ -295,12 +295,21 @@ threading.Event().wait()
 }
 
 #[tokio::test]
-async fn acp_checked_stop_settles_the_session_and_is_idempotent() {
+async fn acp_checked_stop_resumes_after_cancellation_and_is_idempotent() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
     let fixture = Fixture::new("grok_handshake_prompt");
     let mut client = AcpClient::start(fixture.options(), AcpCallbacks::default())
         .await
         .expect("start the local ACP fixture");
     assert!(client.session_id().is_some());
+
+    let pending = {
+        let mut stop = std::pin::pin!(client.stop_checked());
+        poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx).is_pending())).await
+    };
+    assert!(pending, "the first caller must drop an in-flight stop");
 
     tokio::time::timeout(std::time::Duration::from_secs(10), client.stop_checked())
         .await
@@ -308,6 +317,47 @@ async fn acp_checked_stop_settles_the_session_and_is_idempotent() {
         .expect("provider tree was reaped");
     assert!(client.session_id().is_none());
     client.stop_checked().await.expect("already stopped");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_stop_keeps_the_session_when_the_watchdog_cannot_confirm() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let options = crate::protocol::scripted_options(
+        &fixture,
+        r#"
+import json
+import os
+import select
+import sys
+
+with open("checked-stop-starts", "a") as starts:
+    starts.write(f"{os.getpid()}\n")
+for result in ({"protocolVersion": 1}, {"sessionId": str(os.getppid())}):
+    request = json.loads(sys.stdin.readline())
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+select.select([sys.stdin], [], [], 20)
+"#,
+    );
+    let mut client = AcpClient::start(options, AcpCallbacks::default())
+        .await
+        .expect("start the local ACP fixture");
+    let session = client.session_id().expect("active fixture session").clone();
+    let watchdog = session.0.parse::<i32>().expect("fixture watchdog PID");
+    assert!(watchdog > 1);
+    // SAFETY: the synthetic provider reported the PID of this test's dedicated watchdog.
+    assert_eq!(unsafe { libc::kill(watchdog, libc::SIGKILL) }, 0);
+
+    for _ in 0..2 {
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(20), client.stop_checked())
+                .await
+                .expect("checked stop returns without proof");
+        assert!(result.is_err(), "a killed watchdog provided no receipt");
+        assert_eq!(client.session_id(), Some(&session));
+    }
+    let starts = fs::read_to_string(fixture.cwd.join("checked-stop-starts")).unwrap();
+    assert_eq!(starts.lines().count(), 1, "retry launched another provider");
 }
 
 #[tokio::test]
