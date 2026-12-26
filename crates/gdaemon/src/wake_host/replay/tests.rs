@@ -736,7 +736,7 @@ async fn revoking_while_the_reservation_is_uncommitted_rolls_it_back() -> Result
                 if reached {
                     return Ok::<_, anyhow::Error>(());
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await;
