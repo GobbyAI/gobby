@@ -379,6 +379,58 @@ def test_a_resumed_session_keeps_its_target(
     assert target.is_dir()
 
 
+@pytest.mark.parametrize("move_parent", [False, True], ids=["target", "session-directory"])
+def test_a_workspace_move_during_session_recheck_preserves_the_payload(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move_parent: bool
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    source = target.parent if move_parent else target
+    outside = tmp_path / "outside"
+    moved_target = outside / target.name if move_parent else outside
+
+    def confirm(session: int) -> bool:
+        source.rename(outside)
+        source.mkdir()
+        return True
+
+    monkeypatch.setattr(
+        build_sweep_cli, "_workspace_inputs", lambda db: (project, {7: True}, confirm)
+    )
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert (moved_target / "CACHEDIR.TAG").is_file()
+    assert (moved_target / "debug" / "deps" / "example-0123456789abcdef.d").is_file()
+    assert "refused" in result.output
+
+
+def test_cargo_hard_links_are_counted_once_and_removed_completely(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    original = target / "debug" / "deps" / "example-0123456789abcdef.o"
+    original.write_bytes(b"object data")
+    incremental = target / "debug" / "incremental" / "example-123" / "s-abc-def-ghi"
+    incremental.mkdir(parents=True)
+    os.link(original, incremental / "abc.o")
+    unique_files = (target / "CACHEDIR.TAG", original, original.with_suffix(".d"))
+    size = sum(path.stat().st_size for path in unique_files)
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert not target.exists(), result.output
+    report = next(row for row in json.loads(result.output) if row["path"] == str(target))
+    assert report["action"] == "removed"
+    assert report["size_bytes"] == size
+
+
 @pytest.mark.parametrize("kind", ["missing", "wrong-project", "unreadable", "symlink"])
 def test_unverified_project_receipt_disables_workspace_sweeping(
     runtime: _FakeRuntime, gobby_home: Path, monkeypatch: pytest.MonkeyPatch, kind: str
