@@ -9,13 +9,17 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use super::ExportError;
+#[derive(Debug, thiserror::Error)]
+#[error("could not determine the home directory")]
+pub struct HomeUnresolved;
 
 /// The home directory of the real uid's account (`None`) or of a named account
 /// (`Some(name)`), or `None` when there is no such passwd entry.
+#[cfg(any(unix, test))]
 pub(crate) type AccountHome<'a> = &'a dyn Fn(Option<&[u8]>) -> Option<Vec<u8>>;
 
 /// The home inputs Python's `posixpath.expanduser` reads: `HOME` and the passwd lookup.
+#[cfg(any(unix, test))]
 pub(crate) struct PosixHomeInputs<'a> {
     pub home: Option<&'a [u8]>,
     pub account: AccountHome<'a>,
@@ -23,6 +27,7 @@ pub(crate) struct PosixHomeInputs<'a> {
 
 /// The home inputs Python's `ntpath.expanduser` reads, as UTF-16.
 #[derive(Default)]
+#[cfg(any(windows, test))]
 pub(crate) struct WindowsHomeInputs<'a> {
     pub userprofile: Option<&'a [u16]>,
     pub homedrive: Option<&'a [u16]>,
@@ -41,6 +46,7 @@ fn blank(text: Option<String>) -> bool {
 }
 
 /// `posixpath.expanduser` (CPython 3.14.3): `None` where Python returns the path unchanged.
+#[cfg(any(unix, test))]
 fn posix_expand(path: &[u8], inputs: &PosixHomeInputs<'_>) -> Option<Vec<u8>> {
     let end = path[1..]
         .iter()
@@ -101,6 +107,7 @@ fn tail<T: Copy>(path: &[T], end: usize, is_sep: impl Fn(T) -> bool) -> &[T] {
 }
 
 /// `home / tail` as pathlib joins parsed POSIX parts.
+#[cfg(any(unix, test))]
 fn posix_join(mut home: Vec<u8>, tail: &[u8]) -> Vec<u8> {
     if !tail.is_empty() {
         if !home.is_empty() && home.last() != Some(&b'/') {
@@ -114,13 +121,14 @@ fn posix_join(mut home: Vec<u8>, tail: &[u8]) -> Vec<u8> {
 /// pathlib's `expanduser` over POSIX inputs (CPython 3.14.3 `pathlib/__init__.py`): an unrooted
 /// path whose first component starts with `~` has that component expanded and the rest joined
 /// below it; an expansion that still starts with `~` is refused.
-fn posix_expanduser(path: &[u8], inputs: &PosixHomeInputs<'_>) -> Result<Vec<u8>, ExportError> {
+#[cfg(any(unix, test))]
+fn posix_expanduser(path: &[u8], inputs: &PosixHomeInputs<'_>) -> Result<Vec<u8>, HomeUnresolved> {
     let is_sep = |byte: u8| byte == b'/';
     match first_component(path, is_sep, b'.') {
         Some((start, end)) if path[start] == b'~' => {
             let home = posix_expand(&path[start..end], inputs)
                 .filter(|home| home.first() != Some(&b'~'))
-                .ok_or(ExportError::HomeUnresolved)?;
+                .ok_or(HomeUnresolved)?;
             Ok(posix_join(home, tail(path, end, is_sep)))
         }
         _ => Ok(path.to_vec()),
@@ -129,10 +137,11 @@ fn posix_expanduser(path: &[u8], inputs: &PosixHomeInputs<'_>) -> Result<Vec<u8>
 
 /// `paths.py:103-108` over POSIX inputs. The default is `Path.home() / ".gobby"`, and
 /// `Path.home()` refuses only an expansion of `~` that is exactly `~`.
+#[cfg(any(unix, test))]
 pub(crate) fn posix_gobby_home(
     configured: Option<&[u8]>,
     inputs: &PosixHomeInputs<'_>,
-) -> Result<Vec<u8>, ExportError> {
+) -> Result<Vec<u8>, HomeUnresolved> {
     match configured {
         Some(value) if !blank(std::str::from_utf8(value).ok().map(str::to_owned)) => {
             posix_expanduser(value, inputs)
@@ -140,23 +149,29 @@ pub(crate) fn posix_gobby_home(
         _ => {
             let home = posix_expand(b"~", inputs)
                 .filter(|home| home.as_slice() != b"~")
-                .ok_or(ExportError::HomeUnresolved)?;
+                .ok_or(HomeUnresolved)?;
             Ok(posix_join(home, b".gobby"))
         }
     }
 }
 
+#[cfg(any(windows, test))]
 const BACKSLASH: u16 = b'\\' as u16;
+#[cfg(any(windows, test))]
 const SLASH: u16 = b'/' as u16;
+#[cfg(any(windows, test))]
 const COLON: u16 = b':' as u16;
+#[cfg(any(windows, test))]
 const TILDE: u16 = b'~' as u16;
 
+#[cfg(any(windows, test))]
 fn is_sep(unit: u16) -> bool {
     unit == BACKSLASH || unit == SLASH
 }
 
 /// `ntpath.join(head, tail)` for a relative `tail` without a drive; an empty `tail` leaves
 /// `head` as it is, as pathlib's join of parsed parts does.
+#[cfg(any(windows, test))]
 fn windows_join(head: &[u16], tail: &[u16]) -> Vec<u16> {
     let mut joined = head.to_vec();
     if tail.is_empty() {
@@ -178,6 +193,7 @@ fn windows_join(head: &[u16], tail: &[u16]) -> Vec<u16> {
 
 /// `ntpath.expanduser` (CPython 3.14.3, `ntpath.py:345-390`): `None` where Python returns the
 /// path unchanged.
+#[cfg(any(windows, test))]
 fn windows_expand(path: &[u16], inputs: &WindowsHomeInputs<'_>) -> Option<Vec<u16>> {
     let end = path[1..]
         .iter()
@@ -210,16 +226,17 @@ fn windows_expand(path: &[u16], inputs: &WindowsHomeInputs<'_>) -> Option<Vec<u1
 
 /// pathlib's `expanduser` over Windows inputs: as on POSIX, for a path with neither a drive
 /// (`X:`) nor a root.
+#[cfg(any(windows, test))]
 fn windows_expanduser(
     path: &[u16],
     inputs: &WindowsHomeInputs<'_>,
-) -> Result<Vec<u16>, ExportError> {
+) -> Result<Vec<u16>, HomeUnresolved> {
     let drive = path.get(1) == Some(&COLON);
     match first_component(path, is_sep, u16::from(b'.')) {
         Some((start, end)) if !drive && path[start] == TILDE => {
             let home = windows_expand(&path[start..end], inputs)
                 .filter(|home| home.first() != Some(&TILDE))
-                .ok_or(ExportError::HomeUnresolved)?;
+                .ok_or(HomeUnresolved)?;
             Ok(windows_join(&home, tail(path, end, is_sep)))
         }
         _ => Ok(path.to_vec()),
@@ -227,16 +244,17 @@ fn windows_expanduser(
 }
 
 /// `paths.py:103-108` over Windows inputs; `Path.home()` refuses only an exact `~`.
+#[cfg(any(windows, test))]
 pub(crate) fn windows_gobby_home(
     configured: Option<&[u16]>,
     inputs: &WindowsHomeInputs<'_>,
-) -> Result<Vec<u16>, ExportError> {
+) -> Result<Vec<u16>, HomeUnresolved> {
     match configured {
         Some(value) if !blank(String::from_utf16(value).ok()) => windows_expanduser(value, inputs),
         _ => {
             let home = windows_expand(&[TILDE], inputs)
                 .filter(|home| home.as_slice() != [TILDE])
-                .ok_or(ExportError::HomeUnresolved)?;
+                .ok_or(HomeUnresolved)?;
             Ok(windows_join(
                 &home,
                 &".gobby".encode_utf16().collect::<Vec<_>>(),
@@ -246,7 +264,7 @@ pub(crate) fn windows_gobby_home(
 }
 
 #[cfg(unix)]
-pub(super) fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, ExportError> {
+pub fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, HomeUnresolved> {
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     let home = std::env::var_os("HOME");
     let account = |name: Option<&[u8]>| crate::files_home::export_unix::account_home(name);
@@ -259,7 +277,7 @@ pub(super) fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, E
 }
 
 #[cfg(windows)]
-pub(super) fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, ExportError> {
+pub fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, HomeUnresolved> {
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
     let wide = |value: &OsStr| value.encode_wide().collect::<Vec<u16>>();
     let read = |name: &str| std::env::var_os(name).map(|value| wide(&value));
@@ -280,7 +298,7 @@ pub(super) fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, E
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, ExportError> {
+pub fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, HomeUnresolved> {
     let _ = configured;
-    Err(ExportError::HomeUnresolved)
+    Err(HomeUnresolved)
 }
