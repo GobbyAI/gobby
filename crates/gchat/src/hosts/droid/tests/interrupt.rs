@@ -40,7 +40,7 @@ async fn interrupt_active_turn(fixture: &Fixture) {
 
 fn next_prompt() -> String {
     format!(
-        "reply-json {}\nstdout {}\nstdout {}\nhang\n",
+        "reply-json-rpc {}\nstdout {}\nstdout {}\nhang\n",
         response(json!({})),
         text(),
         idle()

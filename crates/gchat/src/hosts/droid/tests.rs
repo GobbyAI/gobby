@@ -52,7 +52,7 @@ fn initialized() -> Value {
 
 fn start_and_read_prompt() -> String {
     format!(
-        "{START}reply-json {}\nreply-json {}\n",
+        "{START}reply-json-rpc {}\nreply-json-rpc {}\n",
         initialized(),
         response(json!({}))
     )
@@ -167,7 +167,7 @@ async fn child_receives_compaction_context_on_both_prompts_with_persona_only_on_
     let first = prompt(2, &fixture.expected_prompt("first fixture message", true));
     let second = prompt(3, &fixture.expected_prompt("second fixture message", false));
     fixture.set_script(&format!(
-        "{START}reply-json {}\nexpect-stdin-json {first}\nstdout {}\nstdout {}\n\
+        "{START}reply-json-rpc {}\nexpect-stdin-json {first}\nstdout {}\nstdout {}\n\
          expect-stdin-json {second}\nstdout {}\nstdout {}\nhang\n",
         initialized(),
         text(),
@@ -205,7 +205,7 @@ async fn partial_prompt_write_does_not_acknowledge_or_consume_owed_context() {
     let mut resume_reply = initialized();
     resume_reply["id"] = json!("gobby-init-1");
     fixture.set_script(&format!(
-        "{START}reply-json {}\nexit-after-stdin-byte\n\
+        "{START}reply-json-rpc {}\nexit-after-stdin-byte\n\
          launch 2\nexpect-stdin-json {}\nstdout {resume_reply}\n\
          expect-stdin-json {retry}\nstdout {}\nstdout {}\n\
          expect-stdin-json {next}\nstdout {}\nstdout {}\nhang\n",
