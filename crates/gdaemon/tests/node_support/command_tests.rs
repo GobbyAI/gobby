@@ -800,6 +800,57 @@ async fn stop_exact_leaves_a_present_pair_without_an_epoch_witness() -> Result<(
 }
 
 #[tokio::test]
+async fn stop_exact_reconnects_and_stops_the_carried_pair_after_handover() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let terminal_id = uuid::Uuid::new_v4().to_string();
+    fixture.known(&run_id, &terminal_id).await?;
+    let host = &fixture.launch.host;
+    host.set_inventory(vec![json!({
+        "terminal_id": terminal_id, "spawn_key": run_id,
+        "host_terminal_id": "carried-slot", "pgid": 42, "start_time": 1.0,
+    })]);
+    let control = &fixture.launch.agents.host;
+    let before = control.call(|client| Box::pin(client.ping())).await?;
+    assert_eq!(before.generation, Some(0));
+    let request_offset = host.requests().len();
+    host.advance_generation();
+    host.drop_next_list();
+
+    let reply = fixture
+        .call(command(
+            "stop-carried-slot",
+            "agent.stop_exact",
+            json!({
+                "run_id": run_id, "terminal_id": terminal_id,
+                "expected_host_epoch": before.host_epoch, "signal": "TERM",
+            }),
+        ))
+        .await;
+
+    ok(
+        &reply,
+        "stop-carried-slot",
+        json!({"status":"stopped","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    let requests = host.requests();
+    let methods: Vec<_> = requests[request_offset..]
+        .iter()
+        .filter_map(|request| request["method"].as_str())
+        .filter(|method| matches!(*method, "list" | "hello" | "kill"))
+        .collect();
+    assert_eq!(methods, ["list", "hello", "list", "kill"]);
+    let kill = requests
+        .last()
+        .context("carried slot gets a kill request")?;
+    assert_eq!(kill["host_terminal_id"], "carried-slot");
+    let after = control.call(|client| Box::pin(client.ping())).await?;
+    assert_eq!(after.host_epoch, before.host_epoch);
+    assert_eq!(after.generation, Some(1));
+    Ok(())
+}
+
+#[tokio::test]
 async fn stop_exact_of_an_old_slot_keeps_the_replacement_run_alive() -> Result<()> {
     let fixture = CommandsFixture::new(false).await?;
     let run_id = uuid::Uuid::new_v4().to_string();

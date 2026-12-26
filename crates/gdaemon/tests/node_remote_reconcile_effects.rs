@@ -1461,23 +1461,31 @@ async fn absent_started_without_authority_proof(
     let Some(fixture) = Fixture::new("running", r#"{"fixture":true}"#, "live").await? else {
         return Ok(None);
     };
-    let client = fixture.pool.get().await?;
-    if let Some(revoked) = alternate_binding_revoked {
-        client
-            .execute(
-                    "INSERT INTO gobby_agent_auth.principal_bindings (
-                        role_name, owner_kind, managed_execution_id, agent_run_id, session_id,
-                        project_id, issuing_machine_id, expires_at, revoked_at, credential_generation
-                     ) VALUES (
-                        'fixture-absent-role', 'agent_run', $1, $2, $3, $4, $5,
-                        clock_timestamp() + interval '10 minutes',
-                        CASE WHEN $6 THEN clock_timestamp() END, 1
-                     )",
-                    &[&Uuid::new_v4(), &RUN, &CHILD, &PROJECT, &NODE, &revoked],
-            )
+    let mut client = fixture.pool.get().await?;
+    let alternate = alternate_binding_revoked.map(|revoked| (Uuid::new_v4(), revoked));
+    if let Some((execution, revoked)) = alternate {
+        // Only fixture seeding uses the issuer role. The assertions use runtime readers.
+        let seed = client.transaction().await?;
+        seed.batch_execute("SET LOCAL ROLE gobby_agent_issuer")
             .await?;
+        seed.execute(
+            "INSERT INTO gobby_agent_auth.principal_bindings (
+                    role_name, owner_kind, managed_execution_id, agent_run_id, session_id,
+                    project_id, issuing_machine_id, expires_at, revoked_at, credential_generation
+                 ) VALUES (
+                    'fixture-absent-role', 'agent_run', $1, $2, $3, $4, $5,
+                    clock_timestamp() + interval '10 minutes',
+                    CASE WHEN $6 THEN clock_timestamp() END, 1
+                 )",
+            &[&execution, &RUN, &CHILD, &PROJECT, &NODE, &revoked],
+        )
+        .await?;
+        seed.commit().await?;
     }
-    let canonical_rows = client
+    let read = client.transaction().await?;
+    read.batch_execute("SET LOCAL ROLE gobby_daemon_runtime")
+        .await?;
+    let canonical_rows = read
         .query_one(
             "SELECT count(*) FROM gobby_agent_auth.list_active_principals()
              WHERE managed_execution_id = $1",
@@ -1485,6 +1493,28 @@ async fn absent_started_without_authority_proof(
         )
         .await?;
     assert_eq!(canonical_rows.get::<_, i64>(0), 0);
+    if let Some((execution, revoked)) = alternate {
+        let active_rows = read
+            .query_one(
+                "SELECT count(*) FROM gobby_agent_auth.list_active_principals()
+                 WHERE managed_execution_id = $1",
+                &[&execution],
+            )
+            .await?;
+        assert_eq!(active_rows.get::<_, i64>(0), 0);
+        let recoverable = read
+            .query_opt(
+                "SELECT agent_run_id FROM gobby_agent_auth.recoverable_agent_principals($1)
+                 WHERE managed_execution_id = $2",
+                &[&NODE, &execution],
+            )
+            .await?;
+        assert_eq!(
+            recoverable.map(|row| row.get::<_, Uuid>(0)),
+            revoked.then_some(RUN)
+        );
+    }
+    read.rollback().await?;
     drop(client);
     let attempt = fixture.attempt_generation().await?;
 

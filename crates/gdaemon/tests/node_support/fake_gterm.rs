@@ -137,6 +137,7 @@ impl FakeGterm {
             inventory,
             pending: BTreeMap::new(),
             seq: 0,
+            generation: 0,
             pane: String::new(),
             refuse_write: false,
             refuse_snapshot: false,
@@ -422,6 +423,10 @@ impl FakeGterm {
         self.script.lock().expect("fixture script").inventory = terminals;
     }
 
+    pub fn advance_generation(&self) {
+        self.script.lock().expect("fixture script").generation += 1;
+    }
+
     pub fn refuse_writes(&self) {
         self.script.lock().expect("fixture script").refuse_write = true;
     }
@@ -487,12 +492,14 @@ struct HostScript {
     inventory: Vec<Value>,
     pending: BTreeMap<String, Value>,
     seq: u64,
+    generation: u64,
 }
 
 impl HostScript {
     fn reply(&mut self, request: &Value, pid: u32) -> Value {
         match request["method"].as_str().unwrap_or("") {
-            "ping" => json!({"ok":true,"host_epoch":EPOCH,"version":"fixture","host_pid":pid}),
+            "ping" => json!({"ok":true,"host_epoch":EPOCH,"version":"fixture","host_pid":pid,
+                "generation":self.generation}),
             "list" => json!({"ok":true,"epoch":EPOCH,"seq":self.seq,"terminals":self.inventory}),
             "subscribe_events" => json!({"ok":true,"epoch":EPOCH,"seq":self.seq,"gap":false}),
             "spawn" => {
