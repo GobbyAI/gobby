@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use super::{
-    exchange_tool_shapes, json, play_tool_notifications, play_tool_notifications_with_read_policy,
-    result_text, tool_update,
+    Port, exchange_tool_shapes, json, play_tool_notifications,
+    play_tool_notifications_with_read_policy, result_text, tool_update,
 };
 use crate::lifecycle::LifecycleEvent;
 use serde_json::Value;
@@ -191,28 +193,36 @@ async fn grok_descriptive_read_title_preserves_the_turn() {
 
 #[tokio::test]
 async fn grok_unknown_reported_name_is_refused_with_read_title() {
-    assert_report_refused(json!("fixture_unknown_tool"), "Read").await;
+    let (frames, port) = play_named_report(json!("fixture_unknown_tool"), "Read").await;
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert_report_has_no_effect(&frames, &port);
 }
 
 #[tokio::test]
 async fn grok_unknown_reported_name_is_refused_with_grep_title() {
-    assert_report_refused(json!("fixture_unknown_tool"), "Grep").await;
+    let (frames, port) = play_named_report(json!("fixture_unknown_tool"), "Grep").await;
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert_report_has_no_effect(&frames, &port);
 }
 
 #[tokio::test]
 async fn grok_malformed_reported_name_is_refused_with_read_title() {
-    assert_report_refused(json!(7), "Read").await;
+    let (frames, port) = play_named_report(json!(7), "Read").await;
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert_report_has_no_effect(&frames, &port);
 }
 
-async fn assert_report_refused(name: Value, title: &str) {
+async fn play_named_report(name: Value, title: &str) -> (Vec<Value>, Arc<Port>) {
     let call = json!({
         "name": name,
         "title": title,
         "rawInput": {"file_path": "target.txt"}
     });
     let update = tool_update(Some("completed"), result_text());
-    let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
-    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    play_tool_notifications(Some(call), [update.clone(), update]).await
+}
+
+fn assert_report_has_no_effect(frames: &[Value], port: &Port) {
     assert!(frames.iter().all(|frame| frame["done"] != true));
     assert!(frames.iter().all(|frame| frame["type"] != "tool_status"));
     assert!(port.tools.lock().unwrap().is_empty());
