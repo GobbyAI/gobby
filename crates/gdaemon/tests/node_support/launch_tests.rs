@@ -195,6 +195,31 @@ fn provider_env_layers() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn provider_launch_environment_does_not_embed_the_prompt() -> Result<()> {
+    const MARKER: &str = "native-launch-envelope-fixture-marker";
+    let corpus = corpus()?;
+    let cases = corpus["cases"].as_array().context("corpus cases")?;
+    assert!(!cases.is_empty(), "the launch corpus has test cases");
+    for entry in cases {
+        let name = entry["name"].as_str().context("case name")?;
+        let mut case = CommandCase::new(name)?;
+        case.payload.prompt = format!("{MARKER}\nsecond line");
+        let actual = case.environment()?;
+        assert!(
+            actual
+                .env
+                .keys()
+                .chain(actual.env.values())
+                .chain(actual.argv_prefix.iter())
+                .all(|entry| !entry.contains(MARKER)),
+            "{name}: launch environment or argument prefix exposed the prompt"
+        );
+    }
+    Ok(())
+}
+
 /// Agent Cargo builds are plain incremental builds (#25825). The native host hands every
 /// child the daemon environment it inherited and its spawn env is set-only, so the launch
 /// prefix must remove the Cargo wrapper and incremental keys: a blank `CARGO_INCREMENTAL`
