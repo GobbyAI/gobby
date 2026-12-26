@@ -1,13 +1,26 @@
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use std::{fs, io::ErrorKind};
 
+use anyhow::Context;
+use gobby_core::pid_file::{
+    claim_pid_file, decode_record, encode_record, read_checked_daemon, CheckedDaemonIdentity,
+    PidFileClaim, Role,
+};
 use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener as MockListener, TcpStream};
 
-use super::{run, run_with_admission, OperatorContext};
+use super::{request_stop, run, run_with_admission, OperatorContext, OperatorOutput, Options};
 
 const SEAT_PROBE: &str = "GOBBY_TEST_STOP_SEAT_PROBE";
+const HOLDER_PROBE: &str = "GOBBY_TEST_STOP_HOLDER_PROBE";
+const NO_REQUEST: Duration = Duration::from_millis(75);
+const REQUEST_LIMIT: Duration = Duration::from_secs(5);
+const SHUTDOWN: &str = "/api/admin/shutdown/checked";
+const PROTECTED_RUNS: &str = "/api/admin/cron/protected-runs";
 
 fn context(home: &Path, daemon_url: String) -> OperatorContext {
     OperatorContext {
@@ -86,6 +99,30 @@ async fn goldens_replay() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn docker_stop_uses_the_managed_services_command() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir()?;
+    let context = context(home.path(), "invalid-fixture-url".into());
+    fs::create_dir(&context.bin_dir)?;
+    let gdaemon = context.bin_dir.join("gdaemon");
+    fs::write(
+        &gdaemon,
+        b"#!/bin/sh\n[ \"$#\" = 2 ] && [ \"$1\" = managed-services ] && [ \"$2\" = stop ] || exit 1\n[ -d \"$GOBBY_HOME/bin\" ] || exit 1\n: > \"$GOBBY_HOME/fixture-stopped\"\n",
+    )?;
+    fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o700))?;
+    let stopped = home.path().join("fixture-stopped");
+
+    assert_eq!(run_with_admission(&[], &context, || None).await.exit, 0);
+    assert!(!stopped.exists());
+    let result = run_with_admission(&["--docker".into()], &context, || None).await;
+    assert_eq!(result.exit, 0, "{}", result.stderr);
+    assert!(stopped.is_file());
+    Ok(())
+}
+
 #[test]
 fn a_seat_sends_nothing() -> anyhow::Result<()> {
     if let Ok(daemon_url) = std::env::var(SEAT_PROBE) {
@@ -137,6 +174,392 @@ fn a_seat_sends_nothing() -> anyhow::Result<()> {
             output.status.success() && stdout.contains("1 passed"),
             "{marker} refusal probe did not pass: {stdout}"
         );
+    }
+    Ok(())
+}
+
+fn holder(home: &Path) -> anyhow::Result<(PidFileClaim, CheckedDaemonIdentity)> {
+    let file = home.join("gobby.pid");
+    let claim = claim_pid_file(&file, Role::Daemon)?.context("fixture claim refused")?;
+    let identity = read_checked_daemon(&file)?.context("fixture identity not proven")?;
+    Ok((claim, identity))
+}
+
+async fn mock(home: &Path) -> anyhow::Result<(MockListener, OperatorContext)> {
+    let listener = MockListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let context = context(home, format!("http://{}", listener.local_addr()?));
+    Ok((listener, context))
+}
+
+async fn receive(listener: &MockListener) -> anyhow::Result<(String, TcpStream)> {
+    let (socket, _) = tokio::time::timeout(REQUEST_LIMIT, listener.accept()).await??;
+    let mut reader = BufReader::new(socket);
+    let mut request = String::new();
+    loop {
+        let start = request.len();
+        let bytes = tokio::time::timeout(REQUEST_LIMIT, reader.read_line(&mut request)).await??;
+        anyhow::ensure!(
+            bytes > 0 && request.len() <= 8192,
+            "incomplete request headers"
+        );
+        if &request[start..] == "\r\n" {
+            return Ok((request, reader.into_inner()));
+        }
+    }
+}
+
+async fn reply(mut socket: TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    socket.shutdown().await
+}
+
+fn assert_checked(request: &str, identity: &CheckedDaemonIdentity, force: bool, terminals: bool) {
+    assert_eq!(
+        request.lines().next(),
+        Some(format!("POST {SHUTDOWN}?force={force}&terminals={terminals} HTTP/1.1").as_str())
+    );
+    let mut identities = request.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("x-gobby-stop-identity")
+            .then_some(value.trim())
+    });
+    let wire = identities.next().expect("checked identity header");
+    assert_eq!(
+        serde_json::from_str::<CheckedDaemonIdentity>(wire)
+            .as_ref()
+            .ok(),
+        Some(identity)
+    );
+    assert!(identities.next().is_none(), "unexpected duplicate identity");
+}
+
+#[tokio::test]
+async fn a_pending_handoff_holds_the_stop() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (_claim, identity) = holder(home.path())?;
+    let pid_file = home.path().join("gobby.pid");
+    let (listener, context) = mock(home.path()).await?;
+    let client = context
+        .client()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let mut output = OperatorOutput::default();
+    for (force, wait, expected_posts) in [(false, false, 1), (false, true, 2), (true, false, 1)] {
+        let options = Options {
+            force,
+            wait,
+            terminals: force,
+            ..Options::default()
+        };
+        let server = async {
+            for post in 0..expected_posts {
+                let (request, socket) = receive(&listener).await?;
+                assert_checked(&request, &identity, force, force);
+                if !force && post == 0 {
+                    reply(socket, "409 Conflict", r#"{"status":"handoff_pending"}"#).await?;
+                } else {
+                    reply(socket, "200 OK", r#"{"status":"shutting_down"}"#).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, server) = tokio::join!(
+            request_stop(&client, &pid_file, &identity, &options, &mut output),
+            server
+        );
+        server?;
+        if force || wait {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert!(result.unwrap_err().contains("a handoff is pending"));
+        }
+        assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
+            .await
+            .is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unproven_holder_is_left_alone() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (_claim, _) = holder(home.path())?;
+    let lock = home.path().join("gobby.pid.lock");
+    let mut record = decode_record(&fs::read(&lock)?).context("fixture record missing")?;
+    record
+        .remove("birth_time_bits")
+        .context("fixture starts with birth proof")?;
+    let raw = encode_record(&record)?;
+    fs::write(&lock, &raw)?;
+    let (listener, context) = mock(home.path()).await?;
+
+    for arguments in [vec![], vec!["--force".to_owned()]] {
+        let result = run_with_admission(&arguments, &context, || None).await;
+        assert_ne!(result.exit, 0);
+        assert!(result
+            .stderr
+            .contains("does not prove the daemon's identity"));
+        assert_eq!(fs::read(&lock)?, raw);
+        assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
+            .await
+            .is_err());
+    }
+    Ok(())
+}
+
+async fn assert_shutdown_unavailable(checked: bool) -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (_claim, identity) = holder(home.path())?;
+    let message = if checked {
+        serde_json::json!({"status": "worker_unavailable", "daemon_identity": identity})
+    } else {
+        serde_json::json!({"status": "worker_unavailable"})
+    }
+    .to_string();
+    for force in [false, true] {
+        let (listener, context) = mock(home.path()).await?;
+        let server = async {
+            let (preflight, socket) = receive(&listener).await?;
+            assert!(preflight.starts_with(&format!("GET {PROTECTED_RUNS} HTTP/1.1")));
+            reply(socket, "200 OK", r#"{"runs":[]}"#).await?;
+            let (request, socket) = receive(&listener).await?;
+            assert_checked(&request, &identity, force, false);
+            reply(socket, "503 Service Unavailable", &message).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let arguments = if force {
+            vec!["--force".to_owned()]
+        } else {
+            vec![]
+        };
+        let (result, server) =
+            tokio::join!(run_with_admission(&arguments, &context, || None), server);
+        server?;
+        assert_ne!(result.exit, 0);
+        assert!(result
+            .stderr
+            .contains("this daemon cannot be stopped with this verb yet"));
+        assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
+            .await
+            .is_err());
+        assert_eq!(
+            read_checked_daemon(&home.path().join("gobby.pid"))?,
+            Some(identity.clone())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_checked_503_refuses_without_a_signal() -> anyhow::Result<()> {
+    assert_shutdown_unavailable(true).await
+}
+
+#[tokio::test]
+async fn an_unchecked_503_is_never_a_fallback() -> anyhow::Result<()> {
+    assert_shutdown_unavailable(false).await
+}
+
+#[tokio::test]
+async fn a_replaced_daemon_is_not_stopped() -> anyhow::Result<()> {
+    for force in [false, true] {
+        let home = tempfile::tempdir()?;
+        let (original, identity) = holder(home.path())?;
+        let (listener, context) = mock(home.path()).await?;
+        let server = async {
+            let (request, socket) = receive(&listener).await?;
+            assert!(request.starts_with(&format!("GET {PROTECTED_RUNS} HTTP/1.1")));
+            drop(original);
+            let (replacement, new_identity) = holder(home.path())?;
+            assert_ne!(new_identity.generation, identity.generation);
+            reply(socket, "200 OK", r#"{"runs":[]}"#).await?;
+            Ok::<_, anyhow::Error>(replacement)
+        };
+        let arguments = if force {
+            vec!["--force".to_owned()]
+        } else {
+            vec![]
+        };
+        let (result, server) =
+            tokio::join!(run_with_admission(&arguments, &context, || None), server);
+        let _replacement = server?;
+        assert_ne!(result.exit, 0);
+        assert!(result.stderr.contains(super::IDENTITY_CHANGED));
+        assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
+            .await
+            .is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mismatch_and_invalid_success_replies_refuse() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (_claim, identity) = holder(home.path())?;
+    let pid_file = home.path().join("gobby.pid");
+    let (listener, context) = mock(home.path()).await?;
+    let client = context
+        .client()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let oversized = format!(
+        r#"{{"status":"shutting_down","padding":"{}"}}"#,
+        "a".repeat(20_000)
+    );
+
+    for (status, body, expected) in [
+        (
+            "409 Conflict",
+            r#"{"status":"stop_identity_mismatch"}"#,
+            super::IDENTITY_CHANGED,
+        ),
+        (
+            "200 OK",
+            r#"{"status":"accepted"}"#,
+            "did not confirm shutdown",
+        ),
+        ("200 OK", oversized.as_str(), "did not confirm shutdown"),
+    ] {
+        let mut output = OperatorOutput::default();
+        let options = Options {
+            force: true,
+            ..Options::default()
+        };
+        let server = async {
+            let (request, socket) = receive(&listener).await?;
+            assert_checked(&request, &identity, true, false);
+            reply(socket, status, body).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, server) = tokio::join!(
+            request_stop(&client, &pid_file, &identity, &options, &mut output),
+            server
+        );
+        server?;
+        assert!(result.unwrap_err().contains(expected));
+        assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
+            .await
+            .is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_reply_does_not_authorize_another_request() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (_claim, identity) = holder(home.path())?;
+    let pid_file = home.path().join("gobby.pid");
+    let (listener, context) = mock(home.path()).await?;
+    let client = context
+        .client()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let options = Options {
+        wait: true,
+        ..Options::default()
+    };
+    let mut output = OperatorOutput::default();
+    let server = async {
+        let (request, socket) = receive(&listener).await?;
+        assert_checked(&request, &identity, false, false);
+        drop(socket);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, server) = tokio::join!(
+        request_stop(&client, &pid_file, &identity, &options, &mut output),
+        server
+    );
+    server?;
+    assert!(result.is_err());
+    assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
+        .await
+        .is_err());
+    assert_eq!(read_checked_daemon(&pid_file)?, Some(identity));
+    Ok(())
+}
+
+#[test]
+fn daemon_holder_fixture() -> anyhow::Result<()> {
+    if let Some(home) = std::env::var_os(HOLDER_PROBE) {
+        let (_claim, _) = holder(Path::new(&home))?;
+        std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_that_leaves_a_daemon_is_incomplete() -> anyhow::Result<()> {
+    for replacement in [true, false] {
+        let home = tempfile::tempdir()?;
+        let pid_file = home.path().join("gobby.pid");
+        let mut child = tokio::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "command::stop::tests::daemon_holder_fixture"])
+            .env_clear()
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env(HOLDER_PROBE, home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let identity = tokio::time::timeout(REQUEST_LIMIT, async {
+            loop {
+                if let Some(identity) = read_checked_daemon(&pid_file)? {
+                    return Ok::<_, std::io::Error>(identity);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(Some(identity.pid), child.id());
+        let manager_called = std::cell::Cell::new(false);
+        let mut successor = None;
+        let complete = super::finish_stop(&identity, async || {
+            manager_called.set(true);
+            if replacement {
+                let current = read_checked_daemon(&pid_file)?;
+                assert!(current.is_some_and(|current| current != identity));
+                Err(std::io::Error::other("a replacement owns the singleton"))
+            } else {
+                assert!(read_checked_daemon(&pid_file)?.is_none());
+                Err(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    "manager call failed",
+                ))
+            }
+        });
+        tokio::pin!(complete);
+        assert!(tokio::time::timeout(NO_REQUEST, &mut complete)
+            .await
+            .is_err());
+        assert!(!manager_called.get());
+        drop(child.stdin.take());
+        assert!(tokio::time::timeout(REQUEST_LIMIT, child.wait())
+            .await??
+            .success());
+        if replacement {
+            successor = Some(holder(home.path())?);
+        }
+        let error = tokio::time::timeout(REQUEST_LIMIT, complete)
+            .await?
+            .unwrap_err();
+        assert!(manager_called.get());
+        assert!(error.starts_with("incomplete stop:"));
+        assert!(error.contains(if replacement {
+            "replacement"
+        } else {
+            "manager call failed"
+        }));
+        let mut output = OperatorOutput::default();
+        super::refuse(&mut output, &error);
+        assert_eq!(output.exit, 1);
+        if let Some((_claim, expected)) = successor {
+            assert_eq!(read_checked_daemon(&pid_file)?, Some(expected));
+        }
     }
     Ok(())
 }
