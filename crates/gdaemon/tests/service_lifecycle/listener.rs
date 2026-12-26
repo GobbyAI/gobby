@@ -10,38 +10,20 @@ use gobby_test_support::http_sender::{SendError, post_json};
 use serde_json::{Value, json};
 
 use super::{
-    BOOTS, Case, WAIT, admission, admission_state, boots, gated, home_of, json_lines, op_records,
-    post, start, test_hub, wait_open, wait_until,
+    BOOTS, Case, PROBE_WRITE, WAIT, admission, admission_state, boots, gated, home_of, json_lines,
+    op_records, probe_write, start, test_hub, wait_open, wait_until,
 };
 
 const DROP_LISTENER: &str = "service-drop-listener";
 const LISTENER_DROPPED: &str = "service-listener-dropped";
 const ENTRY_FAILED: &str = "service-entry-failed";
-/// A write the worker answers 200 to and that changes no row: the definition reload.
-const RELOAD: &str = "/api/admin/workflows/reload";
+const PROBE_ATTEMPTS: usize = 4;
 
-fn reload(
-    daemon: &gobby_test_support::full_daemon::FullDaemon,
-) -> Option<(u16, serde_json::Value)> {
-    post(daemon, RELOAD, &json!({}))
-}
-
-/// Timed-out sends the answered reload may retry on a loaded host.
-const RELOAD_TIMEOUT_RETRIES: usize = 3;
-
-/// The first answered reload: a send that times out is retried, up to a few times, and any
-/// answer, whatever its status, is returned as it is.
-fn answered_reload(
-    daemon: &gobby_test_support::full_daemon::FullDaemon,
-) -> Option<(u16, serde_json::Value)> {
-    (0..=RELOAD_TIMEOUT_RETRIES).find_map(|_| reload(daemon))
-}
-
-/// The same first-generation requests, with bounded diagnostics for each result.
-fn first_reload_status(daemon: &FullDaemon) -> Option<u16> {
-    let url = format!("{}{RELOAD}", daemon.front_door());
+/// Retry only a send timeout. Keep the status and PID for assertions without exposing the body.
+fn answered_probe(daemon: &FullDaemon) -> (Option<u16>, Option<u64>) {
+    let url = format!("{}{PROBE_WRITE}", daemon.front_door());
     let body_read_prefix = format!("{url}: reading the body: ");
-    (0..=RELOAD_TIMEOUT_RETRIES).find_map(|attempt| {
+    for attempt in 1..=PROBE_ATTEMPTS {
         let started = Instant::now();
         let reply = post_json(&url, Some(daemon.operator_key()), &json!({}));
         let outcome = match &reply {
@@ -59,14 +41,19 @@ fn first_reload_status(daemon: &FullDaemon) -> Option<u16> {
             Err(SendError::Case(_)) => "request-encode-error",
             Err(SendError::MissingCredential(_)) => "missing-credential",
         };
-        let status = reply.ok().map(|(status, _)| status);
+        let (status, pid) = match reply {
+            Ok((status, body)) => (Some(status), body["worker_pid"].as_u64()),
+            Err(_) => (None, None),
+        };
         eprintln!(
-            "listener reload attempt {}: {outcome}, status {status:?}, elapsed {:?}",
-            attempt + 1,
+            "listener probe attempt {attempt}: {outcome}, status {status:?}, elapsed {:?}",
             started.elapsed()
         );
-        status
-    })
+        if outcome != "send-timeout" {
+            return (status, pid);
+        }
+    }
+    (None, None)
 }
 
 /// The pid of the first worker the supervisor spawned.
@@ -89,8 +76,9 @@ fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
     });
     let home = home_of(&daemon);
     assert!(wait_open(&daemon), "the first generation opened");
-    let before = first_reload_status(&daemon);
-    if before != Some(200) {
+    let original_pid = first_worker_pid(&home);
+    let before = answered_probe(&daemon);
+    if before.0 != Some(200) || before.1.is_none() || before.1 != original_pid.as_u64() {
         let retention = if daemon.retain_run_root() {
             format!("retained artifacts {}", daemon.home().display())
         } else {
@@ -103,25 +91,33 @@ fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
             Some(_) => "other",
             None => "unavailable",
         };
-        let pid = first_worker_pid(&home);
-        let bound = op_records(&home, "start_http_serve")
-            .iter()
-            .any(|record| record["pid"] == pid && record["result"]["result"]["bound"] == true);
+        let bound = op_records(&home, "start_http_serve").iter().any(|record| {
+            record["pid"] == original_pid && record["result"]["result"]["bound"] == true
+        });
         eprintln!(
-            "listener reload fixture: admission {state}, generation {:?}, boots {}, first listener \
+            "listener probe fixture: admission {state}, generation {:?}, boots {}, first listener \
              bound {bound}, first worker live {:?}, daemon live {}, {retention}",
             snapshot["generation"].as_u64(),
             boots(&home),
-            pid.as_u64()
+            original_pid
+                .as_u64()
                 .and_then(|pid| u32::try_from(pid).ok())
                 .map(pid_alive),
             pid_alive(daemon.daemon_pid())
         );
     }
     assert_eq!(
-        before,
+        before.0,
         Some(200),
-        "a write is served while the first generation is open: {before:?}"
+        "a write is served while the first generation is open"
+    );
+    let original_pid = original_pid
+        .as_u64()
+        .expect("first boot recorded the worker PID");
+    assert_eq!(
+        before.1,
+        Some(original_pid),
+        "the original worker served the write"
     );
     std::fs::write(home.join(DROP_LISTENER), "").expect("ask the worker to end its listener");
     assert!(
@@ -130,7 +126,7 @@ fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
     );
     let mut refused_in_gap = None;
     let reopened = wait_until(WAIT, || {
-        let write = reload(&daemon);
+        let write = probe_write(&daemon);
         if gated(&write) && refused_in_gap.is_none() {
             refused_in_gap = write.clone();
         }
@@ -145,13 +141,26 @@ fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
         refused_in_gap.is_some(),
         "a write got the gate's 503 between the lost listener and the new open"
     );
-    let after = answered_reload(&daemon);
+    let after = answered_probe(&daemon);
     assert_eq!(
-        after.as_ref().map(|(status, _)| *status),
+        after.0,
         Some(200),
-        "a write is served once the replacement's generation is open: {after:?}"
+        "a write is served once the replacement's generation is open"
     );
-    assert_eq!(boots(&home), 2, "exactly one replacement was spawned");
+    let boot_records = json_lines(&home, BOOTS);
+    assert_eq!(boot_records.len(), 2, "exactly one replacement was spawned");
+    let replacement_pid = boot_records[1]["pid"]
+        .as_u64()
+        .expect("second boot recorded the worker PID");
+    assert_ne!(
+        original_pid, replacement_pid,
+        "the replacement has a new PID"
+    );
+    assert_eq!(
+        after.1,
+        Some(replacement_pid),
+        "the replacement served the write"
+    );
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }
