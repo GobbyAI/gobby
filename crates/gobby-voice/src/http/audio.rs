@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::audio_config::{
     AudioConfigError, CompatibleAudioConfig, bind_compatible_for_epoch, ensure_epoch_current,
 };
-use crate::stt::{SttEngine, SttError, TranscribeRequest, TranscriptionTask};
+use crate::stt::{SttEngine, SttError, TranscribeRequest, TranscriptionTask, WhisperSettings};
 
 use super::openai::{self, AudioOutput, AudioRequest};
 use super::upload::{AudioFile, AudioForm};
@@ -146,42 +146,52 @@ pub(super) async fn execute(
     let bytes = file.bytes.len();
     let content_type = file.content_type.clone();
 
-    let local_model = values
-        .get("voice.whisper_model_size")
-        .and_then(Value::as_str)
-        .unwrap_or("base");
-    let use_local = values.get("voice.enabled").and_then(Value::as_bool) == Some(true)
-        && values
-            .get("voice.stt_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
+    let local_model = WhisperSettings::from_values(values).model;
+    let use_local = WhisperSettings::enabled(values)
         && provider.is_none_or(|name| provider_matches(name, "whisper"))
         && model.is_none_or(|model| model == local_model);
-    let mut local_failed = false;
-    if use_local && let Some(engine) = context.extension::<Arc<dyn SttEngine>>() {
-        if engine.is_available() {
-            match local_audio(engine.as_ref().as_ref(), values, task, &file, &form).await {
-                Ok(output) => {
-                    return Ok(result(
-                        output,
-                        task,
-                        "whisper",
-                        local_model,
-                        bytes,
-                        &content_type,
-                    ));
-                }
-                Err(SttError::Unavailable) => local_failed = true,
-                Err(SttError::Timeout) => return Err(AudioError::Timeout(task)),
-                Err(SttError::Failed) => return Err(AudioError::Upstream(task)),
-                Err(SttError::InvalidAudio) => {
-                    return Err(AudioError::BadRequest(
-                        "Audio is too short or invalid".into(),
-                    ));
-                }
+    let mut fallback_deadline = None;
+    if use_local
+        && let Some(engine) = context.extension::<Arc<dyn SttEngine>>()
+        && engine.is_available()
+    {
+        let duration = values
+            .get("voice.transcription_timeout_seconds")
+            .and_then(Value::as_f64)
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .filter(|duration| !duration.is_zero())
+            .unwrap_or(Duration::from_secs(120));
+        let deadline = Instant::now()
+            .checked_add(duration)
+            .ok_or(AudioError::Timeout(task))?;
+        match local_audio(
+            engine.as_ref().as_ref(),
+            values,
+            task,
+            &file,
+            &form,
+            deadline,
+        )
+        .await
+        {
+            Ok(output) => {
+                return Ok(result(
+                    output,
+                    task,
+                    "whisper",
+                    local_model,
+                    bytes,
+                    &content_type,
+                ));
             }
-        } else {
-            local_failed = true;
+            Err(SttError::Unavailable) => fallback_deadline = Some(deadline),
+            Err(SttError::Timeout) => return Err(AudioError::Timeout(task)),
+            Err(SttError::Failed) => return Err(AudioError::Upstream(task)),
+            Err(SttError::InvalidAudio) => {
+                return Err(AudioError::BadRequest(
+                    "Audio is too short or invalid".into(),
+                ));
+            }
         }
     }
 
@@ -198,15 +208,18 @@ pub(super) async fn execute(
             provider: form.provider,
             model: form.model,
             disabled,
-            local_failed,
+            local_failed: use_local,
         });
     };
-    if local_failed {
+    if use_local {
         ensure_epoch_current(&context, &epoch)
             .await
             .map_err(|_| AudioError::Unavailable)?;
     }
     let model = model.unwrap_or(binding.model);
+    if fallback_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline.into()) {
+        return Err(AudioError::Timeout(task));
+    }
     let output = openai::execute(AudioRequest {
         endpoint: binding.url,
         timeout: binding.timeout,
@@ -239,33 +252,36 @@ async fn local_audio(
     task: Task,
     file: &AudioFile,
     form: &AudioForm,
+    deadline: Instant,
 ) -> Result<AudioOutput, SttError> {
-    let duration = values
-        .get("voice.transcription_timeout_seconds")
-        .and_then(Value::as_f64)
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-        .filter(|duration| !duration.is_zero())
-        .unwrap_or(Duration::from_secs(120));
-    let deadline = Instant::now()
-        .checked_add(duration)
-        .ok_or(SttError::Timeout)?;
     let engine_task = match task {
         Task::Transcribe => TranscriptionTask::Transcribe,
         Task::Translate => TranscriptionTask::Translate,
     };
     let output = tokio::time::timeout_at(
         deadline.into(),
-        engine.transcribe(TranscribeRequest {
-            audio: &file.bytes,
-            mime_type: &file.content_type,
-            task: engine_task,
-            language: form.language.as_deref(),
-            prompt: form.prompt.as_deref(),
-            deadline,
-        }),
+        engine.transcribe_configured(
+            TranscribeRequest {
+                audio: &file.bytes,
+                mime_type: &file.content_type,
+                task: engine_task,
+                language: form.language.as_deref(),
+                prompt: form.prompt.as_deref(),
+                deadline,
+            },
+            WhisperSettings::from_values(values),
+        ),
     )
     .await
-    .map_err(|_| SttError::Timeout)??;
+    .map_err(|_| SttError::Timeout)?
+    .map_err(|error| {
+        // The local future can finish with an error on the deadline poll.
+        if tokio::time::Instant::now() >= deadline.into() {
+            SttError::Timeout
+        } else {
+            error
+        }
+    })?;
     let segments = output
         .segments
         .into_iter()

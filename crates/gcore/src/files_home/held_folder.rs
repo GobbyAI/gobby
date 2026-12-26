@@ -44,6 +44,18 @@ impl HeldFolder {
         self.0.folder(name).map(Self)
     }
 
+    /// Open an owned child directory without following symlinks, allowing only owner writes.
+    #[cfg(unix)]
+    pub fn owned_folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
+        self.0.checked_folder(name, 0o022).map(Self)
+    }
+
+    /// Open an owned child directory without following symlinks, allowing only owner access.
+    #[cfg(unix)]
+    pub fn private_folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
+        self.0.checked_folder(name, 0o077).map(Self)
+    }
+
     /// Opens `name` in this folder for reading: a regular file with one link. Each call is a
     /// new open with its own offset.
     pub fn open(&self, name: &OsStr) -> Result<File, FilesHomeError> {

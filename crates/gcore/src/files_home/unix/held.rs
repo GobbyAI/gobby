@@ -37,6 +37,26 @@ impl Folder {
         self.directory(&entry_name(name)?).map(Self)
     }
 
+    pub(in crate::files_home) fn checked_folder(
+        &self,
+        name: &OsStr,
+        refused_mode: libc::mode_t,
+    ) -> Result<Self, FilesHomeError> {
+        let folder = self.folder(name)?;
+        let status = sys::fstat(folder.0.as_fd())?;
+        if status.st_uid != super::effective_uid() {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
+        }
+        if status.st_mode & refused_mode != 0 {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+        }
+        #[cfg(target_os = "macos")]
+        if sys::has_extended_acl(folder.0.as_fd())? {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+        }
+        Ok(folder)
+    }
+
     pub(in crate::files_home) fn open(&self, name: &OsStr) -> Result<File, FilesHomeError> {
         let name = entry_name(name)?;
         let directory = self.0.as_raw_fd();

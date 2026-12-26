@@ -60,41 +60,60 @@ pub async fn load_pinned_whisper<T: Send + 'static>(
     let vad_request = ArtifactRequest::Vad;
     let vad = lookup(vad_request).ok_or(ErrorKind::InvalidData)?;
     let cache_path = cache_path.to_owned();
-    let cache =
-        Arc::new(tokio::task::spawn_blocking(move || hold_artifact_cache(&cache_path)).await??);
-    load_pair(
-        resolve_artifact(Arc::clone(&cache), &model, limits, async || {
-            fetch_chunks(clients, model_request).await
-        }),
-        resolve_artifact(cache, &vad, limits, async || {
-            fetch_chunks(clients, vad_request).await
-        }),
-        load,
+    let (model, vad) = resolve_whisper_pair(
+        move || hold_artifact_cache(&cache_path),
+        model,
+        vad,
+        limits,
+        fetch_chunks(clients, model_request),
+        fetch_chunks(clients, vad_request),
     )
-    .await
-    .map(Some)
+    .await?;
+    tokio::task::spawn_blocking(move || load(model, vad))
+        .await?
+        .map(Some)
 }
 
-async fn fetch_chunks(
+pub(super) async fn resolve_whisper_pair<M, V>(
+    open_cache: impl FnOnce() -> io::Result<HeldFolder> + Send + 'static,
+    model: PinnedArtifact,
+    vad: PinnedArtifact,
+    limits: DownloadLimits,
+    fetch_model: impl Future<Output = io::Result<M>>,
+    fetch_vad: impl Future<Output = io::Result<V>>,
+) -> io::Result<(File, File)>
+where
+    M: Stream<Item = io::Result<Bytes>>,
+    V: Stream<Item = io::Result<Bytes>>,
+{
+    let cache = Arc::new(tokio::task::spawn_blocking(open_cache).await??);
+    let model = resolve_artifact(Arc::clone(&cache), &model, limits, async || {
+        fetch_model.await
+    })
+    .await?;
+    let vad = resolve_artifact(cache, &vad, limits, async || fetch_vad.await).await?;
+    Ok((model, vad))
+}
+
+pub(super) async fn fetch_chunks(
     clients: &ArtifactClients,
     request: ArtifactRequest<'_>,
-) -> io::Result<impl Stream<Item = io::Result<Bytes>>> {
+) -> io::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
     let body = clients.fetch(request).await?;
     Ok(stream::try_unfold(body, |mut body| async move {
         Ok(body.chunk().await?.map(|chunk| (chunk, body)))
     }))
 }
 
-pub(super) async fn load_cached_whisper<T: Send + 'static>(
+pub(super) async fn cached_whisper(
     cache_path: PathBuf,
     model: &PinnedArtifact,
     vad: &PinnedArtifact,
     limits: DownloadLimits,
-    load: impl FnOnce(File, File) -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
+) -> io::Result<(File, File)> {
     let deadline = artifact_deadline(limits)?;
     let (model_name, vad_name) = (model.filename, vad.filename);
-    let (model, vad) = timeout_at(deadline, async {
+    timeout_at(deadline, async {
         let (model_file, vad_file) = tokio::task::spawn_blocking(move || {
             let cache = hold_artifact_cache(&cache_path)?;
             Ok::<_, io::Error>((
@@ -108,8 +127,7 @@ pub(super) async fn load_cached_whisper<T: Send + 'static>(
         Ok::<_, io::Error>((model_file, vad_file))
     })
     .await
-    .map_err(|_| ErrorKind::TimedOut)??;
-    tokio::task::spawn_blocking(move || load(model, vad)).await?
+    .map_err(|_| ErrorKind::TimedOut)?
 }
 
 fn artifact_deadline(limits: DownloadLimits) -> io::Result<Instant> {
@@ -265,16 +283,6 @@ fn folder_error(error: FilesHomeError) -> io::Error {
         FilesHomeError::Unsupported => io::Error::new(ErrorKind::Unsupported, error),
         error => io::Error::other(error),
     }
-}
-
-async fn load_pair<T: Send + 'static>(
-    model: impl Future<Output = io::Result<File>>,
-    vad: impl Future<Output = io::Result<File>>,
-    load: impl FnOnce(File, File) -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let model = model.await?;
-    let vad = vad.await?;
-    tokio::task::spawn_blocking(move || load(model, vad)).await?
 }
 
 #[cfg(all(test, unix))]

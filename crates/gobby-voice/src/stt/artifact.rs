@@ -45,12 +45,16 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
 ///
 /// Other platforms return [`io::ErrorKind::Unsupported`] before accessing `path`.
 pub fn hold_artifact_cache(path: &Path) -> io::Result<HeldFolder> {
-    HeldFolder::hold_private(path).map_err(|error| match error {
+    HeldFolder::hold_private(path).map_err(cache_folder_error)
+}
+
+pub(super) fn cache_folder_error(error: FilesHomeError) -> io::Error {
+    match error {
         FilesHomeError::Untrusted(_) => io::Error::new(io::ErrorKind::PermissionDenied, error),
         FilesHomeError::Io(error) => error,
         FilesHomeError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
         error => io::Error::other(error),
-    })
+    }
 }
 
 /// Open a regular artifact entry below a held, trusted cache directory.
@@ -207,7 +211,7 @@ fn single_header(headers: &HeaderMap, name: impl AsHeaderName) -> Option<&str> {
 }
 
 /// Immutable upstream identity of a Whisper artifact.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedArtifact {
     /// Upstream repository on the approved model host.
     pub repository: &'static str,

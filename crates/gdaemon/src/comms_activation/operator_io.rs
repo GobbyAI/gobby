@@ -30,7 +30,7 @@ use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::mutate::StatusSink;
-use gobby_voice::stt::{SttEngine, TranscribeRequest, TranscriptionTask, whisper_engine};
+use gobby_voice::stt::{SttEngine, TranscribeRequest, TranscriptionTask, WhisperSettings};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
@@ -76,17 +76,10 @@ impl NativeOperator {
         view: Arc<RuntimeView>,
         sender: NativeSend,
         operator: OperatorIoInputs,
-        home: &Path,
+        _home: &Path,
         config: &watch::Receiver<ConfigEpoch>,
     ) -> (Arc<Self>, Option<Arc<dyn Transcriber>>) {
-        let engine = operator.stt_engine.or_else(|| {
-            if !stt_enabled(&config.borrow()) {
-                return None;
-            }
-            let path = std::env::var_os("PATH")?;
-            let search = std::env::split_paths(&path).collect::<Vec<_>>();
-            whisper_engine(home, &search).ok().map(Arc::from)
-        });
+        let engine = operator.stt_engine;
         let store = Arc::new(OperatorStore {
             pool: inputs.pool.clone(),
             machine: inputs.machine_id,
@@ -409,17 +402,17 @@ impl OperatorIo for NativeOperator {
     }
 }
 
-fn stt_enabled(epoch: &ConfigEpoch) -> bool {
+fn stt_enabled(values: &Map<String, Value>) -> bool {
     ["voice.enabled", "voice.stt_enabled"]
         .iter()
-        .all(|key| epoch.active_values.get(*key).and_then(Value::as_bool) == Some(true))
+        .all(|key| values.get(*key).and_then(Value::as_bool) == Some(true))
 }
 
 struct LocalSpeech(Arc<dyn SttEngine>, watch::Receiver<ConfigEpoch>);
 
 impl Transcriber for LocalSpeech {
     fn available(&self) -> bool {
-        stt_enabled(&self.1.borrow()) && self.0.is_available()
+        stt_enabled(&self.1.borrow().active_values) && self.0.is_available()
     }
 
     fn transcribe<'a>(
@@ -429,15 +422,22 @@ impl Transcriber for LocalSpeech {
         deadline: Instant,
     ) -> BoxFut<'a, Result<String, TranscribeError>> {
         Box::pin(async move {
+            let values = Arc::clone(&self.1.borrow().active_values);
+            if !stt_enabled(&values) {
+                return Err(TranscribeError);
+            }
             self.0
-                .transcribe(TranscribeRequest {
-                    audio,
-                    mime_type,
-                    deadline: deadline.into_std(),
-                    task: TranscriptionTask::Transcribe,
-                    language: None,
-                    prompt: None,
-                })
+                .transcribe_configured(
+                    TranscribeRequest {
+                        audio,
+                        mime_type,
+                        deadline: deadline.into_std(),
+                        task: TranscriptionTask::Transcribe,
+                        language: None,
+                        prompt: None,
+                    },
+                    WhisperSettings::from_values(&values),
+                )
                 .await
                 .map(|result| result.text)
                 .map_err(|_| TranscribeError)

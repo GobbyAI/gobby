@@ -124,6 +124,14 @@ pub(crate) async fn status(
         )
         .into_response();
     };
+    let mut body = body;
+    if crate::stt::WhisperSettings::enabled(values)
+        && let Some(engine) = context.extension::<Arc<dyn crate::stt::SttEngine>>()
+        && let Ok(Some(reason)) =
+            tokio::task::spawn_blocking(move || engine.cache_permissions_reason()).await
+    {
+        body["stt_reason"] = json!(reason);
+    }
     json_reply(StatusCode::OK, body)
 }
 
