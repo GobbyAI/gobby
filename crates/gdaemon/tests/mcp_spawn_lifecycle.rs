@@ -1186,6 +1186,107 @@ fn recovery_stops_a_live_process_when_its_terminal_cannot_be_finalized() -> Resu
 }
 
 #[test]
+fn recovery_cannot_finalize_when_the_run_points_to_another_terminal() -> Result<()> {
+    let health = Arc::new(Pause::default());
+    fixture(
+        FakeIo {
+            lost_hub_replies: 1,
+            health_checks: AtomicUsize::new(1),
+            health_pause: Some(Arc::clone(&health)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let answer = call(registry, PARENT, spawn_arguments()).await?;
+            let run = read_id(&answer, "run_id");
+            wait_for_phase(pool, run, "uncertain").await?;
+            let old: Uuid = pool.get().await?.query_one(
+                "UPDATE terminals SET state = 'live', host_epoch = 'fixture-epoch',
+                        locator = jsonb_build_object('host_terminal_id', id),
+                        locator_key = 'native:fixture-epoch:' || id::text
+                 WHERE agent_run_id = $1 RETURNING id",
+                &[&run],
+            ).await?.get(0);
+            let replacement = Uuid::new_v4();
+            let mut control = spawn_arguments();
+            control["machine"] = json!(NODE);
+            let (answer, moved) = tokio::join!(call(registry, PARENT, control), async {
+                let moved = async {
+                    notified(&health.entered).await?;
+                    let client = pool.get().await?;
+                    client.execute(
+                        "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id)
+                         SELECT $1, backend, ownership, 'pending', 'replacement-fixture', machine_id, project_id
+                         FROM terminals WHERE id = $2",
+                        &[&replacement, &old],
+                    ).await?;
+                    client.execute(
+                        "UPDATE agent_runs SET terminal_id = $2 WHERE id = $1",
+                        &[&run, &replacement],
+                    ).await?;
+                    Ok::<_, anyhow::Error>(())
+                }.await;
+                health.release.notify_one();
+                moved
+            });
+            moved?;
+            assert_eq!(answer?["status"], "pending");
+            let status = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let row = pool.get().await?.query_one(
+                        "SELECT status, resume_metadata_json ? 'native_spawn_last_probe'
+                         FROM agent_runs WHERE id = $1",
+                        &[&run],
+                    ).await?;
+                    let status: String = row.get(0);
+                    if status != "pending" || row.get::<_, bool>(1) {
+                        break Ok::<_, anyhow::Error>(status);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await??;
+            assert_eq!(status, "pending");
+            assert_eq!(receipt_count(pool, run).await?, 0);
+            assert!(io.stopped_terminal.lock().unwrap().is_none());
+            assert!(io.compensated_run.lock().unwrap().is_none());
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_stalled_recovery_probe_does_not_hold_an_unrelated_spawn_response() -> Result<()> {
+    let health = Arc::new(Pause::default());
+    fixture(
+        FakeIo {
+            lost_hub_replies: 1,
+            health_checks: AtomicUsize::new(1),
+            health_pause: Some(Arc::clone(&health)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, _| {
+            let answer = call(registry, PARENT, spawn_arguments()).await?;
+            wait_for_phase(pool, read_id(&answer, "run_id"), "uncertain").await?;
+            let mut control = spawn_arguments();
+            control["machine"] = json!(NODE);
+            let (returned, observed) = tokio::sync::oneshot::channel();
+            let (answer, before_release) = tokio::join!(async {
+                let answer = call(registry, PARENT, control).await;
+                let _ = returned.send(());
+                answer
+            }, async {
+                notified(&health.entered).await?;
+                let result = tokio::time::timeout(Duration::from_secs(2), observed).await;
+                health.release.notify_one();
+                Ok::<_, anyhow::Error>(result)
+            });
+            assert_eq!(answer?["status"], "pending");
+            before_release?.context("unrelated spawn waited for the recovery probe")??;
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn recovered_live_spawn_does_not_transfer_an_unrequested_claim() -> Result<()> {
     recovered_live_spawn_claim(false, false)
 }
