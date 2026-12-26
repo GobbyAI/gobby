@@ -26,7 +26,7 @@ use crate::{
         routes::RouteTable,
         worker_admission::AdmissionWriter,
     },
-    startup::progress,
+    startup::progress::StartupProgress,
     state::RuntimeState,
 };
 
@@ -50,6 +50,7 @@ impl KeyResolver for FixtureKey {
 struct Fixture {
     home: tempfile::TempDir,
     state: FrontDoorState,
+    startup: Arc<StartupProgress>,
     writer: AdmissionWriter,
     lease: watch::Sender<LeaseState>,
     backend: watch::Sender<BackendStatus>,
@@ -86,6 +87,7 @@ impl Fixture {
             terminal_route: Default::default(),
         }));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let startup = Arc::new(StartupProgress::new());
         state.context = Arc::new(FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: Some(backend_rx),
@@ -96,12 +98,13 @@ impl Fixture {
             home: home.path().to_path_buf(),
             degraded: Default::default(),
             config_publisher,
-            startup: Some(progress::shared().clone()),
+            startup: Some(startup.clone()),
             extensions: Default::default(),
         }));
         Self {
             home,
             state,
+            startup,
             writer,
             lease,
             backend,
@@ -182,9 +185,8 @@ impl Fixture {
 #[tokio::test]
 async fn native_health_port_answers_startup_with_recovery_pending_and_no_worker() {
     let fixture = Fixture::new();
-    let startup = progress::shared();
-    startup.begin_spawn();
-    startup.mark_recovery_pending();
+    fixture.startup.begin_spawn();
+    fixture.startup.mark_recovery_pending();
     let door = fixture.door(Some(RouteBackend::Native));
 
     let body = fixture.health(&door, false, StatusCode::OK).await;
@@ -199,10 +201,11 @@ async fn native_health_port_answers_startup_with_recovery_pending_and_no_worker(
 async fn native_health_port_matches_ready_and_degraded_python_fields_for_each_caller() {
     let fixture = Fixture::new();
     fixture.writer.bound(1);
-    let startup = progress::shared();
-    startup.mark_recovery_ready();
+    fixture.startup.mark_recovery_ready();
     let install_dir = fixture.home.path().join("installed/gobby");
-    startup.set_install_dir(install_dir.to_str().expect("fixture path"));
+    fixture
+        .startup
+        .set_install_dir(install_dir.to_str().expect("fixture path"));
     let door = fixture.door(Some(RouteBackend::Native));
     let mut expected = json!({
         "status": "ok",
