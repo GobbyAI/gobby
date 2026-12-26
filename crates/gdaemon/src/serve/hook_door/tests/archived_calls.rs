@@ -61,7 +61,11 @@ fn a_replayed_result_ends_its_call() -> Result<()> {
             let mut passes = 0;
             while !seat.pass_runs(FILE).await? {
                 passes += 1;
-                assert!(seat.queued(FILE), "a hook that did not run stays queued");
+                // The pass can still end just after the wait for it.
+                assert!(
+                    seat.queued(FILE) || seat.ran(FILE).await?,
+                    "a hook that did not run stays queued"
+                );
                 assert!(passes < 3, "no pass ran the hook");
             }
             let after = seat.variables(SESSION).await?;
