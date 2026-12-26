@@ -17,6 +17,8 @@
 //!   input, an absent placeholder, or invalid reply JSON fails the step (exit 125).
 //!   `expect-stdin-json <JSON>` reads one newline-terminated line and compares its parsed JSON
 //!   value with the given value. Invalid input, an early EOF, or a mismatch fails the step.
+//!   `exit-after-stdin-byte` waits for an input byte and exits immediately. No input is recorded;
+//!   EOF before any byte fails the step. Use with writes larger than a pipe buffer.
 //!   `read-stdin` reads and records the remaining standard input to its end.
 //!   `write <name> <text>` writes the rest of the line to
 //!   `<name>` in the working directory; `size <i>` writes the byte size of the file named by
@@ -176,6 +178,10 @@ impl Launch {
                     if actual != expected {
                         return None;
                     }
+                }
+                "exit-after-stdin-byte" => {
+                    io::stdin().lock().read_exact(&mut [0]).ok()?;
+                    return Some(0);
                 }
                 "read-stdin" => {
                     let mut input = Vec::new();
