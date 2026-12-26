@@ -653,6 +653,59 @@ async fn registry_tool_adapters_replay_recorded_mcp_results() -> Result<()> {
             .entries()
             .all(|(_, backend)| backend == Backend::Proxy)
     );
+    let managed_callers = [
+        ToolCaller::Session {
+            session_id: Uuid::from_u128(421).to_string(),
+            user_id: None,
+            project_id: PROJECT.to_string(),
+        },
+        ToolCaller::Agent {
+            session_id: Uuid::from_u128(421).to_string(),
+            user_id: None,
+            project_id: PROJECT.to_string(),
+            agent_run_id: Some(Uuid::from_u128(429).to_string()),
+        },
+    ];
+    for raw in [
+        include_str!("../../../tests/contracts/v3/mux_mcp_add_mcp_server.json"),
+        include_str!("../../../tests/contracts/v3/mux_mcp_import_mcp_server.json"),
+        include_str!("../../../tests/contracts/v3/mux_mcp_remove_mcp_server.json"),
+    ] {
+        let fixture = read_fixture(raw)?;
+        let invocation = &fixture["invocation"];
+        let tool = invocation["tool"].as_str().context("fixture tool")?;
+        for caller in &managed_callers {
+            let managed = ToolContext {
+                caller: Some(caller.clone()),
+                project_id: Some(PROJECT.to_string()),
+                ..ToolContext::default()
+            };
+            let error = registry
+                .call("gobby", tool, managed, invocation["arguments"].clone())
+                .await
+                .expect_err("managed callers cannot mutate the MCP registry");
+            assert!(
+                error
+                    .to_string()
+                    .contains("MCP server management requires operator authority"),
+                "{tool} must use the same authority refusal as the HTTP route"
+            );
+        }
+    }
+    assert!(
+        resolve(&world.pool, PROJECT, "mux-stdio-added")
+            .await?
+            .is_none()
+    );
+    assert!(
+        resolve(&world.pool, PROJECT, "mux-stdio-source")
+            .await?
+            .is_none()
+    );
+    let retained = world.global("mux-stdio").await?.context("retained row")?;
+    assert_eq!(retained.id, SEED_ID);
+    assert!(world.events.lock().unwrap().is_empty());
+
     let operator = ToolContext {
         caller: Some(ToolCaller::ApiKey {
             user_id: Uuid::from_u128(428).to_string(),
