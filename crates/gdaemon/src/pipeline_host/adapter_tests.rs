@@ -3,11 +3,11 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::ws::Message;
 use gobby_core::webhook_transport::{Resolution, Resolver, WebhookResponse};
 use gobby_pipelines::executions::{ExecutionStatus, PipelineExecution};
 use gobby_pipelines::executor::PipelineEvents;
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 use super::events::PipelineEventHost;
