@@ -56,7 +56,19 @@ fn a_replayed_result_ends_its_call() -> Result<()> {
             fs::write(Path::new(&seat.root).join(CHANGED), "changed")?;
             seat.queue(FILE, &hook(seat))?;
             seat.drain().await?;
-            assert!(seat.ran(FILE).await?, "the hook ran");
+            // The restart barrier can return before its pass has run the hook.
+            let ran = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !seat.ran(FILE).await? {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                anyhow::Ok(())
+            })
+            .await;
+            assert!(
+                matches!(ran, Ok(Ok(()))),
+                "the hook ran: {ran:?}, still queued: {}",
+                seat.queued(FILE)
+            );
             let after = seat.variables(SESSION).await?;
             assert!(
                 !open(&after["task_tool_bindings"][binding(CALL)]),
@@ -327,20 +339,7 @@ fn a_close_whose_lease_is_superseded_keeps_the_hook_queued() -> Result<()> {
                 drained.set(true);
             },
             async {
-                let mut waited = false;
-                while !drained.get() && !waited {
-                    waited = held
-                        .query_one(
-                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
-                               AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                            &[],
-                        )
-                        .await?
-                        .try_get(0)?;
-                    if !waited {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                }
+                let waited = blocks_another(&held, &drained).await?;
                 held.batch_execute(&format!(
                     "UPDATE deployment_runtime SET fencing_epoch = 2
                      WHERE deployment_token = '{DEPLOYMENT}'; COMMIT"
@@ -361,6 +360,130 @@ fn a_close_whose_lease_is_superseded_keeps_the_hook_queued() -> Result<()> {
         );
         Ok(())
     })
+}
+
+/// The last write of a close has its own fence. Only the task binding is left of the call, so no
+/// earlier write can refuse. The successor takes the gate between the edit release and the last
+/// write, which then waits at the gate and is refused: the call stays open and the hook queued.
+#[test]
+fn the_last_write_of_a_close_is_refused_once_the_lease_is_superseded() -> Result<()> {
+    with_inbox(async |seat| {
+        let mut variables = background_call(&seat.root);
+        variables
+            .as_object_mut()
+            .context("the stored variables")?
+            .retain(|key, _| key == "task_tool_bindings");
+        seat.store(SESSION, &variables).await?;
+        seat.new_turn(SESSION).await?;
+        seat.queue(FILE, &own_result(seat))?;
+        // The release locks the session's row even when the call holds no edit.
+        let held = seat.pool.get().await?;
+        held.batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM sessions WHERE id = '{SESSION}' FOR NO KEY UPDATE"
+        ))
+        .await?;
+        // The pool lends two connections, one to the test and one to the close.
+        let mut config: tokio_postgres::Config = database_url_for_tests()?.parse()?;
+        let name: String = held
+            .query_one("SELECT current_database()", &[])
+            .await?
+            .try_get(0)?;
+        let (successor, connection) = config.dbname(&name).connect(NoTls).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let gate = WriteFence::new(DEPLOYMENT, 1).key();
+        let drained = std::cell::Cell::new(false);
+        let (_, superseded) = tokio::join!(
+            async {
+                // The pass itself may refuse as well.
+                let _ = seat.drain().await;
+                drained.set(true);
+            },
+            async {
+                let released = blocks_another(&held, &drained).await?;
+                // The gate waits for the release, which waits for the row.
+                let (taken, let_go) = tokio::join!(
+                    successor
+                        .batch_execute(&format!("BEGIN; SELECT pg_advisory_xact_lock({gate})")),
+                    async {
+                        let queued = blocks_successor(&held, &drained, gate).await?;
+                        held.batch_execute("COMMIT").await?;
+                        anyhow::Ok(queued)
+                    }
+                );
+                taken?;
+                let queued = let_go?;
+                let last = blocks_another(&successor, &drained).await?;
+                successor
+                    .batch_execute(&format!(
+                        "UPDATE deployment_runtime SET fencing_epoch = 2
+                         WHERE deployment_token = '{DEPLOYMENT}'; COMMIT"
+                    ))
+                    .await?;
+                anyhow::Ok((released, queued, last))
+            }
+        );
+        let waited = superseded?;
+        drop(held);
+        assert!(seat.queued(FILE), "the hook waits for the successor");
+        assert_eq!(seat.archived()?, 0);
+        let after = seat.variables(SESSION).await?;
+        assert!(open(&after["task_tool_bindings"][binding(CALL)]), "{after}");
+        assert_eq!(
+            waited,
+            (true, true, true),
+            "the release waited, the successor queued behind it, the last write waited at the gate"
+        );
+        Ok(())
+    })
+}
+
+/// Waits until `client` keeps another connection waiting. False once the pass ended without one.
+async fn blocks_another(
+    client: &tokio_postgres::Client,
+    drained: &std::cell::Cell<bool>,
+) -> Result<bool> {
+    while !drained.get() {
+        let waited = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        if waited {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(false)
+}
+
+/// Waits until a successor queues for the exclusive `gate`. False once the pass ended first.
+async fn blocks_successor(
+    client: &tokio_postgres::Client,
+    drained: &std::cell::Cell<bool>,
+    gate: i64,
+) -> Result<bool> {
+    while !drained.get() {
+        let queued = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                   AND locktype = 'advisory' AND mode = 'ExclusiveLock'
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND ((classid::bigint << 32) | objid::bigint) = $1)",
+                &[&gate],
+            )
+            .await?
+            .try_get(0)?;
+        if queued {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(false)
 }
 
 /// RED: a close that fails keeps its hook queued and logs each failed try from the first on. The
