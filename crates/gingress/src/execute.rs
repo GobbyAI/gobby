@@ -58,9 +58,11 @@ use crate::adapters::capabilities::is_tool_decision;
 use crate::envelope::{Envelope, EnvelopeError};
 use crate::hook_responses as answer;
 
+mod claim;
 mod live_answer;
 mod replay;
 
+use claim::{Taken, claim_detached};
 use live_answer::processed;
 pub use replay::{REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
 
