@@ -11,6 +11,7 @@ from typing import cast
 import pytest
 from click.testing import CliRunner
 
+import gobby.agents.build_sweep as sweep
 import gobby.cli.build_sweep as build_sweep_cli
 from gobby.agents.build_root import configure_build_root
 from gobby.agents.cargo_target import checkout_component
@@ -75,6 +76,9 @@ def runtime(monkeypatch: pytest.MonkeyPatch, configured_root: Path) -> _FakeRunt
     fake = _FakeRuntime(str(configured_root))
     monkeypatch.setattr(build_sweep_cli, "get_cli_runtime", lambda ctx=None: fake)
     monkeypatch.setattr(build_sweep_cli, "_registered_checkouts", lambda database: [])
+    monkeypatch.setattr(
+        build_sweep_cli, "_workspace_inputs", lambda ctx, database: None, raising=False
+    )
     return fake
 
 
@@ -98,6 +102,75 @@ def test_dry_run_reports_and_removes_nothing(
     assert result.exit_code == 0, result.output
     assert "would-remove" in result.output
     assert stale_in_configured_root.is_dir()
+
+
+def _cargo_workspace_target(path: Path, *, stale: bool = False) -> Path:
+    deps = path / "debug" / "deps"
+    deps.mkdir(parents=True)
+    tag = path / "CACHEDIR.TAG"
+    tag.write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    artifact = deps / "example-0123456789abcdef.d"
+    artifact.write_text("build data\n")
+    if stale:
+        mtime = time.time() - THREE_DAYS
+        for entry in (artifact, tag, deps, deps.parent, path):
+            os.utime(entry, (mtime, mtime))
+    return path
+
+
+def test_dry_run_reports_workspace_target_metadata(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "custom-build")
+    monkeypatch.setattr(build_sweep_cli, "_workspace_inputs", lambda ctx, db: (project, {7: True}))
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False, raising=False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--json"])
+
+    assert result.exit_code == 0, result.output
+    report = next((row for row in json.loads(result.output) if row["path"] == str(target)), None)
+    assert report is not None
+    assert report["action"] == "would-remove"
+    assert report["session"] == 7
+    assert report["size_bytes"] > 0
+    assert 0 <= report["age_seconds"] < 60
+    assert target.is_dir()
+
+
+def test_apply_removes_only_inactive_cargo_output_in_the_selected_project(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "workspaces"
+    project = root / "project"
+    ended_dir = project / "seat" / "session-7"
+    live_dir = project / "seat" / "session-8"
+    ended = _cargo_workspace_target(ended_dir / "target")
+    stale = _cargo_workspace_target(live_dir / "stale", stale=True)
+    fresh = _cargo_workspace_target(live_dir / "fresh")
+    busy = _cargo_workspace_target(ended_dir / "in-use")
+    mixed = _cargo_workspace_target(ended_dir / "mixed")
+    notes = mixed / "debug" / "deps" / "notes.txt"
+    notes.write_text("keep this")
+    other = _cargo_workspace_target(root / "other" / "seat" / "session-7" / "target")
+    link = ended_dir / "linked-target"
+    link.symlink_to(other, target_is_directory=True)
+    nested_link = _cargo_workspace_target(ended_dir / "nested-link")
+    (nested_link / "debug" / "deps" / "libexample-0123456789abcdef.rlib").symlink_to(notes)
+    unknown = _cargo_workspace_target(project / "seat" / "session-9" / "target", stale=True)
+    monkeypatch.setattr(
+        build_sweep_cli, "_workspace_inputs", lambda ctx, db: (project, {7: True, 8: False})
+    )
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: path == busy, raising=False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert not ended.exists()
+    assert not stale.exists()
+    assert all(path.is_dir() for path in (fresh, busy, mixed, other, nested_link, unknown))
+    assert link.is_symlink()
+    assert notes.read_text() == "keep this"
 
 
 def test_an_invalid_build_root_fails_with_a_message_not_a_traceback(
