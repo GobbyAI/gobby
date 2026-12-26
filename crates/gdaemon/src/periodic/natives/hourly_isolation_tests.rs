@@ -33,6 +33,9 @@ use crate::periodic::{
     AdmissionDeps, GroupOrigin, Registry, StepOutcome, registry::SegmentSpec, start, steps,
 };
 
+#[cfg(unix)]
+mod checkout_admission;
+
 const GROUP: &str = "expired-isolation-cleanup";
 const EXPIRED_WORKTREES: &str = "expired-worktrees";
 const EXPIRED_CLONES: &str = "expired-clones";

@@ -24,6 +24,9 @@ use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
 
+#[cfg(unix)]
+#[path = "mcp_spawn_checkout_admission.rs"]
+mod checkout_admission;
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
 
