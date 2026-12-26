@@ -887,6 +887,163 @@ async fn grok_prompt_file_survives_an_uncertain_commit_until_reconciliation() ->
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn startup_removes_an_orphan_prompt_and_preserves_a_live_grok_prompt() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    const ORPHAN_RUN: &str = "2b1c6a79-781c-4e2e-8edf-101925f27112";
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.launch().await?;
+    let live_root = fixture.tree.path("run_root");
+    let live_prompt = live_root.join("assets/prompt.md");
+    let orphan_dir = live_root.with_file_name(ORPHAN_RUN).join("assets");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&orphan_dir)?;
+    let orphan = orphan_dir.join("prompt.md");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&orphan)?;
+    std::io::Write::write_all(&mut file, fixture.payload.prompt.as_bytes())?;
+    drop(file);
+
+    let state = persisted_state(&fixture.agents.home)?;
+    assert!(!state.runs.contains_key(ORPHAN_RUN));
+    assert_eq!(
+        state.runs[&fixture.payload.run_id].phase,
+        RunPhase::Launched
+    );
+    assert!(orphan.try_exists()?);
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    reconcile(&reopened).await?;
+
+    assert!(
+        fs::read(&live_prompt)? == fixture.payload.prompt.as_bytes(),
+        "startup must keep the live child's prompt"
+    );
+    assert!(
+        !orphan.try_exists()?,
+        "startup must remove the prompt left before its run was persisted"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_preserves_the_prompt_of_an_uncertain_grok_run_with_a_live_child() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.host.lose_next_commit_reply();
+    assert!(fixture.launch().await.is_err(), "the commit reply was lost");
+    let state = persisted_state(&fixture.agents.home)?;
+    assert!(state.runs.contains_key(&fixture.payload.run_id));
+    let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    reconcile(&reopened).await?;
+
+    assert!(
+        fs::read(&prompt)? == fixture.payload.prompt.as_bytes(),
+        "startup must keep the prompt while the child may still read it"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_refuses_spawn_if_the_sandbox_prompt_disappears() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(true, "grok-agent").await?;
+    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    let (entered, release) = fixture.policy.as_ref().context("preflight barrier")?;
+    let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    let remove_during_preflight = async {
+        let removal = tokio::time::timeout(Duration::from_secs(45), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(10));
+            while !entered.try_exists()? {
+                poll.tick().await;
+            }
+            fs::remove_file(&prompt)
+        })
+        .await;
+        fs::write(release, [])?;
+        removal.context("waiting for sandbox preflight")??;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (launched, removed) = tokio::join!(fixture.launch(), remove_during_preflight);
+    removed?;
+    let error = launched.expect_err("Grok must refuse to start without its prompt file");
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("grok_prompt_file_unavailable"));
+    assert!(!contains_private_prompt(&diagnostic));
+    assert!(
+        !fixture
+            .host
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "spawn"),
+        "terminal spawn must not receive an unreadable prompt path"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_exit_cleanup_preserves_a_prompt_symlink_target_outside_the_run() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.launch().await?;
+    let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    let external = fixture.tree.path("workspace").join("outside-prompt.md");
+    fs::write(&external, b"unrelated fixture data")?;
+    fs::remove_file(&prompt)?;
+    std::os::unix::fs::symlink(&external, &prompt)?;
+
+    record_grok_terminal_exit(&fixture).await?;
+
+    assert_eq!(fs::read(&external)?, b"unrelated fixture data");
+    let state = persisted_state(&fixture.agents.home)?;
+    assert_eq!(state.runs[&fixture.payload.run_id].phase, RunPhase::Exited);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_cleanup_failure_logs_a_fixed_reason_and_settles_the_exit() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.launch().await?;
+    let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    fs::remove_file(&prompt)?;
+    fs::create_dir(&prompt)?;
+    fs::write(prompt.join("keep"), b"directory contents")?;
+    fixture.host.clear_inventory();
+
+    let trace = fixture.tree.path("gobby_home").join("prompt-cleanup.log");
+    let log_output = fs::File::create(&trace)?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || log_output.try_clone().expect("clone fixture log writer"))
+        .finish();
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    {
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        reconcile(&reopened).await?;
+    }
+
+    let state = persisted_state(&fixture.agents.home)?;
+    assert_eq!(state.runs[&fixture.payload.run_id].phase, RunPhase::Exited);
+    assert!(prompt.join("keep").try_exists()?);
+    let diagnostic = fs::read_to_string(trace)?;
+    assert!(diagnostic.contains("grok_prompt_file_cleanup_failed"));
+    assert!(!contains_private_prompt(&diagnostic));
+    assert!(!diagnostic.contains(prompt.to_string_lossy().as_ref()));
+    Ok(())
+}
+
+#[cfg(unix)]
 enum GrokEnd {
     Exit,
     CommitRefused,
@@ -956,6 +1113,11 @@ async fn grok_private_prompt_launch(case: &str, end: GrokEnd) -> Result<(bool, O
         "spawn arguments and environment must omit prompt bytes"
     );
     assert!(path.is_absolute() && !path.starts_with(fixture.tree.path("workspace")));
+    assert_eq!(
+        path,
+        fixture.tree.path("run_root").join("assets/prompt.md"),
+        "Grok should use the existing sandbox copy"
+    );
     assert_ne!(
         path,
         fixture
