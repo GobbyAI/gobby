@@ -151,7 +151,7 @@ impl NativeStep for SweepStep {
                     Err(stale) => Err(RunReadError::Transaction(TransactionError::Stale(stale))),
                 }
             };
-            monitor_pass(pass, ops.as_deref()).await
+            monitor_pass(pass, lease.pool(), ops.as_deref()).await
         }))
     }
 }
@@ -248,6 +248,7 @@ pub(crate) async fn held_terminals<S: SpawnOwners>(
 /// The outcome counts the runs the pass ended and the remote runs the reconcile cleaned.
 pub(crate) async fn monitor_pass<C>(
     pass: impl Future<Output = Result<SweepPass, RunReadError>>,
+    pool: &Pool,
     ops: Option<&WorkerOps<C>>,
 ) -> NativeOutcome
 where

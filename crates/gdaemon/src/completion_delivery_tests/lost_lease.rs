@@ -32,7 +32,11 @@ async fn a_completion_refused_for_a_lost_lease_is_sent_once_under_the_next_lease
 
         assert_eq!(accepted, Ok(()));
         assert_eq!(sent, Vec::<String>::new(), "{loss:?}");
-        assert_eq!(rereads.calls(), Vec::new(), "{loss:?}: the run stays kept");
+        assert_eq!(
+            rereads.calls(),
+            Vec::<uuid::Uuid>::new(),
+            "{loss:?}: the run stays kept"
+        );
 
         pool.rebind_fence(WriteFence::new("workeropsfixture", 2));
         sleep(3 * RETRY).await;

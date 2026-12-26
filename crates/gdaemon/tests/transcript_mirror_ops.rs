@@ -57,7 +57,7 @@ struct Rig {
 /// A pool that never connects: the mirror only reads its lease.
 fn pool() -> Arc<Pool> {
     let settings = PoolSettings {
-        max_size: 1,
+        max_size: 2,
         application_name: "gobby-gdaemon-transcript-mirror-test".into(),
         acquire_timeout: Duration::from_secs(1),
     };
