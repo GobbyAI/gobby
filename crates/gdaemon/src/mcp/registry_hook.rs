@@ -226,6 +226,9 @@ fn production_families_with_broker(
     families.push(Box::new(super::in_process::memory::MemoryToolsFamily::new(
         &gobby_memory::MEMORY,
     )));
+    families.push(Box::new(crate::feedback_tools::FeedbackTools::new(
+        gobby_obs::feedback::FeedbackReviewService::new(Arc::clone(&deps.pool), Default::default()),
+    )));
     families
 }
 

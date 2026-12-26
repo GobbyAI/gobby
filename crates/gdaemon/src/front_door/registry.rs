@@ -82,6 +82,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &MEMORY,
     &OBS,
+    &gobby_obs::feedback::http::FeedbackFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &PIPELINES,
     &PROJECTS,
     &PROVIDERS,
