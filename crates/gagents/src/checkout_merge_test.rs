@@ -17,11 +17,13 @@ pub enum Effect {
 
 pub struct Gate {
     effect: Effect,
+    admitted: Option<oneshot::Sender<()>>,
     reached: oneshot::Sender<Effect>,
     release: oneshot::Receiver<()>,
 }
 
 pub struct Observer {
+    pub admitted: oneshot::Receiver<()>,
     pub reached: oneshot::Receiver<Effect>,
     pub release: oneshot::Sender<()>,
 }
@@ -31,15 +33,18 @@ tokio::task_local! {
 }
 
 pub fn arm(effect: Effect) -> (Gate, Observer) {
+    let (admitted, admission) = oneshot::channel();
     let (reached, observed) = oneshot::channel();
     let (release, released) = oneshot::channel();
     (
         Gate {
             effect,
+            admitted: Some(admitted),
             reached,
             release: released,
         },
         Observer {
+            admitted: admission,
             reached: observed,
             release,
         },
@@ -49,6 +54,23 @@ pub fn arm(effect: Effect) -> (Gate, Observer) {
 impl Gate {
     pub async fn scope<F: Future>(self, work: F) -> F::Output {
         GATE.scope(RefCell::new(Some(self)), work).await
+    }
+}
+
+/// Report completion of the operation's initial, real persisted-authority check.
+pub fn admitted() {
+    let signal = GATE
+        .try_with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .and_then(|gate| gate.admitted.take())
+        })
+        .ok()
+        .flatten();
+    if let Some(signal) = signal {
+        signal
+            .send(())
+            .expect("observe initial clone merge admission");
     }
 }
 
@@ -66,6 +88,10 @@ pub async fn before(effect: Effect) {
         .ok()
         .flatten();
     if let Some(gate) = gate {
+        assert!(
+            gate.admitted.is_none(),
+            "effect entered before initial admission"
+        );
         gate.reached
             .send(effect)
             .expect("observe clone merge boundary");
