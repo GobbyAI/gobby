@@ -238,6 +238,17 @@ pub(crate) fn prepare(
         ensure_agy_support(&context.path_env, cwd)
             .map_err(|refusal| LaunchFailure::new(ExitReason::PrepareFailed, refusal))?;
     }
+    prepare_plan(gobby_home, context, run_id, payload, cwd)
+}
+
+#[cfg(unix)]
+fn prepare_plan(
+    gobby_home: &Path,
+    context: &LaunchContext,
+    run_id: &str,
+    payload: &SpawnPayload,
+    cwd: &Path,
+) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
     if let Err(error) = seed_trust(&payload.provider, &context.home, cwd) {
         // A trust store that cannot be written only warns; the launch goes on.
         tracing::warn!(
