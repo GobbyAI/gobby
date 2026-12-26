@@ -3,15 +3,13 @@
 use std::io;
 
 use bytes::Bytes;
-use reqwest::{
-    Client, Response, StatusCode, Url,
-    header::{HeaderMap, LOCATION},
-    redirect, retry,
-};
+#[cfg(unix)]
+use reqwest::header::LOCATION;
+use reqwest::{Client, Response, StatusCode, Url, header::HeaderMap, redirect, retry};
 
-use super::artifact::{
-    ARTIFACT_BYTE_HOST, ArtifactRequest, PinnedArtifact, admit_metadata_redirect, metadata_url,
-};
+#[cfg(unix)]
+use super::artifact::{ARTIFACT_BYTE_HOST, PinnedArtifact};
+use super::artifact::{ArtifactRequest, admit_metadata_redirect, metadata_url};
 
 /// Clients for the metadata and byte legs of a pinned artifact request.
 pub struct ArtifactClients {
@@ -41,6 +39,7 @@ impl ArtifactClients {
         self.send_bytes(url).await.map(ArtifactBody)
     }
 
+    #[cfg(unix)]
     pub(crate) async fn fetch_speech(&self, pin: &PinnedArtifact) -> io::Result<ArtifactBody> {
         let url = Url::parse(&format!(
             "https://huggingface.co/{}/resolve/{}/{}",
@@ -72,6 +71,7 @@ impl ArtifactClients {
         .await
     }
 
+    #[cfg(unix)]
     async fn fetch_speech_body(
         &self,
         mut url: Url,

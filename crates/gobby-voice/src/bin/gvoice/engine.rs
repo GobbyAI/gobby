@@ -99,9 +99,17 @@ impl Engine {
                 .context(LoadStage::Model)?;
             Qwen3TTSModel::new(&config, &builder).context(LoadStage::Model)?
         };
-        let tokenizer_folder = folder
-            .private_folder(std::ffi::OsStr::new("speech_tokenizer"))
-            .context(LoadStage::Codec)?;
+        let tokenizer_folder = {
+            #[cfg(unix)]
+            {
+                folder.private_folder(std::ffi::OsStr::new("speech_tokenizer"))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(gobby_core::files_home::FilesHomeError::Unsupported)
+            }
+        }
+        .context(LoadStage::Codec)?;
         let decoder = NativeSpeechTokenizerDecoder::new(&tokenizer_folder, device)
             .context(LoadStage::Codec)?;
         if decoder.sample_rate() != SAMPLE_RATE {

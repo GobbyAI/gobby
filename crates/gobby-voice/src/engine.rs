@@ -10,6 +10,7 @@ use crate::crane::{CraneEngine, CraneSettings};
 use crate::stt::artifact::PinnedArtifact;
 
 mod local;
+#[cfg(unix)]
 mod model_cache;
 mod model_pins;
 #[cfg(all(test, unix))]
@@ -94,6 +95,7 @@ pub struct LocalSpeechPaths {
     /// Directory of model files used by the executable.
     pub model_dir: PathBuf,
     watchdog: Option<PathBuf>,
+    #[cfg(unix)]
     pins: &'static [(PinnedArtifact, u64)],
     #[cfg(all(test, unix))]
     test_download: Option<model_tests::DownloadSource>,
@@ -110,10 +112,13 @@ impl LocalSpeechPaths {
         model_dir: PathBuf,
         pins: &'static [(PinnedArtifact, u64)],
     ) -> Self {
+        #[cfg(not(unix))]
+        let _ = pins;
         Self {
             executable,
             model_dir,
             watchdog: None,
+            #[cfg(unix)]
             pins,
             #[cfg(all(test, unix))]
             test_download: None,
@@ -161,6 +166,13 @@ impl LocalSpeechPaths {
             }
         }
         executable.is_file()
+    }
+}
+
+#[cfg(not(unix))]
+impl LocalSpeechPaths {
+    async fn prepare_model(&self, _download: bool) -> std::io::Result<bool> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

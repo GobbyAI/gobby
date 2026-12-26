@@ -57,6 +57,7 @@ pub(super) fn cache_folder_error(error: FilesHomeError) -> io::Error {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn open_model_cache(path: &Path, leaf: &str, create: bool) -> io::Result<HeldFolder> {
     let Some(home) = path
         .parent()
@@ -70,6 +71,7 @@ pub(crate) fn open_model_cache(path: &Path, leaf: &str, create: bool) -> io::Res
     open_cache_child(&models, leaf, HeldFolder::private_folder, create)
 }
 
+#[cfg(unix)]
 pub(crate) fn open_cache_child(
     parent: &HeldFolder,
     name: &str,

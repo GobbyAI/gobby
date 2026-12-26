@@ -212,6 +212,7 @@ async fn resolve_artifact<S: Stream<Item = io::Result<Bytes>>>(
     resolve(&cache, artifact.filename, artifact, limits, None, fetch).await
 }
 
+#[cfg(unix)]
 pub(crate) async fn resolve_sized_artifact<S: Stream<Item = io::Result<Bytes>>>(
     cache: &HeldFolder,
     leaf: &str,
@@ -226,6 +227,7 @@ pub(crate) async fn resolve_sized_artifact<S: Stream<Item = io::Result<Bytes>>>(
     resolve(cache, leaf, artifact, limits, Some(size), fetch).await
 }
 
+#[cfg(unix)]
 pub(crate) async fn verify_sized_artifact(
     file: File,
     artifact: &PinnedArtifact,
