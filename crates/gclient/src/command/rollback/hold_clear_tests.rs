@@ -7,7 +7,7 @@ use gobby_core::installed_set::promotion::generations::{hold_status, set_hold};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use super::{run, OperatorOutput};
+use super::{run_with_hold_clear_admission, OperatorOutput};
 
 const CLEAR_GOLDEN: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -34,6 +34,9 @@ impl Fixture {
         let bin = root.path().join("bin");
         fs::create_dir(&checkout).expect("fixture checkout directory");
         fs::create_dir(&bin).expect("fixture binary directory");
+        let config = root.path().join(".gobby");
+        fs::create_dir(&config).expect("fixture account config directory");
+        fs::write(config.join("bootstrap.yaml"), b"").expect("fixture operator bootstrap");
         git(&checkout, &["init", "--quiet"]);
         Self {
             root,
@@ -80,7 +83,7 @@ impl Fixture {
     }
 
     fn clear(&self, checkout: &Path) -> OperatorOutput {
-        run(
+        run_with_hold_clear_admission(
             &[
                 "hold".to_owned(),
                 "clear".to_owned(),
@@ -90,6 +93,7 @@ impl Fixture {
             &self.bin,
             Some(SESSION),
             SystemTime::now(),
+            || gobby_core::activation::refusal_for_test("hold clear", self.root.path()),
         )
     }
 }
