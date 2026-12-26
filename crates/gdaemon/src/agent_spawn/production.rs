@@ -1,3 +1,6 @@
+use std::fs::OpenOptions;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +14,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::process_identity::group::System;
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
+use gobby_core::{break_glass, capability_signing_key::capability_signing_key_path};
 use gobby_runtime::managed::ManagedCredentials;
 use gobby_runtime::managed_credentials_for_home;
 use gobby_runtime::spawn_grant::{SpawnGrantRequest, issue_spawn_grant};
@@ -26,6 +30,7 @@ use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
 use crate::node_commands::SpawnPayload;
 use crate::nodes::agents::launch::{LaunchContext, prepare};
+use crate::nodes::agents::sandbox::operator_bootstrap_path;
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
@@ -131,7 +136,7 @@ impl Binding {
                 machine,
                 home,
             ),
-            credential_roots: credential_authority_roots(home, &self.bootstrap_path),
+            bootstrap_path: self.bootstrap_path.clone(),
             fence,
         };
         if let Ok(host) = SpawnHost::new(
@@ -167,12 +172,51 @@ struct HostIo {
     launch: LaunchContext,
     terminals: Arc<RunTerminals>,
     credentials: ManagedCredentials,
-    credential_roots: Vec<String>,
+    bootstrap_path: PathBuf,
     fence: WriteFence,
 }
 
-fn credential_authority_roots(_home: &Path, _bound_bootstrap: &Path) -> Vec<String> {
-    Vec::new()
+fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result<Vec<String>> {
+    let bound = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(bound_bootstrap)?;
+    if !bound.metadata()?.is_file() {
+        return Err(io::Error::other("the bound bootstrap is not a file"));
+    }
+    let bound_dir = bound_bootstrap
+        .parent()
+        .ok_or_else(|| io::Error::other("the bound bootstrap has no directory"))?;
+    let mut roots = vec![
+        home.join("bootstrap.yaml"),
+        home.join(".secret_kek"),
+        home.join("grants"),
+        home.join("tools").join("srt"),
+        home.join("session-credentials"),
+        bound_bootstrap.to_owned(),
+    ];
+    for dir in [home, bound_dir] {
+        roots.extend([
+            break_glass::path(dir),
+            break_glass::staging_path(dir),
+            capability_signing_key_path(dir),
+            dir.join(".capability_signing_key-staging"),
+        ]);
+    }
+    if let Some(operator) = operator_bootstrap_path()? {
+        if let Some(dir) = operator.parent() {
+            roots.extend([break_glass::path(dir), break_glass::staging_path(dir)]);
+        }
+        roots.push(operator);
+    }
+    roots
+        .into_iter()
+        .map(|root| {
+            root.into_os_string()
+                .into_string()
+                .map_err(|_| io::Error::other("a credential authority path is not UTF-8"))
+        })
+        .collect()
 }
 
 async fn compensate_spawn(
@@ -270,8 +314,15 @@ impl SpawnIo for HostIo {
         ))
     }
 
-    fn credential_authority_roots(&self) -> &[String] {
-        &self.credential_roots
+    fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
+        Box::pin(async move {
+            let home = self.home.clone();
+            let bound = self.bootstrap_path.clone();
+            tokio::task::spawn_blocking(move || credential_authority_roots(&home, &bound))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        })
     }
 
     fn build_root<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<String>> {

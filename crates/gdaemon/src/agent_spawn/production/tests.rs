@@ -47,7 +47,7 @@ fn the_native_host_derives_deny_roots_from_its_external_bound_bootstrap() -> Res
     let mut extensions = Extensions::new();
     Binding::install(&mut extensions, &bound);
     let binding = extensions.get::<Binding>().unwrap();
-    let roots = credential_authority_roots(home.path(), &binding.bootstrap_path);
+    let roots = credential_authority_roots(home.path(), &binding.bootstrap_path)?;
     for entry in std::iter::once(bound).chain(
         [
             "capability_signing_key",
@@ -63,6 +63,14 @@ fn the_native_host_derives_deny_roots_from_its_external_bound_bootstrap() -> Res
             entry.file_name().unwrap().to_string_lossy()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn an_unavailable_bound_bootstrap_refuses_to_emit_partial_authority_roots() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    assert!(credential_authority_roots(home.path(), &home.path().join("missing.yaml")).is_err());
+    assert!(credential_authority_roots(home.path(), home.path()).is_err());
     Ok(())
 }
 

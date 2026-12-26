@@ -75,6 +75,10 @@ impl SpawnIo for FakeIo {
         machine.to_string() == NODE && !self.node_offline
     }
 
+    fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
+        Box::pin(async { Some(self.bound_credential_roots.clone()) })
+    }
+
     fn launch<'a>(
         &'a self,
         launch: AdmittedLaunch<'a>,

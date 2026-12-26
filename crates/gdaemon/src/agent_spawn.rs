@@ -73,8 +73,8 @@ pub trait SpawnIo: Send + Sync {
         Box::pin(async {})
     }
 
-    fn credential_authority_roots(&self) -> &[String] {
-        &[]
+    fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
+        Box::pin(async { Some(Vec::new()) })
     }
 }
 
@@ -212,6 +212,12 @@ impl SpawnHost {
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
         }
+        let Some(credential_roots) = self.io.credential_authority_roots().await else {
+            return Ok(routed_refusal(
+                "sandbox_required",
+                "The bound daemon bootstrap is unavailable for sandbox policy",
+            ));
+        };
         let grant = match self.write_grant(&selection, &args).await? {
             Ok(grant) => grant,
             Err(error) => return Ok(refusal(error)),
@@ -355,7 +361,7 @@ impl SpawnHost {
             })
         };
         let mut payload = dispatch::payload(&attempt, &selection, &args, grant.as_ref());
-        payload.credential_authority_roots = self.io.credential_authority_roots().to_vec();
+        payload.credential_authority_roots = credential_roots;
         let run = id.run_id;
         let terminal = id.terminal_id;
         let (response, receipt) = tokio::sync::oneshot::channel();
