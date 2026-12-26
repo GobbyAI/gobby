@@ -1006,7 +1006,10 @@ async fn missing_cleanup_retries_failed_finalization_after_git_removal() -> Resu
         admin.batch_execute(
             "CREATE TABLE isolation_delete_block (id uuid REFERENCES worktrees(id))",
         )?;
-        admin.execute("INSERT INTO isolation_delete_block (id) VALUES ($1)", &[&id])?;
+        admin.execute(
+            "INSERT INTO isolation_delete_block (id) VALUES ($1)",
+            &[&id],
+        )?;
         Ok(admin)
     })
     .await??;
