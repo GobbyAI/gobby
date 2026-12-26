@@ -280,6 +280,20 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
+    /// Not built yet: the stub its tests are written against refuses every name.
+    pub fn exposed<F, Fut>(
+        name: String,
+        _description: String,
+        _input_schema: Value,
+        _handler: F,
+    ) -> Result<Self, RegistryError>
+    where
+        F: Fn(ToolContext, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
+    {
+        Err(RegistryError::InvalidName { name })
+    }
+
     /// Register a JSON handler with its existing input schema, preserving the published schema.
     pub fn from_input_schema<F, Fut>(
         name: &'static str,
