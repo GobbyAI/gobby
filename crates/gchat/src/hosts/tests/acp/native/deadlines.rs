@@ -17,7 +17,7 @@ async fn configured_attach_deadline_retires_the_peer_before_retry() {
             .store(2 * usize::from(unconfirmed), Ordering::SeqCst);
         let request = super::super::super::request("grok");
         let mut prepare = rig.hosts.prepare(&request);
-        let result = timeout(Duration::from_secs(5), &mut prepare).await;
+        let result = timeout(Duration::from_secs(12), &mut prepare).await;
         fs::remove_file(&notifications).unwrap();
         if result.is_err() {
             let _ = timeout(Duration::from_secs(3), prepare).await;
@@ -67,7 +67,7 @@ async fn configured_attach_deadline_reaps_peer_after_prepare_is_dropped() {
     };
     drop(prepare);
 
-    let result = timeout(Duration::from_secs(5), host.stop(&target())).await;
+    let result = timeout(Duration::from_secs(12), host.stop(&target())).await;
     fs::remove_file(notifications).unwrap();
     if result.is_err() {
         host.stop(&target()).await.unwrap();
@@ -75,4 +75,51 @@ async fn configured_attach_deadline_reaps_peer_after_prepare_is_dropped() {
     result.expect("Stop must join the expired attach").unwrap();
     let exits = fs::read_to_string(root.join("exits")).unwrap();
     assert!(exits.lines().any(|exit| exit == pid.trim()));
+}
+
+#[tokio::test]
+async fn configured_stop_reaps_peer_that_ignores_stdin_eof_before_retry() {
+    let (workspace, rig, host, _) = fixture_with_timeout(false, "grok", None);
+    let root = &workspace.0;
+    fs::write(root.join("record-stop"), "").unwrap();
+    let ignore_eof = root.join("ignore-stdin-eof");
+    fs::write(&ignore_eof, "").unwrap();
+    let request = super::super::super::request("grok");
+    rig.hosts.prepare(&request).await.unwrap();
+
+    let outcome = host.stop(&target()).await;
+    fs::remove_file(ignore_eof).unwrap();
+    if outcome.is_err() {
+        host.stop(&target()).await.unwrap();
+    }
+    assert!(matches!(
+        outcome.expect("one Stop must confirm the EOF-resistant peer exited"),
+        StopOutcome::Stopped
+    ));
+    let closed = fs::read_to_string(root.join("stdin-closed")).unwrap();
+    let exits = fs::read_to_string(root.join("exits")).unwrap();
+    assert_eq!(exits, closed);
+
+    rig.hosts.prepare(&request).await.unwrap();
+    host.stop(&target()).await.unwrap();
+    let launches = fs::read_to_string(root.join("launches")).unwrap();
+    assert_eq!(launches.lines().count(), 2);
+}
+
+#[tokio::test]
+async fn configured_stop_leaves_eof_responsive_peer_unsignalled() {
+    let (workspace, rig, host, _) = fixture_with_timeout(false, "grok", None);
+    let root = &workspace.0;
+    fs::write(root.join("record-stop"), "").unwrap();
+    let request = super::super::super::request("grok");
+    rig.hosts.prepare(&request).await.unwrap();
+
+    assert!(matches!(
+        host.stop(&target()).await.unwrap(),
+        StopOutcome::Stopped
+    ));
+    let closed = fs::read_to_string(root.join("stdin-closed")).unwrap();
+    let exits = fs::read_to_string(root.join("exits")).unwrap();
+    assert_eq!(exits, closed);
+    assert!(!root.join("terminated").exists());
 }

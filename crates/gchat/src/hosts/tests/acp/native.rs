@@ -27,6 +27,9 @@ const PEER: &str = r#"
 set -eu
 printf '%s %s\n' "$$" "$*" >> launches
 trap 'printf "%s\n" "$$" >> exits' EXIT
+if [ -f record-stop ]; then
+    trap 'printf "%s\n" "$$" >> terminated; exit 0' TERM
+fi
 request_id() {
     printf '%s\n' "$1" | sed -n 's/.*"id":[[:space:]]*\([0-9][0-9]*\).*/\1/p'
 }
@@ -109,6 +112,8 @@ while IFS= read -r frame; do
             ;;
     esac
 done
+if [ -f record-stop ]; then printf '%s\n' "$$" >> stdin-closed; fi
+while [ -f ignore-stdin-eof ]; do sleep 0.1; done
 "#;
 
 #[derive(Default)]
