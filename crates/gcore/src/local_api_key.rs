@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::api_key_format;
 use crate::bootstrap::{parse_files_home_view, parse_hub_database_bootstrap};
-use crate::durable_file::{durable_replace, exclusive_file_lock};
+use crate::durable_file::{FileLock, durable_replace, exclusive_file_lock};
 use crate::hub_identity::{IdentityError, require_sole_user};
 
 /// The label Python gives the local daemon's key (`LOCAL_DAEMON_KEY_LABEL`).
@@ -217,6 +217,19 @@ fn is_live_for_machine(
         &[&key_id, &api_key_format::hash(key), &machine],
     )?;
     Ok(row.is_some())
+}
+
+/// Publishes `data` when the file still holds the credentials of `expected`, and refuses a
+/// missing file. Reading, comparing and replacing happen under `lock`, which the caller must
+/// have taken on this same `path` with [`exclusive_file_lock`]. A refusal leaves the file as it
+/// is, and no error quotes a value of it.
+pub fn publish_bootstrap_expecting(
+    _lock: &FileLock,
+    _path: &Path,
+    _data: &Mapping,
+    _expected: &Mapping,
+) -> Result<(), AdoptionError> {
+    Err(AdoptionError::Refused("not written yet".to_owned()))
 }
 
 /// Validates `data` and durably replaces `path` with it, as Python's
