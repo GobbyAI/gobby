@@ -120,7 +120,7 @@ impl Fixture {
             database.url(),
             PoolSettings {
                 max_size: 6,
-                application_name: "gobby-hourly-isolation-test".into(),
+                application_name: "gobby-gdaemon-hourly-isolation-test".into(),
                 acquire_timeout: Duration::from_secs(10),
             },
         )?);
