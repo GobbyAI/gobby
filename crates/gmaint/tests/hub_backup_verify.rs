@@ -12,6 +12,7 @@ use std::time::Duration;
 use flate2::{Compression, write::GzEncoder};
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use gobby_maintenance::hub_backup::integrity::file_digest;
+use gobby_maintenance::hub_backup::inventory::qdrant_points_digest;
 use gobby_maintenance::hub_backup::manifest::{
     ArtifactRecord, HubBackupManifest, MANIFEST_FORMAT, MANIFEST_VERSION, SourceIdentity,
     StoreRecord, VerificationState,
@@ -35,6 +36,13 @@ run)
         case "$1" in
             --name) shift; printf '%s' "$1" > "$FIXTURE_ROOT/name" ;;
             io.gobby.run-id=*) printf '%s' "${1#*=}" > "$FIXTURE_ROOT/nonce" ;;
+            type=bind,src=*,readonly)
+                if [ -n "$FIXTURE_PORT" ]; then
+                    spec=${1#type=bind,src=}
+                    path=${spec%%,dst=*}
+                    /bin/cat "$path" > "$FIXTURE_ROOT/qdrant-mounted" || exit 96
+                fi
+                ;;
         esac
         shift
     done
@@ -43,7 +51,7 @@ run)
     ;;
 cp) ;;
 port)
-    [ "$2" = "$FIXTURE_ID" ] && [ -n "$FIXTURE_PORT" ] || exit 91
+    [ "$2" = "$FIXTURE_ID" ] && [ "$3" = 6333/tcp ] && [ -n "$FIXTURE_PORT" ] || exit 91
     printf '127.0.0.1:%s\n' "$FIXTURE_PORT"
     ;;
 container|inspect)
@@ -86,7 +94,13 @@ exec)
         *' psql '*) ;;
         *' PING '*) printf 'PONG\n' ;;
         *' GRAPH.LIST '*) printf 'fixture\n' ;;
-        *' RETURN count(n)'*) printf '1\n' ;;
+        *' RETURN count(n)'*)
+            if [ -f "$FIXTURE_ROOT/block" ]; then
+                : > "$FIXTURE_ROOT/query-started"
+                /bin/sleep 3
+            fi
+            printf '1\n'
+            ;;
         *' RETURN count(r)'*) printf '2\n' ;;
         *) exit 94 ;;
     esac
@@ -132,19 +146,32 @@ impl Fixture {
         fs::read_to_string(self.state.path().join(file)).unwrap_or_default()
     }
 
-    async fn verify(&self, kind: &str, manifest: &HubBackupManifest) -> io::Result<()> {
+    async fn verify(
+        &self,
+        kind: &str,
+        manifest: &HubBackupManifest,
+    ) -> io::Result<(VerificationState, Map<String, Value>)> {
+        self.verify_until(kind, manifest, &CancelSignal::new())
+            .await
+    }
+
+    async fn verify_until(
+        &self,
+        kind: &str,
+        manifest: &HubBackupManifest,
+        cancel: &CancelSignal,
+    ) -> io::Result<(VerificationState, Map<String, Value>)> {
         let docker = Docker::find(&self.environment).unwrap();
         let context = VerifyContext {
             docker: &docker,
             environment: &self.environment,
             root: &self.backup,
             image: IMAGE_ID,
-            cancel: &CancelSignal::new(),
+            cancel,
         };
         tokio::time::timeout(WAIT, verify_store(&context, kind, manifest))
             .await
             .expect("synthetic verification must settle")
-            .map(|_| ())
     }
 }
 
@@ -293,6 +320,20 @@ async fn qdrant_server() -> (u16, tokio::task::JoinHandle<io::Result<()>>) {
     (port, task)
 }
 
+fn qdrant(fixture: &Fixture, points: u64, digest: &str) -> HubBackupManifest {
+    manifest(
+        "qdrant",
+        json!({"collections": {"memory": {
+            "points": points, "snapshot": "qdrant/memory.snapshot", "content_sha256": digest
+        }}}),
+        vec![artifact(
+            &fixture.backup,
+            "qdrant/memory.snapshot",
+            b"synthetic snapshot",
+        )],
+    )
+}
+
 #[tokio::test]
 async fn mismatches_fail_their_store() {
     for (case, expected) in [
@@ -344,17 +385,7 @@ async fn mismatches_fail_their_store() {
     ] {
         let (port, server) = qdrant_server().await;
         let fixture = Fixture::new("owned", Some(port));
-        let manifest = manifest(
-            "qdrant",
-            json!({"collections": {"memory": {
-                "points": points, "snapshot": "qdrant/memory.snapshot", "content_sha256": "0".repeat(64)
-            }}}),
-            vec![artifact(
-                &fixture.backup,
-                "qdrant/memory.snapshot",
-                b"synthetic snapshot",
-            )],
-        );
+        let manifest = qdrant(&fixture, points, &"0".repeat(64));
         let result = fixture.verify("qdrant", &manifest).await;
         server.abort();
         if let Ok(finished) = server.await {
@@ -368,6 +399,67 @@ async fn mismatches_fail_their_store() {
             "{error}"
         );
         assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn matching_qdrant_snapshot_is_verified_in_its_own_container() {
+    let (port, server) = qdrant_server().await;
+    let fixture = Fixture::new("owned", Some(port));
+    let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
+    let result = fixture
+        .verify("qdrant", &qdrant(&fixture, 1, &digest))
+        .await;
+    server.abort();
+    if let Ok(finished) = server.await {
+        finished.expect("fixture server must handle every request");
+    }
+    let (status, proof) = result.expect("a matching snapshot must verify");
+    assert!(status.verified);
+    assert_eq!(proof["points_verified"]["memory"], 1);
+    assert_eq!(proof["content_digests_verified"]["memory"], digest);
+    assert_eq!(fixture.calls("qdrant-mounted"), "synthetic snapshot");
+    assert!(
+        fixture
+            .calls("calls")
+            .contains(&format!("<port>\n<{CONTAINER_ID}>\n<6333/tcp>"))
+    );
+    assert_eq!(
+        fixture.calls("removals").lines().collect::<Vec<_>>(),
+        [CONTAINER_ID]
+    );
+}
+
+#[tokio::test]
+async fn cancellation_removes_only_the_owned_container() {
+    for ownership in ["owned", "nonce"] {
+        let fixture = Fixture::new(ownership, None);
+        fs::write(fixture.state.path().join("block"), []).unwrap();
+        let cancel = CancelSignal::new();
+        let stop = async {
+            let marker = fixture.state.path().join("query-started");
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        };
+        let manifest = falkor(&fixture, 1);
+        let (result, signalled) = tokio::join!(
+            fixture.verify_until("falkordb", &manifest, &cancel),
+            tokio::time::timeout(WAIT, stop),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+        signalled.expect("cancel must target an in-flight verification query");
+        if ownership == "owned" {
+            assert_eq!(
+                fixture.calls("removals").lines().collect::<Vec<_>>(),
+                [CONTAINER_ID]
+            );
+        } else {
+            assert!(fixture.calls("removals").is_empty());
+            assert!(error.to_string().contains("refusing to remove"), "{error}");
+        }
     }
 }
 
