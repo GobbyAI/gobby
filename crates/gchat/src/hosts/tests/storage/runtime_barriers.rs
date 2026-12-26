@@ -8,6 +8,7 @@ use crate::lifecycle::{
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 use crate::speech::ChatSpeech;
+use crate::ws_heartbeat::LiveConversation;
 use crate::ws_turn::TurnOwner;
 
 const SUCCESSOR: &str = "successor";
