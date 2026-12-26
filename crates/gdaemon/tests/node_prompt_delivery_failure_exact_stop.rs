@@ -691,6 +691,349 @@ async fn replay_prompt_failure_effects(
 }
 
 #[tokio::test]
+async fn prompt_failure_retries_revoke_after_stop_and_completion() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    committed_prompt_failure_with_unconfirmed_revoke(&fixture).await?;
+    gobby_agents::spawn_resume_metadata::record_provider_native_session(
+        &fixture.pool,
+        RUN,
+        NODE,
+        CHILD,
+        "late-native-id",
+    )
+    .await?;
+    let provider_id: String = fixture.pool.get().await?.query_one(
+        "SELECT resume_metadata_json ->> 'provider_native_session_id' FROM agent_runs WHERE id = $1",
+        &[&RUN],
+    ).await?.get(0);
+    assert_eq!(provider_id, "late-native-id");
+    retry_prompt_revoke(&fixture, false).await
+}
+
+#[tokio::test]
+async fn prompt_failure_keeps_revoke_owed_when_its_owner_loses_the_lease() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    committed_prompt_failure_with_unconfirmed_revoke(&fixture).await?;
+    retry_prompt_revoke(&fixture, true).await
+}
+
+async fn committed_prompt_failure_with_unconfirmed_revoke(fixture: &Fixture) -> Result<()> {
+    commit_failure_without_effects(fixture).await?;
+    let (status, mut marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke(fixture, RevokeResponse::Incomplete);
+    let delivery = AcknowledgingCompletion(fixture);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+    let replay = replay_held_prompt_failure(&services, RUN);
+    tokio::pin!(replay);
+    tokio::time::timeout(EFFECT_BOUND, async {
+        let frame = tokio::select! {
+            outcome = &mut replay => panic!("first replay returned before stop: {outcome:?}"),
+            command = commands.recv() => expect_exact_frame(command),
+        };
+        assert_eq!(
+            fixture.effects.0.lock().unwrap().as_slice(),
+            [Effect::Revoke(RUN)]
+        );
+        commands.resolve(stop_reply(frame.request_id, EPOCH));
+        replay.await
+    })
+    .await??;
+    marker["terminal_stop_pending"] = json!(false);
+    assert_eq!(
+        prompt_stop_marker(&fixture.pool, RUN).await?,
+        (status, marker)
+    );
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN), Effect::Completion(RUN)]
+    );
+    Ok(())
+}
+
+fn observe_retry(fixture: &Fixture, supersede: bool) -> RevokeRun {
+    let pool = fixture.pool.clone();
+    let effects = fixture.effects.0.clone();
+    Arc::new(move |run_id| {
+        let pool = pool.clone();
+        let effects = effects.clone();
+        Box::pin(async move {
+            effects.lock().unwrap().push(Effect::Revoke(run_id));
+            if supersede {
+                pool.get()
+                    .await
+                    .expect("read the runtime fixture")
+                    .execute(
+                        "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                        &[&DEPLOYMENT],
+                    )
+                    .await
+                    .expect("transfer ownership before the revoke receipt can be stored");
+            }
+            Ok(())
+        })
+    })
+}
+
+async fn retry_prompt_revoke(fixture: &Fixture, supersede: bool) -> Result<()> {
+    let before = prompt_stop_marker(&fixture.pool, RUN).await?;
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_retry(fixture, supersede);
+    let delivery = AcknowledgingCompletion(fixture);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+
+    let retry =
+        tokio::time::timeout(EFFECT_BOUND, replay_held_prompt_failure(&services, RUN)).await?;
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [
+            Effect::Revoke(RUN),
+            Effect::Completion(RUN),
+            Effect::Revoke(RUN)
+        ],
+        "revocation is still owed after stop and completion"
+    );
+    if supersede {
+        assert!(matches!(
+            retry,
+            Err(RunReadError::Transaction(TransactionError::Stale(_)))
+        ));
+        let fresh_pool = Pool::build(
+            fixture._database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-node-prompt-revoke-retry".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new(DEPLOYMENT, 2));
+        let fresh_revoke = observe_retry(fixture, false);
+        let fresh_services = PromptFailureServices {
+            pool: &fresh_pool,
+            nodes: Some(&hub),
+            revoke: Some(&fresh_revoke),
+            completion: &delivery,
+            ..fixture.services()
+        };
+        replay_held_prompt_failure(&fresh_services, RUN).await?;
+        replay_held_prompt_failure(&fresh_services, RUN).await?;
+    } else {
+        retry?;
+        replay_held_prompt_failure(&services, RUN).await?;
+    }
+    let mut expected = vec![
+        Effect::Revoke(RUN),
+        Effect::Completion(RUN),
+        Effect::Revoke(RUN),
+    ];
+    if supersede {
+        expected.push(Effect::Revoke(RUN));
+    }
+    assert_eq!(*fixture.effects.0.lock().unwrap(), expected);
+    assert_eq!(prompt_stop_marker(&fixture.pool, RUN).await?, before);
+    tokio::select! {
+        biased;
+        command = commands.recv() => panic!("revocation retry sent a second stop: {command:?}"),
+        () = std::future::ready(()) => {}
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_replays_a_committed_terminal_less_completion() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+            &[&RUN, &PARENT],
+        )
+        .await?;
+    drop(client);
+    let failure = RemotePromptFailure {
+        machine_id: NODE,
+        run_id: RUN,
+        reason: "fixture prompt delivery failed",
+        held_terminals: &[],
+    };
+    let outcome =
+        settle_remote_prompt_delivery_failure(&fixture.pool, Arc::new(|_| {}), &failure).await?;
+    assert!(matches!(
+        outcome,
+        RemotePromptFailureOutcome::Settled { terminal: None }
+    ));
+    assert_eq!(
+        prompt_stop_marker(&fixture.pool, RUN).await?,
+        ("error".to_owned(), Value::Null)
+    );
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+
+    let revoke = observe_retry(&fixture, false);
+    let delivery = AcknowledgingCompletion(&fixture);
+    let services = PromptFailureServices {
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+    replay_held_prompt_failure(&services, RUN).await?;
+    replay_held_prompt_failure(&services, RUN).await?;
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN), Effect::Completion(RUN)]
+    );
+    assert_eq!(
+        prompt_stop_marker(&fixture.pool, RUN).await?,
+        ("error".to_owned(), Value::Null)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_replays_completion_when_an_exact_terminal_is_no_longer_linked() -> Result<()>
+{
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    commit_failure_without_effects(&fixture).await?;
+    let before = prompt_stop_marker(&fixture.pool, RUN).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE agent_runs SET terminal_id = NULL WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    let revoke = observe_retry(&fixture, false);
+    let delivery = AcknowledgingCompletion(&fixture);
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+    tokio::time::timeout(EFFECT_BOUND, async {
+        tokio::select! {
+            biased;
+            command = commands.recv() => panic!("unlinked terminal received a stop: {command:?}"),
+            result = replay_held_prompt_failure(&services, RUN) => result,
+        }
+    })
+    .await??;
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN), Effect::Completion(RUN)]
+    );
+    assert_eq!(prompt_stop_marker(&fixture.pool, RUN).await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_replay_leaves_an_unrelated_terminal_less_error_alone() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let client = fixture.pool.get().await?;
+    client.execute(
+        "UPDATE agent_runs SET terminal_id = NULL, status = 'error', error = 'unrelated error' WHERE id = $1",
+        &[&RUN],
+    ).await?;
+    client
+        .execute(
+            "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+            &[&RUN, &PARENT],
+        )
+        .await?;
+    let revoke = observe_retry(&fixture, false);
+    let delivery = AcknowledgingCompletion(&fixture);
+    let services = PromptFailureServices {
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+    replay_held_prompt_failure(&services, RUN).await?;
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+    let pending: i64 = client
+        .query_one(
+            "SELECT count(*) FROM completion_subscribers WHERE completion_id = $1",
+            &[&RUN],
+        )
+        .await?
+        .get(0);
+    assert_eq!(pending, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_replay_refuses_an_owed_revoke_for_another_machine() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    commit_failure_without_effects(&fixture).await?;
+    let client = fixture.pool.get().await?;
+    let mismatched = json!({ "run_id": RUN, "machine_id": HUB, "revoke_pending": true });
+    client
+        .execute(
+            "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json ||
+            jsonb_build_object('remote_prompt_failure', $2::jsonb) WHERE id = $1",
+            &[&RUN, &mismatched],
+        )
+        .await?;
+    let revoke = observe_retry(&fixture, false);
+    let delivery = AcknowledgingCompletion(&fixture);
+    let services = PromptFailureServices {
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+    let result = replay_held_prompt_failure(&services, RUN).await;
+    assert!(
+        result.is_err(),
+        "mismatched revoke ownership must be reported"
+    );
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+    let still_owed: Value = client
+        .query_one(
+            "SELECT resume_metadata_json -> 'remote_prompt_failure' FROM agent_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?
+        .get(0);
+    assert_eq!(still_owed, mismatched);
+    Ok(())
+}
+
+#[tokio::test]
 async fn prompt_failure_replay_refuses_a_superseded_lease() -> Result<()> {
     let Some(fixture) = Fixture::new().await? else {
         return Ok(());

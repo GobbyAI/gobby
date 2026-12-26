@@ -1288,7 +1288,17 @@ async fn exact_stop_proof_requires_a_matching_original_epoch() -> Result<()> {
     assert_eq!(mismatch, None);
     assert_eq!(fixture.rows().await?, before);
 
-    let applied = apply_fence_stopped(
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = $1",
+            &[&TERM],
+        )
+        .await?;
+    let newer = fixture.rows().await?;
+    let superseded = apply_fence_stopped(
         &fixture.pool,
         sink(),
         absent(NODE, RUN, TERM),
@@ -1297,12 +1307,24 @@ async fn exact_stop_proof_requires_a_matching_original_epoch() -> Result<()> {
         died_inputs(),
     )
     .await?;
+    assert_eq!(superseded, None);
+    assert_eq!(fixture.rows().await?, newer);
+
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    let rows = fixture.rows().await?;
+    assert_eq!(rows.terminal_state, "exited");
     assert_eq!(
         applied,
-        Some(settled(false, Some(DeadTerminalReason::Died), true))
+        Some(settled(true, Some(DeadTerminalReason::Died), true))
     );
-    let rows = fixture.rows().await?;
-    assert_eq!(rows.terminal_state, "live");
     assert_eq!(rows.run_status, "error");
     assert_eq!(rows.run_error.as_deref(), Some(DIED));
     assert_eq!(rows.session_status, "expired");
