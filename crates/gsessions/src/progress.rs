@@ -282,16 +282,12 @@ pub async fn prune_older_than(pool: &Pool, cutoff: DateTime<Utc>) -> Result<u64,
 }
 
 #[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-pub mod test_support;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context_reuse::support::{SESSION, with_fixture};
     use chrono::TimeDelta;
     use gobby_core::postgres::connect_readwrite_without_grant;
     use gobby_core::schema::SchemaRunner;
-    use test_support::{SESSION, with_fixture};
 
     async fn progress_rows_read(pool: &Pool) -> anyhow::Result<(i32, i64)> {
         let client = pool.get().await?;
