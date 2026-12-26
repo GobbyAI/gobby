@@ -23,8 +23,7 @@ use std::{
     path::Path,
 };
 
-pub const UNSETTLED_SERVICE_STOP: &str =
-    "Service stop incomplete: the stop is unsettled. Run `gobby stop` to check and clear the hold.";
+pub const UNSETTLED_SERVICE_STOP: &str = "Service stop incomplete: the stop is unsettled. Run `gobby stop` to check whether the hold can be cleared.";
 
 fn hold_payload(record: &PidRecord) -> Option<Value> {
     (record_value(record, "state") == Some(json!("transitioning")))
@@ -82,7 +81,7 @@ pub(super) fn matches_stopped_daemon(
 }
 
 #[cfg(unix)]
-const STOP_MARKER: &str = "stop-not-settled";
+const STOP_MARKER: &str = "stop-not-settled-local";
 
 #[cfg(unix)]
 pub struct ServiceStopHold {
@@ -278,7 +277,7 @@ pub fn recover_service_stop_hold(
     };
     if !locked
         || !hold.can_clear(&mut file, pid_file)?
-        || !settled(backend).unwrap_or(false)
+        || !settled(backend)?
         || !hold.can_clear(&mut file, pid_file)?
     {
         return Ok(Unsettled);

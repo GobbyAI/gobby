@@ -7,7 +7,10 @@ use std::time::Duration;
 use gobby_core::process_identity::process_birth_identity;
 use tokio::io::AsyncWriteExt;
 
+use super::manager_route::ManagerRoute;
+
 pub(super) async fn gated_stop_output(
+    route: &ManagerRoute,
     program: &Path,
     args: &[&OsStr],
     publish: impl FnOnce(u32, u64) -> io::Result<()>,
@@ -16,7 +19,9 @@ pub(super) async fn gated_stop_output(
     if !cfg!(any(target_os = "macos", target_os = "linux")) || !program.is_absolute() {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    let mut child = tokio::process::Command::new("/bin/sh")
+    let mut command = tokio::process::Command::new("/bin/sh");
+    route.configure(&mut command)?;
+    let mut child = command
         .args([
             "-c",
             "IFS= read -r release && [ \"$release\" = stop ] && exec \"$@\"",
@@ -24,9 +29,6 @@ pub(super) async fn gated_stop_output(
         ])
         .arg(program)
         .args(args)
-        .env("LC_ALL", "C")
-        .env_remove("ENV")
-        .env_remove("BASH_ENV")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -45,6 +47,7 @@ pub(super) async fn gated_stop_output(
             "Gated stop client identity changed before release",
         ));
     }
+    route.verify()?;
     let mut release = child
         .stdin
         .take()

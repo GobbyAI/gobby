@@ -80,7 +80,7 @@ fn python_reads_the_new_record() -> anyhow::Result<()> {
     let hold_file = dir.path().join("hold.pid.lock");
     let hold = json!({
         "backend": "systemd",
-        "nonce": "stop-not-settled",
+        "nonce": "stop-not-settled-local",
         "nonce_path": dir.path().join("no-nonce"),
         "issued_at": 1_800_000_000.0,
         "boot_id": "fixture-boot",
@@ -182,7 +182,7 @@ fn a_recorded_stop_client_must_exit_before_recovery() -> anyhow::Result<()> {
     let record_with = |client| {
         encode_record(&json!({
         "state": "transitioning", "role": null, "generation": 7,
-        "reservation": {"backend": "systemd", "nonce": "stop-not-settled", "stopped": null, "client": client},
+        "reservation": {"backend": "systemd", "nonce": "stop-not-settled-local", "stopped": null, "client": client},
         }))
     };
     for recorded_birth in [birth, birth ^ 1] {
@@ -217,7 +217,7 @@ fn a_torn_stop_client_publication_can_never_clear_the_hold() -> anyhow::Result<(
     let lock = pid_file.with_extension("pid.lock");
     let mut record = json!({
         "state": "transitioning", "role": null, "generation": 7,
-        "reservation": {"backend": "systemd", "nonce": "stop-not-settled", "stopped": null},
+        "reservation": {"backend": "systemd", "nonce": "stop-not-settled-local", "stopped": null},
     });
     let old = encode_record(&record)?;
     record["reservation"]["client"] = json!({"pid":42,"birth_time_bits":1234});

@@ -14,11 +14,11 @@ use gobby_core::pid_file::{
 use serde::Deserialize;
 use tempfile::TempDir;
 
-use super::manager_route::{check_runtime_directory, systemd_runtime_dir};
+use super::manager_route::{check_runtime_directory, systemd_runtime_dir, ManagerRoute};
 use super::{
     admit, await_successor, check_loaded, check_unit, claim_stopped, control_with, execute, launch,
-    manager_output as execute_manager, publish_unit, run_with, stop_client::gated_stop_output,
-    unit_text, Backend, Control, ServicePaths, StopDispatch, Verb, UNIT_HOME,
+    publish_unit, run_with, stop_client::gated_stop_output, unit_text, Backend, Control,
+    ServicePaths, StopDispatch, Verb, UNIT_HOME,
 };
 use crate::command::operator_dispatch::OperatorContext;
 
@@ -82,9 +82,14 @@ fn systemd_refuses_an_alternate_session_bus() {
 
 #[test]
 fn systemd_refuses_forced_bus_routing() {
-    let refusal = systemd_route_refusal("SYSTEMCTL_FORCE_BUS", "yes");
-    assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
-    assert_safe_route_message(&refusal, "SYSTEMCTL_FORCE_BUS", "yes");
+    for value in ["yes", "0", "false", ""] {
+        let refusal = systemd_route_refusal("SYSTEMCTL_FORCE_BUS", value);
+        assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
+        assert!(refusal.to_string().contains("unset SYSTEMCTL_FORCE_BUS"));
+        if !value.is_empty() {
+            assert!(!refusal.to_string().contains(value));
+        }
+    }
 }
 
 #[test]
@@ -120,16 +125,21 @@ async fn a_stop_client_execs_only_after_its_identity_is_published() -> io::Resul
         published.as_os_str(),
         submitted.as_os_str(),
     ];
-    let output = gated_stop_output(Path::new("/bin/sh"), &args, |pid, birth| {
-        assert!(!submitted.exists(), "the manager ran before publication");
-        let live = gobby_core::process_identity::process_birth_identity(pid)
-            .expect("the client is live before release");
-        assert_eq!(birth, live.created_at.to_bits());
-        let file = fs::File::create(&published)?;
-        use std::io::Write;
-        writeln!(&file, "{pid}")?;
-        file.sync_all()
-    })
+    let output = gated_stop_output(
+        &ManagerRoute::Launchd,
+        Path::new("/bin/sh"),
+        &args,
+        |pid, birth| {
+            assert!(!submitted.exists(), "the manager ran before publication");
+            let live = gobby_core::process_identity::process_birth_identity(pid)
+                .expect("the client is live before release");
+            assert_eq!(birth, live.created_at.to_bits());
+            let file = fs::File::create(&published)?;
+            use std::io::Write;
+            writeln!(&file, "{pid}")?;
+            file.sync_all()
+        },
+    )
     .await
     .expect("a published client must execute the manager");
     assert!(output.status.success());
@@ -153,17 +163,22 @@ async fn a_stop_client_cannot_submit_after_a_failed_hold_write_or_sync() -> io::
     ];
     for fail_sync in [false, true] {
         let mut attempted = false;
-        let failure = gated_stop_output(Path::new("/bin/sh"), &args, |_, _| {
-            attempted = true;
-            if fail_sync {
-                fs::write(&published, b"the test write succeeded")?;
-            }
-            Err(io::Error::other(if fail_sync {
-                "failed sync"
-            } else {
-                "failed write"
-            }))
-        })
+        let failure = gated_stop_output(
+            &ManagerRoute::Launchd,
+            Path::new("/bin/sh"),
+            &args,
+            |_, _| {
+                attempted = true;
+                if fail_sync {
+                    fs::write(&published, b"the test write succeeded")?;
+                }
+                Err(io::Error::other(if fail_sync {
+                    "failed sync"
+                } else {
+                    "failed write"
+                }))
+            },
+        )
         .await
         .expect_err("the manager must remain gated on a persistence error");
         assert!(attempted, "the stop runner did not attempt publication");
@@ -193,16 +208,21 @@ async fn parent_death_before_release_cannot_submit_a_manager_request() -> io::Re
             OsStr::new("fake-manager"),
             submitted.as_os_str(),
         ];
-        gated_stop_output(Path::new("/bin/sh"), &args, |pid, birth| {
-            fs::write(root.join("client-pid"), pid.to_string())?;
-            if phase == "published" {
-                let file = fs::File::create(root.join("published"))?;
-                use std::io::Write;
-                writeln!(&file, "{pid} {birth}")?;
-                file.sync_all()?;
-            }
-            std::process::exit(42);
-        })
+        gated_stop_output(
+            &ManagerRoute::Launchd,
+            Path::new("/bin/sh"),
+            &args,
+            |pid, birth| {
+                fs::write(root.join("client-pid"), pid.to_string())?;
+                if phase == "published" {
+                    let file = fs::File::create(root.join("published"))?;
+                    use std::io::Write;
+                    writeln!(&file, "{pid} {birth}")?;
+                    file.sync_all()?;
+                }
+                std::process::exit(42);
+            },
+        )
         .await?;
         return Err(io::Error::other("the fake parent never crashed"));
     }
@@ -884,7 +904,7 @@ fn a_started_process_and_bad_records_keep_the_stop_hold() -> io::Result<()> {
         "generation": 8,
         "reservation": {
             "backend": "launchd",
-            "nonce": "stop-not-settled",
+            "nonce": "stop-not-settled-local",
             "nonce_path": pid_file.with_extension("pid.service-nonce"),
             "issued_at": 0.0,
             "boot_id": current_boot_id(),
@@ -906,6 +926,26 @@ fn a_started_process_and_bad_records_keep_the_stop_hold() -> io::Result<()> {
     assert!(diagnostic.contains("unsettled"));
     assert!(diagnostic.contains("gobby stop"));
     assert!(diagnostic.contains(&*lock.to_string_lossy()));
+
+    let legacy = encode_record(&serde_json::json!({
+        "state": "transitioning", "role": null, "generation": 8,
+        "reservation": {"backend": "launchd", "nonce": "stop-not-settled", "stopped": null},
+    }))?;
+    fs::write(&lock, &legacy)?;
+    let result = control_with(
+        Control::Stop,
+        &fixture.paths,
+        Backend::Launchd,
+        |_, _| panic!("unproved launchd routes cannot authorize a manager query"),
+        |_| false,
+    );
+    let diagnostic = result
+        .expect_err("legacy hold must stay fenced")
+        .to_string();
+    assert!(diagnostic.contains("manual operator recovery"));
+    assert!(diagnostic.contains(&*lock.to_string_lossy()));
+    assert_eq!(fs::read(&lock)?, legacy);
+    fs::write(&lock, &record)?;
 
     let result = control_with(
         Control::Stop,
@@ -1575,9 +1615,125 @@ async fn manager_uses_literal_arguments_and_captures_output() -> io::Result<()> 
     fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$1\"\n")?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
     let literal = OsStr::new("unit $HOME; echo unused");
-    let result = execute_manager(&script, &[literal]).await?;
+    let result = ManagerRoute::Launchd.output(&script, &[literal]).await?;
     assert!(result.status.success());
     assert_eq!(result.stdout, b"unit $HOME; echo unused\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_systemd_call_paths_pass_only_the_fixed_manager_environment() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    let uid = fs::symlink_metadata(directory.path())?.uid();
+    let route = ManagerRoute::Systemd {
+        directory: directory.path().into(),
+        uid,
+    };
+    let shell = Path::new("/bin/sh");
+    let script = "test \"$XDG_RUNTIME_DIR\" = \"$1\" && test \"$LC_ALL\" = C && \
+        test -z \"${DBUS_SESSION_BUS_ADDRESS+x}${SYSTEMCTL_FORCE_BUS+x}${HOME+x}${ENV+x}${BASH_ENV+x}\"";
+    let args = [
+        OsStr::new("-c"),
+        OsStr::new(script),
+        OsStr::new("fake-manager"),
+        directory.path().as_os_str(),
+    ];
+    assert!(route.output(shell, &args).await?.status.success());
+    assert!(gated_stop_output(&route, shell, &args, |_, _| Ok(()))
+        .await?
+        .status
+        .success());
+
+    let unverified = gated_stop_output(&route, shell, &args, |_, _| {
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o750))
+    })
+    .await
+    .expect_err("the route must be checked again at release");
+    assert_eq!(unverified.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        route.output(shell, &args).await.unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        gated_stop_output(&route, shell, &args, |_, _| panic!(
+            "route must be checked before spawn"
+        ))
+        .await
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    Ok(())
+}
+
+fn local_stop_record(backend: Backend) -> io::Result<Vec<u8>> {
+    gobby_core::pid_file::encode_record(&serde_json::json!({
+        "state": "transitioning", "role": null, "generation": 8,
+        "reservation": {"backend": backend.name(), "nonce": "stop-not-settled-local", "stopped": null},
+    }))
+}
+
+#[test]
+fn recovery_query_errors_preserve_the_hold_and_name_manual_recovery() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let backend = Backend::Launchd;
+    fixture.install_unit(backend)?;
+    let pid = fixture.paths.pid_file();
+    let lock = pid.with_extension("pid.lock");
+    let record = local_stop_record(backend)?;
+    fs::write(&lock, &record)?;
+    for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::TimedOut] {
+        let error = super::recover_stop_with(&pid, backend, || Err(kind.into()))
+            .expect_err("standalone recovery must report the manager query error");
+        assert_eq!(error.kind(), kind);
+        assert!(error.to_string().contains("manual operator recovery"));
+        assert!(error.to_string().contains(&*lock.to_string_lossy()));
+        assert_eq!(fs::read(&lock)?, record);
+
+        let error = control_with(
+            Control::Stop,
+            &fixture.paths,
+            backend,
+            |_, args| {
+                assert_eq!(args[0], "print");
+                Err(kind.into())
+            },
+            |_| false,
+        )
+        .expect_err("managed stop must report the manager query error");
+        assert_eq!(error.kind(), kind);
+        assert!(error.to_string().contains("manual operator recovery"));
+        assert!(error.to_string().contains(&*lock.to_string_lossy()));
+        assert_eq!(fs::read(&lock)?, record);
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_with_an_alternate_manager_route_leaves_the_hold_and_skips_queries() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let backend = Backend::Systemd;
+    let pid = fixture.paths.pid_file();
+    let lock = pid.with_extension("pid.lock");
+    let record = local_stop_record(backend)?;
+    fs::write(&lock, &record)?;
+    let mut queries = 0;
+    let error = super::recover_stop_with(&pid, backend, || {
+        ManagerRoute::admit_with_env(backend, |name| {
+            (name == "DBUS_SESSION_BUS_ADDRESS").then(|| "unix:path=/tmp/foreign-manager".into())
+        })?;
+        backend.stop_settled(&mut |_, _| {
+            queries += 1;
+            Ok(manager_output(0))
+        })
+    })
+    .expect_err("an alternate route cannot settle a local hold");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("unset DBUS_SESSION_BUS_ADDRESS"));
+    assert!(error.to_string().contains(&*lock.to_string_lossy()));
+    assert_eq!(queries, 0);
+    assert_eq!(fs::read(&lock)?, record);
     Ok(())
 }
 

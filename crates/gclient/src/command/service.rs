@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod launchd;
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 mod manager_route;
 #[cfg(unix)]
 mod stop_client;
@@ -41,6 +41,8 @@ use gobby_core::pid_file::{
     require_service_stop_claim, service_start_acknowledged, PidFileClaim, ProbeState,
     ServiceReservation,
 };
+#[cfg(unix)]
+use manager_route::ManagerRoute;
 
 const USAGE: &str = "Usage: gobby service [OPTIONS] COMMAND [ARGS]...";
 const HELP: &str = concat!(
@@ -177,13 +179,17 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         let context = context.clone();
         let runtime = tokio::runtime::Handle::current();
         let response = tokio::task::spawn_blocking(move || {
+            let route = match ManagerRoute::admit(backend) {
+                Ok(route) => route,
+                Err(error) => return output(1, "", format!("{error}\n")),
+            };
             let manager =
-                |program: &Path, args: &[&OsStr]| runtime.block_on(manager_output(program, args));
+                |program: &Path, args: &[&OsStr]| runtime.block_on(route.output(program, args));
             execute(
                 (verb, yes),
                 &context,
                 &paths,
-                (backend, StopDispatch::Gated(&runtime)),
+                (backend, StopDispatch::Gated(&runtime, &route)),
                 manager,
                 confirm_uninstall,
                 await_successor,
@@ -324,7 +330,7 @@ type Manager<'a> = dyn FnMut(&Path, &[&OsStr]) -> io::Result<Output> + 'a;
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum StopDispatch<'a> {
-    Gated(&'a tokio::runtime::Handle),
+    Gated(&'a tokio::runtime::Handle, &'a ManagerRoute),
     #[cfg(test)]
     Fake,
 }
@@ -412,12 +418,18 @@ fn stop_with_hold(
     dispatch: StopDispatch<'_>,
     stop: impl FnOnce(&mut Manager<'_>) -> io::Result<()>,
 ) -> Result<(), &'static str> {
+    match dispatch {
+        StopDispatch::Gated(_, route) => route.verify().map_err(|_| UNSETTLED_SERVICE_STOP)?,
+        #[cfg(test)]
+        StopDispatch::Fake => (),
+    }
     let mut hold = claim
         .begin_service_stop(backend.name(), stopped)
         .map_err(|_| UNSETTLED_SERVICE_STOP)?;
     match dispatch {
-        StopDispatch::Gated(runtime) => stop(&mut |program, args| {
+        StopDispatch::Gated(runtime, route) => stop(&mut |program, args| {
             runtime.block_on(stop_client::gated_stop_output(
+                route,
                 program,
                 args,
                 |pid, birth| claim.publish_service_stop_client(&mut hold, pid, birth),
@@ -737,19 +749,6 @@ fn install_message(backend: Backend, unit: &Path, paths: &ServicePaths) -> Strin
     )
 }
 
-#[cfg(unix)]
-async fn manager_output(program: &Path, args: &[&OsStr]) -> io::Result<Output> {
-    let mut command = tokio::process::Command::new(program);
-    command
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-}
-
 /// Start an installed unit after the caller's lifecycle admission.
 pub async fn service_start(context: &OperatorContext) -> std::io::Result<()> {
     service_control(context, Control::Start, None).await
@@ -782,7 +781,7 @@ pub fn service_stop_hold_refusal(pid_file: &std::path::Path) -> String {
     lock.push(".lock");
     let lock = std::path::PathBuf::from(lock);
     format!(
-        "{UNSETTLED_SERVICE_STOP} Singleton lock: {}. An unreadable lock record requires operator inspection before recovery.",
+        "{UNSETTLED_SERVICE_STOP} Singleton lock: {}. If the hold cannot be cleared, manual operator recovery requires confirming the manager has no pending stop and the recorded processes have exited before repairing the lock.",
         lock.display()
     )
 }
@@ -801,10 +800,12 @@ pub async fn recover_service_stop(
             let pid = check_unit(backend, &paths.unit(backend), &paths)
                 .map_err(|_| io::Error::other(UNIT_HOME))?
                 .map_or_else(|| paths.pid_file(), |unit| unit.pid_file);
-            recover_stop_with(&pid, backend, &mut |program, args| {
-                runtime.block_on(manager_output(program, args))
+            recover_stop_with(&pid, backend, || {
+                let route = ManagerRoute::admit(backend)?;
+                backend.stop_settled(&mut |program, args| {
+                    runtime.block_on(route.output(program, args))
+                })
             })
-            .map_err(|error| io::Error::new(error.kind(), service_stop_hold_refusal(&pid)))
         })
         .await
         .map_err(io::Error::other)?
@@ -836,8 +837,9 @@ async fn service_control(
         let runtime = tokio::runtime::Handle::current();
         let stopped = stopped.cloned();
         tokio::task::spawn_blocking(move || {
+            let route = ManagerRoute::admit(backend)?;
             let manager =
-                |program: &Path, args: &[&OsStr]| runtime.block_on(manager_output(program, args));
+                |program: &Path, args: &[&OsStr]| runtime.block_on(route.output(program, args));
             control_with_identity(
                 operation,
                 &paths,
@@ -845,7 +847,7 @@ async fn service_control(
                 stopped.as_ref(),
                 manager,
                 await_successor,
-                StopDispatch::Gated(&runtime),
+                StopDispatch::Gated(&runtime, &route),
             )
         })
         .await
@@ -884,13 +886,19 @@ fn control_with(
 fn recover_stop_with(
     pid: &Path,
     backend: Backend,
-    manager: &mut Manager<'_>,
+    settled: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<ServiceStopRecovery> {
     recover_service_stop_hold(pid, |saved_backend| {
         if saved_backend != backend.name() {
             return Ok(false);
         }
-        backend.stop_settled(manager)
+        settled()
+    })
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("{} {error}", service_stop_hold_refusal(pid)),
+        )
     })
 }
 
@@ -910,9 +918,7 @@ fn control_with_identity(
         .ok_or(io::ErrorKind::NotFound)?;
     let pid = existing.pid_file;
     if operation == Control::Stop {
-        match recover_stop_with(&pid, backend, &mut manager)
-            .map_err(|error| io::Error::new(error.kind(), service_stop_hold_refusal(&pid)))?
-        {
+        match recover_stop_with(&pid, backend, || backend.stop_settled(&mut manager))? {
             ServiceStopRecovery::NoHold => {}
             ServiceStopRecovery::Cleared => return Ok(()),
             ServiceStopRecovery::Unsettled => {
