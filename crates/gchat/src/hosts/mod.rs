@@ -262,6 +262,17 @@ impl TurnHost for ChatHosts {
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
+            self.prepare_with_host_status(request)
+                .await
+                .map(|(session, _)| session)
+        })
+    }
+
+    fn prepare_with_host_status<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        Box::pin(async move {
             let target = &request.target;
             let gate = self.registry.lock(target).await;
             let current = self.registry.ready(target).await?;
@@ -297,7 +308,7 @@ impl TurnHost for ChatHosts {
                     .clone()
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 state.started = Some(started.clone());
-                return Ok(started);
+                return Ok((started, false));
             }
             let launch = self
                 .ports
@@ -332,7 +343,7 @@ impl TurnHost for ChatHosts {
             }
             session.state().started = Some(started.clone());
             starting.gate.take();
-            Ok(started)
+            Ok((started, true))
         })
     }
 
@@ -359,6 +370,7 @@ impl TurnHost for ChatHosts {
             let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())
                 .map_err(|_| TurnStreamError::Internal)?;
+            output.bind_callbacks(callbacks.clone());
             drop(gate);
             let mut adjusted;
             let request = if let Some(context) = context {

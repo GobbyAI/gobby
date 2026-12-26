@@ -585,6 +585,7 @@ impl ChatRuntime {
                 let mut state = runtime.state();
                 if live.is_some() {
                     state.conversations.remove(&id);
+                    state.provider_modes.remove(&id);
                     state.tool_contexts.remove(&id);
                     state.unsettled_modes.remove(&id);
                 }
@@ -636,6 +637,7 @@ impl ChatRuntime {
         mode: ChatMode,
     ) -> Result<(), ConfigError> {
         if config.mode == mode && !self.state().unsettled_modes.contains(id) {
+            self.state().provider_modes.remove(id);
             return Ok(());
         }
         let host = self.config_host()?;
@@ -672,6 +674,7 @@ impl ChatRuntime {
         if let Some((_, config)) = state.conversations.get_mut(id) {
             config.mode = mode;
         }
+        state.provider_modes.remove(id);
         state.unsettled_modes.remove(id);
         Ok(())
     }

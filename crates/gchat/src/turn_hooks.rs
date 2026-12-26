@@ -30,6 +30,7 @@ use crate::lifecycle::{
 use crate::tool_approval::{
     ApprovalTool, ProviderPermission, needs_tool_approval, provider_permission,
 };
+use crate::turn_output::TurnNotifications;
 use crate::ws_config::ChatMode;
 use crate::ws_heartbeat::ChatState;
 use crate::ws_lifecycle::{LIFECYCLE_DEADLINE, LifecycleCall};
@@ -358,6 +359,7 @@ struct Turn {
     queue: ContextQueue,
     owed: tokio::sync::Mutex<Owed>,
     answers: Mutex<Vec<StoredAnswer>>,
+    notifications: Mutex<TurnNotifications>,
 }
 
 /// How the approval decision treats a call that no guard refused.
@@ -389,6 +391,7 @@ impl TurnHooks {
         target: TurnIdentity,
         provider: String,
         queue: ContextQueue,
+        notifications: TurnNotifications,
     ) -> Self {
         Self {
             turn: Arc::new(Turn {
@@ -401,8 +404,50 @@ impl TurnHooks {
                 queue,
                 owed: tokio::sync::Mutex::default(),
                 answers: Mutex::default(),
+                notifications: Mutex::new(notifications),
             }),
         }
+    }
+
+    pub(crate) fn provider_mode(&self, mode: ChatMode, provider_mode_id: &str) -> bool {
+        let target = &self.turn.target;
+        let mut state = locked(&self.turn.state);
+        let Some((live, config)) = state.conversations.get(&target.conversation_id) else {
+            return false;
+        };
+        if self.running().is_err()
+            || live.project_id != target.project_id
+            || live.session_id != target.session_id
+            || state.unsettled_modes.contains(&target.conversation_id)
+            || mode.level() > config.mode.level()
+        {
+            return false;
+        }
+        if mode == config.mode {
+            state.provider_modes.remove(&target.conversation_id);
+        } else {
+            state
+                .provider_modes
+                .insert(target.conversation_id.clone(), mode);
+        }
+        self.notifications().mode_changed(mode, provider_mode_id);
+        true
+    }
+
+    pub(crate) fn plan_approved(&self) {
+        let mut state = locked(&self.turn.state);
+        state
+            .provider_modes
+            .remove(&self.turn.target.conversation_id);
+        self.notifications().split = true;
+    }
+
+    pub(crate) fn notifications(&self) -> MutexGuard<'_, TurnNotifications> {
+        locked(&self.turn.notifications)
+    }
+
+    pub(crate) fn live_model(&self) -> Option<String> {
+        self.turn.host.live_model(&self.turn.target)
     }
 
     pub(crate) fn stop(&self) {
@@ -538,13 +583,13 @@ impl TurnHooks {
         let (live, config) = state.conversations.get(&target.conversation_id)?;
         (live.project_id == target.project_id && live.session_id == target.session_id).then(|| {
             (
-                config.mode,
+                state.effective_mode(&target.conversation_id, config.mode),
                 state.unsettled_modes.contains(&target.conversation_id),
             )
         })
     }
 
-    fn event_mode(&self) -> Option<ChatMode> {
+    pub(crate) fn event_mode(&self) -> Option<ChatMode> {
         self.mode().map(|(mode, _)| mode)
     }
 
