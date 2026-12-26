@@ -8,6 +8,7 @@ use gobby_comms::inbound::{
     OperatorQuestionFeedback, OperatorTarget, QuestionRoute, insert_with_attachments,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
+use gobby_comms::polling::SinkError;
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_actions::{
     ActionSession, OperatorConversation, TelegramActionController,
@@ -16,14 +17,18 @@ use gobby_comms::telegram_questions::TelegramQuestionController;
 use gobby_comms::threads::ThreadMap;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::register::{Registration, register_session_in};
 use uuid::Uuid;
 
 use super::native_actions::{NativeActions, action_session};
-use super::operator_io::{NativeOperator, is_agent_command, is_agent_menu};
+use super::operator_io::{NativeOperator, is_agent_command, is_agent_menu, is_question_press};
 use super::telegram::TelegramComms;
 
-/// The native owner has no question controller, so a stored answer stays pending.
-const NO_QUESTIONS: &str = "native question answers are unavailable";
+/// `gobby_core::project::PERSONAL_PROJECT_ID`, the project of an ordinary sender's session.
+const PERSONAL_PROJECT: Uuid = Uuid::from_u128(0x0006_0887);
+// Fixed texts: the cause can name a relation or the hub's address.
+const QUESTION_FAILED: &str = "the question answer could not be handled";
+const REGISTRATION_FAILED: &str = "the comms session could not be registered";
 
 /// Who answers the calls the store does not answer itself.
 pub(super) enum Answers {
@@ -99,6 +104,29 @@ impl HubInboundStore {
             .get(channel, &session.to_string())
             .map(str::to_owned)
     }
+
+    /// Whether `message` was an answer to an agent's question. A press answers under the lease
+    /// it settled under; one whose batch no longer holds that lease is consumed unanswered.
+    async fn answer_question(
+        &self,
+        questions: &TelegramQuestionController,
+        channel: &ChannelConfig,
+        message: &CommsMessage,
+    ) -> Result<bool, SinkError> {
+        let lease = if is_question_press(message) {
+            let Some(lease) = self.operator.question_lease(message.id) else {
+                return Ok(true);
+            };
+            lease
+        } else {
+            self.operator.lease()
+        };
+        let handled = lease
+            .scope(questions.handle(&channel.name, message))
+            .await
+            .map_err(|_| QUESTION_FAILED)?;
+        Ok(handled)
+    }
 }
 
 impl InboundComms for HubInboundStore {
@@ -170,7 +198,29 @@ impl InboundComms for HubInboundStore {
     fn register_session<'a>(&'a self, external_id: &'a str) -> InboundCall<'a, Uuid> {
         match self.supplied() {
             Some(actions) => actions.register_session(external_id),
-            None => Box::pin(async { Err("comms session registration is unavailable".into()) }),
+            None => Box::pin(async move {
+                let registration = Registration {
+                    external_id,
+                    source: "comms",
+                    machine_id: self.machine_id,
+                    project_id: PERSONAL_PROJECT,
+                    transcript_path: None,
+                    git_branch: None,
+                    parent_session_id: None,
+                    agent_run_id: None,
+                    agent_depth: 0,
+                    sandbox_enabled: None,
+                    sandbox_policy_hash: None,
+                };
+                let session = self
+                    .pool
+                    .transaction(None, async |tx| -> anyhow::Result<_> {
+                        Ok(register_session_in(tx, &registration).await?)
+                    })
+                    .await
+                    .map_err(|_| REGISTRATION_FAILED)?;
+                Ok(session.id)
+            }),
         }
     }
 
@@ -225,7 +275,7 @@ impl InboundComms for HubInboundStore {
         }
         match self.supplied() {
             Some(actions) => self.telegram.settle_callback(actions, channel, message),
-            None => Box::pin(async { Ok(false) }),
+            None => Box::pin(async move { Ok(self.operator.settle_question(channel, message)) }),
         }
     }
 
@@ -259,8 +309,13 @@ impl InboundComms for HubInboundStore {
                 Answers::Supplied(actions) => {
                     actions.handle_session_action(channel, message).await?
                 }
-                Answers::Native { controller, .. } => {
-                    controller.handle(&channel.name, message).await?
+                Answers::Native {
+                    controller,
+                    questions,
+                    ..
+                } => {
+                    self.answer_question(questions, channel, message).await?
+                        || controller.handle(&channel.name, message).await?
                 }
             };
             if handled {
@@ -352,9 +407,12 @@ impl InboundComms for HubInboundStore {
         channel: &'a ChannelConfig,
         message: &'a CommsMessage,
     ) -> InboundCall<'a, QuestionRoute> {
-        match self.supplied() {
-            Some(actions) => actions.classify_operator_question(channel, message),
-            None => Box::pin(async { Ok(QuestionRoute::NoMatch) }),
+        match &self.answers {
+            Answers::Supplied(actions) => actions.classify_operator_question(channel, message),
+            Answers::Native { questions, .. } => Box::pin(async move {
+                let route = questions.classify(channel, message).await;
+                Ok(route.map_err(|_| QUESTION_FAILED)?)
+            }),
         }
     }
 
@@ -364,7 +422,10 @@ impl InboundComms for HubInboundStore {
     ) -> InboundCall<'a, bool> {
         match self.supplied() {
             Some(actions) => actions.claim_operator_question(claim),
-            None => Box::pin(async { Err(NO_QUESTIONS.into()) }),
+            None => Box::pin(async move {
+                let claimed = store::claim_operator_question(&self.pool, claim).await;
+                Ok(claimed.map_err(|_| QUESTION_FAILED)?)
+            }),
         }
     }
 
@@ -374,9 +435,14 @@ impl InboundComms for HubInboundStore {
         message: &'a CommsMessage,
         claim: &'a OperatorQuestionClaim,
     ) -> InboundCall<'a, AppliedQuestion> {
-        match self.supplied() {
-            Some(actions) => actions.apply_operator_question(channel, message, claim),
-            None => Box::pin(async { Err(NO_QUESTIONS.into()) }),
+        match &self.answers {
+            Answers::Supplied(actions) => actions.apply_operator_question(channel, message, claim),
+            // One lease for the whole apply. If it ends first, the claim stays for the next one.
+            Answers::Native { questions, .. } => Box::pin(async move {
+                let apply = questions.apply_claim(channel, message, claim);
+                let applied = self.operator.lease().scope(apply).await;
+                Ok(applied.map_err(|_| QUESTION_FAILED)?)
+            }),
         }
     }
 

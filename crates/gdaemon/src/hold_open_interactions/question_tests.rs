@@ -208,18 +208,28 @@ impl Rig {
         call: &str,
         authority: Option<&InteractionAuthority>,
     ) -> Result<Option<Value>> {
+        let asked = self.unbounded(session, hook, call, authority);
+        timeout(BOUND + BOUND, asked)
+            .await
+            .context("the question still waits")?
+    }
+
+    /// The same without a time limit of the test's own, for a row that moves the clock.
+    async fn unbounded(
+        &self,
+        session: Uuid,
+        hook: Hook,
+        call: &str,
+        authority: Option<&InteractionAuthority>,
+    ) -> Result<Option<Value>> {
         let admission = HoldAdmission {
             authority,
             deadline: tokio::time::Instant::now() + BOUND,
             write_timeout: BOUND,
         };
-        let input = input();
-        let asked = self
-            .interactions
-            .terminal_question(session, hook, call, &input, admission);
-        timeout(BOUND + BOUND, asked)
+        self.interactions
+            .terminal_question(session, hook, call, &input(), admission)
             .await
-            .context("the question still waits")?
     }
 
     async fn ask(&self, authority: Option<&InteractionAuthority>) -> Result<Option<Value>> {
@@ -383,6 +393,81 @@ async fn serial_db_a_lease_lost_after_the_row_expires_it_unsent() -> Result<()> 
     Ok(())
 }
 
+/// A press admitted under an earlier lease writes nothing, through the controller or straight at
+/// the store; the same press under the current lease answers.
+#[tokio::test]
+async fn serial_db_a_press_from_a_lost_lease_answers_nothing() -> Result<()> {
+    let rig = Rig::new().await?;
+    let proof = rig.proof();
+    let (answer, id) = while_asked(&rig, rig.ask(Some(&proof)), async {
+        let id = pending_id(&rig.db).await?;
+        let lost = rig.db.pool.capture_fence();
+        rig.db
+            .admin
+            .batch_execute("UPDATE deployment_runtime SET fencing_epoch = 2")
+            .await?;
+        rig.db
+            .pool
+            .rebind_fence(WriteFence::new(rig.fence.token(), 2));
+
+        let resolve = rig.db.store.resolve(id, "answer", None);
+        assert!(lost.clone().scope(resolve).await.is_err());
+        assert_eq!(rig.db.row(id).await?.0, "pending");
+        assert!(lost.scope(rig.press(1)).await.is_err());
+        assert_eq!(rig.db.row(id).await?.0, "pending");
+
+        assert!(rig.press(1).await?);
+        Ok(id)
+    })
+    .await?;
+    assert!(answer?.is_some());
+    let (status, decision, response, _) = rig.db.row(id).await?;
+    assert_eq!(
+        (status.as_str(), decision.as_deref()),
+        ("resolved", Some("answer"))
+    );
+    let answers = json!({"Which path?": "Right"});
+    assert_eq!(
+        response,
+        Some(json!({"source": "telegram", "answers": answers}))
+    );
+    Ok(())
+}
+
+/// The clock stands still only while it is moved, so no timer of the real hub fires with it.
+async fn advance(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+/// Nobody answers: the window closes after 110 seconds and the terminal keeps its prompt.
+#[tokio::test]
+async fn serial_db_an_unanswered_question_closes_after_110_seconds() -> Result<()> {
+    let rig = Rig::new().await?;
+    let proof = rig.proof();
+    let asked = rig.unbounded(SESSION, Hook::Permission, CALL, Some(&proof));
+    let (answer, id) = while_asked(&rig, asked, async {
+        let id = pending_id(&rig.db).await?;
+        advance(100).await;
+        assert_eq!(rig.db.row(id).await?.0, "pending");
+        advance(11).await;
+        Ok(id)
+    })
+    .await?;
+    assert_eq!(answer?, None);
+    assert_eq!(
+        rig.db.row(id).await?,
+        ("expired".into(), Some("timeout".into()), None, true)
+    );
+    let edits = rig.chat.edits.lock().unwrap().clone();
+    let (text, keyboard) = edits.last().context("the question is retired")?;
+    assert!(text.contains("Telegram answer window closed"), "{text}");
+    assert_eq!(*keyboard, None);
+    assert_eq!(rig.db.store.waiter_count(), 0);
+    Ok(())
+}
+
 /// The tool ran, so the question was answered in the terminal. That needs no proof: it can only
 /// end a wait.
 #[tokio::test]
@@ -425,6 +510,7 @@ async fn serial_db_a_failed_question_never_approves() -> Result<()> {
     assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
     assert_eq!((rig.rows().await?, rig.sent()), (1, 1));
     assert_eq!(rig.db.store.count_pending(SESSION).await?, 0);
+    assert_eq!(rig.db.store.waiter_count(), 0, "nobody waits any more");
 
     rig.db
         .admin

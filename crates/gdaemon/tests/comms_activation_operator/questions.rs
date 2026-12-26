@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use gobby_comms::model::ChannelConfig;
+use gobby_comms::runtime::ActiveChannels;
 use gobby_comms::telegram_questions::{
     InteractionResult, NewInteraction, PendingInteractions, QuestionError,
 };
@@ -19,7 +20,7 @@ use uuid::Uuid;
 
 use super::agent_menu::{Keyboard, keyboard, says, typed_update};
 use super::native_actions::Native;
-use super::{WAIT, deliver_telegram_update, telegram_channel};
+use super::{WAIT, deliver_telegram_update, outbound, telegram_channel};
 
 const PERSONAL: Uuid = Uuid::from_u128(0x0006_0887);
 
@@ -97,6 +98,131 @@ impl Pending {
     }
 }
 
+/// A button of a sent message.
+struct Button {
+    message: i64,
+    data: String,
+}
+
+impl Button {
+    /// The update of `sender` pressing it in `chat`.
+    fn pressed(
+        &self,
+        native: &Native,
+        sender: i64,
+        chat: i64,
+        thread: Option<i64>,
+    ) -> Result<Value> {
+        let id = 20_000 + i64::try_from(native.loopback.requests.lock().unwrap().calls.len())?;
+        let kind = if chat < 0 { "supergroup" } else { "private" };
+        let mut message = json!({"message_id": self.message, "chat": {"id": chat, "type": kind}});
+        if let Some(thread) = thread {
+            message["message_thread_id"] = json!(thread);
+            message["is_topic_message"] = json!(true);
+        }
+        Ok(json!({
+            "update_id": id,
+            "callback_query": {
+                "id": format!("press-{id}-{}-{sender}-{chat}", self.message),
+                "from": {"id": sender},
+                "message": message,
+                "data": self.data,
+            },
+        }))
+    }
+}
+
+/// An approval that `holder` asks for in `chat`: its stored row and its button.
+async fn approval(
+    native: &Native,
+    channel: &ChannelConfig,
+    holder: Uuid,
+    chat: i64,
+    thread: Option<i64>,
+) -> Result<(Uuid, Button)> {
+    let runtime = native.rig.activation.runtime();
+    let active = runtime.active_channel(&channel.name);
+    let active = active.context("active Telegram")?;
+    let source = Uuid::new_v4();
+    let buttons = json!([[{"text": "Approve", "value": "approve"}]]);
+    let mut message = outbound("Deploy it?");
+    message.id = Some(source.to_string());
+    message.platform_destination = chat.to_string();
+    message.platform_thread_id = thread.map(|thread| thread.to_string());
+    message.session_id = Some(holder.to_string());
+    message.metadata = Map::from_iter([("inline_keyboard".into(), buttons.clone())]);
+    let platform = active.adapter.outbound(&message).await?;
+    let platform = platform.context("the approval was delivered")?;
+    let sent = native.sends().pop().context("a sent approval")?;
+    let keyboard = keyboard(&sent);
+    let (_, data) = keyboard.iter().flatten().next().context("a button")?;
+    let metadata = json!({"platform_destination": chat.to_string(), "inline_keyboard": buttons});
+    let client = native.rig.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO comms_messages \
+               (id, channel_id, direction, content, content_type, platform_message_id, \
+                platform_thread_id, session_id, status, metadata_json) \
+             VALUES ($1, $2, 'outbound', 'Deploy it?', 'text', $3, $4, $5, 'sent', $6)",
+            &[
+                &source,
+                &channel.id,
+                &platform,
+                &message.platform_thread_id,
+                &holder,
+                &metadata,
+            ],
+        )
+        .await?;
+    let button = Button {
+        message: platform.parse()?,
+        data: data.clone(),
+    };
+    Ok((source, button))
+}
+
+/// Delivers `update`, a press on the approval `source`, which must change and send nothing.
+async fn approval_refused(
+    native: &Native,
+    channel: &ChannelConfig,
+    source: Uuid,
+    update: &Value,
+) -> Result<()> {
+    let state = async || -> Result<(String, String, Value, i64)> {
+        let client = native.rig.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT content, status, metadata_json, \
+                        (SELECT count(*) FROM comms_messages \
+                         WHERE channel_id = $2 AND content_type = 'callback') \
+                 FROM comms_messages WHERE id = $1",
+                &[&source, &channel.id],
+            )
+            .await?;
+        Ok((row.get(0), row.get(1), row.get(2), row.get(3)))
+    };
+    let before = (state().await?, native.sends().len(), native.edits().len());
+    deliver_telegram_update(&native.rig, channel, update).await?;
+    let after = (state().await?, native.sends().len(), native.edits().len());
+    assert_eq!(after, before, "{update}");
+    assert!(native.mailbox().await?.is_empty(), "{update}");
+    Ok(())
+}
+
+/// Adds `values` to the channel's stored and given configuration.
+async fn configure(native: &Native, channel: &mut ChannelConfig, values: Value) -> Result<()> {
+    let client = native.rig.pool.get().await?;
+    client
+        .execute(
+            "UPDATE comms_channels SET config_json = config_json || $2 WHERE id = $1",
+            &[&channel.id, &values],
+        )
+        .await?;
+    let values = values.as_object().cloned().unwrap_or_default();
+    channel.config_json.extend(values);
+    Ok(())
+}
+
 /// A question that waits in the operator's chat.
 struct Asked {
     channel: ChannelConfig,
@@ -148,6 +274,12 @@ impl Asked {
 
     /// The update of `sender` pressing the button `text` of the question in `chat`.
     async fn press(&self, native: &Native, text: &str, sender: i64, chat: i64) -> Result<Value> {
+        self.button(native, text)
+            .await?
+            .pressed(native, sender, chat, None)
+    }
+
+    async fn button(&self, native: &Native, text: &str) -> Result<Button> {
         let (_, data) = self
             .keyboard
             .iter()
@@ -163,17 +295,10 @@ impl Asked {
                 &[&self.channel.id],
             )
             .await?;
-        let message: i64 = row.get::<_, String>(0).parse()?;
-        let id = 20_000 + i64::try_from(native.loopback.requests.lock().unwrap().calls.len())?;
-        Ok(json!({
-            "update_id": id,
-            "callback_query": {
-                "id": format!("question-{id}-{sender}-{chat}"),
-                "from": {"id": sender},
-                "message": {"message_id": message, "chat": {"id": chat, "type": "private"}},
-                "data": data,
-            },
-        }))
+        Ok(Button {
+            message: row.get::<_, String>(0).parse()?,
+            data: data.clone(),
+        })
     }
 
     async fn operator_press(&self, native: &Native, text: &str) -> Result<()> {
@@ -428,7 +553,9 @@ async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
     let rig = &native.rig;
     let channel = shared_channel(&native, "register-first").await?;
     let other = shared_channel(&native, "register-second").await?;
+    let taken = shared_channel(&native, "register-third").await?;
     let key = format!("comms:{}:4999", channel.id);
+    let taken_key = format!("comms:{}:4999", taken.id);
     let elsewhere = Uuid::new_v4();
     let client = rig.pool.get().await?;
     client
@@ -437,18 +564,27 @@ async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
             &[&elsewhere, &elsewhere.to_string(), &rig.owner],
         )
         .await?;
-    // The same external id under another source, and on another machine.
-    let bystanders = [(rig.machine, "codex"), (elsewhere, "comms")];
-    for (machine, source) in bystanders {
+    // The same external id under another source, and one that another machine owns.
+    let bystanders = [
+        (&key, rig.machine, "codex"),
+        (&taken_key, elsewhere, "comms"),
+    ];
+    for (key, machine, source) in bystanders {
         client
             .execute(
                 "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
                  VALUES ($1, $2, $3, $4, $5, 'ended')",
-                &[&Uuid::new_v4(), &key, &machine, &source, &native.project],
+                &[&Uuid::new_v4(), key, &machine, &source, &native.project],
             )
             .await?;
     }
     drop(client);
+
+    // As in Python, registration refuses the identity another machine owns.
+    let refused = deliver_telegram_update(rig, &taken, &message_of(4999, 900, "hello")).await;
+    assert!(refused.is_err());
+    let (_, identities, messages) = traces(&native, &taken, 4999).await?;
+    assert_eq!((identities, messages), (0, vec![]));
 
     let session = stored_session(&native, &channel, 901).await?;
     assert_eq!(stored_session(&native, &channel, 902).await?, session);
@@ -457,9 +593,9 @@ async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
     let client = rig.pool.get().await?;
     let rows = client
         .query(
-            "SELECT id, machine_id, source, session_type, project_id, status FROM sessions \
-             WHERE external_id = $1",
-            &[&key],
+            "SELECT id, machine_id, source, session_type, project_id, status, external_id \
+             FROM sessions WHERE external_id = ANY($1)",
+            &[&vec![key.clone(), taken_key.clone()]],
         )
         .await?;
     assert_eq!(rows.len(), 3, "one new row");
@@ -473,7 +609,8 @@ async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
             assert_eq!(project, PERSONAL);
             assert_eq!(status, "active");
         } else {
-            assert!(bystanders.contains(&(machine, source.as_str())));
+            let owner = row.get::<_, String>(6);
+            assert!(bystanders.contains(&(&owner, machine, source.as_str())));
             assert_eq!((project, status.as_str()), (native.project, "ended"));
         }
     }
@@ -556,17 +693,8 @@ async fn a_registered_sender_has_no_operator_rights() -> Result<()> {
     let native = registering().await?;
     let holder = native.seat("active").await?;
     let mut channel = native.saved_channel("register-rights", holder).await?;
-    let senders = json!(["4200", "4999"]);
-    let client = native.rig.pool.get().await?;
-    client
-        .execute(
-            "UPDATE comms_channels \
-             SET config_json = jsonb_set(config_json, '{allow_from}', $2) WHERE id = $1",
-            &[&channel.id, &senders],
-        )
-        .await?;
-    drop(client);
-    channel.config_json.insert("allow_from".into(), senders);
+    let senders = json!({"allow_from": ["4200", "4999"]});
+    configure(&native, &mut channel, senders).await?;
     let asked = Asked::on(&native, channel, holder).await?;
     let session = stored_session(&native, &asked.channel, 901).await?;
     assert_ne!(session, holder);
@@ -596,7 +724,53 @@ async fn a_registered_sender_has_no_operator_rights() -> Result<()> {
     let own = timeout(WAIT, own).await.context("a question was asked")??;
     assert_eq!(own, None);
     assert_eq!(native.sends().len(), before, "{:?}", native.sends());
+
+    // The native owner still refuses every approval press, the operator's own included.
+    let (source, approve) = approval(&native, &asked.channel, holder, 4200, None).await?;
+    for chat in [4999, 4200] {
+        let update = approve.pressed(&native, 4999, chat, None)?;
+        approval_refused(&native, &asked.channel, source, &update).await?;
+    }
     asked.answer.abort();
     native.rig.activation.runtime().stop().await;
     Ok(())
+}
+
+/// As in Python, anyone the group's policy admits may answer in the question's topic. That
+/// covers questions only, and the answer is stored with the identity of who gave it.
+#[tokio::test]
+async fn an_admitted_topic_member_answers_a_question_but_no_approval() -> Result<()> {
+    const GROUP: i64 = -1_004_200;
+    const TOPIC: Option<i64> = Some(7);
+    let native = Native::new().await?;
+    let holder = native.seat("active").await?;
+    let targets = json!({"topic:-1004200:7": holder});
+    let mut channel = native.saved_targets("question-topic", targets).await?;
+    let groups = json!({"groups": {"-1004200": {"allow_from": ["4200", "4999"]}}});
+    configure(&native, &mut channel, groups).await?;
+    let asked = Asked::on(&native, channel, holder).await?;
+
+    let (source, approve) = approval(&native, &asked.channel, holder, GROUP, TOPIC).await?;
+    let update = approve.pressed(&native, 4999, GROUP, TOPIC)?;
+    approval_refused(&native, &asked.channel, source, &update).await?;
+
+    let right = asked.button(&native, "Right").await?;
+    let stranger = right.pressed(&native, 5999, GROUP, TOPIC)?;
+    deliver_telegram_update(&native.rig, &asked.channel, &stranger).await?;
+    assert!(asked.pending.attempts().is_empty(), "a stranger answered");
+    let update = right.pressed(&native, 4999, GROUP, TOPIC)?;
+    deliver_telegram_update(&native.rig, &asked.channel, &update).await?;
+    let client = native.rig.pool.get().await?;
+    let senders = client
+        .query(
+            "SELECT identity.external_user_id FROM comms_messages AS message \
+             LEFT JOIN comms_identities AS identity ON identity.id = message.identity_id \
+             WHERE message.channel_id = $1 AND message.content_type = 'callback'",
+            &[&asked.channel.id],
+        )
+        .await?;
+    let senders: Vec<Option<String>> = senders.iter().map(|row| row.get(0)).collect();
+    assert_eq!(senders, [Some("4999".to_owned())]);
+    drop(client);
+    asked.answered(&native, "Right").await
 }

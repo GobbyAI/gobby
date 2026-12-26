@@ -47,6 +47,7 @@ mod settled;
 mod store;
 pub(super) use menu::{is_agent_command, is_agent_menu};
 use settled::Settled;
+pub(super) use settled::is_question_press;
 use store::{OperatorStore, ProjectSessions};
 
 /// Builds a Telegram adapter with the writer owned by this composition.

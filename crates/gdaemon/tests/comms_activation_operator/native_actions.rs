@@ -599,7 +599,7 @@ async fn an_interrupted_delivery_is_settled_once_and_keeps_its_wake() -> Result<
     Ok(())
 }
 
-/// Until a question controller is composed, an answer is an ordinary message.
+/// The replied-to message names no pending question, so the reply is an ordinary message.
 #[tokio::test]
 async fn a_reply_to_a_question_reaches_the_session_as_a_message() -> Result<()> {
     let native = Native::new().await?;

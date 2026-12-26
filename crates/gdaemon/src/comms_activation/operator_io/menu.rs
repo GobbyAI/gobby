@@ -210,11 +210,6 @@ impl ChunkRecorder for OneChunk {
 }
 
 impl NativeOperator {
-    fn lease(&self) -> FenceCapture {
-        let pool = &self.store.pool;
-        FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence())
-    }
-
     /// Answers a typed `/agent` with the menu, or says why the sender gets none.
     pub(in crate::comms_activation) async fn agent_command(
         &self,
