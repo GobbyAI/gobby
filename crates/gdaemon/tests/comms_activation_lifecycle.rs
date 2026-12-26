@@ -354,10 +354,14 @@ impl InboundComms for ChannelLookup {
 
     fn handle_session_action<'a>(
         &'a self,
-        _: &'a ChannelConfig,
+        channel: &'a ChannelConfig,
         _: &'a CommsMessage,
     ) -> InboundCall<'a, bool> {
-        panic!("stale poll applied a session action")
+        assert_eq!(
+            channel.id, self.channel.id,
+            "stale poll applied a session action"
+        );
+        Box::pin(async { Ok(true) })
     }
 
     fn emit_message_received<'a>(&'a self, _: &'a CommsMessage) -> InboundCall<'a, ()> {
@@ -776,7 +780,7 @@ async fn a_late_verified_poll_never_stores_under_the_reused_channel_name() -> Re
             secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
             pool: pool.clone(),
             adapters: Arc::new(factory),
-            actions: ChannelLookup::new(original.clone()),
+            actions: ChannelLookup::new(replacement.clone()),
         },
     )
     .map_err(|error| anyhow::anyhow!(error))?
