@@ -2,8 +2,8 @@
 
 use super::operator::OperatorOutput;
 use super::operator_dispatch::OperatorContext;
-use gobby_core::pid_file::CheckedDaemonIdentity;
 pub use gobby_core::pid_file::ServiceStopRecovery;
+use gobby_core::pid_file::{CheckedDaemonIdentity, UNSETTLED_SERVICE_STOP};
 
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod launchd;
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 mod stop_client;
 #[cfg(unix)]
 mod systemd;
@@ -37,7 +37,7 @@ use super::gdaemon_exec::Gdaemon;
 use gobby_core::pid_file::{
     cancel_issued_service_reservation, probe_daemon_lock, recover_service_stop_hold,
     require_service_stop_claim, service_start_acknowledged, PidFileClaim, ProbeState,
-    ServiceReservation, UNSETTLED_SERVICE_STOP,
+    ServiceReservation,
 };
 
 const USAGE: &str = "Usage: gobby service [OPTIONS] COMMAND [ARGS]...";
@@ -181,7 +181,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
                 (verb, yes),
                 &context,
                 &paths,
-                backend,
+                (backend, StopDispatch::Gated(&runtime)),
                 manager,
                 confirm_uninstall,
                 await_successor,
@@ -320,6 +320,14 @@ impl ServicePaths {
 type Manager<'a> = dyn FnMut(&Path, &[&OsStr]) -> io::Result<Output> + 'a;
 
 #[cfg(unix)]
+#[derive(Clone, Copy)]
+enum StopDispatch<'a> {
+    Gated(&'a tokio::runtime::Handle),
+    #[cfg(test)]
+    Fake,
+}
+
+#[cfg(unix)]
 const STOP_FIRST: &str = "Could not establish that the daemon is stopped. Run `gobby stop` first.";
 
 #[cfg(unix)]
@@ -399,12 +407,24 @@ fn stop_with_hold(
     backend: Backend,
     stopped: Option<&CheckedDaemonIdentity>,
     manager: &mut Manager<'_>,
+    dispatch: StopDispatch<'_>,
     stop: impl FnOnce(&mut Manager<'_>) -> io::Result<()>,
 ) -> Result<(), &'static str> {
-    let hold = claim
+    let mut hold = claim
         .begin_service_stop(backend.name(), stopped)
         .map_err(|_| UNSETTLED_SERVICE_STOP)?;
-    stop(manager).map_err(|_| UNSETTLED_SERVICE_STOP)?;
+    match dispatch {
+        StopDispatch::Gated(runtime) => stop(&mut |program, args| {
+            runtime.block_on(stop_client::gated_stop_output(
+                program,
+                args,
+                |pid, birth| claim.publish_service_stop_client(&mut hold, pid, birth),
+            ))
+        }),
+        #[cfg(test)]
+        StopDispatch::Fake => stop(manager),
+    }
+    .map_err(|_| UNSETTLED_SERVICE_STOP)?;
     if !backend.stop_settled(manager).unwrap_or(false) {
         return Err(UNSETTLED_SERVICE_STOP);
     }
@@ -427,7 +447,7 @@ fn run_with(
                 (verb, yes),
                 context,
                 paths,
-                backend,
+                (backend, StopDispatch::Fake),
                 manager,
                 || false,
                 |_| true,
@@ -446,7 +466,7 @@ fn execute(
     (verb, yes): (Verb, bool),
     context: &OperatorContext,
     paths: &ServicePaths,
-    backend: Backend,
+    (backend, stop_dispatch): (Backend, StopDispatch<'_>),
     mut manager: impl FnMut(&Path, &[&OsStr]) -> io::Result<Output>,
     confirm: impl FnOnce() -> bool,
     successor: impl FnOnce(&Path) -> bool,
@@ -489,7 +509,14 @@ fn execute(
                 .map_err(|_| UNIT_HOME)?;
             match_start_path(loaded.as_deref(), &pid)?;
             if matches!(backend, Backend::Launchd) {
-                stop_with_hold(&mut claim, backend, None, &mut manager, launchd::unload)?;
+                stop_with_hold(
+                    &mut claim,
+                    backend,
+                    None,
+                    &mut manager,
+                    stop_dispatch,
+                    launchd::unload,
+                )?;
             }
             let reservation = claim
                 .into_service_reservation(backend.name())
@@ -534,7 +561,14 @@ fn execute(
                 )
                 .map_err(|_| "Could not represent the service paths in the unit.")?;
                 if matches!(backend, Backend::Launchd) {
-                    stop_with_hold(&mut claim, backend, None, &mut manager, launchd::unload)?;
+                    stop_with_hold(
+                        &mut claim,
+                        backend,
+                        None,
+                        &mut manager,
+                        stop_dispatch,
+                        launchd::unload,
+                    )?;
                 }
                 publish_unit(&unit, &paths.gobby_home.join("logs"), &rendered)
                     .map_err(|_| "Could not publish the service file.")?;
@@ -561,13 +595,24 @@ fn execute(
                     return Err("Service is not installed. Run `gobby service install`.");
                 }
                 match_start_path(loaded.as_deref(), &pid)?;
-                remove_or_disable(backend, verb, &unit, &mut manager, &mut claim)
+                remove_or_disable(
+                    backend,
+                    verb,
+                    &unit,
+                    &mut manager,
+                    &mut claim,
+                    stop_dispatch,
+                )
             }
             Verb::Status | Verb::Enable => unreachable!(),
         }
     })();
     match result {
         Ok(message) => output(0, message, ""),
+        Err(UNSETTLED_SERVICE_STOP) => {
+            let message = service_stop_hold_refusal(&paths.pid_file());
+            output(1, "", format!("{message}\n"))
+        }
         Err(message) => output(1, "", format!("{message}\n")),
     }
 }
@@ -594,8 +639,9 @@ fn remove_or_disable(
     unit: &Path,
     manager: &mut Manager<'_>,
     claim: &mut PidFileClaim,
+    dispatch: StopDispatch<'_>,
 ) -> Result<String, &'static str> {
-    stop_with_hold(claim, backend, None, manager, |manager| {
+    stop_with_hold(claim, backend, None, manager, dispatch, |manager| {
         backend.change(verb, unit, manager)
     })?;
     let platform = backend.platform();
@@ -728,6 +774,17 @@ pub async fn service_restart(
     service_control(context, Control::Restart, Some(stopped)).await
 }
 
+/// Explain a stop hold without exposing any contents of the singleton record.
+pub fn service_stop_hold_refusal(pid_file: &std::path::Path) -> String {
+    let mut lock = pid_file.as_os_str().to_os_string();
+    lock.push(".lock");
+    let lock = std::path::PathBuf::from(lock);
+    format!(
+        "{UNSETTLED_SERVICE_STOP} Singleton lock: {}. An unreadable lock record requires operator inspection before recovery.",
+        lock.display()
+    )
+}
+
 /// Recover a prior manager stop before generic singleton refusal in `gobby stop`.
 pub async fn recover_service_stop(
     context: &OperatorContext,
@@ -745,6 +802,7 @@ pub async fn recover_service_stop(
             recover_stop_with(&pid, backend, &mut |program, args| {
                 runtime.block_on(manager_output(program, args))
             })
+            .map_err(|error| io::Error::new(error.kind(), service_stop_hold_refusal(&pid)))
         })
         .await
         .map_err(io::Error::other)?
@@ -785,6 +843,7 @@ async fn service_control(
                 stopped.as_ref(),
                 manager,
                 await_successor,
+                StopDispatch::Gated(&runtime),
             )
         })
         .await
@@ -808,7 +867,15 @@ fn control_with(
     manager: impl FnMut(&Path, &[&OsStr]) -> io::Result<Output>,
     successor: impl FnOnce(&Path) -> bool,
 ) -> io::Result<()> {
-    control_with_identity(operation, paths, backend, None, manager, successor)
+    control_with_identity(
+        operation,
+        paths,
+        backend,
+        None,
+        manager,
+        successor,
+        StopDispatch::Fake,
+    )
 }
 
 #[cfg(unix)]
@@ -833,6 +900,7 @@ fn control_with_identity(
     stopped: Option<&CheckedDaemonIdentity>,
     mut manager: impl FnMut(&Path, &[&OsStr]) -> io::Result<Output>,
     successor: impl FnOnce(&Path) -> bool,
+    stop_dispatch: StopDispatch<'_>,
 ) -> io::Result<()> {
     let unit = paths.unit(backend);
     let existing = check_unit(backend, &unit, paths)
@@ -840,14 +908,24 @@ fn control_with_identity(
         .ok_or(io::ErrorKind::NotFound)?;
     let pid = existing.pid_file;
     if operation == Control::Stop {
-        match recover_stop_with(&pid, backend, &mut manager)? {
+        match recover_stop_with(&pid, backend, &mut manager)
+            .map_err(|error| io::Error::new(error.kind(), service_stop_hold_refusal(&pid)))?
+        {
             ServiceStopRecovery::NoHold => {}
             ServiceStopRecovery::Cleared => return Ok(()),
-            ServiceStopRecovery::Unsettled => return Err(io::Error::other(UNSETTLED_SERVICE_STOP)),
+            ServiceStopRecovery::Unsettled => {
+                return Err(io::Error::other(service_stop_hold_refusal(&pid)));
+            }
         }
     }
-    let mut claim = claim_checked_stop(&pid, stopped)
-        .map_err(|message| io::Error::new(io::ErrorKind::WouldBlock, message))?;
+    let mut claim = claim_checked_stop(&pid, stopped).map_err(|message| {
+        let reason = if message == UNSETTLED_SERVICE_STOP {
+            service_stop_hold_refusal(&pid)
+        } else {
+            message.to_owned()
+        };
+        io::Error::new(io::ErrorKind::WouldBlock, reason)
+    })?;
     let loaded = check_loaded(backend, &unit, paths, Some(&existing.text), &mut manager)
         .map_err(|_| io::Error::other(UNIT_HOME))?;
     if operation != Control::Stop {
@@ -859,12 +937,13 @@ fn control_with_identity(
             backend,
             stopped,
             &mut manager,
+            stop_dispatch,
             |manager| match backend {
                 Backend::Launchd => launchd::unload(manager),
                 Backend::Systemd => systemd::control("stop", manager),
             },
         )
-        .map_err(io::Error::other)?;
+        .map_err(|_| io::Error::other(service_stop_hold_refusal(&pid)))?;
     }
     if operation != Control::Stop {
         let reservation = claim.into_service_reservation(backend.name())?;

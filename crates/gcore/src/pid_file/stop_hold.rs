@@ -9,13 +9,19 @@ use std::io;
 #[cfg(unix)]
 use super::{
     CheckedDaemonIdentity, LockFile, PidFileClaim, ProcessObservation, Role, checked_daemon,
-    current_boot_id, invalid, next_generation, now, other_pid_alive, platform, read_lock_bytes,
-    read_record, role_record, suffixed, try_lock, write_record, write_role,
+    current_boot_id, encode_record, invalid, next_generation, now, other_pid_alive, platform,
+    read_lock_bytes, read_record, role_record, suffixed, try_lock, write_record, write_role,
 };
+#[cfg(unix)]
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use serde_json::value::to_raw_value;
 #[cfg(unix)]
-use std::{fs::OpenOptions, path::Path};
+use std::{
+    fs::OpenOptions,
+    io::{Seek, SeekFrom, Write},
+    path::Path,
+};
 
 pub const UNSETTLED_SERVICE_STOP: &str =
     "Service stop incomplete: the stop is unsettled. Run `gobby stop` to check and clear the hold.";
@@ -45,12 +51,16 @@ pub(super) fn read_startable(file: &mut File) -> io::Result<Option<PidRecord>> {
 
 #[cfg(unix)]
 fn stopped_process_is_gone(stopped: &CheckedDaemonIdentity) -> bool {
-    match platform::observe(stopped.pid) {
-        ProcessObservation::Gone | ProcessObservation::Exited => true,
-        ProcessObservation::Live => checked_daemon::live_birth_time_bits(stopped.pid)
-            .is_some_and(|birth| birth != stopped.birth_time_bits),
-        ProcessObservation::Indeterminate => false,
-    }
+    process_has_exited(stopped.pid)
+}
+
+#[cfg(unix)]
+fn process_has_exited(pid: u32) -> bool {
+    pid != 0
+        && matches!(
+            platform::observe(pid),
+            ProcessObservation::Gone | ProcessObservation::Exited
+        )
 }
 
 #[cfg(unix)]
@@ -78,6 +88,24 @@ const STOP_MARKER: &str = "stop-not-settled";
 pub struct ServiceStopHold {
     snapshot: Vec<u8>,
     stopped: Option<CheckedDaemonIdentity>,
+    client: Option<StopClient>,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize, Serialize)]
+struct StopClient {
+    pid: u32,
+    birth_time_bits: u64,
+}
+
+#[cfg(unix)]
+impl StopClient {
+    fn has_exited(&self) -> bool {
+        let birth = f64::from_bits(self.birth_time_bits);
+        // A changed birth on an occupied PID alone is insufficient: the Linux
+        // epoch observation can shift when wall time is adjusted.
+        birth.is_finite() && birth > 0.0 && process_has_exited(self.pid)
+    }
 }
 
 #[cfg(unix)]
@@ -113,7 +141,56 @@ impl PidFileClaim {
         Ok(ServiceStopHold {
             snapshot: read_lock_bytes(file)?,
             stopped: stopped.cloned(),
+            client: None,
         })
+    }
+
+    /// Attach the checked submission client before its pipe is released.
+    pub fn publish_service_stop_client(
+        &mut self,
+        hold: &mut ServiceStopHold,
+        pid: u32,
+        birth_time_bits: u64,
+    ) -> io::Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .filter(|_| self.role == Role::Maintenance)
+            .ok_or_else(|| invalid("service stop requires maintenance"))?;
+        if hold.client.is_some()
+            || read_lock_bytes(file)? != hold.snapshot
+            || checked_daemon::live_birth_time_bits(pid) != Some(birth_time_bits)
+        {
+            return Err(invalid(UNSETTLED_SERVICE_STOP));
+        }
+        let mut record =
+            super::decode_record(&hold.snapshot).ok_or_else(|| invalid(UNSETTLED_SERVICE_STOP))?;
+        let mut payload = hold_payload(&record).ok_or_else(|| invalid(UNSETTLED_SERVICE_STOP))?;
+        let client = StopClient {
+            pid,
+            birth_time_bits,
+        };
+        payload
+            .as_object_mut()
+            .ok_or_else(|| invalid(UNSETTLED_SERVICE_STOP))?
+            .insert(
+                "client".into(),
+                serde_json::to_value(&client).map_err(io::Error::other)?,
+            );
+        record.insert(
+            "reservation".into(),
+            to_raw_value(&payload).map_err(io::Error::other)?,
+        );
+        let bytes = encode_record(&record)?;
+        // Keep this inode and never create an empty interval. A torn update
+        // leaves nonempty unverifiable bytes, which cannot authorize startup.
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&bytes)?;
+        file.set_len(bytes.len() as u64)?;
+        file.sync_all()?;
+        hold.snapshot = bytes;
+        hold.client = Some(client);
+        Ok(())
     }
 
     pub fn finish_service_stop(&mut self, hold: ServiceStopHold) -> io::Result<()> {
@@ -133,6 +210,7 @@ impl PidFileClaim {
 impl ServiceStopHold {
     fn can_clear(&self, file: &mut File, pid_file: &Path) -> io::Result<bool> {
         Ok(self.stopped.as_ref().is_none_or(stopped_process_is_gone)
+            && self.client.as_ref().is_none_or(StopClient::has_exited)
             && !other_pid_alive(pid_file)
             && read_lock_bytes(file)? == self.snapshot)
     }
@@ -170,6 +248,12 @@ pub fn recover_service_stop_hold(
     let Some(payload) = record.as_ref().and_then(hold_payload) else {
         return Ok(NoHold);
     };
+    let Some(record) = record else {
+        return Ok(Unsettled);
+    };
+    if encode_record(&record)? != snapshot {
+        return Ok(Unsettled);
+    }
     let (Some(backend), Some(STOP_MARKER), Some(stopped)) = (
         payload.get("backend").and_then(Value::as_str),
         payload.get("nonce").and_then(Value::as_str),
@@ -180,7 +264,18 @@ pub fn recover_service_stop_hold(
     let Ok(stopped) = serde_json::from_value(stopped.clone()) else {
         return Ok(Unsettled);
     };
-    let hold = ServiceStopHold { snapshot, stopped };
+    let client = match payload.get("client") {
+        None => None,
+        Some(identity) => match serde_json::from_value(identity.clone()) {
+            Ok(client) => Some(client),
+            Err(_) => return Ok(Unsettled),
+        },
+    };
+    let hold = ServiceStopHold {
+        snapshot,
+        stopped,
+        client,
+    };
     if !locked
         || !hold.can_clear(&mut file, pid_file)?
         || !settled(backend).unwrap_or(false)
@@ -191,7 +286,7 @@ pub fn recover_service_stop_hold(
     write_role(
         &mut file,
         Role::Maintenance,
-        &next_generation(&record),
+        &next_generation(&Some(record)),
         Value::Null,
     )?;
     Ok(Cleared)

@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use super::{
     admit, await_successor, check_loaded, check_unit, claim_stopped, control_with, execute, launch,
     manager_output as execute_manager, publish_unit, run_with, stop_client::gated_stop_output,
-    unit_text, Backend, Control, ServicePaths, Verb, UNIT_HOME,
+    unit_text, Backend, Control, ServicePaths, StopDispatch, Verb, UNIT_HOME,
 };
 use crate::command::operator_dispatch::OperatorContext;
 
@@ -293,7 +293,7 @@ fn a_service_of_another_home_is_left_alone() -> io::Result<()> {
                 (verb, true),
                 &fixture.context,
                 &fixture.paths,
-                backend,
+                (backend, StopDispatch::Fake),
                 |_, _| panic!("foreign unit reached the manager"),
                 || false,
                 |_| false,
@@ -423,7 +423,7 @@ fn a_foreign_loaded_job_refuses_before_manager_mutation() -> io::Result<()> {
             (Verb::Uninstall, true),
             &fixture.context,
             &fixture.paths,
-            backend,
+            (backend, StopDispatch::Fake),
             |_, args| {
                 assert!(!inspected);
                 inspected = true;
@@ -823,6 +823,7 @@ fn a_started_process_and_bad_records_keep_the_stop_hold() -> io::Result<()> {
     let diagnostic = start_error.to_string();
     assert!(diagnostic.contains("unsettled"));
     assert!(diagnostic.contains("gobby stop"));
+    assert!(diagnostic.contains(&*lock.to_string_lossy()));
 
     let result = control_with(
         Control::Stop,
@@ -843,7 +844,11 @@ fn a_started_process_and_bad_records_keep_the_stop_hold() -> io::Result<()> {
         |_, _| panic!("malformed singleton bytes cannot authorize manager work"),
         |_| false,
     );
-    assert!(result.is_err());
+    let diagnostic = result
+        .expect_err("the malformed lock must prevent recovery")
+        .to_string();
+    assert!(diagnostic.contains("gobby stop"));
+    assert!(diagnostic.contains(&*lock.to_string_lossy()));
     assert_eq!(fs::read(&lock)?, invalid);
 
     fs::remove_file(&lock)?;
@@ -855,7 +860,11 @@ fn a_started_process_and_bad_records_keep_the_stop_hold() -> io::Result<()> {
         |_, _| panic!("an unreadable singleton cannot authorize manager work"),
         |_| false,
     );
-    assert!(result.is_err());
+    let diagnostic = result
+        .expect_err("the unreadable lock must prevent recovery")
+        .to_string();
+    assert!(diagnostic.contains("gobby stop"));
+    assert!(diagnostic.contains(&*lock.to_string_lossy()));
     assert!(lock.is_dir());
     Ok(())
 }
@@ -1169,7 +1178,7 @@ fn a_manager_that_accepts_but_starts_nothing_leaves_no_reservation() -> io::Resu
             (Verb::Enable, false),
             &fixture.context,
             &fixture.paths,
-            backend,
+            (backend, StopDispatch::Fake),
             |_, args| {
                 if let Some(reply) = unloaded_job(args) {
                     return Ok(reply);
