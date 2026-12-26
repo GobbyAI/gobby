@@ -5280,6 +5280,12 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - depends on: `PIPE-2`, `AG-2`, `AG-5`, `TERM-HOST`
 - python edits: None.
 
+Before activating native completion delivery (#27433), bind the shared wake dispatcher from
+#27405 for both live delivery and startup recovery. Verify with that dispatcher and its durable
+receipt that a transient failed offer retries the same committed message and produces one pane
+wake. Ordinary deferrals leave the intent for the recipient's next eligible replay. The recipient's
+daemon owns that replay, including for mail committed by a run on another machine.
+
 #### Owned rows
 
 - `MCP gobby-agents:cancel_coordination_wait`

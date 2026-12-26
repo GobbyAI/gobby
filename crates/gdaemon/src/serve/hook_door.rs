@@ -390,6 +390,7 @@ fn lifecycle_feeds(ctx: &FamilyContext, parts: &mut ContextParts, door: &HookDoo
     let (Some(pool), Some(hub)) = (ctx.serve_pool(), hub) else {
         return;
     };
+    crate::completion_delivery::native::install(ctx, &parts.extensions, Arc::clone(&pool), hub);
     let port: Arc<dyn LifecyclePort> =
         Arc::new(DoorLifecycle::new(door.lifecycle_execution(), pool, hub));
     parts.extensions.insert(port);
