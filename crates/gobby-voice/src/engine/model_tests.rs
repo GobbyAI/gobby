@@ -2,18 +2,29 @@ use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::{body::Body as HttpBody, extract::State, http::Request};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use gobby_core::route_family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
+    PublishRefused, config_channel,
+};
 use gobby_voice_wire::{Event, PROTOCOL_VERSION, write_event};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{advance, pause, resume, timeout};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{advance, pause, resume, sleep, timeout};
 
-use super::{CraneSettings, LocalSpeechPaths, PinnedArtifact, SpeechEngine, SpeechStream};
+use super::{
+    CraneSettings, EngineError, LocalSpeechPaths, PinnedArtifact, SpeechEngine, SpeechRuntime,
+    SpeechSettings, SpeechStatus, SpeechStream,
+};
 
 const BYTES: &[u8] = b"abc";
 const DIGEST: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -95,6 +106,120 @@ struct Fixture {
     requests: mpsc::UnboundedReceiver<DownloadRequest>,
 }
 
+struct RunningSpeech {
+    runtime: Arc<SpeechRuntime>,
+    epoch: ConfigEpoch,
+    config: watch::Sender<ConfigEpoch>,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl RunningSpeech {
+    fn new(paths: LocalSpeechPaths, transcript: &str, stt_enabled: bool) -> Self {
+        let epoch = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(
+                serde_json::from_value(json!({
+                    "voice.enabled": true,
+                    "voice.tts_enabled": true,
+                    "voice.tts_provider": "local",
+                    "voice.tts_reference_audio": "fixture.wav",
+                    "voice.tts_reference_text": transcript,
+                    "voice.stt_enabled": stt_enabled,
+                }))
+                .unwrap(),
+            ),
+        };
+        let (config, receiver) = watch::channel(epoch.clone());
+        let (shutdown, stop) = oneshot::channel();
+        let runtime = Arc::new(SpeechRuntime::new(paths));
+        let task = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            async move { runtime.run(receiver, stop).await }
+        });
+        Self {
+            runtime,
+            epoch,
+            config,
+            shutdown,
+            task,
+        }
+    }
+
+    fn settings(&self) -> SpeechSettings {
+        SpeechSettings::read(&self.epoch.active_values, true, true)
+    }
+
+    async fn wait_status(&self, matches: impl Fn(&SpeechStatus) -> bool) -> SpeechStatus {
+        timeout(BOUND, async {
+            loop {
+                if let Some(status) = self.runtime.status(&self.settings())
+                    && matches(&status)
+                {
+                    return status;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("speech runtime publishes the expected readiness status")
+    }
+
+    fn engine(&self) -> Arc<dyn SpeechEngine> {
+        self.runtime
+            .engine(&self.epoch)
+            .expect("the configured runtime exposes an engine before files are fetched")
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(()).unwrap();
+        timeout(BOUND, self.task).await.unwrap().unwrap();
+    }
+}
+
+struct RefusingPublisher;
+
+impl FramePublisher for RefusingPublisher {
+    fn publish_frames(&self, _: &Value, _: Vec<String>) -> Result<(), PublishRefused> {
+        Err(PublishRefused)
+    }
+}
+
+async fn status_route(running: &RunningSpeech) -> Value {
+    let (config_publisher, config) = config_channel(running.epoch.clone());
+    let mut extensions = Extensions::new();
+    extensions.insert_shared(Arc::clone(&running.runtime));
+    let context = Arc::new(FamilyContext::new(ContextParts {
+        publisher: Arc::new(RefusingPublisher),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: PathBuf::new(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    }));
+    let request = Request::builder()
+        .uri("/api/voice/status")
+        .body(HttpBody::empty())
+        .unwrap();
+    let response = crate::http::status(State(context), request).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 32 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn settled_warmup(running: &RunningSpeech) -> SpeechStatus {
+    running
+        .wait_status(|status| !matches!(status, SpeechStatus::Warming))
+        .await
+}
+
 async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("fixture-gvoice");
@@ -161,7 +286,7 @@ impl Fixture {
                     "fixture transcript",
                 ),
             )
-            .expect("managed executable and primary fixture file select local speech")
+            .expect("managed executable and valid reference select local speech before asset acquisition")
     }
 
     fn spawned(&self) -> bool {
@@ -176,8 +301,11 @@ impl Fixture {
     }
 
     async fn supply_remaining(&mut self, first: DownloadRequest) {
-        let mut pending: std::collections::BTreeSet<_> =
-            PINS.iter().skip(1).map(|(pin, _)| pin.filename).collect();
+        let mut pending: std::collections::BTreeSet<_> = PINS
+            .iter()
+            .map(|(pin, _)| pin.filename)
+            .filter(|filename| !self.paths.model_dir.join(filename).exists())
+            .collect();
         assert!(pending.remove(first.filename));
         send(first, stream::iter([Ok(Bytes::from_static(BYTES))]).boxed());
         while !pending.is_empty() {
@@ -220,6 +348,265 @@ async fn expect_error(mut speech: SpeechStream) {
         Some(Err(_))
     ));
     assert!(timeout(BOUND, speech.next()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn local_first_synthesis_selects_and_fills_an_empty_cache() {
+    let mut fixture = fixture().await;
+    std::fs::remove_file(fixture.paths.model_dir.join(PINS[0].0.filename)).unwrap();
+    let running = RunningSpeech::new(fixture.paths.clone(), "fixture transcript", false);
+    let warmup = settled_warmup(&running).await;
+    assert!(!matches!(warmup, SpeechStatus::Ready));
+    assert!(fixture.requests.try_recv().is_err(), "warmup cannot fetch");
+    let engine = running.engine();
+    let speech = engine.synthesize("first").await.unwrap();
+    let first = fixture.request().await;
+    fixture.supply_remaining(first).await;
+    expect_pcm(speech).await;
+    for (pin, _) in PINS {
+        assert_eq!(
+            std::fs::read(fixture.paths.model_dir.join(pin.filename)).unwrap(),
+            BYTES
+        );
+    }
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn warmup_retries_preserve_the_first_synthesis_and_its_fetch() {
+    let mut fixture = fixture().await;
+    std::fs::remove_file(fixture.paths.model_dir.join(PINS[0].0.filename)).unwrap();
+    let running = RunningSpeech::new(fixture.paths.clone(), "fixture transcript", false);
+    assert!(!matches!(
+        settled_warmup(&running).await,
+        SpeechStatus::Ready
+    ));
+    let engine = running.engine();
+    let speech = engine.synthesize("first").await.unwrap();
+    let first = fixture.request().await;
+
+    for delay in [61, 121] {
+        pause();
+        advance(Duration::from_secs(delay)).await;
+        resume();
+        assert!(!matches!(
+            settled_warmup(&running).await,
+            SpeechStatus::Ready
+        ));
+        assert!(
+            Arc::ptr_eq(&engine, &running.engine()),
+            "retry keeps the current engine"
+        );
+        assert!(!fixture.spawned());
+        assert!(
+            fixture.requests.try_recv().is_err(),
+            "retry cannot start a second fetch"
+        );
+    }
+
+    fixture.supply_remaining(first).await;
+    expect_pcm(speech).await;
+    assert!(matches!(
+        running
+            .wait_status(|status| matches!(status, SpeechStatus::Ready))
+            .await,
+        SpeechStatus::Ready
+    ));
+    assert!(fixture.requests.try_recv().is_err());
+    running.stop().await;
+}
+
+async fn start_partial_download(
+    fixture: &mut Fixture,
+    running: &RunningSpeech,
+) -> (SpeechStream, PathBuf, oneshot::Receiver<()>) {
+    let speech = running.engine().synthesize("first").await.unwrap();
+    let request = fixture.request().await;
+    let destination = fixture.paths.model_dir.join(request.filename);
+    let (body_polled, polled) = oneshot::channel();
+    let (body_alive, alive) = oneshot::channel();
+    let first_chunk = stream::once(async { Ok(Bytes::from_static(b"ab")) });
+    let unfinished = stream::once(async {
+        let _body_alive = body_alive;
+        body_polled.send(()).unwrap();
+        std::future::pending::<io::Result<Bytes>>().await
+    });
+    send(request, first_chunk.chain(unfinished).boxed());
+    timeout(BOUND, polled).await.unwrap().unwrap();
+    (speech, destination, alive)
+}
+
+async fn assert_partial_download_discarded(
+    mut speech: SpeechStream,
+    destination: PathBuf,
+    alive: oneshot::Receiver<()>,
+) -> bool {
+    timeout(BOUND, alive)
+        .await
+        .expect("generation cleanup drops the model response body")
+        .expect_err("the synthetic response body never completes");
+    let terminal = timeout(BOUND, speech.next()).await.unwrap();
+    if matches!(terminal, Some(Err(_))) {
+        assert!(timeout(BOUND, speech.next()).await.unwrap().is_none());
+    } else {
+        assert!(terminal.is_none(), "cancelled generation cannot emit PCM");
+    }
+    !destination.exists()
+}
+
+#[tokio::test]
+async fn shutting_down_during_first_download_discards_partial_model() {
+    let mut fixture = fixture().await;
+    std::fs::remove_file(fixture.paths.model_dir.join(PINS[0].0.filename)).unwrap();
+    let running = RunningSpeech::new(fixture.paths.clone(), "fixture transcript", false);
+    settled_warmup(&running).await;
+    let (speech, destination, alive) = start_partial_download(&mut fixture, &running).await;
+    running.stop().await;
+    assert!(assert_partial_download_discarded(speech, destination, alive).await);
+    assert!(!fixture.spawned());
+}
+
+#[tokio::test]
+async fn changing_settings_during_first_download_discards_partial_model() {
+    let mut fixture = fixture().await;
+    std::fs::remove_file(fixture.paths.model_dir.join(PINS[0].0.filename)).unwrap();
+    let running = RunningSpeech::new(fixture.paths.clone(), "fixture transcript", false);
+    settled_warmup(&running).await;
+    let (speech, destination, alive) = start_partial_download(&mut fixture, &running).await;
+    let mut next = running.epoch.clone();
+    next.revision += 1;
+    Arc::make_mut(&mut next.active_values).insert("voice.enabled".into(), json!(false));
+    running.config.send(next).unwrap();
+    assert!(assert_partial_download_discarded(speech, destination, alive).await);
+    assert!(!fixture.spawned());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn voice_status_advertises_downloadable_local_speech_before_warmup() {
+    let mut fixture = fixture().await;
+    std::fs::remove_file(fixture.paths.model_dir.join(PINS[0].0.filename)).unwrap();
+    for stt_enabled in [false, true] {
+        let running = RunningSpeech::new(fixture.paths.clone(), "fixture transcript", stt_enabled);
+        settled_warmup(&running).await;
+        let body = status_route(&running).await;
+        running.stop().await;
+        assert_eq!(body["tts_available"], true);
+        assert_eq!(body["tts_reason"], "");
+        assert_eq!(body["tts_warmup_status"], "idle");
+        assert_eq!(body["tts_warmup_error"], "");
+        assert_eq!(body["voice_ready"], !stt_enabled);
+        assert!(fixture.requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn voice_status_keeps_missing_executable_and_empty_reference_unavailable() {
+    let fixture = fixture().await;
+    write_fixture_models(&fixture.paths.model_dir);
+    let blank = RunningSpeech::new(fixture.paths.clone(), " ", false);
+    settled_warmup(&blank).await;
+    let blank_body = status_route(&blank).await;
+    blank.stop().await;
+    assert_eq!(blank_body["tts_available"], false);
+    assert_eq!(
+        blank_body["tts_reason"],
+        "Local speech requires a nonempty reference transcript"
+    );
+
+    std::fs::remove_file(&fixture.paths.executable).unwrap();
+    let missing = RunningSpeech::new(fixture.paths.clone(), "fixture transcript", false);
+    settled_warmup(&missing).await;
+    let missing_body = status_route(&missing).await;
+    missing.stop().await;
+    assert_eq!(missing_body["tts_available"], false);
+    assert_eq!(
+        missing_body["tts_reason"],
+        EngineError::LocalUnprovisioned.to_string()
+    );
+}
+
+#[tokio::test]
+async fn voice_status_keeps_damaged_cache_unavailable() {
+    let fixture = fixture().await;
+    write_fixture_models(&fixture.paths.model_dir);
+    write_model(&fixture.paths.model_dir, FIRST_MISSING, b"abd");
+    let running = RunningSpeech::new(fixture.paths.clone(), "fixture transcript", false);
+    settled_warmup(&running).await;
+    let body = status_route(&running).await;
+    running.stop().await;
+    assert_eq!(body["tts_available"], false);
+    let reason = body["tts_reason"].as_str().unwrap();
+    assert!(!reason.is_empty());
+    assert!(!reason.contains(fixture.dir.path().to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn warmup_uses_all_seven_valid_cached_files_without_fetching() {
+    let mut fixture = fixture().await;
+    write_fixture_models(&fixture.paths.model_dir);
+    let engine = fixture.engine();
+    let ready = timeout(BOUND, engine.ready()).await.unwrap();
+    timeout(BOUND, engine.unload()).await.unwrap();
+    assert!(ready.is_ok());
+    assert_eq!(
+        std::fs::read_to_string(fixture.dir.path().join("starts")).unwrap(),
+        "start\n"
+    );
+    assert!(fixture.requests.try_recv().is_err());
+}
+
+async fn probe_damaged_cache(fixture: &mut Fixture) -> (bool, bool) {
+    let engine = fixture.engine();
+    let ready = timeout(BOUND, engine.ready()).await;
+    let synthesis_refused = match engine.synthesize("first").await {
+        Ok(mut speech) => matches!(timeout(BOUND, speech.next()).await, Ok(Some(Err(_)))),
+        Err(_) => true,
+    };
+    timeout(BOUND, engine.unload()).await.unwrap();
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "bad cache is never refetched"
+    );
+    assert!(!fixture.spawned(), "bad cache is never opened by a child");
+    (matches!(ready, Ok(Err(_))), synthesis_refused)
+}
+
+#[tokio::test]
+async fn existing_cache_with_wrong_digest_is_refused_and_left_alone() {
+    let mut fixture = fixture().await;
+    write_fixture_models(&fixture.paths.model_dir);
+    write_model(&fixture.paths.model_dir, FIRST_MISSING, b"abd");
+    let result = probe_damaged_cache(&mut fixture).await;
+    assert_eq!(
+        result,
+        (true, true),
+        "warmup and first synthesis must refuse"
+    );
+    assert_eq!(
+        std::fs::read(fixture.paths.model_dir.join(FIRST_MISSING)).unwrap(),
+        b"abd"
+    );
+}
+
+#[tokio::test]
+async fn existing_cache_with_symlink_to_valid_bytes_is_refused_and_left_alone() {
+    let mut fixture = fixture().await;
+    write_fixture_models(&fixture.paths.model_dir);
+    let cached = fixture.paths.model_dir.join(FIRST_MISSING);
+    let outside = fixture.dir.path().join("outside-model");
+    write_model(fixture.dir.path(), "outside-model", BYTES);
+    std::fs::remove_file(&cached).unwrap();
+    std::os::unix::fs::symlink(&outside, &cached).unwrap();
+
+    let result = probe_damaged_cache(&mut fixture).await;
+    assert_eq!(
+        result,
+        (true, true),
+        "warmup and first synthesis must refuse"
+    );
+    assert_eq!(std::fs::read_link(cached).unwrap(), outside);
+    assert_eq!(std::fs::read(outside).unwrap(), BYTES);
 }
 
 #[tokio::test]

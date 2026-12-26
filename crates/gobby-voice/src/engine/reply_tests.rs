@@ -55,9 +55,22 @@ fn selected_local_speech_refuses_missing_executable() {
     assert_eq!(local_refusal(false, true).as_deref(), LOCAL_UNPROVISIONED);
 }
 
-#[test]
-fn selected_local_speech_refuses_missing_weights() {
-    assert_eq!(local_refusal(true, false).as_deref(), LOCAL_UNPROVISIONED);
+#[tokio::test]
+async fn selected_local_speech_warmup_refuses_missing_weights() {
+    let fake = FakeEngine::new("exit 1\n");
+    let paths = fake.speech_paths(true, false);
+    let error = match paths.select("local", selection_settings()) {
+        Ok(engine) => timeout(TEST_BOUND, engine.ready())
+            .await
+            .expect("a cache-only readiness check completes")
+            .err(),
+        Err(error) => Some(error),
+    };
+    assert_eq!(
+        error.map(|error| error.to_string()).as_deref(),
+        LOCAL_UNPROVISIONED
+    );
+    assert!(!fake.dir.path().join("starts").exists());
 }
 
 #[test]
@@ -350,40 +363,6 @@ async fn advance_clock(duration: Duration) {
     pause();
     advance(duration).await;
     resume();
-}
-
-#[tokio::test]
-async fn selected_local_speech_refuses_unverified_cached_weights_before_spawn() {
-    let fake = FakeEngine::new(&(ready().await + &shutdown().await));
-    let mut paths = fake.speech_paths(true, true);
-    paths = LocalSpeechPaths::new(paths.executable, paths.model_dir);
-    std::fs::write(paths.model_dir.join("model.safetensors"), b"fake weights").unwrap();
-    assert_eq!(cached_warmup(&fake, paths).await, (true, false));
-}
-
-#[tokio::test]
-async fn selected_local_speech_refuses_a_cached_weight_symlink_before_spawn() {
-    let fake = FakeEngine::new(&(ready().await + &shutdown().await));
-    let paths = fake.speech_paths(true, false);
-    let paths = LocalSpeechPaths::new(paths.executable, paths.model_dir);
-    let outside_model = fake.dir.path().join("outside-model");
-    std::fs::write(&outside_model, b"fixture outside cache").unwrap();
-    std::os::unix::fs::symlink(&outside_model, paths.model_dir.join("model.safetensors")).unwrap();
-    assert_eq!(cached_warmup(&fake, paths).await, (true, false));
-}
-
-async fn cached_warmup(fake: &FakeEngine, paths: LocalSpeechPaths) -> (bool, bool) {
-    let refused = match paths.select("local", selection_settings()) {
-        Ok(engine) => {
-            let ready = timeout(TEST_BOUND, engine.ready()).await;
-            timeout(TEST_BOUND, engine.unload())
-                .await
-                .expect("fixture engine unloads after the readiness probe");
-            ready.expect("readiness probe completed").is_err()
-        }
-        Err(_) => true,
-    };
-    (refused, fake.dir.path().join("starts").exists())
 }
 
 #[tokio::test]
