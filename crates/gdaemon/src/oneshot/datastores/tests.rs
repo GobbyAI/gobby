@@ -72,19 +72,19 @@ async fn endpoints_and_the_secret_are_stored_in_the_hub() -> Result<()> {
     fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o600))?;
     let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
     tokio::spawn(connection);
-    let set_port = async |value: &str| {
+    let set_port = async |service: &str, value: &str| {
         client
             .execute(
-                "INSERT INTO config_store (key, value) VALUES ('databases.qdrant.port', $1)
+                "INSERT INTO config_store (key, value) VALUES ($1, $2)
                  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                &[&value],
+                &[&format!("databases.{service}.port"), &value],
             )
             .await
     };
     let hub = DatastoreHub { home: home.path() };
 
     // A stored port that is no port changes nothing.
-    set_port("\"x\"").await?;
+    set_port("qdrant", "\"x\"").await?;
     let before = settings(&client).await?;
     assert_eq!(
         hub.publish_endpoints(HOST).await,
@@ -92,7 +92,7 @@ async fn endpoints_and_the_secret_are_stored_in_the_hub() -> Result<()> {
     );
     assert_eq!(settings(&client).await?, before);
 
-    set_port("7333").await?;
+    set_port("qdrant", "7333").await?;
     hub.publish_endpoints(HOST)
         .await
         .map_err(|error| anyhow!(error))?;
@@ -106,6 +106,8 @@ async fn endpoints_and_the_secret_are_stored_in_the_hub() -> Result<()> {
 
     let pool = Arc::new(native_pools::build_serve(database.url())?);
     let secrets = SecretStore::new(pool, home.path().to_owned());
+    // The hub stores no value that equals the default, so another port has to be there first.
+    set_port("falkordb", "17001").await?;
     for password in ["first-fixture-password", "second-fixture-password"] {
         hub.store_password(password)
             .await
@@ -130,22 +132,54 @@ async fn endpoints_and_the_secret_are_stored_in_the_hub() -> Result<()> {
 /// A home in `root` whose bootstrap file names the hub at `url`.
 fn home_at(root: &Path, url: &str) -> Result<PathBuf> {
     let home = root.join("home");
+    let files = root.join("files");
     fs::create_dir_all(home.join("services"))?;
+    fs::create_dir_all(&files)?;
     let bootstrap = home.join("bootstrap.yaml");
     let settings = json!({
         "hub_backend": "postgres",
         "database_url": url,
-        "files_home": root.join("files"),
+        "files_home": files,
     });
     fs::write(&bootstrap, settings.to_string())?;
     fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o600))?;
     Ok(home)
 }
 
+/// The address passes as this host's own, so only the open Qdrant ports speak against it.
+#[tokio::test]
+async fn an_exposure_beyond_this_host_is_refused() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = home_at(root.path(), "postgresql://gobby:gobby@127.0.0.1:1/gobby")?;
+    let bootstrap = home.join("bootstrap.yaml");
+    let before = fs::read(&bootstrap)?;
+    for (name, script) in [
+        ("tailscale", "#!/bin/sh\necho 100.64.0.7\n"),
+        ("docker", "#!/bin/sh\n: > \"${0%/*}/called\"\n"),
+    ] {
+        let program = root.path().join(name);
+        fs::write(&program, script)?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+    }
+    let environment = ProviderEnvironment::from([("PATH".into(), root.path().into())]);
+    let expose = Action::Expose {
+        assets: root.path().to_owned(),
+        bind: "100.64.0.7".to_owned(),
+        host: HOST.to_owned(),
+    };
+    let refused = perform(expose, &home, &environment, &CancelSignal::new()).await;
+    assert_eq!(refused, Err(RotationError::Failed(QDRANT_IS_OPEN.into())));
+    assert_eq!(fs::read(&bootstrap)?, before);
+    assert!(!root.path().join("called").exists(), "docker ran");
+    Ok(())
+}
+
 /// The success lines are Python's, so none of them holds a password.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_action_says_what_comes_next() -> Result<()> {
-    const COMPOSE: &str = "services:\n  postgres:\n    profiles: [postgres, all]\n";
+    const COMPOSE: &str = "services:\n  postgres:\n    profiles: [postgres, all]\n  \
+                           qdrant:\n    profiles: [qdrant, all]\n  \
+                           falkordb:\n    profiles: [falkordb, all]\n";
     let database = migrated().await?;
     let cancel = CancelSignal::new();
 
@@ -164,6 +198,11 @@ async fn a_finished_action_says_what_comes_next() -> Result<()> {
     fs::write(&docker, "#!/bin/sh\nexit 0\n")?;
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755))?;
     let environment = ProviderEnvironment::from([("PATH".into(), shared.path().into())]);
+    // `gobby install` stores the endpoints, without which the services do not start.
+    DatastoreHub { home: &home }
+        .publish_endpoints("127.0.0.1")
+        .await
+        .map_err(|error| anyhow!(error))?;
     let falkordb = Action::RotatePassword {
         service: Service::Falkordb,
     };
@@ -184,14 +223,24 @@ async fn a_finished_action_says_what_comes_next() -> Result<()> {
     changed.map_err(|()| anyhow!("the test hub's URL takes no account"))?;
     let own = tempfile::tempdir()?;
     let home = home_at(own.path(), url.as_str())?;
+    // The migrated database lets in only roles that were granted it.
+    let database_name = url.path().trim_start_matches('/').to_owned();
     client
-        .batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'first'"))
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD 'first';
+             GRANT CONNECT ON DATABASE \"{database_name}\" TO {role}"
+        ))
         .await?;
     let postgres = Action::RotatePassword {
         service: Service::Postgres,
     };
     let postgres = perform(postgres, &home, &ProviderEnvironment::new(), &cancel).await;
-    client.batch_execute(&format!("DROP ROLE {role}")).await?;
+    client
+        .batch_execute(&format!(
+            "REVOKE CONNECT ON DATABASE \"{database_name}\" FROM {role};
+             DROP ROLE {role}"
+        ))
+        .await?;
 
     let line = |text: &str| Ok(text.to_owned());
     assert_eq!(

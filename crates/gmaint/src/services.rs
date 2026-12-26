@@ -17,6 +17,7 @@ pub mod lock;
 
 use docker_guard::{Docker, DockerError, Invocation};
 use environment::{Bootstrap, ComposeRuntime, Hub, Profile};
+use lock::ServicesLock;
 
 /// How long each step may take. The defaults are Python's.
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +67,19 @@ impl Services {
         require_schema_owner: bool,
         cancel: &CancelSignal,
     ) -> Result<String, String> {
-        let _lock = lock::acquire(&self.home, "services start", self.limits.lock, cancel).await?;
+        let lock = lock::acquire(&self.home, "services start", self.limits.lock, cancel).await?;
+        self.start_locked(&lock, hub, require_schema_owner, cancel)
+            .await
+    }
+
+    /// [`Self::start`] for a caller that holds the managed-services lock.
+    pub(crate) async fn start_locked(
+        &self,
+        _lock: &ServicesLock,
+        hub: &impl Hub,
+        require_schema_owner: bool,
+        cancel: &CancelSignal,
+    ) -> Result<String, String> {
         let bootstrap = Bootstrap::read(&self.home)
             .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
         if bootstrap.datastore_mode == DatastoreMode::Remote {
@@ -107,7 +120,40 @@ impl Services {
     /// Stops the containers and keeps them, so that the next start brings the same ones back.
     /// It never asks the hub, because PostgreSQL may already be unhealthy.
     pub async fn stop(&self, cancel: &CancelSignal) -> Result<(), String> {
-        let _lock = lock::acquire(&self.home, "services stop", self.limits.lock, cancel).await?;
+        let lock = lock::acquire(&self.home, "services stop", self.limits.lock, cancel).await?;
+        self.stop_locked(&lock, cancel).await
+    }
+
+    /// Whether compose reports a running service. No answer counts as none.
+    pub(crate) async fn running(&self, cancel: &CancelSignal) -> bool {
+        let manifest = self.manifest();
+        let (Some(docker), true) = (Docker::find(&self.environment), manifest.is_file()) else {
+            return false;
+        };
+        let Ok(runtime) = environment::resolve_postgres(&self.home, &self.assets) else {
+            return false;
+        };
+        let action = ["ps", "--status", "running", "--services"];
+        let output = docker
+            .run(Invocation {
+                context: "datastores compose ps snapshot",
+                args: compose::arguments(&manifest, &[], &action),
+                directory: &self.home.join("services"),
+                environment: &self.environment,
+                overlay: runtime.environment().clone(),
+                limit: self.limits.query,
+                cancel,
+            })
+            .await;
+        output.is_ok_and(|output| output.code == 0 && !output.stdout.trim_ascii().is_empty())
+    }
+
+    /// [`Self::stop`] for a caller that holds the managed-services lock.
+    pub(crate) async fn stop_locked(
+        &self,
+        _lock: &ServicesLock,
+        cancel: &CancelSignal,
+    ) -> Result<(), String> {
         let docker = Docker::find(&self.environment).ok_or("Docker executable is unavailable")?;
         let manifest = self.manifest();
         if !manifest.exists() {
@@ -176,6 +222,9 @@ impl Services {
         cancel: &CancelSignal,
     ) -> Result<(), String> {
         let verb = action[0];
+        if cancel.is_cancelled() {
+            return Err(format!("Docker compose {verb} was interrupted"));
+        }
         let manifest = self.manifest();
         let output = docker
             .run(Invocation {

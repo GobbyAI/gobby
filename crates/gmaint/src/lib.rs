@@ -4,6 +4,7 @@
 //! who may ask: the subcommand admits its caller before it calls in here. Promotion, release
 //! identity and generation policy stay in `gobby-core`, and nothing here copies them.
 
+pub mod bootstrap_file;
 pub mod expose;
 pub mod files_archive;
 pub mod hub_backup;

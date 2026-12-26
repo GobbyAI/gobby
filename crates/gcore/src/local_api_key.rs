@@ -220,16 +220,37 @@ fn is_live_for_machine(
 }
 
 /// Publishes `data` when the file still holds the credentials of `expected`, and refuses a
-/// missing file. Reading, comparing and replacing happen under `lock`, which the caller must
-/// have taken on this same `path` with [`exclusive_file_lock`]. A refusal leaves the file as it
-/// is, and no error quotes a value of it.
+/// missing or irregular file. Reading, comparing and replacing happen under `lock`, which must
+/// be the [`exclusive_file_lock`] of this same `path`: another one is refused before the file is
+/// read. A refusal leaves the file as it is, and no error quotes a value of it.
 pub fn publish_bootstrap_expecting(
-    _lock: &FileLock,
-    _path: &Path,
-    _data: &Mapping,
-    _expected: &Mapping,
+    lock: &FileLock,
+    path: &Path,
+    data: &Mapping,
+    expected: &Mapping,
 ) -> Result<(), AdoptionError> {
-    Err(AdoptionError::Refused("not written yet".to_owned()))
+    let refused = |message: &str| Err(AdoptionError::Refused(message.to_owned()));
+    if !lock.guards(path) {
+        return refused("the lock is not the lock of this bootstrap.yaml");
+    }
+    let existing = read_regular_bootstrap(path)?;
+    if existing.is_empty() || credential_state(&existing) != credential_state(expected) {
+        return refused(CREDENTIAL_STATE_CHANGED);
+    }
+    replace_bootstrap(path, &existing, data)
+}
+
+/// Reads the bootstrap file for a caller that will replace it, and a missing one as an empty
+/// mapping. A link is refused, because the replacement would leave its target behind.
+pub fn read_regular_bootstrap(path: &Path) -> Result<Mapping, AdoptionError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => read_bootstrap(path),
+        Ok(_) => Err(AdoptionError::Refused(
+            "bootstrap.yaml must be a regular file".to_owned(),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Mapping::new()),
+        Err(error) => Err(AdoptionError::Read(error)),
+    }
 }
 
 /// Validates `data` and durably replaces `path` with it, as Python's
@@ -245,7 +266,11 @@ fn publish_bootstrap_locked(path: &Path, data: &Mapping) -> Result<(), AdoptionE
     if exists && credential_state(&existing) != credential_state(data) {
         return Err(AdoptionError::Refused(CREDENTIAL_STATE_CHANGED.to_owned()));
     }
-    let merged = validated_payload(&existing, data)?;
+    replace_bootstrap(path, &existing, data)
+}
+
+fn replace_bootstrap(path: &Path, existing: &Mapping, data: &Mapping) -> Result<(), AdoptionError> {
+    let merged = validated_payload(existing, data)?;
     let payload = serde_yaml::to_string(&merged).map_err(|_| AdoptionError::InvalidBootstrap)?;
     durable_replace(path, payload.as_bytes(), 0o600)?;
     Ok(())
@@ -343,7 +368,7 @@ fn read_bootstrap(path: &Path) -> Result<Mapping, AdoptionError> {
 }
 
 /// Python's `data.get("datastore_mode", "local") == "local"`; a null mode is not local.
-fn is_local(data: &Mapping) -> bool {
+pub fn is_local(data: &Mapping) -> bool {
     data.get("datastore_mode")
         .is_none_or(|mode| mode.as_str() == Some("local"))
 }
