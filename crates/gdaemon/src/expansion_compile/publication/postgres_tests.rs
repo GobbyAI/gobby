@@ -163,6 +163,19 @@ impl Fixture {
             finish_prepared_plan(&self.pool, self.pool.capture_fence(), folder, run_id).await?;
         Ok((run.status, run.compiled_spec))
     }
+
+    async fn wait_for_candidate(&self) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tokio::fs::read_to_string(self.plan_path()).await? == self.prepared.candidate {
+                    return Ok::<_, std::io::Error>(());
+                }
+            }
+        })
+        .await
+        .context("publication did not reach the guarded rename")??;
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -308,24 +321,11 @@ async fn aborted_finalize_recovers_a_rename_without_doing_it_again() -> Result<(
         let fixture = fixture.clone();
         tokio::spawn(async move { fixture.finish().await })
     };
-    let renamed = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if fs::read_to_string(fixture.plan_path())? == fixture.prepared.candidate {
-                return Ok::<_, std::io::Error>(());
-            }
-            if publishing.is_finished() {
-                return Err(std::io::Error::other(
-                    "publication finished before renaming",
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    let renamed = fixture.wait_for_candidate().await;
     publishing.abort();
     let aborted = publishing.await;
     lock.rollback().await?;
-    renamed.context("publication did not reach the guarded rename")??;
+    renamed?;
     assert!(aborted.is_err_and(|error| error.is_cancelled()));
 
     let row = client
@@ -348,6 +348,125 @@ async fn aborted_finalize_recovers_a_rename_without_doing_it_again() -> Result<(
 }
 
 #[tokio::test]
+async fn fence_lost_after_rename_leaves_recovery_to_the_successor() -> Result<()> {
+    let fixture = Fixture::new("running").await?;
+    fixture.ddl(DELAY_COMPILE_UPDATE).await?;
+    let mut client = fixture.pool.get().await?;
+    let lock = client.transaction().await?;
+    lock.batch_execute("SELECT pg_advisory_xact_lock(27392)")
+        .await?;
+    let revoke = async {
+        let renamed = fixture.wait_for_candidate().await;
+        fixture.pool.revoke_fence();
+        lock.rollback().await?;
+        renamed
+    };
+    let (published, revoked) = tokio::join!(fixture.finish(), revoke);
+    revoked?;
+    let error = published.expect_err("a revoked capture must not record its publication");
+    assert!(matches!(
+        error.downcast_ref::<TransactionError>(),
+        Some(TransactionError::Stale(_))
+    ));
+    let row = client
+        .query_one(
+            "SELECT status, checkpoints_json, compiled_spec_json FROM expansion_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    assert_eq!(row.get::<_, &str>(0), "running");
+    assert!(row.get::<_, Value>(1).get("compile_prepare").is_some());
+    assert_eq!(row.get::<_, Option<Value>>(2), None);
+    assert_eq!(
+        fixture.registry_hash().await?,
+        fixture.prepared.original_hash
+    );
+    client
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&TOKEN],
+        )
+        .await?;
+    fixture.pool.rebind_fence(WriteFence::new(TOKEN, 2));
+    let inode = fs::metadata(fixture.plan_path())?.ino();
+    assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
+    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_cannot_redirect_the_run_to_another_file_or_registry_row() -> Result<()> {
+    let fixture = Fixture::new("running").await?;
+    let other_path = ".gobby/plans/other.md";
+    let other_file = fixture.root.path().join(other_path);
+    fs::write(&other_file, ORIGINAL)?;
+    let client = fixture.pool.get().await?;
+    let other_id = Uuid::from_u128(0x79206);
+    client
+        .execute(
+            "INSERT INTO plans (id, project_id, plan_id, plan_path, plan_hash, plan_kind, state, root_task_ref)
+             VALUES ($1, $2, 'task-2-other', $3, $4, 'implementation', 'active', '2')",
+            &[&other_id, &PROJECT, &other_path, &fixture.prepared.original_hash],
+        )
+        .await?;
+    for (key, replacement) in [
+        ("plan_path", json!(other_path)),
+        ("registry_id", json!(other_id)),
+    ] {
+        let mut checkpoint = serde_json::to_value(&fixture.prepared)?;
+        checkpoint[key] = replacement;
+        client
+            .execute(
+                "UPDATE expansion_runs SET checkpoints_json = $1 WHERE id = $2",
+                &[&json!({"compile_prepare": checkpoint}), &RUN],
+            )
+            .await?;
+        let error = fixture
+            .finish()
+            .await
+            .expect_err("prepare identity differs");
+        assert!(error.to_string().contains("identity"));
+        assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
+        assert_eq!(fs::read_to_string(&other_file)?, ORIGINAL);
+        assert_eq!(
+            fixture.registry_hash().await?,
+            fixture.prepared.original_hash
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_run_refuses_a_guarded_checkout_for_another_project() -> Result<()> {
+    let fixture = Fixture::new("running").await?;
+    let foreign = tempfile::tempdir()?;
+    let foreign_project = Uuid::from_u128(0x79207);
+    let foreign_plan = foreign.path().join(PLAN_PATH);
+    fs::create_dir_all(foreign.path().join(".gobby/plans"))?;
+    fs::write(
+        foreign.path().join(".gobby/project.json"),
+        json!({"id": foreign_project}).to_string(),
+    )?;
+    fs::write(&foreign_plan, ORIGINAL)?;
+    let folder = PlanFolder::open(foreign.path().to_path_buf(), &foreign_project.to_string())?;
+    let error = finish_prepared_plan(&fixture.pool, fixture.pool.capture_fence(), folder, RUN)
+        .await
+        .err()
+        .context("foreign checkout must refuse")?;
+    assert!(matches!(
+        error.downcast_ref::<FileError>(),
+        Some(FileError::WrongProject)
+    ));
+    assert_eq!(fs::read_to_string(foreign_plan)?, ORIGINAL);
+    assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
+    assert_eq!(
+        fixture.registry_hash().await?,
+        fixture.prepared.original_hash
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row() -> Result<()> {
     let fixture = Fixture::new("running").await?;
     fixture.ddl(DELAY_COMPILE_UPDATE).await?;
@@ -363,13 +482,7 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
         .await?;
     let observer = fixture.pool.get().await?;
     let cleanup = async {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while fs::read_to_string(fixture.plan_path())? != fixture.prepared.candidate {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Ok::<_, std::io::Error>(())
-        })
-        .await??;
+        fixture.wait_for_candidate().await?;
         Ok::<_, anyhow::Error>(cleanup_stale_runs(&fixture.pool, 1, Some(TASK)).await?)
     };
     let release_when_blocked = async move {
@@ -387,7 +500,6 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
                 if row.get::<_, bool>(0) {
                     return Ok::<_, tokio_postgres::Error>(());
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;
