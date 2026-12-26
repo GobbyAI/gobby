@@ -113,7 +113,7 @@ pub(crate) fn digest_reader(mut source: impl Read) -> io::Result<(String, u64)> 
     Ok((hex_digest(&digest.finalize()), size))
 }
 
-pub(super) fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
