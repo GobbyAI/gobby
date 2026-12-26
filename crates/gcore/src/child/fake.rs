@@ -15,6 +15,7 @@
 //!   `request_id`, replaces the template's quoted `"$request_id"` token (the only placeholder)
 //!   with the JSON-escaped ID, and writes the resulting JSON as one line. Missing or malformed
 //!   input, an absent placeholder, or invalid reply JSON fails the step (exit 125).
+//!   `reply-json-rpc <template>` does the same for a JSON-RPC `id` string.
 //!   `expect-stdin-json <JSON>` reads one newline-terminated line and compares its parsed JSON
 //!   value with the given value. Invalid input, an early EOF, or a mismatch fails the step.
 //!   `exit-after-stdin-byte` waits for an input byte and exits immediately. No input is recorded;
@@ -164,8 +165,18 @@ impl Launch {
                 "stdout" => line(&mut io::stdout(), text),
                 "stderr" => line(&mut io::stderr(), text),
                 "sleep" => std::thread::sleep(Duration::from_millis(text.parse().ok()?)),
-                "reply-json" => {
-                    reply_json(&mut io::stdin().lock(), &mut io::stdout().lock(), text)?;
+                "reply-json" | "reply-json-rpc" => {
+                    let id_key = if keyword == "reply-json-rpc" {
+                        "id"
+                    } else {
+                        "request_id"
+                    };
+                    reply_json(
+                        &mut io::stdin().lock(),
+                        &mut io::stdout().lock(),
+                        id_key,
+                        text,
+                    )?;
                 }
                 "expect-stdin-json" => {
                     let expected: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -269,15 +280,17 @@ impl Launch {
 }
 
 /// Validates the request and complete reply before writing the single reply line.
-fn reply_json(input: &mut impl BufRead, output: &mut impl Write, template: &str) -> Option<()> {
+fn reply_json(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    id_key: &str,
+    template: &str,
+) -> Option<()> {
     const PLACEHOLDER: &str = "\"$request_id\"";
     let mut request = String::new();
     input.read_line(&mut request).ok()?;
     let request: serde_json::Value = serde_json::from_str(&request).ok()?;
-    let id = request
-        .get("request_id")?
-        .as_str()
-        .filter(|id| !id.is_empty())?;
+    let id = request.get(id_key)?.as_str().filter(|id| !id.is_empty())?;
     if !template.contains(PLACEHOLDER) {
         return None;
     }
@@ -403,7 +416,7 @@ mod tests {
         ] {
             let mut input = request.as_bytes();
             let mut output = Vec::new();
-            assert!(reply_json(&mut input, &mut output, template).is_none());
+            assert!(reply_json(&mut input, &mut output, "request_id", template).is_none());
             assert!(output.is_empty());
         }
     }
