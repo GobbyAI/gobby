@@ -3,11 +3,12 @@ use gobby_core::write_fence::WriteFence;
 use gobby_tasks::mcp::expansion_candidate_fragments;
 
 const TOKEN: &str = "expansion-store-test";
-const TOOLS: [&str; 4] = [
+const TOOLS: [&str; 5] = [
     "get_expansion_run",
     "get_latest_expansion_run",
     "save_expansion_qa_result",
     "check_expansion_qa_result",
+    "validate_expansion_run",
 ];
 
 macro_rules! expansion_case {
@@ -109,6 +110,73 @@ fn expansion_tools_are_dormant_and_listed_in_the_candidate() -> Result<()> {
         assert!(candidate.tool(OPS, tool).is_some(), "{tool} missing");
     }
     Ok(())
+}
+
+#[test]
+fn expansion_validation_reports_missing_compiled_and_applied_runs() -> Result<()> {
+    database(async |client, pool| {
+        const TOOL: &str = "validate_expansion_run";
+        let (name, recording, sql) =
+            expansion_case!("catalog_plans_mcp_get_expansion_run_compiled_auto_apply_off");
+        let case = parsed(recording);
+        let args = case["invocation"]["arguments"].clone();
+        let run_id = args["run_id"].as_str().context("recorded run ID")?;
+        let registry = expansion_registry(pool)?;
+        let missing = registry
+            .call(OPS, TOOL, operator_context(None), args.clone())
+            .await?;
+        assert_eq!(
+            missing,
+            json!({"error": format!("Expansion run {run_id} not found")})
+        );
+
+        let project = seed_case(&client, name, sql).await?;
+        let compiled = registry
+            .call(OPS, TOOL, operator_context(Some(project)), args.clone())
+            .await?;
+        assert_eq!(
+            compiled,
+            json!({
+                "success": true,
+                "run_id": run_id,
+                "compiled": {
+                    "valid": true, "errors": [], "task_count": 1, "phase_count": 1,
+                    "plan_file": null
+                },
+                "applied": null
+            })
+        );
+
+        client
+            .execute(
+                "UPDATE expansion_runs
+                 SET status = 'completed', task_id_map_json = jsonb_build_object('task-1', parent_task_id)
+                 WHERE id = $1::text::uuid",
+                &[&run_id],
+            )
+            .await?;
+        let applied = registry
+            .call(OPS, TOOL, operator_context(Some(project)), args.clone())
+            .await?;
+        let mut expected = compiled;
+        expected["applied"] = json!({"valid": true, "errors": []});
+        assert_eq!(applied, expected);
+
+        client
+            .execute(
+                "UPDATE expansion_runs SET compiled_spec_json = NULL WHERE id = $1::text::uuid",
+                &[&run_id],
+            )
+            .await?;
+        let no_spec = registry
+            .call(OPS, TOOL, operator_context(Some(project)), args)
+            .await?;
+        assert_eq!(
+            no_spec,
+            json!({"error": format!("Expansion run {run_id} has no compiled spec")})
+        );
+        Ok(())
+    })
 }
 
 #[test]
