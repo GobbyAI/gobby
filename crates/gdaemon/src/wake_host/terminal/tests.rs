@@ -131,6 +131,7 @@ struct Pane {
     hold_turn: AtomicBool,
     turn_held: Notify,
     paste_held: Notify,
+    paste_resumed: Notify,
     turn_resumed: Notify,
     uncertain_paste: AtomicBool,
     viewers: Mutex<HashMap<Uuid, (Attachment, Requester)>>,
@@ -194,7 +195,7 @@ impl Pane {
         match interrupt {
             Interrupt::HoldPasteReceipt => {
                 self.paste_held.notify_one();
-                std::future::pending::<()>().await;
+                self.paste_resumed.notified().await;
             }
             Interrupt::HoldTurn => self.hold_turn.store(true, Ordering::SeqCst),
             Interrupt::BareShell => *self.foreground.lock().unwrap() = ForegroundProcess::BareShell,
@@ -414,6 +415,7 @@ impl Rig {
                 hold_turn: AtomicBool::new(false),
                 turn_held: Notify::new(),
                 paste_held: Notify::new(),
+                paste_resumed: Notify::new(),
                 turn_resumed: Notify::new(),
                 uncertain_paste: AtomicBool::new(false),
                 viewers: Mutex::default(),

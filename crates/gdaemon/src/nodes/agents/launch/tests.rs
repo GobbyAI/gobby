@@ -76,6 +76,9 @@ fn private_stdin_reaches_the_child_after_the_file_is_unlinked() -> anyhow::Resul
 
 #[test]
 fn private_stdin_open_failure_does_not_start_the_child() -> anyhow::Result<()> {
+    if let Some(home) = std::env::var_os("GOBBY_PRIVATE_STDIN_TEST_HOME") {
+        private_stdin_wrapper_child(Path::new(&home));
+    }
     let home = tempfile::tempdir()?;
     let child = private_stdin_wrapper(home.path())?;
 
@@ -89,20 +92,14 @@ fn private_stdin_wrapper(home: &Path) -> std::io::Result<std::process::Output> {
     std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "nodes::agents::launch::tests::private_stdin_wrapper_child",
-            "--ignored",
+            "nodes::agents::launch::tests::private_stdin_open_failure_does_not_start_the_child",
             "--nocapture",
         ])
         .env("GOBBY_PRIVATE_STDIN_TEST_HOME", home)
         .output()
 }
 
-#[test]
-#[ignore = "subprocess entry point for private stdin wrapper tests"]
-fn private_stdin_wrapper_child() {
-    let home = std::path::PathBuf::from(
-        std::env::var_os("GOBBY_PRIVATE_STDIN_TEST_HOME").expect("private stdin fixture"),
-    );
+fn private_stdin_wrapper_child(home: &Path) -> ! {
     let input = home.join("input");
     let mut child = std::process::Command::new("/bin/sh");
     child
@@ -112,7 +109,7 @@ fn private_stdin_wrapper_child() {
             "fixture",
         ])
         .arg(&input)
-        .current_dir(&home);
+        .current_dir(home);
     if let Err(reason) = exec_with_private_stdin(&input, &mut child) {
         eprintln!("{reason}");
         std::process::exit(1);

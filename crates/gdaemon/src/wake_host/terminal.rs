@@ -28,16 +28,25 @@ use uuid::Uuid;
 use super::{NativeAttentionHost, TARGET};
 
 #[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchPromptOutcome {
+    Submitted,
+    NotReady,
+    Unconfirmed,
+}
+
+#[cfg(test)]
 async fn submit_launch_prompt(
-    _handles: &TerminalHandles,
+    _host: &NativeAttentionHost,
     _launch: &crate::hub_launch::composition::LaunchIdentity,
     _authenticated_start: Option<(
         &crate::hub_launch::composition::LaunchIdentity,
         &gobby_workflows::event::HookEvent,
     )>,
     _prompt: &std::path::Path,
-) -> anyhow::Result<()> {
-    Ok(())
+    _fence: Option<&gobby_terminals::write_api::Fence>,
+) -> anyhow::Result<LaunchPromptOutcome> {
+    Ok(LaunchPromptOutcome::NotReady)
 }
 
 #[cfg(test)]
