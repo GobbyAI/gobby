@@ -978,6 +978,55 @@ fn hook_runtime_rejects_an_oversized_valid_stamp() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn hook_runtime_rejects_a_fifo_without_waiting_for_a_writer() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let home = tempfile::tempdir()?;
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin)?;
+    let stamp = bin.join(".ghook-runtime.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&stamp)
+            .status()?
+            .success()
+    );
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let observed_home = home.path().to_owned();
+    let reader = std::thread::spawn(move || sender.send(hook_runtime::read(&observed_home)));
+    let timeout = std::time::Duration::from_secs(1);
+    let observation = receiver.recv_timeout(timeout);
+    if matches!(observation, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        // Release the old blocking reader without leaving a writer behind.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&stamp);
+        if receiver.recv_timeout(timeout).is_ok() {
+            reader.join().expect("FIFO reader panicked")?;
+        }
+    } else {
+        reader.join().expect("FIFO reader panicked")?;
+    }
+    let observation = observation.expect("FIFO observation must finish without a writer");
+    assert_eq!(
+        observation.to_json(),
+        diagnostic(
+            home.path(),
+            "malformed",
+            "Runtime stamp could not be read (OSError).",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        )
+    );
+    assert!(observation.is_degraded());
+    Ok(())
+}
+
 #[test]
 fn hook_runtime_classifies_the_stamp_as_python_does() -> Result<()> {
     let home = tempfile::tempdir()?;
