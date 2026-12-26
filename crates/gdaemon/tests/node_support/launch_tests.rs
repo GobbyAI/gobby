@@ -954,6 +954,36 @@ async fn startup_preserves_the_prompt_of_an_uncertain_grok_run_with_a_live_child
 
 #[cfg(unix)]
 #[tokio::test]
+async fn startup_prompt_sweep_does_not_follow_a_run_or_assets_directory_link() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    let managed = fixture.tree.path("run_root");
+    let workspace = fixture.tree.path("workspace");
+    let external_run = workspace.join("external-run");
+    let external_assets = workspace.join("external-assets");
+    fs::create_dir_all(external_run.join("assets"))?;
+    fs::create_dir_all(&external_assets)?;
+    let via_run_link = external_run.join("assets/prompt.md");
+    let via_assets_link = external_assets.join("prompt.md");
+    fs::write(&via_run_link, b"outside through run")?;
+    fs::write(&via_assets_link, b"outside through assets")?;
+    let linked_run = managed.with_file_name("0d9be383-f6e9-497e-8164-9bc921ebe559");
+    let linked_assets = managed.with_file_name("ca92c19f-20a1-4f9d-a5eb-89101d175f75");
+    fs::create_dir_all(&linked_assets)?;
+    symlink(external_run, linked_run)?;
+    symlink(external_assets, linked_assets.join("assets"))?;
+
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    reconcile(&reopened).await?;
+
+    assert_eq!(fs::read(via_run_link)?, b"outside through run");
+    assert_eq!(fs::read(via_assets_link)?, b"outside through assets");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn grok_refuses_spawn_if_the_sandbox_prompt_disappears() -> Result<()> {
     let mut fixture = LaunchFixture::build_case(true, "grok-agent").await?;
     fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");

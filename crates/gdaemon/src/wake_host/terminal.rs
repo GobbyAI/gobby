@@ -28,6 +28,19 @@ use uuid::Uuid;
 use super::{NativeAttentionHost, TARGET};
 
 #[cfg(test)]
+async fn submit_launch_prompt(
+    _handles: &TerminalHandles,
+    _launch: &crate::hub_launch::composition::LaunchIdentity,
+    _authenticated_start: Option<(
+        &crate::hub_launch::composition::LaunchIdentity,
+        &gobby_workflows::event::HookEvent,
+    )>,
+    _prompt: &std::path::Path,
+) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
 #[path = "terminal/tests.rs"]
 mod tests;
 

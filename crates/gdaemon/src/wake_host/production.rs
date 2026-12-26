@@ -99,6 +99,18 @@ pub fn focus_observer(
 /// Reads the composer from the ledger snapshot. The daemon never saves it.
 pub struct LedgerProbe(pub Arc<Mutex<ComposerLedger>>);
 
+#[cfg(test)]
+impl LedgerProbe {
+    pub(crate) async fn launch_prompt_ready(
+        &self,
+        _launch: &crate::hub_launch::composition::LaunchIdentity,
+        _authenticated_start: Option<&crate::hub_launch::composition::LaunchIdentity>,
+        _terminal: &Terminal,
+    ) -> bool {
+        false
+    }
+}
+
 impl ComposerProbe for LedgerProbe {
     /// An empty composer reads empty and daemon-held text reads as that draft; anything else,
     /// a gap or an operator draft included, fails closed.

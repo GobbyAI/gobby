@@ -793,6 +793,14 @@ pub(super) fn now_ms() -> u64 {
         })
 }
 
+#[cfg(all(test, unix))]
+fn exec_with_private_stdin(
+    _file: &Path,
+    _command: &mut std::process::Command,
+) -> Result<(), &'static str> {
+    Err("prompt_stdin_unimplemented")
+}
+
 #[cfg(unix)]
 #[cfg(test)]
 #[path = "launch/tests.rs"]
