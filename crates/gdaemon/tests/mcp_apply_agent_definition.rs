@@ -232,6 +232,258 @@ fn attachment_context(session: &str) -> ToolContext {
     }
 }
 
+#[tokio::test]
+async fn native_message_history_refuses_invalid_direction() {
+    let registry = registry(super::lazy_pool());
+    let answer = registry
+        .call(
+            "gobby-agents",
+            "get_inter_session_messages",
+            attachment_context(SESSION),
+            json!({"target_session_id": SESSION, "direction": "sideways"}),
+        )
+        .await
+        .expect("native message history tool answer");
+    assert_eq!(answer["success"], false);
+    assert_eq!(answer["error_code"], "invalid_direction");
+}
+
+#[test]
+fn native_message_reads_preserve_pending_delivery() {
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "idle").await;
+        seed_attachment_seat(&pool, BYSTANDER, 3, "idle").await;
+        let sent = registry
+            .call(
+                "gobby-agents",
+                "send_message",
+                attachment_context(SESSION),
+                json!({"target": "session", "target_id": RECIPIENT, "content": "  Still pending\n", "wake": false}),
+            )
+            .await
+            .expect("native send_message tool answer");
+        assert_eq!(sent["success"], true);
+        assert_eq!(sent["delivery_status"], "sent");
+        let id = sent["message_ids"][0]
+            .as_str()
+            .expect("committed message ID");
+
+        for participant in [SESSION, RECIPIENT] {
+            let read = registry
+                .call(
+                    "gobby-agents",
+                    "get_inter_session_message",
+                    attachment_context(participant),
+                    json!({"message_id": id}),
+                )
+                .await
+                .expect("native single message tool answer");
+            assert_eq!(read["success"], true);
+            assert_eq!(read["message"]["content"], "  Still pending\n");
+            assert_eq!(read["message"].get("delivered_at"), Some(&Value::Null));
+        }
+
+        let denied = registry
+            .call(
+                "gobby-agents",
+                "get_inter_session_message",
+                attachment_context(BYSTANDER),
+                json!({"message_id": id}),
+            )
+            .await
+            .expect("native single message refusal");
+        assert_eq!(denied["error_code"], "message_access_denied");
+
+        for _ in 0..2 {
+            let history = registry
+                .call(
+                    "gobby-agents",
+                    "get_inter_session_messages",
+                    attachment_context(RECIPIENT),
+                    json!({"target_session_id": RECIPIENT, "direction": "received", "undelivered_only": true}),
+                )
+                .await
+                .expect("native message history tool answer");
+            assert_eq!(history["count"], 1);
+            assert_eq!(history["messages"][0]["id"], id);
+        }
+    });
+}
+
+#[test]
+fn native_message_send_checks_caller_and_preserves_wake_defaults() {
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "expired").await;
+        seed_attachment_seat(&pool, BYSTANDER, 3, "idle").await;
+        let context = attachment_context(SESSION);
+        let spoofed = registry
+            .call(
+                "gobby-agents",
+                "send_message",
+                context.clone(),
+                json!({"target": "session", "target_id": RECIPIENT, "from_session": BYSTANDER, "content": "Spoofed"}),
+            )
+            .await
+            .expect("native sender refusal");
+        assert_eq!(spoofed["success"], false);
+        assert_eq!(spoofed["error_code"], "send_message_sender_mismatch");
+
+        let direct = registry
+            .call(
+                "gobby-agents",
+                "send_message",
+                context.clone(),
+                json!({"target": "session", "target_id": RECIPIENT, "content": "Direct"}),
+            )
+            .await
+            .expect("native direct send");
+        assert_eq!(direct["success"], true);
+        assert_eq!(direct["delivery_status"], "sent_recipient_not_live");
+        assert_eq!(direct["recipient_status"], "expired");
+
+        for (target, expected_wakes) in [("project", 0), ("global", 1)] {
+            let fanout = registry
+                .call(
+                    "gobby-agents",
+                    "send_message",
+                    context.clone(),
+                    json!({"target": target, "content": target, "brief": false}),
+                )
+                .await
+                .expect("native fanout send");
+            assert_eq!(fanout["success"], true);
+            assert_eq!(fanout["recipient_session_ids"], json!([BYSTANDER]));
+            assert_eq!(
+                fanout["wake_results"]
+                    .as_array()
+                    .expect("wake outcomes")
+                    .len(),
+                expected_wakes
+            );
+        }
+
+        let history = registry
+            .call(
+                "gobby-agents",
+                "get_inter_session_messages",
+                context,
+                json!({"target_session_id": BYSTANDER, "direction": "sent"}),
+            )
+            .await
+            .expect("native inspection of another session's history");
+        assert_eq!(history["success"], true);
+        assert_eq!(history["count"], 0);
+    });
+}
+
+#[test]
+fn native_message_child_reports_to_parent_and_agent_target_reaches_child() {
+    const RUN: &str = "a3700000-0000-4000-8000-000000000001";
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "idle").await;
+        let client = pool.get().await.expect("seed child run connection");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                         provider, prompt, status)
+                 SELECT '{RUN}', machine_id, id, '{RECIPIENT}', 'claude', 'Fixture', 'running'
+                   FROM sessions WHERE id = '{SESSION}';
+                 UPDATE sessions SET parent_session_id = '{SESSION}', agent_depth = 1,
+                                     agent_run_id = '{RUN}' WHERE id = '{RECIPIENT}';"
+            ))
+            .await
+            .expect("seed child and run");
+        drop(client);
+
+        let report = registry
+            .call(
+                "gobby-agents",
+                "send_message",
+                attachment_context(RECIPIENT),
+                json!({"content": "Child report", "wake": false, "brief": false}),
+            )
+            .await
+            .expect("native implicit parent send");
+        assert_eq!(report["success"], true);
+        assert_eq!(report["target"], "parent");
+        assert_eq!(report["recipient_session_ids"], json!([SESSION]));
+
+        let result: String = pool
+            .get()
+            .await
+            .expect("read child run connection")
+            .query_one(
+                "SELECT result FROM agent_runs WHERE id = $1::text::uuid",
+                &[&RUN],
+            )
+            .await
+            .expect("child run row")
+            .get(0);
+        assert_eq!(result, "Child report");
+
+        let reply = registry
+            .call(
+                "gobby-agents",
+                "send_message",
+                attachment_context(SESSION),
+                json!({"target": "agent", "target_id": RUN, "content": "Parent reply", "wake": false, "brief": false}),
+            )
+            .await
+            .expect("native agent run send");
+        assert_eq!(reply["success"], true);
+        assert_eq!(reply["target"], "agent");
+        assert_eq!(reply["recipient_session_ids"], json!([RECIPIENT]));
+    });
+}
+
+#[test]
+fn native_message_send_refuses_lost_and_replaced_leases() {
+    use gobby_core::write_fence::WriteFence;
+
+    const DEPLOYMENT: &str = "message-tool-fixture";
+    fixture(async |pool, registry| {
+        seed_attachment_seat(&pool, RECIPIENT, 2, "idle").await;
+        pool.get()
+            .await
+            .expect("seed fence connection")
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 2, 'fixture')",
+                &[&DEPLOYMENT],
+            )
+            .await
+            .expect("seed current lease epoch");
+
+        pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+        pool.revoke_fence();
+        for replaced in [false, true] {
+            if replaced {
+                pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+            }
+            let response = registry
+                .call(
+                    "gobby-agents",
+                    "send_message",
+                    attachment_context(SESSION),
+                    json!({"target": "session", "target_id": RECIPIENT, "content": "Stale send", "wake": false}),
+                )
+                .await
+                .expect("native stale lease refusal");
+            assert_eq!(response["success"], false);
+        }
+
+        let count: i64 = pool
+            .get()
+            .await
+            .expect("read mailbox connection")
+            .query_one("SELECT count(*) FROM inter_session_messages", &[])
+            .await
+            .expect("mailbox count")
+            .get(0);
+        assert_eq!(count, 0);
+    });
+}
+
 async fn seed_attachment_seat(pool: &Pool, id: &str, seq: i32, status: &str) {
     pool.get()
         .await
@@ -606,9 +858,9 @@ fn apply_agent_definition_announces_each_cleared_pane_label() {
                 json!({"agent": "fixture-missing-definition"}),
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let duplicate = tokio::time::timeout(Duration::from_millis(200), announced.recv()).await;
         assert!(
-            announced.try_recv().is_err(),
+            duplicate.ok().flatten().is_none(),
             "only the change that cleared a label announces it, once"
         );
     });
