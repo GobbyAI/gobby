@@ -164,7 +164,7 @@ def test_apply_removes_only_inactive_cargo_output_in_the_selected_project(
     fresh = _cargo_workspace_target(live_dir / "fresh", idle_hours=11)
     busy = _cargo_workspace_target(ended_dir / "in-use")
     mixed = _cargo_workspace_target(ended_dir / "mixed")
-    notes = mixed / "debug" / "deps" / "notes.txt"
+    notes = mixed / "debug" / "notes.txt"
     notes.write_text("keep this")
     other = _cargo_workspace_target(root / "other" / "seat" / "session-7" / "target")
     link = ended_dir / "linked-target"
@@ -229,6 +229,34 @@ def test_a_cargo_shaped_folder_without_the_marker_is_reported_and_kept(
     assert report["action"] == "refused"
     assert "missing Cargo cache tag" in report["detail"]
     assert target.is_dir()
+
+
+@pytest.mark.parametrize("platform", ["", "aarch64-pc-windows-msvc"], ids=["host", "target-triple"])
+def test_cargo_profiles_own_their_generated_output_directories(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    profile = target / platform / "debug"
+    profile.mkdir(exist_ok=True, parents=True)
+    (profile / ".cargo-lock").touch()
+    for relative in (
+        "deps/example-0123456789abcdef.example.abcdef0123456789-cgu.0.rcgu.o",
+        "incremental/example-123/s-abc-def-working/dep-graph.part.bin",
+        "build/example-0123456789abcdef/out/openssl-build/arbitrary-output",
+        ".fingerprint/example-0123456789abcdef/output-lib-example",
+        "examples/launcher-9876543210abcdef.metadata",
+    ):
+        output = profile / relative
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.touch()
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert not target.exists(), result.output
 
 
 def test_unavailable_process_probe_keeps_the_target(
