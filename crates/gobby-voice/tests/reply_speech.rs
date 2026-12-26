@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 use gobby_core::child::{ChildSpec, OwnerLoss};
 use gobby_voice::attached::ReplySpeech;
 use gobby_voice::crane::CraneSettings;
-use gobby_voice::engine::LocalSpeechPaths;
+use gobby_voice::engine::{LocalSpeechPaths, SpeechEngine};
 use gobby_voice::local_engine::{EngineLimits, LocalEngine};
 use gobby_voice::reply_speech::{EngineSpeech, ReplyAudio, SpeechOutcome, SpeechVoice};
 use gobby_voice_wire::{
@@ -267,17 +267,8 @@ fn selected_local_speech_refuses_both_paths_missing() {
     assert_eq!(local_refusal(false, false).as_deref(), LOCAL_UNPROVISIONED);
 }
 
-#[tokio::test]
-async fn selected_local_speech_starts_once_and_streams_pcm() {
-    let script = ready().await
-        + &spoken(1, "First sentence.", "one.frame", FIRST_PCM).await
-        + &shutdown().await;
-    let fake = FakeEngine::new(&script);
-    let paths = fake.speech_paths(true, true);
-    let engine = paths
-        .select("local", selection_settings())
-        .expect("both local paths select the fake speech engine");
-    let mut chunks = timeout(TEST_BOUND, engine.synthesize("First sentence."))
+async fn expect_local_pcm(engine: &dyn SpeechEngine, sentence: &str, pcm: &[u8]) {
+    let mut chunks = timeout(TEST_BOUND, engine.synthesize(sentence))
         .await
         .expect("synthesis starts within the test bound")
         .expect("fake engine accepts synthesis");
@@ -287,11 +278,30 @@ async fn selected_local_speech_starts_once_and_streams_pcm() {
         .expect("fake engine sends PCM")
         .expect("PCM obeys the stream contract");
     assert_eq!(chunk.sample_rate, RATE);
-    assert_eq!(chunk.pcm.as_ref(), FIRST_PCM);
+    assert_eq!(chunk.pcm.as_ref(), pcm);
     assert!(timeout(TEST_BOUND, chunks.next()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn selected_local_speech_starts_once_and_streams_pcm() {
+    let script = ready().await
+        + &spoken(1, "First sentence.", "one.frame", FIRST_PCM).await
+        + &spoken(2, "Second sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
+    let fake = FakeEngine::new(&script);
+    let paths = fake.speech_paths(true, true);
+    let engine = paths
+        .select("local", selection_settings())
+        .expect("both local paths select the fake speech engine");
+    expect_local_pcm(&*engine, "First sentence.", FIRST_PCM).await;
+    expect_local_pcm(&*engine, "Second sentence.", SECOND_PCM).await;
     assert_eq!(
         fake.command("one.frame").await,
         Some(speak(1, "First sentence."))
+    );
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Second sentence."))
     );
     assert_eq!(
         std::fs::read_to_string(fake.dir.path().join("starts")).unwrap(),
