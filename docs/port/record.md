@@ -4126,6 +4126,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:AG-4 -->
+- **Native worktree landing and push (#27406).** Native landing restores its `.gobby` recovery stash by exact object ID, retains the entry, and reports `stash_sha` with cleanup guidance. Python restores the exact object and deletes by reflog position, which can remove a concurrent writer’s entry if the position moves. Native landing and push disable repository Git hooks, including the local file receiver’s reference transaction hooks. Explicit push uses an isolated Git configuration and the validated destination, and reports an unsettled outcome when the captured lease is lost during publication.
 <!-- gport:end debt:AG-4 -->
 
 ### AG-3: Agents 3: messaging, attention and wake delivery

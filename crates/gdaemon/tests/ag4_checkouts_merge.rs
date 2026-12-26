@@ -826,6 +826,65 @@ async fn merge_revoked_while_waiting_for_prewrite_authority_preserves_checkout()
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_keeps_the_configured_destination_captured_before_the_authority_wait() -> Result<()> {
+    use std::{sync::Arc, time::Duration};
+    use tokio_postgres::NoTls;
+
+    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
+    let owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
+    let target = fixture.checkout();
+    let expected = fixture.root.join("remote.git");
+    let alternate = fixture.root.join("alternate.git");
+    git(
+        &fixture.root,
+        &["init", "--bare", Fixture::text(&alternate)?.as_str()],
+    )?;
+    let url = format!("file://{}", alternate.display());
+    let (observer, connection) = tokio_postgres::connect(fixture._database.url(), NoTls).await?;
+    tokio::spawn(connection);
+    owner
+        .batch_execute("BEGIN; LOCK TABLE deployment_runtime IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let pending = tokio::spawn({
+        let fixture = Arc::clone(&fixture);
+        async move {
+            fixture
+                .push(json!({"worktree_id": WORKTREE, "target_branch": "published"}))
+                .await
+        }
+    });
+    let changed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            anyhow::ensure!(
+                !pending.is_finished(),
+                "push completed before the authority check"
+            );
+            if observer.query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() \
+                 AND application_name='gobby-gdaemon-ag4-sync-fixture' \
+                 AND wait_event_type='Lock' AND query LIKE '%deployment_runtime%')",
+                &[],
+            ).await?.get::<_, bool>(0) {
+                git(&target, &["remote", "set-url", "origin", &url])?;
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    owner.batch_execute("ROLLBACK").await?;
+    let reply = pending.await?;
+    changed.with_context(|| format!("waiting to retarget push: {reply}"))??;
+    assert_eq!(reply["result"]["error"], Value::Null, "{reply}");
+    assert_eq!(
+        git(&expected, &["rev-parse", "refs/heads/published"])?,
+        git(&fixture.worktree, &["rev-parse", "HEAD"])?
+    );
+    assert_eq!(git(&alternate, &["for-each-ref", "refs/heads"])?, "");
+    Ok(())
+}
+
 /// A merged row whose branch `main` already holds is reconciled: the target tip is the
 /// answer and the row gets `mark_merged`'s times. A fast-forward with no task has no fork to
 /// read, so no cutover is reported.

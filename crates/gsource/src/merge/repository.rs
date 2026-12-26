@@ -7,6 +7,7 @@ use std::io::{ErrorKind, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gobby_core::checkout_paths::Target;
@@ -57,7 +58,7 @@ pub(super) struct Repository {
     identity: CheckoutIdentity,
     metadata: Option<MetadataGuard>,
     pub(super) git_dir: PathBuf,
-    deadline: Instant,
+    deadline: Mutex<Instant>,
 }
 
 fn refused<T>() -> Result<T, Error> {
@@ -128,7 +129,7 @@ impl Repository {
             identity,
             metadata,
             git_dir: PathBuf::new(),
-            deadline,
+            deadline: Mutex::new(deadline),
         })
     }
 
@@ -142,6 +143,11 @@ impl Repository {
 
     pub(super) fn owns_repository_of(&self, other: &Self) -> bool {
         self.identity.owns_common_directory_of(&other.identity)
+    }
+
+    pub(super) fn reserve_recovery(&self, timeout: Duration) {
+        let mut deadline = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        *deadline = (*deadline).max(Instant::now() + timeout);
     }
 
     pub(super) fn current(&self) -> Result<(), Error> {
@@ -170,6 +176,15 @@ impl Repository {
         args: &[&str],
         env: &[(&str, &OsStr)],
     ) -> Result<GitOutput, Error> {
+        self.run_with_env_from(&self.root, args, env).await
+    }
+
+    pub(super) async fn run_with_env_from(
+        &self,
+        directory: &OwnedFd,
+        args: &[&str],
+        env: &[(&str, &OsStr)],
+    ) -> Result<GitOutput, Error> {
         self.current()?;
         let mut command = clean_git();
         command
@@ -182,14 +197,14 @@ impl Repository {
                     .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
             )
             .args(args);
-        let output = run_git_in_held_directory_capped(
-            &self.root,
-            command,
-            self.deadline.saturating_duration_since(Instant::now()),
-            OUTPUT_MAX,
-        )
-        .await
-        .map_err(|_| Error::ExecutionUnavailable)?;
+        let remaining = self
+            .deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .saturating_duration_since(Instant::now());
+        let output = run_git_in_held_directory_capped(directory, command, remaining, OUTPUT_MAX)
+            .await
+            .map_err(|_| Error::ExecutionUnavailable)?;
         self.current()?;
         Ok(GitOutput {
             status: output
@@ -290,6 +305,10 @@ impl Repository {
     }
 
     pub(super) async fn config(&self) -> Result<(), Error> {
+        self.config_snapshot().await.map(|_| ())
+    }
+
+    pub(super) async fn config_snapshot(&self) -> Result<String, Error> {
         let raw = self
             .text(&["config", "--null", "--list", "--no-includes"])
             .await?;
@@ -303,7 +322,7 @@ impl Repository {
                 return Err(Error::RefusedSetting(format!("{section}.{last}")));
             }
         }
-        Ok(())
+        Ok(raw)
     }
 
     pub(super) async fn check_attrs(&self, target: Option<&str>) -> Result<(), Error> {
@@ -551,9 +570,25 @@ impl Repository {
     }
 
     pub(super) async fn preflight(&self, target: &str) -> Result<(), Error> {
+        self.preflight_with(target, |error| error).await
+    }
+
+    pub(super) async fn landing_preflight(&self, target: &str) -> Result<(), Error> {
+        self.preflight_with(target, |error| match error {
+            Error::ExecutionUnavailable => Error::RefusedSetting("attributes".into()),
+            other => other,
+        })
+        .await
+    }
+
+    async fn preflight_with(
+        &self,
+        target: &str,
+        attrs_error: impl Fn(Error) -> Error + Send,
+    ) -> Result<(), Error> {
         self.config().await?;
-        self.check_attrs(None).await?;
-        self.check_attrs(Some(target)).await?;
+        self.check_attrs(None).await.map_err(&attrs_error)?;
+        self.check_attrs(Some(target)).await.map_err(attrs_error)?;
         self.links_unchanged("HEAD", target).await?;
         let changed = self
             .text(&[

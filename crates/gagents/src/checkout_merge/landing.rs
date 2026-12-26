@@ -46,7 +46,6 @@ struct Effects {
     changed: bool,
     original_branch: Option<String>,
     stash: Option<String>,
-    displaced_stash: Option<String>,
 }
 
 impl Effects {
@@ -63,9 +62,7 @@ impl Effects {
             }
             Err(ChangeError::Refused(error)) => Err(error.into()),
             Err(ChangeError::Denied(error)) if !self.changed => Err(Stop::Denied(error)),
-            Err(
-                ChangeError::Denied(_) | ChangeError::Unsettled | ChangeError::StashDisplaced(_),
-            ) => Err(Stop::Unsettled),
+            Err(ChangeError::Denied(_) | ChangeError::Unsettled) => Err(Stop::Unsettled),
         }
     }
 
@@ -82,6 +79,12 @@ impl Effects {
             .stash_by_marker(&marker)
             .await
             .map_err(|_| Stop::Unsettled)?;
+        if let Some(oid) = &self.stash {
+            tracing::info!(
+                stash_sha = oid.as_str(),
+                "worktree merge recovery stash created"
+            );
+        }
         if succeeded(&result?) {
             Ok(())
         } else {
@@ -94,6 +97,9 @@ impl Effects {
         target: &GuardedCheckout,
         authority: &WorktreeAuthority<'_>,
     ) -> Result<(), Stop> {
+        if self.stash.is_some() || self.original_branch.is_some() {
+            target.reserve_recovery();
+        }
         if let Some(oid) = self.stash.clone() {
             let output = self
                 .run(target, authority, Change::ApplyStash(&oid))
@@ -101,14 +107,6 @@ impl Effects {
                 .map_err(|_| Stop::Unsettled)?;
             if !succeeded(&output) {
                 return Err(Stop::Unsettled);
-            }
-            match target.drop_stash(authority, &oid).await {
-                Ok(()) => self.stash = None,
-                Err(ChangeError::StashDisplaced(oid)) => {
-                    self.displaced_stash = Some(oid);
-                    return Err(Stop::Unsettled);
-                }
-                Err(_) => return Err(Stop::Unsettled),
             }
         }
         if let Some(original) = self.original_branch.take() {
@@ -167,19 +165,23 @@ fn answer(names: &Names, target_worktree: Option<&str>, mut details: Value) -> V
 }
 
 fn unsettled(names: &Names, target_worktree: Option<&str>, effects: &Effects) -> Value {
-    let mut details = json!({
+    let details = json!({
         "success": false,
         "error_code": "merge_unsettled",
         "error": "Merge outcome is unsettled",
         "pushed": false,
     });
+    answer(names, target_worktree, with_stash(details, effects))
+}
+
+fn with_stash(mut details: Value, effects: &Effects) -> Value {
     if let Some(oid) = &effects.stash {
         details["stash_sha"] = json!(oid);
+        details["stash_notice"] = json!(
+            "The recovery stash was kept. Match its SHA in git stash list --format='%gd %H %gs' and drop that entry when it is safe to remove."
+        );
     }
-    if let Some(oid) = &effects.displaced_stash {
-        details["displaced_stash_sha"] = json!(oid);
-    }
-    answer(names, target_worktree, details)
+    details
 }
 
 struct Repositories<'a> {
@@ -238,7 +240,9 @@ pub(super) async fn land(
     }
     let (mode, sha, mark) = match result {
         Ok(landed) => landed,
-        Err(Stop::Refused(details)) => return Ok(answer(names, target_name, details)),
+        Err(Stop::Refused(details)) => {
+            return Ok(answer(names, target_name, with_stash(details, &effects)));
+        }
         Err(Stop::Denied(error)) => return Err(error),
         Err(Stop::Unsettled) => return Ok(unsettled(names, target_name, &effects)),
     };
@@ -271,7 +275,7 @@ pub(super) async fn land(
         details["changed_schema_identity_path"] = json!(SCHEMA_IDENTITY_PATH);
         details["cutover_command"] = json!(CUTOVER_COMMAND);
     }
-    Ok(answer(names, target_name, details))
+    Ok(answer(names, target_name, with_stash(details, &effects)))
 }
 
 async fn perform(
@@ -424,6 +428,7 @@ async fn merge_step(
     if conflicts.is_empty() {
         return Err(Stop::Unsettled);
     }
+    checkout.reserve_recovery();
     let aborted = effects
         .run(
             checkout,

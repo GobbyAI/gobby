@@ -13,7 +13,7 @@ use gobby_source::checkout_guard::CheckoutAuthority;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
-use super::{Kind, Principal, checkout_root, locate};
+use super::{Kind, Located, Principal, checkout_root, locate};
 
 type RepositoryLocks = HashMap<PathBuf, Weak<AsyncMutex<()>>>;
 static REPOSITORY_LOCKS: LazyLock<Mutex<RepositoryLocks>> = LazyLock::new(Mutex::default);
@@ -44,24 +44,20 @@ pub(super) struct WorktreeAuthority<'a> {
 
 impl<'a> WorktreeAuthority<'a> {
     pub(super) fn new(
-        pool: &'a Pool,
+        admitted: &'a Located,
         project: Uuid,
-        machine: Uuid,
         caller: &'a Principal,
-        worktree: Uuid,
-        version: &'a str,
         root: &'a Path,
     ) -> Self {
-        let fence = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
         Self {
-            pool,
+            pool: &admitted.pool,
             project,
-            machine,
+            machine: admitted.local,
             caller,
-            worktree,
-            version,
+            worktree: admitted.checkout.id,
+            version: &admitted.checkout.version,
             root,
-            fence,
+            fence: admitted.fence.clone(),
         }
     }
 

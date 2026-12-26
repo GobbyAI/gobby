@@ -15,6 +15,8 @@ use crate::{
     checkout_tools::NO_PROJECT,
     deletion::Kind,
 };
+#[cfg(unix)]
+use gobby_core::postgres_pool::FenceCapture;
 #[cfg(not(unix))]
 use gobby_core::postgres_pool::TransactionError;
 use gobby_core::{
@@ -60,23 +62,47 @@ pub(crate) async fn mcp(
 }
 
 /// The row behind `worktree_id`, already proven to sit on this machine.
+struct Located {
+    pool: Arc<Pool>,
+    local: Uuid,
+    checkout: Checkout,
+    #[cfg(unix)]
+    fence: FenceCapture,
+}
+
 async fn located(
     context: &FamilyContext,
     project: Uuid,
     caller: &Principal,
     arguments: &Value,
-) -> Result<Result<(Arc<Pool>, Uuid, Checkout), Value>, DomainError> {
+) -> Result<Result<Located, Value>, DomainError> {
     let Some(reference) = arguments["worktree_id"].as_str() else {
         return Ok(Err(failure("worktree_id must be a string")));
     };
     let pool = storage(context)?;
+    #[cfg(unix)]
+    let fence = match FenceCapture::current() {
+        Some(_) => FenceCapture::current_for(&pool).ok_or_else(|| {
+            DomainError::new(
+                DomainErrorClass::Forbidden,
+                "Checkout request authority belongs to another pool",
+            )
+        })?,
+        None => pool.capture_fence(),
+    };
     let Some(local) = local_machine(context) else {
         return Ok(Err(route_refusal("machine_not_found")));
     };
     Ok(
         locate(&pool, Kind::Worktree, project, caller, local, reference)
             .await?
-            .map(|checkout| (pool, local, checkout)),
+            .map(|checkout| Located {
+                pool,
+                local,
+                checkout,
+                #[cfg(unix)]
+                fence,
+            }),
     )
 }
 
@@ -177,7 +203,8 @@ async fn merge(
     caller: &Principal,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let (pool, local, checkout) = refuse!(located(context, project, caller, arguments).await?);
+    let admitted = refuse!(located(context, project, caller, arguments).await?);
+    let (pool, local, checkout) = (&admitted.pool, admitted.local, &admitted.checkout);
     let id = checkout.id;
     let Some(branch) = checkout.branch.clone() else {
         return Ok(failure(format!(
@@ -203,18 +230,18 @@ async fn merge(
             "merge_worktree requires a local target branch, got remote ref '{target}'"
         )));
     }
-    let Some(repo) = checkout_root(&pool, local, project).await? else {
+    let Some(repo) = checkout_root(pool, local, project).await? else {
         return Ok(failure(NO_PROJECT));
     };
-    let version = checkout.version;
-    let Some((status, task)) = merge_state(&pool, id, &version).await? else {
+    let version = checkout.version.as_str();
+    let Some((status, task)) = merge_state(pool, id, version).await? else {
         return Ok(failure("Worktree changed during merge reconciliation"));
     };
     let names = Names {
         repo,
-        worktree: checkout.path,
+        worktree: checkout.path.clone(),
         branch,
-        base: checkout.base,
+        base: checkout.base.clone(),
         source,
         target,
     };
@@ -222,15 +249,7 @@ async fn merge(
     #[cfg(unix)]
     let authority_root = names.repo.clone();
     #[cfg(unix)]
-    let authority = authority::WorktreeAuthority::new(
-        &pool,
-        project,
-        local,
-        caller,
-        id,
-        &version,
-        &authority_root,
-    );
+    let authority = authority::WorktreeAuthority::new(&admitted, project, caller, &authority_root);
     #[cfg(unix)]
     let _mutation_lock = authority::lock_repository(&names.repo).await;
     let (names, probe) = run_blocking(move || {
@@ -254,7 +273,7 @@ async fn merge(
         }
         Probe::Reconciled(target_worktree) => target_worktree,
     };
-    let cutover_required = names.cutover_required(&pool, task).await?;
+    let cutover_required = names.cutover_required(pool, task).await?;
     let merge_cwd = target_worktree
         .clone()
         .map_or_else(|| names.repo.clone(), PathBuf::from);
@@ -587,14 +606,15 @@ async fn push(
     caller: &Principal,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let (pool, local, checkout) = refuse!(located(context, project, caller, arguments).await?);
+    let admitted = refuse!(located(context, project, caller, arguments).await?);
+    let checkout = &admitted.checkout;
     let id = checkout.id;
-    let Some(branch) = checkout.branch else {
+    let Some(branch) = checkout.branch.as_deref() else {
         return Ok(failure(format!(
             "Detached worktree '{id}' cannot be pushed"
         )));
     };
-    let source = refuse!(name_or(arguments, "branch", &branch));
+    let source = refuse!(name_or(arguments, "branch", branch));
     let remote = refuse!(text_argument(arguments, "remote", Some("origin"))).unwrap_or("origin");
     let target = refuse!(name_or(arguments, "target_branch", &source));
     let force_with_lease = refuse!(flag(arguments, "force_with_lease"));
@@ -604,18 +624,10 @@ async fn push(
     {
         return Ok(failure(PUSH_REFUSAL));
     }
-    let Some(root) = checkout_root(&pool, local, project).await? else {
+    let Some(root) = checkout_root(&admitted.pool, admitted.local, project).await? else {
         return Ok(failure(NO_PROJECT));
     };
-    let authority = authority::WorktreeAuthority::new(
-        &pool,
-        project,
-        local,
-        caller,
-        id,
-        &checkout.version,
-        &root,
-    );
+    let authority = authority::WorktreeAuthority::new(&admitted, project, caller, &root);
     let _lock = authority::lock_repository(&root).await;
     let mut answer = json!({
         "worktree_id": id,
@@ -669,7 +681,7 @@ async fn push(
         Err(PushError::RefusedRemote) => "Push remote credentials or transport refused".into(),
         Err(PushError::Change(ChangeError::Refused(error))) => landing::guard_error(error),
         Err(PushError::Change(ChangeError::Denied(error))) => return Err(error),
-        Err(PushError::Change(ChangeError::Unsettled | ChangeError::StashDisplaced(_))) => {
+        Err(PushError::Change(ChangeError::Unsettled)) => {
             answer["error_code"] = json!("push_unsettled");
             "Push outcome is unsettled".into()
         }
