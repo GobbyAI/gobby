@@ -5,6 +5,7 @@
 
 mod executor_support;
 
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,8 @@ use gobby_pipelines::resolve::{discover, resolve};
 use gobby_pipelines::runs::{ChildRun, MachineOwner, RunControl, RunHost, RunPorts};
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, ListDefinitions, PipelineStore};
 use serde_json::{Map, Value, json};
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
 
 use executor_support::{
@@ -1494,17 +1497,124 @@ fn an_unknown_input_type_leaves_the_other_inputs_checked() {
     assert_eq!(stored.as_ref(), Some(&row["arguments"]));
 }
 
+/// The MCP specification's bound on a tool name, in characters:
+/// <https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool-names>
+const MAX_TOOL_NAME: usize = 128;
+
+/// Pipeline names no tool can have, each with the reason its log line states.
+fn names_left_out() -> [(String, &'static str); 5] {
+    let one_too_long = "x".repeat(MAX_TOOL_NAME - EXPOSED.len() + 1);
+    [
+        ("synthetic\u{1b}escape".to_owned(), "control character"),
+        ("synthetic\nline".to_owned(), "control character"),
+        ("synthetic\u{85}next".to_owned(), "control character"),
+        (one_too_long, "128 characters"),
+        ("synthetic-long-".repeat(400), "128 characters"),
+    ]
+}
+
+fn with_names_left_out(others: &[&str]) -> Option<Rig> {
+    let definitions: Vec<_> = names_left_out()
+        .iter()
+        .map(|(name, _)| exposed(name))
+        .chain(others.iter().map(|name| exposed(name)))
+        .collect();
+    Rig::new(&definitions)
+}
+
 /// Such a name is left out by ruling, where Python lists it. Every other tool stays.
 #[test]
 fn a_pipeline_whose_name_no_tool_can_have_hides_no_other() {
-    let long = "synthetic-long-".repeat(400);
-    let Some(rig) = Rig::new(&[
-        exposed("synthetic\u{1b}control"),
-        exposed(&long),
-        exposed("synthetic-usable"),
-    ]) else {
+    // The bound counts characters, not bytes.
+    let longest = "é".repeat(MAX_TOOL_NAME - EXPOSED.len());
+    let Some(rig) = with_names_left_out(&["synthetic-usable", &longest]) else {
         return;
     };
-    assert_eq!(rig.exposed(), vec!["pipeline:synthetic-usable"]);
-    assert_eq!(rig.registry.tools(SERVER).count(), 6 + 13 + 1);
+    let mut listed = rig.exposed();
+    listed.sort();
+    assert_eq!(
+        listed,
+        ["synthetic-usable", &longest].map(|name| format!("{EXPOSED}{name}"))
+    );
+    assert_eq!(rig.registry.tools(SERVER).count(), 6 + 13 + 2);
+}
+
+/// Only the tool of its own is missing: the definition is listed and runs as any other.
+#[test]
+fn a_pipeline_left_out_of_the_tools_is_still_listed_and_run() {
+    let Some(rig) = with_names_left_out(&[]) else {
+        return;
+    };
+    let listed = rig.call("list_pipelines", json!({}));
+    let listed: Vec<_> = listed["pipelines"]
+        .as_array()
+        .expect("pipelines")
+        .iter()
+        .map(|pipeline| pipeline["name"].as_str().expect("name"))
+        .collect();
+    for (name, _) in names_left_out() {
+        assert!(listed.contains(&name.as_str()), "{name:?}");
+        let run = rig.call("run_pipeline", json!({"name": name}));
+        let row = rig.execution(rig.finish(&run)).expect("run");
+        assert_eq!(row.pipeline_name, name);
+        assert_eq!(row.status, ExecutionStatus::Completed, "{name:?}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One warning per definition and list build, with a bounded and escaped name.
+#[test]
+fn a_pipeline_left_out_of_the_tools_is_logged_once_per_build() {
+    let Some(mut rig) = with_names_left_out(&["synthetic-usable"]) else {
+        return;
+    };
+    let rows = rig
+        .fx
+        .run(rig.definitions.list(ListDefinitions::default()))
+        .expect("definitions");
+    let logs = Logs::default();
+    let writer = logs.clone();
+    // Only the workspace's own lines: the database driver's lines carry bound parameters.
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish()
+        .with(filter_fn(|line| line.target().starts_with("gobby")));
+    // A second live dispatcher makes every callsite cache rebuild ask this capture too.
+    let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    {
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        rig.start();
+    }
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).expect("UTF-8 logs");
+    let lines: Vec<_> = logs.split_terminator('\n').collect();
+    assert_eq!(lines.len(), names_left_out().len(), "{logs}");
+    for (name, reason) in names_left_out() {
+        let row = rows.iter().find(|row| row.name == name).expect("row");
+        let id = row.id.to_string();
+        let of_row: Vec<_> = lines.iter().filter(|line| line.contains(&id)).collect();
+        assert_eq!(of_row.len(), 1, "{name:?}: {logs}");
+        let line = of_row[0];
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains(reason), "{line}");
+        assert!(!line.contains(char::is_control), "{line:?}");
+        assert!(!line.contains(&name), "{line:?}");
+        assert!(line.chars().count() < 400, "{line}");
+        let start: String = name.chars().take(12).collect();
+        assert!(line.contains(&start.escape_debug().to_string()), "{line}");
+    }
 }
