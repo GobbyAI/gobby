@@ -12,7 +12,7 @@ use gobby_comms::adapter::InboundMessage;
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::{InboundSink, SinkError};
@@ -24,7 +24,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::ingress::compose_ingress;
 use gobby_daemon::comms_activation::providers::{LoopbackEndpoints, ProviderAdapters};
-use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs, OperatorIoInputs};
+use gobby_daemon::comms_activation::{
+    CommsActions, CommsActivation, NativeCommsInputs, OperatorIoInputs,
+};
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
@@ -96,7 +98,7 @@ impl Rig {
         let inputs = NativeCommsInputs {
             pool: pool.clone(),
             machine_id: Uuid::new_v4(),
-            actions: Arc::new(Actions),
+            actions: CommsActions::Supplied(Arc::new(Actions)),
             adapters: providers.clone(),
             secrets: secrets.clone(),
         };
@@ -331,8 +333,12 @@ impl InboundComms for Actions {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
+    ) -> InboundCall<'a, OperatorTarget> {
+        Box::pin(async { Ok(OperatorTarget::Nobody) })
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
         Box::pin(async { Ok(Vec::new()) })

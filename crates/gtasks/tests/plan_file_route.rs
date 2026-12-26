@@ -19,6 +19,8 @@
 //! contract where Python cites a bundled skill reference; the replay maps that one text at the
 //! recordings' `skill_reference_pointer` fields only.
 #![cfg(unix)]
+#[path = "plan_file_route/expansion.rs"]
+mod expansion;
 mod support;
 
 use std::convert::Infallible;

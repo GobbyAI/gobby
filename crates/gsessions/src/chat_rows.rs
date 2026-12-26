@@ -1,0 +1,95 @@
+//! Stored web chat sessions. Only the chat owner can revive a session or extend its approvals.
+
+use chrono::Utc;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::session_variables::SessionVariableMutation;
+use uuid::Uuid;
+
+use crate::approval_policy::normalize_stored_approval_key;
+use crate::approved_tools::add_approved_tool_in;
+use crate::events::StatusEffects;
+use crate::model::SessionRow;
+use crate::mutate::{StatusSink, dispatch_after_commit, status_transition};
+use crate::store::SELECT_SESSIONS;
+
+pub async fn read(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    project: Uuid,
+) -> Result<Option<SessionRow>, TransactionError> {
+    let sql = format!(
+        "{SELECT_SESSIONS} WHERE s.id = $1 AND s.project_id = $2 AND s.session_type = 'web_chat'"
+    );
+    tx.query_opt_as(&sql, &[&session, &project]).await
+}
+
+async fn locked_status(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    project: Uuid,
+) -> Result<Option<String>, TransactionError> {
+    let row = tx.query_opt(
+        "SELECT status FROM sessions WHERE id = $1 AND project_id = $2 AND session_type = 'web_chat' FOR UPDATE",
+        &[&session, &project],
+    ).await?;
+    Ok(row.map(|row| row.try_get(0)).transpose()?.flatten())
+}
+
+pub async fn approve(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    project: Uuid,
+    key: &str,
+) -> Result<bool, TransactionError> {
+    let Some(status) = locked_status(tx, session, project).await? else {
+        return Ok(false);
+    };
+    if matches!(
+        status.as_str(),
+        "expired" | "deleted" | "cancelled" | "closed" | "completed"
+    ) {
+        return Ok(false);
+    }
+    add_approved_tool_in(tx, session, key, &|stored| {
+        Some(normalize_stored_approval_key(stored)).filter(|key| !key.is_empty())
+    })
+    .await?;
+    Ok(true)
+}
+
+pub async fn activate(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    project: Uuid,
+    sink: StatusSink,
+) -> Result<bool, TransactionError> {
+    tx.acquire_lock(&SessionVariableMutation {
+        session_id: session,
+    })
+    .await?;
+    match locked_status(tx, session, project).await?.as_deref() {
+        None | Some("deleted") => return Ok(false),
+        Some("active") => return Ok(true),
+        _ => {}
+    }
+    let now = Utc::now();
+    tx.execute(
+        "UPDATE sessions SET status = 'active', updated_at = $2 WHERE id = $1",
+        &[&session, &now],
+    )
+    .await?;
+    let Some(row) = read(tx, session, project).await? else {
+        return Ok(false);
+    };
+    dispatch_after_commit(
+        tx,
+        sink,
+        StatusEffects {
+            session_id: session,
+            project_id: project,
+            event: "session_updated",
+            transition: Some(status_transition(&row, "active", now)),
+        },
+    );
+    Ok(true)
+}

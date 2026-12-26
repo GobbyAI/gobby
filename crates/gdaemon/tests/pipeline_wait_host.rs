@@ -27,6 +27,9 @@ use uuid::Uuid;
 
 use super::fixture_database::ready_database;
 
+#[path = "pipeline_wait_host/expansions.rs"]
+mod expansions;
+
 pub(crate) const PROJECT: Uuid = Uuid::from_u128(0x7a01);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(0x7a02);
 const USER: Uuid = Uuid::from_u128(0x7a03);

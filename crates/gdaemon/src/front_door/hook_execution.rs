@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gobby_core::admission::AgentClaims;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
@@ -36,7 +36,9 @@ use gobby_ingress::pipeline::ordering::HookManager;
 use gobby_ingress::pipeline::receipt::{ReceiptPreparation, UnboundReceiptPreparation};
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::processor::Processor;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_terminals::WorkspaceRead;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
@@ -62,13 +64,14 @@ mod replay_evidence;
 mod run_session;
 mod session_claim;
 mod steps;
+mod window_notice;
 
 use crate::hook_inbox_drain::ReplayBinding;
 use answer::{LaneHold, broadcast};
 use binding_reads::{bound_session, proven_session};
 pub use failures::project_error;
 use failures::{failed, failed_pass, registration_error, unavailable};
-use lanes::{LaneHandles, Lanes, SweepMode};
+use lanes::{ClearScan, LaneHandles, Lanes, SweepMode};
 pub use ports::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsFactory, CodexObservationsPort,
     CwdMarkerCheckouts, DroidSessionsRoot, GrokSessionsRoot, ReceiptStore, RulePass,
@@ -91,6 +94,32 @@ pub struct HookExecution {
 struct DoorLanes {
     lanes: Arc<Lanes>,
     manager: HookManager,
+}
+
+fn build_lanes(handles: &LaneHandles, labels: Option<Arc<WorkspaceRead>>) -> Lanes {
+    Lanes::build(handles.clone(), None).announcing_labels(labels)
+}
+
+/// Registers the door's lanes during serve startup when native processor ownership is selected.
+pub(crate) fn registered_processor(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+) -> Result<Arc<Processor>, &'static str> {
+    if extensions.get::<Lanes>().is_none() {
+        let handles = extensions
+            .get::<LaneHandles>()
+            .ok_or("missing processor ports")?;
+        let lanes = build_lanes(&handles, extensions.get());
+        extensions.insert(lanes);
+    }
+    let lanes = extensions.get::<Lanes>().ok_or("missing processor lanes")?;
+    if !Arc::ptr_eq(pool, &lanes.handles().pool) {
+        return Err("processor lanes use a different serve pool");
+    }
+    lanes
+        .processor()
+        .cloned()
+        .ok_or("missing registered processor")
 }
 
 fn merge_rendered_mail_effects(staged: &StagedEffects, mail: &StagedEffects) -> StagedEffects {
@@ -124,6 +153,12 @@ impl HookExecution {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn shares_lanes(&self, lanes: &Arc<Lanes>) -> bool {
+        self.door()
+            .is_some_and(|door| Arc::ptr_eq(&door.lanes, lanes))
+    }
+
     /// The door's lanes, built by the first delivery that finds serve's handles.
     fn door(&self) -> Option<&DoorLanes> {
         if let Some(door) = self.door.get() {
@@ -133,14 +168,9 @@ impl HookExecution {
             Some(lanes) => lanes,
             None => {
                 let handles = self.context.extension::<LaneHandles>()?;
-                return Some(self.door.get_or_init(|| {
-                    DoorLanes {
-                        lanes: Arc::new(
-                            Lanes::build(LaneHandles::clone(&handles), None)
-                                .announcing_labels(self.context.extension()),
-                        ),
-                        manager: HookManager::default(),
-                    }
+                return Some(self.door.get_or_init(|| DoorLanes {
+                    lanes: Arc::new(build_lanes(&handles, self.context.extension())),
+                    manager: HookManager::default(),
                 }));
             }
         };
@@ -228,6 +258,10 @@ impl HookExecution {
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
         let rows = HookRows::new(&pool, &sink, None, hub)
             .with_ghost_wait(&self.context.config_epoch().active_values);
+        let live = mode == SweepMode::Live && !replayed && scope == EpochScope::Local;
+        if live {
+            self.note_codex_hook(&rows, hub, &envelope).await;
+        }
         let caller = HookCaller {
             scope,
             key_machine: key_machine.as_deref(),
@@ -241,6 +275,7 @@ impl HookExecution {
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
         let mut seat = None;
+        let scan = ClearScan::default();
         let Attribution {
             session: platform_session_id,
             proven: proven_session_id,
@@ -262,7 +297,7 @@ impl HookExecution {
                     .carry_compaction(&moved.from, &moved.to, moved.project);
             }
             let lane = self.door().map(|door| door.lanes.session_start());
-            (*proven, seat) = claim(&pool, &rows, lane, &caller, &mut envelope).await?;
+            (*proven, seat) = claim(&pool, &rows, lane, &caller, &scan, &mut envelope).await?;
             attributed_session(
                 &pool,
                 &rows,
@@ -371,7 +406,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
-            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat),
+            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat, scan),
             telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {
@@ -379,6 +414,7 @@ impl HookExecution {
             evaluated: false,
             credential: None,
             hold: None,
+            notice: None,
         };
         let Some(event) = adapter
             .translate(overflow_permit.or(transcript_permit))
@@ -458,14 +494,11 @@ impl HookExecution {
             broadcast(&door.lanes, scope, hub, row.as_ref(), &event, &exported).await;
         }
         let store = self.context.extension::<ReceiptStore>();
-        // A stale prompt leaves the queued context for the next admitted turn.
-        let carrier =
-            receipt_owner.filter(|_| !skipped_begin && delivery_id.is_some() && store.is_some());
+        // A stale prompt or detached replay leaves queued context for the next live turn.
+        let carrier = receipt_owner
+            .filter(|_| !replayed && !skipped_begin && delivery_id.is_some() && store.is_some());
         let recipient = carrier.zip(row.as_ref()).filter(|(session, row)| {
-            !replayed
-                && mode == SweepMode::Live
-                && scope == EpochScope::Local
-                && *session == row.id
+            live && *session == row.id
                 && (verified_agent.as_ref().is_some_and(|agent| {
                     Uuid::parse_str(&agent.machine_id).ok() == Some(row.machine_id)
                         && Uuid::parse_str(&agent.project_id).ok() == Some(row.project_id)
@@ -498,7 +531,7 @@ impl HookExecution {
             match adapter.render_decision(with_mail, carrier_pool).await {
                 Ok(rendered)
                     if rendered.context_shown
-                        && mail.appeared_in(&rendered.response)
+                        && mail.appeared_in(event.source, &rendered.response)
                         && pending_messages::open(&self.context)
                         && mail.pin() =>
                 {
@@ -588,6 +621,11 @@ impl HookExecution {
                 }),
             );
         }
+        let notice = if live {
+            self.window_notice(&pool, &adapter, row.as_ref()).await
+        } else {
+            None
+        };
         let hold = self
             .hold(
                 scope,
@@ -604,6 +642,7 @@ impl HookExecution {
             evaluated: tool_decision && verdict.is_some(),
             credential: None,
             hold,
+            notice,
         })
     }
 

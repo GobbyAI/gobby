@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::inbound::OPERATOR_QUESTION_KEY;
 use crate::inbound::files::ATTACHMENT_SHA256_KEY;
+use crate::inbound::{OFFLINE_NOTICE_KEY, OPERATOR_QUESTION_KEY};
 
 /// The direction a message travelled, `comms_messages_direction_check`'s two values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -49,7 +49,11 @@ pub struct CommsMessage {
     pub metadata_json: Value,
 }
 
-pub(crate) const SINK_METADATA_KEYS: [&str; 2] = [ATTACHMENT_SHA256_KEY, OPERATOR_QUESTION_KEY];
+pub(crate) const SINK_METADATA_KEYS: [&str; 3] = [
+    ATTACHMENT_SHA256_KEY,
+    OFFLINE_NOTICE_KEY,
+    OPERATOR_QUESTION_KEY,
+];
 
 pub(crate) fn strip_sink_metadata(metadata: &mut Map<String, Value>) {
     for key in SINK_METADATA_KEYS {

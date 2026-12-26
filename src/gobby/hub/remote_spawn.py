@@ -252,6 +252,10 @@ async def spawn_remote_agent(
     run_id = request.reserved_run_id or str(uuid.uuid4())
     branch = request.branch_name or f"agent/{run_id}"
     metadata = _resume_metadata(request, resume_target)
+    if provider in {"agy", "grok"}:
+        metadata["provider_cli_mode"] = (
+            "terminal" if request.execution_mode == "interactive" else "agent"
+        )
     terminals = TerminalManager(db)
     terminal_id = str(uuid.uuid4())
     if lease is not None:

@@ -148,6 +148,7 @@ fn outcome(response: Map<String, Value>) -> AdapterOutcome {
         evaluated: true,
         credential: None,
         hold: None,
+        notice: None,
     }
 }
 

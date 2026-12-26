@@ -6,7 +6,11 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use gobby_core::{family::FamilyContext, postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    family::{FamilyContext, LeaseState},
+    postgres_pool::{FenceCapture, Pool, TransactionError},
+    route_family::BoxFut,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinSet};
@@ -24,6 +28,8 @@ pub(crate) const UNAVAILABLE: &str = "memory dream coordinator is unavailable";
 pub(crate) type DreamBinding = Arc<OnceLock<Arc<dyn DreamService>>>;
 
 pub(crate) trait DreamService: Send + Sync {
+    fn suspend(&self) -> BoxFut<'_, ()>;
+    fn recover(&self, store: DreamStore) -> BoxFut<'_, Result<(), DreamStoreError>>;
     fn trigger(
         self: Arc<Self>,
         request: DreamRunRequest,
@@ -39,6 +45,23 @@ pub(crate) trait DreamService: Send + Sync {
 }
 
 impl<P: DreamPlanner + Send + 'static> DreamService for MemoryDreamService<P> {
+    fn suspend(&self) -> BoxFut<'_, ()> {
+        Box::pin(async { self.background.lock().await.suspend().await })
+    }
+
+    fn recover(&self, store: DreamStore) -> BoxFut<'_, Result<(), DreamStoreError>> {
+        Box::pin(async move {
+            let mut background = self.background.lock().await;
+            background.suspend().await;
+            let _execution = self.execution.lock().await;
+            store.reconcile_orphaned_runs().await?;
+            if matches!(background.state, BackgroundState::Suspended) {
+                background.state = BackgroundState::Open;
+            }
+            Ok(())
+        })
+    }
+
     fn trigger(
         self: Arc<Self>,
         request: DreamRunRequest,
@@ -220,8 +243,28 @@ pub enum DreamServiceError {
 
 #[derive(Default)]
 struct Background {
-    closing: bool,
+    state: BackgroundState,
     jobs: JoinSet<()>,
+}
+
+#[derive(Default)]
+enum BackgroundState {
+    #[default]
+    Open,
+    Suspended,
+    // A cancelled or failed shutdown can retry reconciliation under its original fence.
+    Stopping(FenceCapture),
+    Stopped,
+}
+
+impl Background {
+    async fn suspend(&mut self) {
+        self.state = match self.state {
+            BackgroundState::Open | BackgroundState::Suspended => BackgroundState::Suspended,
+            BackgroundState::Stopping(_) | BackgroundState::Stopped => BackgroundState::Stopped,
+        };
+        self.jobs.shutdown().await;
+    }
 }
 
 pub struct MemoryDreamService<P> {
@@ -494,31 +537,83 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         request: &DreamRunRequest,
         aggregate: bool,
     ) -> Result<Admission, DreamServiceError> {
+        // A queued launch and its spawned job both belong to the same lease.
+        let capture = self.capture()?;
         let mut background = self.background.lock().await;
-        if background.closing {
+        if !matches!(background.state, BackgroundState::Open) {
             return Err(DreamServiceError::ShuttingDown);
         }
         while background.jobs.try_join_next().is_some() {}
-        let admission = self.admit_request(request, aggregate).await?;
+        let admission = capture
+            .clone()
+            .scope(self.admit_request(request, aggregate))
+            .await?;
         if let Admission::Admitted(id) | Admission::Resumed(id) = admission {
             let service = Arc::clone(self);
-            background.jobs.spawn(async move {
+            background.jobs.spawn(capture.scope(async move {
                 if let Err(error) = service.execute_run(id).await {
                     let error = DreamSweepError::Store(error);
                     if fail_scope(&service.store, id, &error).await.is_err() {
                         log::warn!(target: "gobby.memory", "Could not persist memory dream run failure for {id}");
                     }
                 }
-            });
+            }));
         }
         Ok(admission)
     }
 
     pub async fn shutdown(&self) -> Result<Vec<Uuid>, DreamStoreError> {
+        let capture = self.capture();
+        let owned = self.can_reconcile();
         let mut background = self.background.lock().await;
-        background.closing = true;
+        let mut prepare = Ok(());
+        if owned && self.can_reconcile() {
+            match background.state {
+                BackgroundState::Open => match capture {
+                    Ok(capture) => background.state = BackgroundState::Stopping(capture),
+                    Err(error) => {
+                        background.state = BackgroundState::Stopped;
+                        prepare = Err(error);
+                    }
+                },
+                BackgroundState::Stopping(_) => prepare = capture.map(|_| ()),
+                BackgroundState::Stopped => {}
+                BackgroundState::Suspended => background.state = BackgroundState::Stopped,
+            }
+        } else {
+            background.state = BackgroundState::Stopped;
+        }
         background.jobs.shutdown().await;
-        self.reconcile_interrupted_dream_runs().await
+        prepare?;
+        if !self.can_reconcile() {
+            background.state = BackgroundState::Stopped;
+        }
+        let BackgroundState::Stopping(capture) = &background.state else {
+            return Ok(Vec::new());
+        };
+        let interrupted = capture
+            .clone()
+            .scope(self.reconcile_interrupted_dream_runs())
+            .await?;
+        background.state = BackgroundState::Stopped;
+        Ok(interrupted)
+    }
+
+    fn can_reconcile(&self) -> bool {
+        matches!(
+            self.context.as_ref().and_then(FamilyContext::lease_state),
+            None | Some(LeaseState::Active)
+        )
+    }
+
+    fn capture(&self) -> Result<FenceCapture, DreamStoreError> {
+        if let Some(capture) = FenceCapture::current_for(&self.store.pool) {
+            Ok(capture)
+        } else if FenceCapture::current().is_some() {
+            Err(TransactionError::Unfenced.into())
+        } else {
+            Ok(self.store.pool.capture_fence())
+        }
     }
 }
 

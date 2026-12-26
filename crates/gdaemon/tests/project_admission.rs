@@ -286,6 +286,14 @@ fn machine_home(machine: Option<&str>) -> tempfile::TempDir {
 /// The family context the Projects family starts with, carrying `authority` when given and
 /// the Gobby home `home`.
 fn context(authority: Option<Arc<dyn NodeAdmissionAuthority>>, home: &Path) -> FamilyContext {
+    context_with_pool(authority, home, None)
+}
+
+fn context_with_pool(
+    authority: Option<Arc<dyn NodeAdmissionAuthority>>,
+    home: &Path,
+    serve_pool: Option<Arc<Pool>>,
+) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = ContextExtensions::new();
     if let Some(authority) = authority {
@@ -296,7 +304,7 @@ fn context(authority: Option<Arc<dyn NodeAdmissionAuthority>>, home: &Path) -> F
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: None,
+        serve_pool,
         config,
         home: home.to_path_buf(),
         degraded: DegradedServices::default(),
@@ -340,6 +348,16 @@ async fn build_door(
     configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
 ) -> FrontDoor {
     let family = started(authority).await;
+    door_for_family(family, backend, keys, native, configure)
+}
+
+fn door_for_family(
+    family: &'static ProjectsFamily,
+    backend: SocketAddr,
+    keys: Arc<dyn KeyResolver>,
+    native: bool,
+    configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
+) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new("boot-secret".into(), Some(keys), Default::default()).expect("auth state"),
     );
@@ -550,6 +568,85 @@ fn database_door(run_url: &str) -> (Arc<Pool>, Arc<dyn KeyResolver>) {
     );
     let keys: Arc<dyn KeyResolver> = Arc::new(PostgresKeyResolver::new(Arc::clone(&pool)));
     (pool, keys)
+}
+
+#[test]
+fn hub_binds_checkout_only_for_the_admitted_machine_and_project() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    let node_key = api_key_format::generate();
+    let inner_key = api_key_format::generate();
+    seed(
+        &mut client,
+        &[(&node_key, NODE, false), (&inner_key, HUB, false)],
+    );
+    let local_root = "/fixture/node-checkout";
+    client
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES
+             ($1::text::uuid, $2::text::uuid, $3),
+             ($4::text::uuid, $2::text::uuid, '/fixture/hub-checkout'),
+             ($4::text::uuid, $5::text::uuid, '/fixture/foreign-checkout')",
+            &[&NODE, &PROJECT, &local_root, &HUB, &OTHER_PROJECT],
+        )
+        .expect("register matching and foreign checkouts");
+
+    let home = machine_home(Some(HUB));
+    let (pool, keys) = database_door(run.url());
+    let authority = hub_authority(Arc::clone(&keys), Arc::clone(&pool), BrowserTesting::Python);
+    runtime().block_on(async {
+        let family: &'static ProjectsFamily = Box::leak(Box::new(ProjectsFamily::new()));
+        <ProjectsFamily as RouteFamily<FrontDoorState>>::start(
+            family,
+            &context_with_pool(Some(authority), home.path(), Some(Arc::clone(&pool))),
+        )
+        .await
+        .expect("start native Projects with the isolated hub pool");
+        let door = door_for_family(family, peer(), keys, true, |state| state);
+        let digest = api_key_format::hash(&inner_key);
+        let question = |operation: &str, project: &str| {
+            post(
+                Some(&node_key),
+                &[],
+                ask("api_key", &digest, operation, project),
+            )
+        };
+        for operation in ["files.tree", "files.read", "files.image"] {
+            let mut expected = admitted("operator", Some(USER), PROJECT, None);
+            expected["checkout"] = json!({"root_path": local_root});
+            assert_admitted(&send(&door, question(operation, PROJECT)).await, expected);
+        }
+        assert_admitted(
+            &send(&door, question("files.git_status", PROJECT)).await,
+            admitted("operator", Some(USER), PROJECT, None),
+        );
+        assert_admitted(
+            &send(&door, question("files.read", OTHER_PROJECT)).await,
+            admitted("operator", Some(USER), OTHER_PROJECT, None),
+        );
+        let db = pool.get().await.expect("acquire the fixture database");
+        db.execute(
+            "DELETE FROM project_checkouts WHERE machine_id = $1::text::uuid
+             AND project_id = $2::text::uuid",
+            &[&HUB, &OTHER_PROJECT],
+        )
+        .await
+        .expect("remove the foreign registration");
+        assert_admitted(
+            &send(&door, question("files.read", OTHER_PROJECT)).await,
+            admitted("operator", Some(USER), OTHER_PROJECT, None),
+        );
+        db.execute(
+            "UPDATE projects SET deleted_at = now() WHERE id = $1::text::uuid",
+            &[&PROJECT],
+        )
+        .await
+        .expect("mark the project deleted while its checkout remains");
+        let deleted = send(&door, question("files.read", PROJECT)).await;
+        assert_refusal(&deleted, 404, "project_not_found");
+        assert!(deleted.body.get("checkout").is_none());
+    });
 }
 
 #[test]
@@ -870,6 +967,7 @@ fn python_loss_never_weakens_cookie_admission() {
         )
         .await;
         assert_refusal(&answer, 503, "admission_unavailable");
+        assert!(answer.body.get("checkout").is_none());
 
         // A class A cookie with no session verifier is a lookup that cannot be made.
         let cookie = "gobby_session=class-a-live".to_owned();
@@ -1363,6 +1461,7 @@ fn admission_is_explicit_and_cors_is_outer() {
         .await;
         assert_refused_reply(&answer);
         assert_cors(&answer);
+        assert!(answer.body.get("checkout").is_none());
     });
 
     // An expired class A cookie on the outer request is refused by the real verifier, with CORS.
@@ -1808,6 +1907,7 @@ fn hub_own_key_is_refused_before_any_authority_is_needed() {
         let question = ask("api_key", &"ab".repeat(32), "files.read", PROJECT);
         let answer = send(&door, post(Some(&hub_key), &[], question)).await;
         assert_refusal(&answer, 403, "node_credential_required");
+        assert!(answer.body.get("checkout").is_none());
     });
 }
 

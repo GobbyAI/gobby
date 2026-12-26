@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::{PLATFORM, destination, thread};
-use crate::adapter::{AdapterError, OutboundAttachment, OutboundMessage};
+use crate::adapter::{AdapterError, OutboundAttachment, OutboundMessage, RateLimitReporter};
 use crate::platform_http::{Answer, Chunk, PlatformHttp};
 
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
@@ -71,6 +71,7 @@ pub(super) fn loopback_url(input: &str) -> Result<Url, AdapterError> {
 
 pub(super) async fn send(
     api: &PlatformHttp,
+    rate_limit: &RateLimitReporter,
     upload_origin: &UploadOrigin,
     message: &OutboundMessage,
     attachment: &OutboundAttachment,
@@ -84,6 +85,7 @@ pub(super) async fn send(
     let length = bytes.len().to_string();
     let allocation = post_form(
         api,
+        rate_limit,
         "files.getUploadURLExternal",
         &[("filename", &attachment.filename), ("length", &length)],
     )
@@ -99,11 +101,16 @@ pub(super) async fn send(
     let media = PlatformHttp::new(PLATFORM, url.as_str(), None, UPLOAD_IDLE)?;
     // Python sends PUT. Keep that wire behavior until the post-port provider test.
     media
-        .send(Method::PUT, "", &|_| {}, |request| {
-            request
-                .header(CONTENT_TYPE, &content_type)
-                .body(bytes.clone())
-        })
+        .send(
+            Method::PUT,
+            "",
+            &|wait| rate_limit.report(wait),
+            |request| {
+                request
+                    .header(CONTENT_TYPE, &content_type)
+                    .body(bytes.clone())
+            },
+        )
         .await?;
 
     let files = json!([{"id": file_id, "title": attachment.filename}]).to_string();
@@ -114,12 +121,13 @@ pub(super) async fn send(
     if !message.content.is_empty() {
         fields.push(("initial_comment", &message.content));
     }
-    let answer = post_form(api, "files.completeUploadExternal", &fields).await?;
+    let answer = post_form(api, rate_limit, "files.completeUploadExternal", &fields).await?;
     completion_timestamp(&answer.body)
 }
 
 async fn post_form(
     api: &PlatformHttp,
+    rate_limit: &RateLimitReporter,
     path: &str,
     fields: &[(&str, &str)],
 ) -> Result<Answer, AdapterError> {
@@ -127,11 +135,16 @@ async fn post_form(
         .extend_pairs(fields)
         .finish();
     Ok(api
-        .send(Method::POST, path, &|_| {}, |request| {
-            request
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(body.clone())
-        })
+        .send(
+            Method::POST,
+            path,
+            &|wait| rate_limit.report(wait),
+            |request| {
+                request
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(body.clone())
+            },
+        )
         .await?)
 }
 

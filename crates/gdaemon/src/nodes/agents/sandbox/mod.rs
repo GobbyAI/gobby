@@ -31,6 +31,8 @@ mod tables;
 #[cfg(unix)]
 mod verify;
 #[cfg(unix)]
+pub(crate) use verify::read_srt_status;
+#[cfg(unix)]
 mod workspace_scope;
 #[cfg(unix)]
 mod zig;

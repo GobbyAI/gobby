@@ -45,7 +45,7 @@ use super::confined_lists;
 use super::dispatch::{CallContext, CanonicalCall};
 use super::intercept::NativeTools;
 use super::preflight::{self, Served};
-use super::proxy_backend::{RestForm, error_answer};
+use super::proxy_backend::error_answer;
 use super::py_text::writes_an_integer_held_as_float;
 use super::rest_shapes::{self, Counter};
 use super::rest_timing::{self, RelayTiming};
@@ -779,6 +779,7 @@ async fn dispatch_call(
     let per_tool = matches!(served, Served::RestPerTool);
     let backend = rest.backend(ready.tools.table(), per_tool);
     let native = backend == Backend::Native;
+    let external = ready.tools.external_for(&rest.server).is_some();
     // A Native call is bounded by its own handler; a Proxy call by Python's tool timeout,
     // which a Native call the policy may rewrite to a Proxy target carries as well.
     let proxy_timeout = if native && !pass_runs {
@@ -805,9 +806,10 @@ async fn dispatch_call(
     // A Native registry server is the gateway's own, which Python's checks never cover. For
     // any other, the call route asks even for an unmarked Proxy call, for Python's server
     // checks alone (staging); the name they resolve, maybe a Native entry, is classified anew.
-    let checked = !per_tool && ready.tools.registry().tools(&rest.server).next().is_none();
+    let checked =
+        !external && !per_tool && ready.tools.registry().tools(&rest.server).next().is_none();
     // A Native or Compare call takes its caller context from the endpoint, pass or not.
-    let contextual = backend != Backend::Proxy || pass_runs;
+    let contextual = external || backend != Backend::Proxy || pass_runs;
     let reply = if contextual || checked {
         let arguments = Value::Object(rest.arguments.clone());
         match resolve_context(state, ready.client, parts, arguments, &body).await {
@@ -831,11 +833,11 @@ async fn dispatch_call(
         return Outcome::Answer(answer);
     }
     let backend = rest.backend(ready.tools.table(), per_tool);
-    let mut context = if let Some(reply) = reply.filter(|_| backend != Backend::Proxy || pass_runs)
-    {
+    let contextual = external || backend != Backend::Proxy || pass_runs;
+    let mut context = if let Some(reply) = reply.filter(|_| contextual) {
         // An unbound pass-running call is never dispatched natively: Python answers it. A
         // Proxy call goes to the endpoint, behind which Python dispatches it anyway.
-        if pass_runs && reply.session_id.is_none() && backend != Backend::Proxy {
+        if pass_runs && reply.session_id.is_none() && (external || backend != Backend::Proxy) {
             return Outcome::Relay;
         }
         let context = CallContext::new(
@@ -895,20 +897,7 @@ async fn dispatch_call(
             caller_server: rest.caller_server,
         })
         .await;
-    let shaped = match answer.form {
-        RestForm::BackendUnavailable => return Outcome::Answer(state.backend_unavailable()),
-        RestForm::RequestTooLarge => {
-            return Outcome::Answer(super::request_budget::tag_reply(&answer.result));
-        }
-        RestForm::InternalError => return Outcome::Answer(rest_shapes::internal_error()),
-        RestForm::ShutdownRefusal => return Outcome::Answer(rest_shapes::shutdown_in_progress()),
-        RestForm::DeadlineElapsed => {
-            return Outcome::Answer(super::request_budget::tag_deadline(&answer.result));
-        }
-        RestForm::ToolResult => rest_shapes::shape(answer.result, true),
-        RestForm::Plain | RestForm::Answered => rest_shapes::shape(answer.result, false),
-    };
-    Outcome::Answer(super::request_budget::tag_reply(&shaped))
+    Outcome::Answer(rest_shapes::dispatch_reply(state, answer))
 }
 
 /// Whether `scope` holds a live tombstone for `call_id`, read without registering or

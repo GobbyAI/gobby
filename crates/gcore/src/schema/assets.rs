@@ -636,6 +636,12 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
         checksum: "f9f9a8a58bc0a3d3f2853326a6b52ebc64815aa1cb96385b6bd2c1046a7b5fee",
         sql: include_str!("../../assets/schema/migrations/514_cron_run_output_metadata.sql"),
     },
+    EmbeddedMigration {
+        version: 515,
+        filename: "515_allow_crossing_messages.sql",
+        checksum: "7e2b8edfd02170dd14bb1c93734a9b973abb92c428d7651350f900f839da5c3e",
+        sql: include_str!("../../assets/schema/migrations/515_allow_crossing_messages.sql"),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

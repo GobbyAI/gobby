@@ -605,13 +605,14 @@ fn db_error_503() {
 /// Login catches no database error in Python, so the global handler logs it once: an error
 /// record for a failed statement, a warning for a hub pool outage
 /// (`src/gobby/servers/routes/auth.py:145-160`, `src/gobby/servers/exception_handlers.py:107-132`).
-/// Only the answer is the front door's 503.
+/// The front door answers with 503 and adds a fixed error class to the log record.
 #[test]
-fn db_errors_are_logged_as_the_global_handler_logs_them() {
+fn db_errors_are_logged_with_fixed_error_classes() {
     const UNHANDLED: &str = "ERROR gobby_daemon::auth_family::status: \
          Unhandled exception in HTTP server method=\"POST\" path=\"/api/auth/login\"";
     const OUTAGE: &str = "WARN gobby_daemon::auth_family::status: \
-         Hub temporarily unavailable for HTTP request method=\"POST\" path=\"/api/auth/login\"";
+         Hub temporarily unavailable for HTTP request method=\"POST\" path=\"/api/auth/login\" \
+         error_class=\"pool\"";
     let Some(mut fx) = Fixture::open(&stand_in_hash(PASSWORD)) else {
         return;
     };
@@ -626,12 +627,16 @@ fn db_errors_are_logged_as_the_global_handler_logs_them() {
     let _subscriber = tracing::subscriber::set_default(subscriber);
 
     let login = fx.login(Arc::new(StandInKdf::default()), TestClock::new());
-    for table in ["users", "auth_sessions"] {
+    for (table, class) in [("users", "database"), ("auth_sessions", "statement")] {
         fx.execute(&format!("ALTER TABLE {table} RENAME TO {table}_moved"));
         let reply = fx.on(post(&login, credentials(EMAIL, PASSWORD, false)));
         fx.execute(&format!("ALTER TABLE {table}_moved RENAME TO {table}"));
         assert_eq!(reply.status, 503, "no {table}: {}", reply.body);
-        assert_eq!(logs.take(), [UNHANDLED], "no {table}");
+        assert_eq!(
+            logs.take(),
+            [format!("{UNHANDLED} error_class=\"{class}\"")],
+            "no {table}"
+        );
     }
 
     // Nothing listens on this port.

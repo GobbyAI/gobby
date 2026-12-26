@@ -1,0 +1,1 @@
+//! Hub data volume capture.

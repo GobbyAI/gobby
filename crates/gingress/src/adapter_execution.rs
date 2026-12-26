@@ -190,6 +190,33 @@ pub struct AdapterOutcome {
     /// The interactive hold this answer still waits on. While it is here, `response` is no
     /// final answer: the door neither sends nor stores it before the hold has answered.
     pub hold: Option<PendingHold>,
+    /// One line for the person at the CLI. It stays apart from `response` as `credential`
+    /// does: the door adds it to the live answer only, and no record or replay holds it.
+    pub notice: Option<AnswerNotice>,
+}
+
+/// A line for the live answer's system message, and what follows once that answer is out.
+pub trait LiveNotice: Send + Sync {
+    fn line(&self) -> String;
+    /// The door built the live answer. A notice whose answer is never sent hears nothing.
+    fn sent(&self);
+}
+
+/// The notice an outcome carries. It prints nothing of its line, and two are equal when they
+/// are the same notice.
+#[derive(Clone)]
+pub struct AnswerNotice(pub Arc<dyn LiveNotice>);
+
+impl fmt::Debug for AnswerNotice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AnswerNotice")
+    }
+}
+
+impl PartialEq for AnswerNotice {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// An interactive decision that may replace a translated answer (hooks.py:607-646). The door

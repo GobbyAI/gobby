@@ -1,5 +1,4 @@
-//! Builds the launch or dial description of a stored server row. Dormant: nothing live calls
-//! it yet.
+//! Builds the launch or dial description of a stored server row.
 //!
 //! Secret references in args, env values and header values resolve from the secret store, the
 //! row's project first and then global. The URL is never substituted. `runtime_launch` comes
@@ -106,6 +105,20 @@ pub async fn build_spec(
     secrets: &SecretStore,
     row: &ServerRow,
 ) -> Result<ServerSpec, SpecError> {
+    Ok(build_spec_with_redactions(pool, secrets, row).await?.spec)
+}
+
+/// The transport spec and the values that must stay out of gateway responses.
+pub(crate) struct ResolvedSpec {
+    pub(crate) spec: ServerSpec,
+    pub(crate) redactions: Vec<String>,
+}
+
+pub(crate) async fn build_spec_with_redactions(
+    pool: &Pool,
+    secrets: &SecretStore,
+    row: &ServerRow,
+) -> Result<ResolvedSpec, SpecError> {
     let server = || row.name.clone();
     if !row.enabled {
         return Err(SpecError::Disabled { server: server() });
@@ -190,7 +203,7 @@ pub async fn build_spec(
             .await
             .map_err(|_| storage("template"))?,
     };
-    Ok(ServerSpec {
+    let spec = ServerSpec {
         id: row.id.to_string(),
         transport,
         command: row.command.clone().filter(|command| !command.is_empty()),
@@ -207,7 +220,13 @@ pub async fn build_spec(
             .map(|(name, value)| (name.clone(), resolve(value)))
             .collect(),
         connect_timeout_ms: connect_timeout_ms(row.connect_timeout),
-    })
+    };
+    let mut redactions: Vec<_> = values
+        .into_values()
+        .filter(|value| !value.is_empty())
+        .collect();
+    redactions.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+    Ok(ResolvedSpec { spec, redactions })
 }
 
 /// A stored JSON column as Python's `_loads_server_json_field` reads it: a string is parsed,

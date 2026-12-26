@@ -1,6 +1,6 @@
 //! Family ownership declarations for the worker lifecycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -55,6 +55,17 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    // The family's backend is the activation gate. Reserve the whole cohort
+    // even on a degraded start so the worker cannot take over part of it.
+    OwnerRow {
+        keys: &[
+            OwnerKey::Recovery(RecoverySlot::CronScheduler),
+            OwnerKey::PeriodicStep("check-due-jobs"),
+            OwnerKey::PeriodicStep("run-history-cleanup"),
+        ],
+        family: "cron",
+        cut: crate::cron_runtime::scheduler_cut,
+    },
     OwnerRow {
         keys: &[OwnerKey::Start(StartEntry::MessageProcessor)],
         family: "hooks",
@@ -78,6 +89,13 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         keys: &[OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile)],
         family: "memory",
         cut: dream_reconcile_cut,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(
+            RecoverySlot::CompletionSubscriberRecovery,
+        )],
+        family: "agents",
+        cut: crate::completion_delivery::native::cut_active,
     },
     // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
     // the native step; an active cut without that registration fails the slot (D-27031-2).
@@ -119,6 +137,11 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         )],
         family: "hooks",
         cut: hook_inbox_cut,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::WakeReplayOpen)],
+        family: crate::wake_host::replay::FAMILY,
+        cut: crate::wake_host::replay::owner_cut,
     },
     // The Native AI family's activation runs its own endpoint health owner.
     OwnerRow {
@@ -251,6 +274,24 @@ impl OwnerSnapshot {
         self.owners.get(&key).map_or(&[], |owner| owner.cohort)
     }
 
+    /// The no-worker authority replaces the evidence of a worker omission only. Periodic
+    /// members must have a native binding and recovery members must have actually succeeded.
+    pub(crate) fn no_worker_cohort_proven(
+        &self,
+        step: &'static str,
+        succeeded: &BTreeSet<RecoverySlot>,
+        periodic_ready: &impl Fn(&str) -> bool,
+    ) -> bool {
+        self.native_cohort(OwnerKey::PeriodicStep(step))
+            .iter()
+            .all(|&key| match key {
+                OwnerKey::PeriodicStep(member) => periodic_ready(member),
+                OwnerKey::Recovery(slot) => succeeded.contains(&slot),
+                // Startup and handler ownership needs separate evidence.
+                _ => false,
+            })
+    }
+
     pub(super) fn startup_proven(
         &self,
         family: &str,
@@ -299,8 +340,7 @@ impl OwnerSnapshot {
         mapped
     }
 
-    #[cfg(unix)]
-    pub(super) fn native_cron_handlers(&self) -> Vec<&'static str> {
+    pub(crate) fn native_cron_handlers(&self) -> Vec<&'static str> {
         let mut handlers: Vec<_> = self
             .owners
             .iter()

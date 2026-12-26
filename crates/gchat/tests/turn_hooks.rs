@@ -22,6 +22,7 @@ use gobby_chat::turn_hooks::{
     GateAnswer, PendingAsk, ToolCall, ToolGate, ToolInput, ToolRefusal, ToolResult, TurnHooks,
     TurnPolicy,
 };
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{
     AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
     PersonaDelivery, WorktreeSelector,
@@ -216,7 +217,7 @@ struct Live {
     hooks: TurnHooks,
     injected: Option<String>,
     content: String,
-    finish: oneshot::Sender<Result<(), String>>,
+    finish: oneshot::Sender<Result<(), TurnStreamError>>,
 }
 
 struct Host {
@@ -227,23 +228,31 @@ struct Host {
 }
 
 impl TurnHost for Host {
-    fn resolve(&self, conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        Some(TurnIdentity {
-            conversation_id: conversation.into(),
-            project_id: PROJECT.into(),
-            session_id: self.session.lock().expect("session").clone(),
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move {
+            Ok(Some(TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: PROJECT.into(),
+                session_id: self.session.lock().expect("session").clone(),
+            }))
         })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        Ok(TurnSession {
-            config: self.config.clone(),
-            message_id: format!("message-{}", request.request_id),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            Ok(TurnSession {
+                config: self.config.clone(),
+                message_id: format!("message-{}", request.request_id),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -251,7 +260,7 @@ impl TurnHost for Host {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             let (finish, finished) = oneshot::channel();
             let _ = self.turns.send(Live {
@@ -260,19 +269,23 @@ impl TurnHost for Host {
                 content: request.content.clone(),
                 finish,
             });
-            finished
-                .await
-                .map_err(|_| "the test dropped the turn".to_owned())??;
+            finished.await.map_err(|_| TurnStreamError::Internal)??;
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk-session".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
 
-    fn end(&self, _target: &TurnIdentity, _reason: TurnEnd) -> Result<(), String> {
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move { Ok(()) })
     }
 
     fn tool_policy(&self, _target: &TurnIdentity) -> TurnPolicy {
@@ -1154,7 +1167,7 @@ async fn a_prompt_is_acknowledged_only_after_the_host_reports_it_delivered() {
     let failed = chat.turn("failed").await;
     failed
         .finish
-        .send(Err("fixture failure".into()))
+        .send(Err(TurnStreamError::Internal))
         .expect("the turn runs");
     chat.output.ended("failed").await;
     assert_eq!(chat.port.acknowledged(), 0, "the host failed first");

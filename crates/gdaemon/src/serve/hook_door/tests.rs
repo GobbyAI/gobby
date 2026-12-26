@@ -33,6 +33,7 @@ use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
 
 mod classification;
+mod production_corpus;
 mod replay;
 mod run_first_hook;
 
@@ -57,7 +58,7 @@ async fn inbox_registration_fixture(
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: Some(pool),
+        serve_pool: Some(Arc::clone(&pool)),
         config,
         home,
         degraded: Default::default(),
@@ -66,6 +67,9 @@ async fn inbox_registration_fixture(
         extensions,
     };
     parts.extensions.insert(registry.clone());
+    let recovery_pool = crate::hook_inbox_drain::HookRecoveryPool::default();
+    recovery_pool.publish(Some(pool));
+    parts.extensions.insert(recovery_pool);
     let mut lane_drain = None;
     let served = bind_drain_consumers(&ctx, &mut parts, door, |_, _, drain| {
         lane_drain = drain;
@@ -856,6 +860,7 @@ fn replay_already_answered_and_exception_paths_keep_settled_outcomes() -> Result
                         evaluated: true,
                         credential: None,
                         hold: None,
+                        notice: None,
                     })
                 })
             }),
@@ -947,6 +952,7 @@ async fn served(home: &Path) -> ServedDoor {
         door: Some(door),
         drain: None,
         processor: None,
+        replay: None,
         dropped: false,
     }
 }

@@ -23,7 +23,10 @@ use uuid::Uuid;
 use crate::checkout_gate::{Principal, admit, route_refusal};
 
 /// The recorded tools that have no native handler.
-const UNHANDLED: [&str; 4] = [
+#[cfg(unix)]
+const UNHANDLED: &[&str] = &["create_clone", "merge_clone"];
+#[cfg(not(unix))]
+const UNHANDLED: &[&str] = &[
     "merge_worktree",
     "push_branch",
     "create_clone",
