@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::fixture_database::{empty_database as run_database, ready_database};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gobby_core::bootstrap::read_hub_database_bootstrap_file;
 use gobby_core::capability_signing_key::{
     capability_signing_key_path, read_capability_signing_key,
@@ -980,18 +980,11 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
     );
     reconcile_lock.commit()?;
 
-    let deadline = Instant::now() + BOOT_WAIT;
-    loop {
-        let row = wait_for_row(&mut boot, port, BOOT_WAIT).map_err(anyhow::Error::msg)?;
-        if row["restart_recovery_pending"] == false {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "native recovery stayed pending: {row}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for_row_matching(&mut boot, port, BOOT_WAIT, |row| {
+        row["restart_recovery_pending"] == false
+    })
+    .map_err(anyhow::Error::msg)
+    .context("native recovery stayed pending")?;
     assert_eq!(orphan_status(&mut database)?, "interrupted");
     assert_eq!(memory_status(), Some(422));
     assert!(!root.path().join("backend-started").exists());
@@ -1405,11 +1398,20 @@ fn pythons_poll_fails_fast_on_the_live_typed_refusal() -> Result<()> {
 /// Polls the startup-progress row until it answers 200, the boot exits, or `within` passes. A
 /// 503, standby included, is retried. Gives the 200 body, or every distinct answer seen.
 fn wait_for_row(boot: &mut Boot, port: u16, within: Duration) -> Result<Value, String> {
+    wait_for_row_matching(boot, port, within, |_| true)
+}
+
+fn wait_for_row_matching(
+    boot: &mut Boot,
+    port: u16,
+    within: Duration,
+    matches: impl Fn(&Value) -> bool,
+) -> Result<Value, String> {
     let started = Instant::now();
     let mut seen: Vec<String> = Vec::new();
     while started.elapsed() < within {
         match get(port, "/api/admin/startup-progress") {
-            Some((200, body)) => return Ok(body),
+            Some((200, body)) if matches(&body) => return Ok(body),
             Some((status, body)) => {
                 let answer = format!("{status} {body}");
                 if !seen.contains(&answer) {

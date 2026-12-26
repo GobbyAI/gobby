@@ -890,9 +890,15 @@ async fn observe_armed_stop_drain(
     })
 }
 
-/// Every field of each info event on the lifecycle target, as `name=value` text.
-#[derive(Clone, Default)]
-struct LifecycleInfo(Arc<StdMutex<Vec<String>>>);
+/// Every field of lifecycle events at one level, as `name=value` text.
+#[derive(Clone)]
+struct LifecycleLog(Arc<StdMutex<Vec<String>>>, tracing::Level);
+
+impl LifecycleLog {
+    fn new(level: tracing::Level) -> Self {
+        Self(Arc::default(), level)
+    }
+}
 
 #[derive(Default)]
 struct Fields(Vec<String>);
@@ -903,14 +909,14 @@ impl tracing::field::Visit for Fields {
     }
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LifecycleInfo {
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LifecycleLog {
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
         _context: tracing_subscriber::layer::Context<'_, S>,
     ) {
         let metadata = event.metadata();
-        if *metadata.level() != tracing::Level::INFO || metadata.target() != "gobby.lifecycle" {
+        if *metadata.level() != self.1 || metadata.target() != "gobby.lifecycle" {
             return;
         }
         let mut fields = Fields::default();
@@ -930,7 +936,7 @@ async fn drain_line(
     armed: Option<&str>,
 ) -> Result<(String, u32)> {
     use tracing_subscriber::layer::SubscriberExt as _;
-    let lines = LifecycleInfo::default();
+    let lines = LifecycleLog::new(tracing::Level::INFO);
     let subscriber = tracing_subscriber::Registry::default().with(lines.clone());
     let _guard = tracing::subscriber::set_default(subscriber);
     let observed = observe_armed_stop_drain(command, drain_timeout, armed).await?;
@@ -1911,6 +1917,76 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
 /// need a held lease run on the isolated test hub under the lease fixtures' key, each with its
 /// own temporary home, token and prefix, in nextest's serial database group.
 mod gate {
+    const PRIVATE_RECOVERY_DETAIL: &str = "fixture-private-recovery-detail";
+
+    struct FatalRecovery;
+
+    impl gobby_core::recovery_step::NativeRecoveryStep for FatalRecovery {
+        fn run<'a>(
+            &'a self,
+            _: &'a gobby_core::family::FamilyContext,
+            _: gobby_core::recovery_step::StepInput<'a>,
+        ) -> gobby_core::route_family::BoxFut<
+            'a,
+            std::result::Result<
+                gobby_core::recovery_step::StepOutput,
+                gobby_core::family::lifecycle::HookError,
+            >,
+        > {
+            Box::pin(async {
+                Err(gobby_core::family::lifecycle::HookError::Fatal {
+                    message: PRIVATE_RECOVERY_DETAIL.into(),
+                    relaunch_could_clear: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_worker_fatal_recovery_omits_private_error_details() -> anyhow::Result<()> {
+        use crate::lifecycle::recovery::RECOVERY_ORDER;
+        use gobby_core::recovery_step::{RecoveryRegistry, StepTiming};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let registry = RecoveryRegistry::default();
+        registry
+            .register(
+                "fixture-recovery",
+                RecoverySlot::HookInboxDrain,
+                StepTiming::EveryStart,
+                Arc::new(FatalRecovery),
+            )
+            .expect("register the refusing recovery step");
+        let driver = Arc::new(RecoveryDriver::new(
+            RECOVERY_ORDER,
+            registry.freeze(),
+            Vec::new(),
+            gobby_core::family::FamilyContext::unconfigured(),
+            RecoveryProgress::new(),
+            gobby_core::bootstrap::RunMode::Standalone,
+            0,
+        ));
+        let home = tempfile::tempdir()?;
+        let supervisor = supervisor_over(home.path(), None, RunnerMode::Rust, EXIT_AT_ONCE)
+            .without_child()
+            .with_recovery(driver);
+        let lines = LifecycleLog::new(tracing::Level::ERROR);
+        let subscriber = tracing_subscriber::Registry::default().with(lines.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (_stop, stopped) = watch::channel(false);
+        let exit = timeout(Duration::from_secs(5), supervisor.run(stopped)).await??;
+        assert!(matches!(exit, SupervisorExit::Refused));
+        let lines = lines.0.lock().expect("captured lifecycle logs");
+        assert!(lines.iter().any(|line| line.contains("fixture-recovery")));
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains(PRIVATE_RECOVERY_DETAIL)),
+            "a native recovery failure logged its internal message"
+        );
+        Ok(())
+    }
+
     struct RetryDrain {
         calls: AtomicUsize,
         called: Notify,
@@ -1986,15 +2062,30 @@ mod gate {
 
     #[tokio::test]
     async fn no_worker_retries_failed_native_drain_on_the_same_lease() -> anyhow::Result<()> {
-        hub_case(async |hub| check_no_worker_drain_retry(hub, false).await).await
+        hub_case(async |hub| {
+            let (exit, calls) = check_no_worker_drain_retry(hub, false).await?;
+            assert!(matches!(exit, SupervisorExit::Stopped));
+            assert_eq!(calls, 2);
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
     async fn no_worker_lease_loss_during_retry_delay_cancels_the_round() -> anyhow::Result<()> {
-        hub_case(async |hub| check_no_worker_drain_retry(hub, true).await).await
+        hub_case(async |hub| {
+            let (exit, calls) = check_no_worker_drain_retry(hub, true).await?;
+            assert!(matches!(exit, SupervisorExit::LeaseLost));
+            assert_eq!(calls, 1);
+            Ok(())
+        })
+        .await
     }
 
-    async fn check_no_worker_drain_retry(hub: &Hub, lose_lease: bool) -> anyhow::Result<()> {
+    async fn check_no_worker_drain_retry(
+        hub: &Hub,
+        lose_lease: bool,
+    ) -> anyhow::Result<(SupervisorExit, usize)> {
         use crate::lifecycle::recovery::RECOVERY_ORDER;
         use gobby_core::recovery_step::{RecoveryRegistry, StepTiming};
 
@@ -2091,14 +2182,7 @@ mod gate {
             observe
         );
         observed?;
-        if lose_lease {
-            assert!(matches!(exit??, SupervisorExit::LeaseLost));
-            assert_eq!(drain.calls.load(Ordering::SeqCst), 1);
-        } else {
-            assert!(matches!(exit??, SupervisorExit::Stopped));
-            assert_eq!(drain.calls.load(Ordering::SeqCst), 2);
-        }
-        Ok(())
+        Ok((exit??, drain.calls.load(Ordering::SeqCst)))
     }
 
     use super::*;
