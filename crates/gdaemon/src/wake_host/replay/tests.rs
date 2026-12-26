@@ -721,19 +721,7 @@ async fn lease_lost_after_open_refuses_the_committed_turn_end() -> Result<()> {
 
 #[tokio::test]
 async fn revoking_while_the_reservation_is_uncommitted_rolls_it_back() -> Result<()> {
-    let hub = Hub::with_schema(
-        "CREATE FUNCTION hold_replay_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN
-                PERFORM pg_advisory_xact_lock(27405::bigint);
-                RETURN NEW;
-            END;
-         $$;
-         CREATE TRIGGER hold_replay_reservation AFTER INSERT OR UPDATE ON session_variables
-             FOR EACH ROW EXECUTE FUNCTION hold_replay_reservation();",
-        |_| None,
-    )
-    .await?;
-    let fence = bind_fence(&hub).await?;
+    let (hub, fence) = fixture().await?;
     let (replay, sends) = recorder(&hub);
     let session = id(32);
     hub.session(session, "active", 0, "terminal", None).await?;
@@ -741,21 +729,29 @@ async fn revoking_while_the_reservation_is_uncommitted_rolls_it_back() -> Result
     let at = Utc::now();
     set_status(&hub, session, "idle", at).await?;
     message(&hub, session, at - TimeDelta::seconds(1)).await?;
-    let variables = hub.stored_variables(session).await?;
 
     let mut connection = hub.pool.get().await?;
+    connection
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, '{}'::jsonb)",
+            &[&session],
+        )
+        .await?;
+    let variables = hub.stored_variables(session).await?;
     let barrier = connection.transaction().await?;
     barrier
-        .query_one("SELECT pg_advisory_xact_lock(27405::bigint)", &[])
+        .query_one(
+            "SELECT session_id FROM session_variables WHERE session_id = $1 FOR NO KEY UPDATE",
+            &[&session],
+        )
         .await?;
     let (attempt, revoked) = tokio::join!(replay.transition(effects(session, "idle", at)), async {
         let waiting = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let reached: bool = barrier
                     .query_one(
-                        "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
-                         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-                         AND classid = 0 AND objid = 27405 AND objsubid = 1 AND NOT granted)",
+                        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
                         &[],
                     )
                     .await?

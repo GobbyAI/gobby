@@ -75,13 +75,6 @@ impl Hub {
     pub(super) async fn with(
         terminal: impl FnOnce(&Arc<Pool>) -> Option<TerminalHandles>,
     ) -> Result<Self> {
-        Self::with_schema("", terminal).await
-    }
-
-    pub(super) async fn with_schema(
-        fixture_sql: &'static str,
-        terminal: impl FnOnce(&Arc<Pool>) -> Option<TerminalHandles>,
-    ) -> Result<Self> {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
         let database = tokio::task::spawn_blocking(move || {
@@ -93,9 +86,6 @@ impl Hub {
                 |url| {
                     let mut client = connect_readwrite_without_grant(url)?;
                     SchemaRunner::new(&mut client, "public")?.apply()?;
-                    if !fixture_sql.is_empty() {
-                        client.batch_execute(fixture_sql)?;
-                    }
                     Ok(())
                 },
             )
