@@ -119,8 +119,11 @@ fn expansion_validation_reports_missing_compiled_and_applied_runs() -> Result<()
         let (name, recording, sql) =
             expansion_case!("catalog_plans_mcp_get_expansion_run_compiled_auto_apply_off");
         let case = parsed(recording);
-        let args = case["invocation"]["arguments"].clone();
-        let run_id = args["run_id"].as_str().context("recorded run ID")?;
+        let recorded_args = &case["invocation"]["arguments"];
+        let run_id = recorded_args["run_id"]
+            .as_str()
+            .context("recorded run ID")?;
+        let args = recorded_args.clone();
         let registry = expansion_registry(pool)?;
         let missing = registry
             .call(OPS, TOOL, operator_context(None), args.clone())
