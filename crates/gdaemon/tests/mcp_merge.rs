@@ -1031,7 +1031,9 @@ fn merge_resolve_falls_back_to_the_whole_file_after_an_invalid_hunk_reply() -> R
 
 /// Each waiting lock in the fixture database with its holder's state; no statement text.
 fn blocked_backends(url: &str) -> Result<Option<String>> {
-    Ok(connect_readwrite_without_grant(url)?
+    let mut db = connect_readwrite_without_grant(url)?;
+    db.batch_execute("SET statement_timeout = '3s'")?;
+    Ok(db
         .query_one(
             "SELECT string_agg(concat_ws(' ', 'lock', l.locktype, l.mode, 'holder', b.pid,
                       b.application_name, b.state, b.wait_event_type, b.wait_event), '; ')
