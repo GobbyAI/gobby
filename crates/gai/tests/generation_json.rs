@@ -434,7 +434,7 @@ async fn checked_json_cancels_admitted_model_without_trying_a_fallback() {
         Reply::Pending,
         Reply::Content(r#"{"actions":[{"type":"keep"}]}"#),
     ]);
-    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let (cancel, cancelled) = watch::channel(false);
     let result = generation.generate_json_checked_with_cancellation(
         fallback_request(),
         cancelled,
@@ -460,7 +460,10 @@ async fn checked_json_cancels_admitted_model_without_trying_a_fallback() {
         .await
         .expect("cancellation should finish the fake model attempt")
         .expect_err("cancelled generation should refuse");
-    assert!(error.to_string().contains("cancelled"));
+    assert_eq!(
+        error,
+        GenerationError::Failed("Text generation cancelled".into())
+    );
     assert_eq!(host.requests.lock().expect("requests").len(), 1);
 }
 
