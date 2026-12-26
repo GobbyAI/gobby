@@ -23,6 +23,9 @@ use uuid::Uuid;
 use crate::checkout_gate::{Principal, admit, route_refusal};
 
 /// The recorded tools that have no native handler.
+#[cfg(unix)]
+const UNHANDLED: [&str; 3] = ["merge_worktree", "push_branch", "merge_clone"];
+#[cfg(not(unix))]
 const UNHANDLED: [&str; 4] = [
     "merge_worktree",
     "push_branch",
@@ -66,6 +69,15 @@ pub(crate) fn create_input_schema() -> Value {
         .find(|descriptor| {
             descriptor.server == "gobby-worktrees" && descriptor.name == "create_worktree"
         })
+        .map(|descriptor| descriptor.input_schema.clone())
+        .unwrap_or(Value::Null)
+}
+
+#[cfg(unix)]
+pub(crate) fn clone_input_schema() -> Value {
+    DESCRIPTORS
+        .iter()
+        .find(|descriptor| descriptor.server == "gobby-clones" && descriptor.name == "create_clone")
         .map(|descriptor| descriptor.input_schema.clone())
         .unwrap_or(Value::Null)
 }
@@ -227,6 +239,15 @@ async fn serve(
             .map(|project| project.parse().map_err(|_| not_active()))
             .transpose()?;
         return crate::checkout_create::mcp(context, default, &principal, session, &arguments)
+            .await
+            .map_err(failed);
+    }
+    #[cfg(unix)]
+    if (server, tool) == ("gobby-clones", "create_clone") {
+        let default = default
+            .map(|project| project.parse().map_err(|_| not_active()))
+            .transpose()?;
+        return crate::checkout_clone::mcp(context, default, &principal, session, &arguments)
             .await
             .map_err(failed);
     }

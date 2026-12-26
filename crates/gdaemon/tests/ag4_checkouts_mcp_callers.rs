@@ -66,6 +66,7 @@ const MISSING: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7aff";
 const UNHANDLED: &[&str] = &[
     "merge_worktree",
     "push_branch",
+    #[cfg(not(unix))]
     "create_clone",
     "merge_clone",
 ];
@@ -271,9 +272,10 @@ impl Fixture {
         let mut tools = Vec::new();
         for server in ["gobby-worktrees", "gobby-clones"] {
             for tool in self.registry.tools(server) {
-                // create_worktree needs `CreateEffects` and has no no-project answer here;
-                // its callers are pinned by `ag4_checkouts_create`.
-                if !UNHANDLED.contains(&tool.name()) && tool.name() != "create_worktree" {
+                // Creation uses real repositories and `CreateEffects` in ag4_checkouts_create.
+                if !UNHANDLED.contains(&tool.name())
+                    && !matches!(tool.name(), "create_worktree" | "create_clone")
+                {
                     tools.push((
                         server.to_owned(),
                         tool.name().to_owned(),
@@ -567,7 +569,7 @@ fn not_caller_session(session: &str) -> (String, String) {
     )
 }
 
-async fn replay(machine_owner: &'static str) -> Result<()> {
+async fn replay(machine_owner: &'static str) -> Result<Vec<String>> {
     let fixture = Fixture::open(machine_owner).await?;
     let mut failures = Vec::new();
     for (server, tool, arguments) in fixture.handled() {
@@ -615,23 +617,21 @@ async fn replay(machine_owner: &'static str) -> Result<()> {
             }
         }
     }
-    assert!(
-        failures.is_empty(),
-        "{} mismatches:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-    Ok(())
+    Ok(failures)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_callers_answer_as_their_route_caller_on_an_owned_machine() -> Result<()> {
-    replay(OWNER).await
+    let failures = replay(OWNER).await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_callers_answer_as_their_route_caller_on_a_strangers_machine() -> Result<()> {
-    replay(STRANGER).await
+    let failures = replay(STRANGER).await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }
 
 /// Python's hub guard checks machine ownership before a guarded tool resolves its

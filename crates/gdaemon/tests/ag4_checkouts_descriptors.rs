@@ -20,6 +20,7 @@ const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contra
 const UNHANDLED: &[&str] = &[
     "merge_worktree",
     "push_branch",
+    #[cfg(not(unix))]
     "create_clone",
     "merge_clone",
 ];
