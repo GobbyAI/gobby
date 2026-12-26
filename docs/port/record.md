@@ -8428,7 +8428,13 @@ Native errors keep the top-level `detail` key. The web create and update handler
   - The native scheduler must get the same pool that daemon state rebinds and the HTTP route uses. A manual run through another pool is refused.
   - If the lease is lost inside a tick, the tick starts nothing, and the next owner's recovery retries the claimed run. A pipeline run that was already dispatched stays dispatched.
   - A job edit can answer 503 although it was stored, when the read for the reply fails on its new connection.
-  - A fenced write can still wait for a job row or the admission lock without a limit (#27334). The native scheduler stays inactive until #27275 and #27334 have both landed.
+  - The native scheduler stays inactive until #27275 and #27334 have both landed.
+- **A native cron write ends after 2 s (#27334).** `bff9f45a35778f00f0be1de4a4993e24869300ba` gives each fenced cron write 2 s before its COMMIT, all lock waits together, so a lease takeover waits no longer than that for it. `2b8a81d2b723be04d18ccde806d7c3954cc72d45` deletes a job's finished runs in pages of 500 before the job. The limit is fixed and has no config key.
+  - A finished run and the failure of a dispatched pipeline are tried again after a timeout or an unconfirmed COMMIT, until they are stored, the scheduler stops or another error ends them. After an unconfirmed COMMIT, a dispatched run that another path has marked failed also counts as stored; the result is one event too many.
+  - Recovery starts no new try after 60 s. The scheduler then stays off until the next recovery order. If only the check for orphaned output times out, the stored report is returned and the next cleanup checks again.
+  - A job deletion checks first, so a refused one removes no history. One that times out, loses the lease or is stopped keeps every job with a shorter history, and a repeat gets further. The last write takes the runs that are still open or dispatched. In one write, a job with 50,000 runs took 1.70 s at load 43.
+  - A retired system job that cannot be deleted in time does not stop the scheduler tick. It is not claimed, and a later tick tries again.
+  - COMMIT itself has no limit, and task writers (#27287) are not limited.
 <!-- gport:end found:CRON -->
 
 ### AI-1A
