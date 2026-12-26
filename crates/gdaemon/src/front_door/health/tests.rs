@@ -317,6 +317,18 @@ async fn missing_owners_follow_mode_platform_and_native_bindings() {
     }
 }
 
+#[tokio::test]
+async fn unpublished_periodic_report_is_null() {
+    let health = PeriodicHealth::default();
+    let degraded = DegradedServices::default();
+    degraded.mark("database_pool");
+    let response = json_response(StatusCode::OK, json!({"status": "ok"}), false);
+    let body =
+        json_body(with_admission_report(response, None, &degraded, Some(&health)).await).await;
+    assert_eq!(body["gdaemon"].get("periodic"), Some(&Value::Null));
+    assert_eq!(body["gdaemon"]["degraded"], json!(["database_pool"]));
+}
+
 #[test]
 fn retiring_old_lease_preserves_same_numbered_replacement() {
     use crate::lease::LeaseState;
@@ -349,11 +361,11 @@ fn retiring_old_lease_preserves_same_numbered_replacement() {
         })
     );
     lease.send_replace(LeaseState::Lost);
-    let lost = health.snapshot();
+    let lost = health.snapshot().expect("lost lease is still published");
     assert_eq!(lost.withheld["service-health"], "withheld:not_ready");
     assert!(!lost.degraded);
     drop(replacement);
-    assert!(health.snapshot().withheld.is_empty());
+    assert!(health.snapshot().is_none());
 }
 
 #[tokio::test]

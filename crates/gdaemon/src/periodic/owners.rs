@@ -25,11 +25,9 @@ impl PeriodicHealth {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Report {
+    pub(crate) fn snapshot(&self) -> Option<Report> {
         let current = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        current
-            .upgrade()
-            .map_or_else(Report::default, |registry| registry.periodic_health())
+        current.upgrade().map(|registry| registry.periodic_health())
     }
 }
 

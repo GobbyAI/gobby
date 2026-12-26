@@ -180,9 +180,9 @@ pub(super) async fn with_admission_report(
         .and_then(|backend| backend.get("admission"))
         .cloned()
         .or_else(|| admission.map(|handle| handle.snapshot().report()));
-    let periodic = periodic.map_or_else(Default::default, |report| report.snapshot());
+    let periodic = periodic.and_then(|handle| handle.snapshot());
     let mut names = degraded.names();
-    if periodic.degraded {
+    if periodic.as_ref().is_some_and(|report| report.degraded) {
         let name = "periodic".to_owned();
         if let Err(index) = names.binary_search(&name) {
             names.insert(index, name);
