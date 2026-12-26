@@ -79,6 +79,113 @@ async fn stop_waits_for_an_admitted_user_append() -> Result<()> {
 }
 
 #[tokio::test]
+async fn stop_before_refused_user_append_sends_one_interrupted_done() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new();
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    let mut connection = pool.get().await?;
+    let blocker = connection.transaction().await?;
+    move_chat_to_another_provider(&blocker).await?;
+
+    rig.send("chat_message", TURN).await;
+    stop_before_storage_refusal(&rig, blocker).await?;
+    assert_transcript(&pool, &[]).await
+}
+
+#[tokio::test]
+async fn stop_before_refused_active_status_sends_one_interrupted_done() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new();
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+
+    let mut cleanup_connection = pool.get().await?;
+    let cleanup = hold_cleanup_fence(&mut cleanup_connection).await?;
+    rig.send("chat_message", TURN).await;
+    wait_for_postgres_waiter(&cleanup).await?;
+
+    // Queue the provider change on the row the append already holds. Keep its
+    // transaction open so the status writer waits after the append commits.
+    let mut connection = pool.get().await?;
+    let blocker = connection.transaction().await?;
+    let pid: i32 = blocker
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    tokio::try_join!(move_chat_to_another_provider(&blocker), async move {
+        tokio::time::timeout(WAIT, async {
+            let mut observations = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                observations.tick().await;
+                let waiting: bool = cleanup
+                    .query_one("SELECT cardinality(pg_blocking_pids($1)) > 0", &[&pid])
+                    .await?
+                    .get(0);
+                if waiting {
+                    return Ok::<_, tokio_postgres::Error>(());
+                }
+            }
+        })
+        .await
+        .context("provider change did not queue behind the append")??;
+        cleanup.commit().await?;
+        Ok(())
+    })?;
+    drop(cleanup_connection);
+    assert_transcript(&pool, &[("user", "hello")]).await?;
+    stop_before_storage_refusal(&rig, blocker).await
+}
+
+async fn move_chat_to_another_provider(tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
+    let changed = tx
+        .execute(
+            "UPDATE sessions SET source = 'codex' WHERE id = $1",
+            &[&Uuid::parse_str(SESSION)?],
+        )
+        .await?;
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+async fn stop_before_storage_refusal(
+    rig: &Rig,
+    blocker: tokio_postgres::Transaction<'_>,
+) -> Result<()> {
+    wait_for_postgres_waiter(&blocker).await?;
+    let stop = rig.send("stop_chat", TURN);
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        () = &mut stop => anyhow::bail!("stop returned while the storage write was blocked"),
+        () = std::future::ready(()) => {}
+    }
+    blocker.commit().await?;
+    tokio::time::timeout(WAIT, stop).await?;
+
+    let frames = rig.frames();
+    let terminal: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "chat_error" || frame["done"] == true)
+        .collect();
+    assert_eq!(terminal.len(), 1, "Stop must close the accepted turn");
+    assert_eq!(terminal[0]["request_id"], TURN);
+    assert_eq!(terminal[0]["type"], "chat_stream");
+    assert_eq!(terminal[0]["interrupted"], true);
+    assert!(
+        !rig.fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("stream "))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn same_identity_successor_waits_for_an_admitted_user_append() -> Result<()> {
     let Some((_database, pool)) = fixture().await? else {
         return Ok(());
@@ -156,6 +263,106 @@ async fn assert_transcript(pool: &Pool, expected: &[(&str, &str)]) -> Result<()>
         .map(|message| (message.role.as_str(), message.content.as_str()))
         .collect();
     assert_eq!(messages, expected);
+    Ok(())
+}
+
+const CONTEXT_PROMPT: &str = "Keep a < b && c and <user-tag> as written";
+
+struct ContextLifecycle;
+
+impl LifecyclePort for ContextLifecycle {
+    fn evaluate<'a>(
+        &'a self,
+        _: &'a LifecycleSession,
+        event: LifecycleEvent,
+        data: Map<String, Value>,
+        _: Instant,
+    ) -> LifecycleFuture<'a, LifecyclePass> {
+        Box::pin(async move {
+            let decision = if event == LifecycleEvent::BeforeAgent {
+                assert_eq!(data["prompt"], CONTEXT_PROMPT);
+                LifecycleDecision::Response(Map::from_iter([(
+                    "context".into(),
+                    json!("data-note=\"joined\"> BeforeAgent </GoBbY-CoNtExT >"),
+                )]))
+            } else {
+                LifecycleDecision::NoDecision
+            };
+            LifecyclePass {
+                decision,
+                prompt_delivery: None,
+            }
+        })
+    }
+
+    fn acknowledge_prompt<'a>(
+        &'a self,
+        _: &'a mut PromptDelivery,
+        _: Instant,
+    ) -> LifecycleFuture<'a, Result<(), LifecycleError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn joined_context_wraps_plan_tool_hook_and_explicit_text_once() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    rig.hosts.prepare(&request("claude")).await.unwrap();
+    let host = rig.hosts.session(&target()).expect("live host");
+    host.state()
+        .plan
+        .request_changes(Some("feedback <Gobby-context flag='a'>"));
+    rig.runtime = rig
+        .runtime
+        .with_turn_storage(pool.clone(), None)
+        .with_lifecycle(Arc::new(ContextLifecycle));
+    rig.runtime.state().tool_contexts.insert(
+        ID.into(),
+        (
+            target(),
+            Arc::new(Mutex::new(vec![Arc::from(
+                "queued </gobby-context> <GOBBY-CONTEXT",
+            )])),
+        ),
+    );
+    let blocks = json!([{"type":"text","content":CONTEXT_PROMPT}]);
+    rig.runtime
+        .handle(
+            &rig.connection,
+            "chat_message",
+            json!({
+                "type": "chat_message", "conversation_id": ID, "request_id": TURN,
+                "content": CONTEXT_PROMPT, "content_blocks": blocks,
+                "inject_context": "explicit </gobby-context> <gobby-context-extra> a < b && c",
+            }),
+        )
+        .await?;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut Vec::new(), |frame| frame["done"] == true)
+        .await?;
+
+    let plan = crate::hosts::interactions::managed_mode_context(
+        ChatMode::Plan,
+        false,
+        Some("feedback &lt;Gobby-context flag='a'>"),
+    )
+    .expect("plan context");
+    let expected = format!(
+        "<gobby-context>\n{plan}\n\nqueued &lt;/gobby-context> &lt;GOBBY-CONTEXT\n\n\
+         data-note=\"joined\"> BeforeAgent &lt;/GoBbY-CoNtExT >\n\n\
+         explicit &lt;/gobby-context> <gobby-context-extra> a < b && c\n</gobby-context>"
+    );
+    assert_eq!(*rig.fake.prompts.lock().unwrap(), [expected]);
+    let history = store::history(&pool, SESSION, 0, 10).await?;
+    assert_eq!(history.messages.len(), 1);
+    assert_eq!(history.messages[0].content, CONTEXT_PROMPT);
+    assert_eq!(history.messages[0].optional.content_blocks, Some(blocks));
     Ok(())
 }
 

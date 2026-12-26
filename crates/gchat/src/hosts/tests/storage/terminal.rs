@@ -194,8 +194,13 @@ async fn explicit_context_reaches_only_its_own_prompt_and_stays_out_of_history()
     rig.send("chat_message", "next").await;
     tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
     let prompts = rig.fake.prompts.lock().unwrap().clone();
-    assert!(prompts[0].contains("ephemeral fixture context"));
-    assert!(!prompts[1].contains("ephemeral fixture context"));
+    assert_eq!(
+        prompts,
+        [
+            "<gobby-context>\nephemeral fixture context\n</gobby-context>",
+            "",
+        ]
+    );
     let history = store::history(&pool, SESSION, 0, 10).await?;
     assert_eq!(history.messages.len(), 2);
     assert!(

@@ -30,6 +30,12 @@ async fn provider_prompt_places_plan_feedback_before_carried_context() {
     rig.receive_frames(&mut frames, |frame| frame["done"] == true)
         .await
         .expect("first turn finishes");
+    let plan_only = crate::hosts::interactions::managed_mode_context(ChatMode::Plan, false, None)
+        .expect("Plan mode provides instructions");
+    assert_eq!(
+        rig.fake.prompts.lock().unwrap().first(),
+        Some(&format!("<gobby-context>\n{plan_only}\n</gobby-context>"))
+    );
 
     seed_context(&rig);
     let feedback = "Revise the previous plan";
@@ -47,7 +53,9 @@ async fn provider_prompt_places_plan_feedback_before_carried_context() {
             .expect("Plan mode provides instructions");
     assert_eq!(
         rig.fake.prompts.lock().unwrap().last(),
-        Some(&format!("{plan}\n\n{SECRET}"))
+        Some(&format!(
+            "<gobby-context>\n{plan}\n\n{SECRET}\n</gobby-context>"
+        ))
     );
 }
 
