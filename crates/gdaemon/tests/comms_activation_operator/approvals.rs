@@ -6,8 +6,10 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use gobby_comms::adapter::InboundDelivery;
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::responder::{BackendReply, ResponderBackend, ResponderContext};
+use gobby_comms::runtime::ActiveChannels;
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -606,6 +608,157 @@ async fn in_a_group_only_the_operator_answers_a_comms_session() -> Result<()> {
     deliver_telegram_update(&native.rig, &channel, &press).await?;
     answered_once(&native, &channel, (source, session), OPERATOR, "responder").await?;
     logged_once(&[(&member, log)]);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_presses_at_once_store_one_answer() -> Result<()> {
+    for same in [true, false] {
+        let native = chatting().await?;
+        let mut channel = shared_channel(&native, "press-twice").await?;
+        configure(&native, &mut channel, json!({"allow_from": ["4200"]})).await?;
+        let holder = native.seat("active").await?;
+        let (source, approve) = approval(&native, &channel, holder, OPERATOR, None).await?;
+        let first = approve.pressed(&native, OPERATOR, OPERATOR, None)?;
+        let mut second = first.clone();
+        if !same {
+            second["callback_query"]["id"] = json!("press-again");
+        }
+        let (one, two) = tokio::join!(
+            deliver_telegram_update(&native.rig, &channel, &first),
+            deliver_telegram_update(&native.rig, &channel, &second),
+        );
+        one?;
+        two?;
+        answered_once(&native, &channel, (source, holder), OPERATOR, "mailbox")
+            .await
+            .with_context(|| format!("the same delivery: {same}"))?;
+        native.rig.activation.runtime().stop().await;
+    }
+    Ok(())
+}
+
+/// The mailbox insert is the transaction's last write, after the check and the answer.
+#[tokio::test]
+async fn an_answer_that_fails_to_store_is_polled_again() -> Result<()> {
+    let native = chatting().await?;
+    let mut channel = shared_channel(&native, "press-unstored").await?;
+    configure(&native, &mut channel, json!({"allow_from": ["4200"]})).await?;
+    let holder = native.seat("active").await?;
+    let (source, approve) = approval(&native, &channel, holder, OPERATOR, None).await?;
+    let before = state(&native, &channel).await?;
+    let press = [approve.pressed(&native, OPERATOR, OPERATOR, None)?];
+
+    let away = "ALTER TABLE inter_session_messages RENAME TO inter_session_messages_away";
+    fixture_schema_change(&native.rig, away.to_owned()).await?;
+    let unstored = poll(&native, &channel, &press).await;
+    let back = "ALTER TABLE inter_session_messages_away RENAME TO inter_session_messages";
+    fixture_schema_change(&native.rig, back.to_owned()).await?;
+    let handled = matches!(unstored, Ok((true, _)));
+    assert!(!handled, "the press was acknowledged");
+    assert_eq!(state(&native, &channel).await?, before);
+
+    let again = poll(&native, &channel, &press).await?;
+    assert_eq!(again, (true, json!(0)), "the press is asked again");
+    answered_once(&native, &channel, (source, holder), OPERATOR, "mailbox").await?;
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// A press that cannot be checked yet holds back only itself and what follows it.
+#[tokio::test]
+async fn an_unchecked_press_does_not_lose_the_message_before_it() -> Result<()> {
+    let native = chatting().await?;
+    let mut channel = shared_channel(&native, "press-batch").await?;
+    configure(&native, &mut channel, json!({"allow_from": ["4200"]})).await?;
+    let holder = native.seat("active").await?;
+    let (source, approve) = approval(&native, &channel, holder, OPERATOR, None).await?;
+    let press = approve.pressed(&native, OPERATOR, OPERATOR, None)?;
+    let hello = json!({
+        "update_id": 901,
+        "message": {
+            "message_id": 901,
+            "chat": {"id": OPERATOR, "type": "private"},
+            "from": {"id": OPERATOR},
+            "text": "hello",
+        },
+    });
+    let updates = [hello, press.clone()];
+    let requests = &native.loopback.requests;
+    requests.lock().unwrap().updates.extend(updates);
+    let runtime = native.rig.activation.runtime();
+    let active = runtime.active_channel(&channel.name);
+    let adapter = active.context("active Telegram")?.adapter;
+
+    let away = "ALTER TABLE comms_channels RENAME TO comms_channels_away";
+    fixture_schema_change(&native.rig, away.to_owned()).await?;
+    let decoded = adapter.inbound(InboundDelivery::Poll).await;
+    let back = "ALTER TABLE comms_channels_away RENAME TO comms_channels";
+    fixture_schema_change(&native.rig, back.to_owned()).await?;
+    let decoded = decoded?;
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].content, "hello");
+    adapter.acknowledge(&decoded).await?;
+
+    let again = poll(&native, &channel, &[press]).await?;
+    // Only the message was acknowledged.
+    assert_eq!(again, (true, json!(902)));
+    answered_once(&native, &channel, (source, holder), OPERATOR, "mailbox").await?;
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sender_no_longer_allowed_answers_not_even_their_own_session() -> Result<()> {
+    let native = chatting().await?;
+    let mut channel = shared_channel(&native, "press-removed").await?;
+    let session = stored_session(&native, &channel, 901).await?;
+    let (_, approve) = approval(&native, &channel, session, MEMBER, None).await?;
+    configure(&native, &mut channel, json!({"allow_from": ["4200"]})).await?;
+    let press = approve.pressed(&native, MEMBER, MEMBER, None)?;
+    let log = refused(&native, &channel, &press).await?;
+    logged_once(&[(&press, log)]);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Only a comms session is a sender's own. A stored link to a terminal session gives its sender
+/// no right to that terminal's decisions.
+#[tokio::test]
+async fn a_sender_linked_to_a_terminal_session_does_not_approve_for_it() -> Result<()> {
+    let native = chatting().await?;
+    let channel = shared_channel(&native, "press-linked").await?;
+    stored_session(&native, &channel, 901).await?;
+    let holder = native.seat("active").await?;
+    let client = native.rig.pool.get().await?;
+    let linked = client
+        .execute(
+            "UPDATE comms_identities SET session_id = $3 \
+             WHERE channel_id = $1 AND external_user_id = $2",
+            &[&channel.id, &MEMBER.to_string(), &holder],
+        )
+        .await?;
+    assert_eq!(linked, 1);
+    drop(client);
+    let (_, approve) = approval(&native, &channel, holder, MEMBER, None).await?;
+    let press = approve.pressed(&native, MEMBER, MEMBER, None)?;
+    let log = refused(&native, &channel, &press).await?;
+    logged_once(&[(&press, log)]);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_operator_answers_a_comms_session_in_their_own_chat() -> Result<()> {
+    let native = chatting().await?;
+    let mut channel = shared_channel(&native, "press-other").await?;
+    let session = stored_session(&native, &channel, 901).await?;
+    configure(&native, &mut channel, json!({"allow_from": ["4200"]})).await?;
+    let (source, approve) = approval(&native, &channel, session, OPERATOR, None).await?;
+    let press = approve.pressed(&native, OPERATOR, OPERATOR, None)?;
+    deliver_telegram_update(&native.rig, &channel, &press).await?;
+    answered_once(&native, &channel, (source, session), OPERATOR, "responder").await?;
     native.rig.activation.runtime().stop().await;
     Ok(())
 }
