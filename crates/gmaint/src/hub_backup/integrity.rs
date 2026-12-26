@@ -83,11 +83,19 @@ pub fn open_exclusive_binary(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Makes the new file `path` in the backup, and its directory when that is missing.
+pub(super) fn create_artifact(root: &Path, path: &str) -> io::Result<File> {
+    let path = root.join(path);
+    #[cfg(unix)]
+    open_or_create_parent(parent_and_name(&path)?.0)?;
+    open_exclusive_binary(&path)
+}
+
 pub fn file_digest(path: &Path) -> io::Result<(String, u64)> {
     digest_reader(open_regular_binary(path)?)
 }
 
-pub(super) fn digest_reader(mut source: impl Read) -> io::Result<(String, u64)> {
+pub(crate) fn digest_reader(mut source: impl Read) -> io::Result<(String, u64)> {
     let mut digest = Sha256::new();
     let mut size = 0_u64;
     let mut buffer = [0; 8192];
