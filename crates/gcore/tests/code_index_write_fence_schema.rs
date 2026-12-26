@@ -101,8 +101,7 @@ fn code_index_write_fence_reads_the_epoch_after_the_shared_lock() -> anyhow::Res
     let mut config: Config = url.parse()?;
     config.dbname(&database.name);
     let mut checking = config.connect(NoTls)?;
-    checking
-        .batch_execute("SET statement_timeout = '6 seconds'; SET ROLE gobby_gcode_capability")?;
+    checking.batch_execute("SET statement_timeout = '6s'; SET ROLE gobby_gcode_capability")?;
     let pid: i32 = checking.query_one("SELECT pg_backend_pid()", &[])?.get(0);
     let key = WriteFence::new(TOKEN, 4).key();
     let mut rotation = client.transaction()?;
