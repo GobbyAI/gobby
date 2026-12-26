@@ -232,6 +232,13 @@ alone. `cutover` also refuses to build from uncommitted schema inputs unless
 
 ## Testing
 
+Run the setup check from the worktree root before every test run. It defines a
+valid test setup and prints the repair command for each failed check.
+
+    uv run --no-project --offline --no-python-downloads python -I -B scripts/test_setup_check.py python
+
+Use `rust` for Rust without a hub, or `rust-db` for Rust with an isolated hub.
+
 Before every `gobby cutover`, start the isolated test hub and set
 `GOBBY_SCHEMA_TEST_DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test`.
 Candidate catalog preflight requires this isolated schema-test URL;

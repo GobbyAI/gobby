@@ -23,7 +23,18 @@ GOBBY_SCHEMA_TEST_DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:6089
 # Lint & format — match repo config; never relax lints to pass
 cargo clippy -p <package>                 # e.g. gobby-code, gobby-core, gobby-daemon, gobby-hooks
 cargo fmt -p <package> -- --check         # drop --check to auto-format
+```
 
+## Testing
+
+Run the setup check from the worktree root before every test run. It defines a
+valid test setup and prints the repair command for each failed check.
+
+    uv run --no-project --offline --no-python-downloads python -I -B scripts/test_setup_check.py rust
+
+Use `rust-db` for a run that needs an isolated hub.
+
+```bash
 # Tests — run through nextest, the repo's configured runner
 # (.config/nextest.toml routes DB-backed tests into a serial group; bare
 # `cargo test` bypasses that and flakes). Scope with -p or a filter —
