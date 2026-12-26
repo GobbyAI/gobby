@@ -472,9 +472,10 @@ fn scoped_permission_tool(
         None => return None,
     };
     let canonical = normalize_acp_tool_name(tool_name);
+    let read_only = matches!(canonical, "Read" | "Glob" | "Grep" | "Ls" | "Fetch");
     if (kind == Some("execute") && canonical != "Bash")
-        || (input.contains_key("command")
-            && matches!(canonical, "Read" | "Glob" | "Grep" | "Ls" | "Fetch"))
+        || (read_only
+            && (input.contains_key("command") || matches!(kind, Some("edit" | "delete" | "move"))))
     {
         return None;
     }
