@@ -301,7 +301,11 @@ fn a_loss_while_waiting_writes_nothing(call: Call, loss: Loss) -> anyhow::Result
                         .await?;
                     pool.rebind_fence(WriteFence::new(LEASE, 2));
                 }
-                Loss::Revoked => pool.revoke_fence(),
+                Loss::Revoked => {
+                    pool.revoke_fence();
+                    // A try admitted before this may still finish, so it must meet the held lock.
+                    tokio::time::sleep(SETTLED_IN).await;
+                }
             }
             holder.commit().await.map(|()| early)
         };
