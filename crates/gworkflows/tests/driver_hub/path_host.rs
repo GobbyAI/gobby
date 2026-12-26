@@ -759,6 +759,36 @@ async fn only_a_clean_pass_of_a_blocking_plan_write_rule_leaves_a_note() {
         ),
         ("the check never ran", vec![off(PLAN_CHECK)], &plan, allow),
         (
+            "something else kept the rule from firing",
+            vec![denial(&format!("not {PLAN_CHECK} and 1 == 2"))],
+            &source,
+            allow,
+        ),
+        (
+            "a yes that is a reason to block",
+            vec![denial(&format!(
+                "write_paths_within(event.data, tool_input, ['{CHECKOUT}/src']) \
+                 and not {PLAN_CHECK} and 1 == 2"
+            ))],
+            &source,
+            allow,
+        ),
+        (
+            "a rule that needs another yes to block",
+            vec![denial(&format!(
+                "write_paths_within(event.data, tool_input, ['{CHECKOUT}/.gobby']) \
+                 and not {PLAN_CHECK}"
+            ))],
+            &plan,
+            allow,
+        ),
+        (
+            "a rule that fails without the yes",
+            vec![denial(&format!("not {PLAN_CHECK} and 1 // 0 == 1"))],
+            &plan,
+            allow,
+        ),
+        (
             "a rule that does not block",
             vec![other(922, &format!("not {PLAN_CHECK}"), set.clone())],
             &plan,

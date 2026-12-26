@@ -9,6 +9,7 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,8 +18,11 @@ from gobby.hooks.events import HookEvent, HookEventType, SessionSource
 from gobby.providers.registry import provider_metadata
 from gobby.storage.definitions.rules import RuleDefinitionManager
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.sessions import SessionManager
+from gobby.utils.machine_id import require_machine_id
 from gobby.workflows.enforcement.blocking import plan_write_paths_allowed
 from gobby.workflows.engine.core import RuleEngine
+from gobby.workflows.hooks import WorkflowHookHandler
 from tests.hooks.checkout_read_fakes import NODE_MACHINE, FakeNode
 
 pytestmark = pytest.mark.unit
@@ -132,3 +136,79 @@ async def test_a_rule_passes_its_list_to_the_check(home: Path, temp_db: HubDatab
         decisions[file] = response.decision
 
     assert decisions == {"drafts/a.md": "allow", "plans/a.md": "block", "settings.json": "block"}
+
+
+async def _chat_writes(
+    db: HubDatabase, project: dict[str, Any], home: Path, check: str, *modes: str
+) -> dict[str, str]:
+    """Write into the provider's folder in a web chat: one mode at turn start, one per call."""
+    RuleDefinitionManager(db).create(
+        "fixture-chat-plan-writes",
+        {
+            "event": "before_tool",
+            "when": f"variables.get('plan_mode') and not {check}",
+            "effects": [{"type": "block", "reason": "Synthetic refusal"}],
+        },
+        tags=["default"],
+    )
+    sessions = SessionManager(db)
+    session = sessions.register(
+        external_id="plan-write-chat",
+        machine_id=require_machine_id(),
+        source="claude",
+        project_id=project["id"],
+        session_type="web_chat",
+    )
+    handler = WorkflowHookHandler(rule_engine=RuleEngine(db), session_manager=sessions)
+    turn_start, at_the_call = modes
+
+    async def fire(kind: HookEventType, mode: str, data: dict[str, Any]) -> str:
+        event = HookEvent(
+            event_type=kind,
+            session_id=session.id,
+            source=SessionSource.CLAUDE,
+            timestamp=datetime.now(UTC),
+            data=data,
+            metadata={
+                "_platform_session_id": session.id,
+                "session_type": "web_chat",
+                "chat_mode": mode,
+                "project_path": str(home / "project"),
+            },
+        )
+        return (await handler.evaluate_async(event)).decision
+
+    await fire(HookEventType.BEFORE_AGENT, turn_start, {"prompt": "write"})
+    decisions = {}
+    for file in ("plans/a.md", "settings.json", "hooks/start.sh"):
+        tool_input = {"file_path": str(home / ".claude" / file), "content": "x"}
+        decisions[file] = await fire(
+            HookEventType.BEFORE_TOOL,
+            at_the_call,
+            {"tool_name": "Write", "tool_input": tool_input},
+        )
+    return decisions
+
+
+WITH_LIST = (
+    "plan_write_paths_allowed(tool_input, source, plan_files={'claude': ['~/.claude/plans/*.md']})"
+)
+
+
+@pytest.mark.asyncio
+async def test_a_web_chat_in_plan_mode_writes_only_the_listed_provider_files(
+    home: Path, temp_db: HubDatabase, sample_project: dict[str, Any]
+) -> None:
+    decisions = await _chat_writes(temp_db, sample_project, home, WITH_LIST, "plan", "plan")
+
+    assert decisions == {"plans/a.md": "allow", "settings.json": "block", "hooks/start.sh": "block"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", ["plan_write_paths_allowed(tool_input, source)", WITH_LIST])
+async def test_a_switch_to_plan_mode_inside_a_turn_counts_from_the_next_turn_with_any_list(
+    check: str, home: Path, temp_db: HubDatabase, sample_project: dict[str, Any]
+) -> None:
+    decisions = await _chat_writes(temp_db, sample_project, home, check, "normal", "plan")
+
+    assert set(decisions.values()) == {"allow"}
