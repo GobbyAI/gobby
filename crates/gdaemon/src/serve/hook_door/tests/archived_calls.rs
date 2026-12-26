@@ -305,22 +305,56 @@ fn a_repeated_close_finishes_the_rest_and_changes_nothing_twice() -> Result<()> 
     })
 }
 
-/// RED: a daemon whose lease was taken over closes nothing and archives nothing. The hook waits
-/// for its successor.
+/// RED: the lease is taken over while the close waits for the session's row. The write in flight
+/// may finish, every later one is refused: the call stays open and the hook waits for the
+/// successor.
 #[test]
 fn a_close_whose_lease_is_superseded_keeps_the_hook_queued() -> Result<()> {
     with_inbox(async |seat| {
-        let before = background_call(&seat.root);
-        seat.store(SESSION, &before).await?;
+        seat.store(SESSION, &background_call(&seat.root)).await?;
         seat.new_turn(SESSION).await?;
         seat.queue(FILE, &own_result(seat))?;
-        update_fixture_epoch(&seat.pool, 2).await?;
-        // The pass itself may refuse as well.
-        let _ = seat.drain().await;
+        let held = seat.pool.get().await?;
+        held.batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM session_variables WHERE session_id = '{SESSION}' FOR UPDATE"
+        ))
+        .await?;
+        let drained = std::cell::Cell::new(false);
+        let (_, superseded) = tokio::join!(
+            async {
+                // The pass itself may refuse as well.
+                let _ = seat.drain().await;
+                drained.set(true);
+            },
+            async {
+                while !drained.get() {
+                    let blocks_the_close: bool = held
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                               AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await?
+                        .try_get(0)?;
+                    if blocks_the_close {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                held.batch_execute(&format!(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2
+                     WHERE deployment_token = '{DEPLOYMENT}'; COMMIT"
+                ))
+                .await?;
+                anyhow::Ok(())
+            }
+        );
+        superseded?;
+        drop(held);
         assert!(seat.queued(FILE), "the hook waits for the successor");
         assert_eq!(seat.archived()?, 0);
-        seat.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
-        assert_eq!(seat.variables(SESSION).await?, before);
+        let after = seat.variables(SESSION).await?;
+        assert!(open(&after["task_tool_bindings"][binding(CALL)]), "{after}");
         Ok(())
     })
 }
@@ -400,7 +434,14 @@ fn with_inbox(test: impl AsyncFnOnce(&Seat) -> Result<()>) -> Result<()> {
                 conversation(PEER),
             ))
             .await?;
-        let root = add_checkout(&pool, hub, &home.join("checkout")).await?;
+        let root = repository(&home.join("checkout"))?;
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ('{hub}', '{PROJECT}', '{root}')"
+            ))
+            .await?;
         let seat = Seat {
             pool,
             fixture,
@@ -413,8 +454,8 @@ fn with_inbox(test: impl AsyncFnOnce(&Seat) -> Result<()>) -> Result<()> {
     })
 }
 
-/// A Git repository that is a checkout of the project.
-async fn add_checkout(pool: &Pool, hub: Uuid, path: &Path) -> Result<String> {
+/// A Git repository in the project.
+fn repository(path: &Path) -> Result<String> {
     fs::create_dir_all(path.join(".gobby"))?;
     fs::write(
         path.join(".gobby/project.json"),
@@ -425,20 +466,24 @@ async fn add_checkout(pool: &Pool, hub: Uuid, path: &Path) -> Result<String> {
         .current_dir(path)
         .status()?;
     ensure!(made.success(), "git init");
-    let root = path.to_str().context("a UTF-8 checkout")?.to_owned();
-    pool.get()
-        .await?
-        .batch_execute(&format!(
-            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
-             VALUES ('{hub}', '{PROJECT}', '{root}')"
-        ))
-        .await?;
-    Ok(root)
+    Ok(path.to_str().context("a UTF-8 checkout")?.to_owned())
 }
 
 impl Seat {
+    /// A worktree of the project, beside its own checkout.
     async fn other_root(&self) -> Result<String> {
-        add_checkout(&self.pool, self.fixture.hub, &self.home.join("other")).await
+        let root = repository(&self.home.join("other"))?;
+        let hub = self.fixture.hub;
+        self.pool
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "INSERT INTO worktrees
+                     (id, project_id, machine_id, branch_name, worktree_path, status)
+                 VALUES (gen_random_uuid(), '{PROJECT}', '{hub}', 'other', '{root}', 'active')"
+            ))
+            .await?;
+        Ok(root)
     }
 
     async fn store(&self, session: Uuid, variables: &Value) -> Result<()> {
