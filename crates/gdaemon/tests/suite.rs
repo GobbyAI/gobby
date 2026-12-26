@@ -69,6 +69,8 @@ mod ag4_checkouts_admission;
 
 mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
+#[path = "ag4_checkouts_fence.rs"]
+mod ag4_checkouts_fence;
 
 #[path = "ag4_cargo_target_link.rs"]
 #[cfg(unix)]
@@ -127,6 +129,8 @@ mod comms_activation_email;
 mod comms_activation_lifecycle;
 mod comms_activation_logging;
 mod comms_activation_operator;
+#[cfg(unix)]
+mod comms_activation_outbound;
 #[cfg(unix)]
 mod comms_activation_providers;
 #[cfg(unix)]

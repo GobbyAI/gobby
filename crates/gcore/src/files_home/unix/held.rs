@@ -199,6 +199,22 @@ impl Folder {
         Ok(())
     }
 
+    pub(in crate::files_home) fn replace_staged_file(
+        &self,
+        current_parent: &Self,
+        staged: &OsStr,
+        target: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        let (staged, target) = (entry_name(staged)?, entry_name(target)?);
+        let expected = sys::identity(&sys::fstat(self.0.as_fd())?);
+        let current = sys::identity(&sys::fstat(current_parent.0.as_fd())?);
+        if current != expected {
+            return Err(FilesHomeError::IdentityChanged);
+        }
+        let fd = self.0.as_raw_fd();
+        Ok(sys::rename_at(fd, &staged, fd, &target)?)
+    }
+
     pub(in crate::files_home) fn sync(&self) -> Result<(), FilesHomeError> {
         Ok(sys::sync_directory(&self.0)?)
     }

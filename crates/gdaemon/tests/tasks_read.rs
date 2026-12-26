@@ -757,8 +757,11 @@ impl AgentAuthority for Hub {
 }
 
 impl CapabilityLiveness for Hub {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async move { live(claims) })
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(live(claims)) })
     }
 }
 

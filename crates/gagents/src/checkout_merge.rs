@@ -22,7 +22,7 @@ use gobby_core::{
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     git_child::{GitChildError, GitExit, run_git_with_protocols},
-    postgres_pool::Pool,
+    postgres_pool::{Pool, TransactionError},
 };
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -152,6 +152,24 @@ fn worktree_path_for_branch(repo: &Path, branch: &str) -> Option<String> {
     None
 }
 
+async fn merge_state(
+    pool: &Pool,
+    id: Uuid,
+    version: &str,
+) -> Result<Option<(Option<String>, Option<Uuid>)>, DomainError> {
+    let row = pool
+        .get()
+        .await
+        .map_err(DomainError::internal)?
+        .query_opt(
+            "SELECT status, task_id FROM worktrees WHERE id=$1 AND xmin::text=$2",
+            &[&id, &version],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    Ok(row.map(|row| (row.get(0), row.get(1))))
+}
+
 async fn merge(
     context: &FamilyContext,
     project: Uuid,
@@ -187,18 +205,9 @@ async fn merge(
     let Some(repo) = checkout_root(&pool, local, project).await? else {
         return Ok(failure(NO_PROJECT));
     };
-    let (status, task) = {
-        let row = pool
-            .get()
-            .await
-            .map_err(DomainError::internal)?
-            .query_one("SELECT status, task_id FROM worktrees WHERE id=$1", &[&id])
-            .await
-            .map_err(DomainError::internal)?;
-        (
-            row.get::<_, Option<String>>(0),
-            row.get::<_, Option<Uuid>>(1),
-        )
+    let version = checkout.version;
+    let Some((status, task)) = merge_state(&pool, id, &version).await? else {
+        return Ok(failure("Worktree changed during merge reconciliation"));
     };
     let names = Names {
         repo,
@@ -252,16 +261,21 @@ async fn merge(
         }
     };
     if mark {
-        pool.get()
-            .await
-            .map_err(DomainError::internal)?
-            .execute(
-                "UPDATE worktrees SET status='merged',merged_at=now(),cleanup_after=now(),updated_at=now() \
-                 WHERE id=$1 AND machine_id=$2 AND status IS DISTINCT FROM 'deleting'",
-                &[&id, &local],
-            )
+        let changed = pool
+            .transaction(None, async |tx| -> Result<_, TransactionError> {
+                tx.execute(
+                    "UPDATE worktrees SET status='merged',merged_at=now(),cleanup_after=now(), \
+                 updated_at=now() WHERE id=$1 AND machine_id=$2 \
+                 AND status IS DISTINCT FROM 'deleting' AND xmin::text=$3",
+                    &[&id, &local, &version],
+                )
+                .await
+            })
             .await
             .map_err(DomainError::internal)?;
+        if changed == 0 {
+            return Ok(failure("Worktree changed during merge reconciliation"));
+        }
     }
     let mut answer = json!({
         "message": format!(

@@ -86,7 +86,7 @@ pub fn prepare_delivery_receipt<'a>(
             Err(DispatchError::SeamUnavailable) => None,
             Err(_) => {
                 tracing::warn!(
-                    envelope_id = request.envelope_id,
+                    envelope_id = crate::log_identifier(request.envelope_id),
                     "Failed to prepare hook delivery receipt"
                 );
                 None

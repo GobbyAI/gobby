@@ -339,6 +339,7 @@ where
         }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         extensions.insert_shared(Arc::clone(&state.terminal_route));
+        super::bm25_startup::install(&mut extensions, &bootstrap);
         extensions.insert(broker.clone());
         crate::workspace_effects::composition::WorkspaceRoutes::default().install_reads(
             &mut extensions,
@@ -373,6 +374,7 @@ where
             table,
             Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
         )
+        .with_machine(machine_id.as_deref().ok().map(str::to_owned))
         .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)))
         .with_post_dispatch(Arc::new(
             mcp::completion::Completion::new(policy_worker(), Arc::clone(&pool)).with_native_after(
@@ -398,6 +400,7 @@ where
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
+            extensions.insert(crate::hook_inbox_drain::HookRecoveryPool::default());
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
         let delivery = recovery.as_ref().map(|(_, progress)| {
@@ -478,6 +481,13 @@ where
             &bootstrap,
             mount,
         )?;
+        #[cfg(unix)]
+        if recovery.is_some() {
+            let activation = crate::front_door::registry::activation_plan(
+                families, &bootstrap.front_door.routes,
+            );
+            crate::cron_runtime::install_output_files(&mut extensions, home, &activation);
+        }
         super::code_index_edit::install_for_native(
             &mut extensions,
             bootstrap.mode,
@@ -590,7 +600,18 @@ where
         let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
+            #[cfg(unix)]
+            if recovery.is_some() {
+                crate::cron_runtime::check_output_schema(&started.ctx, &started.activation).await;
+            }
             supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
+            #[cfg(unix)]
+            if recovery.is_some() {
+                supervisor = crate::cron_runtime::bind_production(
+                    supervisor, &started.ctx, &started.activation, machine_id.as_deref().ok(),
+                    state.lease_state.clone(),
+                );
+            }
             if let Some(consumer) = started.ctx.extension::<ServingConsumer>() {
                 let daemon_id = machine_id
                     .as_deref()

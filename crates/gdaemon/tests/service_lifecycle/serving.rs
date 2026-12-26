@@ -8,9 +8,10 @@ use gobby_core::bootstrap::RouteBackend;
 use serde_json::{Value, json};
 
 use super::{
-    BOOTS, CLI_LOG, Case, MONITOR_PASSES, READY, WAIT, admission, admission_state, boots, gated,
-    get, gobby_cli, held, home_of, json_lines, op_records, output_text, probe_write, read_json,
-    release, start, test_hub, wait_open, wait_until,
+    BOOTS, CLI_LOG, Case, MONITOR_PASSES, READY, WAIT, admission, admission_state,
+    assert_spoiled_generations, boots, gated, get, gobby_cli, held, home_of, json_lines,
+    op_records, output_text, probe_write, read_json, release, start, test_hub, wait_open,
+    wait_until,
 };
 
 /// The evidence file the window measurement writes under the test's home.
@@ -290,18 +291,29 @@ pub(super) fn printed_incomplete(text: &str) -> Option<u64> {
     before.rsplit(' ').next()?.parse().ok()
 }
 
-/// Seeds a home whose barrier fails in every generation and waits for two incomplete ones.
+/// Seeds a home whose barrier fails in every generation and waits for two incomplete ones. The
+/// proxy route's classification raises in the worker; the native one cannot record its fence.
 pub(super) fn repeating_sealed_barrier(
     directives: Value,
     seed_commands: Vec<Vec<&'static str>>,
     hooks_backend: Option<RouteBackend>,
 ) -> (gobby_test_support::full_daemon::FullDaemon, Value) {
+    let in_worker = hooks_backend == Some(RouteBackend::Proxy);
     let daemon = start(Case {
         directives,
-        park: raise_at_classification(false),
+        park: if in_worker {
+            raise_at_classification(false)
+        } else {
+            Value::Null
+        },
         seed_commands,
         hooks_backend,
+        spoil_fence: !in_worker,
     });
+    if !in_worker {
+        assert_spoiled_generations(&daemon, 1);
+        assert_spoiled_generations(&daemon, 2);
+    }
     let block = two_incomplete_generations(&daemon);
     let home = home_of(&daemon);
     let pid_file = std::fs::read_to_string(home.join("gobby.pid")).unwrap_or_default();

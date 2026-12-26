@@ -7,23 +7,25 @@
 //! method on `/mcp` are left to the fallback.
 //!
 //! Each path also has an upgrade-only row, which wins over its other rows. The front door
-//! carries a refused admission on an upgrade to that row, and the surface passes every
-//! upgrade on to the fallback's splice, so an upgrade answers as it does without the mount.
-//! The one exception is a `GET` on the template list that the native answer owns: the
-//! surface refuses it (see [`template_list`]), since Python could serve it as a plain `GET`.
+//! carries a refused admission on an upgrade to that row, and the surface passes an upgrade
+//! on to the fallback's splice, so it answers as it does without the mount. There are two
+//! exceptions, since Python could serve either as a plain request: a `GET` on the template
+//! list that the native answer owns (see [`template_list`]), and on `/mcp` a refused
+//! admission or a request that [`foreign_session`] answers (see [`refused_upgrade`]).
 //! On a request that is not an upgrade the front door answers a refused or unauthenticated
 //! admission before the surface runs, so the surface sees only admitted requests. It gives
-//! three answers of its own: the cancel route's (see [`cancel`]), the MCP SDK's 413 for a
+//! four answers of its own: the cancel route's (see [`cancel`]), the MCP SDK's 413 for a
 //! `/mcp` body above 4 MiB, for an API key or a class A cookie, whose refusals the front
-//! door adjudicates, and the answer to a `call_tool` that meets every interception
-//! condition of the family context's [`NativeRuntime`] (see [`super::intercept`]). Every
-//! other request is relayed whole through the proxy, as the fallback relays it.
+//! door adjudicates, the answer to a `call_tool` that meets every interception
+//! condition of the family context's [`NativeRuntime`] (see [`super::intercept`]), and the
+//! answer of [`foreign_session`]. Every other request is relayed whole through the proxy,
+//! as the fallback relays it.
 //!
 //! When the family context holds a [`NativeRuntime`] with a [`SessionTable`], every `/mcp`
 //! relay also keeps that table: an
 //! `initialize` from an API key or a class A cookie is teed for its result, the owner's
 //! DELETE is tracked, requests in a session are counted on its entry, and a relayed 404
-//! drops the entry. The answers themselves are unchanged.
+//! drops the entry. The relayed answers themselves are unchanged.
 //!
 //! A CORS preflight is decided before any claim phase. The front door answers one itself
 //! when a claim row would serve the method it asks about, so a preflight for a claimed
@@ -34,7 +36,7 @@ use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::{Body, HttpBody as _};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, SERVER};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use gobby_core::admission::{Admission, BrowserScope, Caller};
@@ -54,12 +56,12 @@ use super::rest;
 use super::runtime::NativeRuntime;
 use super::session::{
     DeleteAnswer, DeleteToken, OwnerKey, PendingInitialize, RequestGuard, SESSION_HEADER,
-    SessionTable, StreamGuard,
+    SessionTable, StreamGuard, session_not_found,
 };
 use crate::front_door::{FrontDoorState, proxy, request_path, ws};
 
 /// The `/mcp` endpoint, matched exactly as Python registers it.
-const MCP_PATH: &str = "/mcp";
+pub(crate) const MCP_PATH: &str = "/mcp";
 
 /// The cancel route, which only the native mount claims.
 const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
@@ -171,26 +173,84 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
-            // An upgrade is passed on, admitted or not, to the fallback's splice, with its
-            // raw target restored, exactly as the WebSocket surface passes it on. A bound
-            // template listing is refused instead: Python could serve it as a plain `GET`.
+            // An upgrade is passed on to the fallback's splice, with its raw target
+            // restored, exactly as the WebSocket surface passes it on. A bound template
+            // listing and some `/mcp` upgrades are refused instead: Python could serve
+            // either as a plain request.
             if ws::is_upgrade(request.headers()) {
-                return match template_list::refused_upgrade(state, &request) {
-                    Some(refusal) => Err(refusal),
-                    None => Ok(request),
-                };
+                let refusal = template_list::refused_upgrade(state, &request)
+                    .or_else(|| refused_upgrade(state, &request));
+                return refusal.map_or(Ok(request), Err);
             }
             Err(serve(state, request).await)
         })
     }
 }
 
+/// The answer to an upgrade on `/mcp` that is not passed on: the front door's own refusal
+/// for a refused admission, whether or not its session has an entry, and otherwise the
+/// answer of [`foreign_session`]. `None` for every other upgrade.
+fn refused_upgrade(state: &FrontDoorState, request: &Request<Body>) -> Option<Response<Body>> {
+    if request_path::of(request) != MCP_PATH {
+        return None;
+    }
+    if let Some(Admission::Rejected(refusal)) = request.extensions().get() {
+        return Some(refusal.clone().into_response());
+    }
+    let runtime = state.context.extension::<NativeRuntime>()?;
+    foreign_session(runtime.sessions()?, request)
+}
+
+/// Python's answer to a session it does not know, for a request in a session with an entry
+/// in any state that a user other than the caller's opened, or whose caller names no user.
+/// `None` when the session has no entry. It counts nothing on the entry.
+fn foreign_session(table: &SessionTable, request: &Request<Body>) -> Option<Response<Body>> {
+    let entry = table.entry(session_id(request.headers())?)?;
+    let owner = match &entry.owner {
+        OwnerKey::ApiKey { user_id, .. } | OwnerKey::Browser { user_id, .. } => user_id,
+    };
+    let user = match request.extensions().get() {
+        Some(Admission::Admitted(caller)) => caller_user(caller),
+        // The front door refuses every request on this path that it does not admit, so none
+        // comes here; one that did would be refused and never passed on.
+        Some(Admission::Unauthenticated | Admission::Rejected(_)) | None => None,
+    };
+    if user == Some(owner.as_str()) {
+        return None;
+    }
+    let mut response = session_not_found();
+    // Python's own answer names its server.
+    response
+        .headers_mut()
+        .insert(SERVER, HeaderValue::from_static("uvicorn"));
+    Some(response)
+}
+
+/// The user `caller` acts as, for a caller that names one. Every variant is named, so a new
+/// one needs a decision here.
+fn caller_user(caller: &Caller) -> Option<&str> {
+    match caller {
+        Caller::ApiKey { user_id, .. } | Caller::Browser { user_id } => Some(user_id),
+        Caller::BrowserConfined(confinement) => Some(&confinement.user_id),
+        Caller::BreakGlass
+        | Caller::Agent(_)
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_)
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. } => None,
+    }
+}
+
+/// The session a request names, read as Python reads it: the first header's value.
+fn session_id(headers: &HeaderMap) -> Option<&str> {
+    headers.get(SESSION_HEADER)?.to_str().ok()
+}
+
 /// Answers one claimed request that is not an upgrade. The cancel route is answered
-/// natively (see [`cancel`]). On `/mcp`, every caller the front door does not adjudicate
-/// is relayed, and an API key or class A cookie gets the size check before its relay. A
-/// `/mcp` request that meets every interception condition is served natively (see
-/// [`intercept`]). With a session table in the family context, a `/mcp` relay also keeps
-/// that table (see [`relay`]).
+/// natively (see [`cancel`]). On `/mcp`, an API key or class A cookie gets the size check
+/// first. A `/mcp` request that meets every interception condition is served natively (see
+/// [`intercept`]), and any other is relayed. With a session table in the family context,
+/// the relay also keeps that table and refuses some requests in a session (see [`relay`]).
 async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     if request_path::of(&request) == CANCEL_PATH {
         return cancel(state, request).await;
@@ -307,18 +367,18 @@ fn json_answer(status: StatusCode, body: String) -> Response<Body> {
 /// - a 404 for a session drops its entry, only while the entry is still the one the
 ///   request was counted on.
 ///
-/// Every answer reaches the client unchanged.
+/// Every relayed answer reaches the client unchanged. A request [`foreign_session`] answers
+/// is not relayed and leaves its entry as it was.
 async fn relay(
     state: &FrontDoorState,
     table: &Arc<SessionTable>,
     request: Request<Body>,
 ) -> Response<Body> {
+    if let Some(refusal) = foreign_session(table, &request) {
+        return refusal;
+    }
     let owner = OwnerKey::of(request.extensions());
-    let session = request
-        .headers()
-        .get(SESSION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let session = session_id(request.headers()).map(str::to_owned);
     let method = request.method().clone();
     let (response, incarnation) = match (method, session.as_deref(), owner) {
         (Method::POST, None, Some(owner)) => (initialize(state, table, owner, request).await, None),

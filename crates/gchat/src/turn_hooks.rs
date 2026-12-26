@@ -205,6 +205,8 @@ pub enum ToolRefusal {
     PlanMode,
     /// The project's approval rules cannot be read.
     Metadata,
+    /// The provider must refuse this use because persistence could not be confirmed.
+    ApprovalUnconfirmed,
     /// The turn is over.
     Stopped,
 }
@@ -219,8 +221,20 @@ impl fmt::Debug for ToolRefusal {
             Self::OutsideProject => "OutsideProject",
             Self::PlanMode => "PlanMode",
             Self::Metadata => "Metadata",
+            Self::ApprovalUnconfirmed => "ApprovalUnconfirmed",
             Self::Stopped => "Stopped",
         })
+    }
+}
+
+impl fmt::Display for ToolRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ApprovalUnconfirmed => {
+                f.write_str("Always-approve choice could not be confirmed")
+            }
+            other => fmt::Debug::fmt(other, f),
+        }
     }
 }
 

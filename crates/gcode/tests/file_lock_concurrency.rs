@@ -68,7 +68,7 @@ mod serial_db {
             }
         }
 
-        fn run_index(&self, format: &str, full: bool, files: &[&str]) -> Output {
+        fn index_command(&self, format: &str, full: bool, files: &[&str]) -> Command {
             let mut command = Command::new(env!("CARGO_BIN_EXE_gcode"));
             command
                 .current_dir(self.root.path())
@@ -91,7 +91,13 @@ mod serial_db {
                 &self.project_id,
                 gobby_core::grant::DirectConnections::postgres(self.principal.database_url()),
             );
-            command.output().expect("run gcode index")
+            command
+        }
+
+        fn run_index(&self, format: &str, full: bool, files: &[&str]) -> Output {
+            self.index_command(format, full, files)
+                .output()
+                .expect("run gcode index")
         }
 
         fn hold_file_lock(&self, file_path: &str) -> Client {
@@ -128,6 +134,94 @@ mod serial_db {
         ignore = "requires a PostgreSQL test database URL"
     )]
     #[serial_test::serial(serial_db)]
+    fn an_interrupted_cli_index_is_repaired_without_a_daemon_fence() {
+        // test-quality: allow SLEEP_IN_TEST -- bounded polling observes a blocked PostgreSQL lock before killing the child.
+        use std::process::Stdio;
+
+        let project = TestProject::new("interrupted-cli-index");
+        let files = ["src/free.rs", "src/held.rs"];
+        assert!(project.run_index("json", false, &files).status.success());
+        let mut observer = Client::connect(&project.database_url, NoTls).expect("fixture database");
+        let mut holder = Client::connect(&project.database_url, NoTls).expect("row holder");
+        let mut tx = holder.transaction().expect("hold the second file");
+        let holder_pid: i32 = tx
+            .query_one("SELECT pg_backend_pid()", &[])
+            .expect("holder pid")
+            .get(0);
+        // A new content hash gets its own version row. The selector is updated
+        // in place, so this lock blocks the actual second file write.
+        tx.query_one(
+            "SELECT content_hash FROM code_indexed_file_states WHERE project_id::text = $1
+             AND file_path = 'src/held.rs' FOR UPDATE",
+            &[&project.project_id],
+        )
+        .expect("lock the current file selector");
+        for (file, name) in files.iter().zip(["fresh_free", "fresh_held"]) {
+            std::fs::write(
+                project.root.path().join(file),
+                format!("pub fn {name}() {{}}\n"),
+            )
+            .expect("change the source");
+        }
+        let mut child = project
+            .index_command("json", false, &files)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start index");
+        let until = Instant::now() + Duration::from_secs(10);
+        let blocked = loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks waiter
+                 WHERE NOT waiter.granted AND $1 = ANY(pg_blocking_pids(waiter.pid)))",
+                    &[&holder_pid],
+                )
+                .expect("observe the second write")
+                .get(0);
+            if waiting || Instant::now() >= until || child.try_wait().expect("poll index").is_some()
+            {
+                break waiting;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let killed = child.kill();
+        child.wait().expect("reap index");
+        tx.rollback().expect("release the second file");
+        assert!(
+            blocked && killed.is_ok(),
+            "the child must die during its second write"
+        );
+        let fresh = |conn: &mut Client| -> i64 {
+            conn.query_one(
+                "SELECT count(*) FROM code_symbols WHERE project_id::text = $1
+                 AND name IN ('fresh_free', 'fresh_held')",
+                &[&project.project_id],
+            )
+            .expect("inspect indexed symbols")
+            .get(0)
+        };
+        assert!(
+            fresh(&mut observer) < 2,
+            "the interrupted pass already completed"
+        );
+        assert!(
+            project.run_index("json", false, &files).status.success(),
+            "retry index"
+        );
+        assert_eq!(
+            fresh(&mut observer),
+            2,
+            "both changed files must be indexed"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
     fn disjoint_cli_file_index_overlaps_and_alias_contends() {
         let project = TestProject::new("disjoint-alias");
         let _held = project.hold_file_lock("src/held.rs");

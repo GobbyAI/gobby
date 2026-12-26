@@ -1,0 +1,4 @@
+launch *
+read-stdin
+stdout {"event":"result","result":{"status":"SUCCESS","response":"The synthetic fixture is ready."}}
+exit 0

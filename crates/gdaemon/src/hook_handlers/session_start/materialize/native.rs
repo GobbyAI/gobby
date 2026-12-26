@@ -334,7 +334,10 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                         .expire_registered_parent(*parent, scope)
                         .await
                     {
-                        tracing::warn!(?error, "Failed to mark parent session as expired");
+                        tracing::warn!(
+                            error_class = error.class().as_str(),
+                            "Failed to mark parent session as expired"
+                        );
                     }
                     return Ok(());
                 }

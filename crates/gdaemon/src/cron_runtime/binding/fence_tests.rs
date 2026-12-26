@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::model::RunStatus;
@@ -11,7 +13,7 @@ use gobby_cron::runs::Runs;
 use gobby_cron::scheduler::{RunOutcome, Scheduler, SchedulerConfig};
 use uuid::Uuid;
 
-use super::{CronBinding, CronLease, CronRuntime, tests::machine};
+use super::{CronBinding, CronLease, CronRuntime, CronSettings, tests::machine};
 use crate::cron_runtime::test_support::{TestDb, seed_job};
 
 #[tokio::test]
@@ -108,5 +110,77 @@ async fn late_completion_cannot_adopt_rebound_pool_or_emit() -> Result<()> {
             .await?
     );
     assert_eq!(emitted.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+/// A step that held a connection while it waited for the scheduler, or while its write opened,
+/// would starve the others here until the checkout times out.
+#[tokio::test]
+async fn one_connection_serves_every_scheduler_step() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let machine = machine(&db).await?;
+    let now = Utc::now();
+    let [asked, due] = [Uuid::new_v4(), Uuid::new_v4()];
+    seed_job(&db.client, asked, db.project, "asked", false, now).await?;
+    seed_job(&db.client, due, db.project, "due", false, now).await?;
+    db.client
+        .execute(
+            "UPDATE cron_jobs SET next_run_at = NULL WHERE id = $1",
+            &[&asked],
+        )
+        .await?;
+    let fence = WriteFence::new("cron-job-fence", 1);
+    let pool = Pool::build(
+        db.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-cron-single".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(fence.clone());
+    // A pool holds at least two connections, so the test keeps the other one.
+    let _held = pool.get().await?;
+    let settings = || CronSettings {
+        scheduler: SchedulerConfig::default(),
+        running_timeout: Duration::from_secs(1_440),
+        check_interval_seconds: 60,
+        cleanup_after_days: 7,
+    };
+    let (finished, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    let binding = CronBinding::new(
+        Arc::new(pool),
+        move || Ok(settings()),
+        |_, _, _| async { Some(RunOutcome::Completed) },
+        move |run| {
+            let _ = finished.send(run);
+            async {}
+        },
+    );
+    let runtime = CronRuntime {
+        scheduler: Scheduler::new(machine, Uuid::new_v4()),
+    };
+    let lease = CronLease::new(Arc::new(binding), runtime, false, &fence)?;
+    lease.recover().await?;
+
+    let current = settings();
+    let (manual, tick, cleanup) = tokio::join!(
+        lease.manual(db.project, asked),
+        lease.tick(Arc::new(settings())),
+        lease.cleanup(&current),
+    );
+    assert!(matches!(manual?, ManualAdmission::Admitted(_)));
+    tick?;
+    cleanup?;
+    for _ in 0..2 {
+        let run = tokio::time::timeout(Duration::from_secs(20), completions.recv())
+            .await?
+            .expect("a completion event");
+        let stored = Runs::get(&db.client, db.project, run).await?.expect("run");
+        assert_eq!(stored.status, RunStatus::Completed);
+    }
+    lease.stop(Duration::from_secs(5)).await;
     Ok(())
 }

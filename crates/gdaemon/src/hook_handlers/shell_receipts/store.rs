@@ -8,7 +8,7 @@ use gobby_core::{
     postgres_pool::{Pool, Transaction},
     session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in},
 };
-use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::{hook_rows::HookMutationScope, variables::full_layered_variables};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -237,6 +237,7 @@ impl Store<'_> {
         before: &Digests,
         binding: Binding,
         now: f64,
+        mut formatter: Option<FormatterStart>,
     ) -> anyhow::Result<()> {
         self.pool
             .transaction(None, async |txn| {
@@ -251,21 +252,26 @@ impl Store<'_> {
                     return Ok(());
                 }
                 let overlapped = self.mark_peers_overlapped(txn, peers, root, now).await?;
+                if let Some(proof) = &mut formatter {
+                    let variables = full_layered_variables(txn, self.session).await?;
+                    proof.retain_current(&variables, root, binding.started_at);
+                }
                 mutate_in(txn, self.session, &[CALLS], false, |variables| {
+                    let mut call = json!({
+                        "root": root,
+                        "started_at": now,
+                        "attributable": binding.attributable,
+                        "overlapped": overlapped,
+                        "dirty": before,
+                        "task_started_at": binding.started_at,
+                        "registration": Uuid::new_v4().to_string(),
+                    });
+                    if let Some(formatter) = formatter {
+                        call["formatter"] = json!(formatter);
+                    }
                     let calls = map_at(variables, CALLS);
                     calls.retain(|_, call| current(call, now));
-                    calls.insert(
-                        call_id.into(),
-                        json!({
-                            "root": root,
-                            "started_at": now,
-                            "attributable": binding.attributable,
-                            "overlapped": overlapped,
-                            "dirty": before,
-                            "task_started_at": binding.started_at,
-                            "registration": Uuid::new_v4().to_string(),
-                        }),
-                    );
+                    calls.insert(call_id.into(), call);
                     ((), true)
                 })
                 .await?;
@@ -395,8 +401,21 @@ impl Store<'_> {
                 .await?;
             let overlap = peer_overlap || call["overlapped"].as_bool() == Some(true);
             let checkout = self.checkout(root);
+            let formatter = if let Some(proof) = call.get("formatter") {
+                let mut owned = serde_json::from_value::<FormatterStart>(proof.clone()).ok();
+                if let (Some(owned), Some(started)) = (&mut owned, call["task_started_at"].as_f64())
+                {
+                    let variables = full_layered_variables(txn, self.session).await?;
+                    owned.retain_current(&variables, root, started);
+                } else {
+                    owned = None;
+                }
+                Some(owned)
+            } else {
+                None
+            };
             let settled = mutate_in(txn, self.session, &[CALLS, OVERLAPS], false, |variables| {
-                let settled = settle(
+                let mut settled = settle(
                     &before,
                     after,
                     &overlap_paths(variables, root),
@@ -404,6 +423,19 @@ impl Store<'_> {
                     call["attributable"].as_bool() == Some(true),
                     &BTreeSet::new(),
                 );
+                if let Some(owned) = formatter {
+                    settled.attributable_paths.retain(|path| {
+                        completion == Completion::Reported
+                            && rerun.is_none()
+                            && !settled.overlaps.contains(path)
+                            && owned.as_ref().is_some_and(|proof| {
+                                proof
+                                    .owned
+                                    .get(path)
+                                    .is_some_and(|digest| before.get(path) == Some(digest))
+                            })
+                    });
+                }
                 let calls = map_at(variables, CALLS);
                 calls.remove(call_id);
                 if calls.is_empty() {
@@ -541,7 +573,7 @@ impl Store<'_> {
         .await
     }
 
-    fn checkout<'a>(&self, root: &'a str) -> ShellCheckout<'a> {
+    pub(super) fn checkout<'a>(&self, root: &'a str) -> ShellCheckout<'a> {
         ShellCheckout {
             scope: self.scope,
             session: self.session,
@@ -879,6 +911,58 @@ pub(super) fn settle(
 pub struct OwnedPath {
     pub task_id: String,
     pub digest: Option<String>,
+}
+
+/// A formatter may refresh only the exact preimages its bound task already owned.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct FormatterStart {
+    key: String,
+    task: String,
+    owned: Digests,
+}
+
+impl FormatterStart {
+    pub(super) fn new(
+        key: String,
+        task: String,
+        paths: BTreeMap<String, OwnedPath>,
+        before: &Digests,
+    ) -> Self {
+        let owned = paths
+            .into_iter()
+            .filter(|(path, entry)| {
+                entry.task_id == task
+                    && entry.digest.is_some()
+                    && before.get(path) == Some(&entry.digest)
+            })
+            .map(|(path, entry)| (path, entry.digest))
+            .collect();
+        Self { key, task, owned }
+    }
+
+    fn retain_current(&mut self, variables: &Map<String, Value>, root: &str, started: f64) {
+        let binding = variables
+            .get("task_tool_bindings")
+            .and_then(|calls| calls.get(&self.key));
+        if !binding.is_some_and(|call| {
+            call["started_at"].as_f64() == Some(started)
+                && call["checkout_tasks"][root].as_str() == Some(&self.task)
+                && call["abandoned"] != true
+        }) || crate::hook_edit_owners::checkout_task(variables, root, started)
+            != Some(&self.task)
+        {
+            self.owned.clear();
+            return;
+        }
+        self.owned.retain(|path, digest| {
+            variables
+                .get(HASHES)
+                .and_then(|hashes| hashes.get(&self.task)?.get(root)?.get(path))
+                .and_then(Value::as_str)
+                == digest.as_deref()
+                && digest.is_some()
+        });
+    }
 }
 
 pub(super) fn adopt(

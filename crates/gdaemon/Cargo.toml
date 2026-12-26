@@ -132,6 +132,10 @@ name = "suite"
 path = "tests/suite.rs"
 
 [[test]]
+name = "code_index_children"
+path = "tests/code_index_children.rs"
+
+[[test]]
 name = "transcript_check"
 path = "tests/transcript_check/main.rs"
 

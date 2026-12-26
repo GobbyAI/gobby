@@ -37,10 +37,21 @@ fn tuple() -> AcceptedTuple {
 #[derive(Default)]
 struct Scripted {
     owners: Mutex<VecDeque<Option<Vec<u32>>>>,
+    /// How many socket-owner scans ran, and how long each one takes.
+    scans: AtomicUsize,
+    scan_time: Duration,
     starts: Mutex<HashMap<u32, VecDeque<Option<ProcessStart>>>>,
     infos: HashMap<u32, ProcessInfo>,
+    /// The first answers of a pid's facts, given before the standing one in `infos`.
+    early_infos: Mutex<HashMap<u32, VecDeque<Option<ProcessInfo>>>>,
+    /// Every pid whose facts were read, in order.
+    info_reads: Mutex<Vec<u32>>,
     uids: HashMap<u32, u32>,
     own_uid: u32,
+    euids: HashMap<u32, u32>,
+    own_euid: u32,
+    /// Every pid whose effective user was read, in order.
+    euid_reads: Mutex<Vec<u32>>,
 }
 
 impl Scripted {
@@ -86,6 +97,8 @@ impl ProcessTable for Scripted {
             tuple(),
             "the table is asked about the accepted tuple"
         );
+        self.scans.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.scan_time);
         self.owners.lock().unwrap().pop_front().flatten()
     }
 
@@ -101,7 +114,12 @@ impl ProcessTable for Scripted {
     }
 
     fn info(&self, pid: u32) -> Option<ProcessInfo> {
-        self.infos.get(&pid).cloned()
+        self.info_reads.lock().unwrap().push(pid);
+        let mut early = self.early_infos.lock().unwrap();
+        match early.get_mut(&pid).and_then(VecDeque::pop_front) {
+            Some(answer) => answer,
+            None => self.infos.get(&pid).cloned(),
+        }
     }
 
     fn real_uid(&self, pid: u32) -> Option<u32> {
@@ -110,6 +128,15 @@ impl ProcessTable for Scripted {
 
     fn own_uid(&self) -> u32 {
         self.own_uid
+    }
+
+    fn effective_uid(&self, pid: u32) -> Option<u32> {
+        self.euid_reads.lock().unwrap().push(pid);
+        self.euids.get(&pid).copied()
+    }
+
+    fn own_euid(&self) -> u32 {
+        self.own_euid
     }
 }
 
@@ -829,4 +856,372 @@ fn zero_or_two_readable_owners_prove_nothing() {
     assert_eq!(scan_fact(&[(55, Holding::Clear)]), None);
     assert_eq!(scan_fact(&[HOLDER, SECOND_HOLDER]), None);
     assert!(scan_fact(&[HOLDER, (55, Holding::Clear)]).is_some());
+}
+
+// An inconclusive scan is repeated; an answer never is.
+
+/// The table that answers the resolver's socket-owner scans with `scans`, in order. The
+/// holder is readable and has no parent.
+fn scanned(scans: &[&[(u32, Holding)]]) -> Scripted {
+    let owners: Vec<_> = scans
+        .iter()
+        .map(|scan| complete_owners(scan.iter().copied(), OWN_EUID, effective_uid))
+        .collect();
+    let owners: Vec<_> = owners.iter().map(Option::as_deref).collect();
+    Scripted::default()
+        .owners(&owners)
+        .start(4242, &[Some(1_000)])
+        .start(4243, &[Some(2_000)])
+        .process(4242, None, "a-hook", &["a-hook"])
+}
+
+/// A process of this user that could not be read completely, beside the holder.
+const CUT: &[(u32, Holding)] = &[HOLDER, (77, Holding::Incomplete)];
+const WHOLE: &[(u32, Holding)] = &[HOLDER, (77, Holding::Clear)];
+
+#[test]
+fn an_incomplete_scan_is_repeated_until_a_whole_one_proves_the_owner() {
+    for (label, scans) in [
+        ("first look", &[CUT, WHOLE, WHOLE][..]),
+        ("second look", &[WHOLE, CUT, WHOLE]),
+        ("both looks", &[CUT, WHOLE, CUT, WHOLE]),
+        ("first look, twice", &[CUT, CUT, WHOLE, WHOLE]),
+    ] {
+        let table = scanned(scans);
+        let peer = resolve(&table, tuple());
+        assert_eq!(
+            peer,
+            Some(VerifiedSocketPeer::new(
+                4242,
+                ProcessStart::from_unix_micros(1_000),
+                None
+            )),
+            "{label}"
+        );
+        assert_eq!(table.scans.load(Ordering::SeqCst), scans.len(), "{label}");
+    }
+}
+
+#[test]
+fn a_persistently_incomplete_scan_is_refused_after_two_repeats() {
+    for (label, scans, ran) in [
+        ("first look", &[CUT, CUT, CUT, WHOLE, WHOLE][..], 3),
+        ("second look", &[WHOLE, CUT, CUT, CUT, WHOLE], 4),
+        // The two looks share the repeats.
+        ("both looks", &[CUT, CUT, WHOLE, CUT, WHOLE], 4),
+    ] {
+        let table = scanned(scans);
+        assert_eq!(resolve(&table, tuple()), None, "{label}");
+        assert_eq!(table.scans.load(Ordering::SeqCst), ran, "{label}");
+    }
+}
+
+#[test]
+fn a_whole_scan_that_proves_no_owner_is_never_repeated() {
+    let nobody: &[(u32, Holding)] = &[(55, Holding::Clear)];
+    let two: &[(u32, Holding)] = &[HOLDER, SECOND_HOLDER];
+    let other: &[(u32, Holding)] = &[SECOND_HOLDER];
+    for (label, scans, ran) in [
+        ("no owner", &[nobody, WHOLE, WHOLE][..], 1),
+        ("two owners", &[two, WHOLE, WHOLE], 1),
+        ("no owner any more", &[WHOLE, nobody, WHOLE], 2),
+        ("a second owner", &[WHOLE, two, WHOLE], 2),
+        ("a changed owner", &[WHOLE, other, WHOLE], 2),
+        ("no owner after a repeat", &[CUT, nobody, WHOLE, WHOLE], 2),
+        ("two owners after a repeat", &[CUT, two, WHOLE, WHOLE], 2),
+        (
+            "a changed owner after a repeat",
+            &[WHOLE, CUT, other, WHOLE],
+            3,
+        ),
+    ] {
+        let table = scanned(scans);
+        assert_eq!(resolve(&table, tuple()), None, "{label}");
+        assert_eq!(table.scans.load(Ordering::SeqCst), ran, "{label}");
+    }
+}
+
+#[test]
+fn an_incomplete_scan_is_not_repeated_after_a_second() {
+    let mut table = scanned(&[CUT, WHOLE, WHOLE]);
+    table.scan_time = Duration::from_millis(1_100);
+    assert_eq!(resolve(&table, tuple()), None);
+    assert_eq!(table.scans.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What resolving over `table` logs.
+fn logged(table: &Scripted) -> String {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || resolve(table, tuple()));
+    let bytes = log.0.lock().unwrap().clone();
+    String::from_utf8(bytes).expect("the log is text")
+}
+
+#[test]
+fn a_refusal_logs_its_class_and_nothing_a_process_was_started_with() {
+    let nobody: &[(u32, Holding)] = &[(55, Holding::Clear)];
+    let two: &[(u32, Holding)] = &[HOLDER, SECOND_HOLDER];
+    let other: &[(u32, Holding)] = &[SECOND_HOLDER];
+    let no_start = || scanned(&[WHOLE, WHOLE]).start(4242, &[None]);
+    let restarted = || scanned(&[WHOLE, WHOLE]).start(4242, &[Some(1_000), Some(1_001)]);
+    for (class, table) in [
+        ("incomplete_scan", scanned(&[CUT, CUT, CUT])),
+        ("no_owner", scanned(&[nobody])),
+        ("several_owners", scanned(&[two])),
+        ("owner_changed", scanned(&[WHOLE, other])),
+        ("owner_changed", restarted()),
+        ("start_unread", no_start()),
+    ] {
+        let table = table
+            .process(4242, Some(41), "a-hook", &["a-hook", "synthetic-argument"])
+            .process(41, None, "a-shell", &["a-shell", "synthetic-argument"]);
+        let log = logged(&table);
+        assert_eq!(log.lines().count(), 1, "{class}: {log}");
+        assert!(
+            log.contains(&format!("class=\"{class}\"")),
+            "{class}: {log}"
+        );
+        for private in ["synthetic-argument", "a-hook", "a-shell"] {
+            assert!(!log.contains(private), "{class}: {log}");
+        }
+    }
+    assert_eq!(logged(&scanned(&[WHOLE, WHOLE])), "", "a proved owner");
+}
+
+// The owner stands, but a read on the way to its CLI failed: that is not a missing parent.
+
+const HOOK: u32 = 4242;
+const CLI: u32 = 4000;
+
+/// A proved hook process under the CLI `name`, which started at 900.
+fn seat(name: &str) -> Scripted {
+    scanned(&[WHOLE, WHOLE])
+        .start(CLI, &[Some(900)])
+        .process(HOOK, Some(CLI), "hook-client", &["hook-client"])
+        .process(CLI, Some(3000), name, &[name, "resume"])
+        .process(3000, Some(1), "a-shell", &["a-shell"])
+}
+
+impl Scripted {
+    fn first(self, pid: u32, answers: &[Option<ProcessInfo>]) -> Self {
+        let answers = answers.iter().cloned().collect();
+        self.early_infos.lock().unwrap().insert(pid, answers);
+        self
+    }
+
+    fn reads_of(&self, pid: u32) -> usize {
+        let reads = self.info_reads.lock().unwrap();
+        reads.iter().filter(|read| **read == pid).count()
+    }
+}
+
+fn claimant_of(table: &Scripted) -> Option<PeerClaimant> {
+    let peer = resolve(table, tuple()).expect("the socket owner stands");
+    peer.claimant().cloned()
+}
+
+fn cli(parent_pid: u32, cli_pid: u32) -> Option<PeerClaimant> {
+    Some(PeerClaimant::Cli {
+        parent_pid,
+        cli_pid,
+        start: ProcessStart::from_unix_micros(900),
+    })
+}
+
+#[test]
+fn a_claimant_that_could_not_be_read_is_read_again() {
+    let unread_arguments = ProcessInfo {
+        parent: Some(3000),
+        name: "codex".to_owned(),
+        argv: None,
+    };
+    let droid = || {
+        seat("droid")
+            .process(3000, Some(1), "droid", &["droid"])
+            .start(3000, &[Some(900)])
+    };
+    for (label, table, claimant) in [
+        (
+            "the hook",
+            seat("a-cli").first(HOOK, &[None]),
+            cli(CLI, CLI),
+        ),
+        (
+            "its parent",
+            seat("a-cli").first(CLI, &[None]),
+            cli(CLI, CLI),
+        ),
+        (
+            "its parent, twice",
+            seat("a-cli").first(CLI, &[None, None]),
+            cli(CLI, CLI),
+        ),
+        (
+            "the arguments of a codex",
+            seat("codex").first(CLI, &[Some(unread_arguments)]),
+            cli(CLI, CLI),
+        ),
+        (
+            "the parent's start",
+            seat("a-cli").start(CLI, &[None, Some(900)]),
+            cli(CLI, CLI),
+        ),
+        (
+            "the process above a droid",
+            droid().first(3000, &[None]),
+            cli(CLI, 3000),
+        ),
+    ] {
+        assert_eq!(claimant_of(&table), claimant, "{label}");
+        // Only the claimant is read again, not the sockets.
+        assert_eq!(table.scans.load(Ordering::SeqCst), 2, "{label}");
+    }
+}
+
+#[test]
+fn a_claimant_that_stays_unread_proves_no_cli_and_logs_its_class() {
+    let unread = || {
+        let mut table = seat("a-cli");
+        table.infos.remove(&CLI);
+        table
+    };
+    let table = unread();
+    assert_eq!(claimant_of(&table), None);
+    assert_eq!(table.reads_of(CLI), 3, "one read and two repeats");
+
+    let log = logged(&unread());
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("class=\"claimant_unread\""), "{log}");
+    for private in ["hook-client", "a-cli", "resume"] {
+        assert!(!log.contains(private), "{log}");
+    }
+}
+
+/// A hook under a droid whose own parent, 3000, runs as `euid` and cannot be read. The
+/// daemon's real user is 0 and its effective user 501, so a mix-up of the two shows.
+fn droid_below_unread(euid: Option<u32>) -> Scripted {
+    let mut table = seat("droid");
+    table.infos.remove(&3000);
+    table.own_euid = OWN_EUID;
+    table.euids.extend(euid.map(|euid| (3000, euid)));
+    table
+}
+
+#[test]
+fn a_droid_below_another_users_unread_process_is_its_own_cli() {
+    let table = droid_below_unread(Some(0));
+    assert_eq!(claimant_of(&table), cli(CLI, CLI));
+    assert_eq!(table.reads_of(3000), 3, "one read and two repeats");
+    assert_eq!(*table.euid_reads.lock().unwrap(), [3000], "asked once");
+    assert_eq!(logged(&droid_below_unread(Some(0))), "");
+}
+
+#[test]
+fn a_droid_below_an_unread_process_of_this_or_an_unknown_user_proves_no_cli() {
+    for (label, euid) in [("this user", Some(OWN_EUID)), ("an unknown user", None)] {
+        assert_eq!(claimant_of(&droid_below_unread(euid)), None, "{label}");
+        let log = logged(&droid_below_unread(euid));
+        assert_eq!(log.lines().count(), 1, "{label}: {log}");
+        assert!(log.contains("class=\"claimant_unread\""), "{label}: {log}");
+    }
+}
+
+#[test]
+fn another_users_process_settles_only_the_walk_above_a_droid() {
+    // One that is read on a repeat is judged as before, without its user.
+    let table = droid_below_unread(Some(0))
+        .process(3000, Some(1), "droid", &["droid"])
+        .start(3000, &[Some(900)])
+        .first(3000, &[None]);
+    assert_eq!(claimant_of(&table), cli(CLI, 3000), "read on a repeat");
+    assert!(table.euid_reads.lock().unwrap().is_empty());
+
+    // The hook's own parent stays unread, whoever runs it.
+    let mut table = droid_below_unread(None);
+    table.infos.remove(&CLI);
+    table.euids.insert(CLI, 0);
+    assert_eq!(claimant_of(&table), None, "the hook's own parent");
+}
+
+#[test]
+fn the_scans_and_the_claimant_share_the_repeats() {
+    let mut table = scanned(&[CUT, CUT, WHOLE, WHOLE])
+        .start(CLI, &[Some(900)])
+        .process(HOOK, Some(CLI), "hook-client", &["hook-client"]);
+    table = table
+        .process(CLI, Some(1), "a-cli", &["a-cli"])
+        .first(CLI, &[None]);
+    assert_eq!(claimant_of(&table), None);
+    assert_eq!(table.reads_of(CLI), 1);
+}
+
+#[test]
+fn the_second_look_runs_after_the_last_claimant_read() {
+    let other: &[(u32, Holding)] = &[SECOND_HOLDER];
+    let table = scanned(&[WHOLE, other])
+        .start(CLI, &[Some(900)])
+        .process(HOOK, Some(CLI), "hook-client", &["hook-client"])
+        .process(CLI, Some(1), "a-cli", &["a-cli"])
+        .first(CLI, &[None]);
+    assert_eq!(resolve(&table, tuple()), None, "a changed owner");
+    let looks = table.scans.load(Ordering::SeqCst);
+    assert_eq!((table.reads_of(HOOK), looks), (2, 2));
+}
+
+#[test]
+fn a_parent_that_was_read_and_is_no_seat_is_not_read_again() {
+    let host = &["codex", "app-server", "--managed-daemon"];
+    let table = seat("codex")
+        .process(CLI, Some(1), "codex", host)
+        .uid(CLI, 502);
+    assert_eq!(logged(&table), "");
+    assert_eq!(table.reads_of(CLI), 1);
+
+    let table = seat("codex").process(CLI, Some(1), "codex", &[]);
+    assert_eq!(logged(&table), "", "empty arguments");
+    assert_eq!(table.reads_of(CLI), 1, "empty arguments");
+}
+
+#[test]
+fn a_parent_that_is_absent_proves_no_cli_at_once() {
+    let orphan = |parent| {
+        let hook = scanned(&[WHOLE, WHOLE]);
+        hook.process(HOOK, parent, "hook-client", &["hook-client"])
+    };
+    // macOS never lets this user read process 1, which adopts a hook whose parent exited.
+    for (label, parent) in [("no parent", None), ("adopted by process 1", Some(1))] {
+        assert_eq!(claimant_of(&orphan(parent)), None, "{label}");
+        let table = orphan(parent);
+        assert_eq!(logged(&table), "", "{label}");
+        assert_eq!(table.reads_of(HOOK), 1, "{label}");
+    }
+
+    // A parent that exits while it is read is absent on the next read.
+    let before = ProcessInfo {
+        parent: Some(CLI),
+        name: "hook-client".to_owned(),
+        argv: None,
+    };
+    let table = orphan(Some(1)).first(HOOK, &[Some(before)]);
+    assert_eq!(logged(&table), "", "an exited parent");
+    assert_eq!(table.reads_of(HOOK), 2, "an exited parent");
 }

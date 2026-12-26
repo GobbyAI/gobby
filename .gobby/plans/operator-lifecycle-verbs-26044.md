@@ -310,6 +310,7 @@ Targets:
 - Pin check: gclient passes the git top level of its working directory. The subcommand compares `src/gobby/storage/schema_expected_identity.json` there with the installed identity (`src/gobby/storage/schema_divergence.py`, lines 251 to 265). With no such file it skips the check.
 - Worktree refusal: keep Python's `worktree_daemon_refusal` for start, restart and cutover, with its override variable.
 - Restage: port `src/gobby/cli/install_setup_srt.py`, lines 149 to 204, over the bytes that `crates/gdaemon/src/nodes/agents/sandbox/verify.rs` embeds. It runs before the verify and changes only a drifted runner.
+- Flags: `--checkout <DIR>`, `--candidate <PATH>` and `--expected-identity <JSON>`, all optional. Exit 0 prints nothing; a refusal prints its text on stderr and exits 1. The unhealthy-service check stays with `managed-services refusal` (4.1).
 - The sandbox flags come from the native configuration service over the bootstrap's database URL. A failed read refuses.
 - Python tests to replay: `tests/cli/test_daemon_preflight.py`, `tests/cli/test_restart_build_root_preflight.py`, `tests/cli/test_daemon_set_coherence.py`. Security read required.
 
@@ -332,11 +333,13 @@ Targets:
 - `crates/gdaemon/src/oneshot/status_read/datastores.rs`
 - `crates/gdaemon/src/oneshot/status_read/git_hooks.rs`
 - `crates/gdaemon/tests/oneshot_status_read.rs`
+- `crates/gdaemon/src/nodes/agents/sandbox/verify.rs::*` — scope-reason: one read-only status entry point; the launch verifier stays as it is
 
 **Research context:**
 
 - Read-only. It prints one JSON object with a section per read, and each section carries its own error, so that one failure does not hide the rest: schema heads, git hook drift (`src/gobby/utils/deps.py::get_git_hook_drift`), configured embedding provider and configuration mismatches (`get_configured_embedding_provider`, `check_config_mismatches`), PostgreSQL status (`src/gobby/cli/installers/postgres.py::_postgres_status_from_database`), Qdrant and FalkorDB status (`src/gobby/cli/services.py`), and the recorded UI and MCP exposures for start.
-- One more section holds the SRT status, from `verify_srt_installation`, as the typed dependency status of 1.4. It holds no credential and is filled without a hub.
+- One more section holds the SRT status, from `verify_srt_installation`, as the typed dependency status of 1.4. It holds no credential and is filled without a hub. The launch verifier creates its lock file and waits for it, so the section uses a read-only entry point beside it: that one opens only an existing lock, does not wait, creates nothing, and prints a fixed class without a path (D13).
+- The object's sections are `schema`, `git_hooks`, `embedding_provider`, `config_mismatches`, `postgres`, `qdrant`, `falkordb`, `exposures` and `srt`. A failed one other than `srt` is `{"error": {"class", "message"}}`. The exit code is 0 whenever the object is printed.
 - It prints no DSN, password or key. The PostgreSQL section carries host and database only. A section's error is a fixed class (D13). Security read required.
 - Callers: status, `postgres status`, `qdrant status`, start's exposure step.
 - Python tests to replay: `tests/cli/test_services.py`, `tests/cli/test_falkordb_services.py`, `tests/cli/test_postgres_cli.py`.
@@ -455,6 +458,8 @@ Targets:
 - Python: `src/gobby/cli/daemon_lifecycle.py::_do_stop`, `_request_admin_stop`, `_admin_stop_outcome`, `_unload_service_job`, `src/gobby/cli/daemon_singleton.py::stop_singleton_gate` and `src/gobby/cli/utils_shutdown.py::stop_daemon`. Options: `--docker`, `--force`, `--wait`, `--terminals`; `--force` with `--wait` is a usage error.
 - Order: activation admission (1.3), the singleton gate over the shared record (1.2), protected runs (1.3), then the admin shutdown route. The route answers 409 `handoff_pending`; `--wait` retries each second up to 30 minutes and `--force` passes force. On the typed 503, run `gdaemon handoff-guard` and use the signal fallback.
 - `stop.rs` exports the stop function that restart, cutover, restore, hub-backup, pack and unpack call. It stops only a process whose identity the record proves.
+- The answer of the protected-run check can belong to a daemon that is replaced before the stop. The verb records the daemon's process and generation before admission and requires the same identity when it stops. If it changed, the verb stops nothing and asks again or returns. This holds with `--force` too, and the server's own check without force stays. An address from the environment can point away from the recorded daemon, so a refused connection alone never proves that no daemon runs.
+- `gdaemon handoff-guard` (2.1) releases its handoff lock before it exits, so its answer is old when the signal is sent. Before the signal fallback is activated, this leaf proves that no handoff can be staged between the successful check and the signal, and that the signal reaches the daemon generation that was checked (lead's gate, 2026-12-25).
 - A plain stop leaves the terminal host running. `--docker` calls `gdaemon managed-services stop` (4.1).
 - Goldens: `cli_v1a_stop_not_running`, `cli_v1a_stop_unknown_option`. Tests to replay: `tests/cli/test_daemon_singleton.py`, `tests/cli/test_lifecycle_daemon_commands.py`. Security read required.
 
@@ -467,6 +472,8 @@ Targets:
 - 3.2.3 - A process that the record does not prove is never signalled. test: `crates/gclient/src/command/stop/tests.rs::an_unproven_holder_is_left_alone`.
 - 3.2.4 - The typed 503 runs the handoff guard before any signal. test: `crates/gclient/src/command/stop/tests.rs::the_fallback_asks_the_guard_first`.
 - 3.2.5 - A seat is refused before any request is sent. test: `crates/gclient/src/command/stop/tests.rs::a_seat_sends_nothing`.
+- 3.2.6 - A listener that is replaced between the check and the stop is not stopped, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::a_replaced_daemon_is_not_stopped`.
+- 3.2.7 - A handoff that is staged after the guard's check and before the signal holds the signal, and a daemon generation that changes in that window gets no signal, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::nothing_opens_between_the_guard_and_the_signal`.
 
 ### 3.3 start (depends: 1.2, 1.3, 1.4, 1.5, 2.2, 2.3, 3.1, 3.5, 4.1)
 `kind: deliverable`
@@ -1127,6 +1134,7 @@ Targets:
 - The gate lists every golden and every row, and fails on one that no leaf replays. It holds the fixture copies of D9, each with its reason, so that the activation commit can turn each into a parity entry.
 - It also proves that nothing is live: under the name `gclient` no operator verb runs, and no caller of a new gdaemon subcommand exists outside gclient's operator path.
 - The record gets one found-work entry per leaf, written through the port tool.
+- Condition before any operator verb is activated: a blank or `~` GOBBY_HOME behaves as in Python. Task #27389 fixes the shared home function and blocks this gate.
 
 **Acceptance:**
 

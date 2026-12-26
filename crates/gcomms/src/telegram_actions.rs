@@ -589,7 +589,7 @@ fn same_telegram_chat(source: &CommsMessage, inbound: &CommsMessage) -> bool {
 /// Python's `is_attached_operator_message` conversation key: `conversation_id`, else
 /// `dm:<chat_id>`. `None` where Python's key is a value no operator conversation id equals
 /// (a non-string `conversation_id`, or a chat id that is neither text nor an integer).
-fn conversation_key(meta: &Value) -> Option<String> {
+pub(crate) fn conversation_key(meta: &Value) -> Option<String> {
     let conversation_id = meta.get("conversation_id");
     if truthy(conversation_id) {
         return conversation_id.and_then(Value::as_str).map(str::to_owned);

@@ -1,6 +1,8 @@
-use std::future::pending;
+use std::future::{pending, poll_fn};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -21,6 +23,7 @@ use tokio::time::Instant;
 #[derive(Clone, Copy)]
 enum Reply {
     Content(&'static str),
+    Delayed(Duration, &'static str),
     TransportFailure,
     Pending,
 }
@@ -41,6 +44,10 @@ impl AiHost for JsonHost {
         Box::pin(async move {
             let content = match reply {
                 Reply::Content(content) => content,
+                Reply::Delayed(delay, content) => {
+                    tokio::time::sleep(delay).await;
+                    content
+                }
                 Reply::TransportFailure => {
                     return Err(TransportError::Connect("synthetic connect failure".into()));
                 }
@@ -349,6 +356,54 @@ async fn configured_json_generation_obeys_total_deadline() {
     );
     assert!(start.elapsed() >= Duration::from_secs(1));
     assert_eq!(host.requests.lock().expect("requests").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn result_ready_after_the_candidate_limit_is_refused_and_charged() {
+    let reply = Reply::Delayed(Duration::from_secs(2), r#"{"block":true}"#);
+    let (service, host) = fixture_with_replies(vec![reply; 8]);
+    let request = TextGenerationRequest {
+        candidate_timeout_seconds: Some(1.0),
+        total_timeout_seconds: None,
+        ..request()
+    };
+    for _ in 0..8 {
+        let mut call = pin!(service.generate_json_before(
+            request.clone(),
+            Instant::now() + Duration::from_secs(20),
+            Duration::from_secs(8),
+        ));
+        assert!(
+            poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let result = call.await;
+        assert!(
+            matches!(result, Err(GenerationError::Failed(reason)) if reason.contains("timed out after 1s"))
+        );
+    }
+    let result = service.generate_json(request).await;
+    assert!(
+        matches!(result, Err(GenerationError::Failed(reason)) if reason.contains("circuit open"))
+    );
+    assert_eq!(host.requests.lock().expect("requests").len(), 8);
+}
+
+#[tokio::test]
+async fn http_json_can_answer_with_less_than_a_cli_cleanup_budget_remaining() {
+    let (service, host) = fixture(Reply::Content(r#"{"block":true}"#));
+    let result = service
+        .generate_json_before(
+            request(),
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(8),
+        )
+        .await
+        .expect("HTTP generation can use the remaining deadline");
+    assert_eq!(result.get("block"), Some(&Value::Bool(true)));
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
 }
 
 fn needs_actions(object: &Map<String, Value>) -> Result<(), String> {

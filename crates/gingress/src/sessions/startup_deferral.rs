@@ -102,8 +102,8 @@ pub fn record_deferred_startup<'a>(
             source: event.source,
             external_id: &event.session_id,
         };
-        if let Err(error) = writer.record_mark(key).await {
-            tracing::warn!(%error, "Could not record the startup mark");
+        if writer.record_mark(key).await.is_err() {
+            tracing::warn!("Could not record the startup mark");
         }
     })
 }

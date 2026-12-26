@@ -359,6 +359,21 @@ async fn unreconciled_merge_fails_closed() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_lease_refuses_merge_reconciliation() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    tokio::task::block_in_place(|| fixture.fast_forward())?;
+    fixture.merged_without_times().await?;
+    let before = fixture.status().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    rotate(&owner).await?;
+    let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(fixture.status().await?, before, "{reply}");
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    Ok(())
+}
+
 /// A merged row whose branch `main` already holds is reconciled: the target tip is the
 /// answer and the row gets `mark_merged`'s times. A fast-forward with no task has no fork to
 /// read, so no cutover is reported.
