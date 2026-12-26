@@ -356,6 +356,8 @@ where
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         #[cfg(unix)]
+        crate::agent_spawn::production::Binding::install(&mut extensions, &path);
+        #[cfg(unix)]
         let composer_release = if terminals.mode() == gobby_terminals::family::SupervisorMode::Owner {
             let gate = crate::terminal_tools::target_gate::NativeTargetGate::new(
                 Arc::clone(&pool),

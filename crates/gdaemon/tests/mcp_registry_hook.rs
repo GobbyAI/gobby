@@ -39,6 +39,8 @@ mod mcp_merge;
 
 #[path = "mcp_agent_waits.rs"]
 mod mcp_agent_waits;
+#[path = "mcp_spawn_agent.rs"]
+mod mcp_spawn_agent;
 
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
@@ -305,6 +307,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "evaluate_spawn".to_owned(),
             "wait_for_agent".to_owned(),
             "wait_for_output".to_owned(),
+            "spawn_agent".to_owned(),
         ],
     ));
     expected.push((
@@ -722,6 +725,7 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         "evaluate_spawn",
         "wait_for_agent",
         "wait_for_output",
+        "spawn_agent",
     ]));
     let backends = BackendTable::compiled_default(&registry);
     for (name, read_only) in [
@@ -732,6 +736,7 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         ("get_inter_session_messages", true),
         ("wait_for_agent", false),
         ("wait_for_output", true),
+        ("spawn_agent", false),
     ] {
         let tool = registry.tool("gobby-agents", name).expect("agent tool");
         assert_eq!(tool.read_only(), read_only);

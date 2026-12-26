@@ -10,8 +10,6 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolSe
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::session_variables::SessionVariableError;
 use gobby_tasks::detail::resolve_mcp_task_reference;
-
-use crate::agent_spawn::SpawnSlot;
 use gobby_terminals::WorkspaceRead;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -19,6 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
+use crate::agent_spawn::SpawnSlot;
 use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::websocket::broker::BroadcastBroker;
 
@@ -29,6 +28,7 @@ mod attachments;
 pub mod coordination_wait;
 pub(crate) mod daemon_notices;
 mod messaging;
+mod spawn;
 mod spawn_preview;
 mod wait;
 
@@ -45,6 +45,7 @@ pub(crate) fn family(
     broker: Option<BroadcastBroker>,
     workspaces: Option<Arc<WorkspaceRead>>,
     services: &Extensions,
+    spawn: Option<Arc<SpawnSlot>>,
     #[cfg(unix)] worker_ops: crate::lifecycle::worker_ops::WorkerOps,
 ) -> Box<dyn ToolFamily> {
     let wait_terminals = wait::TerminalRuntime::new(&pool, services);
@@ -61,6 +62,7 @@ pub(crate) fn family(
         broker,
         workspaces,
         wait_terminals,
+        spawn,
     })
 }
 
@@ -142,6 +144,7 @@ impl ToolFamily for AgentTools {
             Arc::clone(&self.pool),
             self.wait_terminals.clone(),
         ));
+        tools.push(spawn::tool(self.spawn.clone()));
         ToolServer::new(SERVER, DESCRIPTION, tools)
     }
 }
