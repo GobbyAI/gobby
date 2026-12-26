@@ -134,6 +134,52 @@ impl fmt::Debug for Redacted {
 }
 
 impl ExecutionStore {
+    /// Appends `entry` to the memory writes the step row names, in `input_json` under
+    /// `_memory_writes`. A reset keeps them, so a resumed step adds to the list.
+    pub(crate) async fn open_memory_write(
+        &self,
+        step_execution_id: i32,
+        entry: &Value,
+    ) -> Result<(), DomainError> {
+        let named = self
+            .write_opt(
+                "UPDATE step_executions
+                 SET input_json = jsonb_set(
+                     COALESCE(input_json, '{}'), '{_memory_writes}',
+                     COALESCE(input_json->'_memory_writes', '[]')
+                         || jsonb_build_array($2::text::jsonb))
+                 WHERE id = $1
+                 RETURNING id",
+                &[&step_execution_id, &entry.to_string()],
+            )
+            .await?;
+        named.map(|_| ()).ok_or_else(|| {
+            DomainError::new(
+                DomainErrorClass::Internal,
+                "Step execution not found for its memory write",
+            )
+        })
+    }
+
+    /// Merges `outcome` into the step row's latest memory write.
+    pub(crate) async fn settle_memory_write(
+        &self,
+        step_execution_id: i32,
+        outcome: &Value,
+    ) -> Result<(), DomainError> {
+        self.write_opt(
+            "UPDATE step_executions
+             SET input_json = jsonb_set(
+                 input_json, '{_memory_writes,-1}',
+                 (input_json #> '{_memory_writes,-1}') || $2::text::jsonb)
+             WHERE id = $1
+             RETURNING id",
+            &[&step_execution_id, &outcome.to_string()],
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Inserts a pending step of `execution_id`; not project scoped.
     pub async fn create_step_execution(
         &self,

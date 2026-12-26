@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use gobby_workflows::templates::Templates;
 use postgres::Client;
 use serde_json::{Map, Value};
 use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub const PROJECT: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0001);
@@ -179,6 +181,17 @@ impl Fixture {
         })
     }
 
+    /// The same fixture on several threads, for a run that blocks one of them.
+    pub fn parallel() -> Option<Self> {
+        let mut fixture = Self::new()?;
+        fixture.runtime = Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        Some(fixture)
+    }
+
     pub fn store(&self) -> ExecutionStore {
         self.store_for(Some(PROJECT))
     }
@@ -207,6 +220,14 @@ impl Fixture {
 
     pub fn run<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
+    }
+
+    /// Starts `future` as its own task. It advances while the runtime is driven.
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future<Output: Send> + Send + 'static,
+    {
+        self.runtime.spawn(future)
     }
 
     /// An executor with a strict template engine, an empty environment and a fixed day.
@@ -701,6 +722,8 @@ pub struct Sessions {
     pub found: Option<SessionRecord>,
     /// The live session `find_active_by_external_id` returns.
     pub active: Option<SessionRecord>,
+    /// While set, that session is not registered yet.
+    pub hidden: AtomicBool,
     pub fail_find_active: bool,
     pub active_lookups: Mutex<Vec<(String, String)>>,
     pub fail_register: bool,
@@ -773,7 +796,7 @@ impl PipelineSessions for Sessions {
         let result = if self.fail_find_active {
             Err("synthetic lookup failure".to_owned())
         } else {
-            Ok(self.active)
+            Ok(self.active.filter(|_| !self.hidden.load(Ordering::SeqCst)))
         };
         Box::pin(async move { result })
     }
