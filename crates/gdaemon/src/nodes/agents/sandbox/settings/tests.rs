@@ -25,9 +25,8 @@ fn canonical_json_escapes_non_ascii_like_python() {
 async fn rendered_agy_policy_admits_the_issuer_preflight() {
     use super::super::paths::{ResolvedPaths, canonical_paths, deny_paths, text};
     use super::render;
-    use gobby_chat::hosts::launch::{
-        PreparedAgyProbe, ProbeError, SandboxPolicy, SandboxSnapshot, TurnIdentity,
-    };
+    use gobby_chat::hosts::launch::{PreparedAgyProbe, ProbeError, SandboxPolicy, SandboxSnapshot};
+    use gobby_chat::ws_turn::TurnIdentity;
     use sha2::{Digest, Sha256};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
