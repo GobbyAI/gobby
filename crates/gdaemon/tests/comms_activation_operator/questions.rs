@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::agent_menu::{Keyboard, keyboard, says, typed_update};
 use super::native_actions::Native;
-use super::{WAIT, deliver_telegram_update, outbound, telegram_channel};
+use super::{TraceBuffer, WAIT, deliver_telegram_update, outbound, telegram_channel};
 
 const PERSONAL: Uuid = Uuid::from_u128(0x0006_0887);
 
@@ -645,6 +645,42 @@ async fn poll(
     Ok((true, offset))
 }
 
+/// Gives another machine the session of sender 4999, and returns that session.
+async fn owned_elsewhere(native: &Native, channel: &ChannelConfig) -> Result<Uuid> {
+    let (elsewhere, owned) = (Uuid::new_v4(), Uuid::new_v4());
+    let key = format!("comms:{}:4999", channel.id);
+    let client = native.rig.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, $2, $3)",
+            &[&elsewhere, &elsewhere.to_string(), &native.rig.owner],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
+             VALUES ($1, $2, $3, 'comms', $4, 'ended')",
+            &[&owned, &key, &elsewhere, &native.project],
+        )
+        .await?;
+    Ok(owned)
+}
+
+/// Every session row of the hub, and how many session variables it holds.
+async fn session_state(native: &Native) -> Result<(Vec<String>, i64)> {
+    let client = native.rig.pool.get().await?;
+    let sessions = client
+        .query("SELECT s::text FROM sessions AS s ORDER BY s.id", &[])
+        .await?;
+    let variables = client
+        .query_one("SELECT count(*) FROM session_variables", &[])
+        .await?;
+    Ok((
+        sessions.iter().map(|row| row.get(0)).collect(),
+        variables.get(0),
+    ))
+}
+
 /// The first sender's identity belongs to another machine for good, so its update must not hold
 /// back the next sender's, in the same batch or in the next poll.
 #[tokio::test]
@@ -652,46 +688,41 @@ async fn a_sender_another_machine_owns_does_not_block_the_channel() -> Result<()
     for same_batch in [true, false] {
         let native = registering().await?;
         let channel = shared_channel(&native, "register-foreign").await?;
-        let (elsewhere, owned) = (Uuid::new_v4(), Uuid::new_v4());
-        let key = format!("comms:{}:4999", channel.id);
-        let client = native.rig.pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, $2, $3)",
-                &[&elsewhere, &elsewhere.to_string(), &native.rig.owner],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
-                 VALUES ($1, $2, $3, 'comms', $4, 'ended')",
-                &[&owned, &key, &elsewhere, &native.project],
-            )
-            .await?;
-        // Every session row and every session variable of the hub.
-        let state = async || -> Result<(Vec<String>, i64)> {
-            let sessions = client
-                .query("SELECT s::text FROM sessions AS s ORDER BY s.id", &[])
-                .await?;
-            let variables = client
-                .query_one("SELECT count(*) FROM session_variables", &[])
-                .await?;
-            Ok((
-                sessions.iter().map(|row| row.get(0)).collect(),
-                variables.get(0),
-            ))
-        };
-        let before = state().await?;
-        let refused = message_of(4999, 900, "hello");
+        let owned = owned_elsewhere(&native, &channel).await?;
+        let before = session_state(&native).await?;
+        let mut refused = message_of(4999, 900, "private words");
+        refused["message"]["from"]["first_name"] = json!("Marguerite");
+        refused["message"]["from"]["username"] = json!("marguerite_v");
         let next = message_of(4200, 901, "are you there");
 
         if same_batch {
             let first = poll(&native, &channel, &[refused, next]).await?;
             assert_eq!(first, (true, json!(0)), "the batch is acknowledged");
         } else {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || TraceBuffer(writer.clone()))
+                .finish();
+            let capture = tracing::subscriber::set_default(subscriber);
             let first = poll(&native, &channel, &[refused]).await?;
+            drop(capture);
             assert_eq!(first, (true, json!(0)), "the refused update is consumed");
-            assert_eq!(state().await?, before, "the refusal wrote nothing");
+            // The channel's own ID is random and could hold the sender's digits.
+            let log = String::from_utf8(log.lock().unwrap().clone())?;
+            let id = channel.id.to_string();
+            assert!(log.contains(&id), "names the channel: {log}");
+            let refusals = log.matches("communications inbound refused").count();
+            assert_eq!((refusals, log.lines().count()), (1, 1), "{log}");
+            let rest = log.replace(&id, "").to_lowercase();
+            for private in ["4999", "marguerite", "private words"] {
+                assert!(!rest.contains(private), "{private}: {log}");
+            }
+            let state = session_state(&native).await?;
+            assert_eq!(state, before, "the refusal wrote nothing");
             let second = poll(&native, &channel, &[next]).await?;
             assert_eq!(second, (true, json!(901)), "it is not asked for again");
         }
@@ -703,10 +734,46 @@ async fn a_sender_another_machine_owns_does_not_block_the_channel() -> Result<()
         let (sessions, identities, _) = traces(&native, &channel, 4200).await?;
         assert_eq!((sessions.len(), identities), (1, 1));
         assert_eq!(messages, [Some(sessions[0])], "same batch: {same_batch}");
-        let after = state().await?;
+        let after = session_state(&native).await?;
         assert_eq!(after.0.len(), before.0.len() + 1, "only the next sender's");
         assert!(before.0.iter().all(|row| after.0.contains(row)));
         assert!(native.sends().is_empty(), "{:?}", native.sends());
+        native.rig.activation.runtime().stop().await;
+    }
+    Ok(())
+}
+
+/// A daemon that lost its lease may not settle even a permanent refusal. The next lease polls
+/// the update again and consumes it.
+#[tokio::test]
+async fn a_refusal_under_a_lost_lease_consumes_nothing() -> Result<()> {
+    for replaced in [true, false] {
+        let native = registering().await?;
+        let channel = shared_channel(&native, "register-foreign-fence").await?;
+        let owned = owned_elsewhere(&native, &channel).await?;
+        native.lease(1).await?;
+        let before = session_state(&native).await?;
+        let updates = [message_of(4999, 900, "hello")];
+        let polled = poll(&native, &channel, &updates);
+        let polled = if replaced {
+            let lost = native.rig.pool.capture_fence();
+            native.lease(2).await?;
+            lost.scope(polled).await?
+        } else {
+            native.rig.pool.revoke_fence();
+            polled.await?
+        };
+        assert_eq!(polled, (false, json!(0)), "replaced: {replaced}");
+
+        native.lease(2).await?;
+        let state = session_state(&native).await?;
+        assert_eq!(state, before, "replaced: {replaced}");
+        let again = poll(&native, &channel, &updates).await?;
+        assert_eq!(again, (true, json!(0)), "replaced: {replaced}");
+        let last = poll(&native, &channel, &[]).await?;
+        assert_eq!(last.1, json!(901), "replaced: {replaced}");
+        let found = traces(&native, &channel, 4999).await?;
+        assert_eq!(found, (vec![owned], 0, vec![]), "replaced: {replaced}");
         native.rig.activation.runtime().stop().await;
     }
     Ok(())
