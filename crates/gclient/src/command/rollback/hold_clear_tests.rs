@@ -83,6 +83,16 @@ impl Fixture {
     }
 
     fn clear(&self, checkout: &Path) -> OperatorOutput {
+        self.clear_with_admission(checkout, || {
+            gobby_core::activation::refusal_for_test("hold clear", self.root.path())
+        })
+    }
+
+    fn clear_with_admission(
+        &self,
+        checkout: &Path,
+        admission: impl FnOnce() -> Option<&'static str>,
+    ) -> OperatorOutput {
         run_with_hold_clear_admission(
             &[
                 "hold".to_owned(),
@@ -93,7 +103,7 @@ impl Fixture {
             &self.bin,
             Some(SESSION),
             SystemTime::now(),
-            || gobby_core::activation::refusal_for_test("hold clear", self.root.path()),
+            admission,
         )
     }
 }
@@ -169,6 +179,30 @@ fn only_a_bound_freeze_is_cleared() {
         .stdout
         .contains(&format!("Cleared the landing freeze bound to task {TASK}.")));
     assert_cleared_freeze(&fixture);
+}
+
+#[test]
+fn spawned_admission_preserves_both_records() {
+    let fixture = Fixture::new();
+    fixture.seed_hold();
+    fixture.write_freeze(Some(TASK));
+    let hold = fixture.bin.join("generations").join("state.json");
+    let freeze = fixture.freeze_path();
+    let hold_before = fs::read(&hold).expect("stored hold record");
+    let freeze_before = fs::read(&freeze).expect("stored freeze record");
+
+    let refused = fixture.clear_with_admission(&fixture.checkout, || {
+        gobby_core::activation::refusal("hold clear", true)
+    });
+
+    assert_eq!(refused.exit, 1, "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert!(refused.stderr.starts_with("Error: spawned_agent_refused:"));
+    assert_eq!(fs::read(&hold).expect("retained hold record"), hold_before);
+    assert_eq!(
+        fs::read(&freeze).expect("retained freeze record"),
+        freeze_before
+    );
 }
 
 #[test]

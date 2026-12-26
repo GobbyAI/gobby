@@ -139,3 +139,19 @@ fn python_utc_timestamp(now: OffsetDateTime) -> String {
     value.push_str("+00:00");
     value
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{OffsetDateTime, python_utc_timestamp};
+    use time::Duration;
+
+    #[test]
+    fn timestamp_omits_zero_micros_and_preserves_leading_zeros() {
+        let whole = OffsetDateTime::UNIX_EPOCH;
+        assert_eq!(python_utc_timestamp(whole), "1970-01-01T00:00:00+00:00");
+        assert_eq!(
+            python_utc_timestamp(whole + Duration::nanoseconds(1_234_567)),
+            "1970-01-01T00:00:00.001234+00:00"
+        );
+    }
+}
