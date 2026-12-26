@@ -3675,6 +3675,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-runtime",
+ "gobby-sessions",
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",
@@ -3683,6 +3684,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]

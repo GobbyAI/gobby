@@ -4,7 +4,7 @@ use chrono::{DateTime, SecondsFormat};
 use gobby_core::json::Json;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
-use gobby_core::tool_error_text::extract_error_snippet;
+use gobby_core::tool_error_text::extract_edited_error_snippet;
 use gobby_core::tool_outcomes::{classify_raw_tool_result, hook_event_tool_outcome};
 use gobby_sessions::counted_calls::{already_counted, remember_counted};
 use gobby_sessions::open_tool_errors::{OpenToolError, normalize_open_tool_error_records};
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     OpenToolErrorIdentity, ToolFailureObservation, gateway_identity, is_wrapper_echo,
-    observe_tool_failure,
+    observe_tool_failure, redact_tokens, token_argument,
 };
 use crate::event::HookEvent;
 
@@ -64,11 +64,11 @@ pub async fn track_executed_gateway_outcome(
     result: &Value,
     deadline: Instant,
 ) -> Result<(), SessionVariableError> {
+    let error = (classify_raw_tool_result(result).succeeded() == Some(false))
+        .then(|| gateway_error([caller.2, dispatched.2], result));
     let caller = gateway_identity(caller.0, caller.1, caller.2);
     let final_call = gateway_identity(dispatched.0, dispatched.1, dispatched.2);
     let prior = (caller != final_call).then_some(&caller);
-    let error = (classify_raw_tool_result(result).succeeded() == Some(false))
-        .then(|| extract_error_snippet(&Json::from(result)));
     let now = OffsetDateTime::now_utc();
     pool.transaction_until(deadline, None, async |txn| {
         mutate_in(txn, session, &[OPEN_ERRORS], false, |variables| {
@@ -80,6 +80,15 @@ pub async fn track_executed_gateway_outcome(
         .await
     })
     .await
+}
+
+/// The error text to store for a failed gateway call with the caller's and the dispatched
+/// `arguments`. A refusal may quote its `token` argument to the caller; the stored text never
+/// holds it, plain or escaped as JSON.
+fn gateway_error(arguments: [&Map<String, Value>; 2], result: &Value) -> String {
+    extract_edited_error_snippet(&Json::from(result), |text| {
+        redact_tokens(&text, arguments.map(token_argument))
+    })
 }
 
 /// Revalidate the admitted caller under the variable mutation lock and update its exact
@@ -210,6 +219,139 @@ mod tests {
             "tool_output": message,
             "is_failure": failure
         })
+    }
+
+    fn token(value: &str) -> Map<String, Value> {
+        Map::from_iter([("token".into(), json!(value))])
+    }
+
+    #[test]
+    fn a_failed_call_is_stored_without_its_tokens() {
+        let refused = |text: &str| json!({"success": false, "error": format!("refused: {text}")});
+        let odd_text = "a\"b\\c\nd";
+        let (none, sent) = (Map::new(), token("sent-value"));
+        let (longer, odd) = (token("sent-value-longer"), token(odd_text));
+        for (caller, dispatched, result, stored) in [
+            (&sent, &sent, refused("sent-value"), "refused: [REDACTED]"),
+            (&sent, &none, refused("sent-value"), "refused: [REDACTED]"),
+            (&none, &sent, refused("sent-value"), "refused: [REDACTED]"),
+            // One token holds the other: no part of the longer one stays.
+            (
+                &sent,
+                &longer,
+                refused("sent-value-longer, sent-value"),
+                "refused: [REDACTED], [REDACTED]",
+            ),
+            // Cleaning the text changes the line break, so the token goes before that.
+            (&odd, &odd, refused(odd_text), "refused: [REDACTED]"),
+            // A refusal as JSON text holds the token escaped.
+            (
+                &odd,
+                &odd,
+                json!({"isError": true, "content": [
+                    {"type": "text", "text": json!({"error": odd_text}).to_string()}
+                ]}),
+                r#"{"error":"[REDACTED]"}"#,
+            ),
+            // A result with no error text is stored whole, as JSON.
+            (
+                &sent,
+                &sent,
+                json!({"success": false, "tried": ["sent-value"]}),
+                r#"{"success":false,"tried":["[REDACTED]"]}"#,
+            ),
+        ] {
+            assert_eq!(
+                gateway_error([caller, dispatched], &result),
+                stored,
+                "{result}"
+            );
+        }
+    }
+
+    /// The text is chosen by the result's own keys, whatever the token is.
+    #[test]
+    fn a_token_never_changes_which_text_is_stored() {
+        let result = json!({"success": false, "error": "the reason", "content": "the rest"});
+        for (sent, stored) in [("error", "the reason"), ("reason", "the [REDACTED]")] {
+            let sent = token(sent);
+            assert_eq!(gateway_error([&sent, &sent], &result), stored, "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn overlapping_tokens_leave_no_part_of_either() {
+        let result = json!({"success": false, "error": "refused: sent-value-supplied"});
+        let (sent, supplied) = (token("sent-value"), token("value-supplied"));
+        for arguments in [[&sent, &supplied], [&supplied, &sent]] {
+            assert_eq!(gateway_error(arguments, &result), "refused: [REDACTED]");
+        }
+    }
+
+    #[test]
+    fn every_form_of_a_token_is_redacted_whole() {
+        let odd = "a\"é\\";
+        let once = Value::from(odd).to_string();
+        let twice = Value::from(once.as_str()).to_string();
+        for (text, token, kept) in [
+            ("x abcab y", "abcab", "x [REDACTED] y"),
+            // One value overlapping its own repeat.
+            ("x abcabcab y", "abcab", "x [REDACTED] y"),
+            (once.as_str(), odd, "\"[REDACTED]\""),
+            (twice.as_str(), odd, "\"\\\"[REDACTED]\\\"\""),
+            ("nothing to hide", "", "nothing to hide"),
+        ] {
+            assert_eq!(redact_tokens(text, [Some(token), None]), kept, "{text}");
+        }
+    }
+
+    /// The CLI reports a tool by its own name with the arguments as the input, or by its routed
+    /// name with the arguments inside the input. With no error text the whole event is stored.
+    #[test]
+    fn a_failed_tool_hook_is_stored_without_its_token() {
+        let refused = "refused: sent-value";
+        for (event, stored) in [
+            (
+                json!({"tool_name": "synthetic", "tool_input": {"token": "sent-value"},
+                    "tool_output": refused, "is_failure": true}),
+                "refused: [REDACTED]",
+            ),
+            (
+                json!({"mcp_server": "synthetic", "mcp_tool": "decide",
+                    "tool_input": {"arguments": {"token": "sent-value"}},
+                    "tool_output": refused, "is_failure": true}),
+                "refused: [REDACTED]",
+            ),
+            (
+                json!({"mcp_server": "synthetic", "mcp_tool": "decide",
+                    "tool_input": {"token": "sent-value"},
+                    "tool_output": {"error": refused}, "is_failure": true}),
+                "refused: [REDACTED]",
+            ),
+            (
+                json!({"tool_name": "synthetic", "tool_input": {"token": "sent-value"},
+                    "is_failure": true}),
+                r#"{"tool_input":{"token":"[REDACTED]"},"tool_name":"synthetic"}"#,
+            ),
+        ] {
+            let ToolFailureObservation::Failed { error, .. } = observe_tool_failure(&event) else {
+                panic!("not observed as failed: {event}");
+            };
+            assert_eq!(error.expose(), stored, "{event}");
+        }
+    }
+
+    #[test]
+    fn every_other_failure_text_is_stored_unchanged() {
+        let result = json!({"success": false, "error": "refused: sent-value"});
+        let named = |name: &str| Map::from_iter([(name.to_owned(), json!("sent-value"))]);
+        for arguments in [Map::new(), named("name"), token(""), token("other-value")] {
+            assert_eq!(
+                gateway_error([&arguments, &arguments], &result),
+                "refused: sent-value",
+                "{arguments:?}"
+            );
+        }
     }
 
     #[test]
