@@ -1,7 +1,7 @@
 //! `gdaemon status-read`.
 
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +27,11 @@ fn status_database() -> anyhow::Result<RunDatabase> {
 }
 
 fn status_read(home: &Path, url: &str) -> anyhow::Result<Output> {
+    prepare_status_home(home, url)?;
+    run_status_read(home, url)
+}
+
+fn prepare_status_home(home: &Path, url: &str) -> anyhow::Result<()> {
     let bootstrap = home.join("bootstrap.yaml");
     std::fs::write(
         &bootstrap,
@@ -38,7 +43,10 @@ fn status_read(home: &Path, url: &str) -> anyhow::Result<Output> {
 
         std::fs::set_permissions(&bootstrap, std::fs::Permissions::from_mode(0o600))?;
     }
+    Ok(())
+}
 
+fn run_status_read(home: &Path, url: &str) -> anyhow::Result<Output> {
     let output = Command::cargo_bin("gdaemon")?
         .arg("status-read")
         .current_dir(home)
@@ -176,6 +184,45 @@ fn no_credential_is_printed() -> anyhow::Result<()> {
     }
     let report = read_report(&output)?;
     assert_eq!(report["embedding_provider"]["provider"], "openai");
+    drop(client);
+    database.teardown()?;
+    Ok(())
+}
+
+#[test]
+fn configured_urls_do_not_reveal_credentials() -> anyhow::Result<()> {
+    let database = status_database()?;
+    let home = tempfile::tempdir()?;
+    let address = "127.0.0.1:0";
+    let qdrant = format!("http://qdrant-user:qdrant-password@{address}?token=qdrant-token");
+    let embedding = format!("http://embed-user:embed-password@{address}?token=embed-token");
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.execute(
+        "INSERT INTO config_store (key, value) VALUES \
+         ('databases.qdrant.url', $1), ('ai.embeddings.api_base', $2)",
+        &[&qdrant, &embedding],
+    )?;
+
+    let output = status_read(home.path(), database.url())?;
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = std::str::from_utf8(bytes)?;
+        for private in [
+            "qdrant-user",
+            "qdrant-password",
+            "qdrant-token",
+            "embed-user",
+            "embed-password",
+            "embed-token",
+        ] {
+            assert!(!text.contains(private), "URL credential was printed");
+        }
+    }
+    let report = read_report(&output)?;
+    assert_eq!(report["qdrant"]["url"], format!("http://{address}"));
+    assert_eq!(
+        report["embedding_provider"]["provider"],
+        "openai-compatible"
+    );
     drop(client);
     database.teardown()?;
     Ok(())
@@ -452,10 +499,34 @@ fn srt_corrupt_receipt_is_invalid() -> anyhow::Result<()> {
 fn the_read_changes_no_row() -> anyhow::Result<()> {
     let database = status_database()?;
     let home = tempfile::tempdir()?;
+    prepare_status_home(home.path(), database.url())?;
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-status-read-nowrite-fixture".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let secrets = SecretStore::new(pool, home.path().to_path_buf());
+    runtime.block_on(secrets.set_in(
+        "status_read_nowrite",
+        "fixture-read-only-secret",
+        "integration",
+        None,
+        None,
+    ))?;
+    drop(secrets);
+    drop(runtime);
     let mut client = connect_readwrite_without_grant(database.url())?;
-    client.execute(
-        "INSERT INTO config_store (key, value) VALUES ($1, $2)",
-        &[&"status_read.contract_fixture", &"preserve this row"],
+    client.batch_execute(
+        "INSERT INTO config_store (key, value, is_secret) VALUES \
+         ('status_read.contract_fixture', 'preserve this row', false), \
+         ('ai.embeddings.api_key', '$secret:status_read_nowrite', true), \
+         ('ai.embeddings.model', 'text-embedding-3-small', false)",
     )?;
     // Include xmin so even an update that sets a column to its existing value is visible.
     let snapshot_sql = client.query(
@@ -475,14 +546,32 @@ fn the_read_changes_no_row() -> anyhow::Result<()> {
             .collect()
     };
     let before = snapshot()?;
+    let files_before = home_paths(home.path())?;
 
-    let output = status_read(home.path(), database.url())?;
-    assert!(output.status.success(), "status-read exited unsuccessfully");
-    let payload: Value = serde_json::from_slice(&output.stdout)?;
+    let output = run_status_read(home.path(), database.url())?;
+    let payload = read_report(&output)?;
     assert!(payload["postgres"]["error"].is_null());
+    assert_eq!(payload["embedding_provider"]["provider"], "openai");
 
     assert!(snapshot()? == before, "status-read changed a row");
+    assert_eq!(home_paths(home.path())?, files_before);
     drop(client);
     database.teardown()?;
     Ok(())
+}
+
+fn home_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut paths = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    Ok(paths)
 }
