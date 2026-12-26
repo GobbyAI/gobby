@@ -321,6 +321,14 @@ async fn joined_context_wraps_plan_tool_hook_and_explicit_text_once() -> Result<
         .runtime
         .with_turn_storage(pool.clone(), None)
         .with_lifecycle(Arc::new(ContextLifecycle));
+    rig.runtime.register_conversation(
+        ID.into(),
+        LiveConversation {
+            project_id: PROJECT.into(),
+            session_id: SESSION.into(),
+            last_activity: chrono::Utc::now(),
+        },
+    );
     rig.runtime.state().tool_contexts.insert(
         ID.into(),
         (
