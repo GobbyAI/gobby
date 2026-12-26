@@ -413,6 +413,7 @@ fn spawn_agent_refuses_a_remote_interactive_prompt_without_a_composer_ledger() -
     fixture(FakeIo::default(), async |pool, registry, io| {
         let before = launch_rows(pool).await?;
         let mut args = spawn_arguments();
+        args["provider"] = json!("claude");
         args["machine"] = json!(NODE);
         args["execution_mode"] = json!("interactive");
         let answer = call(registry, PARENT, args).await?;
@@ -644,11 +645,12 @@ fn context(session: &str) -> ToolContext {
 }
 
 fn spawn_arguments() -> Value {
+    // These lifecycle fixtures have a launch runtime but no interactive provider hook.
     json!({
         "agent": "synthetic-open-recipient",
         "prompt": FIXTURE_PROMPT,
         "parent_session_id": PARENT,
-        "provider": "claude"
+        "provider": "codex"
     })
 }
 
@@ -657,7 +659,7 @@ async fn seed(pool: &Pool, path: &str) -> Result<()> {
     let definition = json!({
         "name": "synthetic-open-recipient",
         "surfaces": ["spawn"],
-        "provider": "claude",
+        "provider": "codex",
         "model": "synthetic-model",
         "reasoning_effort": "medium",
         "prompts": {"agent": "Synthetic caller."},
@@ -677,12 +679,12 @@ async fn seed(pool: &Pool, path: &str) -> Result<()> {
             VALUES ('{MACHINE}', 'spawn-hub', '{USER}'), ('{NODE}', 'spawn-node', '{USER}');
          INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'spawn-fixture');
          INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
-            VALUES ('{CALLER}', 'spawn-caller', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active'),
-                   ('{PARENT}', 'spawn-parent', '{MACHINE}', 'claude', '{PROJECT}', 2, 'active');
+            VALUES ('{CALLER}', 'spawn-caller', '{MACHINE}', 'codex', '{PROJECT}', 1, 'active'),
+                   ('{PARENT}', 'spawn-parent', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
          INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
                                 provider, prompt, agent_name, status)
             VALUES ('97000000-0000-4000-8000-000000000001', '{MACHINE}', '{PARENT}', '{CALLER}',
-                    'claude', 'Synthetic caller.', 'synthetic-open-recipient', 'running');
+                    'codex', 'Synthetic caller.', 'synthetic-open-recipient', 'running');
          UPDATE sessions SET agent_run_id = '97000000-0000-4000-8000-000000000001',
                              agent_depth = 1, parent_session_id = '{PARENT}' WHERE id = '{CALLER}';
          INSERT INTO session_variables (session_id, variables)

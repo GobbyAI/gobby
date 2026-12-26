@@ -49,6 +49,17 @@ impl SlotRoute {
 }
 
 impl TerminalRoute for SlotRoute {
+    fn capture_launch_route(
+        &self,
+    ) -> Option<(
+        Arc<gobby_terminals::write::Coordinator>,
+        gobby_terminals::write_api::Fence,
+    )> {
+        let slot = self.slot.read().unwrap_or_else(PoisonError::into_inner);
+        let route = slot.as_ref()?;
+        Some((Arc::clone(route.coordinator()), route.capture_fence()?))
+    }
+
     fn resolve(&self) -> Option<ResolvedRoute> {
         let route = self
             .slot
@@ -99,15 +110,29 @@ pub fn focus_observer(
 /// Reads the composer from the ledger snapshot. The daemon never saves it.
 pub struct LedgerProbe(pub Arc<Mutex<ComposerLedger>>);
 
-#[cfg(test)]
 impl LedgerProbe {
     pub(crate) async fn launch_prompt_ready(
         &self,
-        _launch: &crate::hub_launch::composition::LaunchIdentity,
-        _authenticated_start: Option<&crate::hub_launch::composition::LaunchIdentity>,
-        _terminal: &Terminal,
+        launch: &crate::hub_launch::composition::LaunchIdentity,
+        authenticated_start: Option<&crate::hub_launch::composition::LaunchIdentity>,
+        terminal: &Terminal,
     ) -> bool {
-        false
+        use gobby_terminals::repository::{Backend, Ownership, State};
+
+        authenticated_start == Some(launch)
+            && launch.terminal_id == Some(terminal.id)
+            && terminal.session_id == Some(launch.child_session_id)
+            && terminal.machine_id == launch.machine_id
+            && terminal.project_id == launch.project_id
+            && terminal.backend == Backend::Native
+            && terminal.ownership == Ownership::Gobby
+            && terminal.state == State::Live
+            && self
+                .0
+                .lock()
+                .await
+                .read_for_delivery(&terminal.id.to_string())
+                == ComposerRead::Empty
     }
 }
 

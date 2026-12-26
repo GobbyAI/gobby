@@ -132,6 +132,7 @@ struct Pane {
     turn_held: Notify,
     paste_held: Notify,
     paste_resumed: Notify,
+    launch_entered: Notify,
     turn_resumed: Notify,
     uncertain_paste: AtomicBool,
     viewers: Mutex<HashMap<Uuid, (Attachment, Requester)>>,
@@ -295,10 +296,15 @@ impl Runtime for Pane {
             let id = terminal.id.to_string();
             match step.kind {
                 Kind::Text | Kind::Paste => {
-                    self.ledger
-                        .lock()
-                        .await
-                        .observe_write(&id, Origin::Daemon, step, true, 0.0);
+                    if step.kind == Kind::Text {
+                        self.ledger.lock().await.observe_write(
+                            &id,
+                            Origin::Daemon,
+                            step,
+                            true,
+                            0.0,
+                        );
+                    }
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
                     self.take_and_fire(&self.after_paste).await;
                     if self.uncertain_paste.load(Ordering::SeqCst) {
@@ -313,8 +319,14 @@ impl Runtime for Pane {
                     let mut ledger = self.ledger.lock().await;
                     ledger.observe_write(&id, Origin::Daemon, step, true, 0.0);
                     ledger.record_submit(&id, true);
+                    self.launch_entered.notify_one();
                 }
-                other => panic!("unexpected wake write {other:?}"),
+                Kind::Input => {
+                    self.ledger
+                        .lock()
+                        .await
+                        .observe_write(&id, Origin::Operator, step, true, 0.0);
+                }
             }
             Ok(Delivery::Delivered)
         })
@@ -416,6 +428,7 @@ impl Rig {
                 turn_held: Notify::new(),
                 paste_held: Notify::new(),
                 paste_resumed: Notify::new(),
+                launch_entered: Notify::new(),
                 turn_resumed: Notify::new(),
                 uncertain_paste: AtomicBool::new(false),
                 viewers: Mutex::default(),

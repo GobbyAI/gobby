@@ -10,10 +10,12 @@ use std::time::Instant;
 
 use chrono::Utc;
 use gobby_agents::runs::completion::CompletionDelivery;
+use gobby_core::admission::PeerClaimant;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
+use gobby_ingress::sessions::cli_claim::{StartupPin, same_process};
 use gobby_projects::user_document::read_user_profile;
 use gobby_sessions::hook_rows::{
     HookMutationScope, HookRegistration, HookRows, RegistrationParent,
@@ -180,6 +182,36 @@ impl DoorHandlers<'_> {
         self.bound.or_else(|| self.picked.get())
     }
 
+    fn admitted_launch_run(&self, row: &SessionRow, event: &HookEvent) -> Option<Uuid> {
+        let caller = self.delivery.caller();
+        let run = caller.launch_run.as_ref()?;
+        let PeerClaimant::Cli { cli_pid, start, .. } = caller.peer.as_ref()?.claimant()? else {
+            return None;
+        };
+        let context = row.terminal_context.as_ref()?.as_object()?;
+        let owner_pid = match context.get("parent_pid")? {
+            Value::Number(pid) => u32::try_from(pid.as_u64()?).ok()?,
+            Value::String(pid) => pid.trim().parse().ok()?,
+            _ => return None,
+        };
+        let peer = StartupPin {
+            cli_pid: *cli_pid,
+            cli_create_time: start.legacy_seconds(),
+        };
+        (self.local
+            && same_process(peer, owner_pid, context.get("parent_create_time"))
+            && row.agent_run_id == Some(run.run)
+            && row.id == run.session
+            && row.machine_id == run.machine
+            && row.machine_id == self.lanes.handles.hub
+            && row.project_id == run.project
+            && row.project_id == self.project
+            && row.source == run.source
+            && row.source == event.source.as_str()
+            && row.external_id == event.session_id)
+            .then_some(run.run)
+    }
+
     fn stop(&self) -> Result<NativeStop, HandlerError> {
         self.lanes
             .native_stop(self.row(), self.shutting_down)
@@ -233,7 +265,22 @@ impl DoorHandlers<'_> {
             _ => {}
         }
         let Some(replay) = self.delivery.turn_replay() else {
-            return agent::before_agent(event, &ports).await;
+            let response = agent::before_agent(event, &ports).await?;
+            let caller = self.delivery.caller();
+            if self.local
+                && caller.peer.is_some()
+                && let (Some(host), Some(row)) = (&self.lanes.launch_attention, self.bound)
+                && row.machine_id == self.lanes.handles.hub
+                && row.project_id == self.project
+                && row.source == event.source.as_str()
+                && row.external_id == event.session_id
+            {
+                let run = self.admitted_launch_run(row, event);
+                if caller.claim.is_some() || run.is_some() {
+                    host.observe_launch_submit(row.id, row.project_id, event, run);
+                }
+            }
+            return Ok(response);
         };
         if let Some(response) = agent::before_agent_replay(event, &ports, replay).await? {
             return Ok(response);
@@ -280,6 +327,7 @@ impl DoorHandlers<'_> {
         let cwd = event.cwd.as_deref().map(PathBuf::from);
 
         let caller = self.delivery.caller();
+        let authenticated_local = self.local && caller.peer.is_some() && caller.claim.is_some();
         let local_caller = match (self.local, caller.peer.as_ref()) {
             (true, Some(peer)) => Some(LocalStartCaller {
                 peer,
@@ -370,9 +418,24 @@ impl DoorHandlers<'_> {
             workspace: parts.workspace(),
             processor,
         };
-        start
+        let result = start
             .handle_with_binding(event, inputs, self.delivery.mutation_scope)
-            .await
+            .await?;
+        if let Some(host) = &lanes.launch_attention
+            && let Some(session) = result.metadata.get("session_id").and_then(Value::as_str)
+            && let Ok(session) = session.parse()
+            && let Some(project) = result.metadata.get("project_id").and_then(Value::as_str)
+            && let Ok(project) = project.parse()
+        {
+            let run = self
+                .bound
+                .filter(|row| row.id == session && row.project_id == project)
+                .and_then(|row| self.admitted_launch_run(row, event));
+            if authenticated_local || run.is_some() {
+                host.observe_launch_start(session, project, event, run);
+            }
+        }
+        Ok(result)
     }
 
     /// The repository a local worktree hook acts in: the project's registered checkout the hook

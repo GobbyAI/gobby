@@ -137,7 +137,8 @@ impl HookExecution {
                     DoorLanes {
                         lanes: Arc::new(
                             Lanes::build(LaneHandles::clone(&handles), None)
-                                .announcing_labels(self.context.extension()),
+                                .announcing_labels(self.context.extension())
+                                .with_launch_attention(self.context.extension()),
                         ),
                         manager: HookManager::default(),
                     }
@@ -241,6 +242,7 @@ impl HookExecution {
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
         let mut seat = None;
+        let mut launch_run = None;
         let Attribution {
             session: platform_session_id,
             proven: proven_session_id,
@@ -253,6 +255,25 @@ impl HookExecution {
             let agent = verified_agent.as_ref();
             let header = platform_session_id.as_deref();
             let moved = run_session::admit(&pool, &rows, &caller, agent, header, &envelope).await?;
+            if scope == EpochScope::Local
+                && !replayed
+                && peer.is_some()
+                && moved.is_none()
+                && crate::hook_inbox_drain::provider_session_id(Some(&envelope.input_data))
+                    .is_some()
+            {
+                // Run admission has checked the named provider conversation against the
+                // verified capability. A header without that capability contributes nothing.
+                launch_run = agent.and_then(|claims| {
+                    Some(replay_evidence::AdmittedLaunchRun {
+                        run: claims.agent_run_id.as_ref()?.parse().ok()?,
+                        session: claims.session_id.parse().ok()?,
+                        machine: claims.machine_id.parse().ok()?,
+                        project: claims.project_id.parse().ok()?,
+                        source: envelope.source.clone(),
+                    })
+                });
+            }
             // Only Claude's compact start is held, under its conversation.
             if let Some(moved) = moved
                 && kind == AdapterKind::ClaudeCode
@@ -358,6 +379,8 @@ impl HookExecution {
             )
             .await;
         let (transcript, transcript_permit) = transcript.unzip();
+        let mut delivery_caller = replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat);
+        delivery_caller.launch_run = launch_run;
         let adapter = Arc::new(Translator {
             kind,
             saved_result,
@@ -371,7 +394,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
-            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat),
+            caller: delivery_caller,
             telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {

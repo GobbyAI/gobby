@@ -16,6 +16,7 @@ mod settle;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,11 +32,14 @@ use gobby_terminals::workspace_placement::{PlacementAttempt, is_settled, reserva
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
 use crate::node_commands::{SpawnMode, SpawnPayload};
+use crate::wake_host::{
+    LaunchPromptDelivery, LaunchProof, LaunchRegistration, NativeAttentionHost, PROMPT_WINDOW,
+};
 
 use self::admission::{Attempt, Reservation};
 use self::request::{SpawnArgs, refusal, routed_refusal};
@@ -63,6 +67,7 @@ pub trait SpawnIo: Send + Sync {
                 argv: Vec::new(),
                 env: BTreeMap::new(),
                 cwd: cwd.to_owned(),
+                prompt_path: None,
             })
         })
     }
@@ -84,8 +89,55 @@ pub struct LaunchPlan {
     argv: Vec<String>,
     env: BTreeMap<String, String>,
     cwd: String,
+    prompt_path: Option<PathBuf>,
 }
 pub(crate) type SpawnSlot = tokio::sync::watch::Receiver<Option<Arc<SpawnHost>>>;
+
+fn launch_uses_composer(selection: &preflight::Selection, args: &SpawnArgs) -> bool {
+    match selection.provider.as_str() {
+        "claude" => !args.prompt.is_empty() || selection.execution_mode(args) == "interactive",
+        "droid" => args.droid_mode == "interactive",
+        "grok" | "agy" => selection.execution_mode(args) == "interactive",
+        _ => false,
+    }
+}
+
+fn launch_prompt_source(payload: &SpawnPayload) -> Option<gobby_workflows::event::SessionSource> {
+    let composer = match payload.provider.as_str() {
+        "claude" => true,
+        "droid" => payload.droid_mode == crate::node_commands::DroidMode::Interactive,
+        "grok" | "agy" => payload.execution_mode.as_deref() == Some("interactive"),
+        _ => false,
+    };
+    if composer && !payload.prompt.is_empty() {
+        gobby_workflows::event::SessionSource::from_wire(&payload.provider)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn prompt_test_attempt(identity: crate::hub_launch::composition::LaunchIdentity) -> Attempt {
+    Attempt {
+        actor: identity.parent_session_id,
+        identity,
+        claimed_task: None,
+        seat: admission::Seat::Fresh,
+        placement: None,
+    }
+}
+
+const LAUNCH_PROMPT_DRAFT: &str = "agent_running_without_launch_prompt_operator_draft";
+const LAUNCH_PROMPT_NOT_READY: &str = "launch_prompt_not_ready";
+const LAUNCH_PROMPT_UNCONFIRMED: &str = "launch_prompt_submission_unconfirmed";
+const LAUNCH_PROMPT_RECOVERED: &str = "launch_prompt_recovered_before_paste";
+
+fn remote_composer_refusal() -> Value {
+    routed_refusal(
+        "remote_composer_ledger_unavailable",
+        "Remote interactive launch requires a local composer ledger",
+    )
+}
 
 /// A health probe distinguishes authoritative death from a missing answer.
 pub enum TerminalHealth {
@@ -108,6 +160,7 @@ pub struct SpawnHost {
     retirement_lock: tokio::sync::Mutex<()>,
     completion: Option<Arc<dyn CompletionDelivery>>,
     occupancy: Option<Arc<SpawnOccupancy>>,
+    launch_attention: Option<Arc<NativeAttentionHost>>,
 }
 
 #[derive(Debug)]
@@ -151,7 +204,13 @@ impl SpawnHost {
             retirement_lock: tokio::sync::Mutex::new(()),
             completion: None,
             occupancy: None,
+            launch_attention: None,
         })
+    }
+
+    pub(crate) fn with_launch_attention(mut self, host: Option<Arc<NativeAttentionHost>>) -> Self {
+        self.launch_attention = host;
+        self
     }
 
     pub(crate) fn with_completion(
@@ -213,6 +272,9 @@ impl SpawnHost {
             Ok(selection) => selection,
             Err(refusal) => return Ok(refusal),
         };
+        if selection.machine != self.machine && launch_uses_composer(&selection, &args) {
+            return Ok(remote_composer_refusal());
+        }
         if selection.machine != self.machine && !self.io.node_connected(selection.machine) {
             return Ok(routed_refusal("node_offline", "Launch node is offline"));
         }
@@ -293,6 +355,9 @@ impl SpawnHost {
                     Ok(current) => current,
                     Err(error) => return Ok::<_, anyhow::Error>(Err(error)),
                 };
+                if current.machine != self.machine && launch_uses_composer(&current, &args) {
+                    return Ok(Err(remote_composer_refusal()));
+                }
                 if current.authority.actor.id != selection.authority.actor.id
                     || current.authority.actor.owner != selection.authority.actor.owner
                     || current.authority.actor.run != selection.authority.actor.run
@@ -405,6 +470,7 @@ impl SpawnHost {
         }
         let run = id.run_id;
         let terminal = id.terminal_id;
+        let wait_for_prompt = !remote && launch_prompt_source(&payload).is_some();
         let (response, receipt) = tokio::sync::oneshot::channel();
         {
             let mut work = self
@@ -424,9 +490,18 @@ impl SpawnHost {
                 }
             }));
         }
-        if remote {
+        if remote || wait_for_prompt {
             match receipt.await {
                 Ok(RemoteAnswer::Accepted) => {}
+                Ok(RemoteAnswer::PromptFailed(reason)) => {
+                    return Ok(json!({
+                        "success": false,
+                        "error_code": reason,
+                        "error": reason,
+                        "run_id": run,
+                        "terminal_id": terminal,
+                    }));
+                }
                 Ok(RemoteAnswer::Refused) => {
                     return Ok(routed_refusal(
                         "spawn_not_dispatched",
@@ -507,7 +582,26 @@ impl SpawnHost {
         response: tokio::sync::oneshot::Sender<RemoteAnswer>,
     ) {
         let clean_isolation = args.cleanup_isolation_on_failure;
-        match dispatch::run(self, &attempt, payload).await {
+        let mut launch = if let Some(source) = launch_prompt_source(&payload) {
+            let registered = self.launch_attention.as_ref().and_then(|host| {
+                host.register_launch_prompt(
+                    &attempt.identity,
+                    source,
+                    payload.resume_session_id.is_some(),
+                    self.fence.clone(),
+                )
+            });
+            let Some(registered) = registered else {
+                self.fail(&attempt, LAUNCH_PROMPT_NOT_READY, clean_isolation)
+                    .await;
+                let _ = response.send(RemoteAnswer::PromptFailed(LAUNCH_PROMPT_NOT_READY));
+                return;
+            };
+            Some(registered)
+        } else {
+            None
+        };
+        match dispatch::run(self, &attempt, payload, launch.as_mut()).await {
             LaunchOutcome::HubReply(reply) if reply.success => {
                 let id = &attempt.identity;
                 let receipt_terminal = reply.terminal_id.as_deref().and_then(|id| id.parse().ok());
@@ -525,11 +619,80 @@ impl SpawnHost {
                 let started = self
                     .pool
                     .transaction(None, async |tx| {
-                        settle::started(tx, &attempt, args.claim, reply.pid, None).await
+                        settle::started(tx, &attempt, args.claim, reply.pid, None, launch.is_some())
+                            .await
                     })
                     .await;
                 if started.is_ok_and(|started| started) {
                     self.release_settled_placement(&attempt).await;
+                    if let Some(mut prompt) = launch {
+                        let deadline = Instant::now() + PROMPT_WINDOW;
+                        match prompt.deliver(deadline).await {
+                            LaunchPromptDelivery::Confirmed(proof) => {
+                                if !timeout_at(
+                                    deadline,
+                                    self.commit_prompt(
+                                        &prompt,
+                                        &attempt,
+                                        args.claim,
+                                        &proof.terminal,
+                                        Some(&proof),
+                                    ),
+                                )
+                                .await
+                                .unwrap_or(false)
+                                {
+                                    drop(prompt);
+                                    self.end_unsubmitted_launch(
+                                        &attempt,
+                                        Some(proof.terminal),
+                                        LAUNCH_PROMPT_UNCONFIRMED,
+                                        clean_isolation,
+                                    )
+                                    .await;
+                                    let _ = response.send(RemoteAnswer::PromptFailed(
+                                        LAUNCH_PROMPT_UNCONFIRMED,
+                                    ));
+                                    return;
+                                }
+                            }
+                            LaunchPromptDelivery::OperatorDraft(bound) => {
+                                prompt.retire_artifact();
+                                let _ =
+                                    response.send(RemoteAnswer::PromptFailed(LAUNCH_PROMPT_DRAFT));
+                                self.settle_launch_draft(&prompt, &attempt, args.claim, &bound)
+                                    .await;
+                                return;
+                            }
+                            LaunchPromptDelivery::NotReady => {
+                                drop(prompt);
+                                self.end_unsubmitted_launch(
+                                    &attempt,
+                                    None,
+                                    LAUNCH_PROMPT_NOT_READY,
+                                    clean_isolation,
+                                )
+                                .await;
+                                let _ = response
+                                    .send(RemoteAnswer::PromptFailed(LAUNCH_PROMPT_NOT_READY));
+                                return;
+                            }
+                            LaunchPromptDelivery::Unconfirmed(terminal) => {
+                                drop(prompt);
+                                self.end_unsubmitted_launch(
+                                    &attempt,
+                                    Some(terminal),
+                                    LAUNCH_PROMPT_UNCONFIRMED,
+                                    clean_isolation,
+                                )
+                                .await;
+                                let _ = response
+                                    .send(RemoteAnswer::PromptFailed(LAUNCH_PROMPT_UNCONFIRMED));
+                                return;
+                            }
+                        }
+                        let _ = response.send(RemoteAnswer::Accepted);
+                    }
                     self.health_check(&attempt, &args.prompt, clean_isolation)
                         .await;
                 } else {
@@ -562,6 +725,129 @@ impl SpawnHost {
                 let _ = response.send(RemoteAnswer::Refused);
             }
         }
+    }
+
+    async fn commit_prompt(
+        &self,
+        prompt: &LaunchRegistration<'_>,
+        attempt: &Attempt,
+        claim: bool,
+        bound: &TerminalIncarnation,
+        proof: Option<&LaunchProof>,
+    ) -> bool {
+        use gobby_core::postgres_pool::TransactionError;
+
+        while prompt.holds_authority() {
+            let result = self
+                .pool
+                .fenced_transaction_until(
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                    async |tx| {
+                        let finished =
+                            settle::finish_prompt(tx, attempt, claim, bound, proof).await?;
+                        anyhow::ensure!(prompt.holds_authority(), "launch prompt lost authority");
+                        Ok::<_, anyhow::Error>(finished)
+                    },
+                )
+                .await;
+            match result {
+                Ok(finished) => return finished,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<TransactionError>(),
+                        Some(TransactionError::Stale(_) | TransactionError::Unfenced)
+                    ) =>
+                {
+                    return false;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        false
+    }
+
+    async fn settle_launch_draft(
+        &self,
+        prompt: &LaunchRegistration<'_>,
+        attempt: &Attempt,
+        claim: bool,
+        bound: &TerminalIncarnation,
+    ) {
+        if self
+            .commit_prompt(prompt, attempt, claim, bound, None)
+            .await
+        {
+            self.complete_launch_attention(attempt).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_settle_launch_draft(
+        &self,
+        prompt: &LaunchRegistration<'_>,
+        identity: crate::hub_launch::composition::LaunchIdentity,
+        bound: &TerminalIncarnation,
+    ) {
+        self.settle_launch_draft(prompt, &prompt_test_attempt(identity), false, bound)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_recover_launches(&self) {
+        self.recover_unsettled(false).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_end_unsubmitted_launch(
+        &self,
+        identity: crate::hub_launch::composition::LaunchIdentity,
+        bound: TerminalIncarnation,
+    ) {
+        let attempt = prompt_test_attempt(identity);
+        self.end_unsubmitted_launch(&attempt, Some(bound), LAUNCH_PROMPT_UNCONFIRMED, false)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_finish_prompt(
+        tx: &gobby_core::postgres_pool::Transaction<'_>,
+        identity: crate::hub_launch::composition::LaunchIdentity,
+        bound: &TerminalIncarnation,
+        proof: Option<&LaunchProof>,
+    ) -> anyhow::Result<bool> {
+        settle::finish_prompt(tx, &prompt_test_attempt(identity), false, bound, proof).await
+    }
+
+    async fn end_unsubmitted_launch(
+        &self,
+        attempt: &Attempt,
+        bound: Option<TerminalIncarnation>,
+        reason: &'static str,
+        clean_isolation: bool,
+    ) {
+        let id = &attempt.identity;
+        let Some(terminal) = id.terminal_id else {
+            return;
+        };
+        let bound = match bound {
+            Some(bound) => Some(bound),
+            None => self
+                .pool
+                .read_snapshot(async |tx| gobby_terminals::repository::get(tx, terminal).await)
+                .await
+                .ok()
+                .flatten()
+                .filter(|row| {
+                    row.agent_run_id == Some(id.run_id)
+                        && row.project_id == id.project_id
+                        && row.machine_id == id.machine_id
+                })
+                .map(|row| TerminalIncarnation::from(&row)),
+        };
+        tracing::warn!(run_id = %id.run_id, reason, "Native launch prompt was not submitted");
+        self.retire_prompt_launch(attempt, bound, reason, clean_isolation, false)
+            .await;
     }
 
     async fn health_check(&self, attempt: &Attempt, prompt: &str, clean_isolation: bool) {
@@ -646,4 +932,5 @@ enum RemoteAnswer {
     Accepted,
     Refused,
     InDoubt,
+    PromptFailed(&'static str),
 }

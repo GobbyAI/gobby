@@ -418,6 +418,10 @@ impl FakeGterm {
             .clear();
     }
 
+    pub fn set_inventory(&self, inventory: Vec<Value>) {
+        self.script.lock().expect("fixture script").inventory = inventory;
+    }
+
     pub fn refuse_writes(&self) {
         self.script.lock().expect("fixture script").refuse_write = true;
     }

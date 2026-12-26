@@ -53,7 +53,12 @@ pub struct NativeAttentionHost {
     /// The sessions whose wake a focused pane withheld, by terminal.
     /// Each withheld session keeps the identity of the pane it was withheld from.
     focus_holds: Mutex<HashMap<Uuid, HashMap<Uuid, PaneIdentity>>>,
+    launch_receipts: terminal::launch::LaunchReceipts,
 }
+
+pub(crate) use terminal::launch::{
+    Delivery as LaunchPromptDelivery, LaunchProof, LaunchRegistration, PROMPT_WINDOW,
+};
 
 impl NativeAttentionHost {
     /// `sink` carries the status effects of a reconcile that idles a session.
@@ -70,6 +75,7 @@ impl NativeAttentionHost {
             restart: RestartPolicy::default(),
             sink,
             focus_holds: Mutex::default(),
+            launch_receipts: terminal::launch::LaunchReceipts::default(),
         }
     }
 

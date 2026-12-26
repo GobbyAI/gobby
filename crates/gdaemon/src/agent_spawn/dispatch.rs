@@ -203,6 +203,7 @@ pub(super) async fn run(
     host: &SpawnHost,
     attempt: &Attempt,
     payload: SpawnPayload,
+    prompt: Option<&mut crate::wake_host::LaunchRegistration<'_>>,
 ) -> LaunchOutcome {
     let deadline = Instant::now() + PREPARE_TIMEOUT;
     let plan;
@@ -228,6 +229,12 @@ pub(super) async fn run(
                 return LaunchOutcome::NotDispatched;
             }
         };
+        if let Some(prompt) = prompt {
+            let Some(path) = plan.prompt_path.clone() else {
+                return LaunchOutcome::NotDispatched;
+            };
+            prompt.attach_prompt(path);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         LaunchRoute::Hub(HubLaunchRequest {
             argv: &plan.argv,

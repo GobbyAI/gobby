@@ -178,7 +178,11 @@ impl Binding {
                 .as_deref()
                 .cloned();
             let occupancy = context.extension::<SpawnOccupancy>();
-            let host = Arc::new(host.with_completion(completion).with_occupancy(occupancy));
+            let host = Arc::new(
+                host.with_completion(completion)
+                    .with_occupancy(occupancy)
+                    .with_launch_attention(context.extension()),
+            );
             host.start_retirement_sweep();
             self.slot.send_replace(Some(host));
         } else {
@@ -351,12 +355,20 @@ impl SpawnIo for HostIo {
                 "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".to_owned(),
                 runtime.grant_path.to_str()?.to_owned(),
             );
+            let prompt_path = super::launch_prompt_source(&payload)
+                .and_then(|_| runtime.grant_path.parent())
+                .map(|root| root.join("assets/prompt.md"));
             tokio::task::spawn_blocking(move || {
                 let (argv, mut env) =
                     prepare(&home, &context, &payload.run_id, &payload, &cwd).ok()?;
                 env.extend(runtime.env);
                 let cwd = cwd.into_os_string().into_string().ok()?;
-                Some(LaunchPlan { argv, env, cwd })
+                Some(LaunchPlan {
+                    argv,
+                    env,
+                    cwd,
+                    prompt_path,
+                })
             })
             .await
             .ok()

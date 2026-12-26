@@ -9,10 +9,14 @@ use gobby_tasks::write::run_claim_release::{
 };
 use gobby_terminals::repository;
 use gobby_terminals::workspace_placement::{bind_owned, rollback_owned};
+use gobby_terminals::write::verified_submit::{
+    LaunchPromptMarker, launch_prompt_marker, reserve_launch_prompt_in,
+};
 use serde_json::json;
 use uuid::Uuid;
 
 use super::admission::{Attempt, Seat};
+use crate::wake_host::LaunchProof;
 
 /// Commit the launch receipt, state and claim together. Only the admission's
 /// owner can transfer a claim, and a task changed since admission is left alone.
@@ -22,15 +26,13 @@ pub(super) async fn started(
     claim: bool,
     pid: Option<i64>,
     recovered_terminal: Option<&TerminalIncarnation>,
+    prompt_pending: bool,
 ) -> anyhow::Result<bool> {
     let id = &attempt.identity;
     let child = id.child_session_id;
     let parent = id.parent_session_id;
     let run = id.run_id;
-    let receipt = Uuid::new_v5(
-        &Uuid::NAMESPACE_URL,
-        format!("gobby:agent-started:{parent}:{run}").as_bytes(),
-    );
+    let receipt = start_receipt(parent, run);
     if let Some(task) = attempt.claimed_task {
         // Ordinary task claims lock this row before taking session-variable locks.
         tx.query_opt("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", &[&task])
@@ -66,7 +68,8 @@ pub(super) async fn started(
          resume_metadata_json = resume_metadata_json
              - 'native_spawn_phase' - 'native_spawn_claim_requested' - 'native_spawn_last_probe'
          WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
-         AND status IN ('pending', 'running')",
+         AND status IN ('pending', 'running')
+         AND COALESCE(resume_metadata_json ->> 'native_spawn_phase', '') <> 'prompt'",
             &[&run, &child, &id.machine_id, &pid],
         )
         .await?
@@ -95,18 +98,159 @@ pub(super) async fn started(
         transfer_claim(tx, attempt, task).await?;
     }
     clear_dispatch_mutex_by_run_in(tx, run).await?;
-    let content = format!(
-        "Agent started: run {run}, session {child}. This receipt survives an interrupted spawn response. Use stop_agent(run_id=\"{run}\") if this run is no longer wanted."
+    if prompt_pending {
+        let terminal_id = id
+            .terminal_id
+            .ok_or_else(|| anyhow::anyhow!("launch terminal missing"))?;
+        let row = repository::get_for_update(tx, terminal_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("launch terminal missing"))?;
+        anyhow::ensure!(
+            row.agent_run_id == Some(run)
+                && row.session_id == Some(child)
+                && row.machine_id == id.machine_id
+                && row.project_id == id.project_id,
+            "launch terminal changed owner"
+        );
+        reserve_launch_prompt_in(tx, &row, &format!("launch:{}", id.attempt_id)).await?;
+        let phase = json!({"native_spawn_phase": "prompt",
+            "native_spawn_prompt_terminal_generation": row.attempt_generation});
+        tx.execute(
+            "UPDATE agent_runs SET resume_metadata_json =
+            COALESCE(resume_metadata_json, '{}'::jsonb) || $2 WHERE id = $1",
+            &[&run, &phase],
+        )
+        .await?;
+    } else {
+        report_started(tx, attempt, claim, None).await?;
+    }
+    Ok(true)
+}
+
+fn start_receipt(parent: Uuid, run: Uuid) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("gobby:agent-started:{parent}:{run}").as_bytes(),
+    )
+}
+
+pub(super) async fn finish_prompt(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    claim: bool,
+    bound: &TerminalIncarnation,
+    proof: Option<&LaunchProof>,
+) -> anyhow::Result<bool> {
+    let id = &attempt.identity;
+    let reason = proof.is_none().then_some(super::LAUNCH_PROMPT_DRAFT);
+    let updated = tx
+        .execute(
+            "UPDATE agent_runs SET error = COALESCE($5, error), updated_at = now(),
+           resume_metadata_json = CASE WHEN $5::text IS NULL THEN resume_metadata_json
+             - 'native_spawn_phase' - 'native_spawn_prompt_terminal_generation'
+             ELSE resume_metadata_json || '{\"native_spawn_phase\":\"prompt_attention\"}'::jsonb END
+         WHERE id = $1 AND child_session_id = $2 AND machine_id = $3 AND terminal_id = $4
+           AND status = 'running' AND resume_metadata_json ->> 'native_spawn_phase' = 'prompt'
+           AND resume_metadata_json -> 'native_spawn_prompt_terminal_generation' = to_jsonb($6::int)",
+            &[
+                &id.run_id,
+                &id.child_session_id,
+                &id.machine_id,
+                &id.terminal_id,
+                &reason,
+                &bound.attempt_generation,
+            ],
+        )
+        .await?;
+    if updated == 0 {
+        let receipt = start_receipt(id.parent_session_id, id.run_id);
+        return Ok(tx.query_opt(
+            "SELECT id FROM inter_session_messages WHERE id = $1 AND from_session = $2
+               AND to_session = $3 AND metadata_json ->> 'error_code' IS NOT DISTINCT FROM $4::text",
+            &[&receipt, &id.child_session_id, &id.parent_session_id, &reason],
+        ).await?.is_some());
+    }
+    anyhow::ensure!(
+        id.terminal_id == Some(bound.terminal_id),
+        "launch terminal changed owner"
     );
-    let metadata = json!({"run_id": run, "child_session_id": child, "claim": claim});
+    if let Some(proof) = proof {
+        anyhow::ensure!(
+            proof.confirm_in(tx).await?,
+            "authenticated launch prompt receipt no longer matches"
+        );
+    } else {
+        anyhow::ensure!(
+            lock_recovered_terminal(tx, attempt, bound, Some(repository::State::Live)).await?,
+            "draft terminal changed owner"
+        );
+        let row = repository::get_for_update(tx, bound.terminal_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("draft terminal disappeared"))?;
+        anyhow::ensure!(
+            launch_prompt_marker(&row, &format!("launch:{}", id.attempt_id))
+                == Some(LaunchPromptMarker::Reserved),
+            "draft launch reservation no longer matches"
+        );
+    }
+    report_started(tx, attempt, claim, reason).await?;
+    Ok(true)
+}
+
+async fn report_started(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    claim: bool,
+    reason: Option<&str>,
+) -> anyhow::Result<()> {
+    let id = &attempt.identity;
+    report_start(
+        tx,
+        id.run_id,
+        id.child_session_id,
+        id.parent_session_id,
+        claim,
+        reason,
+    )
+    .await
+}
+
+pub(super) async fn report_start(
+    tx: &Transaction<'_>,
+    run: Uuid,
+    child: Uuid,
+    parent: Uuid,
+    claim: bool,
+    reason: Option<&str>,
+) -> anyhow::Result<()> {
+    let receipt = start_receipt(parent, run);
+    let mut metadata = json!({"run_id": run, "child_session_id": child, "claim": claim});
+    let (kind, content) = if let Some(reason) = reason {
+        metadata["error_code"] = json!(reason);
+        let content = if reason == super::LAUNCH_PROMPT_DRAFT {
+            format!(
+                "Agent is running without its launch prompt because the pane held an operator draft. Run {run}, session {child}."
+            )
+        } else {
+            format!("Agent launch failed with {reason}. Run {run}, session {child}.")
+        };
+        ("agent_launch_prompt_failed", content)
+    } else {
+        (
+            "agent_started",
+            format!(
+                "Agent started: run {run}, session {child}. This receipt survives an interrupted spawn response. Use stop_agent(run_id=\"{run}\") if this run is no longer wanted."
+            ),
+        )
+    };
     tx.execute(
         "INSERT INTO inter_session_messages
          (id, from_session, to_session, content, sent_at, message_type, metadata_json)
-         VALUES ($1, $2, $3, $4, now(), 'agent_started', $5) ON CONFLICT (id) DO NOTHING",
-        &[&receipt, &child, &parent, &content, &metadata],
+         VALUES ($1, $2, $3, $4, now(), $5, $6) ON CONFLICT (id) DO NOTHING",
+        &[&receipt, &child, &parent, &content, &kind, &metadata],
     )
     .await?;
-    Ok(true)
+    Ok(())
 }
 
 async fn transfer_claim(tx: &Transaction<'_>, attempt: &Attempt, task: Uuid) -> anyhow::Result<()> {

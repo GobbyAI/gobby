@@ -194,8 +194,8 @@ async fn the_ledger_probe_reads_the_snapshot_for_delivery() -> Result<()> {
 fn launched_prompt_target() -> crate::hub_launch::composition::LaunchIdentity {
     crate::hub_launch::composition::LaunchIdentity {
         attempt_id: id(100),
-        machine_id: id(101),
-        project_id: id(102),
+        machine_id: LOCAL,
+        project_id: PROJECT,
         run_id: id(103),
         child_session_id: id(104),
         parent_session_id: id(105),
@@ -235,6 +235,20 @@ async fn launch_prompt_requires_the_exact_authenticated_start_for_the_empty_term
     );
     start = launch.clone();
     start.attempt_id = id(200);
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&start), &pane)
+            .await
+    );
+    start = launch.clone();
+    start.machine_id = id(101);
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&start), &pane)
+            .await
+    );
+    start = launch.clone();
+    start.project_id = id(102);
     assert!(
         !probe
             .launch_prompt_ready(&launch, Some(&start), &pane)

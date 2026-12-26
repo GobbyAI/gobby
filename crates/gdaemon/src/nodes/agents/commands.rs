@@ -438,6 +438,7 @@ async fn spawn(
             accepted_at_ms: now_ms(),
             workspace: None,
             host_terminal_id: None,
+            prompt_exit_pending: false,
         },
     );
     if let Err(error) = next.commit(&agents.home, &agents.changed) {

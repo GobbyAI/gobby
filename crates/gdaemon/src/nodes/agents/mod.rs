@@ -72,6 +72,8 @@ impl NodeAgents {
     pub fn open(home: &Path) -> Result<Self> {
         let mut state = FileRunStateStore::new(home).load()?;
         state.recover_after_restart();
+        #[cfg(unix)]
+        launch::prompt_cleanup::sweep_orphan_prompts(home, &state);
         let changed = Notify::new();
         // No handle has escaped yet; recovery is persisted before consumers
         // can acquire the mutex or launch a report.

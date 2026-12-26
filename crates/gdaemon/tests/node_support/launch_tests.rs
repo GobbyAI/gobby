@@ -25,6 +25,83 @@ mod command_tests;
 mod codex_prompt_tests;
 
 #[cfg(unix)]
+#[test]
+fn private_stdin_entry_preserves_pid_and_environment_and_closes_extra_fds() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir()?;
+    let prompt = root.path().join("stdin");
+    let body = "synthetic first line\nsynthetic second line\n";
+    fs::write(&prompt, body)?;
+    fs::set_permissions(&prompt, fs::Permissions::from_mode(0o600))?;
+    let child = Command::new("/bin/sh")
+        .args(["-c", "exec 9</dev/null; exec \"$@\"", "fixture"])
+        .arg(env!("CARGO_BIN_EXE_gdaemon"))
+        .arg("__gobby_private_stdin")
+        .arg(&prompt)
+        .args(["/bin/sh", "-c", "test ! -e /dev/fd/9 || exit 9; printf '%s %s\\n' \"$$\" \"$GOBBY_TEST_STDIN_IDENTITY\"; /bin/cat"])
+        .env("GOBBY_TEST_STDIN_IDENTITY", "fixture-identity")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("{pid} fixture-identity\n{body}").into_bytes()
+    );
+    assert!(!prompt.try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn private_stdin_entry_refuses_links_wrong_mode_and_failed_exec() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let root = tempfile::tempdir()?;
+    let prompt = root.path().join("stdin");
+    let symbolic = root.path().join("symbolic");
+    let hard = root.path().join("hard");
+    let run = |file: &Path, program: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+            .arg("__gobby_private_stdin")
+            .arg(file)
+            .arg(program)
+            .output()
+    };
+    fs::write(&prompt, "synthetic private prompt")?;
+    fs::set_permissions(&prompt, fs::Permissions::from_mode(0o644))?;
+    let output = run(&prompt, Path::new("/bin/cat"))?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"prompt_stdin_open_failed\n");
+    fs::set_permissions(&prompt, fs::Permissions::from_mode(0o600))?;
+    symlink(&prompt, &symbolic)?;
+    let output = run(&symbolic, Path::new("/bin/cat"))?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"prompt_stdin_open_failed\n");
+    fs::hard_link(&prompt, &hard)?;
+    let output = run(&hard, Path::new("/bin/cat"))?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"prompt_stdin_open_failed\n");
+    assert_eq!(fs::read(&prompt)?, b"synthetic private prompt");
+    fs::remove_file(hard)?;
+    let output = run(&prompt, &root.path().join("absent-executable"))?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"prompt_stdin_exec_failed\n");
+    assert!(!prompt.try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
 fn corpus() -> Result<Value> {
     Ok(serde_json::from_str(include_str!(
         "../fixtures/node_launch/corpus.json"
@@ -892,6 +969,7 @@ async fn startup_removes_an_orphan_prompt_and_preserves_a_live_grok_prompt() -> 
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     const ORPHAN_RUN: &str = "2b1c6a79-781c-4e2e-8edf-101925f27112";
+    const NON_UUID_RUN: &str = "interrupted_run-9";
     let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
     fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
     fixture.launch().await?;
@@ -910,9 +988,17 @@ async fn startup_removes_an_orphan_prompt_and_preserves_a_live_grok_prompt() -> 
         .open(&orphan)?;
     std::io::Write::write_all(&mut file, fixture.payload.prompt.as_bytes())?;
     drop(file);
+    let stdin_dir = fixture.agents.home.join("node/prompts");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&stdin_dir)?;
+    let stdin_orphan = stdin_dir.join(format!("{NON_UUID_RUN}.stdin"));
+    fs::copy(&orphan, &stdin_orphan)?;
 
     let state = persisted_state(&fixture.agents.home)?;
     assert!(!state.runs.contains_key(ORPHAN_RUN));
+    assert!(!state.runs.contains_key(NON_UUID_RUN));
     assert_eq!(
         state.runs[&fixture.payload.run_id].phase,
         RunPhase::Launched
@@ -929,6 +1015,10 @@ async fn startup_removes_an_orphan_prompt_and_preserves_a_live_grok_prompt() -> 
         !orphan.try_exists()?,
         "startup must remove the prompt left before its run was persisted"
     );
+    assert!(
+        !stdin_orphan.try_exists()?,
+        "startup must remove private stdin for an accepted non-UUID run ID"
+    );
     Ok(())
 }
 
@@ -940,8 +1030,19 @@ async fn startup_preserves_the_prompt_of_an_uncertain_grok_run_with_a_live_child
     fixture.host.lose_next_commit_reply();
     assert!(fixture.launch().await.is_err(), "the commit reply was lost");
     let state = persisted_state(&fixture.agents.home)?;
-    assert!(state.runs.contains_key(&fixture.payload.run_id));
+    let run = &fixture.payload.run_id;
+    assert!(state.runs[run].prompt_exit_pending);
+    {
+        let mut state = fixture.agents.state.lock().await;
+        state.exits.retain(|report| &report.exit.run_id != run);
+        state.acknowledge_exit(run);
+        assert!(state.runs[run].prompt_exit_pending);
+        state.commit(&fixture.agents.home, &fixture.agents.changed)?;
+    }
     let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    fixture
+        .host
+        .set_inventory(vec![json!({"terminal_id": fixture.payload.terminal_id})]);
     let reopened = NodeAgents::open(&fixture.agents.home)?;
     reconcile(&reopened).await?;
 
@@ -949,6 +1050,15 @@ async fn startup_preserves_the_prompt_of_an_uncertain_grok_run_with_a_live_child
         fs::read(&prompt)? == fixture.payload.prompt.as_bytes(),
         "startup must keep the prompt while the child may still read it"
     );
+    fixture
+        .host
+        .set_inventory(vec![json!({"terminal_id": null})]);
+    reconcile(&reopened).await?;
+    assert!(prompt.try_exists()?);
+    fixture.host.clear_inventory();
+    reconcile(&reopened).await?;
+    assert!(!prompt.try_exists()?);
+    assert!(!persisted_state(&reopened.home)?.runs.contains_key(run));
     Ok(())
 }
 

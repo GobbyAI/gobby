@@ -27,10 +27,20 @@ use crate::codex_thread_seat::ThreadSeat;
 pub(in crate::front_door::hook_execution) struct DeliveryCaller {
     pub peer: Option<VerifiedSocketPeer>,
     pub claim: Option<ProvenCli>,
+    pub launch_run: Option<AdmittedLaunchRun>,
     /// The claim brought the session back.
     pub revived: bool,
     /// What the claim decided about the TUI of a thread on a shared Codex host.
     pub seat: Option<ThreadSeat>,
+}
+
+#[derive(Clone)]
+pub(in crate::front_door::hook_execution) struct AdmittedLaunchRun {
+    pub run: Uuid,
+    pub session: Uuid,
+    pub machine: Uuid,
+    pub project: Uuid,
+    pub source: String,
 }
 
 impl DeliveryCaller {
@@ -42,6 +52,7 @@ impl DeliveryCaller {
         Self {
             peer,
             claim: proven.and_then(ProvenClaim::owner),
+            launch_run: None,
             revived: proven.is_some_and(ProvenClaim::revived),
             seat,
         }
