@@ -10,7 +10,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const CHILD_START_BOUND: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 enum Loss {
@@ -133,6 +135,8 @@ fi
     let (send, mut settled) = mpsc::unbounded_channel();
     let job_runner = Arc::new(NightlyJob::new(binary, store.clone(), store.clone()));
     let receipt_dir = root.to_owned();
+    let handler_started = Arc::new(AtomicBool::new(false));
+    let started = Arc::clone(&handler_started);
     let mut handlers = NativeCronHandlers::default();
     handlers.register(HANDLER, move |claim, _, stop| {
         let runner = Arc::clone(&job_runner);
@@ -144,7 +148,9 @@ fi
             receipt_dir: receipt_dir.clone(),
         };
         let send = send.clone();
+        let started = Arc::clone(&started);
         async move {
+            started.store(true, Ordering::Release);
             let result = runner.run(&claim.run.id, settings, stop).await;
             let _ = send.send(result);
             RunOutcome::Completed
@@ -192,8 +198,9 @@ fi
         anyhow::bail!("fixture claim must admit");
     };
     let run_id = claim.run.id.parse::<Uuid>()?;
+    let mut last_status = claim.run.status;
 
-    let pid = tokio::time::timeout(LEASE_LOSS_BOUND, async {
+    let pid = tokio::time::timeout(CHILD_START_BOUND, async {
         let mut poll = tokio::time::interval(Duration::from_millis(10));
         loop {
             tokio::select! {
@@ -213,6 +220,7 @@ fi
                     let run = Runs::get(&fixture.client, fixture.project, run_id)
                         .await?
                         .context("fixture cron run disappeared")?;
+                    last_status = run.status;
                     if !matches!(run.status, RunStatus::Pending | RunStatus::Running) {
                         anyhow::bail!("cron run reached {:?} before launching the first child", run.status);
                     }
@@ -220,8 +228,19 @@ fi
             }
         }
     })
-    .await
-    .context("first repair child did not start")??;
+    .await;
+    let pid = match pid {
+        Ok(pid) => pid?,
+        Err(error) => {
+            let handler_started = handler_started.load(Ordering::Acquire);
+            cron.stop(LEASE_LOSS_BOUND).await;
+            return Err(error).with_context(|| {
+                format!(
+                    "first repair child did not start (stored status: {last_status:?}, handler started: {handler_started})"
+                )
+            });
+        }
+    };
     assert!(child_alive(pid)?);
     assert!(capture.write_fence_for(&fixture.pool).is_ok());
 
