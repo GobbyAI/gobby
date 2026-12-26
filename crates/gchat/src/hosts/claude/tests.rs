@@ -686,11 +686,17 @@ async fn eventually(condition: impl Fn() -> bool) -> bool {
     }
 }
 
-/// The value after `flag` in the arguments of one start.
+/// The value of `flag` in one start, given after it or after an equals sign.
 fn argument<'a>(start: &'a Value, flag: &str) -> Option<&'a str> {
-    let argv = start["argv"].as_array()?;
-    let index = argv.iter().position(|argument| argument == flag)?;
-    argv.get(index + 1)?.as_str()
+    let mut argv = start["argv"].as_array()?.iter().filter_map(Value::as_str);
+    while let Some(argument) = argv.next() {
+        match argument.strip_prefix(flag) {
+            Some("") => return argv.next(),
+            Some(value) if value.starts_with('=') => return value.strip_prefix('='),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn denied(answer: &Value) -> bool {
@@ -1099,11 +1105,7 @@ async fn a_start_loads_only_what_gobby_passes() {
         assert!(!argv.iter().any(|argument| {
             argument.to_lowercase().starts_with("--allowed") || argument.contains("bypass")
         }));
-        assert!(!argv.iter().any(|argument| {
-            ["user", "project", "local"]
-                .iter()
-                .any(|source| argument.trim_start_matches("--setting-sources=") == *source)
-        }));
+        assert_eq!(argument(start, "--setting-sources"), Some(""));
         assert!(!argv.iter().any(|argument| argument.contains(SYSTEM_PROMPT)));
         for hook in [
             "UserPromptSubmit",
