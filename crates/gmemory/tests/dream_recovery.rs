@@ -1,6 +1,13 @@
 //! Interrupted dream runs are reconciled once per process, before native dream claims open.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::http::{Method, Request, request::Parts};
 use gobby_core::{
@@ -8,7 +15,7 @@ use gobby_core::{
     family::{
         ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
         LeaseState, PublishRefused, config_channel,
-        lifecycle::{HookError, SpawnKind},
+        lifecycle::{HookError, SpawnKind, StopMode},
     },
     mcp::{ToolCaller, ToolContext},
     postgres::connect_readwrite_without_grant,
@@ -25,7 +32,7 @@ use gobby_memory::{
     MEMORY, MemoryFamily,
     dream::{
         Admission, DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig,
-        MemoryDreamService,
+        DreamServiceError, DreamSweepConfig, MemoryDreamService,
     },
 };
 use gobby_test_support::{
@@ -33,7 +40,7 @@ use gobby_test_support::{
     hub_guard::{check_test_hub, database_url_for_tests},
 };
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 const SLOT: RecoverySlot = RecoverySlot::MemoryDreamReconcile;
@@ -43,6 +50,7 @@ const PROJECT: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a10_000000000001);
 const RUNNING: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a10_0000000000a1);
 const STARTED: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a10_0000000000a2);
 const COMPLETED: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a10_0000000000a3);
+const WAIT: Duration = Duration::from_secs(15);
 
 /// What a dead daemon leaves: an aggregate that was running, its started child and a finished run.
 const FIXTURE: &str = r#"
@@ -238,11 +246,14 @@ impl Daemon {
             .await
             .expect("open a reader")
             .query_one(
-                "SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM memory_dream_runs r",
+                "SELECT jsonb_build_object(
+                    'runs', (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM memory_dream_runs r),
+                    'memories', (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM memories m)
+                )",
                 &[],
             )
             .await
-            .expect("read every dream run")
+            .expect("read every dream run and memory")
             .get(0)
     }
 
@@ -585,4 +596,384 @@ async fn a_new_process_interrupts_the_run_the_old_one_left() {
         .await
         .expect("the second process reconciles");
     assert_eq!(second.run(live).await.0, "interrupted");
+}
+
+#[tokio::test]
+async fn lease_loss_deactivation_closes_admission_without_changing_successor_rows() {
+    let db = database().await;
+    let daemon = Daemon::start(&db).await;
+    daemon.lease.send_replace(LeaseState::Lost);
+    daemon.pool.revoke_fence();
+    alter(&db, "UPDATE deployment_runtime SET fencing_epoch = 2").await;
+    daemon.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    let before = daemon.snapshot().await;
+
+    RouteFamily::<()>::deactivate(&daemon.family, StopMode::Stop)
+        .await
+        .expect("deactivate the old family");
+    assert_eq!(daemon.snapshot().await, before);
+    let admission = daemon.service.start(&DreamRunRequest::default()).await;
+    assert!(
+        matches!(admission, Err(DreamServiceError::ShuttingDown)),
+        "the losing service must close admission: {admission:?}"
+    );
+    assert_eq!(daemon.snapshot().await, before);
+}
+
+#[tokio::test]
+async fn lease_loss_shutdown_preserves_successor_rows_after_pool_rebind() {
+    let db = database().await;
+    let daemon = Daemon::start(&db).await;
+    let service = MemoryDreamService::new(
+        Arc::clone(&daemon.pool),
+        Planner,
+        DreamServiceConfig::default(),
+    )
+    .with_context(daemon.context.clone());
+    daemon.lease.send_replace(LeaseState::Lost);
+    daemon.pool.revoke_fence();
+    alter(&db, "UPDATE deployment_runtime SET fencing_epoch = 2").await;
+    daemon.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    let before = daemon.snapshot().await;
+
+    let interrupted = service.shutdown().await.expect("join losing dream work");
+
+    assert!(interrupted.is_empty(), "the successor owns reconciliation");
+    assert_eq!(daemon.snapshot().await, before);
+}
+
+#[tokio::test]
+async fn ordinary_shutdown_keeps_running_dreams_resumable_and_closes_admission() {
+    let db = database().await;
+    let daemon = Daemon::start(&db).await;
+
+    let interrupted = daemon.service.shutdown().await.expect("ordinary shutdown");
+
+    assert!(interrupted.contains(&RUNNING));
+    assert_eq!(daemon.run(RUNNING).await.0, "interrupted");
+    let admission = daemon.service.start(&DreamRunRequest::default()).await;
+    assert!(matches!(admission, Err(DreamServiceError::ShuttingDown)));
+}
+
+#[derive(Default)]
+struct PlannerPause {
+    entered: Notify,
+    release: Notify,
+    dropped: AtomicBool,
+}
+
+struct SignalDrop<'a>(&'a AtomicBool);
+
+impl Drop for SignalDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct PausedPlanner {
+    pause: Arc<PlannerPause>,
+    reject: bool,
+}
+
+impl DreamPlanner for PausedPlanner {
+    async fn generate(&self, request: DreamPlannerRequest) -> Result<Value, String> {
+        let _dropped = SignalDrop(&self.pause.dropped);
+        self.pause.entered.notify_one();
+        self.pause.release.notified().await;
+        if self.reject {
+            return Err("fixture planner rejected the request".into());
+        }
+        let candidates: Vec<Value> =
+            serde_json::from_str(&request.prompt).map_err(|error| error.to_string())?;
+        Ok(json!({
+            "summary": "fixture narrative",
+            "actions": candidates.iter().map(|candidate| json!({
+                "memory_id": candidate["id"],
+                "action": "keep",
+                "confidence": 0.9,
+                "reason": "fixture evidence"
+            })).collect::<Vec<_>>()
+        }))
+    }
+}
+
+async fn seed_runnable_dream(db: &RunDatabase) {
+    alter(
+        db,
+        "DELETE FROM memory_dream_runs WHERE status IN ('running', 'started');
+         INSERT INTO memories (id, project_id, content, created_at, updated_at, tags)
+         VALUES (gen_random_uuid(), '7be1a2c4-0d55-4b8e-9a10-000000000001',
+                 'lease test candidate', '2025-01-01 00:00:00+00', '2025-01-01 00:00:00+00', '[]');
+         INSERT INTO prompts (id, name, content, variables, scope)
+         VALUES (gen_random_uuid(), 'fixture/dream-lease', '{{ candidates }}', '{}', 'global');",
+    )
+    .await;
+}
+
+fn paused_service(
+    pool: &Arc<Pool>,
+    reject: bool,
+) -> (Arc<MemoryDreamService<PausedPlanner>>, Arc<PlannerPause>) {
+    let pause = Arc::new(PlannerPause::default());
+    let planner = PausedPlanner {
+        pause: Arc::clone(&pause),
+        reject,
+    };
+    let config = DreamServiceConfig {
+        sweep: DreamSweepConfig {
+            prompt_path: "fixture/dream-lease".into(),
+            related_evidence_enabled: false,
+            ..DreamSweepConfig::default()
+        },
+        ..DreamServiceConfig::default()
+    };
+    let service = Arc::new(MemoryDreamService::new(Arc::clone(pool), planner, config));
+    (service, pause)
+}
+
+fn scoped_dream() -> DreamRunRequest {
+    DreamRunRequest {
+        project_id: Some(PROJECT),
+        dry_run: true,
+        ..DreamRunRequest::default()
+    }
+}
+
+async fn next_epoch(db: &RunDatabase, daemon: &Daemon) {
+    daemon.lease.send_replace(LeaseState::Lost);
+    daemon.pool.revoke_fence();
+    alter(db, "UPDATE deployment_runtime SET fencing_epoch = 2").await;
+    daemon.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    daemon.lease.send_replace(LeaseState::Active);
+}
+
+async fn deactivation_with_live_dream(lease: LeaseState) -> bool {
+    let db = database().await;
+    seed_runnable_dream(&db).await;
+    let daemon = Daemon::over(armed_pool(&db), Handles::Both);
+    daemon.start_family().await;
+    let (service, pause) = paused_service(&daemon.pool, false);
+    assert!(daemon.family.bind_dream_http(Arc::clone(&service)));
+    let request = scoped_dream();
+    let Admission::Admitted(id) = service.start(&request).await.expect("start the job") else {
+        panic!("the job must be new");
+    };
+    tokio::time::timeout(WAIT, pause.entered.notified())
+        .await
+        .expect("the planner is running");
+    let before = daemon.snapshot().await;
+    daemon.lease.send_replace(lease);
+
+    tokio::time::timeout(
+        WAIT,
+        RouteFamily::<()>::deactivate(&daemon.family, StopMode::Stop),
+    )
+    .await
+    .expect("family deactivation finished")
+    .expect("deactivate family");
+
+    let joined = pause.dropped.load(Ordering::Acquire);
+    assert_eq!(daemon.snapshot().await, before);
+    assert_eq!(daemon.run(id).await.0, "running");
+    service.shutdown().await.expect("clean up the test service");
+    joined
+}
+
+#[tokio::test]
+async fn lease_loss_deactivation_joins_the_old_job() {
+    assert!(deactivation_with_live_dream(LeaseState::Lost).await);
+}
+
+#[tokio::test]
+async fn same_lease_deactivation_keeps_the_old_job() {
+    assert!(!deactivation_with_live_dream(LeaseState::Active).await);
+}
+
+#[tokio::test]
+async fn suspension_joins_a_launch_that_already_holds_admission() {
+    let db = database().await;
+    seed_runnable_dream(&db).await;
+    let daemon = Daemon::over(armed_pool(&db), Handles::Both);
+    daemon.start_family().await;
+    let (service, _) = paused_service(&daemon.pool, false);
+    assert!(daemon.family.bind_dream_http(Arc::clone(&service)));
+    let mut connection = daemon.pool.get().await.expect("open lock connection");
+    let lock = connection
+        .transaction()
+        .await
+        .expect("begin lock transaction");
+    lock.batch_execute("LOCK TABLE memory_dream_runs IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the run table until admission and deactivation are pending");
+    let request = scoped_dream();
+    let launch = service.start(&request);
+    tokio::pin!(launch);
+    tokio::select! {
+        biased;
+        result = &mut launch => panic!("launch must wait for the table lock: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+
+    daemon.lease.send_replace(LeaseState::Lost);
+    let deactivate = RouteFamily::<()>::deactivate(&daemon.family, StopMode::Stop);
+    tokio::pin!(deactivate);
+    tokio::select! {
+        biased;
+        result = &mut deactivate => panic!("deactivation must wait for admission: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+
+    lock.rollback().await.expect("release the run table lock");
+    let (admitted, deactivated) =
+        tokio::time::timeout(WAIT, async { tokio::join!(launch, deactivate) })
+            .await
+            .expect("the old launch and deactivation finished");
+    let Admission::Admitted(id) = admitted.expect("the first launch admitted") else {
+        panic!("the first launch must be new");
+    };
+    deactivated.expect("deactivation joins the admitted job");
+    assert_eq!(
+        Arc::strong_count(&service),
+        2,
+        "the job released its service"
+    );
+    assert_eq!(daemon.run(id).await.0, "running");
+    let before = daemon.snapshot().await;
+    let refused = service.start(&request).await;
+    assert!(matches!(refused, Err(DreamServiceError::ShuttingDown)));
+    assert_eq!(daemon.snapshot().await, before);
+}
+
+#[tokio::test]
+async fn lease_recovery_drains_before_reconciling_and_reopens_only_after_success() {
+    let db = database().await;
+    seed_runnable_dream(&db).await;
+    let daemon = Daemon::over(armed_pool(&db), Handles::Both);
+    daemon.start_family().await;
+    let (service, pause) = paused_service(&daemon.pool, false);
+    assert!(daemon.family.bind_dream_http(Arc::clone(&service)));
+    let request = scoped_dream();
+    let Admission::Admitted(id) = service.start(&request).await.expect("start old job") else {
+        panic!("the old job must be new");
+    };
+    tokio::time::timeout(WAIT, pause.entered.notified())
+        .await
+        .expect("old job entered the planner");
+
+    // Recovery must be safe even if the previous deactivation hit its deadline.
+    next_epoch(&db, &daemon).await;
+    daemon.progress.begin_attempt(2);
+    daemon.progress.succeed(2, SCOPE_REPAIR);
+    alter(
+        &db,
+        "ALTER TABLE memory_dream_runs ADD CONSTRAINT fixture_refuses_interruption
+         CHECK (status <> 'interrupted') NOT VALID",
+    )
+    .await;
+    let failed = tokio::time::timeout(WAIT, daemon.reconcile(SpawnKind::FirstStart))
+        .await
+        .expect("recovery joined the old job before trying the write");
+    assert!(failed.is_err());
+    assert!(pause.dropped.load(Ordering::Acquire), "old planner is gone");
+    assert_eq!(daemon.run(id).await.0, "running");
+    daemon.progress.fail(2, SLOT);
+    daemon.assert_closed("failed reconcile").await;
+    let refused = service.start(&request).await;
+    assert!(matches!(refused, Err(DreamServiceError::ShuttingDown)));
+
+    alter(
+        &db,
+        "ALTER TABLE memory_dream_runs DROP CONSTRAINT fixture_refuses_interruption",
+    )
+    .await;
+    daemon.progress.begin_attempt(3);
+    daemon.progress.succeed(3, SCOPE_REPAIR);
+    daemon
+        .reconcile(SpawnKind::FirstStart)
+        .await
+        .expect("retry reconcile");
+    assert_eq!(daemon.run(id).await.0, "interrupted");
+    daemon.progress.succeed(3, SLOT);
+    daemon.assert_open("successful reconcile").await;
+    assert!(matches!(
+        service.start(&request).await.expect("admit after regain"),
+        Admission::Admitted(_) | Admission::Resumed(_)
+    ));
+    service.shutdown().await.expect("join the new job");
+    daemon
+        .reconcile(SpawnKind::FirstStart)
+        .await
+        .expect("recovery after permanent shutdown");
+    let closed = service.start(&request).await;
+    assert!(matches!(closed, Err(DreamServiceError::ShuttingDown)));
+}
+
+struct ReboundRun {
+    before: Value,
+    after: Value,
+    request_refused: Option<bool>,
+}
+
+async fn run_across_rebind(request_scope: bool, reject: bool) -> ReboundRun {
+    let db = database().await;
+    seed_runnable_dream(&db).await;
+    let daemon = Daemon::over(armed_pool(&db), Handles::Both);
+    let (service, pause) = paused_service(&daemon.pool, reject);
+    let request = scoped_dream();
+    let capture = daemon.pool.capture_fence();
+    let launch = service.start(&request);
+    let admission = if request_scope {
+        capture.clone().scope(launch).await
+    } else {
+        launch.await
+    };
+    assert!(matches!(admission, Ok(Admission::Admitted(_))));
+    tokio::time::timeout(WAIT, pause.entered.notified())
+        .await
+        .expect("job entered planner under the old epoch");
+    let before = daemon.snapshot().await;
+    assert_eq!(Arc::strong_count(&service), 2);
+
+    next_epoch(&db, &daemon).await;
+    pause.release.notify_one();
+    tokio::time::timeout(WAIT, async {
+        // The job keeps the other service reference through failure persistence.
+        while Arc::strong_count(&service) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old job finished after the planner was released");
+
+    ReboundRun {
+        before,
+        after: daemon.snapshot().await,
+        request_refused: request_scope.then(|| capture.refused()),
+    }
+}
+
+#[tokio::test]
+async fn old_request_scope_cannot_publish_a_plan_after_rebind() {
+    let run = run_across_rebind(true, false).await;
+    assert_eq!(run.after, run.before);
+    assert_eq!(run.request_refused, Some(true));
+}
+
+#[tokio::test]
+async fn old_direct_start_cannot_publish_a_plan_after_rebind() {
+    let run = run_across_rebind(false, false).await;
+    assert_eq!(run.after, run.before);
+}
+
+#[tokio::test]
+async fn old_request_scope_cannot_persist_planner_failure_after_rebind() {
+    let run = run_across_rebind(true, true).await;
+    assert_eq!(run.after, run.before);
+    assert_eq!(run.request_refused, Some(true));
+}
+
+#[tokio::test]
+async fn old_direct_start_cannot_persist_planner_failure_after_rebind() {
+    let run = run_across_rebind(false, true).await;
+    assert_eq!(run.after, run.before);
 }
