@@ -10398,13 +10398,15 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   and log only a fixed error class on delivery failure. The Python path stays in
   service until activation and its oracle preserves the observed failure.
 
-- **Pipeline child environment and approval-event activation (#27442).** Python
+- **Pipeline child environment and adapter activation (#27442).** Python
   exec children inherit the process environment. The native adapter supplies
   only the explicitly provided map after running the shared pipeline environment
-  filter with credential suppression. An approval event carries the approval
-  token in the Python envelope. Before delivery becomes active, confine that
-  frame to people authorized to approve in its project and exclude agent
-  connections, per security review `e3849011`.
+  filter with credential suppression. Before enabling native exec, set and enforce
+  a size limit on captured stdout and stderr. Before enabling native events,
+  verify that the broker delivers them only to authorized people in the owning
+  project. An approval event carries the approval token in the Python envelope.
+  Confine that frame to people authorized to approve in its project and exclude
+  agent connections, per security review `e3849011`.
 
 <!-- gport:end found:PIPE-2 -->
 
