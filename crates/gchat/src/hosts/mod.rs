@@ -376,13 +376,17 @@ impl TurnHost for ChatHosts {
             output.bind_callbacks(callbacks.clone());
             drop(gate);
             let mut adjusted;
-            let request = if let Some(context) = context {
+            let request = if let Some(mut context) = context {
                 adjusted = request.clone();
-                let prompt = adjusted.injected_context.get_or_insert_default();
-                if !prompt.is_empty() {
-                    prompt.push_str("\n\n");
+                if let Some(prompt) = adjusted
+                    .injected_context
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                {
+                    context.push_str("\n\n");
+                    context.push_str(prompt);
                 }
-                prompt.push_str(&context);
+                adjusted.injected_context = Some(context);
                 &adjusted
             } else {
                 request
