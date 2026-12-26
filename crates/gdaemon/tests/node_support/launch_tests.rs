@@ -141,7 +141,7 @@ macro_rules! command_case {
                     + 1;
                 let mut settings: Value = serde_json::from_str(&expected[at])?;
                 settings["disableAllHooks"] = json!(false);
-                settings["env"] = expected_claude_settings_env(&case, &environment.env)?;
+                settings["env"] = expected_claude_settings_env(&case.home, &environment.env)?;
                 let actual_settings = actual.get_mut(at).context("native settings payload")?;
                 assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
                 actual_settings.clone_from(&expected[at]);
@@ -376,7 +376,7 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
                 "sandbox": {"enabled": false},
                 "theme": "dark",
                 "disableAllHooks": false,
-                "env": expected_claude_settings_env(&case, &environment.env)?,
+                "env": expected_claude_settings_env(&case.home, &environment.env)?,
             })],
             "{name}: one managed --settings payload"
         );
@@ -410,16 +410,13 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
 }
 
 #[cfg(unix)]
-fn expected_claude_settings_env(
-    case: &CommandCase,
-    launch: &BTreeMap<String, String>,
-) -> Result<Value> {
+fn expected_claude_settings_env(home: &Path, launch: &BTreeMap<String, String>) -> Result<Value> {
     Ok(json!({
         "GOBBY_IS_SPAWNED_AGENT": launch.get("GOBBY_IS_SPAWNED_AGENT").context("spawn identity")?,
         "GOBBY_AGENT_RUN_ID": launch.get("GOBBY_AGENT_RUN_ID").context("run identity")?,
         "GOBBY_SESSION_ID": launch.get("GOBBY_SESSION_ID").context("session identity")?,
         "GOBBY_PROJECT_ID": launch.get("GOBBY_PROJECT_ID").context("project identity")?,
-        "GOBBY_HOME": case.home.to_str().context("fixture Gobby home")?,
+        "GOBBY_HOME": home.to_str().context("fixture Gobby home")?,
         "GOBBY_DAEMON_URL": launch.get("GOBBY_DAEMON_URL").map_or("", String::as_str),
         "GOBBY_PORT": launch.get("GOBBY_PORT").map_or("", String::as_str),
         "GOBBY_DAEMON_PORT": launch.get("GOBBY_DAEMON_PORT").map_or("", String::as_str),
@@ -459,7 +456,7 @@ fn claude_settings_after_caller_override(
 ) -> Result<(Value, Value)> {
     let mut case = CommandCase::new(name)?;
     let mut environment = case.environment()?.env;
-    let mut expected_env = expected_claude_settings_env(&case, &environment)?;
+    let mut expected_env = expected_claude_settings_env(&case.home, &environment)?;
     let mut alternatives: serde_json::Map<String, Value> = expected_env
         .as_object()
         .context("fixture settings env")?
@@ -857,13 +854,21 @@ async fn launch_spawns_and_commits() -> Result<()> {
         .context("claude-fresh corpus case")?["expected"]["command"]
         .as_array()
         .context("Claude command")?;
-    let settings = |args: &[Value]| {
+    let settings = |args: &[Value]| -> Result<Vec<Value>> {
         args.windows(2)
             .filter(|pair| pair[0] == "--settings")
-            .map(|pair| pair[1].clone())
-            .collect::<Vec<_>>()
+            .map(|pair| {
+                let raw = pair[1].as_str().context("settings argument")?;
+                Ok(serde_json::from_str(raw)?)
+            })
+            .collect()
     };
-    assert_eq!(settings(&provider[1..]), settings(command));
+    let mut expected = settings(command)?;
+    assert_eq!(expected.len(), 1);
+    let launch_env = serde_json::from_value(requests[spawn]["env"].clone())?;
+    expected[0]["disableAllHooks"] = json!(false);
+    expected[0]["env"] = expected_claude_settings_env(&fixture.agents.home, &launch_env)?;
+    assert_eq!(settings(&provider[1..])?, expected);
     let persisted = persisted_state(&fixture.agents.home)?;
     let run = &persisted.runs[&fixture.payload.run_id];
     assert_eq!(run.phase, RunPhase::Launched);
