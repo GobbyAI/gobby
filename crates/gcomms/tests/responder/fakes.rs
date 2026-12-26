@@ -158,6 +158,7 @@ pub struct Backend {
     failing: Mutex<HashSet<String>>,
     held: Mutex<HashSet<String>>,
     gate: Semaphore,
+    running: Arc<()>,
 }
 
 impl Default for Backend {
@@ -169,6 +170,7 @@ impl Default for Backend {
             failing: Mutex::default(),
             held: Mutex::default(),
             gate: Semaphore::new(0),
+            running: Arc::default(),
         }
     }
 }
@@ -207,6 +209,11 @@ impl Backend {
         lock(&self.commands).clone()
     }
 
+    /// The turns that started and neither ended nor were dropped.
+    pub fn running(&self) -> usize {
+        Arc::strong_count(&self.running) - 1
+    }
+
     fn command(&self, name: &'static str) -> BackendReply<'_> {
         Box::pin(async move {
             lock(&self.commands).push(name.into());
@@ -218,6 +225,7 @@ impl Backend {
 impl ResponderBackend for Backend {
     fn run_turn(&self, context: ResponderContext) -> BackendReply<'_> {
         Box::pin(async move {
+            let _running = Arc::clone(&self.running);
             let content = context.message.content.clone();
             lock(&self.contexts).push(context);
             let held = lock(&self.held).contains(&content);
@@ -348,6 +356,9 @@ impl ResponderComms for Comms {
         content: &'a str,
     ) -> BoxFut<'a, Result<(), PlatformError>> {
         Box::pin(async move {
+            if self.failures.next("send") {
+                return Err(PlatformError);
+            }
             lock(&self.sent).push(json!({
                 "channel": channel, "conversation": conversation_id, "session": session_id,
                 "content": content,

@@ -446,6 +446,25 @@ async fn a_failed_answer_is_shown_and_never_run_again() -> Result<()> {
     Ok(())
 }
 
+/// The turn ran, so an answer whose reply is lost is not run again either.
+#[tokio::test(start_paused = true)]
+async fn an_answer_whose_reply_cannot_be_sent_is_failed() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    let owed = rig.answers.owe(answer("approve", "pending", 1));
+    rig.backend.reply("approve", "done");
+    rig.comms.fail("send", 1);
+    rig.responder.handle_message(owed.clone()).await;
+    rig.responder.drain().await;
+    rig.bind(1).await;
+    rig.responder.drain().await;
+    assert_eq!(rig.backend.turns(), ["approve"]);
+    assert_eq!(rig.answers.outcome(owed.id), "failed");
+    assert_eq!(rig.comms.shown(), ["1:failed"]);
+    assert!(rig.comms.sent().is_empty());
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_answer_the_policy_refuses_is_blocked_and_says_so() -> Result<()> {
     for config in [
@@ -657,6 +676,62 @@ async fn a_turn_of_an_earlier_lease_does_not_settle_its_answer() -> Result<()> {
     rig.responder.drain().await;
     assert_eq!(rig.answers.outcome(owed.id), "in_doubt");
     assert_eq!(rig.backend.turns(), ["approve"]);
+    Ok(())
+}
+
+/// The same before the next lease has swept: the answer is still started, so only the lease the
+/// turn began under refuses the write.
+#[tokio::test(start_paused = true)]
+async fn a_turn_of_an_earlier_lease_does_not_settle_before_the_next_sweep() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    let owed = rig.answers.owe(answer("approve", "pending", 1));
+    rig.backend.hold("approve");
+    rig.responder.handle_message(owed.clone()).await;
+    rig.pass().await;
+    assert_eq!(rig.backend.turns(), ["approve"]);
+
+    rig.change_lease(2);
+    rig.backend.release();
+    rig.responder.drain().await;
+    assert_eq!(rig.answers.outcome(owed.id), "started");
+
+    rig.bind(2).await;
+    rig.responder.drain().await;
+    assert_eq!(rig.answers.outcome(owed.id), "in_doubt");
+    assert_eq!(rig.backend.turns(), ["approve"]);
+    Ok(())
+}
+
+/// No turn goes on acting beside the daemon that holds the next lease.
+#[tokio::test(start_paused = true)]
+async fn losing_the_lease_stops_the_running_turns() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    rig.bind(1).await;
+    rig.backend.hold("approve");
+    rig.backend.hold("chat");
+    let owed = rig.answers.owe(answer("approve", "pending", 1));
+    rig.responder.handle_message(owed.clone()).await;
+    rig.pass().await;
+    rig.responder.handle_message(message("waiting")).await;
+    assert_eq!(rig.backend.running(), 1);
+
+    rig.change_lease(2);
+    rig.responder.lose_lease().await;
+    assert_eq!(rig.backend.running(), 0);
+    assert_eq!(rig.answers.outcome(owed.id), "started");
+
+    rig.bind(2).await;
+    rig.responder.drain().await;
+    assert_eq!(rig.answers.outcome(owed.id), "in_doubt");
+    rig.responder.handle_message(message("chat")).await;
+    rig.pass().await;
+    assert_eq!(rig.backend.running(), 1);
+
+    // The next lease stops them too when nobody reported the loss.
+    rig.bind(3).await;
+    assert_eq!(rig.backend.running(), 0);
+    assert_eq!(rig.backend.turns(), ["approve", "chat"]);
     Ok(())
 }
 

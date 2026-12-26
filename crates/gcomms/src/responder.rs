@@ -129,8 +129,14 @@ impl CommunicationsResponder {
     /// Starts answering owed decisions under the lease `fence` names: marks the answers an
     /// earlier lease started as in doubt, shows the statuses that never reached the platform,
     /// and queues the pending answers. No answer is claimed before the marking succeeds, and a
-    /// storage failure is retried with [`RETRY_DELAYS`].
+    /// storage failure is retried with [`RETRY_DELAYS`]. Turns of an earlier lease are stopped
+    /// first, as [`Self::lose_lease`] stops them.
     pub async fn bind_lease(&self, _fence: &WriteFence) {}
+
+    /// Stops every turn, running or queued, and every retry. Owed answers wait for the next
+    /// [`Self::bind_lease`]. The daemon calls this when it loses its lease, so that no turn goes
+    /// on acting beside the daemon that holds the next one.
+    pub async fn lose_lease(&self) {}
 
     /// Whether `handle_message` would answer this ordinary message with a turn or a command.
     pub async fn will_respond(&self, _message: &CommsMessage) -> bool {
