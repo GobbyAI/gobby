@@ -159,7 +159,7 @@ async fn mailbox_rows(pool: &Pool) -> Result<Vec<(String, bool)>> {
         .collect())
 }
 
-async fn replay_mailbox(state: LeaseState, batch_boundary: bool) -> Result<()> {
+async fn replay_mailbox(state: LeaseState, batch_boundary: bool) -> Result<Vec<bool>> {
     let zombie = native_entry(ZOMBIES, ZOMBIES);
     let retention = native_entry(COMMS, MAILBOX);
     let database = tokio::task::spawn_blocking(migrated_database).await??;
@@ -241,6 +241,7 @@ async fn replay_mailbox(state: LeaseState, batch_boundary: bool) -> Result<()> {
             &[("aged-undelivered", false), ("fresh-delivered", true)],
         ),
     ];
+    let mut outcomes = Vec::with_capacity(cases.len());
     for (group, step, expected) in cases {
         seed_mailbox(&pool, group, home.path()).await?;
         let check_batch = group == COMMS && batch_boundary;
@@ -285,35 +286,39 @@ async fn replay_mailbox(state: LeaseState, batch_boundary: bool) -> Result<()> {
                 assert_eq!(actual, expected, "{group}");
             }
         } else {
-            assert!(!outcome.ok, "{group} accepted a lost lease");
             assert_eq!(after, before, "{group}");
         }
+        outcomes.push(outcome.ok);
         pool.get()
             .await?
             .batch_execute("DELETE FROM inter_session_messages")
             .await?;
     }
-    Ok(())
+    Ok(outcomes)
 }
 
 #[tokio::test]
 async fn agent_cleanup_replays_recorded_mailbox_effects() -> Result<()> {
-    replay_mailbox(LeaseState::Admitted, false).await
+    assert_eq!(replay_mailbox(LeaseState::Admitted, false).await?, [true; 2]);
+    Ok(())
 }
 
 #[tokio::test]
 async fn agent_cleanup_refuses_writes_after_local_revocation() -> Result<()> {
-    replay_mailbox(LeaseState::Revoked, false).await
+    assert_eq!(replay_mailbox(LeaseState::Revoked, false).await?, [false; 2]);
+    Ok(())
 }
 
 #[tokio::test]
 async fn agent_cleanup_refuses_writes_after_durable_replacement() -> Result<()> {
-    replay_mailbox(LeaseState::Replaced, false).await
+    assert_eq!(replay_mailbox(LeaseState::Replaced, false).await?, [false; 2]);
+    Ok(())
 }
 
 #[tokio::test]
 async fn agent_cleanup_retention_caps_the_batch_and_keeps_the_exact_cutoff() -> Result<()> {
-    replay_mailbox(LeaseState::Admitted, true).await
+    assert_eq!(replay_mailbox(LeaseState::Admitted, true).await?, [true; 2]);
+    Ok(())
 }
 
 #[cfg(unix)]
