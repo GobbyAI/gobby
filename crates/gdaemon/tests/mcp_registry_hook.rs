@@ -34,6 +34,9 @@ mod mcp_apply_agent_definition;
 #[path = "mcp_apply_persona.rs"]
 mod mcp_apply_persona;
 
+#[path = "mcp_agent_waits.rs"]
+mod mcp_agent_waits;
+
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
         Pool::build(
