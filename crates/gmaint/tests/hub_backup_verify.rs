@@ -677,23 +677,32 @@ async fn postgres_globals_and_replay_errors_do_not_disclose_credentials() {
 
 #[tokio::test]
 async fn volume_archives_cannot_escape_scratch() {
-    for symlink in [false, true] {
+    for link_target in [None, Some("../outside"), Some("inside")] {
         let fixture = Fixture::new("owned", None);
         let mut manifest = volume(&fixture, false);
         let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o600);
-        if symlink {
+        if let Some(target) = link_target {
+            if target == "inside" {
+                let mut regular = tar::Header::new_gnu();
+                regular.set_mode(0o600);
+                regular.set_size(4);
+                regular.set_cksum();
+                archive
+                    .append_data(&mut regular, target, &b"data"[..])
+                    .unwrap();
+            }
             header.set_path("link").unwrap();
             header.set_size(0);
             header.set_entry_type(tar::EntryType::Symlink);
-            header.set_link_name("../outside").unwrap();
+            header.set_link_name(target).unwrap();
         } else {
             header.as_mut_bytes()[..10].copy_from_slice(b"../outside");
             header.set_size(4);
         }
         header.set_cksum();
-        let body: &[u8] = if symlink { b"" } else { b"data" };
+        let body: &[u8] = if link_target.is_some() { b"" } else { b"data" };
         archive.append(&header, body).unwrap();
         let bytes = archive.into_inner().unwrap().finish().unwrap();
         manifest.artifacts[0] = artifact(&fixture.backup, "volumes/fixture.tar.gz", &bytes);
