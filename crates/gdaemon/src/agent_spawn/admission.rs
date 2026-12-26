@@ -73,6 +73,10 @@ pub(super) struct Task {
     actionable: bool,
 }
 
+/// Python's `is_task_actionable`, evaluated on a persisted, locked task row.
+pub(super) const TASK_ACTIONABLE: &str =
+    "closed_at IS NULL AND escalated_at IS NULL AND is_escalated IS NOT TRUE";
+
 pub(super) async fn lock_task(
     tx: &Transaction<'_>,
     project: Uuid,
@@ -82,13 +86,11 @@ pub(super) async fn lock_task(
         return Ok(None);
     };
     let id = Uuid::parse_str(&id)?;
-    let row = tx
-        .query_opt(
-            "SELECT id, seq_num, claimed_by_session_id, state_bucket IN ('ready', 'in_progress')
-         FROM tasks WHERE project_id = $1 AND id = $2 FOR UPDATE",
-            &[&project, &id],
-        )
-        .await?;
+    let query = format!(
+        "SELECT id, seq_num, claimed_by_session_id, ({TASK_ACTIONABLE})
+         FROM tasks WHERE project_id = $1 AND id = $2 FOR UPDATE"
+    );
+    let row = tx.query_opt(&query, &[&project, &id]).await?;
     row.map(|row| {
         Ok(Task {
             id: row.try_get(0)?,

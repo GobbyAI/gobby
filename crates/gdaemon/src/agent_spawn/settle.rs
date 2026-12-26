@@ -12,7 +12,7 @@ use gobby_terminals::workspace_placement::{bind_owned, rollback_owned};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::admission::{Attempt, Seat};
+use super::admission::{Attempt, Seat, TASK_ACTIONABLE};
 
 /// Commit the launch receipt, state and claim together. Only the admission's
 /// owner can transfer a claim, and a task changed since admission is left alone.
@@ -112,27 +112,26 @@ pub(super) async fn started(
 async fn transfer_claim(tx: &Transaction<'_>, attempt: &Attempt, task: Uuid) -> anyhow::Result<()> {
     let run = attempt.identity.run_id;
     let child = attempt.identity.child_session_id;
-    let row = tx
-        .query_opt(
-            "SELECT claimed_by_session_id FROM tasks
-             WHERE id = $1 AND state_bucket IN ('ready', 'in_progress')
+    let query = format!(
+        "SELECT claimed_by_session_id FROM tasks
+             WHERE id = $1 AND ({TASK_ACTIONABLE})
                AND (claimed_by_session_id IS NULL OR claimed_by_session_id = $2)
                AND EXISTS (SELECT 1 FROM task_dispatch_mutex WHERE task_id = $1 AND run_id = $3)
-             FOR UPDATE",
-            &[&task, &attempt.actor, &run],
-        )
-        .await?;
+             FOR UPDATE"
+    );
+    let row = tx.query_opt(&query, &[&task, &attempt.actor, &run]).await?;
     let Some(row) = row else {
         tx.execute(
             "UPDATE agent_runs SET claimed_session_id = NULL WHERE id = $1",
             &[&run],
         )
         .await?;
+        tracing::info!(run_id = %run, task_id = %task, "Skipped task claim transfer at agent startup");
         return Ok(());
     };
     let prior: Option<Uuid> = row.try_get(0)?;
     tx.execute(
-        "UPDATE tasks SET claimed_by_session_id = $1, state_bucket = 'in_progress', updated_at = now()
+        "UPDATE tasks SET claimed_by_session_id = $1, updated_at = now()
          WHERE id = $2",
         &[&child, &task],
     )
