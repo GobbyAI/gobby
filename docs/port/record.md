@@ -10792,3 +10792,23 @@ Before issuing the production proof, #27437 must verify the installed hook and
 ensure the executable and its parent directories are unwritable by the agent
 sandbox. An SRT launch also requires the proof to bind the exact immutable
 configuration bytes loaded by the wrapper.
+
+Before registering the host, require it to refuse every sandbox policy other
+than `Enabled`, even with a matching launch proof. A fake-child test must verify
+the refusal and confirm that no child starts. See “AGY launch proof and web-chat
+tool decisions (#27437)” for the production issuer's launch binding and
+enforcement requirements.
+
+AGY output has no per-prompt correlation ID. A duplicate terminal result that
+arrives after the next prompt write begins can appear to belong to that prompt.
+The host requires a terminal result to have been read before reusing the process
+and checks for unread stdout during preparation and immediately before writing.
+Before activation, run the host with real AGY to determine whether delayed
+terminal results occur, and obtain Windows runtime evidence for the host.
+
+Web chat Plan mode currently admits only `plans/*.md` directly in the provider's
+own directory (#27267, `990ff6e1`). Before activating AGY, verify where AGY
+1.1.21 actually writes its plans. The fixture uses
+`antigravity-cli/brain/<conversation>/`. If real AGY uses that location, admit
+only Markdown belonging to the chat's own conversation and test both admission
+and refusal.
