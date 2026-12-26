@@ -79,6 +79,12 @@ fn prompt(sequence: usize, text: &str) -> Value {
     })
 }
 
+fn prompt_ack(sequence: usize) -> Value {
+    let mut reply = response(json!({}));
+    reply["id"] = json!(format!("gobby-message-{sequence}"));
+    reply
+}
+
 fn completed(frames: &[Value], request: &str) -> usize {
     frames
         .iter()
@@ -365,13 +371,15 @@ async fn child_receives_compaction_context_on_both_prompts_with_persona_only_on_
     let first = prompt(2, &fixture.expected_prompt("first fixture message", true));
     let second = prompt(3, &fixture.expected_prompt("second fixture message", false));
     fixture.set_script(&format!(
-        "{START}reply-json-rpc {}\nexpect-stdin-json {first}\nstdout {}\nstdout {}\n\
-         expect-stdin-json {second}\nstdout {}\nstdout {}\nhang\n",
+        "{START}reply-json-rpc {}\nexpect-stdin-json {first}\nstdout {first_ack}\nstdout {}\nstdout {}\n\
+         expect-stdin-json {second}\nstdout {second_ack}\nstdout {}\nstdout {}\nhang\n",
         initialized(),
         text(),
         idle(),
         text(),
         idle(),
+        first_ack = prompt_ack(2),
+        second_ack = prompt_ack(3),
     ));
     assert_eq!(
         fixture.turn("first", "first fixture message").await,
@@ -405,14 +413,16 @@ async fn partial_prompt_write_does_not_acknowledge_or_consume_owed_context() {
     fixture.set_script(&format!(
         "{START}reply-json-rpc {}\nexit-after-stdin-byte\n\
          launch 2\nexpect-stdin-json {}\nstdout {resume_reply}\n\
-         expect-stdin-json {retry}\nstdout {}\nstdout {}\n\
-         expect-stdin-json {next}\nstdout {}\nstdout {}\nhang\n",
+         expect-stdin-json {retry}\nstdout {retry_ack}\nstdout {}\nstdout {}\n\
+         expect-stdin-json {next}\nstdout {next_ack}\nstdout {}\nstdout {}\nhang\n",
         initialized(),
         fixture.expected_resume(),
         text(),
         idle(),
         text(),
         idle(),
+        retry_ack = prompt_ack(2),
+        next_ack = prompt_ack(3),
     ));
     fixture.stage_context(OWED);
 
