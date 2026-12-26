@@ -97,7 +97,7 @@ pub(crate) async fn attempt_for_worker_test<C: WorkerChannel + Send + 'static>(
         CompletionHandoff::Composed {
             run_id,
             result: None,
-            message: None,
+            message: "Agent completed".to_owned(),
         }
     } else {
         existing(run_id)
@@ -168,7 +168,7 @@ async fn a_completion_retry_keeps_the_authority_captured_at_admission() -> Resul
         CompletionHandoff::Composed {
             run_id: RUN,
             result: None,
-            message: None,
+            message: "Agent completed".to_owned(),
         },
     ] {
         let worker = rig([Answer::Reply(json!(true)), Answer::Reply(json!(true))]);
