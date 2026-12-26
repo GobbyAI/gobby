@@ -905,6 +905,22 @@ async fn reconciliation_continues_after_a_database_error_for_one_checkout() -> R
     fixture.source_checkout().await?;
     let blocked = fixture.checkout(Kind::Worktree, "a-blocked")?;
     let eligible = fixture.checkout(Kind::Worktree, "b-eligible")?;
+    let listing = Command::new("git")
+        .current_dir(&fixture.source)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()?;
+    ensure!(listing.status.success(), "list fixture worktrees");
+    let listing = String::from_utf8(listing.stdout)?;
+    let blocked_entry = listing
+        .find(&format!("worktree {}\0", path(&blocked)?))
+        .context("blocked worktree in Git listing")?;
+    let eligible_entry = listing
+        .find(&format!("worktree {}\0", path(&eligible)?))
+        .context("eligible worktree in Git listing")?;
+    assert!(
+        blocked_entry < eligible_entry,
+        "blocked checkout must be visited first"
+    );
     fixture
         .pool
         .get()
