@@ -184,8 +184,15 @@ async fn an_identity_is_linked_only_under_the_lease() -> Result<()> {
 #[tokio::test]
 async fn a_telegram_target_is_set_only_under_the_lease() -> Result<()> {
     writes_only_under_the_lease(async |pool, planted| {
-        store::set_telegram_agent_target(pool, planted.channel, "dm:42", Some(planted.session))
-            .await
+        store::set_telegram_agent_target(
+            pool,
+            planted.channel,
+            "dm:42",
+            Some(planted.session),
+            &[planted.session],
+        )
+        .await
+        .map(drop)
     })
     .await
 }
@@ -193,7 +200,9 @@ async fn a_telegram_target_is_set_only_under_the_lease() -> Result<()> {
 #[tokio::test]
 async fn a_telegram_target_is_cleared_only_under_the_lease() -> Result<()> {
     writes_only_under_the_lease(async |pool, planted| {
-        store::set_telegram_agent_target(pool, planted.channel, "dm:42", None).await
+        store::set_telegram_agent_target(pool, planted.channel, "dm:42", None, &[planted.session])
+            .await
+            .map(drop)
     })
     .await
 }

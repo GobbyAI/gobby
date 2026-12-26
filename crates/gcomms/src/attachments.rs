@@ -181,6 +181,7 @@ pub trait BindingComms: Send + Sync {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
+        retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>>;
 
     /// Cancels the session's queued transcript-mirror messages (Python's

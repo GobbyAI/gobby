@@ -1,12 +1,12 @@
 //! The locked half of `_attach_conversation_unchecked`, owned by one spawned task: it awaits
-//! the durable write (the commit point), publishes holder, offset and managed flag, then
-//! cancels as cleanup. It owns the gate too, so a dropped caller never splits the outcome.
+//! the durable target and queue transaction, then publishes holder, offset and managed flag.
+//! It owns the gate too, so a dropped caller never splits the outcome.
 
 use std::sync::{Mutex, PoisonError};
 
 use uuid::Uuid;
 
-use super::clear::Gate;
+use super::clear::{Gate, commit_unknown};
 use super::{BindingComms, BindingError, BindingState, Claim, ConversationBindings, Refusal};
 
 /// A transcript cancel that failed after its binding committed: logged, never refused.
@@ -45,7 +45,7 @@ impl ConversationBindings {
     }
 }
 
-/// Writes the claim, publishes it, then cancels the transcript queues it displaced.
+/// Retires the managed queue with the target before the local holder becomes visible.
 async fn publish(
     comms: &dyn BindingComms,
     state: &Mutex<BindingState>,
@@ -54,17 +54,35 @@ async fn publish(
     let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
     let key = claim.key;
     let session_id = claim.session_id;
+    let previous = lock().holder(&key);
+    let is_new_holder = claim.switching || previous != Some(session_id);
+    let displaced = previous.filter(|&old| claim.switching && old != session_id);
     if claim.managed {
-        comms
-            .set_telegram_agent_target(key.channel_id, &key.conversation_id, Some(session_id))
-            .await?;
-    }
-    let is_new_holder = claim.switching || lock().holder(&key) != Some(session_id);
-    // An unmanaged claim has written nothing durable, so its cancel failure still refuses.
-    if !claim.managed && is_new_holder {
+        let retire: Vec<_> = is_new_holder
+            .then_some(session_id)
+            .into_iter()
+            .chain(displaced)
+            .collect();
+        if let Err(error) = comms
+            .set_telegram_agent_target(
+                key.channel_id,
+                &key.conversation_id,
+                Some(session_id),
+                &retire,
+            )
+            .await
+        {
+            if commit_unknown(&error) {
+                let mut state = lock();
+                state.remove(&key);
+                state.managed.remove(&key);
+            }
+            return Err(error.into());
+        }
+    } else if is_new_holder {
         comms.cancel_transcript_messages(session_id).await?;
     }
-    let previous = {
+    {
         let mut state = lock();
         if claim.managed {
             state.managed.insert(key.clone());
@@ -73,7 +91,6 @@ async fn publish(
         if is_new_holder {
             state.mirror_offsets.insert(session_id, claim.offset);
         }
-        let previous = state.holder(&key);
         if claim.switching {
             // Python's pop-then-assign: the key goes last.
             state.remove(&key);
@@ -81,20 +98,12 @@ async fn publish(
         } else {
             state.set_holder(key, session_id);
         }
-        previous
-    };
-    // The claim is committed and published: a cancel failure from here is only logged.
-    let mut displaced = Vec::new();
-    if claim.managed && is_new_holder {
-        displaced.push(session_id);
     }
-    if claim.switching {
-        displaced.extend(previous.filter(|&previous| previous != session_id));
-    }
-    for session_id in displaced {
-        if comms.cancel_transcript_messages(session_id).await.is_err() {
-            cancel_failed(session_id);
-        }
+    if !claim.managed
+        && let Some(displaced) = displaced
+        && comms.cancel_transcript_messages(displaced).await.is_err()
+    {
+        cancel_failed(displaced);
     }
     Ok(())
 }

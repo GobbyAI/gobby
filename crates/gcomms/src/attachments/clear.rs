@@ -64,8 +64,8 @@ impl ConversationBindings {
     }
 }
 
-/// Cancels the holder's transcript queue, clears memory, then clears the durable target; a
-/// definite write failure puts the holder and its flag back where they were.
+/// Retire the queue and target before removing the local holder. An unknown outcome also
+/// removes the local holder so it cannot authorize delivery before reconciliation.
 async fn clear(
     comms: &dyn BindingComms,
     state: &Mutex<BindingState>,
@@ -73,45 +73,38 @@ async fn clear(
     expected_session_id: Uuid,
 ) -> Result<bool, BindingError> {
     let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
-    comms
-        .cancel_transcript_messages(expected_session_id)
-        .await?;
-    // Memory is cleared before the durable clear. The raw remover refuses managed keys, so a
-    // managed holder is still this one; an unmanaged one may already be gone.
-    let (next, managed) = {
-        let mut state = lock();
-        let next = state
-            .position(key.channel_id, &key.conversation_id)
-            .filter(|&at| state.holders[at].1 == expected_session_id)
-            .and_then(|at| {
-                state.holders.remove(at);
-                state.holders.get(at).map(|(next, _)| next.clone())
-            });
-        (next, state.managed.remove(&key))
-    };
-    if !managed {
-        return Ok(true);
-    }
-    let Err(error) = comms
-        .set_telegram_agent_target(key.channel_id, &key.conversation_id, None)
-        .await
-    else {
-        return Ok(true);
-    };
-    if let StoreError::Transaction(TransactionError::IndeterminateCommit(_)) = error {
-        // The clear may have committed, so memory stays cleared.
-        tracing::warn!(
-            error_kind = "indeterminate_commit",
-            "binding clear kept cleared"
-        );
+    let managed = lock().managed.contains(&key);
+    let result = if managed {
+        comms
+            .set_telegram_agent_target(
+                key.channel_id,
+                &key.conversation_id,
+                None,
+                &[expected_session_id],
+            )
+            .await
     } else {
-        // Nothing was written: the flag and the holder go back where they were.
+        comms.cancel_transcript_messages(expected_session_id).await
+    };
+    if result.is_ok()
+        || result
+            .as_ref()
+            .is_err_and(|error| managed && commit_unknown(error))
+    {
         let mut state = lock();
-        let at = next
-            .and_then(|next| state.position(next.channel_id, &next.conversation_id))
-            .unwrap_or(state.holders.len());
-        state.holders.insert(at, (key.clone(), expected_session_id));
-        state.managed.insert(key);
+        if state.holder(&key) == Some(expected_session_id) {
+            state.remove(&key);
+            state.managed.remove(&key);
+        }
     }
-    Err(error.into())
+    result.map(|()| true).map_err(Into::into)
+}
+
+pub(super) fn commit_unknown(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Transaction(
+            TransactionError::IndeterminateCommit(_) | TransactionError::IndeterminateCommitTimeout
+        )
+    )
 }

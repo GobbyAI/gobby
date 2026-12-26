@@ -33,6 +33,7 @@ use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::comms_activation::{
     CommsActivation, NativeCommsInputs, OperatorIo, OperatorIoInputs,
 };
@@ -117,7 +118,16 @@ impl Rig {
                 &[&machine, &machine.to_string(), &owner],
             )
             .await?;
+        let deployment = "native-comms-operator-fixture";
+        connection
+            .execute(
+                "INSERT INTO deployment_runtime \
+                 (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'synthetic')",
+                &[&deployment],
+            )
+            .await?;
         drop(connection);
+        pool.rebind_fence(WriteFence::new(deployment, 1));
         let actions = Arc::new(Actions::new(pool.clone()));
         let adapters = Arc::new(Adapters(Mutex::new(adapters.into_iter().collect())));
         let mut active_values =

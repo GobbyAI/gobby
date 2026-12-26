@@ -100,15 +100,17 @@ enum Call {
         channel_id: Uuid,
         conversation_id: String,
         session_id: Option<Uuid>,
+        retire_sessions: Vec<Uuid>,
     },
     Cancel(Uuid),
 }
 
-fn set_target(conversation_id: &str, session_id: Option<Uuid>) -> Call {
+fn set_target(conversation_id: &str, session_id: Option<Uuid>, retire_sessions: &[Uuid]) -> Call {
     Call::SetTarget {
         channel_id: CHANNEL_ID,
         conversation_id: conversation_id.to_owned(),
         session_id,
+        retire_sessions: retire_sessions.to_vec(),
     }
 }
 
@@ -242,8 +244,15 @@ impl BindingComms for Fake {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
+        retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
+            let cancel_gate = if retire_sessions.is_empty() {
+                None
+            } else {
+                lock(&self.world).cancel_gate.clone()
+            };
+            pass(cancel_gate).await;
             let gate = {
                 let mut guard = lock(&self.world);
                 let world = &mut *guard;
@@ -251,8 +260,9 @@ impl BindingComms for Fake {
                     channel_id,
                     conversation_id: conversation_id.to_owned(),
                     session_id,
+                    retire_sessions: retire_sessions.to_vec(),
                 });
-                if world.fail_target_writes {
+                if world.fail_target_writes || (world.fail_cancels && !retire_sessions.is_empty()) {
                     return Err(StoreError::Direction);
                 }
                 for channel in world.stored.iter_mut().chain(world.active.iter_mut()) {
@@ -473,7 +483,7 @@ async fn attachment_requires_project_ownership_before_target_writes() {
                 .collect();
             assert_eq!(
                 writes,
-                vec![set_target("dm:42", Some(HOLDER))],
+                vec![set_target("dm:42", Some(HOLDER), &[HOLDER])],
                 "{ownership}"
             );
             assert_eq!(harness.live("dm:42").await, Some(HOLDER), "{ownership}");
@@ -583,14 +593,10 @@ async fn switch_replaces_holder_atomically() {
         assert_eq!(harness.live("dm:99").await, Some(LANE));
         assert_eq!(harness.destination(HOLDER).await, None);
         assert_eq!(harness.destination(LANE).await.as_deref(), Some("dm:99"));
-        // The new holder is persisted and its stale queue cancelled, then the replaced one's.
+        // The target mutation retires both the incoming and displaced queues.
         assert_eq!(
             harness.calls()[attach_calls..],
-            [
-                set_target("dm:99", Some(LANE)),
-                Call::Cancel(LANE),
-                Call::Cancel(HOLDER),
-            ],
+            [set_target("dm:99", Some(LANE), &[LANE, HOLDER])],
             "{lane_project}"
         );
         assert_eq!(harness.stored_targets(), json!({"dm:99": LANE.to_string()}));
@@ -948,7 +954,7 @@ async fn clear_only_while_the_expected_holder_holds() {
 
     assert!(matches!(cleared, Ok(true)), "{cleared:?}");
     let mut expected = after_attach;
-    expected.extend([Call::Cancel(HOLDER), set_target("dm:42", None)]);
+    expected.push(set_target("dm:42", None, &[HOLDER]));
     assert_eq!(harness.calls(), expected);
     assert_eq!(harness.bindings.raw_holder(CHANNEL_ID, "dm:42"), None);
     assert!(harness.bindings.raw_bindings().is_empty());
@@ -997,8 +1003,7 @@ async fn detach_refuses_a_non_holder_and_an_unknown_channel() {
     );
 }
 
-/// The holder check is live: another session takes a conversation whose holder has ended,
-/// without cancelling the ended holder's queue (only a switch cancels the replaced holder).
+/// The holder check is live: another session can take a conversation whose holder has ended.
 #[tokio::test]
 async fn another_session_takes_over_an_ended_holder() {
     let harness = Harness::new(telegram_channel());
@@ -1017,7 +1022,7 @@ async fn another_session_takes_over_an_ended_holder() {
     assert_eq!(harness.live("dm:42").await, Some(OTHER));
     assert_eq!(
         harness.calls()[attach_calls..],
-        [set_target("dm:42", Some(OTHER)), Call::Cancel(OTHER)]
+        [set_target("dm:42", Some(OTHER), &[OTHER])]
     );
     assert_eq!(
         harness.stored_targets(),
@@ -1115,7 +1120,7 @@ async fn failed_switch_restores_the_previous_holder() {
     );
     assert_eq!(
         harness.calls()[attach_calls..],
-        [set_target("dm:99", Some(LANE))],
+        [set_target("dm:99", Some(LANE), &[LANE, HOLDER])],
         "the failed write is the switch's only call: no holder is cancelled"
     );
 
@@ -1213,7 +1218,7 @@ async fn attach_requires_an_active_telegram_channel() {
 }
 
 #[tokio::test]
-async fn cancel_failure_after_the_stored_target_keeps_the_attachment() {
+async fn cancel_failure_rolls_back_managed_target_mutations() {
     let harness = Harness::new(telegram_channel());
     harness.add_session(BindingSession {
         transcript_path: Some(TRANSCRIPT.to_owned()),
@@ -1224,25 +1229,22 @@ async fn cancel_failure_after_the_stored_target_keeps_the_attachment() {
         .transcript_sizes
         .insert(TRANSCRIPT.to_owned(), 1234);
     harness.world().fail_cancels = true;
+    let before = harness.stored_targets();
 
-    // The stored target is the commit point: a later cancel failure cannot undo it.
     let managed = harness
         .bindings
         .attach_conversation(CHANNEL, "dm:42", HOLDER)
         .await;
     assert!(
-        managed.is_ok(),
-        "managed attach after its commit: {managed:?}"
+        matches!(managed, Err(BindingError::Store(_))),
+        "{managed:?}"
     );
-    assert_eq!(harness.live("dm:42").await, Some(HOLDER));
-    assert_eq!(
-        harness.stored_targets(),
-        json!({"dm:42": HOLDER.to_string()})
-    );
-    assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 1234);
+    assert_eq!(harness.live("dm:42").await, None);
+    assert_eq!(harness.stored_targets(), before);
+    assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 0);
     assert_eq!(
         harness.calls(),
-        vec![set_target("dm:42", Some(HOLDER)), Call::Cancel(HOLDER)]
+        vec![set_target("dm:42", Some(HOLDER), &[HOLDER])]
     );
 
     // An unmanaged attach writes nothing durable, so its cancel failure still refuses.
@@ -1256,30 +1258,28 @@ async fn cancel_failure_after_the_stored_target_keeps_the_attachment() {
         "{unmanaged:?}"
     );
     assert_eq!(harness.bindings.raw_holder(CHANNEL_ID, "group:7"), None);
-    assert_eq!(
-        raw_keys(&harness.bindings),
-        BTreeSet::from([("dm:42".to_owned(), HOLDER, true)])
-    );
+    assert!(raw_keys(&harness.bindings).is_empty());
 
-    // A switch is published at its commit, so neither cancel failure refuses it.
+    harness.world().fail_cancels = false;
+    harness.attach("dm:42", HOLDER).await;
+    harness.world().fail_cancels = true;
     harness.add_session(session(LANE, PROJECT_ID));
     let switched = harness
         .bindings
         .switch_conversation(CHANNEL, CHANNEL_ID, "dm:42", LANE)
         .await;
     assert!(
-        switched.is_ok(),
-        "managed switch after its commit: {switched:?}"
+        matches!(switched, Err(BindingError::Store(_))),
+        "{switched:?}"
     );
-    assert_eq!(harness.live("dm:42").await, Some(LANE));
-    assert_eq!(harness.stored_targets(), json!({"dm:42": LANE.to_string()}));
+    assert_eq!(harness.live("dm:42").await, Some(HOLDER));
+    assert_eq!(
+        harness.stored_targets(),
+        json!({"dm:42": HOLDER.to_string()})
+    );
     let calls = harness.calls();
     assert!(
-        calls.ends_with(&[
-            set_target("dm:42", Some(LANE)),
-            Call::Cancel(LANE),
-            Call::Cancel(HOLDER),
-        ]),
+        calls.ends_with(&[set_target("dm:42", Some(LANE), &[LANE, HOLDER])]),
         "{calls:?}"
     );
 }
@@ -1363,9 +1363,7 @@ async fn drop_at_gate_then_check(harness: &Harness, gate: &Gate) {
     }
     gate.release.notify_one();
     let settled = tokio::time::timeout(WAIT, async {
-        while harness.live("dm:42").await != Some(HOLDER)
-            || !harness.calls().contains(&Call::Cancel(HOLDER))
-        {
+        while harness.live("dm:42").await != Some(HOLDER) {
             tokio::task::yield_now().await;
         }
     })
@@ -1387,12 +1385,12 @@ async fn drop_at_gate_then_check(harness: &Harness, gate: &Gate) {
     assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 1234);
     assert_eq!(
         harness.calls(),
-        vec![set_target("dm:42", Some(HOLDER)), Call::Cancel(HOLDER)]
+        vec![set_target("dm:42", Some(HOLDER), &[HOLDER])]
     );
 }
 
 /// A caller dropped while its committed target write is still being awaited: the holder,
-/// managed flag and offset still publish, and the cleanup cancel still runs.
+/// managed flag and offset still publish after the durable queue retirement.
 #[tokio::test]
 async fn dropped_attach_during_its_target_write_still_publishes() {
     let gate = Arc::new(Gate::default());
@@ -1400,8 +1398,8 @@ async fn dropped_attach_during_its_target_write_still_publishes() {
     drop_at_gate_then_check(&harness, &gate).await;
 }
 
-/// A caller dropped during the cleanup cancel after its target committed: the holder,
-/// managed flag and offset are already published, and the cancel still completes.
+/// A caller dropped during the durable queue cancellation still gets a complete commit
+/// before the holder, managed flag and offset are published.
 #[tokio::test]
 async fn dropped_attach_during_its_cancel_still_publishes() {
     let gate = Arc::new(Gate::default());
@@ -1470,7 +1468,7 @@ async fn new_holder_records_mirror_offset_and_cancels_once() {
     assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 1234);
     assert_eq!(
         harness.calls(),
-        vec![set_target("dm:42", Some(HOLDER)), Call::Cancel(HOLDER)]
+        vec![set_target("dm:42", Some(HOLDER), &[HOLDER])]
     );
 
     // Re-attaching the same holder keeps its offset and cancels nothing more.
@@ -1483,9 +1481,8 @@ async fn new_holder_records_mirror_offset_and_cancels_once() {
     assert_eq!(
         harness.calls(),
         vec![
-            set_target("dm:42", Some(HOLDER)),
-            Call::Cancel(HOLDER),
-            set_target("dm:42", Some(HOLDER)),
+            set_target("dm:42", Some(HOLDER), &[HOLDER]),
+            set_target("dm:42", Some(HOLDER), &[]),
         ]
     );
     assert_eq!(harness.bindings.attachment_mirror_offset(OTHER), 0);
@@ -1759,6 +1756,20 @@ async fn tool_refusals_carry_python_text() {
 
 // The store.
 
+async fn arm_target_fixture(db: &hub::Fixture) -> anyhow::Result<()> {
+    let deployment = "comms-attachment-store-fixture";
+    db.client
+        .execute(
+            "INSERT INTO deployment_runtime \
+             (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'synthetic')",
+            &[&deployment],
+        )
+        .await?;
+    db.pool
+        .rebind_fence(gobby_core::write_fence::WriteFence::new(deployment, 1));
+    Ok(())
+}
+
 /// Setting and clearing targets keeps every other configuration key and target, and leaves
 /// the map in the shape Python reads: `{"<conversation_id>": "<session uuid text>"}`. Needs
 /// the test hub; without one it returns early.
@@ -1767,6 +1778,7 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
     let Some(db) = hub::Fixture::open().await? else {
         return Ok(());
     };
+    arm_target_fixture(&db).await?;
     db.client
         .execute(
             "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json) \
@@ -1781,7 +1793,7 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
             .map(|channel| channel.map(|channel| Value::Object(channel.config_json)))
     };
 
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:99", Some(HOLDER)).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:99", Some(HOLDER), &[]).await?;
     assert_eq!(
         read().await?,
         Some(json!({
@@ -1789,8 +1801,8 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
             "telegram_agent_targets": {"dm:99": HOLDER.to_string()},
         }))
     );
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "topic:5:6", Some(LANE)).await?;
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:99", None).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "topic:5:6", Some(LANE), &[]).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:99", None, &[]).await?;
     assert_eq!(
         read().await?,
         Some(json!({
@@ -1798,7 +1810,7 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
             "telegram_agent_targets": {"topic:5:6": LANE.to_string()},
         }))
     );
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "topic:5:6", None).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "topic:5:6", None, &[]).await?;
     assert_eq!(
         read().await?,
         Some(json!({
@@ -1824,6 +1836,7 @@ async fn target_writes_leave_other_config_keys_byte_equal() -> anyhow::Result<()
     let Some(db) = hub::Fixture::open().await? else {
         return Ok(());
     };
+    arm_target_fixture(&db).await?;
     db.client
         .execute(
             "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json) \
@@ -1851,22 +1864,22 @@ async fn target_writes_leave_other_config_keys_byte_equal() -> anyhow::Result<()
     let (before, targets) = read().await?;
     assert_eq!(targets, None);
 
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", Some(HOLDER)).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", Some(HOLDER), &[]).await?;
     let (after_set, targets) = read().await?;
     assert_eq!(after_set, before, "set leaves the other keys byte-equal");
     assert_eq!(targets, Some(json!({"dm:42": HOLDER.to_string()})));
 
     let hostile = "dm:1'}, \"webhook_secret\": \"x";
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, Some(HOLDER)).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, Some(HOLDER), &[]).await?;
     let (after_hostile, targets) = read().await?;
     assert_eq!(after_hostile, before, "a quoted key is data, not SQL");
     assert_eq!(
         targets,
         Some(json!({"dm:42": HOLDER.to_string(), hostile: HOLDER.to_string()}))
     );
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, None).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, hostile, None, &[]).await?;
 
-    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", None).await?;
+    store::set_telegram_agent_target(&db.pool, CHANNEL_ID, "dm:42", None, &[]).await?;
     let (after_clear, targets) = read().await?;
     assert_eq!(
         after_clear, before,

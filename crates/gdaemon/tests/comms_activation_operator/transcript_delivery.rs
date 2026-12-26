@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gobby_comms::store::{self, MessageQuery};
-use gobby_core::write_fence::WriteFence;
 use serde_json::{Map, json};
 use uuid::Uuid;
 
@@ -292,8 +291,12 @@ async fn a_restarted_owner_never_sees_a_new_target_with_the_old_queue() -> Resul
     );
 
     rig.activation.runtime().stop().await;
-    assert_restart_restores_retired_attachment(&rig, &telegram, &channel.name, session, queued)
-        .await
+    assert!(
+        assert_restart_restores_retired_attachment(&rig, &telegram, &channel.name, session, queued)
+            .await?
+            .is_empty()
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -307,17 +310,31 @@ async fn committed_same_tuple_reattach_restores_no_old_transcript_queue() -> Res
     // Only storage participates until the fresh owner is composed. There is no old
     // in-memory holder to publish either durable target mutation.
     let conversation = format!("dm:{CHAT}");
-    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session)).await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
+        .await?;
     let queued = seed_transcript_queue(&rig, channel.id, session).await?;
-    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, None).await?;
+    // Empty caller inputs force the store to find the displaced holder under its row lock.
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, None, &[]).await?;
     assert_eq!(
         rig.config(&channel).await?["telegram_agent_targets"],
         json!({})
     );
-    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session)).await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
+        .await?;
+    let new = seed_transcript_row(&rig, channel.id, session, "after-reattach", "pending").await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
+        .await?;
 
-    assert_restart_restores_retired_attachment(&rig, &telegram, &channel.name, session, queued)
-        .await
+    assert_eq!(
+        assert_restart_restores_retired_attachment(&rig, &telegram, &channel.name, session, queued)
+            .await?,
+        [new]
+    );
+    let row = store::get_message(&rig.pool, new)
+        .await?
+        .context("new transcript row")?;
+    assert_eq!(row.status, "pending");
+    Ok(())
 }
 
 async fn assert_restart_restores_retired_attachment(
@@ -326,7 +343,7 @@ async fn assert_restart_restores_retired_attachment(
     channel_name: &str,
     session: Uuid,
     queued: [(Uuid, &str); 2],
-) -> Result<()> {
+) -> Result<Vec<Uuid>> {
     let restarted = restart_transcript_owner(rig, telegram)?;
     let stored = store::channel_by_name(&rig.pool, channel_name)
         .await?
@@ -363,14 +380,10 @@ async fn assert_restart_restores_retired_attachment(
             "committed target retired the old queue"
         );
     }
-    assert!(
-        gobby_comms::outbound::transcript::retryable(&rig.pool, session)
-            .await?
-            .is_empty()
-    );
+    let ready = gobby_comms::outbound::transcript::retryable(&rig.pool, session).await?;
     assert!(telegram.calls("sendMessage").is_empty());
     restarted.runtime().stop().await;
-    Ok(())
+    Ok(ready.into_iter().map(|row| row.id).collect())
 }
 
 fn restart_transcript_owner(rig: &Rig, telegram: &TelegramLoopback) -> Result<CommsActivation> {
@@ -412,21 +425,32 @@ async fn seed_transcript_queue(
     channel_id: Uuid,
     session: Uuid,
 ) -> Result<[(Uuid, &'static str); 2]> {
-    let rows = [(Uuid::new_v4(), "pending"), (Uuid::new_v4(), "failed")];
-    for (id, status) in rows {
-        let metadata = json!({"transcript_message_id": format!("queued-{status}")});
-        rig.pool
-            .get()
-            .await?
-            .execute(
-                "INSERT INTO comms_messages \
-                 (id, channel_id, direction, content, content_type, session_id, status, metadata_json) \
-                 VALUES ($1, $2, 'outbound', 'queued transcript', 'text', $3, $4, $5)",
-                &[&id, &channel_id, &session, &status, &metadata],
-            )
-            .await?;
-    }
-    Ok(rows)
+    let pending =
+        seed_transcript_row(rig, channel_id, session, "queued-pending", "pending").await?;
+    let failed = seed_transcript_row(rig, channel_id, session, "queued-failed", "failed").await?;
+    Ok([(pending, "pending"), (failed, "failed")])
+}
+
+async fn seed_transcript_row(
+    rig: &Rig,
+    channel_id: Uuid,
+    session: Uuid,
+    key: &str,
+    status: &str,
+) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    let metadata = json!({"transcript_message_id": key});
+    rig.pool
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO comms_messages \
+             (id, channel_id, direction, content, content_type, session_id, status, metadata_json) \
+             VALUES ($1, $2, 'outbound', 'queued transcript', 'text', $3, $4, $5)",
+            &[&id, &channel_id, &session, &status, &metadata],
+        )
+        .await?;
+    Ok(id)
 }
 
 fn block_order(index: u32) -> Map<String, serde_json::Value> {
@@ -452,17 +476,6 @@ async fn rig_with_channel(attach: bool) -> Result<(Rig, TelegramLoopback, Uuid)>
         },
     )
     .await?;
-    let deployment = "native-transcript-fixture";
-    rig.pool
-        .get()
-        .await?
-        .execute(
-            "INSERT INTO deployment_runtime \
-             (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'synthetic')",
-            &[&deployment],
-        )
-        .await?;
-    rig.pool.rebind_fence(WriteFence::new(deployment, 1));
     let project = rig.project().await?;
     let session = rig.session(project, "active", "codex", None).await?;
     let channel = telegram_channel("native-transcript", project);

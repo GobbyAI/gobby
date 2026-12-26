@@ -530,13 +530,19 @@ impl BindingComms for TelegramPublisher {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
+        retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
-        Box::pin(store::set_telegram_agent_target(
-            &self.pool,
-            channel_id,
-            conversation_id,
-            session_id,
-        ))
+        Box::pin(async move {
+            store::set_telegram_agent_target(
+                &self.pool,
+                channel_id,
+                conversation_id,
+                session_id,
+                retire_sessions,
+            )
+            .await
+            .map(drop)
+        })
     }
 
     fn cancel_transcript_messages(&self, _: Uuid) -> BoxFut<'_, Result<(), StoreError>> {

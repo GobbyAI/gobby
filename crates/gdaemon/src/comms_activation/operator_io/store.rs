@@ -143,52 +143,43 @@ impl BindingComms for OperatorStore {
         id: Uuid,
         conversation: &'a str,
         session: Option<Uuid>,
+        retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let store = self.clone();
             let conversation = conversation.to_owned();
+            let retire_sessions = retire_sessions.to_vec();
             let admitted = ADMITTED.try_with(ActiveChannel::clone).ok();
             tokio::spawn(async move {
                 let _write = store.writes.lock().await;
                 let selected = store.select(id).ok_or(StoreError::Insert)?;
                 // A reconnect since the press's admission refuses it before anything is written.
-                if admitted.is_some_and(|admitted| !Arc::ptr_eq(&admitted.adapter, &selected.adapter)) {
+                if admitted
+                    .is_some_and(|admitted| !Arc::ptr_eq(&admitted.adapter, &selected.adapter))
+                {
                     return Err(StoreError::Insert);
                 }
-                let target = session.map(|id| id.to_string());
-                let targets = store.pool.transaction(None, async |tx| {
-                    let row = tx.query_opt(
-                    "UPDATE comms_channels SET config_json = jsonb_set(config_json, '{telegram_agent_targets}',
-                        CASE WHEN $3::text IS NULL THEN COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) - $2::text
-                        ELSE COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) || jsonb_build_object($2::text, $3::text) END)
-                     WHERE id = $1 AND enabled AND channel_type = 'telegram'
-                     RETURNING config_json->'telegram_agent_targets'",
-                    &[&id, &conversation, &target],
-                    ).await?.ok_or(StoreError::Insert)?;
-                    Ok::<_, StoreError>(row.try_get(0)?)
-                }).await?;
-                store.mirror(&selected, &Map::from_iter([(TELEGRAM_AGENT_TARGETS.into(), targets)]));
+                let targets = store::set_telegram_agent_target(
+                    &store.pool,
+                    id,
+                    &conversation,
+                    session,
+                    &retire_sessions,
+                )
+                .await?;
+                store.mirror(
+                    &selected,
+                    &Map::from_iter([(TELEGRAM_AGENT_TARGETS.into(), targets)]),
+                );
                 Ok(())
-            }).await.map_err(|_| StoreError::Insert)?
+            })
+            .await
+            .map_err(|_| StoreError::Insert)?
         })
     }
 
     fn cancel_transcript_messages(&self, session: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.pool
-                .transaction(None, async |tx| {
-                    tx.execute(
-                        "UPDATE comms_messages SET status = 'cancelled',
-                   error = 'Transcript attachment changed before delivery'
-                 WHERE session_id = $1 AND metadata_json ? 'transcript_message_id'
-                   AND status IN ('pending', 'failed')",
-                        &[&session],
-                    )
-                    .await?;
-                    Ok(())
-                })
-                .await
-        })
+        Box::pin(store::cancel_transcript_messages(&self.pool, session))
     }
 
     fn transcript_offset<'a>(&'a self, path: &'a str) -> BoxFut<'a, u64> {

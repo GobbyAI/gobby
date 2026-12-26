@@ -270,63 +270,78 @@ pub async fn set_identity_session(
     .await
 }
 
-/// Python's set statement (`storage/communications.py:139-151`): the server merges one
-/// `{conversation_id: session_id}` pair into the targets map, creating the map when it is
-/// missing. Both values are bound parameters.
+/// Change one target key in the existing Python-compatible JSON map.
 const SET_TELEGRAM_AGENT_TARGET: &str = "\
 UPDATE comms_channels \
 SET config_json = jsonb_set(\
         config_json, '{telegram_agent_targets}', \
-        COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) \
-            || jsonb_build_object($2::text, $3::text), \
+        CASE WHEN $3::text IS NULL THEN \
+            COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) - $2::text \
+        ELSE COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) \
+            || jsonb_build_object($2::text, $3::text) END, \
         true\
     ), updated_at = now() \
-WHERE id = $1";
+WHERE id = $1 AND enabled AND channel_type = 'telegram' \
+RETURNING config_json->'telegram_agent_targets'";
 
-/// Python's clear statement (`storage/communications.py:125-137`): the server removes one
-/// key from the targets map, leaving `{}` after the last one. The key is a bound parameter.
-const CLEAR_TELEGRAM_AGENT_TARGET: &str = "\
-UPDATE comms_channels \
-SET config_json = jsonb_set(\
-        config_json, '{telegram_agent_targets}', \
-        COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) - $2::text, \
-        true\
-    ), updated_at = now() \
-WHERE id = $1";
-
-/// Set (`Some`) or remove (`None`) one key of the channel's
-/// `config_json.telegram_agent_targets` in one statement, leaving every other configuration
-/// key and target alone, as Python's `set_telegram_agent_target` does: the value is the
-/// session id as text, so Python reads the map back unchanged. The server applies the change
-/// to the row's current value, so the configuration is never read here, rewritten whole or
-/// returned.
+/// Mutate one durable Telegram target and retire the displaced queue in the same transaction.
+/// The named sessions also cover local dispositions such as an incoming holder's old queue.
+/// Returns the committed targets for the active overlay.
 pub async fn set_telegram_agent_target(
     pool: &Pool,
     channel_id: Uuid,
     conversation_id: &str,
     session_id: Option<Uuid>,
-) -> Result<(), StoreError> {
-    pool.transaction(None, async |tx| {
-        match session_id {
-            Some(session_id) => {
-                let session_id = session_id.to_string();
-                tx.execute(
-                    SET_TELEGRAM_AGENT_TARGET,
-                    &[&channel_id, &conversation_id, &session_id],
-                )
-                .await?;
-            }
-            None => {
-                tx.execute(
-                    CLEAR_TELEGRAM_AGENT_TARGET,
-                    &[&channel_id, &conversation_id],
-                )
-                .await?;
-            }
+    retire_sessions: &[Uuid],
+) -> Result<Value, StoreError> {
+    let target = session_id.map(|id| id.to_string());
+    pool.fenced_transaction(None, async |tx| {
+        let locked = tx
+            .query_opt(
+                "SELECT config_json->'telegram_agent_targets'->>$2::text FROM comms_channels \
+                 WHERE id = $1 AND enabled AND channel_type = 'telegram' FOR UPDATE",
+                &[&channel_id, &conversation_id],
+            )
+            .await?
+            .ok_or(StoreError::Insert)?;
+        let displaced = locked
+            .try_get::<_, Option<String>>(0)?
+            .and_then(|stored| Uuid::parse_str(&stored).ok())
+            .filter(|stored| Some(*stored) != session_id);
+        let mut retire = retire_sessions.to_vec();
+        if let Some(displaced) = displaced.filter(|stored| !retire.contains(stored)) {
+            retire.push(displaced);
         }
-        Ok(())
+        let row = tx
+            .query_one(
+                SET_TELEGRAM_AGENT_TARGET,
+                &[&channel_id, &conversation_id, &target],
+            )
+            .await?;
+        retire_transcripts_in(tx, &retire).await?;
+        Ok(row.try_get(0)?)
     })
     .await
+}
+
+/// Retire the unfinished queue when an attachment has no durable target to update.
+pub async fn cancel_transcript_messages(pool: &Pool, session: Uuid) -> Result<(), StoreError> {
+    pool.fenced_transaction(None, async |tx| retire_transcripts_in(tx, &[session]).await)
+        .await
+}
+
+async fn retire_transcripts_in(tx: &Transaction<'_>, sessions: &[Uuid]) -> Result<(), StoreError> {
+    if !sessions.is_empty() {
+        tx.execute(
+            "UPDATE comms_messages SET status = 'cancelled', \
+                 error = 'Transcript attachment changed before delivery' \
+             WHERE session_id = ANY($1::uuid[]) AND direction = 'outbound' \
+               AND metadata_json ? 'transcript_message_id' AND status IN ('pending', 'failed')",
+            &[&sessions],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Python's `list_messages` statement (`storage/communications.py:551-577`): each filter
