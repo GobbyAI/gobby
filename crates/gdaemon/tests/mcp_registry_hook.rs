@@ -37,6 +37,9 @@ mod mcp_apply_persona;
 #[path = "mcp_merge.rs"]
 mod mcp_merge;
 
+#[path = "mcp_agent_waits.rs"]
+mod mcp_agent_waits;
+
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
         Pool::build(

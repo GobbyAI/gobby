@@ -361,7 +361,11 @@ pub struct RunTerminalPort {
 }
 
 impl RunTerminalPort {
-    async fn read(&self, bound: Option<&TerminalIncarnation>) -> Option<Read> {
+    async fn read(
+        &self,
+        bound: Option<&TerminalIncarnation>,
+        expected: Option<&Terminal>,
+    ) -> Option<Read> {
         let id = self.terminal_id;
         let row = self
             .terminals
@@ -376,6 +380,20 @@ impl RunTerminalPort {
             Some(row)
                 if bound
                     .is_some_and(|bound| bound.attempt_generation != row.attempt_generation) =>
+            {
+                Read::OtherAttempt
+            }
+            Some(row)
+                if expected.is_some_and(|expected| {
+                    expected.id != row.id
+                        || expected.machine_id != row.machine_id
+                        || expected.project_id != row.project_id
+                        || expected.session_id != row.session_id
+                        || expected.agent_run_id != row.agent_run_id
+                        || expected.locator != row.locator
+                        || expected.locator_key != row.locator_key
+                        || expected.host_epoch != row.host_epoch
+                }) =>
             {
                 Read::OtherAttempt
             }
@@ -422,7 +440,7 @@ impl RunTerminalPort {
         &self,
         bound: Option<&TerminalIncarnation>,
     ) -> Result<Held<bool>, EffectFailure> {
-        let record = match self.read(bound).await {
+        let record = match self.read(bound, None).await {
             Some(Read::Row(record)) => record,
             Some(Read::OtherAttempt) => return Ok(Held::OtherAttempt),
             Some(Read::Missing) | None => return Err(failure(PRESENCE_UNPROVEN)),
@@ -443,8 +461,10 @@ impl RunTerminalPort {
     async fn capture_now(
         &self,
         bound: Option<&TerminalIncarnation>,
+        expected: Option<&Terminal>,
+        max_lines: usize,
     ) -> Result<Held<Option<CapturedOutput>>, EffectFailure> {
-        let record = match self.read(bound).await {
+        let record = match self.read(bound, expected).await {
             Some(Read::Row(record)) => record,
             Some(Read::OtherAttempt) => return Ok(Held::OtherAttempt),
             Some(Read::Missing) | None => return Err(failure(CAPTURE_UNAVAILABLE)),
@@ -473,13 +493,23 @@ impl RunTerminalPort {
         }
     }
 
+    pub(crate) async fn capture_tail(
+        &self,
+        expected: &Terminal,
+        max_lines: usize,
+    ) -> Result<Held<Option<CapturedOutput>>, EffectFailure> {
+        let bound = TerminalIncarnation::from(expected);
+        self.capture_now(Some(&bound), Some(expected), max_lines)
+            .await
+    }
+
     async fn stop_now(
         &self,
         bound: Option<&TerminalIncarnation>,
         deadline: Duration,
     ) -> StopResult {
         let end = Instant::now() + deadline;
-        let record = match self.read(bound).await {
+        let record = match self.read(bound, None).await {
             Some(Read::Row(record)) => record,
             Some(Read::OtherAttempt) => return Ok(Held::OtherAttempt),
             Some(Read::Missing) | None => return Err(failure(STOP_UNPROVEN)),
@@ -619,7 +649,9 @@ impl RunTerminal for RunTerminalPort {
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
     ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
-        Box::pin(async move { self.logged(self.capture_now(bound).await) })
+        Box::pin(
+            async move { self.logged(self.capture_now(bound, None, SNAPSHOT_MAX_LINES).await) },
+        )
     }
 
     fn stop<'a>(
