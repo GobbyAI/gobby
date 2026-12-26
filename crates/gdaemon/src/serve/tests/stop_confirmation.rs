@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -102,9 +103,95 @@ fn an_error_or_a_timeout_frees_the_slot() -> Result<()> {
             "the configured second bounds the call, took {:?}",
             started.elapsed()
         );
+        fixture.provider_ended().await?;
         fixture.configure(&["no"], json!({})).await?;
         fixture.expect("clean", &["no"]).await
     })
+}
+
+#[test]
+fn a_longer_setting_stays_under_the_fixed_ceiling() -> Result<()> {
+    isolated(
+        "a_longer_setting_stays_under_the_fixed_ceiling",
+        async |fixture| {
+            let long = json!({"gobby-tasks.validation.confirmation_timeout_seconds": 30.0});
+            fixture.configure(&["hang"], long).await?;
+            let started = Instant::now();
+            fixture.expect("unconfirmed", &["hang"]).await?;
+            let elapsed = started.elapsed();
+            ensure!(
+                (Duration::from_secs(7)..Duration::from_secs(12)).contains(&elapsed),
+                "eight seconds bound the call, took {elapsed:?}"
+            );
+            fixture.provider_ended().await?;
+            fixture.configure(&["yes"], json!({})).await?;
+            fixture.expect("confirmed", &["yes"]).await
+        },
+    )
+}
+
+#[test]
+fn a_refused_candidate_starts_nothing_and_the_next_one_answers() -> Result<()> {
+    isolated(
+        "a_refused_candidate_starts_nothing_and_the_next_one_answers",
+        async |fixture| {
+            let refused = [
+                "grok/fixture",
+                "droid/fixture",
+                "agy/fixture",
+                "endpoint:keyed/fixture",
+                "endpoint:remote/fixture",
+            ];
+            let mut with_allowed = refused.to_vec();
+            with_allowed.push("yes");
+            fixture.configure(&with_allowed, json!({})).await?;
+            fixture.expect("confirmed", &["yes"]).await?;
+            fixture.configure(&refused, json!({})).await?;
+            fixture.expect("unconfirmed", &[]).await?;
+            ensure!(
+                fixture.connections.load(Ordering::SeqCst) == 0,
+                "a refused endpoint gets no connection"
+            );
+            // The keyless endpoint on the same listener shows that a connection is counted.
+            fixture
+                .configure(&["endpoint:open/fixture"], json!({}))
+                .await?;
+            fixture.stop(Duration::from_secs(30)).await?;
+            ensure!(fixture.connections.load(Ordering::SeqCst) > 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn an_invalid_setting_asks_no_model_and_is_logged() -> Result<()> {
+    isolated(
+        "an_invalid_setting_asks_no_model_and_is_logged",
+        async |fixture| {
+            const LINE: &str =
+                "Published gobby-tasks.validation settings are invalid; Stop asks no model";
+            let cases = [
+                json!({"gobby-tasks.validation.candidates": "fixture-invalid-value"}),
+                json!({"gobby-tasks.validation.confirmation_timeout_seconds": "fixture-invalid-value"}),
+                json!({"gobby-tasks.validation.confirmation_timeout_seconds": -1.0}),
+            ];
+            for (index, invalid) in cases.into_iter().enumerate() {
+                fixture.configure(&["yes"], invalid).await?;
+                fixture.expect("unconfirmed", &[]).await?;
+                let log = fs::read_to_string(&fixture.log)?;
+                ensure!(
+                    log.matches(LINE).count() == index + 1,
+                    "one fixed line for invalid setting {index}"
+                );
+                ensure!(
+                    !log.contains("fixture-invalid-value"),
+                    "the stored value stays out of the log"
+                );
+            }
+            fixture.configure(&["yes"], json!({})).await?;
+            fixture.expect("confirmed", &["yes"]).await
+        },
+    )
 }
 
 #[test]
@@ -123,6 +210,7 @@ fn the_hook_deadline_bounds_the_confirmation() -> Result<()> {
                 elapsed < DEADLINE + Duration::from_millis(500),
                 "the hook answered by its deadline, took {elapsed:?}"
             );
+            fixture.provider_ended().await?;
             fixture.configure(&["yes"], json!({})).await?;
             fixture.expect("confirmed", &["yes"]).await
         },
@@ -138,7 +226,7 @@ fn the_wait_for_a_shared_slot_counts_against_the_budget() -> Result<()> {
             let holder = tokio::spawn(async move {
                 general
                     .generate_result(TextGenerationRequest {
-                        prompt: "Hold the only slot.".into(),
+                        prompt: format!("{MESSAGE_MARK}: hold the only slot."),
                         candidates: vec![json!("codex/hang")],
                         ..Default::default()
                     })
@@ -201,14 +289,24 @@ fn run_child(test: &str) -> Result<Output> {
     fs::create_dir(&bin)?;
     let provider = bin.join("codex");
     // The hook switch and the stripped token are what keep this CLI from calling Gobby's own
-    // Stop hook; without them it answers nothing.
+    // Stop hook. It also answers nothing when it could write, sees a database address, or gets
+    // the message anywhere but on stdin.
     fs::write(
         &provider,
         format!(
             r#"#!/bin/sh
 [ "$GOBBY_HOOKS_DISABLED" = 1 ] || exit 2
 [ -z "${{GOBBY_AGENT_API_TOKEN+x}}" ] || exit 3
-/bin/cat > /dev/null
+[ -z "${{DATABASE_URL+x}}" ] || exit 4
+case " $* " in
+    *"{MESSAGE_MARK}"*) exit 5 ;;
+    *" --sandbox read-only "*) ;;
+    *) exit 6 ;;
+esac
+case "$(/bin/cat)" in
+    *"{MESSAGE_MARK}"*) ;;
+    *) exit 7 ;;
+esac
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --output-last-message) shift; output=$1 ;;
@@ -223,7 +321,7 @@ case "$model" in
     extra-field) reply='{{"block": true, "reason": "{REPLY_MARK}", "extra": 1}}' ;;
     text-block) reply='{{"block": "true", "reason": "{REPLY_MARK}"}}' ;;
     no-reason) reply='{{"block": true}}' ;;
-    hang) exec /bin/sleep 30 ;;
+    hang) echo "$$" > "$HOME/pid"; exec /bin/sleep 30 ;;
     *) echo '{REPLY_MARK}' >&2; exit 9 ;;
 esac
 printf '%s' "$reply" > "$output"
@@ -231,6 +329,14 @@ printf '%s' "$reply" > "$output"
         ),
     )?;
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700))?;
+    for name in ["grok", "droid", "agy"] {
+        let refused = bin.join(name);
+        fs::write(
+            &refused,
+            format!("#!/bin/sh\necho {name} >> \"$HOME/calls\"\nexit 1\n"),
+        )?;
+        fs::set_permissions(&refused, fs::Permissions::from_mode(0o700))?;
+    }
     let (_, module) = module_path!()
         .split_once("::")
         .context("test module path")?;
@@ -262,6 +368,8 @@ struct Fixture {
     general: Arc<TextGenerationService>,
     calls: PathBuf,
     log: PathBuf,
+    /// Connections that the `keyed` and `open` endpoints received.
+    connections: Arc<AtomicUsize>,
     _door: HookDoor,
     _home: tempfile::TempDir,
 }
@@ -281,7 +389,16 @@ impl Fixture {
         let (project, session) = (Uuid::new_v4(), Uuid::new_v4());
         fs::write(home.join("machine_id"), machine.to_string())?;
         let token = deployment_token(&home);
-        seed(&pool, &token, machine, project, session).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/v1", listener.local_addr()?);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        seed(&pool, &token, machine, project, session, &endpoint).await?;
         pool.rebind_fence(WriteFence::new(&token, 1));
 
         let mut extensions = Extensions::new();
@@ -358,15 +475,23 @@ impl Fixture {
             general,
             calls,
             log,
+            connections,
             _door: door,
             _home: directory,
         })
     }
 
-    /// Publishes a revision that names these synthetic models, with `overrides` on top.
+    /// Publishes a revision that names these candidates, with `overrides` on top. A name without
+    /// a provider is a model of the synthetic `codex`.
     async fn configure(&mut self, models: &[&str], overrides: Value) -> Result<()> {
         let mut values = self.base.clone();
-        let candidates: Vec<String> = models.iter().map(|name| format!("codex/{name}")).collect();
+        let candidates: Vec<String> = models
+            .iter()
+            .map(|name| match name.contains('/') {
+                true => (*name).to_owned(),
+                false => format!("codex/{name}"),
+            })
+            .collect();
         values.insert(
             "gobby-tasks.validation.candidates".into(),
             json!(candidates),
@@ -392,6 +517,23 @@ impl Fixture {
         }
         let calls = fs::read_to_string(&self.calls)?;
         Ok(calls.lines().map(str::to_owned).collect())
+    }
+
+    /// Waits until the hanging provider process of the last Stop no longer exists.
+    async fn provider_ended(&self) -> Result<()> {
+        let pid = fs::read_to_string(self.calls.with_file_name("pid"))?;
+        for _ in 0..40 {
+            let alive = Command::new("/bin/kill")
+                .args(["-0", pid.trim()])
+                .output()?
+                .status
+                .success();
+            if !alive {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(anyhow!("the provider process outlived its Stop"))
     }
 
     /// Delivers one Stop whose message asks for permission to fix found work.
@@ -473,7 +615,14 @@ impl AdmissionRelease for NoAdmission {
     fn release(&mut self) {}
 }
 
-async fn seed(pool: &Pool, token: &str, machine: Uuid, project: Uuid, session: Uuid) -> Result<()> {
+async fn seed(
+    pool: &Pool,
+    token: &str,
+    machine: Uuid,
+    project: Uuid,
+    session: Uuid,
+    endpoint: &str,
+) -> Result<()> {
     let client = pool.get().await?;
     let user = Uuid::new_v4();
     client.execute("INSERT INTO users (id, email, name, password_hash) VALUES ($1, 'native-stop@example.invalid', 'Fixture', 'unused')", &[&user]).await?;
@@ -490,9 +639,26 @@ async fn seed(pool: &Pool, token: &str, machine: Uuid, project: Uuid, session: U
         )
         .await?;
     client.execute("INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'fixture')", &[&token]).await?;
+    let mut values = Map::new();
+    values.insert("ai.generation.spawn_cold_max_concurrency".into(), json!(1));
+    values.insert(
+        "ai.generation.endpoints.keyed.api_key".into(),
+        json!("fixture-credential"),
+    );
+    // 192.0.2.1 is a documentation address, so no host answers there.
+    for (name, api_base) in [
+        ("open", endpoint),
+        ("keyed", endpoint),
+        ("remote", "http://192.0.2.1:9/v1"),
+    ] {
+        let prefix = format!("ai.generation.endpoints.{name}");
+        values.insert(format!("{prefix}.api_base"), json!(api_base));
+        values.insert(format!("{prefix}.model"), json!("fixture"));
+        values.insert(format!("{prefix}.protocol"), json!("openai-compatible"));
+    }
     let state = json!({
         "desired_values": {},
-        "active_values": {"ai.generation.spawn_cold_max_concurrency": 1},
+        "active_values": values,
         "desired_overrides": {},
         "pending_restart_keys": [],
         "failed_live_keys": {},
