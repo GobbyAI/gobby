@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::front_door::hook_execution::UnboundCheckoutBackend;
 use crate::front_door::hook_runtime::observer_host::archive_dir;
-use crate::hook_fact_reads::HookFactReads;
+use crate::hook_fact_reads::{HookFactReads, StopConfirmationModel, StopConfirmationSettings};
 
 pub(super) struct LendingDriver {
     pub driver: NativeRuleDriver<HubRuleSource, OwnedHubDriverStore>,
@@ -41,6 +41,8 @@ pub(super) struct LendingDriver {
     pub config: watch::Receiver<ConfigEpoch>,
     pub boot_at: OffsetDateTime,
     pub pending: Arc<PendingToolContexts>,
+    /// Without it a Stop asks no model.
+    pub stop_confirmation: Option<Arc<StopConfirmationModel>>,
 }
 
 impl LendingDriver {
@@ -88,13 +90,20 @@ impl LendingDriver {
             .flat_map(|host| host.transcript_roots.iter().map(PathBuf::from))
             .collect();
         let archive = archive_dir(&self.archive_dir, &config);
-        reads.with_stop_evidence(
+        let reads = reads.with_stop_evidence(
             settings,
             TranscriptRoots {
                 transcript_roots: &roots,
                 archive_dir: &archive,
             },
-        )
+        );
+        let Some(model) = &self.stop_confirmation else {
+            return reads;
+        };
+        match StopConfirmationSettings::published(&config) {
+            Some(settings) => reads.with_stop_confirmation(Arc::clone(&model.0), settings),
+            None => reads,
+        }
     }
 }
 
