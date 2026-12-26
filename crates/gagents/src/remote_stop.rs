@@ -173,3 +173,43 @@ pub async fn record_terminal_stopped_in(
         .await?;
     Ok(row.get(0))
 }
+
+/// Mark a held attempt as eligible for prompt-failure effect replay.
+pub(crate) async fn hold_prompt_failure_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    terminal: &Terminal,
+) -> Result<(), RunReadError> {
+    hold_in(tx, run_id, terminal).await?;
+    let sql = format!(
+        "UPDATE agent_runs SET resume_metadata_json = jsonb_set(
+             {NORMALIZE_METADATA}, '{{remote_stop,prompt_failure}}', 'true'::jsonb)
+         WHERE id = $1"
+    );
+    tx.execute(&sql, &[&run_id]).await?;
+    Ok(())
+}
+
+/// Read the stop obligation of an exact prompt-failure hold under the run lock.
+pub async fn prompt_failure_stop_pending_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    terminal: &Terminal,
+) -> Result<Option<bool>, RunReadError> {
+    let identity = stop_marker(run_id, terminal).identity();
+    let sql = format!(
+        "WITH normalized AS (
+             SELECT {NORMALIZE_METADATA} AS metadata
+             FROM agent_runs WHERE id = $1 AND machine_id = $2
+         )
+         SELECT metadata #> '{{remote_stop,terminal_stop_pending}}' IS DISTINCT FROM 'false'::jsonb
+         FROM normalized WHERE (metadata -> 'remote_stop') @> $3::text::jsonb
+             AND metadata #> '{{remote_stop,prompt_failure}}' = 'true'::jsonb
+             AND (metadata #> '{{remote_stop,terminal_stop_pending}}' IS NULL
+                  OR jsonb_typeof(metadata #> '{{remote_stop,terminal_stop_pending}}') = 'boolean')"
+    );
+    let row = tx
+        .query_opt(&sql, &[&run_id, &terminal.machine_id, &identity])
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}

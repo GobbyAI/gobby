@@ -780,7 +780,7 @@ pub async fn settle_remote_prompt_delivery_failure(
             return Ok(RemotePromptFailureOutcome::Ineligible);
         }
         if let Some(terminal) = terminal {
-            crate::remote_stop::hold_in(tx, failure.run_id, terminal).await?;
+            crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
         }
         let ending = RunEnding {
             run_id: failure.run_id,

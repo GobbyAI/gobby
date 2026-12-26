@@ -1,13 +1,15 @@
 //! Dormant hub handling of remote initial prompt-delivery failures.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use gobby_agents::capture::{Held, RunTerminal, StopOutcome};
+use gobby_agents::capture::TerminalIncarnation;
+use gobby_agents::remote_stop::{prompt_failure_stop_pending_in, record_terminal_stopped_in};
 use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::termination::{
@@ -15,21 +17,55 @@ use gobby_agents::termination::{
 };
 use gobby_core::admission::{self, Admission, Caller, json_text, py_strip};
 use gobby_core::degradation::redact_terminal_output;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
+use gobby_core::write_fence::StaleAuthority;
 use gobby_sessions::mutate::StatusSink;
+use gobby_terminals::repository::{Terminal, get_for_update};
 use http_body_util::BodyExt;
 use serde_json::{json, value::RawValue};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::HubNodes;
-use crate::completion_delivery::RevokeRun;
+use super::{internal_api, remote_reconcile::fence_stop_epoch};
+use crate::completion_delivery::{COUNT_PENDING_SUBSCRIBERS, RevokeRun};
 use crate::node_commands::{
-    CONTRACT_VERSION, PromptDeliveryFailureBody, PromptDeliveryFailureResult,
+    CONTRACT_VERSION, CancelSignal, CommandFrame, CommandTag, PromptDeliveryFailureBody,
+    PromptDeliveryFailureResult, ReplyFrame, StopExactCommand, StopExactCommandName,
+    StopExactPayload,
 };
+
+const EFFECT_TIMEOUT_MS: u64 = 5_000;
+const EFFECT_TIMEOUT: Duration = Duration::from_millis(EFFECT_TIMEOUT_MS);
+
+/// One instance shared by prompt-failure admission and replay for the hub.
+#[derive(Default)]
+pub struct PromptFailureLanes(Mutex<BTreeMap<Uuid, Weak<AsyncMutex<()>>>>);
+
+impl PromptFailureLanes {
+    async fn lock(&self, run_id: Uuid) -> OwnedMutexGuard<()> {
+        let lane = {
+            let mut lanes = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lanes.retain(|_, lane| lane.strong_count() > 0);
+            if let Some(lane) = lanes.get(&run_id).and_then(Weak::upgrade) {
+                lane
+            } else {
+                let lane = Arc::new(AsyncMutex::new(()));
+                lanes.insert(run_id, Arc::downgrade(&lane));
+                lane
+            }
+        };
+        lane.lock_owned().await
+    }
+}
 
 pub struct PromptFailureServices<'a> {
     pub pool: &'a Pool,
-    pub terminal: &'a dyn RunTerminal,
+    pub lanes: &'a PromptFailureLanes,
     pub nodes: Option<&'a HubNodes>,
     pub revoke: Option<&'a RevokeRun>,
     pub completion: &'a dyn CompletionDelivery,
@@ -39,10 +75,41 @@ pub struct PromptFailureServices<'a> {
 
 /// Replay the remaining effects of a committed remote prompt-delivery failure.
 pub async fn replay_held_prompt_failure(
-    _services: &PromptFailureServices<'_>,
-    _run_id: Uuid,
+    services: &PromptFailureServices<'_>,
+    run_id: Uuid,
 ) -> Result<(), RunReadError> {
-    Ok(())
+    let _lane = services.lanes.lock(run_id).await;
+    let fence = services.pool.capture_fence();
+    fence
+        .clone()
+        .scope(async {
+            let held = services
+                .pool
+                .fenced_transaction_until(deadline(), None, async |tx| {
+                    let Some((terminal, stop_pending)) = locked_prompt_hold(tx, run_id).await?
+                    else {
+                        return Ok::<_, RunReadError>(None);
+                    };
+                    let subscribers = pending_subscribers(tx, run_id).await?;
+                    Ok((stop_pending || subscribers).then_some((terminal, stop_pending)))
+                })
+                .await?;
+            if let Some((terminal, stop_pending)) = held {
+                finish_prompt_failure(
+                    services,
+                    &fence,
+                    run_id,
+                    terminal.machine_id,
+                    stop_pending
+                        .then(|| TerminalIncarnation::from(&terminal))
+                        .as_ref(),
+                    true,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// The hub front door binds admission before calling this handler.
@@ -72,46 +139,212 @@ pub async fn serve(
         return internal_error();
     };
 
-    let reason = failure_reason(&body);
-    let failure = RemotePromptFailure {
-        machine_id: machine_id_parsed,
-        run_id,
-        reason: &reason,
-        held_terminals: services.held_terminals,
+    let fence =
+        FenceCapture::current_for(services.pool).unwrap_or_else(|| services.pool.capture_fence());
+    let _lane = services.lanes.lock(run_id).await;
+    fence
+        .clone()
+        .scope(async {
+            if check_capture(&fence).is_err() {
+                return internal_error();
+            }
+            let reason = failure_reason(&body);
+            let failure = RemotePromptFailure {
+                machine_id: machine_id_parsed,
+                run_id,
+                reason: &reason,
+                held_terminals: services.held_terminals,
+            };
+            match settle_remote_prompt_delivery_failure(
+                services.pool,
+                services.sessions.clone(),
+                &failure,
+            )
+            .await
+            {
+                Ok(RemotePromptFailureOutcome::NotFound) => {
+                    detail(StatusCode::NOT_FOUND, "run_not_found")
+                }
+                Ok(RemotePromptFailureOutcome::Ineligible) => result(false),
+                Ok(RemotePromptFailureOutcome::Settled { terminal }) => {
+                    if let Err(error) = finish_prompt_failure(
+                        services,
+                        &fence,
+                        run_id,
+                        machine_id_parsed,
+                        terminal.as_ref(),
+                        false,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%run_id, %error, "Remote prompt-delivery failure effects interrupted");
+                    }
+                    result(true)
+                }
+                Err(_) => internal_error(),
+            }
+        })
+        .await
+}
+
+fn deadline() -> Instant {
+    Instant::now() + EFFECT_TIMEOUT
+}
+
+async fn locked_prompt_hold(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<Option<(Terminal, bool)>, RunReadError> {
+    let Some(run) = tx
+        .query_opt(
+            "SELECT machine_id, terminal_id FROM agent_runs
+             WHERE id = $1 AND status = 'error' FOR UPDATE",
+            &[&run_id],
+        )
+        .await?
+    else {
+        return Ok(None);
     };
-    let outcome =
-        settle_remote_prompt_delivery_failure(services.pool, services.sessions.clone(), &failure)
-            .await;
-    match outcome {
-        Ok(RemotePromptFailureOutcome::NotFound) => detail(StatusCode::NOT_FOUND, "run_not_found"),
-        Ok(RemotePromptFailureOutcome::Ineligible) => result(false),
-        Ok(RemotePromptFailureOutcome::Settled { terminal }) => {
-            if let Some(binding) = terminal.as_ref()
-                && !matches!(
-                    services
-                        .terminal
-                        .stop(Some(binding), Duration::from_secs(5))
-                        .await,
-                    Ok(Held::Attempt(StopOutcome::Confirmed) | Held::OtherAttempt)
-                )
-            {
-                tracing::warn!("Remote prompt-delivery failure terminal stop was not confirmed");
-            }
-            if services
-                .completion
-                .deliver_completion(CompletionHandoff::Existing {
-                    run_id,
-                    message: None,
-                })
-                .await
-                .is_err()
-            {
-                tracing::warn!("Remote prompt-delivery failure completion handoff was refused");
-            }
-            result(true)
-        }
-        Err(_) => internal_error(),
+    let Some(terminal_id) = run.get::<_, Option<Uuid>>(1) else {
+        return Ok(None);
+    };
+    let Some(terminal) = get_for_update(tx, terminal_id).await? else {
+        return Ok(None);
+    };
+    if Some(terminal.machine_id) != run.get::<_, Option<Uuid>>(0)
+        || terminal.agent_run_id != Some(run_id)
+    {
+        return Ok(None);
     }
+    Ok(prompt_failure_stop_pending_in(tx, run_id, &terminal)
+        .await?
+        .map(|pending| (terminal, pending)))
+}
+
+async fn pending_subscribers(tx: &Transaction<'_>, run_id: Uuid) -> Result<bool, RunReadError> {
+    let row = tx.query_one(COUNT_PENDING_SUBSCRIBERS, &[&run_id]).await?;
+    Ok(row.get::<_, i64>(0) > 0)
+}
+
+fn check_capture(fence: &FenceCapture) -> Result<(), RunReadError> {
+    if fence.is_current() {
+        return Ok(());
+    }
+    fence.note_refused();
+    Err(TransactionError::from(StaleAuthority::revoked()).into())
+}
+
+async fn finish_prompt_failure(
+    services: &PromptFailureServices<'_>,
+    fence: &FenceCapture,
+    run_id: Uuid,
+    machine_id: Uuid,
+    terminal: Option<&TerminalIncarnation>,
+    replay: bool,
+) -> Result<(), RunReadError> {
+    let pool = services.pool;
+    if let Some(revoke) = services.revoke {
+        // The transaction prelude checks the captured database fence. Release its
+        // lock before external I/O and check that the local owner is still current.
+        pool.fenced_transaction_until(deadline(), None, async |_| Ok::<_, RunReadError>(()))
+            .await?;
+        check_capture(fence)?;
+        if !matches!(
+            tokio::time::timeout(EFFECT_TIMEOUT, revoke(run_id)).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(%run_id, "Remote prompt-delivery failure revocation was not confirmed");
+        }
+    }
+    if let Some(terminal) = terminal
+        && let Some(epoch) = terminal
+            .host_epoch
+            .as_deref()
+            .filter(|epoch| !epoch.is_empty())
+    {
+        let stop_owed = pool
+            .fenced_transaction_until(deadline(), None, async |tx| {
+                let held = locked_prompt_hold(tx, run_id).await?;
+                Ok::<_, RunReadError>(held.is_some_and(|(row, pending)| {
+                    pending
+                        && row.machine_id == machine_id
+                        && TerminalIncarnation::from(&row) == *terminal
+                }))
+            })
+            .await?;
+        if stop_owed {
+            check_capture(fence)?;
+            stop_exact(services, fence, run_id, machine_id, terminal, epoch).await?;
+        }
+    }
+    let deliver = pool
+        .fenced_transaction_until(deadline(), None, async |tx| {
+            Ok::<_, RunReadError>(!replay || pending_subscribers(tx, run_id).await?)
+        })
+        .await?;
+    check_capture(fence)?;
+    if deliver
+        && services
+            .completion
+            .deliver_completion(CompletionHandoff::Existing {
+                run_id,
+                message: None,
+            })
+            .await
+            .is_err()
+    {
+        tracing::warn!(%run_id, "Remote prompt-delivery failure completion handoff was refused");
+    }
+    Ok(())
+}
+
+async fn stop_exact(
+    services: &PromptFailureServices<'_>,
+    fence: &FenceCapture,
+    run_id: Uuid,
+    machine_id: Uuid,
+    terminal: &TerminalIncarnation,
+    epoch: &str,
+) -> Result<(), RunReadError> {
+    let request_id = Uuid::new_v4();
+    let reply = internal_api::dispatch(
+        services.nodes,
+        machine_id,
+        request_id,
+        CommandFrame::StopExact(StopExactCommand {
+            frame_type: CommandTag,
+            v: CONTRACT_VERSION,
+            request_id: request_id.to_string(),
+            command: StopExactCommandName,
+            payload: StopExactPayload {
+                run_id: run_id.to_string(),
+                terminal_id: terminal.terminal_id.to_string(),
+                expected_host_epoch: Some(epoch.to_owned()),
+                signal: CancelSignal::Term,
+            },
+        }),
+        EFFECT_TIMEOUT_MS,
+    )
+    .await;
+    if !matches!(&reply, ReplyFrame::Ok(reply) if fence_stop_epoch(Ok(&reply.result)) == Some(epoch))
+    {
+        tracing::warn!(%run_id, "Remote prompt-delivery failure terminal stop was not confirmed");
+        return Ok(());
+    }
+    check_capture(fence)?;
+    services
+        .pool
+        .fenced_transaction_until(deadline(), None, async |tx| {
+            if let Some((row, true)) = locked_prompt_hold(tx, run_id).await?
+                && row.machine_id == machine_id
+                && TerminalIncarnation::from(&row) == *terminal
+            {
+                check_capture(fence)?;
+                record_terminal_stopped_in(tx, run_id, &row).await?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 async fn read_failure(body: Body) -> Result<PromptDeliveryFailureBody, &'static str> {

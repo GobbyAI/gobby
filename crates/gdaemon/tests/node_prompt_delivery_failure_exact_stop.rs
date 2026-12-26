@@ -41,6 +41,7 @@ fn assert_exact_marker(marker: &Value, terminal_pending: bool) {
     assert_eq!(marker["attempt_generation"], 1);
     assert_eq!(marker["expected_host_epoch"], EPOCH);
     assert_eq!(marker["workspace_held"], true);
+    assert_eq!(marker["prompt_failure"], true);
     assert_eq!(marker["terminal_stop_pending"], terminal_pending);
 }
 
@@ -465,7 +466,7 @@ async fn commit_failure_without_effects(fixture: &Fixture) -> Result<()> {
 
 #[tokio::test]
 async fn prompt_failure_replay_recovers_a_commit_whose_acknowledgment_was_lost() -> Result<()> {
-    if let Some(effects) = replay_prompt_failure_effects(false).await? {
+    if let Some(effects) = replay_prompt_failure_effects(false, "another-host-epoch").await? {
         assert_eq!(effects, [Effect::Revoke(RUN), Effect::Completion(RUN)]);
     }
     Ok(())
@@ -473,17 +474,30 @@ async fn prompt_failure_replay_recovers_a_commit_whose_acknowledgment_was_lost()
 
 #[tokio::test]
 async fn prompt_failure_replay_does_not_deliver_an_acknowledged_completion_again() -> Result<()> {
-    if let Some(effects) = replay_prompt_failure_effects(true).await? {
+    if let Some(effects) = replay_prompt_failure_effects(true, "another-host-epoch").await? {
         assert_eq!(effects, [Effect::Revoke(RUN)]);
     }
     Ok(())
 }
 
-async fn replay_prompt_failure_effects(already_delivered: bool) -> Result<Option<Vec<Effect>>> {
+#[tokio::test]
+async fn prompt_failure_replay_records_matching_epoch_stop_only() -> Result<()> {
+    if let Some(effects) = replay_prompt_failure_effects(false, EPOCH).await? {
+        assert_eq!(effects, [Effect::Revoke(RUN), Effect::Completion(RUN)]);
+    }
+    Ok(())
+}
+
+async fn replay_prompt_failure_effects(
+    already_delivered: bool,
+    observed_epoch: &str,
+) -> Result<Option<Vec<Effect>>> {
     let Some(fixture) = Fixture::new().await? else {
         return Ok(None);
     };
     commit_failure_without_effects(&fixture).await?;
+    let (_, mut expected_marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    assert_exact_marker(&expected_marker, true);
     let delivery = AcknowledgingCompletion(&fixture);
     if already_delivered {
         delivery
@@ -518,13 +532,14 @@ async fn replay_prompt_failure_effects(already_delivered: bool) -> Result<Option
             [Effect::Revoke(RUN)]
         );
         // Other epochs cannot prove group stop. That hold must never starve a waiter.
-        commands.resolve(stop_reply(frame.request_id, "another-host-epoch"));
+        commands.resolve(stop_reply(frame.request_id, observed_epoch));
         replay.await
     })
     .await??;
     let (status, marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
     assert_eq!(status, "error");
-    assert_exact_marker(&marker, true);
+    expected_marker["terminal_stop_pending"] = json!(observed_epoch != EPOCH);
+    assert_eq!(marker, expected_marker);
     let pending = fixture
         .pool
         .get()
