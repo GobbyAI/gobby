@@ -109,7 +109,7 @@ printf '<%s>\n' "$@" >> "$FIXTURE_ROOT/redis-argv"
 [ "$1" = --raw ] || exit 55
 case "$2" in
 LASTSAVE)
-    if [ -f "$FIXTURE_ROOT/saved" ] && [ -f "$FIXTURE_ROOT/ready" ]; then
+    if [ -f "$FIXTURE_ROOT/saved" ] && [ -f "$FIXTURE_ROOT/ready" ] && [ ! -f "$FIXTURE_ROOT/stale" ]; then
         printf '21\n'
     else
         printf '20\n'
@@ -121,7 +121,9 @@ BGSAVE)
     ;;
 INFO)
     [ "$3" = persistence ] || exit 56
-    if [ ! -f "$FIXTURE_ROOT/saved" ] || [ -f "$FIXTURE_ROOT/ready" ]; then
+    if [ -f "$FIXTURE_ROOT/saved" ] && [ -f "$FIXTURE_ROOT/failed" ]; then
+        printf 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:err\r\n'
+    elif [ ! -f "$FIXTURE_ROOT/saved" ] || [ -f "$FIXTURE_ROOT/ready" ]; then
         printf 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n'
     else
         printf 'rdb_bgsave_in_progress:1\r\nrdb_last_bgsave_status:ok\r\n'
@@ -163,20 +165,47 @@ fn volume_fixture(archive_payload: &[u8]) -> FakeDocker {
     let fake = FakeDocker::new(
         r#"case "$1" in
 run) shift ;;
+rm)
+    [ "$2" = -f ] && [ "$3" = "$(/bin/cat "$FIXTURE_ROOT/started")" ] || exit 62
+    /bin/rm "$FIXTURE_ROOT/running"
+    exit 0
+    ;;
+inspect)
+    for name do :; done
+    [ "$name" = "$(/bin/cat "$FIXTURE_ROOT/started")" ] || exit 63
+    [ ! -f "$FIXTURE_ROOT/running" ] || exit 0
+    printf 'Error: No such container: %s\n' "$name" >&2
+    exit 1
+    ;;
 *) exit 60 ;;
 esac
 destination=''
 archive=''
+name=''
+previous=''
 for arg do
+    if [ "$previous" = --name ]; then name=$arg; fi
     case "$arg" in
     type=bind,src=*,dst=/backup) destination=${arg#type=bind,src=}; destination=${destination%,dst=/backup} ;;
     /backup/*) archive=${arg#/backup/} ;;
     esac
+    previous=$arg
 done
 [ -n "$destination" ] && [ -n "$archive" ] || exit 61
 case "$archive" in
-*.tar.gz) /bin/cat "$FIXTURE_ROOT/archive.tar.gz" > "$destination/$archive" ;;
-*) /bin/cat "$FIXTURE_ROOT/inventory.tar" > "$destination/$archive" ;;
+*.tar.gz)
+    if [ -f "$FIXTURE_ROOT/hold" ]; then
+        [ -n "$name" ] || exit 64
+        : > "$FIXTURE_ROOT/running"
+        printf '%s\n' "$name" > "$FIXTURE_ROOT/started"
+        exec /bin/sleep 30
+    fi
+    /bin/cat "$FIXTURE_ROOT/archive.tar.gz" > "$destination/$archive"
+    ;;
+*)
+    /bin/ls -ld "$destination/$archive" > "$FIXTURE_ROOT/inventory-mode" || exit 65
+    /bin/cat "$FIXTURE_ROOT/inventory.tar" > "$destination/$archive"
+    ;;
 esac
 "#,
     );
@@ -202,6 +231,7 @@ async fn qdrant_fixture(responses: Vec<(String, Vec<u8>)>) -> (String, Server) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
+        let mut stalled = Vec::new();
         for (status, response) in responses {
             let (socket, _) = listener.accept().await?;
             let mut socket = BufReader::new(socket);
@@ -229,7 +259,22 @@ async fn qdrant_fixture(responses: Vec<(String, Vec<u8>)>) -> (String, Server) {
             }
             socket.read_exact(&mut request.body).await?;
             requests.push(request);
+            if status == "stall" {
+                socket
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi")
+                    .await?;
+                stalled.push(socket);
+                continue;
+            }
             let socket = socket.get_mut();
+            if status == "chunked" {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    .await?;
+                socket.write_all(&response).await?;
+                continue;
+            }
             let header = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 response.len()
@@ -262,6 +307,18 @@ fn snapshot_prefix(name: &str) -> Vec<(String, Vec<u8>)> {
 async fn foreign_snapshots_stay() {
     let root = tempdir().unwrap();
     let mut responses = snapshot_prefix("only-this-run.snapshot");
+    responses[1] = qdrant_json(json!({ "count": 2 }));
+    responses[2] = qdrant_json(json!({
+        "points": [{"id": 1, "payload": {"label": "first"}, "vector": [0.5, 1.0]}],
+        "next_page_offset": 2
+    }));
+    responses.insert(
+        3,
+        qdrant_json(json!({
+            "points": [{"id": 2, "payload": {"label": "second"}, "vector": [1.0, 0.5]}],
+            "next_page_offset": null
+        })),
+    );
     responses.push(("200 OK".into(), b"synthetic snapshot".to_vec()));
     responses.push(qdrant_json(json!(true)));
     let (url, server) = qdrant_fixture(responses).await;
@@ -281,6 +338,7 @@ async fn foreign_snapshots_stay() {
         "GET /collections HTTP/1.1",
         "POST /collections/memory/points/count HTTP/1.1",
         "POST /collections/memory/points/scroll HTTP/1.1",
+        "POST /collections/memory/points/scroll HTTP/1.1",
         "POST /collections/memory/snapshots?wait=true HTTP/1.1",
         "GET /collections/memory/snapshots/only-this-run.snapshot HTTP/1.1",
         "DELETE /collections/memory/snapshots/only-this-run.snapshot?wait=true HTTP/1.1",
@@ -292,16 +350,141 @@ async fn foreign_snapshots_stay() {
     assert!(requests.iter().all(|r| r.key.as_deref() == Some(API_KEY)));
     let count: Value = serde_json::from_slice(&requests[1].body).unwrap();
     assert_eq!(count["exact"], true);
-    assert_eq!(details["collections"]["memory"]["points"], 0);
+    let second_page: Value = serde_json::from_slice(&requests[3].body).unwrap();
+    assert_eq!(second_page["offset"], 2);
+    assert_eq!(details["collections"]["memory"]["points"], 2);
     assert_eq!(
         details["collections"]["memory"]["content_sha256"],
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        "a2fb31941979b5a553c9f71aaf212be94f3e77f6157f65b670f4e7d0ef2319c4"
     );
     assert_eq!(artifacts[0].path, "qdrant/memory.snapshot");
     assert_eq!(
         fs::read(root.path().join("qdrant/memory.snapshot")).unwrap(),
         b"synthetic snapshot"
     );
+    let artifact = root.path().join(&artifacts[0].path);
+    let (sha256, _) = gobby_maintenance::hub_backup::integrity::file_digest(&artifact).unwrap();
+    assert_eq!(artifacts[0].sha256, sha256);
+    let mode = fs::metadata(artifact).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn qdrant_rejects_collection_names_with_path_components() {
+    let root = tempdir().unwrap();
+    let (url, server) = qdrant_fixture(vec![qdrant_json(json!({
+        "collections": [{ "name": "../outside" }]
+    }))])
+    .await;
+    let error = tokio::time::timeout(
+        WAIT,
+        qdrant::capture(&url, None, root.path(), None, &CancelSignal::new()),
+    )
+    .await
+    .unwrap()
+    .expect_err("the collection name must be a plain path component");
+    assert!(error.to_string().contains("collection name"));
+    assert_eq!(server.await.unwrap().unwrap().len(), 1);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+async fn failed_transfer(status: &str, response: Vec<u8>, expected: &str) -> io::Error {
+    let root = tempdir().unwrap();
+    let mut responses = snapshot_prefix("ours.snapshot");
+    responses.push((status.into(), response));
+    responses.push(qdrant_json(json!(true)));
+    let (url, server) = qdrant_fixture(responses).await;
+    let options = qdrant::CaptureOptions {
+        request_timeout: Duration::from_secs(1),
+        max_snapshot_bytes: if status == "stall" { 100 } else { 5 },
+        ..Default::default()
+    };
+    let error = tokio::time::timeout(
+        WAIT,
+        qdrant::capture(
+            &url,
+            None,
+            root.path(),
+            Some(&options),
+            &CancelSignal::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect_err("a truncated or oversized transfer cannot become an artifact");
+    assert!(error.to_string().contains(expected), "{error}");
+    let requests = tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        requests[5].line,
+        "DELETE /collections/memory/snapshots/ours.snapshot?wait=true HTTP/1.1"
+    );
+    assert!(!root.path().join("qdrant/memory.snapshot").exists());
+    if let Ok(entries) = fs::read_dir(root.path().join("qdrant")) {
+        assert_eq!(entries.count(), 0);
+    }
+    error
+}
+
+#[tokio::test]
+async fn qdrant_oversized_snapshot_cleans_up_both_copies() {
+    let error = failed_transfer(
+        "chunked",
+        b"2\r\nhi\r\n6\r\nsecond\r\n0\r\n\r\n".to_vec(),
+        "byte limit",
+    )
+    .await;
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn qdrant_snapshot_timeout_cleans_up_both_copies() {
+    let error = failed_transfer("stall", Vec::new(), "timed out").await;
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn qdrant_preserves_existing_file_and_link_target() {
+    for is_link in [false, true] {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("qdrant")).unwrap();
+        let destination = root.path().join("qdrant/memory.snapshot");
+        let preserved = if is_link {
+            let target = root.path().join("target");
+            std::os::unix::fs::symlink(&target, &destination).unwrap();
+            target
+        } else {
+            destination.clone()
+        };
+        fs::write(&preserved, b"keep").unwrap();
+        let mut responses = snapshot_prefix("ours.snapshot");
+        responses.extend([
+            ("200 OK".into(), b"synthetic snapshot".to_vec()),
+            qdrant_json(json!(true)),
+        ]);
+        let (url, server) = qdrant_fixture(responses).await;
+        let result = tokio::time::timeout(
+            WAIT,
+            qdrant::capture(&url, None, root.path(), None, &CancelSignal::new()),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert!(
+            result
+                .expect_err("existing destination must be refused")
+                .to_string()
+                .contains("destination")
+        );
+        assert_eq!(fs::read(preserved).unwrap(), b"keep");
+        assert_eq!(
+            fs::symlink_metadata(destination).unwrap().is_symlink(),
+            is_link
+        );
+    }
 }
 
 #[tokio::test]
@@ -385,6 +568,27 @@ async fn a_stuck_save_times_out() {
     assert!(error.to_string().contains("BGSAVE"));
     assert!(!fake.calls("docker-argv").contains("<cp>"));
     assert!(!root.path().join("falkordb/dump.rdb").exists());
+}
+
+#[tokio::test]
+async fn falkor_requires_both_fresh_timestamp_and_success_status() {
+    for (fixture, diagnostic) in [("stale", "timed out"), ("failed", "status")] {
+        let root = tempdir().unwrap();
+        let fake = falkor_fixture(true);
+        fs::write(fake.root.path().join(fixture), []).unwrap();
+        let error = tokio::time::timeout(
+            WAIT,
+            fake.capture_falkordb(root.path(), Duration::from_secs(2)),
+        )
+        .await
+        .unwrap()
+        .expect_err("both freshness and successful completion are required");
+        let calls = fake.calls("redis-argv");
+        assert!(calls.contains("<BGSAVE>"));
+        assert!(calls.matches("<LASTSAVE>").count() >= 2);
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert!(!fake.calls("docker-argv").contains("<cp>"));
+    }
 }
 
 #[tokio::test]
@@ -478,6 +682,8 @@ async fn store_records_match_python() {
     let argv = fake.calls("docker-argv");
     assert_eq!(argv.matches("<--pull>\n<never>").count(), 2);
     assert_eq!(argv.matches("<--network>\n<none>").count(), 2);
+    assert_eq!(argv.matches("<--cap-drop>\n<ALL>").count(), 2);
+    assert!(!argv.contains("docker.sock"));
     assert_eq!(argv.matches(&format!("<{IMAGE}>")).count(), 2);
     assert_eq!(
         argv.matches("<type=volume,src=fixture_data,dst=/source,readonly>")
@@ -485,6 +691,7 @@ async fn store_records_match_python() {
         2
     );
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    assert!(fake.calls("inventory-mode").starts_with("-rw-------"));
     assert_eq!(
         fs::read_dir(root.path().join("volumes")).unwrap().count(),
         1
@@ -513,4 +720,57 @@ async fn changed_volume_fails_the_source_comparison() {
     assert!(error.to_string().contains("inventory"));
     assert_eq!(fake.calls("docker-argv").matches("<run>").count(), 2);
     assert!(!root.path().join("volumes/fixture_data.tar.gz").exists());
+}
+
+#[tokio::test]
+async fn volume_cancel_removes_its_container_and_staging() {
+    let root = tempdir().unwrap();
+    let fake = volume_fixture(b"before");
+    fs::write(fake.root.path().join("hold"), []).unwrap();
+    let docker = Docker::find(&fake.environment).unwrap();
+    let cancel = CancelSignal::new();
+    let request_cancel = async {
+        let mut readiness = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            readiness.tick().await;
+            if fake.root.path().join("started").exists() {
+                cancel.cancel();
+                break;
+            }
+        }
+    };
+    let capture = volumes::capture(
+        &docker,
+        &fake.environment,
+        root.path(),
+        &["fixture_data"],
+        IMAGE,
+        &cancel,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::pin!(capture);
+        tokio::select! {
+            result = &mut capture => result,
+            () = request_cancel => capture.await,
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        result
+            .expect_err("cancellation must fail capture")
+            .to_string()
+            .contains("interrupt")
+    );
+    let name = fake.calls("started");
+    let argv = fake.calls("docker-argv");
+    assert_eq!(argv.matches("<rm>\n<-f>").count(), 1);
+    assert!(argv.contains(&format!("<rm>\n<-f>\n<{}>", name.trim_end())));
+    assert!(argv.contains("<inspect>"));
+    assert!(!fake.root.path().join("running").exists());
+    assert!(!root.path().join("volumes/fixture_data.tar.gz").exists());
+    if let Ok(entries) = fs::read_dir(root.path().join("volumes")) {
+        assert_eq!(entries.count(), 0);
+    }
+    assert!(fs::read_dir(root.path()).unwrap().count() <= 1);
 }
