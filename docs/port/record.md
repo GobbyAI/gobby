@@ -310,6 +310,8 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Default:** AG-3 owns messages and attachments (including the get_attachment and send_attachment rows) and delivered-mailbox retention; AG-WAIT owns waits and the completion registry. Comms and cron consume AG-3's family API, and gcron never deletes inter_session_messages rows itself (#25033, which closes as superseded by CRON's task under D31), and R4's registry schedules that retention until AG-3's native job replaces the op. One interim exception before AG-3 activates: A1-RUNTIME's adapter writes the capability_expired agent_recovery row, a single shared-row insert under D19, until CP-WAVE2-CUT's activation commit replaces it with AG-3's writer.
 
+**Activation condition for #27403.** Before either native message read tool serves requests, refuse calls without a verified caller. For API-key and browser callers, permit reads only for sessions on machines their authenticated user owns. Cover allowed and refused reads for both tools in the activation tests, including a request with no verified caller. The native tools stay dormant until those checks are in place.
+
 **Rationale:** #24173 criterion 8, tasks-family and agents-family all claim the mailbox, and the cron plan's 2026-10-24 ruling assumed #22340 was still parked. One owner per table API follows crates/AGENTS.md.
 
 **Resolved by:** none recorded
