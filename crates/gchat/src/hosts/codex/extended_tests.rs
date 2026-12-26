@@ -133,14 +133,7 @@ event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"m
         () = decide_pending(&fixture, ToolDecision::Approve) => {}
     }
     finished(turn).await;
-    let wire = fixture.wire();
-    assert_eq!(response(&wire, 40)["result"]["action"], "accept");
-    assert_eq!(
-        wire_frames(&wire)
-            .filter(|frame| frame["method"] == "turn/interrupt")
-            .count(),
-        usize::from(repeat)
-    );
+    assert_eq!(response(&fixture.wire(), 40)["result"]["action"], "accept");
     let frames = fixture.output.frames.lock().unwrap();
     let tool_frames: Vec<_> = frames
         .iter()
@@ -150,6 +143,7 @@ event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"m
     assert_eq!(tool_frames[0]["status"], "calling");
     assert_eq!(tool_frames[1]["status"], "completed");
     assert!(tool_frames[1].to_string().contains("fixture-result"));
+    assert_eq!(frames.iter().any(|frame| frame["done"] == true), !repeat);
     if repeat {
         assert!(frames.iter().any(|frame| {
             frame["tool_call_id"] == "mcp-item-2" && frame.to_string().contains("may have run")

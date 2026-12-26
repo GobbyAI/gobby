@@ -40,6 +40,7 @@ struct Records {
     changes: HashMap<(String, String), Option<Value>>,
     ids: HashSet<(&'static str, String)>,
     allowed: HashMap<String, ToolCall>,
+    allowed_mcp: Vec<ToolCall>,
 }
 
 impl Approvals {
@@ -120,6 +121,20 @@ impl Active<'_> {
 
     pub(super) fn allowed(&self, item_id: &str) -> Option<ToolCall> {
         lock(&self.turn.records).allowed.get(item_id).cloned()
+    }
+
+    pub(super) fn take_mcp_grant(&self, reported: &ToolCall) -> bool {
+        let mut records = lock(&self.turn.records);
+        let Some(index) = records
+            .allowed_mcp
+            .iter()
+            .position(|call| call.name == reported.name && call.input == reported.input)
+        else {
+            return false;
+        };
+        // The elicitation has a request ID, while the report has a tool item ID.
+        records.allowed_mcp.swap_remove(index);
+        true
     }
 }
 
@@ -226,7 +241,9 @@ impl Turn {
         {
             return false;
         }
-        if let Some(item_id) = approval.call.tool_use_id.clone() {
+        if method == ELICITATION {
+            records.allowed_mcp.push(approval.call);
+        } else if let Some(item_id) = approval.call.tool_use_id.clone() {
             records.allowed.insert(item_id, approval.call);
         }
         self.valid()

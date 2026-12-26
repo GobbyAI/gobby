@@ -167,6 +167,7 @@ impl Tools {
         } else {
             let allowed = match approvals.allowed(id) {
                 Some(approved) => same_call(&approved, &call),
+                None if kind == "mcpToolCall" && approvals.take_mcp_grant(&call) => true,
                 None => match hooks.before_tool(call.clone()).await.gate {
                     ToolGate::Allow(ToolInput::Unchanged(input)) => input == call.input,
                     ToolGate::Ask(_) if !complete => return Ok(Outcome::Continue),

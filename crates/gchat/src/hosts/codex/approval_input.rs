@@ -15,9 +15,9 @@ pub(super) struct Approval {
 }
 
 pub(super) fn command(params: &Value) -> Option<Approval> {
-    if params
-        .get("networkApprovalContext")
-        .is_some_and(|value| !value.is_null())
+    if ["networkApprovalContext", "additionalPermissions"]
+        .iter()
+        .any(|field| params.get(*field).is_some_and(|value| !value.is_null()))
     {
         return None;
     }
