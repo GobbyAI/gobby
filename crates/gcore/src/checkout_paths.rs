@@ -168,7 +168,16 @@ pub struct FileEntry {
 impl FileEntry {
     /// Opens the file for reading. The open does not wait for a pipe that took its name.
     pub fn open(&self) -> Result<File, PathError> {
-        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        self.open_with(OFlags::RDONLY)
+    }
+
+    /// Open an existing regular file below the held checkout without truncating or following links.
+    pub fn open_for_update(&self) -> Result<File, PathError> {
+        self.open_with(OFlags::RDWR)
+    }
+
+    fn open_with(&self, access: OFlags) -> Result<File, PathError> {
+        let flags = access | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let file = openat(&self.parent, &self.name, flags, Mode::empty()).map_err(|error| {
             if is_link(&self.parent, &self.name) {
                 PathError::Outside

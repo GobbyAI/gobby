@@ -217,6 +217,8 @@ fn production_families_with_broker(
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
     }
+    #[cfg(unix)]
+    families.push(merge_family(deps));
     // Dormant: the front door's Memory family binds no records until its activation.
     families.push(Box::new(
         super::in_process::review_learning::ReviewLearningFamily::new(&gobby_memory::MEMORY),
@@ -225,6 +227,53 @@ fn production_families_with_broker(
         &gobby_memory::MEMORY,
     )));
     families
+}
+
+#[cfg(unix)]
+fn merge_family(deps: &ServeDeps<'_>) -> Box<dyn ToolFamily> {
+    let machine = deps
+        .services
+        .get::<TemplatesHome>()
+        .and_then(|home| gobby_core::machine::read_machine_id_from_home(&home.0).ok())
+        .and_then(|id| id.parse().ok());
+    let resolver = deps
+        .services
+        .get::<Arc<dyn gobby_source::merge::MergeResolver>>()
+        .map(|resolver| Arc::clone(resolver.as_ref()))
+        .or_else(|| {
+            deps.services.get::<Arc<gobby_ai::AiState>>().map(|state| {
+                Arc::new(MergeModel(gobby_ai::llm::TextGenerationService::new(
+                    Arc::clone(&state),
+                ))) as Arc<dyn gobby_source::merge::MergeResolver>
+            })
+        });
+    Box::new(gobby_source::merge::MergeFamily::new(
+        Arc::clone(&deps.pool),
+        machine,
+        resolver,
+    ))
+}
+
+#[cfg(unix)]
+struct MergeModel(gobby_ai::llm::TextGenerationService);
+
+#[cfg(unix)]
+impl gobby_source::merge::MergeResolver for MergeModel {
+    fn resolve(&self, prompt: String) -> gobby_core::route_family::BoxFut<'_, Option<String>> {
+        Box::pin(async move {
+            self.0
+                .generate_result(gobby_ai::llm::TextGenerationRequest {
+                    prompt,
+                    profile: Some("merge_resolution".into()),
+                    caller: Some("merge_resolve".into()),
+                    total_timeout_seconds: Some(90.0),
+                    ..Default::default()
+                })
+                .await
+                .ok()
+                .map(|result| result.text)
+        })
+    }
 }
 
 /// The Sessions terminal owner over the served home, announcing through the served terminal
