@@ -195,7 +195,7 @@ fn expansion_cleanup_rechecks_when_a_run_changes_while_the_update_waits() {
         )
         .await
         .expect("complete run");
-        let sweep = tokio::spawn(async move { cleanup.run().await });
+        let mut sweep = tokio::spawn(async move { cleanup.run().await });
         loop {
             tx.execute("SELECT pg_stat_clear_snapshot()", &[])
                 .await
@@ -213,7 +213,10 @@ fn expansion_cleanup_rechecks_when_a_run_changes_while_the_update_waits() {
             if waiting {
                 break;
             }
-            sleep(Duration::from_millis(5)).await;
+            tokio::select! {
+                joined = &mut sweep => panic!("sweep never waited on the row lock: {joined:?}"),
+                () = sleep(Duration::from_millis(5)) => {}
+            }
         }
         tx.commit().await.expect("commit race changes");
         assert_eq!(sweep.await.expect("sweep task").expect("sweep"), 0);

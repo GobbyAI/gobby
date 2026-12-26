@@ -27,6 +27,11 @@ pub struct CompletionReads {
 }
 
 impl CompletionReads {
+    /// Construct the dormant host with its native expansion slot.
+    pub fn native(pool: Arc<Pool>) -> Self {
+        Self::new(pool, Arc::new(super::expansion::ExpansionReads))
+    }
+
     /// `expansions` reads expansion runs. It is required, because without it a wait on one
     /// would fail at once as unknown.
     pub fn new(pool: Arc<Pool>, expansions: Arc<dyn CompletionRead>) -> Self {
