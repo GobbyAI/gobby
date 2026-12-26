@@ -108,7 +108,10 @@ impl ToolObservations {
                     previous.is_some()
                         || suppressed.is_some()
                         || (canonical_grok_name(name) && !read_tool(name))
-                        || matches!(*name, "search_replace" | "run_terminal_command" | "use_tool")
+                        || matches!(
+                            *name,
+                            "search_replace" | "run_terminal_command" | "use_tool"
+                        )
                 })
                 .or(name)
                 .or_else(|| grok_report_name(raw).as_str().map(tool_name));
@@ -279,7 +282,10 @@ fn read_tool(name: &str) -> bool {
 
 fn canonical_grok_name(name: &str) -> bool {
     read_tool(name)
-        || matches!(name, "Edit" | "Write" | "NotebookEdit" | "Bash" | "Skill" | "Task")
+        || matches!(
+            name,
+            "Edit" | "Write" | "NotebookEdit" | "Bash" | "Skill" | "Task"
+        )
         || name.starts_with("mcp__")
 }
 
