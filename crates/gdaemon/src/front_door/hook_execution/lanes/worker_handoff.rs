@@ -12,5 +12,6 @@ use crate::lifecycle::worker_ops::WorkerOps;
 pub(super) fn worker_handoff(handles: &LaneHandles) -> Arc<dyn WorkerHandoff> {
     Arc::new(OwnedWorkerHandoff {
         worker: WorkerOps::clone(&handles.worker_ops),
+        pool: Arc::clone(&handles.pool),
     })
 }
