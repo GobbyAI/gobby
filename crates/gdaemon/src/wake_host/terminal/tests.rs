@@ -667,7 +667,7 @@ async fn wake_replay_preserves_the_live_dispatcher_refusals() -> Result<()> {
             })
         }
     });
-    let replay = WakeReplay::new(Arc::clone(&rig.hub.pool), dispatch);
+    let replay = WakeReplay::new(Arc::clone(&rig.hub.pool), LOCAL, dispatch);
 
     replay.open(fence).await?;
 

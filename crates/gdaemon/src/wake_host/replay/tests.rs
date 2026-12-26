@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 use super::*;
 use crate::lifecycle::recovery::RECOVERY_ORDER;
 use crate::wake_host::record::record_wake;
-use crate::wake_host::tests::{Hub, PROJECT, id};
+use crate::wake_host::tests::{Hub, LOCAL, NODE, PROJECT, id};
 
 const DEPLOYMENT: &str = "wake-replay-test";
 
@@ -96,7 +96,10 @@ fn recorder(hub: &Hub) -> (WakeReplay, Arc<Mutex<Vec<Uuid>>>) {
             Box::pin(async { Ok(LiveWake::Deferred(None, "fixture")) })
         }
     });
-    (WakeReplay::new(Arc::clone(&hub.pool), dispatch), sends)
+    (
+        WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch),
+        sends,
+    )
 }
 
 #[tokio::test]
@@ -222,7 +225,7 @@ async fn committed_status_reaches_the_wake_through_its_subscription() -> Result<
             Ok(LiveWake::Deferred(None, "fixture"))
         })
     });
-    let replay = Arc::new(WakeReplay::new(Arc::clone(&hub.pool), dispatch));
+    let replay = Arc::new(WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch));
     let worker = replay.subscribe(Arc::new(StatusWorker(Arc::new(|_, _| {}))));
     let context = FamilyContext::unconfigured();
     let sink = status_sink_from(context.publisher(), Some(worker), None);
@@ -324,6 +327,47 @@ async fn startup_leaves_web_chat_to_its_own_binding() -> Result<()> {
 }
 
 #[tokio::test]
+async fn startup_does_not_dispatch_for_another_machine() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let at = Utc::now();
+    for session in [id(16), id(17)] {
+        hub.session(session, "idle", 0, "terminal", None).await?;
+        message(&hub, session, at).await?;
+    }
+    hub.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET machine_id = $2 WHERE id = $1",
+            &[&id(16), &NODE],
+        )
+        .await?;
+    let (replay, sends) = recorder(&hub);
+
+    replay.open(fence).await?;
+
+    assert_eq!(*sends.lock().unwrap(), [id(17)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_unread_mail_does_not_request_a_replay() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let at = Utc::now();
+    for session in [id(18), id(19)] {
+        hub.session(session, "idle", 0, "terminal", None).await?;
+    }
+    hub.message(id(18), None).await?;
+    message(&hub, id(19), at).await?;
+    let (replay, sends) = recorder(&hub);
+
+    replay.open(fence).await?;
+
+    assert_eq!(*sends.lock().unwrap(), [id(19)]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn replaced_lease_cannot_open_replay() -> Result<()> {
     let (hub, fence) = fixture().await?;
     let (replay, sends) = recorder(&hub);
@@ -385,6 +429,38 @@ async fn lease_lost_after_open_refuses_the_committed_turn_end() -> Result<()> {
 }
 
 #[tokio::test]
+async fn replacement_lease_after_open_does_not_authorize_an_old_replay() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let session = id(20);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    replay.open(fence).await?;
+    let at = Utc::now();
+    set_status(&hub, session, "idle", at).await?;
+    message(&hub, session, at - TimeDelta::seconds(1)).await?;
+    let variables = hub.stored_variables(session).await?;
+    hub.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    hub.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+
+    assert!(
+        replay
+            .transition(effects(session, "idle", at))
+            .await
+            .is_err()
+    );
+    assert!(sends.lock().unwrap().is_empty());
+    assert_eq!(hub.stored_variables(session).await?, variables);
+    Ok(())
+}
+
+#[tokio::test]
 async fn shutdown_cancels_in_flight_replay_and_closes_admission() -> Result<()> {
     let (hub, fence) = fixture().await?;
     let started = Arc::new(Notify::new());
@@ -395,7 +471,7 @@ async fn shutdown_cancels_in_flight_replay_and_closes_admission() -> Result<()> 
             Box::pin(std::future::pending())
         }
     });
-    let replay = WakeReplay::new(Arc::clone(&hub.pool), dispatch);
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch);
     let session = id(10);
     hub.session(session, "idle", 0, "terminal", None).await?;
     replay.open(fence).await?;

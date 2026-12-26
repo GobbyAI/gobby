@@ -15,7 +15,7 @@ pub(super) type Dispatch =
 pub(super) struct WakeReplay;
 
 impl WakeReplay {
-    pub(super) fn new(_pool: Arc<Pool>, _dispatch: Arc<Dispatch>) -> Self {
+    pub(super) fn new(_pool: Arc<Pool>, _machine: Uuid, _dispatch: Arc<Dispatch>) -> Self {
         Self
     }
 
