@@ -210,6 +210,102 @@ async fn restart_rechecks_only_captured_runs_and_keeps_uncertain_evidence_fenced
 }
 
 #[tokio::test]
+async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (run, _) = terminal_run(&rig, "exited", false).await?;
+    let client = rig.hub.pool.get().await?;
+    let role: String = client
+        .query_one(
+            "SELECT role_name::text FROM gobby_agent_auth.issue_principal(
+                 $1, 'agent_run', (SELECT child_session_id FROM agent_runs WHERE id = $1),
+                 $1, $2, statement_timestamp() + interval '10 minutes', $3
+             )",
+            &[&run, &LOCAL, &Uuid::new_v4().to_string()],
+        )
+        .await?
+        .get(0);
+    reconcile_runs(&rig, None, &[]).await?;
+    let login: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname::text = $1 AND rolcanlogin)",
+            &[&role],
+        )
+        .await?
+        .get(0);
+    // The isolated database is dropped by the fixture, but login roles are cluster-wide.
+    client
+        .query_one(
+            "SELECT gobby_agent_auth.revoke_principal($1, NULL)",
+            &[&run],
+        )
+        .await?;
+    assert!(!login, "the parked run's database role can still log in");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_skips_foreign_machine_runs_and_terminals_in_both_modes() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (run, terminal) = terminal_run(&rig, "exited", true).await?;
+    let foreign = crate::wake_host::tests::NODE;
+    let client = rig.hub.pool.get().await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET machine_id = $1 WHERE id = $2",
+            &[&foreign, &run],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE terminals SET machine_id = $1 WHERE id = $2",
+            &[&foreign, &terminal],
+        )
+        .await?;
+    let before = run_state(&rig, run).await?;
+    let terminal_row = async || -> Result<Value> {
+        Ok(client
+            .query_one(
+                "SELECT to_jsonb(t) FROM terminals t WHERE id = $1",
+                &[&terminal],
+            )
+            .await?
+            .get(0))
+    };
+    let terminal_before = terminal_row().await?;
+    let selected = [run];
+    for run_ids in [None, Some(selected.as_slice())] {
+        reconcile_runs(&rig, run_ids, &[]).await?;
+        assert_eq!(run_state(&rig, run).await?, before);
+        assert_eq!(terminal_row().await?, terminal_before);
+    }
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_keeps_a_run_fenced_if_its_terminal_was_rebound() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (run, terminal) = terminal_run(&rig, "exited", true).await?;
+    let (replacement, _) = terminal_run(&rig, "live", false).await?;
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET agent_run_id = $1 WHERE id = $2",
+            &[&replacement, &terminal],
+        )
+        .await?;
+    let before = run_state(&rig, run).await?;
+    reconcile_runs(&rig, Some(&[run]), &[]).await?;
+    assert_eq!(run_state(&rig, run).await?, before);
+    assert!(before.fenced());
+    assert_eq!(before.status, "running");
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_sweep_leaves_live_seats_and_never_writes_to_the_pane() -> Result<()> {
     let rig = fenced_rig().await?;
     let active = active_seat(&rig, 410, UNSETTLED, before_restart()).await?;
