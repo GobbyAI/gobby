@@ -10408,6 +10408,18 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   Confine that frame to people authorized to approve in its project and exclude
   agent connections, per security review `e3849011`.
 
+- **Pipeline maintenance activation (#27447).** Python closes the approval's child
+  in a separate best-effort write after committing expiry. If a crash, lease loss,
+  or write failure separates those commits, the expiry scan cannot recover the
+  child because the step is already terminal. Criterion 11 of #27448 owns
+  recovering that closure after lease loss, crash, or close failure before native
+  expiry is enabled. The native close requires the execution's bound child in its
+  owning project. An absent binding leaves the child open for recovery. Python heartbeat
+  also probes liveness separately from the stalled execution update. Before
+  enabling native heartbeat, protect owner and active-run liveness through that
+  update and test a session or run that becomes live after the probe. The dormant
+  overlays leave both slots on Python until the pipelines cut.
+
 <!-- gport:end found:PIPE-2 -->
 
 ### AG-5

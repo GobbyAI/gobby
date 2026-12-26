@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::periodic::NativeStop;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
 use gobby_core::write_fence::WriteFence;
@@ -149,6 +150,26 @@ impl Fixture {
         }))
     }
 
+    async fn seed_pipeline_child(&self, execution_id: Uuid) -> Result<Uuid> {
+        let child = Uuid::new_v4();
+        let external_id = format!("pipeline-{execution_id}");
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                 VALUES ($1, $2, 'd0274470-0000-4000-8000-000000000003', 'pipeline', $3, 'active')",
+                &[&child, &external_id, &PROJECT],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE pipeline_executions SET session_id = $2 WHERE id = $1",
+                &[&execution_id, &child],
+            )
+            .await?;
+        Ok(child)
+    }
+
     async fn seed_claim_owners(&self) -> Result<()> {
         self.pool.get().await?.batch_execute(
             "INSERT INTO users (id, email, name, password_hash) VALUES
@@ -196,19 +217,25 @@ async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure()
     ] {
         cases.push((name, fixture.seed_expiry(name, age).await?));
     }
-    let child = Uuid::new_v4();
     let expired_id = cases[1].1;
+    let child = fixture.seed_pipeline_child(expired_id).await?;
+    let duplicate = Uuid::new_v4();
     let external_id = format!("pipeline-{expired_id}");
-    fixture
-        .pool
-        .get()
-        .await?
-        .execute(
-            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
-             VALUES ($1, $2, 'd0274470-0000-4000-8000-000000000003', 'pipeline', $3, 'active')",
-            &[&child, &external_id, &PROJECT],
-        )
-        .await?;
+    {
+        let client = fixture.pool.get().await?;
+        client.batch_execute(
+            "INSERT INTO machines (id, hostname, owner_user_id) VALUES
+                 ('d0274470-0000-4000-8000-000000000012', 'other-machine', 'd0274470-0000-4000-8000-000000000002');
+             INSERT INTO projects (id, name) VALUES
+                 ('d0274470-0000-4000-8000-000000000013', 'other-project');",
+        ).await?;
+        client.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, updated_at)
+             VALUES ($1, $2, 'd0274470-0000-4000-8000-000000000012', 'pipeline',
+                     'd0274470-0000-4000-8000-000000000013', 'active', $3)",
+            &[&duplicate, &external_id, &fixture.at],
+        ).await?;
+    }
     let emitted = Arc::new(Mutex::new(Vec::new()));
     let sink: gobby_sessions::mutate::StatusSink = {
         let emitted = Arc::clone(&emitted);
@@ -228,15 +255,81 @@ async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure()
         observed.insert(name.into(), fixture.expiry_row(id).await?);
     }
     assert_eq!(Value::Object(observed), oracle()["expiry"]["rows"]);
-    let status: String = fixture
-        .pool
-        .get()
-        .await?
+    let client = fixture.pool.get().await?;
+    let status: String = client
         .query_one("SELECT status FROM sessions WHERE id = $1", &[&child])
         .await?
         .try_get(0)?;
     assert_eq!(status, "deleted");
+    let status: String = client
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&duplicate])
+        .await?
+        .try_get(0)?;
+    assert_eq!(status, "active");
     assert_eq!(*emitted.lock().unwrap(), [(child, "session_updated")]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_during_expiry_closes_the_committed_child_and_leaves_the_next_row() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed_claim_owners().await?;
+    let first = fixture.seed_expiry("drain-in-flight", 62).await?;
+    let next = fixture.seed_expiry("drain-next", 61).await?;
+    let child = fixture.seed_pipeline_child(first).await?;
+    let mut client = fixture.pool.get().await?;
+    let held = client.transaction().await?;
+    let blocker: i32 = held
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
+    held.query_one(
+        "SELECT id FROM step_executions WHERE execution_id = $1 FOR UPDATE",
+        &[&first],
+    )
+    .await?;
+    let (signal, stop) = tokio::sync::watch::channel(false);
+    let stop = NativeStop(stop);
+    let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
+    let (pass, drain) = tokio::join!(
+        fixture.maintenance.expire(fixture.at, Some(&stop), &sink),
+        async {
+            let monitor = fixture.pool.get().await?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let blocked: bool = monitor
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                            &[&blocker],
+                        )
+                        .await?
+                        .try_get(0)?;
+                    if blocked {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("expiry did not reach the held step row")??;
+            signal.send(true)?;
+            held.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        },
+    );
+    drain?;
+    assert!(pass.is_err());
+    assert_eq!(fixture.expiry_row(first).await?["execution"], "cancelled");
+    assert_eq!(
+        fixture.expiry_row(next).await?["execution"],
+        "waiting_approval"
+    );
+    let status: String = client
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&child])
+        .await?
+        .try_get(0)?;
+    assert_eq!(status, "deleted");
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::periodic::{
     AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
@@ -101,7 +102,10 @@ impl NativeStep for Step {
             };
             let (count, error) = match result {
                 Ok(count) => (Some(count), None),
-                Err(error) => (None, Some(error.to_string())),
+                Err(error) => (
+                    None,
+                    Some(format!("pipeline maintenance: {}", error_class(&error))),
+                ),
             };
             NativeOutcome {
                 ok: error.is_none(),
@@ -167,13 +171,13 @@ impl Maintenance {
             for step in due {
                 self.check_running(stop)?;
                 if let Err(error) = self.store.expire_approval_timeout(step.id, step.execution_id).await {
-                    tracing::warn!(target: "gobby.workflows", step_execution_id = step.id, %error, "approval expiry row was not applied");
+                    tracing::warn!(target: "gobby.workflows", step_execution_id = step.id, error_class = error.class().as_str(), "approval expiry row was not applied");
                     continue;
                 }
                 expired += 1;
-                self.check_running(stop)?;
+                // A drain stops the next row. This row has committed and still needs child closure.
                 if let Err(error) = self.close_child(step.execution_id, at, sink).await {
-                    tracing::warn!(target: "gobby.workflows", execution_id = %step.execution_id, %error, "could not close expired pipeline child");
+                    tracing::warn!(target: "gobby.workflows", execution_id = %step.execution_id, error_class = error_class(&error), "could not close expired pipeline child");
                 }
             }
             Ok(expired)
@@ -189,10 +193,10 @@ impl Maintenance {
         let external_id = format!("pipeline-{execution}");
         self.lease.pool().transaction(None, async |tx| {
             let Some(candidate) = tx.query_opt(
-                "SELECT s.id FROM sessions s JOIN pipeline_executions pe ON pe.project_id = s.project_id
+                "SELECT s.id FROM sessions s
+                 JOIN pipeline_executions pe ON pe.session_id = s.id AND pe.project_id = s.project_id
                  WHERE pe.id = $1 AND s.external_id = $2 AND s.source = 'pipeline'
-                   AND s.session_type = 'terminal' AND s.status = ANY($3)
-                 ORDER BY s.updated_at DESC, s.id LIMIT 1",
+                   AND s.session_type = 'terminal' AND s.status = ANY($3)",
                 &[&execution, &external_id, &&TERMINAL_OWNER_STATUSES[..]],
             ).await? else {
                 return Ok(());
@@ -200,9 +204,11 @@ impl Maintenance {
             let session_id = candidate.try_get(0)?;
             tx.acquire_lock(&SessionVariableMutation { session_id }).await?;
             let still_live = tx.query_opt(
-                "SELECT 1 FROM sessions s JOIN pipeline_executions pe ON pe.project_id = s.project_id
+                "SELECT 1 FROM sessions s
+                 JOIN pipeline_executions pe ON pe.session_id = s.id AND pe.project_id = s.project_id
                  WHERE s.id = $1 AND pe.id = $2 AND s.external_id = $3 AND s.source = 'pipeline'
-                   AND s.session_type = 'terminal' AND s.status = ANY($4) FOR NO KEY UPDATE OF s",
+                   AND s.session_type = 'terminal' AND s.status = ANY($4)
+                 FOR NO KEY UPDATE OF s FOR SHARE OF pe",
                 &[&session_id, &execution, &external_id, &&TERMINAL_OWNER_STATUSES[..]],
             ).await?.is_some();
             if still_live {
@@ -227,11 +233,11 @@ impl Maintenance {
                         self.check_running(stop)?;
                         match self.handle_stalled(&execution).await {
                             Ok(failed) => pass.stalled_failed += record_outcome(telemetry, "failed", failed),
-                            Err(error) => tracing::warn!(target: "gobby.workflows", execution_id = %execution.id, %error, "could not repair stalled execution"),
+                            Err(error) => tracing::warn!(target: "gobby.workflows", execution_id = %execution.id, error_class = error_class(&error), "could not repair stalled execution"),
                         }
                     }
                 }
-                Err(error) => tracing::warn!(target: "gobby.workflows", %error, "could not scan stalled executions"),
+                Err(error) => tracing::warn!(target: "gobby.workflows", error_class = error.class().as_str(), "could not scan stalled executions"),
             }
             self.check_running(stop)?;
             match self.claim_candidates().await {
@@ -241,11 +247,11 @@ impl Maintenance {
                         self.check_running(stop)?;
                         match release_stale_pipeline_claim(self.lease.pool(), task_id, owner, at).await {
                             Ok(recovered) => pass.stale_tasks_recovered += record_outcome(telemetry, "recovered", recovered),
-                            Err(error) => tracing::warn!(target: "gobby.workflows", %task_id, %error, "could not recover a stale pipeline claim"),
+                            Err(_) => tracing::warn!(target: "gobby.workflows", %task_id, error_class = DomainErrorClass::Internal.as_str(), "could not recover a stale pipeline claim"),
                         }
                     }
                 }
-                Err(error) => tracing::warn!(target: "gobby.workflows", %error, "could not scan pipeline claims"),
+                Err(error) => tracing::warn!(target: "gobby.workflows", error_class = error_class(&error), "could not scan pipeline claims"),
             }
             self.check_running(stop)?;
             pass.running = self.store.count_executions(Some(ExecutionStatus::Running), ExecutionFilter::default()).await?.try_into()?;
@@ -341,4 +347,11 @@ fn record_outcome(telemetry: &Telemetry, outcome: &str, changed: bool) -> u64 {
         );
     }
     amount
+}
+
+fn error_class(error: &anyhow::Error) -> &'static str {
+    error
+        .downcast_ref::<DomainError>()
+        .map_or(DomainErrorClass::Internal, DomainError::class)
+        .as_str()
 }
