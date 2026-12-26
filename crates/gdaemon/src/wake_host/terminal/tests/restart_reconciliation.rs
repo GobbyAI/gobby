@@ -273,11 +273,14 @@ async fn observe_parked_run_revocation(fail_first: bool) -> Result<ParkedRevocat
         let mut failed_attempt = None;
         if fail_first {
             let role = gobby_core::postgres_pool::quote_identifier(&role)?;
-            // An extra grant leaves a dependency that makes the issuer's DROP ROLE fail.
+            // The isolated database owner can create the dependency. Exercise recovery
+            // through the normal runtime role, which cannot create temporary tables.
             client
                 .batch_execute(&format!(
-                    "CREATE TEMP TABLE fixture_revoke_dependency (id integer);
-                     GRANT SELECT ON fixture_revoke_dependency TO {role}"
+                    "RESET ROLE;
+                     CREATE TEMP TABLE fixture_revoke_dependency (id integer);
+                     GRANT SELECT ON pg_temp.fixture_revoke_dependency TO {role};
+                     SET ROLE gobby_daemon_runtime"
                 ))
                 .await?;
             let _first_pass = reconcile_runs(&rig, None, &[]).await;
@@ -285,7 +288,11 @@ async fn observe_parked_run_revocation(fail_first: bool) -> Result<ParkedRevocat
                 async { Ok::<_, anyhow::Error>((run_state(&rig, run).await?, can_login().await?)) }
                     .await;
             client
-                .batch_execute("DROP TABLE fixture_revoke_dependency")
+                .batch_execute(
+                    "RESET ROLE;
+                     DROP TABLE pg_temp.fixture_revoke_dependency;
+                     SET ROLE gobby_daemon_runtime",
+                )
                 .await?;
             failed_attempt = Some(while_blocked?);
         }
