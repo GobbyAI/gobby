@@ -91,6 +91,8 @@ mod ag4_checkouts_mcp_callers;
 mod ag4_checkouts_merge;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
+#[path = "ag4_checkouts_remote_merge.rs"]
+mod ag4_checkouts_remote_merge;
 #[path = "ag4_checkouts_status.rs"]
 mod ag4_checkouts_status;
 #[path = "ag4_checkouts_sync.rs"]
