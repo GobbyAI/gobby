@@ -424,7 +424,7 @@ impl TurnHost for ChatHosts {
                     return self
                         .relaunch(request, row, name, live, gate)
                         .await
-                        .map(|started| (started, false));
+                        .map(|started| (started, true));
                 }
                 let mut state = live.state();
                 state.ended_row = row.ended;
