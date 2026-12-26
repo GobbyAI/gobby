@@ -246,7 +246,7 @@ enum AttemptError {
 
 impl From<tokio_postgres::Error> for AttemptError {
     fn from(error: tokio_postgres::Error) -> Self {
-        Self::Failed(error.to_string())
+        Self::Failed(gobby_core::postgres::driver_error_class(&error))
     }
 }
 
@@ -268,7 +268,7 @@ impl Scope {
             .await
         {
             return Err(if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-                AttemptError::LockNotAvailable(error.to_string())
+                AttemptError::LockNotAvailable(gobby_core::postgres::driver_error_class(&error))
             } else {
                 error.into()
             });

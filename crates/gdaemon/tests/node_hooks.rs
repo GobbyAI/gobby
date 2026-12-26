@@ -872,6 +872,30 @@ fn hook_log() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn ingress_forwarding_warning_keeps_the_json_error_class() -> anyhow::Result<()> {
+    use gobby_daemon::nodes::hooks::ingress::forward_claimed;
+
+    let hub = FakeHub::start().await?;
+    let node = NodeHome::new(&hub)?;
+    let ledger = &node.node.hook_ledger;
+    let id = "synthetic-ingress-invalid-json";
+    let request = hook_request(Some(id), "hook-response.v1", "pre_tool_use")
+        .map(|_| axum::body::Body::from("{"));
+    let (log, subscriber) = hook_log()?;
+    let recording = tracing::subscriber::set_default(subscriber);
+    let answer = forward_claimed(&node.node, ledger, id, request).await;
+    drop(recording);
+
+    assert_eq!(answer.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ledger.marker(id).await?.is_none());
+    assert!(hub.requests().is_empty());
+    hub.shutdown().await;
+    let rendered = fs::read_to_string(log.path())?;
+    assert!(rendered.contains("forwarding failed") && rendered.contains("JSON Eof"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn ingress_forwarding_warning_omits_the_envelope_header() -> anyhow::Result<()> {
     let marker = "synthetic-envelope-header-marker";
     let hub = FakeHub::start().await?;

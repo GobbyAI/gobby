@@ -157,7 +157,7 @@ pub async fn forward_claimed(
         .unwrap_or_else(|error| {
             tracing::warn!(
                 target: "gobby.hooks",
-                class = %gobby_core::postgres::error_class(error.as_ref()),
+                class = %receipts::receipt_failure_class(&error),
                 "node hook forwarding failed"
             );
             json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"status":"retry"}))
@@ -312,7 +312,8 @@ impl Drop for DeliveryBody {
                 if let Err(error) = receipts::release_receipt(&node, &receipt).await {
                     tracing::warn!(
                         target: "gobby.hooks",
-                        "node hook undelivered receipt release failed: {error:#}"
+                        class = %receipts::receipt_failure_class(&error),
+                        "node hook undelivered receipt release failed"
                     );
                 }
             });

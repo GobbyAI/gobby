@@ -60,18 +60,18 @@ struct Acknowledgment {
 }
 
 #[derive(Debug)]
-struct ReceiptHubStatus(StatusCode);
+pub(super) struct HookHubStatus(pub(super) StatusCode);
 
-impl std::fmt::Display for ReceiptHubStatus {
+impl std::fmt::Display for HookHubStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "receipt hub returned {}", self.0)
+        write!(formatter, "node hook hub returned {}", self.0)
     }
 }
 
-impl std::error::Error for ReceiptHubStatus {}
+impl std::error::Error for HookHubStatus {}
 
-fn receipt_failure_class(error: &anyhow::Error) -> String {
-    if let Some(status) = error.downcast_ref::<ReceiptHubStatus>() {
+pub(super) fn receipt_failure_class(error: &anyhow::Error) -> String {
+    if let Some(status) = error.downcast_ref::<HookHubStatus>() {
         return format!("HTTP {}", status.0.as_u16());
     }
     if let Some(error) = error.downcast_ref::<serde_json::Error>() {
@@ -139,7 +139,7 @@ async fn post(node: &NodeServices, receipt: &Value, op: &str) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let response = node.relay.forward(request).await;
         if !response.status().is_success() {
-            return Err(ReceiptHubStatus(response.status()).into());
+            return Err(HookHubStatus(response.status()).into());
         }
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
         Ok(serde_json::from_slice(&bytes)?)
