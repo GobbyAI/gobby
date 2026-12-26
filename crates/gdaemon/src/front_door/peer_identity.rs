@@ -211,7 +211,7 @@ fn prove(
     let start = table.start(pid).ok_or("start_unread")?;
     let claimant = loop {
         match claimant(table, pid) {
-            Err(Unread) if repeats.take() => {}
+            Err(_) if repeats.take() => {}
             read => break read,
         }
     };
@@ -222,13 +222,24 @@ fn prove(
     {
         return Err("owner_changed");
     }
-    let claimant = claimant.unwrap_or_else(|Unread| {
-        tracing::warn!(
-            class = "claimant_unread",
-            "could not read the socket peer's CLI"
-        );
-        None
-    });
+    let claimant = match claimant {
+        Ok(claimant) => claimant,
+        // Another user's process is not this droid's TUI, so the droid is its own CLI.
+        Err(Unread::AboveDroid { above, claimant })
+            if table
+                .effective_uid(above)
+                .is_some_and(|uid| uid != table.own_euid()) =>
+        {
+            Some(claimant)
+        }
+        Err(_) => {
+            tracing::warn!(
+                class = "claimant_unread",
+                "could not read the socket peer's CLI"
+            );
+            None
+        }
+    };
     Ok(VerifiedSocketPeer::new(pid, start, claimant))
 }
 
@@ -255,8 +266,14 @@ fn sole_owner(
     }
 }
 
-/// A read on the way to the claimant failed, so nothing is known about it.
-struct Unread;
+/// A read on the way to the claimant failed.
+enum Unread {
+    /// Nothing is known about the claimant.
+    Claimant,
+    /// Only `above`, the process above a droid, went unread. `claimant` is the droid itself,
+    /// which stands unless `above` may be its TUI.
+    AboveDroid { above: u32, claimant: PeerClaimant },
+}
 
 /// The process that adopts one whose parent exited. An unprivileged daemon may be refused
 /// every read of it, so when it cannot be read it counts as no parent.
@@ -267,42 +284,46 @@ const INIT_PID: u32 = 1;
 /// host of another user. A `codex` whose arguments read empty may be a shared host, so it
 /// proves nothing either.
 fn claimant(table: &dyn ProcessTable, pid: u32) -> Result<Option<PeerClaimant>, Unread> {
-    let Some(parent_pid) = table.info(pid).ok_or(Unread)?.parent else {
+    let Some(parent_pid) = table.info(pid).ok_or(Unread::Claimant)?.parent else {
         return Ok(None);
     };
     let parent = match table.info(parent_pid) {
         Some(parent) => parent,
         None if parent_pid == INIT_PID => return Ok(None),
-        None => return Err(Unread),
+        None => return Err(Unread::Claimant),
     };
     if is_codex_shared_host(&parent) {
         // The worker is the operator's own; another user's worker proves nothing.
-        if table.real_uid(parent_pid).ok_or(Unread)? != table.own_uid() {
+        if table.real_uid(parent_pid).ok_or(Unread::Claimant)? != table.own_uid() {
             return Ok(None);
         }
-        let start = table.start(parent_pid).ok_or(Unread)?;
+        let start = table.start(parent_pid).ok_or(Unread::Claimant)?;
         return Ok(Some(PeerClaimant::SharedHost { parent_pid, start }));
     }
     if !is_single_session_cli(&parent) {
         // Without its arguments the parent was not judged; with empty ones it was.
-        return parent.argv.map(|_| None).ok_or(Unread);
+        return parent.argv.map(|_| None).ok_or(Unread::Claimant);
     }
     // The walk keeps the parent when the process above it cannot be read, so note that here.
-    let unread = Cell::new(false);
+    let unread = Cell::new(None);
     let cli_pid = stable_cli_pid_with(parent_pid, |pid| {
         let info = table.info(pid);
         if info.is_none() && pid != INIT_PID {
-            unread.set(true);
+            unread.set(Some(pid));
         }
         info
-    });
-    let cli_pid = cli_pid.filter(|_| !unread.get()).ok_or(Unread)?;
-    let start = table.start(cli_pid).ok_or(Unread)?;
-    Ok(Some(PeerClaimant::Cli {
+    })
+    .ok_or(Unread::Claimant)?;
+    let start = table.start(cli_pid).ok_or(Unread::Claimant)?;
+    let claimant = PeerClaimant::Cli {
         parent_pid,
         cli_pid,
         start,
-    }))
+    };
+    match unread.get() {
+        Some(above) => Err(Unread::AboveDroid { above, claimant }),
+        None => Ok(Some(claimant)),
+    }
 }
 
 struct TableProbe {
