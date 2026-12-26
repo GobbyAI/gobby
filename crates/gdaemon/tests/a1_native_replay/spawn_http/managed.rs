@@ -203,6 +203,61 @@ async fn seed_managed(run: &RunContext<'_>) -> Result<(Value, Seeded), String> {
 }
 
 #[test]
+fn spawn_http_remote_uncertainty_preserves_admitted_ids() {
+    in_fresh_run(None, async |run| {
+        let (mut request, seeded) = seed_managed(run).await?;
+        let (io, node) = FakeIo::for_http_remote_in_doubt();
+        run.db
+            .execute(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 VALUES ($1::text::uuid, 'synthetic-http-node', $2::text::uuid)",
+                &[&node, &seed::TEST_USER],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            run.db
+                .execute(
+                    "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                     SELECT $1::text::uuid, project_id, root_path FROM project_checkouts
+                     WHERE project_id = $2::text::uuid AND machine_id = $3::text::uuid",
+                    &[&node, &seeded.project_id, &MACHINE],
+                )
+                .await
+                .map_err(|error| error.to_string())?,
+            1
+        );
+        request["body"]["machine"] = json!(node);
+        let family = Box::leak(Box::new(AgentsFamily::new()));
+        let (_lease, receiver) = watch::channel(LeaseState::Active);
+        let io = Arc::new(io);
+        let (door, frames, _) =
+            spawn_door_with_host(run, family, receiver, Some(Arc::clone(&io))).await?;
+        let answer = exchange(&door, &request, &[bearer(run.operator)]).await;
+        let launch = io.last_launch().expect("remote launch envelope");
+        assert_eq!(io.dispatches(), 1);
+        assert_eq!(launch.machine_id.to_string(), node);
+        assert!(frames.0.lock().expect("frame log").is_empty());
+        let body = answer.json();
+        assert_eq!(body["error_code"], "spawn_in_doubt");
+        assert_eq!(body["run_id"], launch.run_id.to_string());
+        assert_eq!(
+            body["terminal_id"],
+            launch.terminal_id.expect("remote terminal ID").to_string()
+        );
+        assert_eq!(answer.status, 503);
+        assert!(body.get("child_session_id").is_none());
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("check the run before retrying")
+        );
+        Ok(())
+    });
+}
+
+#[test]
 fn spawn_http_bound_managed_host_gets_verified_launcher_identity() {
     in_fresh_run(None, async |run| {
         let (mut request, seeded) = seed_managed(run).await?;

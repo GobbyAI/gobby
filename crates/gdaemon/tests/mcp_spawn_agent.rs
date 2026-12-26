@@ -92,6 +92,16 @@ impl FakeIo {
         }
     }
 
+    pub(crate) fn for_http_remote_in_doubt() -> (Self, &'static str) {
+        (
+            Self {
+                lose_node_reply: true,
+                ..Self::default()
+            },
+            NODE,
+        )
+    }
+
     pub(crate) fn dispatches(&self) -> usize {
         self.hub.load(Ordering::SeqCst) + self.node.load(Ordering::SeqCst)
     }
