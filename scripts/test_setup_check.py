@@ -161,7 +161,7 @@ def literals(source: Path, names: set[str]) -> dict[str, object]:
     return values
 
 
-def hub_endpoint(root: Path) -> tuple[str, int, str, str] | None:
+def hub_endpoint(root: Path) -> tuple[str, int] | None:
     try:
         guard = literals(root / GUARD, GUARD_NAMES)
         redirects, profile = guard["REDIRECT_ENV"], guard["PROFILE_ENV"]
@@ -196,7 +196,7 @@ def hub_endpoint(root: Path) -> tuple[str, int, str, str] | None:
         address = ip_address("127.0.0.1" if host == "localhost" else host)
         if not address.is_loopback or "%" in host:
             return None
-        return str(address), port, user, database
+        return str(address), port
     except (OSError, ValueError, SyntaxError, RecursionError):
         return None
 
@@ -211,9 +211,9 @@ def hub_error(root: Path, deadline: float) -> str | None:
     ready = shutil.which("pg_isready")
     if ready is None:
         return "pg_isready is unavailable. Install the client tools (brew install libpq on macOS)."
-    host, port, user, database = endpoint
+    host, port = endpoint
     result = command(
-        [ready, "-q", "-t", "1", "-h", host, "-p", str(port), "-U", user, "-d", database],
+        [ready, "-q", "-t", "1", "-h", host, "-p", str(port)],
         root,
         {},
         min(deadline, monotonic() + 2),

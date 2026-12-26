@@ -194,6 +194,23 @@ def test_modified_guard_cannot_allow_a_non_loopback_probe(checkout: Path) -> Non
     assert "192.0.2.9" not in result.stdout + result.stderr
 
 
+def test_probe_uses_only_the_normalized_host_and_port(checkout: Path) -> None:
+    executable(checkout / "tools/pg_isready", "printf '%s\\n' \"$@\" > probe-args")
+
+    result = run(checkout, "rust-db", DATABASE_URL=DSN.replace("127.0.0.1", "localhost"))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (checkout / "probe-args").read_text(encoding="utf-8").splitlines() == [
+        "-q",
+        "-t",
+        "1",
+        "-h",
+        "127.0.0.1",
+        "-p",
+        "60892",
+    ]
+
+
 def test_bad_mode_does_not_echo_argument(checkout: Path) -> None:
     result = run(checkout, DSN)
 
