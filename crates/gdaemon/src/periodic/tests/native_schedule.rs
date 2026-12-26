@@ -462,6 +462,12 @@ async fn one_safe_periodic_warning_follows_each_generation() {
         .find(|spec| spec.group == "cron-tick")
         .expect("compiled cron row");
     let registry = registry_with_defaults(vec![sweep, cron]);
+    registry.install_report(crate::periodic::owners::ReportInputs {
+        hub: true,
+        no_worker: true,
+        missing_slots: Vec::new(),
+        lease: None,
+    });
     registry.update(0, None, |status| {
         status.refused = Some(format!("refused:{WORKER_REFUSAL}"));
         status.withheld = Some(format!("withheld:no_native_owner:{UNKNOWN_STEP}"));

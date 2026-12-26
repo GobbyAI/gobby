@@ -163,8 +163,9 @@ async fn native_health(State(state): State<FrontDoorState>, request: Request) ->
 /// Adds native diagnostics to the public health response after any Compare diff.
 pub(super) async fn with_admission_report(
     response: Response<Body>,
-    admission: &super::worker_admission::AdmissionHandle,
+    admission: Option<&super::worker_admission::AdmissionHandle>,
     degraded: &gobby_core::family::DegradedServices,
+    periodic: Option<&crate::periodic::owners::PeriodicHealth>,
 ) -> Response<Body> {
     let (mut parts, body) = response.into_parts();
     let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
@@ -178,11 +179,20 @@ pub(super) async fn with_admission_report(
         .get("backend")
         .and_then(|backend| backend.get("admission"))
         .cloned()
-        .unwrap_or_else(|| admission.snapshot().report());
-    payload.insert(
-        "gdaemon".to_owned(),
-        json!({"admission": sealed_report, "degraded": degraded.names()}),
-    );
+        .or_else(|| admission.map(|handle| handle.snapshot().report()));
+    let periodic = periodic.map_or_else(Default::default, |report| report.snapshot());
+    let mut names = degraded.names();
+    if periodic.degraded {
+        let name = "periodic".to_owned();
+        if let Err(index) = names.binary_search(&name) {
+            names.insert(index, name);
+        }
+    }
+    let mut daemon = json!({"degraded": names, "periodic": periodic});
+    if let Some(admission) = sealed_report {
+        daemon["admission"] = admission;
+    }
+    payload.insert("gdaemon".to_owned(), daemon);
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     parts.headers.remove(axum::http::header::ETAG);
     Response::from_parts(
