@@ -82,6 +82,45 @@ async fn usage_ledger_refuses_foreign_task() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn success_rate_without_project_is_null_even_for_a_bound_caller() -> Result<()> {
+    let case = Case::load("obs_mcp_metrics_success_rate_hit".to_owned())?;
+    let db = open_db().await?;
+    case.seed(&db).await?;
+    let registry = metric_registry(&db)?;
+    let mut arguments = case.fixture["invocation"]["arguments"].clone();
+    let with_project = registry
+        .call(
+            "gobby-metrics",
+            "get_tool_success_rate",
+            session_context(case.project),
+            arguments.clone(),
+        )
+        .await?;
+    case.assert_tool_result(&case.fixture["response"]["result"], &with_project);
+    arguments
+        .as_object_mut()
+        .context("arguments")?
+        .remove("project_id");
+    let without_project = registry
+        .call(
+            "gobby-metrics",
+            "get_tool_success_rate",
+            session_context(case.project),
+            arguments,
+        )
+        .await?;
+    assert_eq!(
+        without_project,
+        json!({
+            "server_name": "synthetic-server-alpha",
+            "tool_name": "synthetic_tool_alpha",
+            "success_rate": null,
+        })
+    );
+    Ok(())
+}
+
 fn assert_failure(answer: Result<Value, ToolError>, expected: &str) {
     match answer {
         Err(ToolError::Failed { message, .. }) => assert_eq!(message, expected),
