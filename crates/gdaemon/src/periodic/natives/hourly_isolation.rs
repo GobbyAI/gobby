@@ -5,7 +5,7 @@ use std::{io, sync::Arc};
 use gobby_agents::hourly_isolation::{self, Step};
 use gobby_core::family::FamilyContext;
 
-use super::{Construct, NativeContext, NativeEntry};
+use super::{Construct, NativeContext, NativeEntry, agent_cleanup};
 use crate::periodic::registry::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
 use crate::periodic::run_lease::RunLease;
 
@@ -16,6 +16,7 @@ pub(super) const MISSING_RECORDS: &str = "missing-isolation-records";
 pub(super) const RECONCILE: &str = "isolation-registry-reconcile";
 
 pub(super) const fn entry(step: &'static str, construct: Construct) -> NativeEntry {
+    // Python owns expiry until checkout admission also covers the Git mutation.
     NativeEntry::existing(
         "expired-isolation-cleanup",
         step,
@@ -24,7 +25,7 @@ pub(super) const fn entry(step: &'static str, construct: Construct) -> NativeEnt
         construct,
     )
     .atomic_row()
-    .cut(super::SESSIONS_CUT, super::sessions_cut_active)
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active)
 }
 
 pub(super) fn worktrees(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
