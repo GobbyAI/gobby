@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 
 use gobby_core::checkout_paths::Target;
 use gobby_core::git_checkout::{CheckoutIdentity, clean_git};
-use gobby_core::git_child::{GitExit, GitOutput, run_git_in_held_directory_capped};
+use gobby_core::git_child::{
+    GitExit, GitOutput, configure_git_in_held_directory, run_git_in_held_directory_capped,
+};
 use gobby_core::held_directory;
 use gobby_core::project_metadata::{self, MetadataGuard};
 use serde_json::{Value, json};
+use tokio::process::Command;
 
 use super::GitVerificationError as Error;
 
@@ -161,26 +164,23 @@ impl Repository {
         self.run_with_env(args, &[]).await
     }
 
+    pub(super) fn verify_ref_command(&self) -> Result<Command, Error> {
+        self.current()?;
+        let mut command = git_command(&["update-ref", "--stdin"], &[]);
+        configure_git_in_held_directory(&self.root, &mut command)
+            .map_err(|_| Error::ExecutionUnavailable)?;
+        Ok(command)
+    }
+
     async fn run_with_env(
         &self,
         args: &[&str],
         env: &[(&str, &OsStr)],
     ) -> Result<GitOutput, Error> {
         self.current()?;
-        let mut command = clean_git();
-        command
-            .envs(env.iter().copied())
-            .env("LC_ALL", "C")
-            .env("GIT_EDITOR", "false")
-            .args(
-                FIXED
-                    .iter()
-                    .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
-            )
-            .args(args);
         let output = run_git_in_held_directory_capped(
             &self.root,
-            command,
+            git_command(args, env),
             self.deadline.saturating_duration_since(Instant::now()),
             OUTPUT_MAX,
         )
@@ -642,6 +642,21 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+fn git_command(args: &[&str], env: &[(&str, &OsStr)]) -> Command {
+    let mut command = clean_git();
+    command
+        .envs(env.iter().copied())
+        .env("LC_ALL", "C")
+        .env("GIT_EDITOR", "false")
+        .args(
+            FIXED
+                .iter()
+                .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
+        )
+        .args(args);
+    command
 }
 
 /// Whether a lowercase key may hold this value. The list is closed: a setting is here because

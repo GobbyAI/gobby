@@ -1,16 +1,24 @@
 //! Branch changes for an admitted machine-local project checkout.
 
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gobby_core::git_child::{GitExit, GitOutput};
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
-use tokio::time::Instant;
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::GitVerificationError;
 use super::repository::Repository;
+
+mod ref_lock;
+#[cfg(test)]
+mod tests;
+use ref_lock::{RELEASE_GRACE, RefLock};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -20,6 +28,7 @@ pub(crate) enum SwitchOutcome {
     Switched,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SwitchError {
     Authority,
     Refused,
@@ -46,69 +55,188 @@ impl From<GitVerificationError> for SwitchError {
 }
 
 pub(crate) async fn switch(
-    pool: &Pool,
+    pool: Arc<Pool>,
     machine: Uuid,
     project: Uuid,
     root: &Path,
     branch: &str,
 ) -> Result<SwitchOutcome, SwitchError> {
-    let root_text = root.to_str().ok_or(SwitchError::Refused)?;
     let fence = pool.capture_fence();
-    if !fence.is_current_for(pool) {
+    if !fence.is_current_for(&pool) {
         return Err(SwitchError::Authority);
     }
     let deadline = Instant::now() + TIMEOUT;
-    let repo = Repository::open(root, TIMEOUT).await?;
-    let started = AtomicBool::new(false);
-    let result = fence
-        .clone()
-        .scope(pool.fenced_transaction_until(deadline, None, async |tx| {
-            lock_checkout(tx, machine, project, root_text).await?;
-            let reference = format!("refs/heads/{branch}");
-            let exists = repo
-                .run(&["show-ref", "--verify", "--quiet", "--", &reference])
-                .await?;
-            match exists.status {
-                GitExit::Code(0) => {}
-                GitExit::Code(1) => return Ok(SwitchOutcome::Missing),
-                _ => return Err(SwitchError::Refused),
-            }
+    let work = CheckoutSwitch {
+        pool,
+        fence,
+        machine,
+        project,
+        root: root.to_owned(),
+        branch: branch.to_owned(),
+        deadline,
+    };
+    run_owned(deadline, move |mut cancelled, started| async move {
+        work.run(&mut cancelled, &started).await
+    })
+    .await
+}
 
-            let revision = format!("{reference}^{{commit}}");
-            let target = repo.oid(&revision).await?;
-            repo.preflight(&target).await?;
-            if repo.oid(&revision).await? != target {
+async fn run_owned<F, Fut>(deadline: Instant, run: F) -> SwitchResult
+where
+    F: FnOnce(oneshot::Receiver<()>, Arc<AtomicBool>) -> Fut,
+    Fut: Future<Output = SwitchResult> + Send + 'static,
+{
+    let started = Arc::new(AtomicBool::new(false));
+    let (client, cancelled) = oneshot::channel();
+    // A dropped client closes the cancellation channel but leaves the worker in charge
+    // of settling the child and releasing its locks.
+    let worker = tokio::spawn(run(cancelled, Arc::clone(&started)));
+    let response = timeout_at(deadline + RELEASE_GRACE, worker).await;
+    drop(client);
+    match response {
+        Ok(Ok(result)) => result,
+        _ if started.load(Ordering::Acquire) => Err(SwitchError::Unsettled),
+        Err(_) => Err(SwitchError::TimedOut),
+        Ok(Err(_)) => Err(SwitchError::Refused),
+    }
+}
+
+struct CheckoutSwitch {
+    pool: Arc<Pool>,
+    fence: FenceCapture,
+    machine: Uuid,
+    project: Uuid,
+    root: PathBuf,
+    branch: String,
+    deadline: Instant,
+}
+
+type SwitchResult = Result<SwitchOutcome, SwitchError>;
+
+impl CheckoutSwitch {
+    async fn run(
+        &self,
+        cancelled: &mut oneshot::Receiver<()>,
+        started: &AtomicBool,
+    ) -> SwitchResult {
+        let root_text = self.root.to_str().ok_or(SwitchError::Refused)?;
+        let repo = Repository::open(
+            &self.root,
+            self.deadline.saturating_duration_since(Instant::now()),
+        )
+        .await?;
+        let result = self
+            .fence
+            .clone()
+            .scope(
+                self.pool
+                    .fenced_transaction_until(self.deadline, None, async |tx| {
+                        self.change(tx, root_text, &repo, cancelled, started).await
+                    }),
+            )
+            .await;
+        if started.load(Ordering::Acquire)
+            && (!self.fence.is_current_for(&self.pool)
+                || repo.current().is_err()
+                || result.is_err())
+        {
+            return Err(SwitchError::Unsettled);
+        }
+        result
+    }
+
+    async fn change(
+        &self,
+        tx: &Transaction<'_>,
+        root: &str,
+        repo: &Repository,
+        cancelled: &mut oneshot::Receiver<()>,
+        started: &AtomicBool,
+    ) -> SwitchResult {
+        lock_checkout(tx, self.machine, self.project, root).await?;
+        let reference = format!("refs/heads/{}", self.branch);
+        let exists = repo
+            .run(&["show-ref", "--verify", "--quiet", "--", &reference])
+            .await?;
+        match exists.status {
+            GitExit::Code(0) => {}
+            GitExit::Code(1) => return Ok(SwitchOutcome::Missing),
+            _ => return Err(SwitchError::Refused),
+        }
+
+        let revision = format!("{reference}^{{commit}}");
+        let target = repo.oid(&revision).await?;
+        repo.preflight(&target).await?;
+        require_files_backend(repo).await?;
+        let mut target_lock = RefLock::prepare(repo, &reference, &target, self.deadline).await?;
+        let outcome = async {
+            let symref = repo
+                .run(&["symbolic-ref", "--quiet", "--no-recurse", "--", &reference])
+                .await?;
+            if symref.status != GitExit::Code(1) || repo.oid(&revision).await? != target {
                 return Err(SwitchError::Refused);
             }
-            // Hold the checkout row and the shared deployment fence through the
-            // switch. Revocation in this process can still occur during Git.
-            lock_checkout(tx, machine, project, root_text).await?;
-            if !fence.is_current_for(pool) {
+            // The checked ref and registration row stay held through the switch.
+            lock_checkout(tx, self.machine, self.project, root).await?;
+            if Instant::now() >= self.deadline {
+                return Err(SwitchError::TimedOut);
+            }
+            if !target_lock.is_held() {
+                return Err(SwitchError::Refused);
+            }
+            if client_disconnected(cancelled) || !self.fence.is_current_for(&self.pool) {
                 return Err(SwitchError::Authority);
             }
-            started.store(true, Ordering::Relaxed);
-            let switched = repo.run(&["switch", "--no-guess", "--", branch]).await;
-            if !fence.is_current_for(pool) || repo.current().is_err() {
+            started.store(true, Ordering::Release);
+            let output = repo
+                .run(&["switch", "--no-guess", "--", &self.branch])
+                .await?;
+            if !self.fence.is_current_for(&self.pool) || !target_lock.is_held() {
                 return Err(SwitchError::Unsettled);
             }
-            let output = switched?;
             match output.status {
-                GitExit::Code(0) if repo.branch().await.as_deref() == Ok(branch) => {
+                GitExit::Code(0)
+                    if repo.branch().await? == self.branch && repo.oid("HEAD").await? == target =>
+                {
                     Ok(SwitchOutcome::Switched)
                 }
                 GitExit::Code(0) | GitExit::Signaled => Err(SwitchError::Unsettled),
-                GitExit::Code(_) => Ok(SwitchOutcome::Conflict(conflict_detail(&output, branch))),
+                GitExit::Code(_) => Ok(SwitchOutcome::Conflict(conflict_detail(
+                    &output,
+                    &self.branch,
+                ))),
             }
-        }))
+        }
         .await;
-    if started.load(Ordering::Relaxed)
-        && (!fence.is_current_for(pool)
-            || repo.current().is_err()
-            || matches!(result, Err(SwitchError::Authority)))
-    {
-        return Err(SwitchError::Unsettled);
+        if !target_lock.release().await?.success() {
+            return Err(SwitchError::Unsettled);
+        }
+        outcome
     }
-    result
+}
+
+fn client_disconnected(cancelled: &mut oneshot::Receiver<()>) -> bool {
+    matches!(
+        cancelled.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    )
+}
+
+async fn require_files_backend(repo: &Repository) -> Result<(), SwitchError> {
+    let storage = repo
+        .run(&[
+            "config",
+            "--local",
+            "--no-includes",
+            "--get-all",
+            "extensions.refStorage",
+        ])
+        .await?;
+    match storage.status {
+        GitExit::Code(0) if storage.stdout == b"files\n" => Ok(()),
+        GitExit::Code(1) if storage.stdout.is_empty() && storage.stderr.is_empty() => Ok(()),
+        _ => Err(SwitchError::Refused),
+    }
 }
 
 async fn lock_checkout(

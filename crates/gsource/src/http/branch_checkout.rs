@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::StatusCode;
@@ -44,7 +45,7 @@ pub(super) fn missing_repository() -> Answer {
 
 #[cfg(unix)]
 pub(super) async fn switch(
-    pool: &Pool,
+    pool: &Arc<Pool>,
     machine: Uuid,
     project: Uuid,
     root: &Path,
@@ -52,7 +53,7 @@ pub(super) async fn switch(
 ) -> Answer {
     use crate::merge::branch_checkout::{self, SwitchError, SwitchOutcome};
 
-    match branch_checkout::switch(pool, machine, project, root, branch).await {
+    match branch_checkout::switch(Arc::clone(pool), machine, project, root, branch).await {
         Ok(SwitchOutcome::Switched) => (
             StatusCode::OK,
             json!({"success": true, "current_branch": branch, "repo_path": root}),
@@ -80,7 +81,7 @@ pub(super) async fn switch(
 
 #[cfg(not(unix))]
 pub(super) async fn switch(
-    _pool: &Pool,
+    _pool: &Arc<Pool>,
     _machine: Uuid,
     _project: Uuid,
     _root: &Path,
