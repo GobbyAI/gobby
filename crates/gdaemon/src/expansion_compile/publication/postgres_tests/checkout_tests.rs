@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gobby_plans::expansion_runs::ExpansionStatus;
+use gobby_plans::expansion_runs::{ExpansionRun, ExpansionStatus};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::{Fixture, MACHINE, ORIGINAL, OWNER, PLAN_PATH, PROJECT, RUN, TASK};
 use crate::expansion_compile::{
     CompileChecks,
-    contract::{open_folder, read_source},
+    contract::{Source, open_folder, read_source},
     inputs::parent_task,
     publication::{Recovery, read_run, recover_registered},
     store_compile,
@@ -107,6 +107,29 @@ impl Checkouts {
             None,
         )
         .await
+    }
+
+    async fn unprepared_source(&self) -> Result<(ExpansionRun, Source)> {
+        let pool = &self.fixture.pool;
+        let root = self.fixture.root.path().canonicalize()?;
+        let client = pool.get().await?;
+        client
+            .execute(
+                "UPDATE sessions SET workspace_path = $2 WHERE id = $1",
+                &[&SESSION, &root.to_str().context("test path is UTF-8")?],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE expansion_runs SET checkpoints_json = '{}'::jsonb WHERE id = $1",
+                &[&RUN],
+            )
+            .await?;
+        drop(client);
+        let run = read_run(pool, RUN).await?;
+        let parent = parent_task(pool, PROJECT, TASK).await?;
+        let source = read_source(pool, MACHINE, &run, &parent).await?;
+        Ok((run, source))
     }
 
     async fn assert_refused(&self) -> Result<()> {
@@ -356,23 +379,7 @@ async fn real_prepare_commits_the_checkout_binding_with_the_candidate() -> Resul
     let fixture = &checkouts.fixture;
     let pool = &fixture.pool;
     let root = fixture.root.path().canonicalize()?;
-    let client = pool.get().await?;
-    client
-        .execute(
-            "UPDATE sessions SET workspace_path = $2 WHERE id = $1",
-            &[&SESSION, &root.to_str().context("test path is UTF-8")?],
-        )
-        .await?;
-    client
-        .execute(
-            "UPDATE expansion_runs SET checkpoints_json = '{}'::jsonb WHERE id = $1",
-            &[&RUN],
-        )
-        .await?;
-    drop(client);
-    let run = read_run(pool, RUN).await?;
-    let parent = parent_task(pool, PROJECT, TASK).await?;
-    let source = read_source(pool, MACHINE, &run, &parent).await?;
+    let (run, source) = checkouts.unprepared_source().await?;
     let folder = open_folder(source.root.clone(), PROJECT).await?;
     let (_sender, cancelled) = watch::channel(false);
     let checks = CompileChecks {
@@ -406,5 +413,90 @@ async fn real_prepare_commits_the_checkout_binding_with_the_candidate() -> Resul
         })
     );
     assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_while_prepare_waits_for_checkout_keeps_the_run_unprepared() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let fixture = &checkouts.fixture;
+    let pool = &fixture.pool;
+    let (run, source) = checkouts.unprepared_source().await?;
+    let folder = open_folder(source.root.clone(), PROJECT).await?;
+    let checks = CompileChecks {
+        spec: fixture.prepared.compiled_spec.clone(),
+        validation: fixture.prepared.compile_validation.clone(),
+        qa: fixture.prepared.expansion_qa.clone(),
+    };
+    let (_sender, cancelled) = watch::channel(false);
+    let mut client = pool.get().await?;
+    let writer = client.transaction().await?;
+    writer
+        .query_one(
+            "SELECT id FROM worktrees WHERE id = $1 FOR UPDATE",
+            &[&FIRST],
+        )
+        .await?;
+    let holder: i32 = writer
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let observer = pool.get().await?;
+    let cancel_when_waiting = async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let row = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                         AND locktype IN ('transactionid', 'tuple')
+                         AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&holder],
+                    )
+                    .await?;
+                if row.get::<_, bool>(0) {
+                    return Ok::<_, tokio_postgres::Error>(());
+                }
+            }
+        })
+        .await
+        .context("prepare must wait outside the run lock")??;
+        writer
+            .query_one(
+                "SELECT id FROM expansion_runs WHERE id = $1 FOR UPDATE NOWAIT",
+                &[&RUN],
+            )
+            .await
+            .context("the checkout wait must leave the run available for cancellation")?;
+        writer
+            .execute(
+                "UPDATE expansion_runs SET status = 'cancelled' WHERE id = $1",
+                &[&RUN],
+            )
+            .await?;
+        writer.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (stored, cancellation) = tokio::join!(
+        store_compile(
+            pool,
+            &run,
+            pool.capture_fence(),
+            &cancelled,
+            Some((&folder, &source)),
+            &checks,
+            Some(&fixture.prepared),
+        ),
+        cancel_when_waiting,
+    );
+    cancellation?;
+    assert_eq!(stored?.status, ExpansionStatus::Cancelled);
+    let stored = read_run(pool, RUN).await?;
+    assert_eq!(stored.checkpoints, run.checkpoints);
+    assert!(stored.compiled_spec.is_none());
+    assert_eq!(fs::read_to_string(fixture.plan_path())?, ORIGINAL);
+    assert_eq!(
+        fixture.registry_hash().await?,
+        fixture.prepared.original_hash
+    );
     Ok(())
 }
