@@ -420,6 +420,11 @@ impl ChannelRuntime {
         Ok(())
     }
 
+    /// The backoff of a failed activation, for its owner's own retries. None once stopped.
+    pub fn retry_policy(&self) -> Option<RetryPolicy> {
+        (!self.state().stopping).then_some(self.inner.policy)
+    }
+
     /// Connect the channel's adapter and publish it (Python's `activate_channel`). A failed
     /// connect disconnects the adapter; an activation that a deactivation or stop overtook
     /// disconnects it and answers [`ActivationError::Superseded`].
