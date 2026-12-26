@@ -124,6 +124,12 @@ impl HookExecution {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn shares_lanes(&self, lanes: &Arc<Lanes>) -> bool {
+        self.door()
+            .is_some_and(|door| Arc::ptr_eq(&door.lanes, lanes))
+    }
+
     /// The door's lanes, built by the first delivery that finds serve's handles.
     fn door(&self) -> Option<&DoorLanes> {
         if let Some(door) = self.door.get() {
