@@ -287,6 +287,23 @@ pub async fn snapshot_metrics(
         .await
 }
 
+/// Runs the worker-row snapshot sequence under one authority capture. A save error
+/// ends the pass before retention, and a trim error leaves the saved snapshot committed.
+pub async fn snapshot_periodic_metrics(
+    pool: &Pool,
+    now: DateTime<Utc>,
+    retention_hours: i32,
+    payload: &Value,
+) -> Result<u64, IterationError> {
+    let capture = admit(pool)?;
+    capture
+        .scope(async {
+            save_snapshot(pool, now, payload).await?;
+            trim_snapshots(pool, now, retention_hours).await
+        })
+        .await
+}
+
 async fn save_snapshot(
     pool: &Pool,
     now: DateTime<Utc>,

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -315,6 +315,10 @@ impl ObsDoor {
                 json!(true),
             )])),
         });
+        let mut extensions = Extensions::new();
+        extensions.insert(gobby_obs::MetricsStarted(
+            Instant::now() - Duration::from_secs(45),
+        ));
         let ctx = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: None,
@@ -326,7 +330,7 @@ impl ObsDoor {
             degraded: DegradedServices::default(),
             config_publisher,
             startup: None,
-            extensions: Extensions::new(),
+            extensions,
         });
         RouteFamily::<FrontDoorState>::start(&gobby_obs::OBS, &ctx)
             .await
@@ -660,6 +664,15 @@ async fn metric_trace_projections_match_python() -> Result<()> {
     let db = open_db().await?;
     seed_operator(&db).await?;
     let door = ObsDoor::new(&db).await?;
+    let cookie = format!("gobby_session={TOKEN}");
+    let current = door.get("/api/metrics/current", Some(&cookie)).await?;
+    assert_eq!(current.status, StatusCode::OK);
+    assert!(
+        current.json()?["uptime_seconds"]
+            .as_f64()
+            .is_some_and(|uptime| uptime >= 45.0),
+        "current metrics must use the process clock shared with snapshots"
+    );
     // These run before any snapshot or span exists.
     for name in EMPTY_WORLD_CASES {
         assert_case(&door, &Case::load((*name).to_owned())?).await?;

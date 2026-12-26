@@ -6,6 +6,7 @@ pub(crate) mod dream_retention;
 mod hook_retention;
 mod memory_background;
 mod model_metadata;
+mod observability;
 mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;
@@ -434,6 +435,12 @@ impl NativeStep for CompactWorkflowPrune {
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
+    observability::TOOL_CLEANUP,
+    observability::ARCHIVE,
+    observability::SPANS,
+    observability::OBSERVATIONS,
+    observability::SNAPSHOT,
+    observability::RESOURCES,
     NativeEntry::existing(
         agent_monitor::GROUP,
         unhealthy_agents::STEP,

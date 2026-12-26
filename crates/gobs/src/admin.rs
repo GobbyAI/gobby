@@ -18,6 +18,8 @@ mod status_route;
 mod tokens;
 mod traces;
 
+pub use metrics::collect_current_metrics;
+
 use std::sync::Arc;
 
 use axum::body::Body;
