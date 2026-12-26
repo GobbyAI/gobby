@@ -69,17 +69,18 @@ pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, 
             } else {
                 field(&update, "name")
             };
-            (
-                "tool_call".into(),
-                with_tool_metadata(
-                    json!({
-                        "call_id": field(&update, "toolCallId"),
-                        "tool_name": tool_name,
-                        "tool_input": tool_input,
-                    }),
-                    &update,
-                ),
-            )
+            let mut data = json!({
+                "call_id": field(&update, "toolCallId"),
+                "tool_name": tool_name,
+                "tool_input": tool_input,
+            });
+            if let Some(name) = field(&update, "name")
+                .as_str()
+                .filter(|name| !name.is_empty())
+            {
+                data["reported_tool_name"] = name.into();
+            }
+            ("tool_call".into(), with_tool_metadata(data, &update))
         }
         "tool_call_update" => match tool_update_result(&update) {
             Some(result) => {

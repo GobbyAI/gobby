@@ -40,6 +40,7 @@ async fn descriptive_titles_cannot_hide_conflicting_kind_or_arguments() {
     for report in [
         json!({"title":"Edit target.txt","kind":"execute"}),
         json!({"title":"Edit target.txt","rawInput":{"file_path":"different.txt"}}),
+        json!({"title":"Edit target.txt","rawInput":"opaque input"}),
         json!({"title":"Bash"}),
     ] {
         let input = json!({"file_path":"target.txt"});
@@ -192,19 +193,24 @@ async fn grok_sentence_cannot_authorize_an_unapproved_tool() {
 #[tokio::test]
 async fn grok_write_title_cannot_reuse_an_admitted_read() {
     let input = json!({"file_path":"target.txt"});
-    let result = exchange_tool_shapes(
-        json!({"name":"Read","kind":"read","rawInput":input}),
+    for report in [
         json!({"title":"search_replace","rawInput":input}),
-        json!({}),
-        false,
-        false,
-    )
-    .await;
-    assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-    assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
-    assert!(result.frames.iter().all(|frame| frame["done"] != true));
-    assert_eq!(result.hooks.len(), 1);
-    assert_eq!(result.hooks[0].0, LifecycleEvent::BeforeTool);
+        json!({"title":"Read target.txt","name":"search_replace","rawInput":input}),
+    ] {
+        let result = exchange_tool_shapes(
+            json!({"name":"Read","kind":"read","rawInput":input}),
+            report,
+            json!({}),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
+        assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+        assert!(result.frames.iter().all(|frame| frame["done"] != true));
+        assert_eq!(result.hooks.len(), 1);
+        assert_eq!(result.hooks[0].0, LifecycleEvent::BeforeTool);
+    }
 }
 
 #[tokio::test]

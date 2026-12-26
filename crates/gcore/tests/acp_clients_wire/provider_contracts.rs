@@ -124,6 +124,7 @@ for line in sys.stdin:
             },
             AcpEvent::ToolCall(json!({
                 "call_id":"read-1","tool_name":"Read title","tool_input":{"path":"a.txt"},
+                "reported_tool_name":"Read",
                 "tool_kind":"read","tool_status":"calling","locations":[{"path":"a.txt","line":3}],
             })),
             AcpEvent::ToolResult(json!({

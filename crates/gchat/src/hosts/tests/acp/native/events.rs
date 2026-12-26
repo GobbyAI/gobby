@@ -1,4 +1,5 @@
 use super::*;
+use crate::ws_decisions::{ChatDecision, DecisionOutcome, PlanDecision};
 
 const TOOL_ID: &str = "initial-tool";
 
@@ -28,8 +29,38 @@ async fn play_events(
     fs::write(root.join("tool-events.jsonl"), notifications).unwrap();
     let mut frames = Vec::new();
     send_turn_for_provider(&rig, TURN, provider).await;
-    fs::write(root.join("send-result"), "").unwrap();
     fs::write(root.join("send-content"), "").unwrap();
+    if plan_mode {
+        rig.receive_frames(&mut frames, |frame| {
+            frame["content"] == "proof from local peer"
+        })
+        .await
+        .unwrap();
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame["type"] != "plan_pending_approval")
+        );
+    }
+    fs::write(root.join("send-result"), "").unwrap();
+    if plan_mode {
+        rig.receive_frames(&mut frames, |frame| {
+            frame["type"] == "plan_pending_approval"
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            rig.decide(
+                &target(),
+                ChatDecision::Plan {
+                    tool_call_id: Some(TURN),
+                    decision: PlanDecision::Approve { option_id: None },
+                },
+            )
+            .await,
+            DecisionOutcome::PlanResolved { .. }
+        ));
+    }
     rig.receive_frames(&mut frames, |frame| {
         frame["done"] == true || frame["type"] == "error"
     })
@@ -38,6 +69,72 @@ async fn play_events(
     assert!(root.join("prompt.json").is_file(), "{provider}: {frames:?}");
     host.stop(&target()).await.unwrap();
     (frames, port)
+}
+
+#[tokio::test]
+async fn grok_rich_events_keep_the_plan_ceiling_and_publish_the_structured_plan() {
+    let updates = [
+        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"check inputs"}}),
+        json!({"sessionUpdate":"agent_message_chunk","content":[
+            {"type":"text","text":"<proposed_plan>fallback</proposed_plan>"},
+            {"type":"image","data":"YQ==","mimeType":"image/png"}
+        ]}),
+        json!({"sessionUpdate":"message","role":"assistant","content":"duplicate fallback"}),
+        json!({"sessionUpdate":"session_info_update","sessionInfo":{"updatedAt":"2026-12-26T00:02:00Z"}}),
+        json!({"sessionUpdate":"current_mode_update","currentModeId":"bypass"}),
+        json!({"sessionUpdate":"current_mode_update","currentModeId":"unknown"}),
+        json!({"sessionUpdate":"usage_update","size":200,"used":40,"cost":{"amount":0}}),
+        json!({"sessionUpdate":"available_commands_update","availableCommands":[
+            {"name":"inspect","description":"Inspect files","input":{"hint":"path"}}
+        ]}),
+        json!({"sessionUpdate":"plan","entries":[{"content":"Inspect input","status":"pending"}]}),
+    ];
+    let (frames, port) = play_events("grok", true, false, updates).await;
+    assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 1);
+    assert!(
+        frames.iter().any(|frame| {
+            frame["type"] == "chat_thinking" && frame["content"] == "check inputs"
+        })
+    );
+    assert!(frames.iter().any(|frame| {
+        frame["type"] == "chat_stream"
+            && frame["content"] == "<proposed_plan>fallback</proposed_plan>"
+            && frame["content_blocks"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
+    }));
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["content"] != "duplicate fallback")
+    );
+    assert!(frames.iter().any(|frame| {
+        frame["type"] == "session_info" && frame["updated_at"] == "2026-12-26T00:02:00Z"
+    }));
+    assert!(frames.iter().any(|frame| {
+        frame["type"] == "session_usage_updated" && frame["context_used_tokens"] == 40
+    }));
+    assert!(frames.iter().any(|frame| {
+        frame["type"] == "session_available_commands"
+            && frame["available_commands"][0]["input"]["hint"] == "path"
+    }));
+    assert!(frames.iter().any(|frame| {
+        frame["type"] == "plan_pending_approval"
+            && frame["plan_content"] == "- [pending] Inspect input"
+    }));
+    assert!(frames.iter().any(|frame| frame["done"] == true));
+}
+
+#[tokio::test]
+async fn grok_marked_assistant_text_provides_a_plan_when_no_structured_plan_arrives() {
+    let update = json!({"sessionUpdate":"agent_message_chunk","content":{
+        "type":"text","text":"<proposed_plan>Inspect input first</proposed_plan>"
+    }});
+    let (frames, _) = play_events("grok", true, false, [update]).await;
+    assert!(frames.iter().any(|frame| {
+        frame["type"] == "plan_pending_approval" && frame["plan_content"] == "Inspect input first"
+    }));
+    assert!(frames.iter().any(|frame| frame["done"] == true));
 }
 
 fn read(status: &str) -> Value {
