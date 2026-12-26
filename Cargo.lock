@@ -3577,6 +3577,7 @@ dependencies = [
  "gobby-test-support",
  "percent-encoding",
  "postgres",
+ "regex",
  "reqwest",
  "rustix",
  "serde",
