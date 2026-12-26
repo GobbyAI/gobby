@@ -13,7 +13,7 @@ pub async fn run(_arguments: &[String], _context: &OperatorContext) -> OperatorO
 pub(super) fn run_with(
     _arguments: &[String],
     _refusal: impl FnOnce() -> Option<&'static str>,
-    _launch: impl FnMut(&[&str]) -> Result<OperatorOutput, super::operator::CommandError>,
+    _launch: impl FnMut(&[&str]) -> Result<OperatorOutput, super::CommandError>,
 ) -> OperatorOutput {
     not_ported("schema")
 }

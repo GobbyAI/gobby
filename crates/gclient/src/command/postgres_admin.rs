@@ -13,8 +13,8 @@ pub async fn run(_arguments: &[String], _context: &OperatorContext) -> OperatorO
 fn run_with(
     _arguments: &[String],
     _refusal: impl FnOnce() -> Option<&'static str>,
-    _confirm: impl FnOnce(&str) -> Result<bool, super::operator::CommandError>,
-    _launch: impl FnMut(&[&str]) -> Result<OperatorOutput, super::operator::CommandError>,
+    _confirm: impl FnOnce(&str) -> Result<bool, super::CommandError>,
+    _launch: impl FnMut(&[&str]) -> Result<OperatorOutput, super::CommandError>,
 ) -> OperatorOutput {
     not_ported("postgres administration")
 }
