@@ -22,7 +22,7 @@ filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | bi
 setup = 'gcore-child-fixtures'
 
 [[profile.default.scripts]]
-filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::))'
+filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::) | test(acp_lifecycle::storage::tests::native::))'
 setup = 'gcore-child-fixtures'
 
 [scripts.setup.gai-fake-child]
