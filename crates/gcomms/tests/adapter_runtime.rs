@@ -557,6 +557,56 @@ async fn stop_waits_for_a_replaced_channels_retry_still_connecting() -> Result<(
     Ok(())
 }
 
+/// The original takes its old name back from a replacement while its own superseded retry is
+/// still inside `connect`. That retry can no longer activate it, so the original connects anew.
+#[tokio::test]
+async fn a_channel_that_takes_its_name_back_connects_past_its_superseded_retry() -> Result<()> {
+    let gate = Arc::new(Notify::new());
+    let h = Harness::open(
+        policy(20, 40),
+        vec![
+            fail(AdapterError::Transient("original offline".into())),
+            (Some(Arc::clone(&gate)), Ok(())),
+            (None, Ok(())),
+            (None, Ok(())),
+        ],
+    )
+    .await?
+    .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let original = h.channel("alerts", FAKE, Some(true)).await?;
+    assert!(!h.runtime.activate_or_retry(&original).await);
+    eventually("the original's retry to connect", || {
+        h.ledger.connects() == 2
+    })
+    .await?;
+    h.rename(&original, "parked").await?;
+    let replacement = h.channel("alerts", FAKE, Some(true)).await?;
+    assert!(h.runtime.activate_or_retry(&replacement).await);
+    h.rename(&replacement, "moved").await?;
+    let original = h.rename(&original, "alerts").await?;
+
+    let activated = h.runtime.activate_or_retry(&original).await;
+    gate.notify_one();
+    eventually("the superseded retry to end", || {
+        h.runtime.retry_status("alerts")["retry_pending"] == false
+    })
+    .await?;
+    let active = h
+        .runtime
+        .active_channel("alerts")
+        .map(|entry| entry.config.id);
+    h.runtime.stop().await;
+
+    assert!(activated, "the original connects under its own name again");
+    assert_eq!(active, Some(original.id));
+    assert_eq!(
+        h.ledger.disconnects(),
+        h.ledger.connects(),
+        "every adapter that started to connect is shut down"
+    );
+    Ok(())
+}
+
 /// A renamed channel is deactivated under its new name while its runtime entries still sit
 /// under the old one. Its adapter, poll, retry and connect all end.
 #[tokio::test]
