@@ -160,7 +160,7 @@
       "origin": "python"
     },
     "pipelines": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "skills": {

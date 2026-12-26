@@ -113,6 +113,77 @@ async fn late_completion_cannot_adopt_rebound_pool_or_emit() -> Result<()> {
     Ok(())
 }
 
+/// The epoch is unchanged when the run ends, so only the lost lease can refuse its result.
+#[tokio::test]
+async fn a_run_that_ends_after_the_loss_stays_open_until_the_next_lease_interrupts_it() -> Result<()>
+{
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let machine = machine(&db).await?;
+    let job = Uuid::new_v4();
+    let now = Utc::now();
+    seed_job(&db.client, job, db.project, "ends-after-loss", false, now).await?;
+    let binding = CronBinding::new(
+        Arc::clone(&db.pool),
+        || anyhow::bail!("the test supplies scheduler settings directly"),
+        |_, _, _| async { None },
+        |_| async {},
+    );
+    let runtime = CronRuntime {
+        scheduler: Scheduler::new(machine, Uuid::new_v4()),
+    };
+    let first = WriteFence::new("cron-job-fence", 1);
+    db.pool.rebind_fence(first.clone());
+    let lease = CronLease::new(Arc::new(binding), runtime, false, &first)?;
+    lease.recover().await?;
+    let run = admit(&lease, &db, job).await?;
+
+    first.mark_lost();
+    let late = lease.complete(run, RunOutcome::Completed).await;
+    let open = Runs::get(&db.client, db.project, run).await?.expect("run");
+
+    assert!(late.is_err(), "a lost lease recorded a result: {late:?}");
+    assert_eq!(open.status, RunStatus::Pending);
+    assert!(open.completed_at.is_none());
+
+    db.client
+        .execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])
+        .await?;
+    let second = WriteFence::new("cron-job-fence", 2);
+    db.pool.rebind_fence(second.clone());
+    let runtime = lease.successor(Uuid::new_v4())?;
+    let successor = CronLease::new(Arc::clone(&lease.binding), runtime, false, &second)?;
+    let report = successor.recover().await?;
+    let interrupted = Runs::get(&db.client, db.project, run).await?.expect("run");
+    let repeat = admit(&successor, &db, job).await?;
+    let refused = lease.complete(repeat, RunOutcome::Completed).await?;
+    let recorded = successor.complete(repeat, RunOutcome::Completed).await?;
+
+    assert_eq!(report.interrupted, 1);
+    assert_eq!(interrupted.status, RunStatus::Interrupted);
+    assert!(!refused, "the lost lease finished the repeat");
+    assert!(recorded, "the new lease records the repeat");
+    Ok(())
+}
+
+async fn admit(lease: &CronLease, db: &TestDb, job: Uuid) -> Result<Uuid> {
+    let mut runtime = lease.runtime.lock().await;
+    let admission = runtime
+        .manual(
+            &db.pool,
+            db.project,
+            job,
+            &SchedulerConfig::default(),
+            Utc::now(),
+        )
+        .await?;
+    let ManualAdmission::Admitted(claim) = admission else {
+        anyhow::bail!("manual run was not admitted");
+    };
+    Ok(Uuid::parse_str(&claim.run.id)?)
+}
+
 /// A step that held a connection while it waited for the scheduler, or while its write opened,
 /// would starve the others here until the checkout times out.
 #[tokio::test]

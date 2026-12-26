@@ -13,6 +13,9 @@ use uuid::Uuid;
 #[path = "common/hub_lock.rs"]
 pub(super) mod hub_lock;
 
+#[path = "lease/lost_mark.rs"]
+pub(super) mod lost_mark;
+
 struct TestDb {
     admin: Client,
     pool: Arc<Pool>,
