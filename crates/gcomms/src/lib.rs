@@ -25,6 +25,7 @@ pub mod platform_http;
 pub mod polling;
 mod query;
 pub mod rate_limiter;
+pub mod responder;
 pub mod retention;
 pub mod runtime;
 pub mod send;
