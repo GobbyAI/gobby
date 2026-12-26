@@ -3789,9 +3789,9 @@ fn droid_tool_deny() -> Value {
     })
 }
 
-/// One warning names the delivery's keys, sorted, and none of its values (droid.py:131-138).
+/// One warning reports the count of delivery keys without logging any keys or values.
 #[test]
-fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Result<()> {
+fn a_droid_session_start_without_a_session_id_warns_with_key_count_only() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let binding = binding(&hub, Parts::with(&Recorder::new(allow)));
     let mut unnamed = Delivery::claude(
@@ -3828,10 +3828,17 @@ fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Res
     };
     assert!(line.contains("WARN"), "{line}");
     assert!(
-        line.contains(r#"input_data_keys=["cwd", "machine_id", "source"]"#),
+        line.ends_with("Droid SessionStart missing session id input_key_count=3"),
         "{line}"
     );
-    for value in ["synthetic-value", HUB, hub.project_dir.as_str()] {
+    for value in [
+        "cwd",
+        "machine_id",
+        "source",
+        "synthetic-value",
+        HUB,
+        hub.project_dir.as_str(),
+    ] {
         assert!(!line.contains(value), "{line}");
     }
     Ok(())
