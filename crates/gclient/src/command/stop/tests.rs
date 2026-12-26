@@ -314,7 +314,10 @@ async fn an_unproven_holder_is_left_alone() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn assert_shutdown_unavailable(checked: bool) -> anyhow::Result<()> {
+async fn exercise_unavailable_shutdown(
+    checked: bool,
+    force: bool,
+) -> anyhow::Result<OperatorOutput> {
     let home = tempfile::tempdir()?;
     let (_claim, identity) = holder(home.path())?;
     let message = if checked {
@@ -323,48 +326,55 @@ async fn assert_shutdown_unavailable(checked: bool) -> anyhow::Result<()> {
         serde_json::json!({"status": "worker_unavailable"})
     }
     .to_string();
+    let (listener, context) = mock(home.path()).await?;
+    let server = async {
+        let (preflight, socket) = receive(&listener).await?;
+        assert!(preflight.starts_with(&format!("GET {PROTECTED_RUNS} HTTP/1.1")));
+        reply(socket, "200 OK", r#"{"runs":[]}"#).await?;
+        let (request, socket) = receive(&listener).await?;
+        assert_checked(&request, &identity, force, false);
+        reply(socket, "503 Service Unavailable", &message).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let arguments = if force {
+        vec!["--force".to_owned()]
+    } else {
+        vec![]
+    };
+    let (result, server) = tokio::join!(run_with_admission(&arguments, &context, || None), server);
+    server?;
+    assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
+        .await
+        .is_err());
+    assert_eq!(
+        read_checked_daemon(&home.path().join("gobby.pid"))?,
+        Some(identity)
+    );
+    Ok(result)
+}
+
+#[tokio::test]
+async fn a_checked_503_refuses_without_a_signal() -> anyhow::Result<()> {
     for force in [false, true] {
-        let (listener, context) = mock(home.path()).await?;
-        let server = async {
-            let (preflight, socket) = receive(&listener).await?;
-            assert!(preflight.starts_with(&format!("GET {PROTECTED_RUNS} HTTP/1.1")));
-            reply(socket, "200 OK", r#"{"runs":[]}"#).await?;
-            let (request, socket) = receive(&listener).await?;
-            assert_checked(&request, &identity, force, false);
-            reply(socket, "503 Service Unavailable", &message).await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let arguments = if force {
-            vec!["--force".to_owned()]
-        } else {
-            vec![]
-        };
-        let (result, server) =
-            tokio::join!(run_with_admission(&arguments, &context, || None), server);
-        server?;
+        let result = exercise_unavailable_shutdown(true, force).await?;
         assert_ne!(result.exit, 0);
         assert!(result
             .stderr
             .contains("this daemon cannot be stopped with this verb yet"));
-        assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
-            .await
-            .is_err());
-        assert_eq!(
-            read_checked_daemon(&home.path().join("gobby.pid"))?,
-            Some(identity.clone())
-        );
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_checked_503_refuses_without_a_signal() -> anyhow::Result<()> {
-    assert_shutdown_unavailable(true).await
-}
-
-#[tokio::test]
 async fn an_unchecked_503_is_never_a_fallback() -> anyhow::Result<()> {
-    assert_shutdown_unavailable(false).await
+    for force in [false, true] {
+        let result = exercise_unavailable_shutdown(false, force).await?;
+        assert_ne!(result.exit, 0);
+        assert!(result
+            .stderr
+            .contains("this daemon cannot be stopped with this verb yet"));
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -487,6 +497,7 @@ async fn a_lost_reply_does_not_authorize_another_request() -> anyhow::Result<()>
 fn daemon_holder_fixture() -> anyhow::Result<()> {
     if let Some(home) = std::env::var_os(HOLDER_PROBE) {
         let (_claim, _) = holder(Path::new(&home))?;
+        std::io::Write::write_all(&mut std::io::stderr().lock(), b"holder ready\n")?;
         std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
     }
     Ok(())
@@ -504,17 +515,14 @@ async fn a_stop_that_leaves_a_daemon_is_incomplete() -> anyhow::Result<()> {
             .env(HOLDER_PROBE, home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
-        let identity = tokio::time::timeout(REQUEST_LIMIT, async {
-            loop {
-                if let Some(identity) = read_checked_daemon(&pid_file)? {
-                    return Ok::<_, std::io::Error>(identity);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
+        let mut ready = String::new();
+        let mut child_stderr = BufReader::new(child.stderr.take().context("piped child stderr")?);
+        tokio::time::timeout(REQUEST_LIMIT, child_stderr.read_line(&mut ready)).await??;
+        assert_eq!(ready, "holder ready\n");
+        let identity = read_checked_daemon(&pid_file)?.context("missing ready holder identity")?;
         assert_eq!(Some(identity.pid), child.id());
         let manager_called = std::cell::Cell::new(false);
         let mut successor = None;
