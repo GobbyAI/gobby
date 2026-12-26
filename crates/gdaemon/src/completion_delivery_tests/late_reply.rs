@@ -123,7 +123,7 @@ async fn lease_loss_during_a_late_completion_prevents_the_followup_write() -> Re
     let fence = WriteFence::new("completion-late-loss", 1);
     lease_pool.rebind_fence(fence.clone());
     let ports = HubPorts {
-        pool: Some(Arc::new(lease_pool)),
+        pool: Some(lease_pool),
         ..pending.read()
     };
     let (delivery, stop) = completion_delivery(attached(&worker), ports, recovered());

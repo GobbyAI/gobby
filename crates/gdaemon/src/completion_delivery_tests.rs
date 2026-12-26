@@ -182,7 +182,6 @@ async fn a_completion_retry_keeps_the_authority_captured_at_admission() -> Resul
         let rereads = Rereads::answering([Ok(1), Ok(0)]);
         let lease_pool = pool("postgresql://unused@127.0.0.1/unused")?;
         lease_pool.rebind_fence(WriteFence::new("completion-retry-fixture", 1));
-        let lease_pool = Arc::new(lease_pool);
         let ports = HubPorts {
             pool: Some(Arc::clone(&lease_pool)),
             ..rereads.read()
