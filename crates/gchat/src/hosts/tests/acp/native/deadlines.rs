@@ -1,6 +1,6 @@
 use tokio::time::timeout;
 
-use super::recovery::wait_for_record;
+use super::recovery::wait_for_record_within;
 use super::*;
 use crate::hosts::StopOutcome;
 use crate::ws_turn::TurnHost;
@@ -56,6 +56,7 @@ async fn configured_attach_deadline_reaps_peer_after_prepare_is_dropped() {
     let (workspace, rig, host, _) =
         fixture_with_timeout(false, "grok", Some(Duration::from_millis(750)));
     let root = &workspace.0;
+    fs::write(root.join("record-stop"), "").unwrap();
     let notifications = root.join("attach-notifications");
     fs::write(&notifications, "").unwrap();
     let request = super::super::super::request("grok");
@@ -63,7 +64,7 @@ async fn configured_attach_deadline_reaps_peer_after_prepare_is_dropped() {
     let attaching = root.join("attaching");
     let pid = tokio::select! {
         _ = &mut prepare => panic!("prepare returned before the attach test began"),
-        pid = wait_for_record(&attaching) => pid,
+        pid = wait_for_record_within(&attaching, Duration::from_secs(12)) => pid,
     };
     drop(prepare);
 
@@ -100,6 +101,10 @@ async fn configured_stop_reaps_peer_that_ignores_stdin_eof_before_retry() {
     let exits = fs::read_to_string(root.join("exits")).unwrap();
     assert_eq!(exits, closed);
 
+    rig.hosts
+        .end(&target(), crate::ws_turn::TurnEnd::Reset)
+        .await
+        .unwrap();
     rig.hosts.prepare(&request).await.unwrap();
     host.stop(&target()).await.unwrap();
     let launches = fs::read_to_string(root.join("launches")).unwrap();

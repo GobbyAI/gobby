@@ -47,7 +47,11 @@ async fn lose_provider_during_turn(root: &Path, rig: &Rig) {
 }
 
 pub(super) async fn wait_for_record(path: &Path) -> String {
-    timeout(Duration::from_secs(4), async {
+    wait_for_record_within(path, Duration::from_secs(4)).await
+}
+
+pub(super) async fn wait_for_record_within(path: &Path, limit: Duration) -> String {
+    timeout(limit, async {
         loop {
             if let Ok(record) = fs::read_to_string(path)
                 && !record.trim().is_empty()
