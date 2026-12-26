@@ -100,6 +100,7 @@ async fn spawn_door_with_host(
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let frames = Arc::new(Frames::default());
     let mut extensions = ContextExtensions::new();
+    gobby_daemon::agent_spawn_http::install(&mut extensions);
     if let Some(io) = io {
         let host = SpawnHost::new(
             Arc::clone(&pool),

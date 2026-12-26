@@ -1,5 +1,4 @@
-//! Native checkout and agents run list and running list route claims, dormant unless
-//! explicitly activated.
+//! Native checkout and agent route claims, dormant unless explicitly activated.
 
 use crate::{
     admission::agent_http_admission_class,
@@ -131,6 +130,43 @@ impl Drop for CheckoutsFamily {
 
 const RUN_LIST: &str = "/api/agents/runs";
 const RUNNING_LIST: &str = "/api/agents/running";
+const SPAWN: &str = "/api/agents/spawn";
+const SPAWN_BATCH: &str = "/api/agents/spawn/batch";
+const SPAWN_PREVIEW: &str = "/api/agents/spawn/prompt-preview";
+
+#[derive(Clone, Copy)]
+pub enum SpawnRoute {
+    Single,
+    Batch,
+    Preview,
+}
+
+impl SpawnRoute {
+    fn for_path(path: &str) -> Option<Self> {
+        match path {
+            SPAWN => Some(Self::Single),
+            SPAWN_BATCH => Some(Self::Batch),
+            SPAWN_PREVIEW => Some(Self::Preview),
+            _ => None,
+        }
+    }
+}
+
+/// Dispatch into the daemon that owns the native spawn host.
+pub struct SpawnHttpHandler(
+    pub for<'a> fn(&'a FamilyContext, SpawnRoute, Request<Body>) -> BoxFut<'a, Response<Body>>,
+);
+
+const fn spawn_claim(path: &'static str) -> RouteClaim {
+    RouteClaim {
+        method: Some(Method::POST),
+        path: PathMatch::Exact(path),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    }
+}
 
 const AGENT_CLAIMS: &[RouteClaim] = &[
     RouteClaim {
@@ -149,13 +185,14 @@ const AGENT_CLAIMS: &[RouteClaim] = &[
         peer: PeerRule::Any,
         kind: Kind::Any,
     },
+    spawn_claim(SPAWN),
+    spawn_claim(SPAWN_BATCH),
+    spawn_claim(SPAWN_PREVIEW),
 ];
 
 /// The agents family, declared and not registered.
 ///
-/// It declares two claims, the run list and the running list, which serve only once the
-/// family is registered and Native; until then the daemon serves every agents route through
-/// the proxy. The agents rows add its other routes and claims and its registration.
+/// Its run-list and spawn claims serve only once the family is registered and native.
 pub struct AgentsFamily {
     context: Mutex<Option<FamilyContext>>,
 }
@@ -207,27 +244,40 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
-            let (parts, _) = request.into_parts();
+            let (parts, body) = request.into_parts();
             if let Err(refusal) = agent_http_admission_class(&parts) {
                 return Err(refusal.into_response());
             }
-            let served = self
+            let ctx = self
                 .context
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .and_then(|ctx| Some((ctx.serve_pool()?, ctx.home().to_path_buf())));
-            let Some((pool, home)) = served else {
+                .clone();
+            let Some(ctx) = ctx else {
                 return Err(response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"detail": "hub unavailable"}),
                 ));
             };
-            // A claimed request is one of the two exact paths, so any other is the run list.
+            if let Some(route) = SpawnRoute::for_path(parts.uri.path()) {
+                let Some(handler) = ctx.extension::<SpawnHttpHandler>() else {
+                    return Err(response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"detail": "hub unavailable"}),
+                    ));
+                };
+                return Err((handler.0)(&ctx, route, Request::from_parts(parts, body)).await);
+            }
+            let Some(pool) = ctx.serve_pool() else {
+                return Err(response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"detail": "hub unavailable"}),
+                ));
+            };
             if parts.uri.path() == RUNNING_LIST {
-                Err(list_running(&pool, &home).await)
+                Err(list_running(&pool, ctx.home()).await)
             } else {
-                Err(list_runs(&pool, &home, parts.uri.query()).await)
+                Err(list_runs(&pool, ctx.home(), parts.uri.query()).await)
             }
         })
     }
