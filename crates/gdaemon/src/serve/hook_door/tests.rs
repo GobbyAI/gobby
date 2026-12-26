@@ -33,6 +33,7 @@ use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
 
 mod classification;
+mod production_corpus;
 mod replay;
 mod run_first_hook;
 
@@ -859,6 +860,7 @@ fn replay_already_answered_and_exception_paths_keep_settled_outcomes() -> Result
                         evaluated: true,
                         credential: None,
                         hold: None,
+                        notice: None,
                     })
                 })
             }),
@@ -950,6 +952,7 @@ async fn served(home: &Path) -> ServedDoor {
         door: Some(door),
         drain: None,
         processor: None,
+        replay: None,
         dropped: false,
     }
 }

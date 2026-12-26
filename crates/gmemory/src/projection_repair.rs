@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::{
     config::GraphRead,
-    dream::recovery as dream_recovery,
+    dream::{recovery as dream_recovery, service::DreamBinding},
     search::{open_graph, run_cypher},
     store::{MemoryStore, RECORD, Result, StoreError, decode},
     write::projection::reconcile_vector,
@@ -81,6 +81,7 @@ impl Gate {
     pub(crate) fn start(
         family: &'static str,
         context: &FamilyContext,
+        dream: &DreamBinding,
     ) -> std::result::Result<Self, HookError> {
         let registry = context.extension::<RecoveryRegistry>();
         let progress = context.extension::<RecoveryProgress>();
@@ -97,7 +98,7 @@ impl Gate {
                         family,
                         dream_recovery::SLOT,
                         StepTiming::OncePerProcess,
-                        Arc::new(dream_recovery::Reconcile),
+                        Arc::new(dream_recovery::Reconcile(Arc::downgrade(dream))),
                     )
                     .map_err(|refused| HookError::Ordinary {
                         message: format!("memory dream reconcile not registered: {refused:?}"),

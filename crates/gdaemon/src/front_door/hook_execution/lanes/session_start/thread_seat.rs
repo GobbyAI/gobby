@@ -5,19 +5,24 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::sessions::seat_search::{Seat, SeatOwner};
 use gobby_sessions::hook_rows::HookRows;
+use gobby_terminals::native_seat::SeatProbe;
 use gobby_workflows::event::SessionSource;
 use serde_json::Value;
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::seat_processes::{ClearRollout, SeatCapture, live_thread_processes};
+use super::seat_processes::{ClearRollout, ClearScan, live_thread_processes};
 use super::{HubClearSeat, StartLane};
 use crate::codex_thread_seat::{
-    CodexProcess, SeatHook, ThreadSeat, ThreadSeatFacts, ThreadSeatRequest, is_running, resolve,
+    CodexProcess, LastBound, PaneBinding, SeatHook, ThreadSeat, ThreadSeatFacts, ThreadSeatRequest,
+    is_running, resolve,
 };
 use crate::hook_clear_seat::{ClearSeatOutcome, ClearSeatRequest, ClearSeatWitness};
 use crate::hook_seat_owners::HubSeatOwners;
 use crate::hook_startup_registration::HookStartupRegistration;
+use crate::native_seat_repair::SystemProbe;
+
+/// A pane record that cannot be read. It refuses the seat.
+const UNREAD: DispatchError = DispatchError::SeamUnavailable;
 
 /// One claimed hook of a thread on the shared host `host_pid`.
 pub(in crate::front_door::hook_execution) struct ThreadHook<'a> {
@@ -25,6 +30,7 @@ pub(in crate::front_door::hook_execution) struct ThreadHook<'a> {
     pub kind: SeatHook,
     pub host_pid: u32,
     pub clear: Option<ClearRollout<'a>>,
+    pub scan: &'a ClearScan,
 }
 
 struct LiveSeatFacts<'a> {
@@ -33,7 +39,7 @@ struct LiveSeatFacts<'a> {
     /// The thread's own row, or nil when it has none.
     own_row: Uuid,
     clear: Option<ClearRollout<'a>>,
-    capture: OnceCell<Option<SeatCapture>>,
+    scan: &'a ClearScan,
 }
 
 impl ThreadSeatFacts for LiveSeatFacts<'_> {
@@ -57,6 +63,44 @@ impl ThreadSeatFacts for LiveSeatFacts<'_> {
         })
     }
 
+    fn pane_binding<'a>(
+        &'a self,
+        _thread_id: &'a str,
+        seat: Seat,
+    ) -> BoxFut<'a, Result<Option<PaneBinding>, DispatchError>> {
+        Box::pin(async move {
+            // A TUI starts in the pane its environment names. One without the name is outside
+            // every pane.
+            let pane = match SystemProbe.environment_value(seat.pid, "GOBBY_TERMINAL_ID") {
+                Ok(None) => return Ok(None),
+                Ok(Some(pane)) => Uuid::parse_str(&pane).map_err(|_| UNREAD)?,
+                Err(_) => return Err(UNREAD),
+            };
+            let client = self.lane.pool.get().await.map_err(|_| UNREAD)?;
+            let row = client
+                .query_opt(
+                    "SELECT last_bound_session_id,
+                            EXTRACT(EPOCH FROM created_at)::float8,
+                            EXTRACT(EPOCH FROM updated_at)::float8
+                     FROM terminals WHERE id = $1 AND machine_id = $2",
+                    &[&pane, &self.lane.hub],
+                )
+                .await
+                .map_err(|_| UNREAD)?
+                .ok_or(UNREAD)?;
+            let last: Option<Uuid> = row.try_get(0).map_err(|_| UNREAD)?;
+            Ok(Some(PaneBinding {
+                last: match last {
+                    None => LastBound::Nobody,
+                    Some(last) if last == self.own_row => LastBound::ThisThread,
+                    Some(_) => LastBound::Another,
+                },
+                created: row.try_get(1).map_err(|_| UNREAD)?,
+                changed: row.try_get(2).map_err(|_| UNREAD)?,
+            }))
+        })
+    }
+
     fn proves_clear<'a>(
         &'a self,
         thread_id: &'a str,
@@ -66,8 +110,7 @@ impl ThreadSeatFacts for LiveSeatFacts<'_> {
             let Some(clear) = &self.clear else {
                 return Ok(false);
             };
-            let capture = self.capture.get_or_init(|| SeatCapture::take(clear.cwd));
-            let Some(capture) = capture.await else {
+            let Some(capture) = self.scan.capture(clear.cwd).await else {
                 return Ok(false);
             };
             let folders = self.lane.folders();
@@ -127,7 +170,7 @@ impl StartLane {
             rows,
             own_row: own.map_or(Uuid::nil(), |row| row.id),
             clear: hook.clear,
-            capture: OnceCell::new(),
+            scan: hook.scan,
         };
         let request = ThreadSeatRequest {
             thread_id: hook.thread_id,

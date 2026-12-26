@@ -173,6 +173,9 @@ impl VerifiedSubmitLease<'_> {
         {
             return None;
         }
+        if let Err(failure) = self.coordinator.get().check_authority(Stage::None) {
+            return Some(Err(failure));
+        }
         let composer = guard.and_then(|(guard, _)| guard.composer_ledger());
         let Some(hold) = self.action_hold else {
             if let Some((guard, _)) = guard

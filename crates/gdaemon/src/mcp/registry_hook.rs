@@ -183,6 +183,11 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
+    families.push(Box::new(
+        gobby_pipelines::mcp::PipelineDefinitionTools::new(Arc::new(
+            gobby_pipelines::store::PipelineStore::from_shared_pool(Arc::clone(&deps.pool)),
+        )),
+    ));
     if let Some(home) = deps.services.get::<TemplatesHome>() {
         families.push(gobby_templates::mcp::family(
             Arc::clone(&deps.pool),
@@ -226,6 +231,10 @@ fn production_families_with_broker(
     families.push(Box::new(super::in_process::memory::MemoryToolsFamily::new(
         &gobby_memory::MEMORY,
     )));
+    #[cfg(unix)]
+    families.push(Box::new(crate::plans_registry::PlansTools(Arc::clone(
+        &deps.pool,
+    ))));
     families
 }
 

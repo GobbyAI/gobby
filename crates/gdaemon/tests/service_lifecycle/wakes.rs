@@ -4,11 +4,11 @@
 //! a live wake with no channel leaves the message for the next hook.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_test_support::full_daemon::FullDaemon;
-use gobby_test_support::http_sender::agent;
+use gobby_test_support::http_sender::{agent, request_timeout};
 use serde_json::{Value, json};
 
 use super::{
@@ -28,6 +28,7 @@ const PANE_SESSION: &str = "5c0e7a1d-2b4f-4c8e-9a6d-3f1b0e2d4c18";
 const DRAIN_PASSES: &str = "service-drain-passes.jsonl";
 const CONTENT: &str = "service lifecycle probe";
 const DROP_LISTENER: &str = "service-drop-listener";
+const HOOKS_ENDPOINT: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "X-Gobby-Envelope-Id";
 const RECEIPT_FIELD: &str = "_gobby_delivery_receipt";
 const CLASSIFICATION: &str = "hook_barrier_classification";
@@ -152,9 +153,11 @@ fn post_hook_for_session(
     envelope: &Value,
     credential: Option<&super::auth::Credentials>,
 ) -> Option<(u16, Value)> {
-    let url = format!("{}/api/hooks/execute", daemon.front_door());
+    let url = format!("{}{HOOKS_ENDPOINT}", daemon.front_door());
+    let hook_type = envelope["hook_type"].as_str();
     let mut request = agent()
         .post(&url)
+        .timeout(request_timeout("POST", HOOKS_ENDPOINT, hook_type))
         .set(ENVELOPE_HEADER, id)
         .set("Content-Type", "application/json");
     if let Some(credential) = credential {
@@ -167,10 +170,22 @@ fn post_hook_for_session(
             &format!("Bearer {}", daemon.operator_key()),
         );
     }
+    let sent = Instant::now();
     let result = request.send_string(&envelope.to_string());
     let response = match result {
         Ok(response) => response,
-        Err(error) => error.into_response()?,
+        Err(error) => {
+            let elapsed = sent.elapsed();
+            let kind = error.kind();
+            let io = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .map(std::io::Error::kind);
+            let Some(response) = error.into_response() else {
+                eprintln!("hook post without an answer: {kind:?}, io {io:?}, after {elapsed:?}");
+                return None;
+            };
+            response
+        }
     };
     let status = response.status();
     let body = response
@@ -371,6 +386,23 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     assert!(wait_open(&daemon));
     let credentials = super::auth::credentials_for(&daemon, "grok", "0");
     let session = &credentials.session_id;
+    let settle_preparatory_receipt = |stage: &str, id: &str, response: &Value| {
+        let Some(receipt) = response
+            .get(RECEIPT_FIELD)
+            .filter(|receipt| !receipt.is_null())
+        else {
+            println!("Grok fixture {stage}: no preparatory receipt");
+            return;
+        };
+        acknowledge(&home, id, receipt);
+        assert!(
+            wait_until(WAIT, || {
+                seed_command(&daemon, &["receipt-state", session, id])["state"] == "acknowledged"
+            }),
+            "Grok fixture {stage}: expected the preparatory receipt to be acknowledged"
+        );
+        println!("Grok fixture {stage}: preparatory receipt acknowledged");
+    };
     let messages = (0..3)
         .map(|_| {
             seed_command(&daemon, &["message", session])["message_id"]
@@ -398,6 +430,7 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     for message in &messages {
         assert!(delivered_at(&daemon, message).is_null());
     }
+    settle_preparatory_receipt("Stop", &id, &response);
     let mut prompt = tool.clone();
     prompt["hook_type"] = json!("UserPromptSubmit");
     prompt["input_data"]["hook_event_name"] = json!("UserPromptSubmit");
@@ -406,7 +439,7 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
         format!("p2p:{}", messages[0]),
         format!("p2p:{}", messages[1]),
     ];
-    for prompt_number in 0..2 {
+    for (prompt_number, stage) in ["first prompt", "second prompt"].into_iter().enumerate() {
         let id = envelope_id(now_ms());
         let (status, response) = post_hook_for_session(&daemon, &id, &prompt, Some(&credentials))
             .expect("Grok's prompt hook answered");
@@ -428,6 +461,7 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
             .filter(|id| id.starts_with("p2p:"))
             .collect::<Vec<_>>();
         assert_eq!(mailbox, expected_mailbox);
+        settle_preparatory_receipt(stage, &id, &response);
     }
     let id = envelope_id(now_ms());
     enqueue(&home, &id, &tool);
@@ -452,6 +486,109 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     assert!(delivered_at(&daemon, &messages[2]).is_null());
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
+}
+
+#[test]
+fn native_agy_delivers_mail_at_the_first_model_invocation() {
+    if let Some((marked, after_next_call)) = agy_mail_at_invocation(0) {
+        assert_eq!(marked, after_next_call);
+    }
+}
+
+#[test]
+fn native_agy_delivers_mail_that_arrives_during_a_turn() {
+    if let Some((marked, after_next_call)) = agy_mail_at_invocation(2) {
+        assert_eq!(marked, after_next_call);
+    }
+}
+
+fn agy_mail_at_invocation(invocation: u32) -> Option<(Value, Value)> {
+    let _url = test_hub()?;
+    let daemon = start(Case::default());
+    let home = home_of(&daemon);
+    assert!(super::auth::native_hooks(&home));
+    assert!(wait_open(&daemon));
+    let credentials = super::auth::credentials_for(&daemon, "agy", "0");
+    let mut envelope = pre_tool_use(&daemon, &credentials.external_id);
+    envelope["source"] = json!("agy");
+    envelope["hook_type"] = json!("PreInvocation");
+    envelope["input_data"] = json!({
+        "conversationId": credentials.external_id,
+        "workspacePaths": [daemon.home().join("project")],
+        "machine_id": machine_id(&home),
+        "prompt": "Inspect the fixture context",
+        "executionNum": 1,
+        "invocationNum": 0,
+    });
+    let post = |id: &str, hook: &Value| {
+        let (status, response) = post_hook_for_session(&daemon, id, hook, Some(&credentials))
+            .expect("the native AGY hook answered");
+        assert_eq!(status, 200, "{} {response}", hook["hook_type"]);
+        response
+    };
+    let first = (invocation > 0).then(|| {
+        let id = envelope_id(now_ms());
+        let response = post(&id, &envelope);
+        (id, response)
+    });
+    let seed = seed_command(&daemon, &["message", &credentials.session_id]);
+    let message = seed["message_id"].as_str().expect("message id");
+    let assert_preliminary_delivery = |id: &str, event: &str, response: &Value| {
+        assert!(!response.to_string().contains(message), "{event}");
+        let state = seed_command(&daemon, &["receipt-state", &credentials.session_id, id]);
+        assert!(state["staged_payload"]["pending_message_ids"].is_null());
+        assert!(delivered_at(&daemon, message).is_null());
+        if let Some(receipt) = response.get(RECEIPT_FIELD).filter(|value| !value.is_null()) {
+            acknowledge(&home, id, receipt);
+            assert!(
+                wait_until(WAIT, || {
+                    seed_command(&daemon, &["receipt-state", &credentials.session_id, id])["state"]
+                        == "acknowledged"
+                }),
+                "{event}: the preliminary receipt was acknowledged"
+            );
+            assert!(delivered_at(&daemon, message).is_null(), "{event}");
+        }
+    };
+    if let Some((id, response)) = first {
+        assert_preliminary_delivery(&id, "initial PreInvocation", &response);
+        for event in ["PostInvocation", "PreToolUse", "PostToolUse"] {
+            let mut other = envelope.clone();
+            other["hook_type"] = json!(event);
+            other["input_data"]["toolCall"] = json!({
+                "name": "view_file", "args": {"file_path": "README.md"},
+            });
+            let id = envelope_id(now_ms());
+            let response = post(&id, &other);
+            assert_preliminary_delivery(&id, event, &response);
+        }
+    }
+    envelope["input_data"]["invocationNum"] = json!(invocation);
+    let id = envelope_id(now_ms());
+    enqueue(&home, &id, &envelope);
+    let response = post(&id, &envelope);
+    let mail_count = response["injectSteps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| step["ephemeralMessage"].as_str())
+        .map(|text| text.matches(message).count())
+        .sum::<usize>();
+    assert_eq!(mail_count, 1, "invocation {invocation}: {response}");
+    assert!(response.to_string().contains(CONTENT));
+    let receipt = &response[RECEIPT_FIELD];
+    assert_eq!(receipt["original_envelope_id"], id);
+    assert!(delivered_at(&daemon, message).is_null());
+    acknowledge(&home, &id, receipt);
+    assert!(wait_until(WAIT, || !delivered_at(&daemon, message).is_null()));
+    let marked = delivered_at(&daemon, message);
+    envelope["input_data"]["invocationNum"] = json!(invocation + 1);
+    let next = post(&envelope_id(now_ms()), &envelope);
+    assert!(!next.to_string().contains(message), "{next}");
+    let after_next_call = delivered_at(&daemon, message);
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+    Some((marked, after_next_call))
 }
 
 #[test]
@@ -601,8 +738,7 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     // A negative window: while the gate is shut neither the hook route's sweep nor the periodic
     // drain, which starts at the open, can consume the acknowledgement, so a few seconds show
     // that nothing else does.
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    let waiting = ack.exists();
+    let waiting = !wait_until(std::time::Duration::from_secs(5), || !ack.exists());
     let unmarked = delivered_at(&daemon, message);
     release(&home, 2, SESSION_STEP);
     assert_eq!(
@@ -1033,13 +1169,18 @@ fn inbound_polling_waits_for_the_open_and_stores_one_message() {
     );
     // A negative window: a started poller polls at once, so a fetch the held barrier failed to
     // stop would be recorded within these seconds.
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    let fetched_while_held = wait_until(std::time::Duration::from_secs(5), || {
+        !json_lines(&home, FETCHES).is_empty()
+    });
     let while_held = json_lines(&home, FETCHES);
     let stored_while_held = stored(&daemon);
     let received_while_held = received(&home);
     release(&home, 1, DRAIN);
     assert!(
-        while_held.is_empty() && stored_while_held == 0 && received_while_held == 0,
+        !fetched_while_held
+            && while_held.is_empty()
+            && stored_while_held == 0
+            && received_while_held == 0,
         "nothing was fetched, stored or fanned out while the barrier was held: \
          {while_held:?}, {stored_while_held} stored, {received_while_held} event(s)"
     );

@@ -26,6 +26,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::codex_window_code::WindowLinker;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::hook_execution::lanes::{
     Interactions, LaneHandles, LaneOverrides, Lanes,
@@ -573,6 +574,8 @@ struct Parts<D = Recorder> {
     attention: Option<Arc<AttentionStore>>,
     /// The completion hand-off serve always installs; `None` accepts every one.
     completion: Option<Arc<dyn CompletionDelivery>>,
+    /// The linker of printed codes; `None` as where no gterm host is configured.
+    windows: Option<Arc<WindowLinker>>,
 }
 
 struct AcceptedCompletions;
@@ -611,6 +614,7 @@ impl<D> Parts<D> {
             stop: None,
             attention: None,
             completion: None,
+            windows: None,
         }
     }
 }
@@ -694,6 +698,9 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
     }
     if let Some(workspaces) = parts.workspaces {
         extensions.insert(workspaces);
+    }
+    if let Some(windows) = parts.windows {
+        extensions.insert(windows);
     }
     // Serve builds the lanes' worker from the context's (serve/hook_door.rs), so the door's own
     // session rows announce to the same one.
@@ -977,6 +984,7 @@ fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
             evaluated: true,
             credential: None,
             hold: None,
+            notice: None,
         })
     );
     assert_eq!(
@@ -2017,6 +2025,7 @@ fn a_deny_without_a_bound_session_still_renders() -> Result<()> {
             evaluated: false,
             credential: None,
             hold: None,
+            notice: None,
         })
     );
     Ok(())
@@ -2166,6 +2175,7 @@ fn a_skipped_project_allows_without_the_pass() -> Result<()> {
             evaluated: false,
             credential: None,
             hold: None,
+            notice: None,
         })
     );
     assert_eq!(pass.seen(), None);
@@ -2453,6 +2463,7 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
                 evaluated: resolved && matches!(hook_type, "pre-tool-use" | "permission-request"),
                 credential: None,
                 hold: None,
+                notice: None,
             })
         };
         expected.push(match failing {
@@ -3247,6 +3258,7 @@ fn grok_and_droid_page_context_through_the_session_queue() -> Result<()> {
                 evaluated: tool,
                 credential: None,
                 hold: None,
+                notice: None,
             }),
             vec![asked(session, ENVELOPE, staged, tool)],
         );
@@ -3357,6 +3369,7 @@ fn a_bound_decision_with_staged_effects_carries_its_receipt() -> Result<()> {
                 evaluated: true,
                 credential: None,
                 hold: None,
+                notice: None,
             }),
             vec![asked(
                 SESSION,
@@ -3592,6 +3605,7 @@ fn a_delivery_without_an_envelope_id_prepares_no_receipt() -> Result<()> {
                 evaluated: true,
                 credential: None,
                 hold: None,
+                notice: None,
             }),
             Vec::new(),
         )
@@ -3623,6 +3637,7 @@ fn a_receipt_store_error_still_renders_the_decision() -> Result<()> {
                 evaluated: true,
                 credential: None,
                 hold: None,
+                notice: None,
             }),
             1,
         )
@@ -3653,6 +3668,7 @@ fn staged_receipt_effects_render_without_a_receipt_while_no_store_is_bound() -> 
             evaluated: true,
             credential: None,
             hold: None,
+            notice: None,
         })
     );
     Ok(())
@@ -3682,6 +3698,7 @@ fn an_unbound_session_prepares_no_receipt() -> Result<()> {
                 evaluated: false,
                 credential: None,
                 hold: None,
+                notice: None,
             }),
             Vec::new(),
         )
@@ -3714,6 +3731,7 @@ fn a_live_decision_asks_for_its_receipt_under_the_live_id() -> Result<()> {
                 evaluated: true,
                 credential: None,
                 hold: None,
+                notice: None,
             }),
             vec![asked(
                 SESSION,
@@ -3873,6 +3891,7 @@ fn a_padded_envelope_header_asks_under_the_stripped_id() -> Result<()> {
                 evaluated: true,
                 credential: None,
                 hold: None,
+                notice: None,
             }),
             vec![asked(
                 SESSION,
@@ -4487,12 +4506,14 @@ mod agy {
     #[test]
     fn the_hub_store_ends_an_execution_after_ten_continuations() -> Result<()> {
         let hub = agy_hub()?;
+        // Keep this fresh-receipt budget check within the redelivery grace.
+        // Accounting for carried receipts is tracked in #27397.
+        let now = chrono::Utc::now();
         let mut forced = Vec::new();
         for (turn, execution) in (1..=11).map(|turn| (turn, 7)).chain([(12, 8)]) {
             let delivery = agy(&hub, "PostInvocation", json!({"executionNum": execution}))
                 .envelope(&format!("n-1767225600000-agy-{turn}"));
-            let store =
-                HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(chrono::Utc::now));
+            let store = HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(move || now));
             let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(Arc::new(store)))?;
             let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
             assert_eq!(response["injectSteps"], unforced()["injectSteps"]);
@@ -5137,6 +5158,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         stop: None,
         attention: None,
         completion: None,
+        windows: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
@@ -5317,6 +5339,7 @@ fn execution_binds_the_hub_admission_read_when_the_file_changes() -> Result<()> 
             evaluated: true,
             credential: None,
             hold: None,
+            notice: None,
         })
     );
     assert_eq!(
@@ -5470,6 +5493,7 @@ fn an_untranslated_codex_hook_answers_empty_after_building_its_observations() ->
             evaluated: false,
             credential: None,
             hold: None,
+            notice: None,
         })
     );
     assert_eq!(

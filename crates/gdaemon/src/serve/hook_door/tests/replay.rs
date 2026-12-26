@@ -634,6 +634,7 @@ fn answer() -> AdapterOutcome {
         evaluated: true,
         credential: None,
         hold: None,
+        notice: None,
     }
 }
 
@@ -960,6 +961,7 @@ impl ReplayDispatch for WaitingReplay {
                                 evaluated: false,
                                 credential: None,
                                 hold: None,
+                                notice: None,
                             })
                         } else {
                             std::future::pending().await

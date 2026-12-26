@@ -510,7 +510,7 @@ async fn agent_reply_loss_reconciles_before_the_next_firing() -> Result<()> {
 
 #[tokio::test]
 async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()> {
-    if let Some(status) = pipeline_timeout_case(false).await? {
+    if let Some(status) = pipeline_timeout_case(LeaseLoss::Never, false).await? {
         assert_eq!(status, RunStatus::Failed);
     }
     Ok(())
@@ -518,13 +518,38 @@ async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()>
 
 #[tokio::test]
 async fn late_pipeline_failure_cannot_change_a_run_after_lease_loss() -> Result<()> {
-    if let Some(status) = pipeline_timeout_case(true).await? {
+    if let Some(status) = pipeline_timeout_case(LeaseLoss::BeforeTheWrite, false).await? {
         assert_eq!(status, RunStatus::Dispatched);
     }
     Ok(())
 }
 
-async fn pipeline_timeout_case(lose_lease: bool) -> Result<Option<RunStatus>> {
+/// The run's row stays locked for longer than one write may wait.
+#[tokio::test]
+async fn bound_pipeline_timeout_outlasts_a_held_run() -> Result<()> {
+    if let Some(status) = pipeline_timeout_case(LeaseLoss::Never, true).await? {
+        assert_eq!(status, RunStatus::Failed);
+    }
+    Ok(())
+}
+
+/// The first write waits for the held row when the lease goes, so only a retry could store.
+#[tokio::test]
+async fn a_pipeline_failure_is_not_retried_after_lease_loss() -> Result<()> {
+    if let Some(status) = pipeline_timeout_case(LeaseLoss::DuringTheWrite, true).await? {
+        assert_eq!(status, RunStatus::Dispatched);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LeaseLoss {
+    Never,
+    BeforeTheWrite,
+    DuringTheWrite,
+}
+
+async fn pipeline_timeout_case(loss: LeaseLoss, held: bool) -> Result<Option<RunStatus>> {
     let Some(fixture) = cron_fixture::TestDb::open().await? else {
         return Ok(None);
     };
@@ -601,6 +626,18 @@ async fn pipeline_timeout_case(lose_lease: bool) -> Result<Option<RunStatus>> {
     )
     .await?;
     let failure = request(&mut peer, "cron.pipeline_failure").await?;
+    if held {
+        let holder = fixture.connect().await?;
+        holder
+            .batch_execute(&format!(
+                "BEGIN; SELECT 1 FROM cron_runs WHERE id = '{run}' FOR UPDATE"
+            ))
+            .await?;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3_500)).await;
+            holder.batch_execute("ROLLBACK").await
+        });
+    }
     assert_eq!(
         failure["body"]["params"],
         json!({
@@ -609,15 +646,19 @@ async fn pipeline_timeout_case(lose_lease: bool) -> Result<Option<RunStatus>> {
             "error": error,
         })
     );
-    if lose_lease {
+    if loss == LeaseLoss::BeforeTheWrite {
         authority.send_replace(LeaseState::Lost);
     }
     reply(&mut peer, &failure, Value::Null).await?;
+    if loss == LeaseLoss::DuringTheWrite {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        authority.send_replace(LeaseState::Lost);
+    }
     let release = request(&mut peer, "cron.action_release").await?;
     reply(&mut peer, &release, Value::Null).await?;
 
     let final_run = Runs::get(db, project, run).await?.context("pipeline run")?;
-    if lose_lease {
+    if loss != LeaseLoss::Never {
         assert_eq!(final_run.error, dispatched.error);
         assert_eq!(
             final_run.pipeline_execution_id,

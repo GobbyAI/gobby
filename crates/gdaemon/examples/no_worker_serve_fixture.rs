@@ -8,18 +8,43 @@ fn main() -> anyhow::Result<()> {
     logging::capture_local_offset();
     // A fixture never re-executes.
     let probes = |_pool| probes::FixtureProbes;
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--publish-embedded-templates")
-    {
-        serve::run_template_fixture(probes, || {
-            std::fs::write("embedded-publication-complete", [])?;
-            Ok(())
-        })
-        .map(|_| ())
-    } else {
-        serve::run_form(StartForm::NoWorker, probes).map(|_| ())
+    let mut args = std::env::args_os().skip(1);
+    let arg = args.next();
+    match arg.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--publish-embedded-templates") => {
+            let imported: Option<fn() -> anyhow::Result<()>> = args
+                .next()
+                .filter(|arg| arg == "--import-landed")
+                .map(|_| mark_import_complete as fn() -> anyhow::Result<()>);
+            serve::run_template_fixture(
+                probes,
+                || {
+                    std::fs::write("embedded-publication-complete", [])?;
+                    Ok(())
+                },
+                imported,
+            )
+            .map(|_| ())
+        }
+        #[cfg(feature = "memory-recovery-fixture")]
+        Some("--memory-recovery") => serve::run_memory_recovery_fixture(probes).map(|_| ()),
+        #[cfg(not(feature = "memory-recovery-fixture"))]
+        Some("--memory-recovery") => anyhow::bail!("build with --features memory-recovery-fixture"),
+        _ => serve::run_form(StartForm::NoWorker, probes).map(|_| ()),
     }
+}
+
+#[cfg(unix)]
+fn mark_import_complete() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let mut invocations = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open("landed-import-invocations")?;
+    writeln!(invocations, "completed")?;
+    std::fs::write("landed-import-complete", [])?;
+    Ok(())
 }
 
 #[cfg(unix)]

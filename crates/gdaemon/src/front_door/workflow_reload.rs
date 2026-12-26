@@ -2,16 +2,18 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::Query;
+use axum::extract::{Query, State};
 use axum::http::{Method, Request, Response, StatusCode, request::Parts};
 use axum::response::IntoResponse;
+use axum::routing::any;
 use axum::{Json, Router};
-use gobby_core::admission::{self, Admission, Caller};
+use gobby_core::admission::{self, Admission, BrowserScope, Caller, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::mcp::ToolCaller;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
+use gobby_pipelines::http::{self as definitions, PipelineDefinitions};
 use serde_json::{Value, json};
 
 use crate::serve::native_reload::{ReloadRequest, WorkflowReload};
@@ -36,11 +38,13 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &[]
+        &[definitions::DEFINITIONS]
     }
 
     fn router(&self) -> Router<FrontDoorState> {
         Router::new()
+            .route(definitions::DEFINITIONS, any(serve_definition))
+            .route(definitions::UNDER_DEFINITIONS, any(serve_definition))
     }
 
     fn default_backend(&self) -> RouteBackend {
@@ -48,7 +52,12 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        parts.method == Method::POST && parts.uri.path() == PATH
+        is_reload(&parts.method, parts.uri.path())
+            || definitions::claims(&parts.method, parts.uri.path())
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(self)
     }
 
     fn route_claims(&self) -> &'static [RouteClaim] {
@@ -61,7 +70,40 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
         _peer: SocketAddr,
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
-        Box::pin(async move { Err(reload(state, request.into_parts().0).await) })
+        Box::pin(async move {
+            let method = request.method();
+            let path = request.uri().path();
+            if is_reload(method, path) {
+                Err(reload(state, request.into_parts().0).await)
+            } else if definitions::claims(method, path) {
+                Err(serve_definition(State(state.clone()), request).await)
+            } else {
+                Ok(request)
+            }
+        })
+    }
+}
+
+impl BrowserScope for WorkflowReloadFamily {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        definitions::object_scope(method, path)
+    }
+}
+
+fn is_reload(method: &Method, path: &str) -> bool {
+    method == Method::POST && path == PATH
+}
+
+async fn serve_definition(
+    State(state): State<FrontDoorState>,
+    request: Request<Body>,
+) -> Response<Body> {
+    match state.context.extension::<PipelineDefinitions>() {
+        Some(service) => service.answer(request).await,
+        None => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pipeline definitions not available",
+        ),
     }
 }
 

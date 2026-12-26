@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{SubsecRound, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
 use gobby_core::family::LeaseState;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -18,9 +18,11 @@ use gobby_cron::protection::{self, ProtectedRun};
 use gobby_cron::runs::Runs;
 use gobby_cron::scheduler::{
     ClaimedRun, RECONCILIATION_PENDING, RecoveryReport, RunOutcome, SchedulerConfig, StopSignal,
+    is_commit_unknown, is_write_timeout,
 };
 use gobby_cron::system_jobs::{FeedbackOutcome, SystemJobAction, recover_feedback_outcome};
 use tokio::sync::{Mutex, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::agent_workspace_maintenance::run_workspace_cron;
@@ -38,6 +40,8 @@ mod fence_tests;
 mod nightly_tests;
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, unix))]
+mod timeout_tests;
 
 pub struct CronSettings {
     pub scheduler: SchedulerConfig,
@@ -131,6 +135,71 @@ impl CronBinding {
             job.is_system && SystemJobAction::for_job(job) == Some(SystemJobAction::AgentWorkspaces)
         })
     }
+}
+
+/// How long a recovery that cannot get its locks starts new tries: daemon readiness waits
+/// behind it.
+#[cfg(not(test))]
+const RECOVERY_LIMIT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const RECOVERY_LIMIT: Duration = Duration::from_secs(6);
+
+/// The tries of one write that must not get lost: a growing wait between them, one warning at
+/// the first failure and one line at the end. Logs carry the fixed code, never server text.
+struct Tries {
+    write: &'static str,
+    run_id: Option<Uuid>,
+    started: Instant,
+    failed: u32,
+    backoff: Backoff,
+}
+
+impl Tries {
+    fn new(write: &'static str, run_id: Option<Uuid>) -> Self {
+        Self {
+            write,
+            run_id,
+            started: Instant::now(),
+            failed: 0,
+            backoff: Backoff::new(),
+        }
+    }
+
+    /// Whether to write again after `error`, once the wait is over: only after a timeout or an
+    /// unknown COMMIT, and never after a stop.
+    async fn again(&mut self, stop: &StopSignal, error: &DomainError) -> bool {
+        if !(is_write_timeout(error) || is_commit_unknown(error)) {
+            return false;
+        }
+        self.failed += 1;
+        if self.failed == 1 {
+            tracing::warn!(run_id = ?self.run_id, code = code(error), "{} was not stored; trying again", self.write);
+        }
+        tokio::select! {
+            biased;
+            () = stop.requested() => false,
+            () = tokio::time::sleep(self.backoff.next_wait()) => true,
+        }
+    }
+
+    fn stored(&self) {
+        if self.failed > 0 {
+            tracing::info!(run_id = ?self.run_id, failed = self.failed, "{} went through", self.write);
+        }
+    }
+
+    fn ended(&self, error: &DomainError) {
+        if self.failed > 0 {
+            tracing::warn!(run_id = ?self.run_id, failed = self.failed, code = code(error), "{} ended without its write", self.write);
+        }
+    }
+}
+
+fn code(error: &DomainError) -> &str {
+    error
+        .detail()
+        .and_then(|detail| detail["code"].as_str())
+        .unwrap_or(error.class().as_str())
 }
 
 pub(crate) struct CronLease {
@@ -234,13 +303,43 @@ impl CronLease {
     }
 
     pub(crate) async fn recover(&self) -> Result<RecoveryReport> {
-        let mut runtime = self.runtime.lock().await;
-        self.require_authority()?;
-        Ok(self
-            .authority
-            .clone()
-            .scope(runtime.recover(&self.binding.pool, Utc::now()))
-            .await?)
+        let mut tries = Tries::new("cron recovery", None);
+        loop {
+            // Each try needs the lease. A stopped scheduler refuses, so no try after the stop
+            // writes.
+            let recovered = {
+                let mut runtime = self.runtime.lock().await;
+                match self.require_authority() {
+                    Ok(()) => {
+                        self.authority
+                            .clone()
+                            .scope(runtime.recover(&self.binding.pool, Utc::now()))
+                            .await
+                    }
+                    Err(refusal) => Err(refusal),
+                }
+            };
+            let error = match recovered {
+                Ok(report) => {
+                    tries.stored();
+                    return Ok(report);
+                }
+                Err(error) => error,
+            };
+            // A second pass after an unknown COMMIT would report nothing of the first.
+            if !is_write_timeout(&error) || !tries.again(&self.stop, &error).await {
+                tries.ended(&error);
+                return Err(error.into());
+            }
+            if tries.started.elapsed() >= RECOVERY_LIMIT {
+                tracing::error!(
+                    failed = tries.failed,
+                    code = code(&error),
+                    "cron recovery gave up; the scheduler stays off until the next recovery order"
+                );
+                return Err(error.into());
+            }
+        }
     }
 
     pub(crate) async fn protected_runs(&self) -> Result<Vec<ProtectedRun>, DomainError> {
@@ -403,13 +502,44 @@ impl CronLease {
     }
 
     pub(super) async fn complete(&self, run_id: Uuid, outcome: RunOutcome) -> Result<bool> {
-        let mut runtime = self.runtime.lock().await;
-        self.require_authority()?;
-        let committed = runtime
-            .scheduler
-            .finish(&self.binding.pool, run_id, outcome, Utc::now())
-            .await?;
-        drop(runtime);
+        // When the work ended, whichever try stores it, in the microseconds that are stored.
+        let ended = Utc::now().trunc_subsecs(6);
+        let pool = &self.binding.pool;
+        let mut tries = Tries::new("cron completion", Some(run_id));
+        let mut unknown = false;
+        let committed = loop {
+            let result = {
+                let mut runtime = self.runtime.lock().await;
+                let authority = self.require_authority();
+                if authority.is_ok() && self.stop.is_requested() {
+                    return Ok(false);
+                }
+                let scheduler = &mut runtime.scheduler;
+                match authority {
+                    Ok(()) => match scheduler.finish(pool, run_id, outcome.clone(), ended).await {
+                        // The run is no longer open: an earlier try may have closed it.
+                        Ok(false) if unknown => {
+                            scheduler.finished(pool, run_id, &outcome, ended).await
+                        }
+                        result => result,
+                    },
+                    Err(refusal) => Err(refusal),
+                }
+            };
+            match result {
+                Ok(committed) => {
+                    tries.stored();
+                    break committed;
+                }
+                Err(error) => {
+                    unknown |= is_commit_unknown(&error);
+                    if !tries.again(&self.stop, &error).await {
+                        tries.ended(&error);
+                        return Err(error.into());
+                    }
+                }
+            }
+        };
         if committed {
             (self.binding.emit)(run_id).await;
         }
@@ -498,17 +628,33 @@ impl CronLease {
                     .await
                     .map_err(|error| anyhow::anyhow!("{error:?}"))?
                 {
-                    self.require_authority()?;
-                    Runs::fail_dispatched_pipeline(
-                        &self.binding.pool,
-                        project_id,
-                        run_id,
-                        &claim.run,
-                        execution_id,
-                        &error,
-                        Utc::now(),
-                    )
-                    .await?;
+                    let ended = Utc::now();
+                    let mut tries = Tries::new("cron pipeline failure", Some(run_id));
+                    while !self.stop.is_requested() {
+                        let stored = match self.require_authority() {
+                            Ok(()) => {
+                                Runs::fail_dispatched_pipeline(
+                                    &self.binding.pool,
+                                    project_id,
+                                    run_id,
+                                    &claim.run,
+                                    execution_id,
+                                    &error,
+                                    ended,
+                                )
+                                .await
+                            }
+                            Err(refusal) => Err(refusal),
+                        };
+                        let Err(refusal) = stored else {
+                            tries.stored();
+                            break;
+                        };
+                        if !tries.again(&self.stop, &refusal).await {
+                            tries.ended(&refusal);
+                            return Err(refusal.into());
+                        }
+                    }
                 }
             }
             Ok(())

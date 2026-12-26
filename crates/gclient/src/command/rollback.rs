@@ -1,5 +1,5 @@
 //! Dormant `gobby rollback` verbs, as `src/gobby/cli/rollback.py` prints them: list, pin,
-//! pin extend, unpin, hold set, hold extend, hold status and burn.
+//! pin extend, unpin, hold set, hold extend, hold status, hold clear and burn.
 //!
 //! Arguments are read as Click reads them: options in the order given, then the argument,
 //! then the options not given in declaration order, the first failure printed as a usage
@@ -22,6 +22,10 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use super::operator::{escape_terminal_text, OperatorOutput};
 use until::{fromisoformat, isoformat, microseconds, relative_until};
 
+mod hold_clear;
+#[cfg(test)]
+mod hold_clear_tests;
+mod restore;
 #[cfg(test)]
 mod tests;
 mod until;
@@ -252,6 +256,18 @@ pub fn run(
     session_env: Option<&str>,
     now: SystemTime,
 ) -> OperatorOutput {
+    run_with_hold_clear_admission(arguments, bin_dir, session_env, now, || {
+        gobby_core::activation::refusal("hold clear", false)
+    })
+}
+
+fn run_with_hold_clear_admission(
+    arguments: &[String],
+    bin_dir: &Path,
+    session_env: Option<&str>,
+    now: SystemTime,
+    admission: impl FnOnce() -> Option<&'static str>,
+) -> OperatorOutput {
     let context = Context {
         bin_dir,
         session: session_env
@@ -267,9 +283,9 @@ pub fn run(
         "list" => context.command(&LIST, rest, Context::list),
         "pin" => context.pin_group(rest),
         "unpin" => context.command(&UNPIN, rest, Context::unpin),
-        "hold" => context.hold_group(rest),
+        "hold" => context.hold_group(rest, admission),
         "burn" => context.command(&BURN, rest, Context::burn),
-        "restore" => not_ported("restore"),
+        "restore" => restore::run(),
         option if is_option(option) => misused(GROUP_HELP, &no_such_option(option)),
         other => misused(GROUP_HELP, &no_such_command(other)),
     }
@@ -317,7 +333,11 @@ impl Context<'_> {
         }
     }
 
-    fn hold_group(&self, arguments: &[String]) -> OperatorOutput {
+    fn hold_group(
+        &self,
+        arguments: &[String],
+        admission: impl FnOnce() -> Option<&'static str>,
+    ) -> OperatorOutput {
         let Some((verb, rest)) = arguments.split_first() else {
             return refused(HOLD_GROUP_HELP.into());
         };
@@ -326,7 +346,7 @@ impl Context<'_> {
             "set" => self.command(&HOLD_SET, rest, Context::hold_set),
             "extend" => self.command(&HOLD_EXTEND, rest, Context::hold_extend),
             "status" => self.command(&HOLD_STATUS, rest, Context::hold_status),
-            "clear" => not_ported("hold clear"),
+            "clear" => hold_clear::run(self, rest, admission),
             option if is_option(option) => misused(HOLD_GROUP_HELP, &no_such_option(option)),
             other => misused(HOLD_GROUP_HELP, &no_such_command(other)),
         }
@@ -746,12 +766,6 @@ fn failed(stderr: String) -> OperatorOutput {
         stderr,
         ..OperatorOutput::default()
     }
-}
-
-fn not_ported(command: &str) -> OperatorOutput {
-    failed(format!(
-        "Error: gobby rollback {command} is not ported yet.\n"
-    ))
 }
 
 fn no_such_option(option: &str) -> String {

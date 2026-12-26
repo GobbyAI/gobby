@@ -1,6 +1,6 @@
 //! Family ownership declarations for the worker lifecycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -90,6 +90,13 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "memory",
         cut: dream_reconcile_cut,
     },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(
+            RecoverySlot::CompletionSubscriberRecovery,
+        )],
+        family: "agents",
+        cut: crate::completion_delivery::native::cut_active,
+    },
     // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
     // the native step; an active cut without that registration fails the slot (D-27031-2).
     OwnerRow {
@@ -130,6 +137,11 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         )],
         family: "hooks",
         cut: hook_inbox_cut,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::WakeReplayOpen)],
+        family: crate::wake_host::replay::FAMILY,
+        cut: crate::wake_host::replay::owner_cut,
     },
     // The Native AI family's activation runs its own endpoint health owner.
     OwnerRow {
@@ -260,6 +272,24 @@ impl OwnerSnapshot {
 
     pub(crate) fn native_cohort(&self, key: OwnerKey) -> &'static [OwnerKey] {
         self.owners.get(&key).map_or(&[], |owner| owner.cohort)
+    }
+
+    /// The no-worker authority replaces the evidence of a worker omission only. Periodic
+    /// members must have a native binding and recovery members must have actually succeeded.
+    pub(crate) fn no_worker_cohort_proven(
+        &self,
+        step: &'static str,
+        succeeded: &BTreeSet<RecoverySlot>,
+        periodic_ready: &impl Fn(&str) -> bool,
+    ) -> bool {
+        self.native_cohort(OwnerKey::PeriodicStep(step))
+            .iter()
+            .all(|&key| match key {
+                OwnerKey::PeriodicStep(member) => periodic_ready(member),
+                OwnerKey::Recovery(slot) => succeeded.contains(&slot),
+                // Startup and handler ownership needs separate evidence.
+                _ => false,
+            })
     }
 
     pub(super) fn startup_proven(

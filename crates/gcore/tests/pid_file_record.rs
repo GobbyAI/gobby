@@ -38,3 +38,363 @@ fn a_live_reservation_refuses_a_second_start() -> anyhow::Result<()> {
     assert_eq!(probe_daemon_lock(&pid_file)?, ProbeState::LiveReservation);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn a_converted_service_claim_acknowledges_its_issued_nonce() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        convert_or_acquire_service_claim, decode_record, reserve_service_start,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let reservation = reserve_service_start(&pid_file, "systemd")?;
+    let claim = convert_or_acquire_service_claim(&pid_file, Some(&reservation.nonce_path))?;
+    let bytes = std::fs::read(pid_file.with_extension("pid.lock"))?;
+    let record = decode_record(&bytes).expect("converted claim has a readable record");
+    let ack: serde_json::Value = serde_json::from_str(record["ack"].get())?;
+
+    assert_eq!(ack["status"], "converted");
+    assert_eq!(ack["pid"], std::process::id());
+    assert!(
+        ack["nonce"] == reservation.nonce,
+        "the converted claim must name exactly the issued nonce"
+    );
+    drop(claim);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn python_reads_the_new_record() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        convert_or_acquire_service_claim, encode_record, reservation_is_live, reserve_service_start,
+    };
+    use serde_json::json;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let reservation = reserve_service_start(&pid_file, "systemd")?;
+    let _claim = convert_or_acquire_service_claim(&pid_file, Some(&reservation.nonce_path))?;
+    let hold_file = dir.path().join("hold.pid.lock");
+    let hold = json!({
+        "backend": "systemd",
+        "nonce": "stop-not-settled-local",
+        "nonce_path": dir.path().join("no-nonce"),
+        "issued_at": 1_800_000_000.0,
+        "boot_id": "fixture-boot",
+        "age_bound_seconds": i64::MAX,
+        "client": {"pid": 42, "birth_time_bits": 1234},
+    });
+    assert!(reservation_is_live(
+        Some(&hold),
+        1_800_000_045.0,
+        "fixture-boot"
+    ));
+    assert!(!reservation_is_live(
+        Some(&hold),
+        1_800_000_045.0,
+        "next-boot"
+    ));
+    std::fs::write(
+        &hold_file,
+        encode_record(&json!({"state": "transitioning", "role": null, "reservation": hold}))?,
+    )?;
+
+    let result = Command::new("uv")
+        .args([
+            "run",
+            "--no-sync",
+            "python",
+            "-c",
+            r#"
+import os
+import sys
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+from gobby.cli.daemon_singleton import stop_singleton_gate
+from gobby.runner_pid_file import (
+    ProbeState, SERVICE_NONCE_ENV, SingletonReservationError, claim_pid_file,
+    convert_or_acquire_service_claim, probe_daemon_lock, reserve_service_start,
+)
+from gobby.runner_pid_record import decode_record, reservation_is_live
+
+pid_file, hold_file = map(Path, sys.argv[1:])
+assert probe_daemon_lock(pid_file).state is ProbeState.DAEMON, 'converted daemon unreadable'
+converted = decode_record(pid_file.with_suffix('.pid.lock').read_bytes())
+before = hold_file.read_bytes()
+hold = decode_record(before)['reservation']
+assert hold['client'] == {'pid': 42, 'birth_time_bits': 1234}, 'stop client identity unreadable'
+assert reservation_is_live(hold, now=1800000045, boot_id='fixture-boot'), 'hold expired'
+assert not reservation_is_live(hold, now=1800000045, boot_id='next-boot'), 'hold survived reboot'
+hold_pid = hold_file.with_suffix('')
+with (
+    patch('gobby.runner_pid_record.current_time', return_value=1800000045),
+    patch('gobby.runner_pid_record.current_boot_id', return_value='fixture-boot'),
+    patch.dict(os.environ, {SERVICE_NONCE_ENV: hold['nonce_path']}),
+):
+    assert claim_pid_file(hold_pid) is None, 'Python direct start passed the hold'
+    for start in (convert_or_acquire_service_claim, partial(reserve_service_start, backend='fixture')):
+        try:
+            start(hold_pid)
+        except SingletonReservationError:
+            pass
+        else:
+            raise AssertionError('Python service start passed the hold')
+    assert stop_singleton_gate(hold_pid)[0] == 'refuse', 'Python stop cleared the hold'
+assert hold_file.read_bytes() == before, 'a Python operation changed the hold'
+assert converted['ack'].get('nonce'), 'conversion omitted the optional nonce'
+"#,
+        ])
+        .arg(&pid_file)
+        .arg(&hold_file)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "Python parity fixture failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recorded_stop_client_must_exit_before_recovery() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{ServiceStopRecovery, recover_service_stop_hold};
+    use gobby_core::process_identity::process_birth_identity;
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let lock = pid_file.with_extension("pid.lock");
+    let mut client = Command::new("/bin/sh")
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let pid = client.id();
+    let birth = process_birth_identity(pid)
+        .expect("the fake client is alive")
+        .created_at
+        .to_bits();
+    let record_with = |client| {
+        encode_record(&json!({
+        "state": "transitioning", "role": null, "generation": 7,
+        "reservation": {"backend": "systemd", "nonce": "stop-not-settled-local", "stopped": null, "client": client},
+        }))
+    };
+    for recorded_birth in [birth, birth ^ 1] {
+        let bytes = record_with(json!({"pid":pid,"birth_time_bits":recorded_birth}))?;
+        std::fs::write(&lock, &bytes)?;
+        let mut queried = false;
+        let outcome = recover_service_stop_hold(&pid_file, |_| {
+            queried = true;
+            Ok(true)
+        })?;
+        assert_eq!(outcome, ServiceStopRecovery::Unsettled);
+        assert!(!queried, "a live or unverified client can still submit");
+        assert_eq!(std::fs::read(&lock)?, bytes);
+    }
+    drop(client.stdin.take());
+    client.wait()?;
+    let outcome = recover_service_stop_hold(&pid_file, |backend| Ok(backend == "systemd"))?;
+    assert_eq!(outcome, ServiceStopRecovery::Cleared);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_torn_stop_client_publication_can_never_clear_the_hold() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        Role, ServiceStopRecovery, claim_pid_file, recover_service_stop_hold,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let lock = pid_file.with_extension("pid.lock");
+    let mut record = json!({
+        "state": "transitioning", "role": null, "generation": 7,
+        "reservation": {"backend": "systemd", "nonce": "stop-not-settled-local", "stopped": null},
+    });
+    let old = encode_record(&record)?;
+    record["reservation"]["client"] = json!({"pid":42,"birth_time_bits":1234});
+    let new = encode_record(&record)?;
+    let cut = old.len() / 2;
+    let mut torn = new[..cut].to_vec();
+    torn.extend_from_slice(&old[cut..]);
+    let mut trailing = new;
+    trailing.push(b' ');
+    for bytes in [torn, trailing] {
+        std::fs::write(&lock, &bytes)?;
+        assert!(claim_pid_file(&pid_file, Role::Daemon)?.is_none());
+        let outcome = recover_service_stop_hold(&pid_file, |_| Ok(true))?;
+        assert_eq!(outcome, ServiceStopRecovery::Unsettled);
+        assert_eq!(std::fs::read(&lock)?, bytes);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unproven_manager_route_is_never_queried_or_cleared() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        Role, ServiceStopRecovery, claim_pid_file, recover_service_stop_hold,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let lock = pid_file.with_extension("pid.lock");
+    for marker in ["stop-not-settled", "unrecognized-stop-hold"] {
+        let bytes = encode_record(&json!({
+            "state": "transitioning", "role": null, "generation": 7,
+            "reservation": {"backend": "systemd", "nonce": marker, "stopped": null},
+        }))?;
+        std::fs::write(&lock, &bytes)?;
+        let mut queried = false;
+        let result = recover_service_stop_hold(&pid_file, |_| {
+            queried = true;
+            Ok(true)
+        })?;
+        assert_eq!(result, ServiceStopRecovery::Unsettled);
+        assert!(!queried, "the original manager route was not proved");
+        assert!(claim_pid_file(&pid_file, Role::Daemon)?.is_none());
+        assert_eq!(std::fs::read(&lock)?, bytes);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_proved_route_can_recover_before_a_client_was_released() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{ServiceStopRecovery, recover_service_stop_hold};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let lock = pid_file.with_extension("pid.lock");
+    let bytes = encode_record(&json!({
+        "state": "transitioning", "role": null, "generation": 7,
+        "reservation": {"backend": "systemd", "nonce": "stop-not-settled-local", "stopped": null},
+    }))?;
+    std::fs::write(&lock, bytes)?;
+    let result = recover_service_stop_hold(&pid_file, |backend| Ok(backend == "systemd"))?;
+    assert_eq!(result, ServiceStopRecovery::Cleared);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_boot_id_does_not_erase_an_unsettled_stop() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        Role, claim_pid_file, convert_or_acquire_service_claim, current_boot_id, encode_record,
+        reservation_is_live, reserve_service_start,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let lock_file = pid_file.with_extension("pid.lock");
+    let nonce_path = pid_file.with_extension("pid.service-nonce");
+    let hold = json!({
+        "backend": "systemd",
+        "nonce": "stop-not-settled",
+        "nonce_path": &nonce_path,
+        "issued_at": 0.0,
+        "boot_id": "another-boot-observation",
+        "age_bound_seconds": i64::MAX,
+        "stopped": null,
+    });
+    assert!(!reservation_is_live(
+        Some(&hold),
+        1_800_000_045.0,
+        current_boot_id()
+    ));
+    let record = encode_record(&json!({
+        "version": 1,
+        "state": "transitioning",
+        "role": null,
+        "generation": 1,
+        "reservation": hold,
+    }))?;
+    std::fs::write(&lock_file, &record)?;
+
+    assert!(claim_pid_file(&pid_file, Role::Daemon)?.is_none());
+    assert!(reserve_service_start(&pid_file, "systemd").is_err());
+    assert!(convert_or_acquire_service_claim(&pid_file, Some(&nonce_path)).is_err());
+    assert_eq!(std::fs::read(lock_file)?, record);
+    assert!(!nonce_path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn matched_cancellation_clears_the_issued_reservation() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        ProbeState, cancel_issued_service_reservation, probe_daemon_lock, reserve_service_start,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let issued = reserve_service_start(&pid_file, "systemd")?;
+
+    assert!(cancel_issued_service_reservation(&pid_file, &issued)?);
+    assert_eq!(probe_daemon_lock(&pid_file)?, ProbeState::Absent);
+    assert!(!issued.nonce_path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_cancel_keeps_a_newer_reservation() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        ProbeState, cancel_issued_service_reservation, cancel_service_reservation,
+        probe_daemon_lock, reserve_service_start,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let old = reserve_service_start(&pid_file, "systemd")?;
+    cancel_service_reservation(&pid_file)?;
+    let current = reserve_service_start(&pid_file, "systemd")?;
+    let lock = dir.path().join("gobby.pid.lock");
+    let lock_bytes = std::fs::read(&lock)?;
+    let nonce_bytes = std::fs::read(&current.nonce_path)?;
+    assert_eq!(old.nonce_path, current.nonce_path);
+
+    assert!(!cancel_issued_service_reservation(&pid_file, &old)?);
+    let mut wrong_path = current.clone();
+    wrong_path.nonce_path = dir.path().join("another-nonce-file");
+    assert!(!cancel_issued_service_reservation(&pid_file, &wrong_path)?);
+    assert_eq!(probe_daemon_lock(&pid_file)?, ProbeState::LiveReservation);
+    assert!(std::fs::read(&lock)? == lock_bytes, "lock record changed");
+    assert!(
+        std::fs::read(&current.nonce_path)? == nonce_bytes,
+        "nonce changed"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn matched_cancellation_tolerates_a_missing_reservation() -> anyhow::Result<()> {
+    use gobby_core::pid_file::{
+        cancel_issued_service_reservation, cancel_service_reservation, reserve_service_start,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let issued = reserve_service_start(&pid_file, "systemd")?;
+    cancel_service_reservation(&pid_file)?;
+    assert!(!cancel_issued_service_reservation(&pid_file, &issued)?);
+
+    let lock = dir.path().join("gobby.pid.lock");
+    std::fs::remove_file(&lock)?;
+    assert!(!cancel_issued_service_reservation(&pid_file, &issued)?);
+    assert!(!lock.exists());
+    assert!(!issued.nonce_path.exists());
+    Ok(())
+}
