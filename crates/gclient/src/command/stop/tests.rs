@@ -65,32 +65,46 @@ fn a_seat_sends_nothing() -> anyhow::Result<()> {
 
         assert_ne!(actual.exit, 0);
         assert!(
-            actual.stderr.contains("spawned_agent_refused:"),
+            actual.stderr.contains(concat!(
+                "spawned_agent_refused: spawned agents may not stop or start the daemon; ",
+                "activation follows the configured owner"
+            )),
             "expected the seat refusal, got {:?}",
             actual.stderr
         );
         return Ok(());
     }
 
-    let home = tempfile::tempdir()?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    listener.set_nonblocking(true)?;
-    let output = Command::new(std::env::current_exe()?)
-        .args(["--exact", "command::stop::tests::a_seat_sends_nothing"])
-        .env_clear()
-        .env("HOME", home.path())
-        .env("GOBBY_HOME", home.path())
-        .env("GOBBY_TEST_PROTECT", "1")
-        .env("GOBBY_AGENT_RUN_ID", "stop-fixture-seat")
-        .env(SEAT_PROBE, format!("http://{}", listener.local_addr()?))
-        .current_dir(home.path())
-        .output()?;
+    for marker in [
+        "GOBBY_AGENT_RUN_ID",
+        "GOBBY_MANAGED_EXECUTION_ID",
+        "GOBBY_MANAGED_EXECUTION_BOOTSTRAP",
+        gobby_core::local_token::AGENT_API_TOKEN_ENV,
+    ] {
+        let home = tempfile::tempdir()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let output = Command::new(std::env::current_exe()?)
+            .args(["--exact", "command::stop::tests::a_seat_sends_nothing"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("GOBBY_HOME", home.path())
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env(marker, "stop-fixture-seat")
+            .env(SEAT_PROBE, format!("http://{}", listener.local_addr()?))
+            .current_dir(home.path())
+            .output()?;
 
-    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    let stdout = String::from_utf8(output.stdout)?;
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "seat refusal probe did not pass: {stdout}"
-    );
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert!(
+            home.path().read_dir()?.next().is_none(),
+            "{marker} wrote state"
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{marker} refusal probe did not pass: {stdout}"
+        );
+    }
     Ok(())
 }
