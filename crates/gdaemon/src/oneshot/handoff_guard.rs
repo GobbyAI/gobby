@@ -26,7 +26,12 @@ pub struct Options {
 
 pub fn run(options: Options, _caller: Caller) -> i32 {
     let deadline = Instant::now() + WAIT_LIMIT;
-    match check(options.wait, deadline) {
+    // This current-thread check emits only the command's fixed diagnostics on database errors.
+    let result =
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            check(options.wait, deadline)
+        });
+    match result {
         Ok(()) => 0,
         Err(refusal) => {
             match refusal {
