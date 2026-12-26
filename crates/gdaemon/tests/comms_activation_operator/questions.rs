@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use gobby_comms::adapter::InboundDelivery;
 use gobby_comms::model::ChannelConfig;
+use gobby_comms::polling::InboundSink;
 use gobby_comms::runtime::ActiveChannels;
 use gobby_comms::telegram_questions::{
     InteractionResult, NewInteraction, PendingInteractions, QuestionError,
@@ -580,9 +582,9 @@ async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
     }
     drop(client);
 
-    // As in Python, registration refuses the identity another machine owns.
-    let refused = deliver_telegram_update(rig, &taken, &message_of(4999, 900, "hello")).await;
-    assert!(refused.is_err());
+    // As in Python, registration refuses the identity another machine owns. The update is
+    // consumed, because no retry can change that.
+    deliver_telegram_update(rig, &taken, &message_of(4999, 900, "hello")).await?;
     let (_, identities, messages) = traces(&native, &taken, 4999).await?;
     assert_eq!((identities, messages), (0, vec![]));
 
@@ -616,6 +618,127 @@ async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
     }
     drop(client);
     rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Polls `updates` once as the channel's loop does: only a batch that did not fail is
+/// acknowledged. Returns whether it was, and the offset the poll asked from.
+async fn poll(
+    native: &Native,
+    channel: &ChannelConfig,
+    updates: &[Value],
+) -> Result<(bool, Value)> {
+    let requests = &native.loopback.requests;
+    requests.lock().unwrap().updates.extend(updates.to_vec());
+    let activation = &native.rig.activation;
+    let selected = activation.runtime().active_channel(&channel.name);
+    let adapter = selected.context("selected adapter")?.adapter;
+    let messages = adapter.inbound(InboundDelivery::Poll).await?;
+    let asked = native.loopback.calls("getUpdates").pop();
+    let offset = asked.context("one poll")?["offset"].clone();
+    let sink = activation.inbound();
+    let handled = sink.handle_verified_inbound(&channel.name, channel.id, messages);
+    let Ok(handled) = handled.await else {
+        return Ok((false, offset));
+    };
+    adapter.acknowledge(&handled).await?;
+    Ok((true, offset))
+}
+
+/// The first sender's identity belongs to another machine for good, so its update must not hold
+/// back the next sender's, in the same batch or in the next poll.
+#[tokio::test]
+async fn a_sender_another_machine_owns_does_not_block_the_channel() -> Result<()> {
+    for same_batch in [true, false] {
+        let native = registering().await?;
+        let channel = shared_channel(&native, "register-foreign").await?;
+        let (elsewhere, owned) = (Uuid::new_v4(), Uuid::new_v4());
+        let key = format!("comms:{}:4999", channel.id);
+        let client = native.rig.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, $2, $3)",
+                &[&elsewhere, &elsewhere.to_string(), &native.rig.owner],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
+                 VALUES ($1, $2, $3, 'comms', $4, 'ended')",
+                &[&owned, &key, &elsewhere, &native.project],
+            )
+            .await?;
+        // Every session row and every session variable of the hub.
+        let state = async || -> Result<(Vec<String>, i64)> {
+            let sessions = client
+                .query("SELECT s::text FROM sessions AS s ORDER BY s.id", &[])
+                .await?;
+            let variables = client
+                .query_one("SELECT count(*) FROM session_variables", &[])
+                .await?;
+            Ok((
+                sessions.iter().map(|row| row.get(0)).collect(),
+                variables.get(0),
+            ))
+        };
+        let before = state().await?;
+        let refused = message_of(4999, 900, "hello");
+        let next = message_of(4200, 901, "are you there");
+
+        if same_batch {
+            let first = poll(&native, &channel, &[refused, next]).await?;
+            assert_eq!(first, (true, json!(0)), "the batch is acknowledged");
+        } else {
+            let first = poll(&native, &channel, &[refused]).await?;
+            assert_eq!(first, (true, json!(0)), "the refused update is consumed");
+            assert_eq!(state().await?, before, "the refusal wrote nothing");
+            let second = poll(&native, &channel, &[next]).await?;
+            assert_eq!(second, (true, json!(901)), "it is not asked for again");
+        }
+        let last = poll(&native, &channel, &[]).await?;
+        assert_eq!(last.1, json!(902), "same batch: {same_batch}");
+
+        let (sessions, identities, messages) = traces(&native, &channel, 4999).await?;
+        assert_eq!((sessions, identities), (vec![owned], 0));
+        let (sessions, identities, _) = traces(&native, &channel, 4200).await?;
+        assert_eq!((sessions.len(), identities), (1, 1));
+        assert_eq!(messages, [Some(sessions[0])], "same batch: {same_batch}");
+        let after = state().await?;
+        assert_eq!(after.0.len(), before.0.len() + 1, "only the next sender's");
+        assert!(before.0.iter().all(|row| after.0.contains(row)));
+        assert!(native.sends().is_empty(), "{:?}", native.sends());
+        native.rig.activation.runtime().stop().await;
+    }
+    Ok(())
+}
+
+/// A registration that fails for a passing reason acknowledges nothing, and the next poll stores
+/// each message once.
+#[tokio::test]
+async fn a_registration_that_can_still_succeed_is_polled_again() -> Result<()> {
+    let native = registering().await?;
+    let channel = shared_channel(&native, "register-later").await?;
+    let client = native.rig.pool.get().await?;
+    let project = "UPDATE projects SET id = $2 WHERE id = $1";
+    let away = Uuid::new_v4();
+    client.execute(project, &[&PERSONAL, &away]).await?;
+    let updates = [
+        message_of(4999, 900, "hello"),
+        message_of(4200, 901, "are you there"),
+    ];
+    let failed = poll(&native, &channel, &updates).await?;
+    assert_eq!(failed, (false, json!(0)), "nothing is acknowledged");
+    let (sessions, identities, messages) = traces(&native, &channel, 4999).await?;
+    assert_eq!((sessions, identities, messages), (vec![], 0, vec![]));
+
+    client.execute(project, &[&away, &PERSONAL]).await?;
+    let stored = poll(&native, &channel, &updates).await?;
+    assert_eq!(stored, (true, json!(0)), "both are asked for again");
+    let last = poll(&native, &channel, &[]).await?;
+    assert_eq!(last.1, json!(902));
+    let (sessions, identities, messages) = traces(&native, &channel, 4999).await?;
+    assert_eq!((sessions.len(), identities, messages.len()), (1, 1, 2));
+    native.rig.activation.runtime().stop().await;
     Ok(())
 }
 
