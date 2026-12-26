@@ -135,7 +135,7 @@ def test_dry_run_reports_workspace_target_metadata(
     project = tmp_path / "workspaces" / "project"
     target = _cargo_workspace_target(project / "seat" / "session-7" / "custom-build")
     _use_workspace(monkeypatch, project, {7: True})
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--json"])
 
@@ -175,7 +175,7 @@ def test_apply_removes_only_inactive_cargo_output_in_the_selected_project(
     impostor = _cargo_workspace_target(ended_dir / "marked-checkout")
     (impostor / ".git").mkdir()
     _use_workspace(monkeypatch, project, {7: True, 8: False})
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: path == busy)
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): path == busy)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
@@ -203,7 +203,7 @@ def test_cargo_build_scripts_and_fingerprints_can_write_free_form_output(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("generated output")
     _use_workspace(monkeypatch, project, {7: True})
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
@@ -219,7 +219,7 @@ def test_a_cargo_shaped_folder_without_the_marker_is_reported_and_kept(
     (target / "debug").mkdir(parents=True)
     (target / ".rustc_info.json").write_text("{}")
     _use_workspace(monkeypatch, project, {7: True})
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply", "--json"])
 
@@ -301,7 +301,7 @@ def test_an_active_cargo_profile_lock_keeps_the_target(
     project = tmp_path / "workspaces" / "project"
     target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
     _use_workspace(monkeypatch, project, {7: True})
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
     artifact_lock = target / "debug" / ".cargo-artifact-lock"
     with artifact_lock.open("x") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -323,7 +323,7 @@ def test_workspace_ancestry_links_keep_the_target(
     target = _cargo_workspace_target(outside.joinpath(*components[link_index + 1 :], "target"))
     linked.symlink_to(outside, target_is_directory=True)
     _use_workspace(monkeypatch, tmp_path.joinpath(*components[:2]), {7: True})
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
@@ -341,7 +341,7 @@ def test_target_changed_during_the_process_probe_is_refused(
     _use_workspace(monkeypatch, project, {7: True})
     displaced = tmp_path / "displaced"
 
-    def probe(folder: Path) -> bool:
+    def probe(folder: Path, lock_fds: object) -> bool:
         if change == "extra-file":
             (folder / "evidence.txt").write_text("keep")
         else:
@@ -370,7 +370,7 @@ def test_a_resumed_session_keeps_its_target(
     monkeypatch.setattr(
         build_sweep_cli, "_workspace_inputs", lambda db: (project, {7: True}, lambda session: False)
     )
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
@@ -429,7 +429,7 @@ def test_workspace_sweep_reads_session_state_for_the_current_project_and_machine
     )
     monkeypatch.setattr(build_sweep_cli, "SessionManager", lambda db: Sessions())
     monkeypatch.setattr(build_sweep_cli, "require_machine_id", lambda: "local-machine")
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 

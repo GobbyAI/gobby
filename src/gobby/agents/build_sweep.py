@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
 import os
 import re
 import shutil
 import stat
+import subprocess
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 
 from gobby.agents.cargo_target import checkout_component
 from gobby.agents.constants import agent_home_cache_root
 
 QUIET_SECONDS = 24 * 60 * 60
+WORKSPACE_QUIET_SECONDS = 12 * 60 * 60
 # Test executables one live tree keeps before its oldest unrecent copies go. Cargo relinks a
 # removed test executable on its next run, so a trim costs a relink, never a wrong build.
 TEST_EXECUTABLE_BUDGET_BYTES = 8 * 1024**3
@@ -42,6 +48,8 @@ class SweepFinding:
     action: SweepAction
     size_bytes: int = 0
     detail: str = ""
+    session: int | None = None
+    age_seconds: int | None = None
 
 
 def sweep_build_root(
@@ -333,3 +341,352 @@ def _scan(folder: Path) -> tuple[float, int]:
             if not stat.S_ISDIR(info.st_mode):
                 size += info.st_size
     return newest, size
+
+
+_CACHE_TAG = "CACHEDIR.TAG"
+_CACHE_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55\n"
+_RUSTC_INFO = ".rustc_info.json"
+_WORKSPACE_SESSION = re.compile(r"session-([1-9][0-9]*)")
+_TARGET_TRIPLE = re.compile(r"[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+){2,4}")
+_COMPONENT = r"[\w-]+"
+_UNIT = rf"{_COMPONENT}-[0-9a-f]{{16}}"
+_PROFILE_LOCKS = frozenset({".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"})
+_FOREIGN_WORKSPACE_ENTRIES = frozenset({".git", ".gobby-checkout", "gobby-test-srt-home"})
+_INCREMENTAL_DIR = rf"{_COMPONENT}-[a-z0-9]+/s-[a-z0-9]+-[a-z0-9]+(?:-[a-z0-9]+)?"
+_INCREMENTAL_FILE = re.compile(
+    rf"{_INCREMENTAL_DIR}(?:\.lock|/(?:query-cache\.bin|dep-graph\.bin|work-products\.bin|"
+    r"metadata\.rmeta|[a-z0-9]+\.(?:o|obj)))"
+)
+_ARTIFACT = re.compile(rf"{_UNIT}(?:\.(?:d|rlib|rmeta|dylib|so|dll|lib|a|exe|pdb|o|obj))?")
+_CODEGEN_OBJECT = re.compile(
+    rf"{_UNIT}\.(?:[a-z0-9]{{20,26}}\.[a-z0-9]{{5,12}}|{_COMPONENT}\.[0-9a-f]{{16}}-cgu\.[0-9]+)"
+    r"\.rcgu\.(?:o|obj)"
+)
+
+
+def has_workspace_receipt(project: Path, project_id: str) -> bool:
+    """Check the existing local ownership receipt without creating or adopting a workspace."""
+    try:
+        git_dir = project.with_name(f"{project.name}.git")
+        git_fd = _open_dir_nofollow(Path(project.anchor), git_dir)
+        try:
+            receipt: object = json.loads(_read_small_file(git_fd, "workspace-project.json", 4096))
+            return receipt == {"project_id": project_id, "name": project.name}
+        finally:
+            os.close(git_fd)
+    except (OSError, ValueError):
+        return False
+
+
+def _read_small_file(fd: int, name: str, limit: int) -> bytes:
+    file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise ValueError(f"{name} is not a regular file")
+        return os.read(file_fd, limit)
+    finally:
+        os.close(file_fd)
+
+
+def _workspace_children(path: Path) -> list[Path]:
+    try:
+        fd = _open_dir_nofollow(Path(path.anchor), path)
+        try:
+            return [path / name for name in sorted(os.listdir(fd))]
+        finally:
+            os.close(fd)
+    except OSError:
+        return []
+
+
+def _workspace_targets(project: Path) -> Iterator[tuple[int, Path]]:
+    """Find marked trees below numbered sessions, including archived persistent sessions."""
+    anchor = Path(project.anchor)
+    for definition in _workspace_children(project):
+        for container in (definition, definition / "history"):
+            for session in _workspace_children(container):
+                match = _WORKSPACE_SESSION.fullmatch(session.name)
+                if not match:
+                    continue
+                try:
+                    fd = _open_dir_nofollow(anchor, session)
+                except OSError:
+                    continue
+                try:
+                    device = os.fstat(fd).st_dev
+                    for relative, directories, files, child_fd in os.fwalk(".", dir_fd=fd):
+                        if os.fstat(child_fd).st_dev != device:
+                            directories.clear()
+                            continue
+                        directories[:] = sorted(
+                            directory for directory in directories if not directory.startswith(".")
+                        )
+                        if relative != "." and (_CACHE_TAG in files or _RUSTC_INFO in files):
+                            directories.clear()
+                            yield int(match[1]), session / relative
+                finally:
+                    os.close(fd)
+
+
+def _workspace_output_entry(
+    path: tuple[str, ...], info: os.stat_result, siblings: set[str]
+) -> bool:
+    """Recognize Cargo's output layout conservatively, including the file names within it."""
+    is_dir = stat.S_ISDIR(info.st_mode)
+    if path[-1] in _FOREIGN_WORKSPACE_ENTRIES or (not is_dir and not stat.S_ISREG(info.st_mode)):
+        return False
+    if _TARGET_TRIPLE.fullmatch(path[0]):
+        if len(path) == 1:
+            return is_dir
+        path = path[1:]
+    if len(path) == 1:
+        if is_dir:
+            return path[0] in (*_PROFILES, "tmp")
+        return path[0] in (_CACHE_TAG, _RUSTC_INFO)
+    if path[0] not in _PROFILES:
+        return False
+    name = path[-1]
+    if len(path) == 2:
+        if is_dir:
+            return name in (".fingerprint", "build", "deps", "examples", "incremental")
+        return (
+            (name in _PROFILE_LOCKS and info.st_size == 0)
+            or (name.endswith(".d") and (name[:-2] in siblings or f"{name[:-2]}.rlib" in siblings))
+            or (f"{name}.d" in siblings and _is_executable_file(info))
+            or (
+                name.endswith((".rlib", ".dylib", ".so", ".a"))
+                and f"{Path(name).stem}.d" in siblings
+            )
+        )
+    section = path[1]
+    relative = "/".join(path[2:])
+    match section:
+        case "deps" | "examples":
+            return not is_dir and (
+                bool(_CODEGEN_OBJECT.fullmatch(relative))
+                or (
+                    bool(_ARTIFACT.fullmatch(relative))
+                    and ("." in name or _is_executable_file(info))
+                )
+            )
+        case ".fingerprint" | "build":
+            # Cargo owns the contents of a crate's hashed build and fingerprint directories.
+            return bool(re.fullmatch(_UNIT, path[2])) and (len(path) > 3 or is_dir)
+        case "incremental":
+            if is_dir:
+                return bool(re.fullmatch(rf"{_COMPONENT}-[a-z0-9]+|{_INCREMENTAL_DIR}", relative))
+            return bool(_INCREMENTAL_FILE.fullmatch(relative))
+        case _:
+            return False
+
+
+def _entry_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+@dataclass
+class _WorkspaceInventory:
+    size: int
+    newest: float
+    entries: dict[tuple[str, ...], tuple[int, ...]]
+    locks: list[tuple[str, ...]]
+    problem: str = ""
+
+
+def _workspace_inventory(fd: int) -> _WorkspaceInventory:
+    root = os.fstat(fd)
+    inventory = _WorkspaceInventory(0, root.st_mtime, {(): _entry_identity(root)}, [])
+    try:
+        if _read_small_file(fd, _CACHE_TAG, len(_CACHE_SIGNATURE)) != _CACHE_SIGNATURE:
+            inventory.problem = "unrecognized Cargo cache tag"
+            return inventory
+    except FileNotFoundError:
+        inventory.problem = "missing Cargo cache tag"
+
+    def scan(parent: int, prefix: tuple[str, ...]) -> None:
+        names = set(os.listdir(parent))
+        for name in sorted(names):
+            path = (*prefix, name)
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            inventory.entries[path] = _entry_identity(info)
+            inventory.newest = max(inventory.newest, info.st_mtime)
+            local = info.st_dev == root.st_dev
+            valid = local and _workspace_output_entry(path, info, names)
+            if not valid and not inventory.problem:
+                inventory.problem = f"unrecognized Cargo output: {'/'.join(path)}"
+            if stat.S_ISDIR(info.st_mode):
+                if not local:
+                    continue
+                child = os.open(name, _DIR_FLAGS, dir_fd=parent)
+                try:
+                    if _entry_identity(os.fstat(child)) != _entry_identity(info):
+                        raise ValueError("Cargo output changed during discovery")
+                    scan(child, path)
+                finally:
+                    os.close(child)
+            else:
+                inventory.size += info.st_size
+                if valid and name in _PROFILE_LOCKS:
+                    inventory.locks.append(path)
+
+    scan(fd, ())
+    profiles = {
+        path for path in inventory.entries if path and path[-1] in _PROFILES and len(path) <= 2
+    }
+    if not inventory.problem and (
+        not profiles or not profiles <= {entry[:-1] for entry in inventory.locks}
+    ):
+        inventory.problem = "Cargo profile lock could not be verified"
+    return inventory
+
+
+def _workspace_folder_in_use(folder: Path, lock_fds: Collection[int] = ()) -> bool:
+    try:
+        result = subprocess.run(
+            ["lsof", "-nP", "-F0pf", "+D", str(folder)],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    if result.stderr or result.returncode not in (0, 1):
+        return True
+    if not result.stdout:
+        return result.returncode != 1
+    # Only the specific Cargo locks held by this sweep may be open. Other files
+    # or working directories held by the sweeper itself still count as in use.
+    fields = set(result.stdout.replace(b"\n", b"").split(b"\0")) - {b""}
+    owner = f"p{os.getpid()}".encode()
+    expected_fds = {f"f{fd}".encode() for fd in lock_fds}
+    return owner not in fields or not fields & expected_fds or not fields <= {owner, *expected_fds}
+
+
+@contextmanager
+def _lock_workspace_build(folder: Path, inventory: _WorkspaceInventory) -> Iterator[set[int]]:
+    """Keep Cargo's existing exclusive profile locks through the process probe and removal."""
+    anchor = Path(folder.anchor)
+    lock_fds = set()
+    with ExitStack() as stack:
+        for entry in inventory.locks:
+            parent_fd = _open_dir_nofollow(anchor, folder.joinpath(*entry[:-1]))
+            try:
+                lock = os.open(
+                    entry[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd
+                )
+            finally:
+                os.close(parent_fd)
+            stack.callback(os.close, lock)
+            if _entry_identity(os.fstat(lock)) != inventory.entries[entry]:
+                raise ValueError("Cargo profile lock changed")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fds.add(lock)
+        yield lock_fds
+
+
+def _remove_workspace_build(
+    folder: Path, inventory: _WorkspaceInventory, confirm: Callable[[], None]
+) -> None:
+    """Unlink only inventoried entries, through pinned directory descriptors."""
+    parent = _open_dir_nofollow(Path(folder.anchor), folder.parent)
+    try:
+        fd = os.open(folder.name, _DIR_FLAGS, dir_fd=parent)
+        try:
+            if _workspace_inventory(fd).entries != inventory.entries:
+                raise ValueError("Cargo output changed after the process check")
+            confirm()
+
+            def remove(directory: int, prefix: tuple[str, ...]) -> None:
+                # Keep held locks and the identifying cache tag until their payload is gone.
+                markers = _PROFILE_LOCKS | {_CACHE_TAG}
+                for name in sorted(os.listdir(directory), key=markers.__contains__):
+                    path = (*prefix, name)
+                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if _entry_identity(info) != inventory.entries.get(path):
+                        raise ValueError("Cargo output changed during removal")
+                    if stat.S_ISDIR(info.st_mode):
+                        child = os.open(name, _DIR_FLAGS, dir_fd=directory)
+                        try:
+                            if _entry_identity(os.fstat(child)) != _entry_identity(info):
+                                raise ValueError("Cargo output directory changed during removal")
+                            remove(child, path)
+                            _remove_workspace_directory(directory, name, child)
+                        finally:
+                            os.close(child)
+                    else:
+                        os.unlink(name, dir_fd=directory)
+
+            remove(fd, ())
+            _remove_workspace_directory(parent, folder.name, fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def _remove_workspace_directory(parent: int, name: str, fd: int) -> None:
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    opened = os.fstat(fd)
+    if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+        raise ValueError("Cargo output directory was replaced")
+    os.rmdir(name, dir_fd=parent)
+
+
+def sweep_workspace_builds(
+    project: Path,
+    sessions: Mapping[int, bool],
+    *,
+    session_status: Callable[[int], bool | None],
+    apply: bool = False,
+) -> list[SweepFinding]:
+    """Sweep only recognized Cargo targets belonging to known local project sessions."""
+
+    def confirm(session: int) -> None:
+        current = session_status(session)
+        if current is None or (sessions[session] and not current):
+            raise ValueError("workspace ownership or session status changed")
+
+    clock = time.time()
+    findings = []
+    # Close the discovery descriptors before checking whether anything is open.
+    for session, folder in list(_workspace_targets(project)):
+        size = 0
+        age = None
+        detail = ""
+        try:
+            fd = _open_dir_nofollow(Path(project.anchor), folder)
+            try:
+                inventory = _workspace_inventory(fd)
+            finally:
+                os.close(fd)
+            size = inventory.size
+            age = max(0, int(clock - inventory.newest))
+            if inventory.problem:
+                raise ValueError(inventory.problem)
+            if session not in sessions:
+                raise ValueError("no local session record")
+            if not sessions[session] and age < WORKSPACE_QUIET_SECONDS:
+                action = SweepAction.KEEP_RECENT
+            elif apply:
+                with _lock_workspace_build(folder, inventory) as lock_fds:
+                    if _workspace_folder_in_use(folder, lock_fds):
+                        raise ValueError("folder is in use or open files could not be checked")
+
+                    _remove_workspace_build(folder, inventory, partial(confirm, session))
+                action = SweepAction.REMOVED
+            elif _workspace_folder_in_use(folder):
+                raise ValueError("folder is in use or open files could not be checked")
+            else:
+                action = SweepAction.WOULD_REMOVE
+        except (OSError, ValueError) as exc:
+            action = SweepAction.REFUSED
+            detail = str(exc)
+        findings.append(SweepFinding(folder, action, size, detail, session, age))
+    return findings
