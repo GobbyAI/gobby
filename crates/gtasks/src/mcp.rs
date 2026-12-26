@@ -24,6 +24,7 @@ mod landing;
 mod listing;
 mod observed_files;
 mod ops;
+mod ops_expansion;
 mod ops_plan;
 mod ops_reindex;
 mod ops_write;
@@ -484,9 +485,18 @@ pub fn plan_file_candidate_fragments(
     vec![ops_plan::fragment(pool, current_machine, connect, config)]
 }
 
-/// Dormant expansion-run tools for explicit candidate composition.
-pub fn expansion_candidate_fragments(_pool: Arc<Pool>) -> Vec<Fragment> {
-    Vec::new()
+/// Dormant expansion-run tools for explicit candidate composition. Contribute them
+/// before the plan-file candidate to preserve their order in the shared expansion slot.
+pub fn expansion_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    vec![Fragment {
+        slot: Slot::OpsExpansion,
+        family: Box::new(Reads {
+            server: OPS_SERVER,
+            description: OPS_DESCRIPTION,
+            pool,
+            build: ops_expansion::tools,
+        }),
+    }]
 }
 
 /// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production

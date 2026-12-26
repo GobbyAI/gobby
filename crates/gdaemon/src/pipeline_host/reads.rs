@@ -29,7 +29,8 @@ pub struct CompletionReads {
 impl CompletionReads {
     /// Construct the dormant host with its native expansion slot.
     pub fn native(pool: Arc<Pool>) -> Self {
-        Self::new(pool, Arc::new(super::expansion::ExpansionReads))
+        let expansions = super::expansion::ExpansionReads(Arc::clone(&pool));
+        Self::new(pool, Arc::new(expansions))
     }
 
     /// `expansions` reads expansion runs. It is required, because without it a wait on one

@@ -6,6 +6,7 @@ pub mod completed_sections;
 pub mod completion;
 pub mod coverage_owners;
 pub mod document;
+pub mod expansion_runs;
 #[cfg(unix)]
 pub mod plan_answer;
 #[cfg(unix)]
