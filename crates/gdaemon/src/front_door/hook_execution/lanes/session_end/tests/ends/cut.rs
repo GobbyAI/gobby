@@ -14,14 +14,14 @@ use gobby_core::family::Extensions;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::SessionAdmission;
 use gobby_ingress::seams::HandlerError;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 use super::super::super::end_services;
 use super::sweep::{Deliveries, hook_door, project_dir, seed_dead_run};
 use super::*;
 use crate::front_door::hook_execution::HookExecution;
-use crate::front_door::hook_execution::lanes::LaneOverrides;
+use crate::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides};
 use crate::front_door::hook_execution::replay::{ExecutionSlot, InboxReplay};
 use crate::hook_flip_lifecycle::AdmittedDispatch;
 use crate::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
@@ -31,6 +31,8 @@ use crate::hook_receipt_ack::HubReceiptAck;
 use crate::lifecycle::stop::control::StopControl;
 use crate::periodic::unhealthy_agents::SweepHost;
 use crate::unhealthy_ports;
+
+mod waits;
 
 const ENVELOPE: &str = "n-1767225600000-cut-end";
 /// Later than the envelope's own time, so a recovery pass takes it.
@@ -45,12 +47,16 @@ enum Hold {
     FirstStep,
     /// In the run's completion, after the status write.
     Decision,
+    /// In the transcript count of the run's decision. The decision itself goes on.
+    Count,
 }
 
 /// The lane's own end services, which record each step. An end that reaches `hold` never
 /// returns from it.
 struct HeldEnd {
     services: Arc<dyn EndServices + Send + Sync>,
+    /// What every blocking transcript read takes one of.
+    permits: Arc<Semaphore>,
     hold: Option<Hold>,
     reached: Notify,
     steps: Mutex<Vec<String>>,
@@ -116,16 +122,33 @@ impl EndServices for HeldEnd {
     ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
         Box::pin(async move {
             self.hold_at(Hold::Decision).await;
+            let held = if self.hold == Some(Hold::Count) {
+                self.permits.available_permits()
+            } else {
+                0
+            };
+            let _held = self
+                .permits
+                .acquire_many(u32::try_from(held).expect("a few permits"))
+                .await
+                .expect("open permits");
             self.services.decision(owner, run_id, attested_turns).await
         })
     }
 }
 
-struct EndOverride(Arc<HeldEnd>);
+struct EndOverride {
+    end: Arc<HeldEnd>,
+    processor: Option<Arc<Processor>>,
+}
 
 impl LaneOverrides for EndOverride {
     fn end_services(&self) -> Option<Arc<dyn EndServices + Send + Sync>> {
-        Some(self.0.clone())
+        Some(self.end.clone())
+    }
+
+    fn processor(&self) -> Option<Arc<Processor>> {
+        self.processor.clone()
     }
 }
 
@@ -136,22 +159,36 @@ struct Lifetime {
     deliveries: Arc<Deliveries>,
     drain: HubInboxDrain,
     /// The drain's dispatcher holds the door weakly.
-    _door: Arc<HookExecution>,
+    door: Arc<HookExecution>,
 }
 
 impl Lifetime {
     fn new(fixture: &Fixture, hold: Option<Hold>) -> anyhow::Result<Self> {
+        let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+        Self::over(fixture, hold, handles, None)
+    }
+
+    /// A lifetime over its own `handles`. `processor` stands in for the lane's own.
+    fn over(
+        fixture: &Fixture,
+        hold: Option<Hold>,
+        handles: LaneHandles,
+        processor: Option<Arc<Processor>>,
+    ) -> anyhow::Result<Self> {
         let (pool, home) = (&fixture.pool, &fixture.homes.home);
-        let handles = handles(Arc::clone(pool), &fixture.homes);
         let stop = handles.stop.clone();
         let end = Arc::new(HeldEnd {
             services: end_services(&handles),
+            permits: Arc::clone(handles.transcripts.permits()),
             hold,
             reached: Notify::new(),
             steps: Mutex::default(),
         });
         let deliveries = Arc::new(Deliveries::default());
-        let overrides = Arc::new(EndOverride(Arc::clone(&end)));
+        let overrides = Arc::new(EndOverride {
+            end: Arc::clone(&end),
+            processor,
+        });
         let door = Arc::new(hook_door(fixture, handles, Some(overrides), &deliveries)?);
         let slot = ExecutionSlot::default();
         let _ = slot.set(Arc::downgrade(&door));
@@ -174,7 +211,7 @@ impl Lifetime {
             stop,
             deliveries,
             drain,
-            _door: door,
+            door,
         })
     }
 
