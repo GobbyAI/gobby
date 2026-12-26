@@ -10,6 +10,9 @@ use serde_json::{Map, Value, json};
 
 use crate::session_create::admit;
 
+#[cfg(test)]
+mod storage;
+
 pub const CLOSE_PATH: &str = "/api/sessions/{session_id}/acp/close";
 pub const DELETE_PATH: &str = "/api/sessions/{session_id}/acp/delete";
 

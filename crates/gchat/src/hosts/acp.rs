@@ -14,6 +14,9 @@ use super::state::Callbacks;
 use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolRefusal};
 
 pub(super) struct Host;
+
+#[cfg(all(test, unix))]
+mod running;
 impl super::ProviderHost for Host {}
 
 #[cfg(test)]
