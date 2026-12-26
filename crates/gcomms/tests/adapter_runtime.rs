@@ -377,6 +377,85 @@ async fn the_status_reports_the_poll_and_deactivate_stops_it() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_replacement_can_activate_under_the_old_name_of_a_renamed_channel() -> Result<()> {
+    let h = Harness::open(slow(), vec![])
+        .await?
+        .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let original = h.channel("alerts", FAKE, Some(true)).await?;
+    h.runtime.activate(&original).await?;
+
+    let updated =
+        h.db.client
+            .execute(
+                "UPDATE comms_channels SET name = $1 WHERE id = $2",
+                &[&"renamed", &original.id],
+            )
+            .await?;
+    assert_eq!(updated, 1);
+    let renamed = store::channel_by_name(&h.db.pool, "renamed")
+        .await?
+        .context("committed rename is visible")?;
+    let replacement = h.channel("alerts", FAKE, Some(true)).await?;
+
+    let activated = h.runtime.activate_or_retry(&replacement).await;
+    let before_deactivation = h
+        .runtime
+        .active_channel("alerts")
+        .map(|entry| entry.config.id);
+    h.runtime.deactivate("alerts", Some(&original)).await;
+    let after_deactivation = h
+        .runtime
+        .active_channel("alerts")
+        .map(|entry| entry.config.id);
+    let renamed_active = h.runtime.activate_or_retry(&renamed).await;
+    let renamed_id = h
+        .runtime
+        .active_channel("renamed")
+        .map(|entry| entry.config.id);
+    h.runtime.stop().await;
+
+    assert!(activated);
+    assert_eq!(before_deactivation, Some(replacement.id));
+    assert_eq!(after_deactivation, Some(replacement.id));
+    assert!(renamed_active);
+    assert_eq!(renamed_id, Some(original.id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_deactivation_of_a_deleted_channel_preserves_the_replacement_poll() -> Result<()> {
+    let h = Harness::open(slow(), vec![])
+        .await?
+        .context("this case needs the isolated test hub: set DATABASE_URL to it")?;
+    let original = h.channel("alerts", FAKE, Some(true)).await?;
+    h.runtime.activate(&original).await?;
+
+    let deleted =
+        h.db.client
+            .execute("DELETE FROM comms_channels WHERE id = $1", &[&original.id])
+            .await?;
+    assert_eq!(deleted, 1);
+    let replacement = h.channel("alerts", FAKE, Some(true)).await?;
+    h.runtime.activate(&replacement).await?;
+    let poller = Arc::new(FakeAdapter {
+        ledger: Arc::clone(&h.ledger),
+    });
+    assert!(h.polling.start_polling("alerts", poller, None));
+
+    h.runtime.deactivate("alerts", Some(&original)).await;
+    let polling = h.polling.is_polling("alerts");
+    let active_id = h
+        .runtime
+        .active_channel("alerts")
+        .map(|entry| entry.config.id);
+    h.runtime.stop().await;
+
+    assert!(polling, "the replacement still polls under the reused name");
+    assert_eq!(active_id, Some(replacement.id));
+    Ok(())
+}
+
 /// A permanent failure records a redacted init error bounded to 512 characters, shuts the
 /// adapter down, and schedules no retry.
 #[tokio::test]
