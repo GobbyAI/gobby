@@ -247,7 +247,10 @@ async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
         )
         .await?;
     let (before, after) = outcome?;
-    assert!(before, "the fixture database role must start with login access");
+    assert!(
+        before,
+        "the fixture database role must start with login access"
+    );
     assert!(!after, "the parked run's database role can still log in");
     Ok(())
 }
