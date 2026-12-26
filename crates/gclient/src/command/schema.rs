@@ -2,6 +2,8 @@
 //!
 //! That subcommand admits any caller, so this verb asks for admission before it starts it.
 
+use std::path::Path;
+
 use gobby_core::host_usage::file_identity;
 use serde_json::Value;
 
@@ -29,34 +31,44 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
     let arguments = arguments.to_vec();
     let context = context.clone();
     tokio::task::spawn_blocking(move || {
-        let mut candidate: Option<(Gdaemon, (u64, u64))> = None;
-        run_with(
+        run_installed(
             &arguments,
+            &context,
             || gobby_core::activation::refusal("schema apply", false),
-            |args| {
-                let changed =
-                    || CommandError::connection("Error: gdaemon generation could not be confirmed");
-                if candidate.is_none() {
-                    let daemon = context.gdaemon()?;
-                    let identity = file_identity(daemon.path()).ok_or_else(changed)?;
-                    candidate = Some((daemon, identity));
-                }
-                let (daemon, identity) = candidate.as_ref().ok_or_else(changed)?;
-                if file_identity(daemon.path()) != Some(*identity) {
-                    return Err(changed());
-                }
-                let output = capture_native(daemon.path(), args)?;
-                if args == ["schema", "version", "--json"]
-                    && file_identity(daemon.path()) != Some(*identity)
-                {
-                    return Err(changed());
-                }
-                Ok(output)
-            },
+            capture_native,
         )
     })
     .await
     .unwrap_or_else(|_| failure("Schema apply could not run"))
+}
+
+fn run_installed(
+    arguments: &[String],
+    context: &OperatorContext,
+    refusal: impl FnOnce() -> Option<&'static str>,
+    mut capture: impl FnMut(&Path, &[&str]) -> Result<OperatorOutput, CommandError>,
+) -> OperatorOutput {
+    let mut candidate: Option<(Gdaemon, (u64, u64))> = None;
+    run_with(arguments, refusal, |args| {
+        let changed =
+            || CommandError::connection("Error: gdaemon generation could not be confirmed");
+        if candidate.is_none() {
+            let daemon = context.gdaemon()?;
+            let identity = file_identity(daemon.path()).ok_or_else(changed)?;
+            candidate = Some((daemon, identity));
+        }
+        let (daemon, identity) = candidate.as_ref().ok_or_else(changed)?;
+        if file_identity(daemon.path()) != Some(*identity) {
+            return Err(changed());
+        }
+        let output = capture(daemon.path(), args)?;
+        if args == ["schema", "version", "--json"]
+            && file_identity(daemon.path()) != Some(*identity)
+        {
+            return Err(changed());
+        }
+        Ok(output)
+    })
 }
 
 pub(super) fn run_with(
@@ -110,4 +122,56 @@ pub(super) fn run_with(
         ),
     };
     OperatorOutput::from_error(error)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs::{self, File, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use gobby_core::durable_file::try_exclusive_lock;
+    use gobby_core::installed_set::promotion::generations::GenerationLock;
+
+    use super::*;
+
+    #[test]
+    fn managed_generation_stays_locked_until_schema_version_is_read() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let bin_dir = home.path().join("bin");
+        drop(GenerationLock::acquire(&bin_dir)?);
+        let lock = bin_dir.join(".locks/generations.lock");
+        let executable = bin_dir.join("gdaemon");
+        fs::write(&executable, b"test gdaemon")?;
+        fs::set_permissions(&executable, Permissions::from_mode(0o700))?;
+        let context = OperatorContext {
+            cwd: home.path().to_owned(),
+            gobby_home: home.path().to_owned(),
+            bin_dir,
+            search_path: None,
+            session: None,
+            daemon_url: None,
+        };
+
+        let mut calls = 0;
+        let output = run_installed(
+            &["apply".into()],
+            &context,
+            || None,
+            |path, _| {
+                assert_eq!(path, executable);
+                let contender = File::options().read(true).write(true).open(&lock).unwrap();
+                assert!(
+                    !try_exclusive_lock(&contender).unwrap(),
+                    "promotion can swap gdaemon during schema apply"
+                );
+                calls += 1;
+                Ok(text(r#"{"latest_version":5}"#))
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(output.stdout, b"Schema is at version 5\n");
+        let contender = File::options().read(true).write(true).open(lock)?;
+        assert!(try_exclusive_lock(&contender)?);
+        Ok(())
+    }
 }
