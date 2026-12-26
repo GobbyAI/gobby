@@ -1,7 +1,11 @@
 """The build-sweep command sweeps the configured build root and the registered checkouts."""
 
+import fcntl
 import json
 import os
+import shutil
+import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -76,9 +80,6 @@ def runtime(monkeypatch: pytest.MonkeyPatch, configured_root: Path) -> _FakeRunt
     fake = _FakeRuntime(str(configured_root))
     monkeypatch.setattr(build_sweep_cli, "get_cli_runtime", lambda ctx=None: fake)
     monkeypatch.setattr(build_sweep_cli, "_registered_checkouts", lambda database: [])
-    monkeypatch.setattr(
-        build_sweep_cli, "_workspace_inputs", lambda ctx, database: None, raising=False
-    )
     return fake
 
 
@@ -104,18 +105,28 @@ def test_dry_run_reports_and_removes_nothing(
     assert stale_in_configured_root.is_dir()
 
 
-def _cargo_workspace_target(path: Path, *, stale: bool = False) -> Path:
+def _cargo_workspace_target(path: Path, *, idle_hours: int = 0) -> Path:
     deps = path / "debug" / "deps"
     deps.mkdir(parents=True)
     tag = path / "CACHEDIR.TAG"
     tag.write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    lock = deps.parent / ".cargo-lock"
+    lock.touch()
     artifact = deps / "example-0123456789abcdef.d"
     artifact.write_text("build data\n")
-    if stale:
-        mtime = time.time() - THREE_DAYS
-        for entry in (artifact, tag, deps, deps.parent, path):
+    if idle_hours:
+        mtime = time.time() - idle_hours * 3600
+        for entry in (artifact, tag, lock, deps, deps.parent, path):
             os.utime(entry, (mtime, mtime))
     return path
+
+
+def _use_workspace(
+    monkeypatch: pytest.MonkeyPatch, project: Path, sessions: dict[int, bool]
+) -> None:
+    monkeypatch.setattr(
+        build_sweep_cli, "_workspace_inputs", lambda db: (project, sessions, sessions.get)
+    )
 
 
 def test_dry_run_reports_workspace_target_metadata(
@@ -123,8 +134,8 @@ def test_dry_run_reports_workspace_target_metadata(
 ) -> None:
     project = tmp_path / "workspaces" / "project"
     target = _cargo_workspace_target(project / "seat" / "session-7" / "custom-build")
-    monkeypatch.setattr(build_sweep_cli, "_workspace_inputs", lambda ctx, db: (project, {7: True}))
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False, raising=False)
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--json"])
 
@@ -146,8 +157,11 @@ def test_apply_removes_only_inactive_cargo_output_in_the_selected_project(
     ended_dir = project / "seat" / "session-7"
     live_dir = project / "seat" / "session-8"
     ended = _cargo_workspace_target(ended_dir / "target")
-    stale = _cargo_workspace_target(live_dir / "stale", stale=True)
-    fresh = _cargo_workspace_target(live_dir / "fresh")
+    archived = _cargo_workspace_target(
+        project / "seat" / "history" / "session-7" / "job" / "target"
+    )
+    stale = _cargo_workspace_target(live_dir / "stale", idle_hours=13)
+    fresh = _cargo_workspace_target(live_dir / "fresh", idle_hours=11)
     busy = _cargo_workspace_target(ended_dir / "in-use")
     mixed = _cargo_workspace_target(ended_dir / "mixed")
     notes = mixed / "debug" / "deps" / "notes.txt"
@@ -157,20 +171,274 @@ def test_apply_removes_only_inactive_cargo_output_in_the_selected_project(
     link.symlink_to(other, target_is_directory=True)
     nested_link = _cargo_workspace_target(ended_dir / "nested-link")
     (nested_link / "debug" / "deps" / "libexample-0123456789abcdef.rlib").symlink_to(notes)
-    unknown = _cargo_workspace_target(project / "seat" / "session-9" / "target", stale=True)
-    monkeypatch.setattr(
-        build_sweep_cli, "_workspace_inputs", lambda ctx, db: (project, {7: True, 8: False})
-    )
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: path == busy, raising=False)
+    unknown = _cargo_workspace_target(project / "seat" / "session-9" / "target", idle_hours=72)
+    impostor = _cargo_workspace_target(ended_dir / "marked-checkout")
+    (impostor / ".git").mkdir()
+    _use_workspace(monkeypatch, project, {7: True, 8: False})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: path == busy)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
     assert result.exit_code == 0, result.output
     assert not ended.exists()
+    assert not archived.exists()
     assert not stale.exists()
-    assert all(path.is_dir() for path in (fresh, busy, mixed, other, nested_link, unknown))
+    assert all(
+        path.is_dir() for path in (fresh, busy, mixed, other, nested_link, unknown, impostor)
+    )
     assert link.is_symlink()
     assert notes.read_text() == "keep this"
+
+
+def test_cargo_build_scripts_and_fingerprints_can_write_free_form_output(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    unit = "example-0123456789abcdef"
+    build = target / "debug" / "build" / unit
+    generated = build / "out" / "vendor-build" / "include" / "generated.h"
+    fingerprint = target / "debug" / ".fingerprint" / unit / "output-lib-example"
+    for path in (generated, build / "build_script_build-0123456789abcdef.abc.rcgu.o", fingerprint):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("generated output")
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert not target.exists()
+
+
+def test_a_cargo_shaped_folder_without_the_marker_is_reported_and_kept(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = project / "seat" / "session-7" / "not-tagged"
+    (target / "debug").mkdir(parents=True)
+    (target / ".rustc_info.json").write_text("{}")
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply", "--json"])
+
+    assert result.exit_code == 0, result.output
+    report = next((row for row in json.loads(result.output) if row["path"] == str(target)), None)
+    assert report is not None
+    assert report["action"] == "refused"
+    assert "missing Cargo cache tag" in report["detail"]
+    assert target.is_dir()
+
+
+def test_unavailable_process_probe_keeps_the_target(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    _use_workspace(monkeypatch, project, {7: True})
+
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise FileNotFoundError("lsof missing")
+
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert "open files could not be checked" in result.output
+    assert target.is_dir()
+
+
+@pytest.mark.skipif(shutil.which("lsof") is None, reason="requires the local open-file probe")
+def test_a_process_with_an_open_artifact_keeps_the_target(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    _use_workspace(monkeypatch, project, {7: True})
+    artifact = target / "debug" / "deps" / "example-0123456789abcdef.d"
+    script = (
+        "import sys\nwith open(sys.argv[1], 'rb'):\n print('open', flush=True)\n sys.stdin.read()"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", script, str(artifact)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        assert process.stdout is not None and process.stdout.readline() == b"open\n"
+        busy = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+        assert busy.exit_code == 0, busy.output
+        assert "folder is in use" in busy.output
+        assert artifact.is_file()
+        process.communicate(timeout=5)
+
+    idle = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+    assert idle.exit_code == 0, idle.output
+    assert "removed" in idle.output
+    assert not target.exists()
+
+
+@pytest.mark.skipif(shutil.which("lsof") is None, reason="requires the local open-file probe")
+def test_artifact_open_in_the_sweeping_process_keeps_the_target(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    _use_workspace(monkeypatch, project, {7: True})
+    artifact = target / "debug" / "deps" / "example-0123456789abcdef.d"
+
+    with artifact.open("rb"):
+        result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert "folder is in use" in result.output
+    assert artifact.is_file()
+
+
+def test_an_active_cargo_profile_lock_keeps_the_target(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+    artifact_lock = target / "debug" / ".cargo-artifact-lock"
+    with artifact_lock.open("x") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert "refused" in result.output
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize("link_index", [0, 1, 2, 3], ids=["root", "project", "seat", "session"])
+def test_workspace_ancestry_links_keep_the_target(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_index: int
+) -> None:
+    components = ("workspaces", "project", "seat", "session-7")
+    linked = tmp_path.joinpath(*components[: link_index + 1])
+    linked.parent.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    target = _cargo_workspace_target(outside.joinpath(*components[link_index + 1 :], "target"))
+    linked.symlink_to(outside, target_is_directory=True)
+    _use_workspace(monkeypatch, tmp_path.joinpath(*components[:2]), {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert target.is_dir()
+    assert linked.is_symlink()
+
+
+@pytest.mark.parametrize("change", ["extra-file", "replace-with-link"])
+def test_target_changed_during_the_process_probe_is_refused(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    _use_workspace(monkeypatch, project, {7: True})
+    displaced = tmp_path / "displaced"
+
+    def probe(folder: Path) -> bool:
+        if change == "extra-file":
+            (folder / "evidence.txt").write_text("keep")
+        else:
+            folder.rename(displaced)
+            folder.symlink_to(displaced, target_is_directory=True)
+        return False
+
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", probe)
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert "refused" in result.output
+    assert (target / "CACHEDIR.TAG").exists()
+    if change == "extra-file":
+        assert (target / "evidence.txt").read_text() == "keep"
+    else:
+        assert target.is_symlink()
+        assert (displaced / "CACHEDIR.TAG").exists()
+
+
+def test_a_resumed_session_keeps_its_target(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    monkeypatch.setattr(
+        build_sweep_cli, "_workspace_inputs", lambda db: (project, {7: True}, lambda session: False)
+    )
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert "session status changed" in result.output
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize("kind", ["missing", "wrong-project", "unreadable", "symlink"])
+def test_unverified_project_receipt_disables_workspace_sweeping(
+    runtime: _FakeRuntime, gobby_home: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    root = gobby_home / "agents_workspaces"
+    target = _cargo_workspace_target(root / "project" / "seat" / "session-7" / "target")
+    git_dir = root / "project.git"
+    git_dir.mkdir()
+    receipt = git_dir / "workspace-project.json"
+    if kind == "wrong-project":
+        receipt.write_text('{"project_id":"other","name":"project"}')
+    elif kind == "unreadable":
+        receipt.mkdir()
+    elif kind == "symlink":
+        valid = root / "other-receipt.json"
+        valid.write_text('{"project_id":"project-id","name":"project"}')
+        receipt.symlink_to(valid)
+    monkeypatch.setattr(build_sweep_cli, "get_project_context", lambda **kw: {"id": "project-id"})
+    monkeypatch.setattr(
+        build_sweep_cli, "registered_workspace_project_name", lambda db, project_id: "project"
+    )
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert str(target) not in result.output
+    assert target.is_dir()
+
+
+def test_workspace_sweep_reads_session_state_for_the_current_project_and_machine(
+    runtime: _FakeRuntime, gobby_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = gobby_home / "agents_workspaces"
+    target = _cargo_workspace_target(root / "project" / "seat" / "session-7" / "target")
+    git_dir = root / "project.git"
+    git_dir.mkdir()
+    (git_dir / "workspace-project.json").write_text('{"project_id":"project-id","name":"project"}')
+    calls: list[dict[str, object]] = []
+
+    class Sessions:
+        def list(self, **filters: object) -> list[SimpleNamespace]:
+            calls.append(filters)
+            return [SimpleNamespace(seq_num=7, status="completed")]
+
+    monkeypatch.setattr(build_sweep_cli, "get_project_context", lambda **kw: {"id": "project-id"})
+    monkeypatch.setattr(
+        build_sweep_cli, "registered_workspace_project_name", lambda db, project_id: "project"
+    )
+    monkeypatch.setattr(build_sweep_cli, "SessionManager", lambda db: Sessions())
+    monkeypatch.setattr(build_sweep_cli, "require_machine_id", lambda: "local-machine")
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path: False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert not target.exists()
+    assert len(calls) == 2
+    assert all(call["project_id"] == "project-id" for call in calls)
+    assert all(call["machine_id"] == "local-machine" for call in calls)
+    assert calls[1]["session_seq_min"] == calls[1]["session_seq_max"] == 7
 
 
 def test_an_invalid_build_root_fails_with_a_message_not_a_traceback(
