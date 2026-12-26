@@ -9,7 +9,6 @@
 //! [`python_gobby_home`] resolves the Gobby home exactly as `paths.py:103-108` does.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,10 +17,7 @@ use crate::files_home::{
     Admitted, Cancel, FilesHome, FilesHomeError, Published, RelPath, Unlinked,
 };
 
-#[path = "workflow_export/home.rs"]
-mod home;
-#[cfg(test)]
-use home::{PosixHomeInputs, WindowsHomeInputs, posix_gobby_home, windows_gobby_home};
+pub use crate::python_gobby_home;
 
 /// The definition kinds Python exports, each to its own directory (`paths.py:419-441`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,8 +58,6 @@ pub enum ExportError {
     InvalidName,
     #[error("coverage manifest component is not an admitted component")]
     InvalidComponent,
-    #[error("could not determine the home directory")]
-    HomeUnresolved,
     #[error("the observation was made through another export root")]
     ForeignObservation,
     #[error(transparent)]
@@ -282,12 +276,6 @@ fn sanitized(component: &str) -> bool {
         return !python_reserved(component);
     }
     *last == b'_' && python_reserved(&component[..component.len() - 1])
-}
-
-/// The Gobby home Python resolves from `GOBBY_HOME` (`configured`) and this process's home
-/// inputs. It touches no file. A relative result stays relative, as Python's does.
-pub fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, ExportError> {
-    home::python_gobby_home(configured)
 }
 
 /// Whether Windows refuses `stem` as an export file name: a reserved character
