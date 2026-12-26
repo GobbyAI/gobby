@@ -280,6 +280,8 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "send_message".to_owned(),
             "get_inter_session_message".to_owned(),
             "get_inter_session_messages".to_owned(),
+            "can_spawn_agent".to_owned(),
+            "evaluate_spawn".to_owned(),
         ],
     ));
     expected.push((
@@ -609,7 +611,9 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         "get_attachment",
         "send_message",
         "get_inter_session_message",
-        "get_inter_session_messages"
+        "get_inter_session_messages",
+        "can_spawn_agent",
+        "evaluate_spawn"
     ]));
     let backends = BackendTable::compiled_default(&registry);
     for (name, read_only) in [
