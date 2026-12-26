@@ -172,9 +172,10 @@ async fn send_message_uses_the_calling_session_and_named_metadata() -> Result<()
     let row = rig.message(&keyboard).await?;
     assert_eq!(answer, json!({"message_id": row["id"], "error": null}));
     assert_eq!(row["session_id"], json!(rig.session));
-    assert_eq!(row["content_type"], "text/markdown");
+    assert_eq!(row["content_type"], "text");
     assert_eq!(row["platform_thread_id"], "123");
     for (key, value) in [
+        ("content_type", json!("text/markdown")),
         ("inline_keyboard", keys),
         ("callback_ttl_seconds", json!(90)),
         ("link_preview_options", preview),
@@ -352,8 +353,9 @@ async fn an_installed_operator_grant_sends_to_the_enrolled_dm() -> Result<()> {
     assert!(answer.get("message_id").is_some(), "{answer}");
     let row = rig.message(&channel).await?;
     assert_eq!(answer, json!({"message_id": row["id"], "error": null}));
-    assert_eq!(row["content_type"], "text/markdown");
+    assert_eq!(row["content_type"], "text");
     assert_eq!(row["session_id"], json!(rig.session));
+    assert_eq!(row["metadata_json"]["content_type"], "text/markdown");
     assert_eq!(row["metadata_json"]["platform_destination"], "42");
     assert_eq!(rig.peer.count(), 1);
     Ok(())
