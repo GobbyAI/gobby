@@ -1,5 +1,6 @@
 use super::*;
 use gobby_core::write_fence::WriteFence;
+use gobby_daemon::hook_receipt_ack::{HubReceiptAck, ReceiptAck, ReceiptAckOutcome};
 
 fn envelope(call: u32) -> String {
     let timestamp = 1_767_225_500_000 + i64::from(call);
@@ -155,6 +156,7 @@ fn carried_receipt_charges_the_new_delivery_once() -> Result<()> {
     let charged = budget(&mut admin, SESSION)?;
     let repeated = post_invocation(&hub, &store, 2, 7)?;
     assert!(forces(&second));
+    assert!(!forces(&repeated));
     let receipt = &second["_gobby_delivery_receipt"];
     assert_eq!(receipt["original_envelope_id"], envelope(1));
     assert_eq!(receipt["delivery_generation"], 2);
@@ -386,7 +388,8 @@ fn an_empty_turn_start_keeps_its_delivery_receipt_and_resets_once() -> Result<()
     let hub = agy_hub()?;
     let store = receipt_store(&hub)?;
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
-    assert!(forces(&post_invocation(&hub, &store, 1, 7)?));
+    let first = post_invocation(&hub, &store, 1, 7)?;
+    assert!(forces(&first));
     assert_eq!(budget(&mut admin, SESSION)?, 1);
 
     let original = envelope(2);
@@ -426,6 +429,195 @@ fn an_empty_turn_start_keeps_its_delivery_receipt_and_resets_once() -> Result<()
         (0, 1, 1),
         "the original start resets the budget exactly once",
     );
+    let old_charge = post_invocation(&hub, &store, 1, 7)?;
+    assert!(
+        !forces(&old_charge),
+        "a spent origin cannot force in a later turn"
+    );
+    assert_eq!(
+        old_charge["_gobby_delivery_receipt"],
+        first["_gobby_delivery_receipt"]
+    );
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_carried_turn_start_resets_once_and_only_its_wire_receipt_settles() -> Result<()> {
+    let hub = agy_hub()?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let deployment = "agy-carried-start-fixture";
+    admin.execute(
+        "INSERT INTO deployment_runtime
+         (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'fixture')",
+        &[&deployment],
+    )?;
+    hub.pool.rebind_fence(WriteFence::new(deployment, 1));
+    let store = receipt_store(&hub)?;
+    let first = post_invocation(&hub, &store, 1, 7)?;
+    assert!(forces(&first));
+    age_receipt(&mut admin, 1)?;
+    let original = envelope(2);
+    let start = agy(&hub, "PreInvocation", invocation_fields(0)).envelope(&original);
+
+    // Fail after the older receipt has been reparented and the start marker inserted.
+    admin.batch_execute(
+        "CREATE FUNCTION reject_fixture_turn_reset() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'fixture turn reset refused'; END $$;
+         CREATE TRIGGER reject_fixture_turn_reset BEFORE DELETE ON hook_force_continue_budgets
+             FOR EACH ROW EXECUTE FUNCTION reject_fixture_turn_reset();",
+    )?;
+    let failed = invoke_delivery(&hub, &store, &start, allow)?;
+    assert!(failed.get("_gobby_delivery_receipt").is_none());
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+    let rows = admin.query(
+        "SELECT original_envelope_id, current_envelope_id, delivery_generation
+         FROM hook_receipt_effects WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    assert_eq!(
+        rows.len(),
+        1,
+        "the rollback leaves no marker or new receipt"
+    );
+    assert_eq!(rows[0].get::<_, String>(0), envelope(1));
+    assert_eq!(rows[0].get::<_, String>(1), envelope(1));
+    assert_eq!(rows[0].get::<_, i32>(2), 1);
+    admin.batch_execute("DROP TRIGGER reject_fixture_turn_reset ON hook_force_continue_budgets")?;
+
+    let response = invoke_delivery(&hub, &store, &start, allow)?;
+    let receipt = &response["_gobby_delivery_receipt"];
+    assert_eq!(
+        receipt["receipt_id"],
+        first["_gobby_delivery_receipt"]["receipt_id"]
+    );
+    assert_eq!(receipt["original_envelope_id"], envelope(1));
+    assert_eq!(receipt["delivery_generation"], 2);
+    assert_eq!(budget(&mut admin, SESSION)?, 0);
+    let marker = admin.query_one(
+        "SELECT receipt_id::text, current_envelope_id, state, staged_payload::text
+         FROM hook_receipt_effects WHERE session_id = $1::text::uuid AND original_envelope_id = $2",
+        &[&SESSION, &original],
+    )?;
+    assert_eq!(marker.get::<_, String>(1), "");
+    assert_eq!(marker.get::<_, String>(2), "acknowledged");
+    assert_eq!(marker.get::<_, String>(3), "{}");
+    assert!(forces(&post_invocation(&hub, &store, 3, 7)?));
+    let repeated = invoke_delivery(&hub, &store, &start, allow)?;
+    assert_eq!(repeated["_gobby_delivery_receipt"], *receipt);
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let acknowledger = HubReceiptAck::new(Arc::clone(&hub.pool));
+    let machine = HUB.parse()?;
+    let marker_id = marker.get::<_, String>(0).parse()?;
+    assert_eq!(
+        runtime.block_on(acknowledger.acknowledge(machine, marker_id, 1, &original)),
+        ReceiptAckOutcome::Refused,
+    );
+    let receipt_id = receipt["receipt_id"]
+        .as_str()
+        .context("carried receipt ID")?
+        .parse()?;
+    assert_eq!(
+        runtime.block_on(acknowledger.acknowledge(machine, receipt_id, 2, &original)),
+        ReceiptAckOutcome::Committed {
+            carrying_envelope_ids: vec![envelope(1), original.clone()]
+        },
+    );
+    let later = invoke(
+        &hub,
+        &store,
+        4,
+        "PreInvocation",
+        invocation_fields(1),
+        allow,
+    )?;
+    assert_eq!(
+        later["_gobby_delivery_receipt"]["original_envelope_id"],
+        envelope(4)
+    );
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+
+    hub.session(SECOND, SECOND_EXTERNAL, HUB, "agy", PROJECT)?;
+    let for_second = |kind, fields, id: &str| {
+        let mut delivery = agy(&hub, kind, fields).header(SECOND).envelope(id);
+        delivery.input["conversationId"] = json!(SECOND_EXTERNAL);
+        delivery
+    };
+    let second_charge = for_second("PostInvocation", json!({}), &envelope(5));
+    assert!(forces(&invoke_delivery(
+        &hub,
+        &store,
+        &second_charge,
+        deny
+    )?));
+    age_receipt(&mut admin, 5)?;
+    let second_start = for_second("PreInvocation", invocation_fields(0), &original);
+    let second = invoke_delivery(&hub, &store, &second_start, allow)?;
+    assert_eq!(
+        second["_gobby_delivery_receipt"]["original_envelope_id"],
+        envelope(5)
+    );
+    assert_eq!(
+        (budget(&mut admin, SESSION)?, budget(&mut admin, SECOND)?),
+        (1, 0)
+    );
+    let marker_sessions: Vec<String> = admin
+        .query(
+            "SELECT session_id::text FROM hook_receipt_effects
+             WHERE original_envelope_id = $1 AND current_envelope_id = '' AND state = 'acknowledged'
+             ORDER BY session_id",
+            &[&original],
+        )?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    let mut expected = [SESSION, SECOND];
+    expected.sort_unstable();
+    assert_eq!(marker_sessions, expected);
+    Ok(())
+}
+
+#[test]
+fn inbox_replay_cannot_render_either_agy_continuation() -> Result<()> {
+    let hub = agy_hub()?;
+    let store = receipt_store(&hub)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    for (call, kind) in [(1, "PostInvocation"), (2, "Stop")] {
+        let live = invoke(&hub, &store, call, kind, json!({}), deny)?;
+        assert!(
+            forces(&live) || live["decision"] == "continue",
+            "the live denial asks to continue: {live}"
+        );
+        let delivery = agy(&hub, kind, json!({})).envelope(&envelope(call + 2));
+        let passes = Arc::new(Passes {
+            seen: Mutex::default(),
+            start: allow,
+            original: deny,
+            released: Arc::clone(&delivery.released),
+        });
+        let parts = Parts {
+            receipts: Some(Arc::clone(&store)),
+            ..Parts::with(&passes)
+        };
+        let execution = binding(&hub, parts);
+        let response = runtime
+            .block_on(execution.replay(delivery.admitted()))
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?
+            .response;
+        let response = Value::Object(response);
+        assert!(
+            !forces(&response) && response["decision"] != "continue",
+            "{response}"
+        );
+        assert_eq!(budget(&mut admin, SESSION)?, i64::from(call));
+    }
     Ok(())
 }
 

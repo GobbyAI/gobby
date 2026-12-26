@@ -19,7 +19,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings, Transaction};
 use gobby_ingress::adapter_execution::AdmittedDelivery;
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::DispatchError;
-use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest};
+use gobby_ingress::pipeline::receipt::{
+    AgyTurnBudget, PreparedReceipt, ReceiptPreparation, ReceiptRequest,
+};
 use gobby_ingress::receipt_delivery::VerifiedReceiptDelivery;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::sessions::verified_identity::VerifiedSession;
@@ -47,7 +49,7 @@ fn a_non_local_mailbox_prepare_is_refused() -> Result<()> {
             scope: EpochScope::Remote(RECEIPT_HUB),
             session_id: SESSION,
             envelope_id: "non-local-mailbox",
-            execution_num: None,
+            agy_turn_budget: None,
             staged_effects: &effects,
             skip_empty_receipt: false,
         },
@@ -191,7 +193,7 @@ impl Fixture {
         &self,
         envelope_id: &str,
         session_id: &str,
-        execution_num: Option<i64>,
+        agy_turn_budget: Option<AgyTurnBudget>,
         staged_effects: &StagedEffects,
         skip_empty_receipt: bool,
     ) -> Result<Option<PreparedReceipt>, DispatchError> {
@@ -199,7 +201,7 @@ impl Fixture {
             scope: EpochScope::Local,
             session_id,
             envelope_id,
-            execution_num,
+            agy_turn_budget,
             staged_effects,
             skip_empty_receipt,
         }))
@@ -397,9 +399,12 @@ fn verified_receipt_delivery_carrier(
     );
     let binding = binding.context("verified delivery binding")?;
     let effects = StagedEffects::default();
-    let prepared = store
-        .runtime
-        .block_on(binding.prepare(&store.port, &effects, Some(5), false));
+    let prepared = store.runtime.block_on(binding.prepare(
+        &store.port,
+        &effects,
+        Some(AgyTurnBudget::Continue),
+        false,
+    ));
     assert_eq!(
         shape(&prepared),
         Ok(Some((expected.to_owned(), 1, Some(1))))
@@ -407,7 +412,7 @@ fn verified_receipt_delivery_carrier(
     let rows = store.receipts()?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].session_id, SESSION);
-    assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 5, 1)]);
+    assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 0, 1)]);
     Ok(rows[0].current_envelope_id.clone())
 }
 
@@ -516,7 +521,7 @@ fn an_unbound_delivery_with_verified_session_authority_prepares_a_receipt() -> R
         scope: EpochScope::Local,
         session_id: SESSION,
         envelope_id: "n-1767225600000-authorized-unbound",
-        execution_num: Some(12),
+        agy_turn_budget: Some(AgyTurnBudget::Continue),
         staged_effects: &staged,
         skip_empty_receipt: false,
     };
@@ -535,7 +540,7 @@ fn an_unbound_delivery_with_verified_session_authority_prepares_a_receipt() -> R
         rows[0].staged_payload,
         json!({"session_variables": {"mode": "plan"}})
     );
-    assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 12, 1)]);
+    assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 0, 1)]);
     Ok(())
 }
 
@@ -559,7 +564,7 @@ fn unbound_receipt_refusals_leave_existing_receipt_and_budget_intact() -> Result
         scope: EpochScope::Local,
         session_id: SESSION,
         envelope_id: "n-1767225600000-refused-unbound",
-        execution_num: Some(3),
+        agy_turn_budget: Some(AgyTurnBudget::Continue),
         staged_effects: &staged,
         skip_empty_receipt: false,
     };
@@ -655,7 +660,7 @@ fn a_verified_unbound_delivery_can_carry_its_sessions_released_receipt() -> Resu
         scope: EpochScope::Local,
         session_id: SESSION,
         envelope_id: "n-1767225600000-verified-carrier",
-        execution_num: Some(3),
+        agy_turn_budget: Some(AgyTurnBudget::Continue),
         staged_effects: &staged,
         skip_empty_receipt: true,
     };
@@ -664,17 +669,28 @@ fn a_verified_unbound_delivery_can_carry_its_sessions_released_receipt() -> Resu
         .block_on(store.port.prepare_unbound(request, Some(&identity)));
     assert_eq!(
         shape(&prepared),
-        Ok(Some(("n-1767225600000-earlier".to_owned(), 2, Some(1)))),
-        "the verified carrier retains the original receipt and reads its budget"
+        Ok(Some(("n-1767225600000-earlier".to_owned(), 2, Some(2)))),
+        "the verified carrier retains the original receipt and spends one new slot"
     );
     assert_eq!(
         receipt_id(&prepared)?,
         "e545ba0c-13c9-482a-9bd0-f2939dd7ef4e"
     );
     let rows = store.receipts()?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].current_envelope_id, request.envelope_id);
-    assert_eq!(store.budgets()?, vec![(SESSION.to_owned(), 3, 1)]);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|row| row.current_envelope_id == request.envelope_id)
+    );
+    assert!(rows.iter().any(|row| {
+        row.original_envelope_id == request.envelope_id
+            && row.current_envelope_id.is_empty()
+            && row.state == "acknowledged"
+    }));
+    assert_eq!(
+        store.budgets()?,
+        vec![(SESSION.to_owned(), 0, 1), (SESSION.to_owned(), 3, 1)]
+    );
     Ok(())
 }
 
@@ -701,7 +717,7 @@ fn an_unbound_receipt_rechecks_session_ownership_after_verification() -> Result<
             scope: EpochScope::Local,
             session_id: SESSION,
             envelope_id: "n-1767225600000-stale-authority",
-            execution_num: Some(3),
+            agy_turn_budget: Some(AgyTurnBudget::Continue),
             staged_effects: &staged,
             skip_empty_receipt: false,
         },
@@ -721,7 +737,13 @@ fn a_first_delivery_prepares_generation_one_and_counts_its_budget() -> Result<()
     let envelope = "n-1767225600000-receipt-first";
     let staged = effects(json!({"session_variables": {"mode": "plan"}}))?;
 
-    let prepared = store.prepare(envelope, SESSION, Some(3), &staged, false);
+    let prepared = store.prepare(
+        envelope,
+        SESSION,
+        Some(AgyTurnBudget::Continue),
+        &staged,
+        false,
+    );
     assert_eq!(
         shape(&prepared),
         Ok(Some((envelope.to_owned(), 1, Some(1)))),
@@ -744,7 +766,7 @@ fn a_first_delivery_prepares_generation_one_and_counts_its_budget() -> Result<()
                 transition_at: now,
                 created_at: now,
             }],
-            vec![(SESSION.to_owned(), 3, 1)],
+            vec![(SESSION.to_owned(), 0, 1)],
         ),
         "one prepared row at the store's clock and one budget slot"
     );
@@ -752,23 +774,22 @@ fn a_first_delivery_prepares_generation_one_and_counts_its_budget() -> Result<()
 }
 
 /// hook_receipts.py:95-117 and :352-364: the same envelope again keeps its receipt, reads the
-/// budget without counting, replaces the staged payload while prepared, and reports no count
-/// without an execution number.
+/// budget unchanged, replaces the staged payload while prepared, and confirms no new slot.
 #[test]
-fn a_redelivered_envelope_keeps_its_receipt_and_reads_its_budget() -> Result<()> {
+fn a_redelivered_envelope_keeps_its_receipt_without_a_new_budget_slot() -> Result<()> {
     let store = fixture("")?;
     let envelope = "n-1767225600000-receipt-again";
     let first = store.prepare(
         envelope,
         SESSION,
-        Some(3),
+        Some(AgyTurnBudget::Continue),
         &effects(json!({"session_variables": {"mode": "plan"}}))?,
         false,
     );
     let again = store.prepare(
         envelope,
         SESSION,
-        Some(3),
+        Some(AgyTurnBudget::Continue),
         &effects(json!({"session_variables": {"mode": "act"}}))?,
         false,
     );
@@ -783,10 +804,10 @@ fn a_redelivered_envelope_keeps_its_receipt_and_reads_its_budget() -> Result<()>
         [shape(&first), shape(&again), shape(&uncounted)],
         [
             Ok(Some((envelope.to_owned(), 1, Some(1)))),
-            Ok(Some((envelope.to_owned(), 1, Some(1)))),
+            Ok(Some((envelope.to_owned(), 1, None))),
             Ok(Some((envelope.to_owned(), 1, None))),
         ],
-        "a redelivery reads the count once counted and reports none without an execution"
+        "only the first delivery confirms a budget slot"
     );
 
     let id = receipt_id(&first)?;
@@ -810,7 +831,7 @@ fn a_redelivered_envelope_keeps_its_receipt_and_reads_its_budget() -> Result<()>
                 transition_at: now,
                 created_at: now,
             }],
-            vec![(SESSION.to_owned(), 3, 1)],
+            vec![(SESSION.to_owned(), 0, 1)],
         ),
         "one receipt whose payload is the last delivery's, and one budget slot"
     );
@@ -868,16 +889,17 @@ fn a_live_receipt_generation_tracks_the_rendered_step_notices() -> Result<()> {
 fn the_force_continue_budget_counts_deliveries_per_session() -> Result<()> {
     let store = fixture("")?;
     let empty = StagedEffects::default();
+    let charge = Some(AgyTurnBudget::Continue);
     let counts = [
-        ("n-1767225600000-budget-a", SESSION, Some(3)),
-        ("n-1767225600000-budget-b", SESSION, Some(3)),
-        ("n-1767225600000-budget-c", SESSION, Some(4)),
-        ("n-1767225600000-budget-c", SESSION, Some(4)),
-        ("n-1767225600000-budget-d", OTHER_SESSION, Some(3)),
+        ("n-1767225600000-budget-a", SESSION, charge),
+        ("n-1767225600000-budget-b", SESSION, charge),
+        ("n-1767225600000-budget-c", SESSION, charge),
+        ("n-1767225600000-budget-c", SESSION, charge),
+        ("n-1767225600000-budget-d", OTHER_SESSION, charge),
         ("n-1767225600000-budget-e", SESSION, None),
     ]
-    .map(|(envelope, session, execution)| {
-        shape(&store.prepare(envelope, session, execution, &empty, false))
+    .map(|(envelope, session, budget)| {
+        shape(&store.prepare(envelope, session, budget, &empty, false))
             .map(|receipt| receipt.and_then(|(_, _, count)| count))
     });
     assert_eq!(
@@ -886,18 +908,28 @@ fn the_force_continue_budget_counts_deliveries_per_session() -> Result<()> {
             Ok(Some(1)),
             Ok(Some(2)),
             Ok(Some(3)),
-            Ok(Some(3)),
+            Ok(None),
             Ok(Some(1)),
             Ok(None)
         ],
         "only a new continuation delivery charges its session budget"
     );
+    assert_eq!(
+        store.budgets()?,
+        vec![(SESSION.to_owned(), 0, 3), (OTHER_SESSION.to_owned(), 0, 1)],
+        "the duplicate delivery leaves three accepted charges"
+    );
 
     for slot in 4_u32..=11 {
         let envelope = format!("n-1767225600000-budget-slot-{slot}");
-        let count =
-            shape(&store.prepare(&envelope, SESSION, Some(i64::from(slot)), &empty, false))?
-                .and_then(|(_, _, count)| count);
+        let count = shape(&store.prepare(
+            &envelope,
+            SESSION,
+            Some(AgyTurnBudget::Continue),
+            &empty,
+            false,
+        ))?
+        .and_then(|(_, _, count)| count);
         assert_eq!(count, Some(slot), "slot {slot}");
     }
     let budgets = store.budgets()?;
@@ -962,7 +994,7 @@ fn a_lost_receipt_carries_forward_onto_the_next_spool_envelope() -> Result<()> {
     let carried = store.prepare(
         next_a1,
         SESSION,
-        Some(3),
+        Some(AgyTurnBudget::Continue),
         &effects(json!({
             "session_variables": {"c": "3"},
             "append_set_variables": {"tags": ["t1", "t2"]},
@@ -1000,7 +1032,7 @@ fn a_lost_receipt_carries_forward_onto_the_next_spool_envelope() -> Result<()> {
     assert_eq!(
         [&carried, &stale, &at_grace, &live_original, &live_envelope].map(shape),
         [
-            Ok(Some(("n-1767225600000-lost-new".to_owned(), 3, Some(2)))),
+            Ok(Some(("n-1767225600000-lost-new".to_owned(), 3, Some(3)))),
             Ok(Some(("n-1767225600000-stale".to_owned(), 2, None))),
             Ok(Some((next_b2.to_owned(), 1, None))),
             Ok(Some((next_b3.to_owned(), 1, None))),
@@ -1031,10 +1063,16 @@ fn a_lost_receipt_carries_forward_onto_the_next_spool_envelope() -> Result<()> {
     };
     let old = before_now(600)?;
     let newest = before_now(300)?;
+    let rows = store.receipts()?;
+    let marker = rows
+        .iter()
+        .find(|row| row.current_envelope_id.is_empty())
+        .context("carried charge marker")?;
+    let marker_id = marker.receipt_id.clone();
     assert_eq!(
         (
             [receipt_id(&carried)?, receipt_id(&stale)?],
-            store.receipts()?,
+            rows,
             store.budgets()?,
         ),
         (
@@ -1067,6 +1105,17 @@ fn a_lost_receipt_carries_forward_onto_the_next_spool_envelope() -> Result<()> {
                     }),
                     now,
                     newest,
+                ),
+                row(
+                    marker_id,
+                    next_a1,
+                    "",
+                    SESSION,
+                    1,
+                    "acknowledged",
+                    json!({}),
+                    now,
+                    now
                 ),
                 row(
                     "00000000-0000-4000-8000-000000000021".to_owned(),
@@ -1146,7 +1195,7 @@ fn a_lost_receipt_carries_forward_onto_the_next_spool_envelope() -> Result<()> {
                     now,
                 ),
             ],
-            vec![(SESSION.to_owned(), 3, 2)],
+            vec![(SESSION.to_owned(), 0, 1), (SESSION.to_owned(), 3, 2)],
         ),
         "carried rows move to the new envelope at the clock; the rest stay as seeded"
     );
@@ -1170,7 +1219,7 @@ fn an_acknowledged_envelope_returns_its_receipt_unchanged() -> Result<()> {
     let acknowledged = store.prepare(
         "n-1767225600000-acked",
         SESSION,
-        Some(3),
+        Some(AgyTurnBudget::Continue),
         &effects(json!({"session_variables": {"kept": "no"}}))?,
         false,
     );
@@ -1180,9 +1229,9 @@ fn an_acknowledged_envelope_returns_its_receipt_unchanged() -> Result<()> {
             receipt_id: "00000000-0000-4000-8000-000000000061".to_owned(),
             original_envelope_id: "n-1767225600000-acked-original".to_owned(),
             delivery_generation: 2,
-            force_continue_count: Some(4),
+            force_continue_count: None,
         })),
-        "the acknowledged receipt and its stored count"
+        "the acknowledged receipt confirms no new budget slot"
     );
 
     assert_eq!(
@@ -1228,7 +1277,7 @@ fn an_empty_decision_skips_its_receipt() -> Result<()> {
     let counted = store.prepare(
         "n-1767225600000-skip-counted",
         "00000000-0000-4000-8000-0000000000c2",
-        Some(3),
+        Some(AgyTurnBudget::Continue),
         &empty,
         true,
     );
@@ -1274,7 +1323,7 @@ fn an_empty_decision_skips_its_receipt() -> Result<()> {
                 "00000000-0000-4000-8000-0000000000c3".to_owned(),
                 "00000000-0000-4000-8000-0000000000c4".to_owned(),
             ],
-            vec![("00000000-0000-4000-8000-0000000000c2".to_owned(), 3, 1)],
+            vec![("00000000-0000-4000-8000-0000000000c2".to_owned(), 0, 1)],
         ),
         "the skipped decision wrote no receipt and no budget"
     );
@@ -1289,7 +1338,7 @@ fn a_session_that_is_not_a_uuid_prepares_nothing() -> Result<()> {
     let outcome = store.prepare(
         "n-1767225600000-labelled",
         "claude-session-label",
-        Some(3),
+        Some(AgyTurnBudget::Continue),
         &effects(json!({"session_variables": {"mode": "plan"}}))?,
         false,
     );

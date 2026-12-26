@@ -537,6 +537,7 @@ fn an_exhausted_agy_continuation_leaves_mail_for_the_next_ordinary_invocation() 
     assert_eq!(tagged.status(), 200);
 
     let mut hook = pre_tool_use(&daemon, &credentials.external_id);
+    hook["enqueued_at"] = json!(chrono::Utc::now().to_rfc3339());
     hook["source"] = json!("agy");
     hook["hook_type"] = json!("PostInvocation");
     hook["input_data"] = json!({
@@ -551,26 +552,79 @@ fn an_exhausted_agy_continuation_leaves_mail_for_the_next_ordinary_invocation() 
         assert_eq!(status, 200, "{} {response}", hook["hook_type"]);
         response
     };
+    let assert_acknowledged = |id: &str| {
+        assert_eq!(
+            seed_command(&daemon, &["receipt-state", &credentials.session_id, id])["state"],
+            "acknowledged",
+            "the next native invocation settled receipt {id}"
+        );
+    };
+    let seed = seed_command(&daemon, &["message", &credentials.session_id]);
+    let message = seed["message_id"].as_str().expect("message id");
+    let mut prior_id = None::<String>;
     for invocation in 0..10 {
         hook["input_data"]["invocationNum"] = json!(invocation);
         let id = envelope_id(now_ms());
         enqueue(&home, &id, &hook);
-        let response = deliver(&id, &hook);
+        let response = if invocation == 0 {
+            let refused = agent()
+                .post(&format!("{}{HOOKS_ENDPOINT}", daemon.front_door()))
+                .set(ENVELOPE_HEADER, &id)
+                .set("Content-Type", "application/json")
+                .set("Authorization", "Bearer expired-fixture-session-token")
+                .send_string(&hook.to_string())
+                .expect_err("the expired session token must be refused");
+            assert_eq!(refused.into_response().expect("401 response").status(), 401);
+            let (status, response) =
+                post_hook(&daemon, &id, &hook).expect("unbound retry answered");
+            assert_eq!(status, 200, "{response}");
+            response
+        } else {
+            deliver(&id, &hook)
+        };
+        // A live invocation sweeps the preceding ack before preparing its own receipt.
+        if let Some(prior) = prior_id.as_deref() {
+            assert_acknowledged(prior);
+            assert!(delivered_at(&daemon, message).is_null());
+        }
         assert_eq!(
             response["terminationBehavior"], "force_continue",
             "{response}"
         );
         let receipt = &response[RECEIPT_FIELD];
         assert_eq!(receipt["original_envelope_id"], id);
-        acknowledge(&home, &id, receipt);
-        assert!(wait_until(WAIT, || {
-            seed_command(&daemon, &["receipt-state", &credentials.session_id, &id])["state"]
-                == "acknowledged"
-        }));
+        if invocation == 0 {
+            let first = seed_command(&daemon, &["receipt-budgets", &id]);
+            // The same envelope and enqueue timestamp are retried after losing the reply.
+            let duplicate = deliver(&id, &hook);
+            let repeated = seed_command(&daemon, &["receipt-budgets", &id]);
+            assert_eq!(
+                first["rows"],
+                json!([{
+                    "session_id": credentials.session_id,
+                    "original_envelope_id": id,
+                    "current_envelope_id": id,
+                    "state": "prepared",
+                    "delivery_generation": 1,
+                    "execution_num": 0,
+                    "count": 1,
+                }]),
+                "fallback and bound retry receipt states: {first} / {repeated}"
+            );
+            assert_eq!(first, repeated, "the bound retry spends no additional slot");
+            assert_eq!(&duplicate[RECEIPT_FIELD], receipt);
+            assert_ne!(
+                duplicate["terminationBehavior"], "force_continue",
+                "{duplicate}"
+            );
+            assert!(!duplicate.to_string().contains(CONTENT), "{duplicate}");
+            acknowledge(&home, &id, &duplicate[RECEIPT_FIELD]);
+        } else {
+            acknowledge(&home, &id, receipt);
+        }
+        prior_id = Some(id);
     }
 
-    let seed = seed_command(&daemon, &["message", &credentials.session_id]);
-    let message = seed["message_id"].as_str().expect("message id");
     let previous = envelope_id(now_ms());
     seed_command(
         &daemon,
@@ -580,6 +634,7 @@ fn an_exhausted_agy_continuation_leaves_mail_for_the_next_ordinary_invocation() 
     let exhausted_id = envelope_id(now_ms());
     enqueue(&home, &exhausted_id, &hook);
     let exhausted = deliver(&exhausted_id, &hook);
+    assert_acknowledged(prior_id.as_deref().expect("tenth receipt"));
     let carried = &exhausted[RECEIPT_FIELD];
     assert_eq!(carried["original_envelope_id"], previous);
     assert_eq!(carried["delivery_generation"], 2);
@@ -590,24 +645,22 @@ fn an_exhausted_agy_continuation_leaves_mail_for_the_next_ordinary_invocation() 
     assert!(!exhausted.to_string().contains(CONTENT), "{exhausted}");
     assert!(delivered_at(&daemon, message).is_null());
     acknowledge(&home, &exhausted_id, carried);
-    assert!(wait_until(WAIT, || {
-        seed_command(
-            &daemon,
-            &["receipt-state", &credentials.session_id, &exhausted_id],
-        )["state"]
-            == "acknowledged"
-    }));
-    assert!(delivered_at(&daemon, message).is_null());
 
     hook["hook_type"] = json!("PreInvocation");
     hook["input_data"]["invocationNum"] = json!(11);
     let ordinary_id = envelope_id(now_ms());
     enqueue(&home, &ordinary_id, &hook);
     let ordinary = deliver(&ordinary_id, &hook);
+    assert_acknowledged(&exhausted_id);
     assert!(ordinary.to_string().contains(CONTENT), "{ordinary}");
     assert!(delivered_at(&daemon, message).is_null());
     acknowledge(&home, &ordinary_id, &ordinary[RECEIPT_FIELD]);
     assert!(wait_until(WAIT, || !delivered_at(&daemon, message).is_null()));
+    let marked = delivered_at(&daemon, message);
+    hook["input_data"]["invocationNum"] = json!(12);
+    let later = deliver(&envelope_id(now_ms()), &hook);
+    assert!(!later.to_string().contains(CONTENT), "{later}");
+    assert_eq!(delivered_at(&daemon, message), marked);
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }
