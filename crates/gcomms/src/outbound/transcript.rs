@@ -1,8 +1,7 @@
 //! The native transcript delivery reservation boundary.
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use serde_json::{Value, json};
-use tokio_postgres::Transaction;
 use uuid::Uuid;
 
 use crate::model::CommsMessage;
