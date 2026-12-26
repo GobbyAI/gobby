@@ -97,6 +97,11 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "hooks",
         cut: hook_inbox_cut,
     },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::WakeReplayOpen)],
+        family: crate::wake_host::replay::FAMILY,
+        cut: crate::wake_host::replay::owner_cut,
+    },
     // The Native AI family's activation runs its own endpoint health owner.
     OwnerRow {
         keys: &[OwnerKey::Start(StartEntry::GenerationEndpointHealth)],

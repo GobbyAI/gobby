@@ -11,7 +11,7 @@ use gobby_agents::host::{
     WakeTerminal, WakeWrite,
 };
 use gobby_agents::messaging::wake::WAKE_PROMPT;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::leases::Registry;
@@ -392,11 +392,21 @@ impl WakeGuard<'_, '_> {
             }
             VerifiedWrite::Drain => false,
         };
-        if proven {
-            Ok(())
-        } else {
-            Err("composer_unconfirmed")
+        if !proven {
+            return Err("composer_unconfirmed");
         }
+        // Replay scopes its original lease through the dispatcher. Verify it again after
+        // the composer and foreground probes, at the verified submit's per-write boundary.
+        if FenceCapture::current_for(&self.host.pool)
+            .is_some_and(|fence| fence.is_armed_for(&self.host.pool))
+        {
+            self.host
+                .pool
+                .fenced_transaction(None, async |_| Ok::<_, TransactionError>(()))
+                .await
+                .map_err(|_| "wake_lease_lost")?;
+        }
+        Ok(())
     }
 }
 

@@ -1,17 +1,22 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use gobby_agents::messaging::wake::LiveWake;
+use gobby_core::domain_error::DomainError;
 use gobby_core::family::FamilyContext;
-use gobby_core::recovery_step::{RecoverySlot, StepTiming};
+use gobby_core::postgres_pool::FenceCapture;
+use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot, StepTiming};
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
-use gobby_sessions::events::StatusTransition;
-use gobby_sessions::{mutate::update_status_in, status_sink_from};
+use gobby_sessions::events::{StatusEffects, StatusTransition};
+use gobby_sessions::{StatusWorker, mutate::update_status_in, status_sink_from};
 use serde_json::Value;
 use tokio::sync::Notify;
+use uuid::Uuid;
 
-use super::*;
+use super::{Dispatch, WakeReplay};
 use crate::lifecycle::recovery::RECOVERY_ORDER;
 use crate::wake_host::record::record_wake;
 use crate::wake_host::tests::{Hub, LOCAL, NODE, PROJECT, id};
@@ -42,7 +47,8 @@ pub(in crate::wake_host) async fn message(
     hub: &Hub,
     recipient: Uuid,
     at: DateTime<Utc>,
-) -> Result<()> {
+) -> Result<Uuid> {
+    let id = Uuid::new_v4();
     hub.pool
         .get()
         .await?
@@ -50,10 +56,10 @@ pub(in crate::wake_host) async fn message(
             "INSERT INTO inter_session_messages (id, from_session, to_session, content,
                  sent_at, metadata_json)
              VALUES ($1, $2, $2, 'fixture', $3, '{\"wake_requested\":true}')",
-            &[&Uuid::new_v4(), &recipient, &at],
+            &[&id, &recipient, &at],
         )
         .await?;
-    Ok(())
+    Ok(id)
 }
 
 async fn set_status(hub: &Hub, session: Uuid, status: &str, at: DateTime<Utc>) -> Result<()> {
@@ -198,6 +204,36 @@ async fn startup_and_committed_notification_share_one_turn_end() -> Result<()> {
     replay.transition(effects(session, "idle", at)).await?;
 
     assert_eq!(*sends.lock().unwrap(), [session]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_update_does_not_make_a_new_turn_end() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let session = id(21);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    replay.open(fence).await?;
+    let at = Utc::now();
+    set_status(&hub, session, "idle", at).await?;
+    message(&hub, session, at - TimeDelta::seconds(1)).await?;
+    let transition = effects(session, "idle", at);
+    replay.transition(transition.clone()).await?;
+
+    hub.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET terminal_context = '{}'::jsonb, updated_at = $2 WHERE id = $1",
+            &[&session, &(at + TimeDelta::seconds(1))],
+        )
+        .await?;
+    assert_eq!(replay.transition(transition).await?, None);
+    assert_eq!(*sends.lock().unwrap(), [session]);
+
+    let (restarted, sends) = recorder(&hub);
+    restarted.open(hub.pool.capture_fence()).await?;
+    assert!(sends.lock().unwrap().is_empty());
     Ok(())
 }
 

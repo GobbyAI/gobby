@@ -395,6 +395,11 @@ impl RecoveryDriver {
             carry: None,
         };
         let wake_host = self.ctx.extension::<NativeAttentionHost>();
+        if let Some(replay) = self.ctx.extension::<crate::wake_host::replay::WakeReplay>()
+            && let Err(error) = replay.pause().await
+        {
+            tracing::warn!(target: "gobby.lifecycle", %error, "wake replay did not settle before recovery");
+        }
         if let Some(host) = &wake_host {
             host.restart_policy().begin_round(order.n).await;
         }

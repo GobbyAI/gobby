@@ -708,6 +708,83 @@ fn wake_typed() -> Vec<(Kind, String)> {
     ]
 }
 
+#[tokio::test]
+async fn a_new_notice_takes_a_wake_after_a_deferral_or_read() -> Result<()> {
+    use gobby_agents::messaging::mailbox::{Message, WakeDispatcher};
+
+    use crate::wake_host::replay::{Dispatch, WakeReplay, tests};
+
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    rig.publish()?;
+    let (session, terminal) = rig.seat(418).await?;
+    rig.pane
+        .ledger
+        .lock()
+        .await
+        .block(&terminal.to_string(), BlockReason::Gap);
+    let fence = tests::bind_fence(&rig.hub).await?;
+    tests::message(&rig.hub, session, Utc::now()).await?;
+    let published = rig.published.as_ref().context("a published rig")?;
+    let request = |session| WakeRequest {
+        session,
+        prompt: WAKE_PROMPT,
+        require_unread: true,
+        bypass_debounce: false,
+        expected_terminal: None,
+    };
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let host = Arc::clone(&published.host);
+        let dispatcher = Arc::clone(&published.dispatcher);
+        move |recipient| -> gobby_core::route_family::BoxFut<'static, _> {
+            let host = Arc::clone(&host);
+            let dispatcher = Arc::clone(&dispatcher);
+            Box::pin(async move {
+                dispatcher
+                    .dispatch(host.as_ref(), &NativeWebChatWake, request(recipient))
+                    .await
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&rig.hub.pool), LOCAL, dispatch);
+    replay.open(fence).await?;
+    assert!(rig.pane.writes().is_empty());
+    assert!(rig.sent_at(session).await?.is_none());
+
+    rig.pane.ledger.lock().await.release(&terminal.to_string());
+    for _ in 0..2 {
+        let sent_at = Utc::now();
+        let notice = Message {
+            id: tests::message(&rig.hub, session, sent_at).await?,
+            from_session: session,
+            to_session: session,
+            content: "fixture".into(),
+            priority: "normal".into(),
+            message_type: "message".into(),
+            metadata: Some(json!({"wake_requested": true})),
+            sent_at,
+            delivered_at: None,
+        };
+        let outcomes = replay.dispatch(std::slice::from_ref(&notice)).await?;
+        assert_eq!(outcomes[0].message_id, notice.id);
+        assert!(outcomes[0].delivered, "{:?}", outcomes[0]);
+        let repeated = replay.dispatch(std::slice::from_ref(&notice)).await?;
+        assert!(!repeated[0].delivered);
+        rig.hub
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE inter_session_messages SET delivered_at = clock_timestamp()
+                 WHERE to_session = $1",
+                &[&session],
+            )
+            .await?;
+    }
+    assert!(rig.sent_at(session).await?.is_some());
+    assert_eq!(rig.pane.writes(), [wake_typed(), wake_typed()].concat());
+    Ok(())
+}
+
 fn held_wake() -> ComposerRead {
     ComposerRead::Held {
         text: Some(WAKE_PROMPT.to_owned()),
