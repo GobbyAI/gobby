@@ -574,7 +574,6 @@ async fn oauth_reload_uses_the_token_written_while_python_holds_the_lock() {
                     &[&high, &low],
                 ).await.expect("read pending advisory locks");
                 if row.get::<_, bool>(0) { break; }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.expect("native refresh waits on the Python-compatible lock");
         let fixture = &local.remote.fixture;
@@ -730,7 +729,15 @@ async fn oauth_refresh_does_not_follow_a_token_endpoint_redirect() {
 #[tokio::test]
 async fn oauth_lease_loss_or_replacement_while_refresh_is_in_flight_refuses_the_write() {
     for replaced in [false, true] {
-        assert_stale_refresh(replaced).await;
+        let (result, state_preserved) = refresh_across_lease_loss(replaced).await;
+        assert!(
+            matches!(result, Err(OAuthError::StaleLease)),
+            "lease loss did not reject the write (replaced={replaced})"
+        );
+        assert!(
+            state_preserved,
+            "stale refresh changed stored OAuth state (replaced={replaced})"
+        );
     }
 }
 
@@ -787,7 +794,7 @@ async fn oauth_code_dispatch_refuses_a_lease_lost_after_the_callback() {
     );
 }
 
-async fn assert_stale_refresh(replaced: bool) {
+async fn refresh_across_lease_loss(replaced: bool) -> (Result<bool, OAuthError>, bool) {
     let local = Local::new().await;
     local.require_login().await;
     let original = local
@@ -810,14 +817,7 @@ async fn assert_stale_refresh(replaced: bool) {
         local.service.refresh_due(&local.target, after_expiry()),
         revoke
     );
-    assert!(
-        matches!(result, Err(OAuthError::StaleLease)),
-        "lease replacement did not reject the write"
-    );
-    assert!(
-        local.record().await.as_ref() == Some(&original),
-        "stale refresh changed stored OAuth state"
-    );
+    (result, local.record().await.as_ref() == Some(&original))
 }
 
 #[tokio::test]
@@ -835,27 +835,25 @@ async fn oauth_keepalive_refreshes_a_due_registration_and_obeys_stop() {
         local.server_id,
         local.remote.fixture.url("/mcp"),
     )];
+    let fixture = &local.remote.fixture;
+    fixture.mode(HOLD_REFRESH);
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let verify = async {
-        timeout(WAIT_BOUND, async {
-            loop {
-                let state = local.record().await.expect("read the keepalive state");
-                if local
-                    .remote
-                    .fixture
-                    .is_rotated_access(token(&state, "access_token"))
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the first keepalive tick persisted the due refresh");
+    let stop_after_refresh_starts = async {
+        fixture.refresh_arrived.notified().await;
+        fixture.release_refresh.notify_one();
         stop.send(true).expect("stop the keepalive");
     };
-    let ((), ()) = tokio::join!(local.service.keepalive(&targets, stopping), verify);
-    assert_eq!(local.remote.fixture.refresh_calls.load(Ordering::SeqCst), 1);
+    timeout(WAIT_BOUND, async {
+        tokio::join!(
+            local.service.keepalive(&targets, stopping),
+            stop_after_refresh_starts
+        );
+    })
+    .await
+    .expect("keepalive refreshes and stops within the bound");
+    let state = local.record().await.expect("read the keepalive state");
+    assert!(fixture.is_rotated_access(token(&state, "access_token")));
+    assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 1);
 }
 
 #[derive(Clone, Default)]
