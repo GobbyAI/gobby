@@ -95,6 +95,15 @@ impl LocalEngine {
         owner_loss: OwnerLoss,
         limits: EngineLimits,
     ) -> Result<Self, LocalEngineError> {
+        Self::start_until(spec, owner_loss, limits, std::future::pending()).await
+    }
+
+    pub(crate) async fn start_until(
+        spec: ChildSpec<'_>,
+        owner_loss: OwnerLoss,
+        limits: EngineLimits,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Self, LocalEngineError> {
         if limits.queue_capacity.get() > Semaphore::MAX_PERMITS {
             return Err(LocalEngineError::Unavailable);
         }
@@ -115,10 +124,14 @@ impl LocalEngine {
             return Err(LocalEngineError::Unavailable);
         };
         let mut pipes = ChildPipes { input, output };
-        let sample_rate = match timeout_at(deadline, read_event(&mut pipes.output)).await {
-            Ok(Ok(Some(Event::Ready { sample_rate, .. }))) if sample_rate != 0 => Ok(sample_rate),
-            Ok(_) => Err(LocalEngineError::Protocol),
-            Err(_) => Err(LocalEngineError::StartupTimeout),
+        let sample_rate = tokio::select! {
+            biased;
+            _ = cancel => Err(LocalEngineError::Unavailable),
+            ready = timeout_at(deadline, read_event(&mut pipes.output)) => match ready {
+                Ok(Ok(Some(Event::Ready { sample_rate, .. }))) if sample_rate != 0 => Ok(sample_rate),
+                Ok(_) => Err(LocalEngineError::Protocol),
+                Err(_) => Err(LocalEngineError::StartupTimeout),
+            },
         };
         let sample_rate = match sample_rate {
             Ok(rate) => rate,

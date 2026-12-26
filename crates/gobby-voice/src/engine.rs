@@ -8,6 +8,12 @@ use gobby_core::route_family::BoxFut;
 
 use crate::crane::{CraneEngine, CraneSettings};
 
+mod local;
+mod runtime;
+
+pub use runtime::SpeechRuntime;
+pub(crate) use runtime::{SpeechSettings, SpeechStatus};
+
 /// Mono signed 16-bit little-endian PCM and the sample rate it plays at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeechChunk {
@@ -29,6 +35,9 @@ pub enum EngineError {
     /// The configured speech provider is unknown.
     #[error("unknown speech provider")]
     UnknownProvider,
+    /// The managed executable or its model weights are unavailable.
+    #[error("Local speech engine is not provisioned")]
+    LocalUnprovisioned,
     /// The reference audio is not a readable, nonempty, complete WAV, or the reference text is empty.
     #[error("speech engine reference is invalid")]
     InvalidReference,
@@ -51,11 +60,13 @@ pub trait SpeechEngine: Send + Sync {
 }
 
 /// Trusted process and model paths supplied by the host for local speech.
+#[derive(Clone)]
 pub struct LocalSpeechPaths {
     /// Managed speech executable.
     pub executable: PathBuf,
     /// Directory of model files used by the executable.
     pub model_dir: PathBuf,
+    watchdog: Option<PathBuf>,
 }
 
 impl LocalSpeechPaths {
@@ -64,7 +75,14 @@ impl LocalSpeechPaths {
         Self {
             executable,
             model_dir,
+            watchdog: None,
         }
+    }
+
+    /// Contains the child tree even if the daemon process exits unexpectedly.
+    pub fn with_watchdog(mut self, watchdog: PathBuf) -> Self {
+        self.watchdog = Some(watchdog);
+        self
     }
 
     /// Selects speech with host-provided local engine paths.
@@ -73,17 +91,43 @@ impl LocalSpeechPaths {
         provider: &str,
         crane: CraneSettings,
     ) -> Result<Box<dyn SpeechEngine>, EngineError> {
+        if provider == "local" {
+            if !self.provisioned() {
+                return Err(EngineError::LocalUnprovisioned);
+            }
+            return Ok(Box::new(local::LocalSpeech::new(
+                self.clone(),
+                crane.reference_audio,
+                crane.reference_text,
+            )));
+        }
         select_speech_engine(provider, crane)
+    }
+
+    /// Checks whether both managed local inputs are present without starting a child.
+    pub fn provisioned(&self) -> bool {
+        let Ok(executable) = self.executable.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if executable.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        executable.is_file() && self.model_dir.join("model.safetensors").is_file()
     }
 }
 
-/// Selects the configured speech engine. Only `crane` is currently registered.
+/// Selects the configured speech engine without local installation paths.
 pub fn select_speech_engine(
     provider: &str,
     crane: CraneSettings,
 ) -> Result<Box<dyn SpeechEngine>, EngineError> {
     match provider {
         "crane" => Ok(Box::new(CraneEngine::new(crane))),
+        "local" => Err(EngineError::LocalUnprovisioned),
         _ => Err(EngineError::UnknownProvider),
     }
 }

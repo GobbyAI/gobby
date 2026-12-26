@@ -13,6 +13,7 @@ use reqwest::Url;
 use serde_json::{Map, Value, json};
 
 use crate::VoiceStatusSnapshot;
+use crate::engine::{SpeechRuntime, SpeechSettings, SpeechStatus};
 
 mod audio;
 mod openai;
@@ -110,7 +111,41 @@ pub(crate) async fn status(
     let values = &epoch.active_values;
     let snapshot = context.extension::<VoiceStatusSnapshot>();
     let body = if values.contains_key("voice.enabled") {
-        configured_status(snapshot.as_deref(), values)
+        let mut body = configured_status(snapshot.as_deref(), values);
+        if let Some(speech) = context.extension::<SpeechRuntime>() {
+            let settings = SpeechSettings::read(
+                values,
+                body["enabled"].as_bool().unwrap_or(false),
+                body["tts_enabled"].as_bool().unwrap_or(true),
+            );
+            if let Some(status) = speech.status(&settings) {
+                match status {
+                    SpeechStatus::Ready => {
+                        body["tts_available"] = json!(true);
+                        body["tts_reason"] = json!("");
+                        if settings.provider == "local" {
+                            body["tts_capabilities"] = speech_capabilities(true);
+                        }
+                        body["tts_warmup_status"] = json!("ready");
+                        let stt_ready =
+                            body["stt_enabled"] == false || body["stt_warmup_status"] == "ready";
+                        body["voice_ready"] = json!(stt_ready);
+                    }
+                    SpeechStatus::Warming => {
+                        body["tts_reason"] = json!("TTS is warming up");
+                        body["tts_warmup_status"] = json!("loading");
+                        body["voice_loading"] = json!(true);
+                    }
+                    SpeechStatus::Refused(reason) => body["tts_reason"] = json!(reason),
+                    SpeechStatus::Failed(reason) => {
+                        body["tts_warmup_status"] = json!("error");
+                        body["tts_warmup_error"] = json!(reason);
+                        body["tts_reason"] = json!(reason);
+                    }
+                }
+            }
+        }
+        body
     } else if let Some(snapshot) = snapshot {
         json!({
             "enabled": snapshot.enabled,
@@ -167,7 +202,11 @@ fn configured_status(snapshot: Option<&VoiceStatusSnapshot>, values: &Map<String
     let stt_enabled = switch("voice.stt_enabled", snapshot.is_none_or(|s| s.stt_enabled));
     let tts_enabled = switch("voice.tts_enabled", snapshot.is_none_or(|s| s.tts_enabled));
     let stt_reason = engine_reason(enabled, stt_enabled, "STT");
-    let tts_reason = engine_reason(enabled, tts_enabled, "TTS");
+    let speech = SpeechSettings::read(values, enabled, tts_enabled);
+    let tts_reason = speech
+        .refusal(None)
+        .unwrap_or_else(|| "TTS runtime unavailable".into());
+    let crane = enabled && tts_enabled && speech.provider == "crane";
     json!({
         "enabled": enabled,
         "stt_enabled": stt_enabled,
@@ -181,18 +220,22 @@ fn configured_status(snapshot: Option<&VoiceStatusSnapshot>, values: &Map<String
         "tts_warmup_error": "",
         "voice_ready": false,
         "voice_loading": false,
-        "tts_provider": label("voice.tts_provider", "crane"),
+        "tts_provider": speech.provider,
         "tts_available": false,
         "tts_reason": tts_reason,
-        "tts_backend_kind": "embedded",
-        "tts_capabilities": {
-            "supports_reference_audio": false,
-            "supports_reference_text": false,
-            "supports_streaming": false,
-            "supports_voice_cloning": false,
-        },
+        "tts_backend_kind": if crane { "external" } else { "embedded" },
+        "tts_capabilities": speech_capabilities(crane),
         "transcription_enabled": audio::remote_available(values, audio::Task::Transcribe),
         "translation_enabled": audio::remote_available(values, audio::Task::Translate),
+    })
+}
+
+fn speech_capabilities(available: bool) -> Value {
+    json!({
+        "supports_reference_audio": available,
+        "supports_reference_text": available,
+        "supports_streaming": available,
+        "supports_voice_cloning": available,
     })
 }
 
