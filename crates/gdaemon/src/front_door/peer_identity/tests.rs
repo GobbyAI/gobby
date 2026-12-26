@@ -42,6 +42,10 @@ struct Scripted {
     scan_time: Duration,
     starts: Mutex<HashMap<u32, VecDeque<Option<ProcessStart>>>>,
     infos: HashMap<u32, ProcessInfo>,
+    /// The first answers of a pid's facts, given before the standing one in `infos`.
+    early_infos: Mutex<HashMap<u32, VecDeque<Option<ProcessInfo>>>>,
+    /// Every pid whose facts were read, in order.
+    info_reads: Mutex<Vec<u32>>,
     uids: HashMap<u32, u32>,
     own_uid: u32,
 }
@@ -106,7 +110,12 @@ impl ProcessTable for Scripted {
     }
 
     fn info(&self, pid: u32) -> Option<ProcessInfo> {
-        self.infos.get(&pid).cloned()
+        self.info_reads.lock().unwrap().push(pid);
+        let mut early = self.early_infos.lock().unwrap();
+        match early.get_mut(&pid).and_then(VecDeque::pop_front) {
+            Some(answer) => answer,
+            None => self.infos.get(&pid).cloned(),
+        }
     }
 
     fn real_uid(&self, pid: u32) -> Option<u32> {
@@ -980,5 +989,152 @@ fn a_refusal_logs_its_class_and_nothing_a_process_was_started_with() {
             assert!(!log.contains(private), "{class}: {log}");
         }
     }
-    assert_eq!(logged(&scanned(&[WHOLE, WHOLE])), "", "a proved owner");
+    let proved = scanned(&[WHOLE, WHOLE]).process(4242, None, "a-hook", &["a-hook"]);
+    assert_eq!(logged(&proved), "", "a proved owner");
+}
+
+// The owner stands, but a read on the way to its CLI failed: that is not a missing parent.
+
+const HOOK: u32 = 4242;
+const CLI: u32 = 4000;
+
+/// A proved hook process under the CLI `name`, which started at 900.
+fn seat(name: &str) -> Scripted {
+    scanned(&[WHOLE, WHOLE])
+        .start(CLI, &[Some(900)])
+        .process(HOOK, Some(CLI), "hook-client", &["hook-client"])
+        .process(CLI, Some(3000), name, &[name, "resume"])
+        .process(3000, Some(1), "a-shell", &["a-shell"])
+}
+
+impl Scripted {
+    fn first(self, pid: u32, answers: &[Option<ProcessInfo>]) -> Self {
+        let answers = answers.iter().cloned().collect();
+        self.early_infos.lock().unwrap().insert(pid, answers);
+        self
+    }
+
+    fn reads_of(&self, pid: u32) -> usize {
+        let reads = self.info_reads.lock().unwrap();
+        reads.iter().filter(|read| **read == pid).count()
+    }
+}
+
+fn claimant_of(table: &Scripted) -> Option<PeerClaimant> {
+    let peer = resolve(table, tuple()).expect("the socket owner stands");
+    peer.claimant().cloned()
+}
+
+fn cli(parent_pid: u32, cli_pid: u32) -> Option<PeerClaimant> {
+    Some(PeerClaimant::Cli {
+        parent_pid,
+        cli_pid,
+        start: ProcessStart::from_unix_micros(900),
+    })
+}
+
+#[test]
+fn a_claimant_that_could_not_be_read_is_read_again() {
+    let unread_arguments = ProcessInfo {
+        parent: Some(3000),
+        name: "codex".to_owned(),
+        argv: None,
+    };
+    let droid = || {
+        seat("droid")
+            .process(3000, Some(1), "droid", &["droid"])
+            .start(3000, &[Some(900)])
+    };
+    for (label, table, claimant) in [
+        (
+            "the hook",
+            seat("a-cli").first(HOOK, &[None]),
+            cli(CLI, CLI),
+        ),
+        (
+            "its parent",
+            seat("a-cli").first(CLI, &[None]),
+            cli(CLI, CLI),
+        ),
+        (
+            "its parent, twice",
+            seat("a-cli").first(CLI, &[None, None]),
+            cli(CLI, CLI),
+        ),
+        (
+            "the arguments of a codex",
+            seat("codex").first(CLI, &[Some(unread_arguments)]),
+            cli(CLI, CLI),
+        ),
+        (
+            "the parent's start",
+            seat("a-cli").start(CLI, &[None, Some(900)]),
+            cli(CLI, CLI),
+        ),
+        (
+            "the process above a droid",
+            droid().first(3000, &[None]),
+            cli(CLI, 3000),
+        ),
+    ] {
+        assert_eq!(claimant_of(&table), claimant, "{label}");
+        // Only the claimant is read again, not the sockets.
+        assert_eq!(table.scans.load(Ordering::SeqCst), 2, "{label}");
+    }
+}
+
+#[test]
+fn a_claimant_that_stays_unread_proves_no_cli_and_logs_its_class() {
+    let unread = || {
+        let mut table = seat("a-cli");
+        table.infos.remove(&CLI);
+        table
+    };
+    let table = unread();
+    assert_eq!(claimant_of(&table), None);
+    assert_eq!(table.reads_of(CLI), 3, "one read and two repeats");
+
+    let log = logged(&unread());
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("class=\"claimant_unread\""), "{log}");
+    for private in ["hook-client", "a-cli", "resume"] {
+        assert!(!log.contains(private), "{log}");
+    }
+}
+
+#[test]
+fn the_scans_and_the_claimant_share_the_repeats() {
+    let mut table = scanned(&[CUT, CUT, WHOLE, WHOLE])
+        .start(CLI, &[Some(900)])
+        .process(HOOK, Some(CLI), "hook-client", &["hook-client"]);
+    table = table
+        .process(CLI, Some(1), "a-cli", &["a-cli"])
+        .first(CLI, &[None]);
+    assert_eq!(claimant_of(&table), None);
+    assert_eq!(table.reads_of(CLI), 1);
+}
+
+#[test]
+fn a_parent_that_is_absent_proves_no_cli_at_once() {
+    let orphan = |parent| {
+        let hook = scanned(&[WHOLE, WHOLE]);
+        hook.process(HOOK, parent, "hook-client", &["hook-client"])
+    };
+    // macOS never lets this user read process 1, which adopts a hook whose parent exited.
+    for (label, parent) in [("no parent", None), ("adopted by process 1", Some(1))] {
+        assert_eq!(claimant_of(&orphan(parent)), None, "{label}");
+        let table = orphan(parent);
+        assert_eq!(logged(&table), "", "{label}");
+        assert_eq!(table.reads_of(HOOK), 1, "{label}");
+    }
+
+    // A parent that exits while it is read is absent on the next read.
+    let before = ProcessInfo {
+        parent: Some(CLI),
+        name: "hook-client".to_owned(),
+        argv: None,
+    };
+    let table = orphan(Some(1)).first(HOOK, &[Some(before)]);
+    assert_eq!(logged(&table), "", "an exited parent");
+    assert_eq!(table.reads_of(HOOK), 2, "an exited parent");
 }
