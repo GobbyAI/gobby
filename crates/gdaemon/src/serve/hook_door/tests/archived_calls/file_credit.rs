@@ -172,7 +172,7 @@ fn a_retried_credit_leaves_a_file_another_session_took() -> Result<()> {
 
 /// RED: nothing reads the completion time. The file changed while the call ran, so only the time
 /// decides. Without a usable one, or ten minutes after it, the hook is settled, the file stays
-/// uncredited and one line says so. The call started days ago, which counts for nothing.
+/// uncredited and one line names the call, its checkout and its session. The call started days ago, which counts for nothing.
 #[test]
 fn a_credit_is_retried_only_with_a_current_completion_time() -> Result<()> {
     let cases: [(&str, fn() -> Value); 5] = [
@@ -198,10 +198,13 @@ fn a_credit_is_retried_only_with_a_current_completion_time() -> Result<()> {
             let settled = seat.pass_runs(FILE).await?;
             let credit = credited(&seat.variables(SESSION).await?);
             let lines = logged(&logs, UNCREDITED)?;
-            assert!(
-                !lines.iter().any(|line| line.contains("synthetic")),
-                "{lines:?}"
-            );
+            let session = SESSION.to_string();
+            for line in &lines {
+                for named in [CALL, &seat.root, &session] {
+                    assert!(line.contains(named), "{named} not in {line}");
+                }
+                assert!(!line.contains("synthetic"), "the command is in {line}");
+            }
             seen.push((case, settled, credit, lines.len()));
             Ok(())
         })?;

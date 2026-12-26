@@ -389,7 +389,7 @@ fn a_shell_call_without_its_receipt_records_nothing() -> Result<()> {
 /// RED (#27453). A live shell call whose file credit fails answers like every failed after-tool
 /// hook: the door is unavailable, so the hook client keeps the hook queued. That holds with a
 /// message waiting in the rule pass too, and no receipt takes the message. The same hook then
-/// credits the file.
+/// credits the file and delivers the message once.
 #[test]
 fn a_failed_live_credit_keeps_its_hook_queued() -> Result<()> {
     let mut seen = Vec::new();
@@ -427,13 +427,18 @@ fn a_failed_live_credit_keeps_its_hook_queued() -> Result<()> {
 
         admin.batch_execute("DROP TRIGGER credit_fault ON session_variables")?;
         let answered = run(&door, &delivery)?.is_ok();
-        seen.push((queued, taken, answered, claimed.edited()?));
+        let messages = receipts
+            .seen()
+            .iter()
+            .filter(|receipt| receipt.staged_effects["pending_message_ids"] == json!(["m-1"]))
+            .count();
+        seen.push((queued, taken, answered, messages, claimed.edited()?));
     }
-    let expected = (true, 0, true, json!(["notes.txt"]));
     assert_eq!(
         seen,
-        [expected.clone(), expected],
-        "kept queued, receipts of the failed try, answered later, credited files"
+        [0, 1].map(|messages| (true, 0, true, messages, json!(["notes.txt"]))),
+        "kept queued, receipts of the failed try, answered later, deliveries of the message, \
+         credited files"
     );
     Ok(())
 }

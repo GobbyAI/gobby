@@ -223,8 +223,9 @@ fn preview_uses_per_commit_scope_and_attributed_dirty_paths() -> Result<()> {
 
 /// RED (#27453): the gate reads no shell entry. A completed call of the attribution owner that
 /// still owes its file credit makes the attribution incomplete and is named by its call id and
-/// checkout. A credit removes the entry, and ten minutes after the completion no credit can come
-/// any more, so neither state blocks a close.
+/// checkout. A credit removes the entry, and ten minutes after the completion, or without a usable
+/// completion time, no credit can come any more, so none of these states blocks a close. A call in
+/// flight has no completion time.
 #[test]
 fn an_uncredited_shell_call_blocks_the_close_until_its_credit_or_its_time_ends() -> Result<()> {
     const ROOT: &str = "/fixture/checkout";
@@ -239,18 +240,22 @@ fn an_uncredited_shell_call_blocks_the_close_until_its_credit_or_its_time_ends()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs_f64();
         let running = json!({"exec-1": {"root": ROOT, "started_at": now}});
-        let mut owed = running.clone();
-        owed["exec-1"]["completed_at"] = json!(now);
-        let mut ended = running.clone();
-        ended["exec-1"]["completed_at"] = json!(now - 601.0);
+        let completed = |at: Value| {
+            let mut call = running.clone();
+            call["exec-1"]["completed_at"] = at;
+            call
+        };
         // The task's own step of the credit is owed on the snapshot entry.
         let adoption = json!({"exec-1": {"checkout_root": ROOT, "completed_at": now}});
         let mut seen = Vec::new();
         for (calls, snapshots) in [
-            (running, Value::Null),
-            (owed, Value::Null),
+            (completed(json!(now)), Value::Null),
             (Value::Null, adoption),
-            (ended, Value::Null),
+            (running.clone(), Value::Null),
+            (completed(json!(now - 601.0)), Value::Null),
+            (completed(json!(now + 3_600.0)), Value::Null),
+            (completed(json!("unreadable")), Value::Null),
+            (completed(Value::Null), Value::Null),
             (Value::Null, Value::Null),
         ] {
             let stored =
@@ -271,16 +276,12 @@ fn an_uncredited_shell_call_blocks_the_close_until_its_credit_or_its_time_ends()
         }
         let clear = (json!(true), Some(json!({})));
         let blocked = (json!(false), Some(json!({ROOT: ["exec-1"]})));
+        let mut expected = vec![blocked; 2];
+        expected.resize(8, clear);
         assert_eq!(
-            seen,
-            [
-                clear.clone(),
-                blocked.clone(),
-                blocked,
-                clear.clone(),
-                clear
-            ],
-            "in flight, credit owed, adoption owed, time ended, credited"
+            seen, expected,
+            "credit owed, adoption owed; in flight, time ended, in the future, unreadable, null, \
+             credited"
         );
         Ok(())
     })
