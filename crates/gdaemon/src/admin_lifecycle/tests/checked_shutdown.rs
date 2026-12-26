@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use axum::body::{Body, to_bytes};
-use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
+use axum::http::{HeaderMap, StatusCode};
 use futures_util::future::BoxFuture;
 use gobby_core::pid_file::{PidFileClaim, Role, claim_pid_file, read_checked_daemon};
 use serde_json::{Value, json};
@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use super::seat::{seat_bearer, with_credentials};
 use super::support::{Script, context, key, native_door, peer, ports, request, state};
 use super::{FAMILIES, admission, stub_target};
+use crate::admin_lifecycle::admission::Caller;
 use crate::admin_lifecycle::ports::{GuardRefusal, HandoffGuard, HandoffGuardPort};
+use crate::admin_lifecycle::{checked, handlers};
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -94,7 +96,11 @@ async fn a_valid_agent_bearer_cannot_authorize_checked_shutdown() -> anyhow::Res
         )
         .await;
 
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    // Shared admission verifies the token and refuses routes outside the seat's scope.
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["code"], "route_not_permitted");
+    assert!(body.get("daemon_identity").is_none());
     assert!(requests.try_recv().is_none());
     Ok(())
 }
@@ -205,6 +211,47 @@ async fn generation_replaced_during_preflight_refuses_shutdown() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn force_rechecks_the_admitted_generation_before_effect() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let pid_file = home.path().join("gobby.pid");
+    let claim = claim_pid_file(&pid_file, Role::Daemon)?.context("claim daemon PID file")?;
+    let identity = read_checked_daemon(&pid_file)?.context("read daemon identity")?;
+    let (stop, mut requests) = StopControl::new();
+    let admitted = stop.admitted_under();
+    let script = Arc::new(Script::default());
+    let lifecycle = ports(script.clone(), stop);
+    let state = state(
+        stub_target().await,
+        context(home.path(), RunnerMode::Rust, None),
+    );
+    let observed = checked::require_current(&state, &identity)
+        .map_err(|response| anyhow::anyhow!("admitting original claim: {}", response.status()))?;
+    drop(claim);
+    let _replacement = claim_pid_file(&pid_file, Role::Daemon)?.context("replace daemon claim")?;
+    let successor = read_checked_daemon(&pid_file)?.context("read replacement identity")?;
+    assert_ne!(successor.generation, observed.generation);
+
+    let (parts, _) = request(CHECKED_SHUTDOWN).body(Body::empty())?.into_parts();
+    let response = handlers::shutdown(
+        &state,
+        &lifecycle,
+        &parts,
+        &Caller::ApiKey(HeaderMap::new()),
+        admitted,
+        Some(&observed),
+    )
+    .await
+    .expect_err("forced shutdown must refuse a replaced claim");
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body, json!({"status": "stop_identity_mismatch"}));
+    assert_eq!(script.handoff_calls.load(Ordering::Relaxed), 0);
+    assert!(requests.try_recv().is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_missing_identity_cannot_authorize_checked_shutdown() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let (stop, mut requests) = StopControl::new();
@@ -266,6 +313,8 @@ async fn an_unverified_identity_cannot_get_a_fallback_eligible_503() -> anyhow::
         )
         .await;
     assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&to_bytes(unauthenticated.into_body(), 4096).await?)?;
+    assert!(body.get("daemon_identity").is_none());
     assert!(requests.try_recv().is_none());
 
     let response = door
