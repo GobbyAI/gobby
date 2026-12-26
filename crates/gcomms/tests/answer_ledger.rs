@@ -338,9 +338,14 @@ async fn another_machines_answer_is_never_claimed() -> Result<()> {
     Ok(())
 }
 
-/// Waits until two backends of this database wait for a lock.
+/// Waits until two backends of this database wait for a lock. The caller's open transaction
+/// would otherwise keep showing the activity of its first poll.
 async fn both_claims_wait(hub: &Hub) -> Result<()> {
     for _ in 0..500 {
+        hub.db
+            .client
+            .batch_execute("SELECT pg_stat_clear_snapshot()")
+            .await?;
         let row = hub
             .db
             .client
