@@ -351,11 +351,13 @@ fn runtime_teardown_during_reference_transaction(phase: &str) -> Result<()> {
 
 #[test]
 fn runtime_teardown_before_the_landing_ref_moves() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- runtime_teardown_during_reference_transaction asserts lock refusal while parked and one reflog receipt after recovery.
     runtime_teardown_during_reference_transaction("prepared")
 }
 
 #[test]
 fn runtime_teardown_after_the_landing_ref_moves() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- runtime_teardown_during_reference_transaction asserts the moved ref and one original-lander receipt after recovery.
     runtime_teardown_during_reference_transaction("committed")
 }
 
