@@ -291,6 +291,7 @@ impl LifecyclePort for ContextLifecycle {
             LifecyclePass {
                 decision,
                 prompt_delivery: None,
+                plan_write: None,
             }
         })
     }
@@ -435,6 +436,7 @@ impl LifecyclePort for CompletionProbe {
                 LifecyclePass {
                     decision: LifecycleDecision::NoDecision,
                     prompt_delivery: None,
+                    plan_write: None,
                 }
             }
         })
