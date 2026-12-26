@@ -560,6 +560,8 @@ mod project_purge_serve;
 mod projects_browser_admission;
 
 #[cfg(unix)]
+mod plans_registry_mcp;
+#[cfg(unix)]
 #[path = "projects_mcp.rs"]
 mod projects_mcp;
 

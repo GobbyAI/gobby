@@ -306,6 +306,22 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     ));
     expected.push((REVIEW_LEARNING.to_owned(), review_learning_tools()));
     expected.push((MEMORY_SERVER.to_owned(), memory_tools()));
+    #[cfg(unix)]
+    expected.push((
+        "gobby-plans".to_owned(),
+        [
+            "create_plan",
+            "get_plan",
+            "list_plans",
+            "archive_plan",
+            "update_plan_hash",
+            "regenerate_coverage_manifest",
+            "delete_plan",
+            "validate_plan",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
