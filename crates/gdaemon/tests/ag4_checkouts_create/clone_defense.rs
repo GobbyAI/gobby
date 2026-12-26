@@ -96,6 +96,7 @@ async fn assert_pre_git_clone_refusals(spy: &Path) -> Result<()> {
 
     let mut failures = Vec::new();
     let password_url = format!("https://user:{CLONE_PASSWORD_MARKER}@example.invalid/repo");
+    let token_url = format!("https://{CLONE_PASSWORD_MARKER}@example.invalid/repo");
     for (case, arguments) in [
         ("option-like branch", json!({"branch_name": "--version"})),
         (
@@ -109,6 +110,10 @@ async fn assert_pre_git_clone_refusals(spy: &Path) -> Result<()> {
         (
             "password-bearing remote",
             json!({"branch_name": "fixture", "remote_url": password_url}),
+        ),
+        (
+            "username-only HTTP credential",
+            json!({"branch_name": "fixture", "remote_url": token_url}),
         ),
     ] {
         let reply = create(&fixture, &arguments).await;
@@ -125,6 +130,16 @@ async fn assert_pre_git_clone_refusals(spy: &Path) -> Result<()> {
         }
     }
     let project = fixture.home.join("clones").join(PROJECT_HOME);
+    std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o775))?;
+    let reply = create(&fixture, &json!({"branch_name": "shared-parent"})).await;
+    if reply["result"]["error_code"] != "clone_path_outside_root" {
+        failures.push("writable managed parent did not receive the clone path refusal".into());
+    }
+    if invoked.exists() {
+        failures.push("a writable managed parent reached Git".into());
+        std::fs::remove_file(&invoked)?;
+    }
+    std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755))?;
     let original = fixture.root.join("original-clones");
     std::fs::rename(&project, original)?;
     std::os::unix::fs::symlink(&path, &project)?;
@@ -141,5 +156,34 @@ async fn assert_pre_git_clone_refusals(spy: &Path) -> Result<()> {
     assert!(!after.to_string().contains(CLONE_PASSWORD_MARKER));
     assert_eq!(after, before);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_clone_persists_the_origin_without_http_userinfo() -> Result<()> {
+    let fixture = Fixture::open_default().await?;
+    let config = fixture.repo.join(".git/config");
+    let original = format!("file://{}", fixture.root.join("remote.git").display());
+    let source = std::fs::read_to_string(&config)?;
+    assert!(source.contains(&original));
+    let remote = "https://example.invalid/repo";
+    let token_origin = format!("https://{CLONE_PASSWORD_MARKER}@example.invalid/repo");
+    std::fs::write(&config, source.replace(&original, &token_origin))?;
+
+    let reply = create(&fixture, &json!({"branch_name": "credential-free"})).await;
+    assert!(
+        !reply.to_string().contains(CLONE_PASSWORD_MARKER),
+        "clone reply disclosed the origin token"
+    );
+    assert_eq!(reply["result"]["clone"]["remote_url"], remote, "{reply}");
+    let rows = fixture.rows().await?;
+    assert!(!rows.to_string().contains(CLONE_PASSWORD_MARKER));
+    let created = rows["clones"]
+        .as_array()
+        .context("clone rows")?
+        .iter()
+        .find(|row| row["id"] == reply["result"]["clone"]["id"])
+        .context("the published clone row")?;
+    assert_eq!(created["remote_url"], remote);
     Ok(())
 }

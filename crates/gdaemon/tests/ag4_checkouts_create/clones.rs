@@ -208,9 +208,15 @@ async fn clone_create_refuses_invalid_depth() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clone_create_reuses_a_branch_name_only_inside_the_clone() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let fixture = Fixture::open_default().await?;
     let registry = ToolRegistry::new(families(fixture.context.clone()))?;
     let checkout = clone_path(&fixture, "selected-path");
+    std::fs::set_permissions(
+        checkout.parent().context("managed project clone root")?,
+        std::fs::Permissions::from_mode(0o755),
+    )?;
     let reply = registry
         .call(
             SERVER,
@@ -229,7 +235,10 @@ async fn clone_create_reuses_a_branch_name_only_inside_the_clone() -> Result<()>
     assert!(reply.is_ok(), "registered clone handler: {reply:?}");
     let reply = reply?;
     assert_eq!(reply["base_commit_sha"], BASE, "{reply}");
-    assert_eq!(git(&checkout, &["rev-parse", "refs/heads/caller"])?, BASE);
+    assert_eq!(
+        git(&checkout, &["rev-parse", "refs/heads/caller"])?.trim_end(),
+        BASE
+    );
     assert_eq!(fixture.branch_tip("caller")?.as_deref(), Some(CALLER_TIP));
     Ok(())
 }
@@ -266,6 +275,9 @@ async fn clone_create_failed_pin_removes_only_the_new_checkout() -> Result<()> {
         ..Setup::default()
     })
     .await?;
+    let sibling = clone_path(&fixture, "unrelated");
+    std::fs::create_dir(&sibling)?;
+    std::fs::write(sibling.join("owned"), b"untouched sibling")?;
     let before = fixture.snapshot().await?;
     let reply = create(&fixture, &json!({"branch_name": "failed-pin"})).await;
     assert!(
@@ -275,8 +287,41 @@ async fn clone_create_failed_pin_removes_only_the_new_checkout() -> Result<()> {
         "{reply}"
     );
     assert!(!clone_path(&fixture, "failed-pin").exists());
+    assert_eq!(std::fs::read(sibling.join("owned"))?, b"untouched sibling");
     assert_eq!(fixture.snapshot().await?, before);
     assert_eq!(fixture.calls().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_create_refuses_a_managed_ancestor_rebound_through_a_link() -> Result<()> {
+    let fixture = Fixture::open_default().await?;
+    let before = fixture.rows().await?;
+    let pause = fixture.pause_at_pin();
+    let clones = fixture.home.join("clones");
+    let moved = fixture.root.join("relocated-clones");
+    let arguments = json!({"branch_name": "rebound"});
+    let (reply, changed) = tokio::join!(create(&fixture, &arguments), async {
+        let result = async {
+            tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()).await?;
+            std::fs::rename(&clones, &moved)?;
+            std::os::unix::fs::symlink(&moved, &clones)?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        pause.resume.notify_one();
+        result
+    });
+    changed?;
+    assert_eq!(reply["result"]["success"], false, "{reply}");
+    assert_eq!(fixture.rows().await?, before);
+    assert_eq!(std::fs::read_link(clones)?, moved);
+    assert!(
+        moved
+            .join(PROJECT_HOME)
+            .join("existing-clone/.git")
+            .is_dir()
+    );
     Ok(())
 }
 
