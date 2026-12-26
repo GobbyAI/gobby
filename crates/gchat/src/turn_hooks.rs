@@ -4,7 +4,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use gobby_core::project_metadata::MetadataRefusal;
@@ -365,7 +365,7 @@ struct Owed {
 }
 
 struct Turn {
-    state: Arc<Mutex<ChatState>>,
+    state: Weak<Mutex<ChatState>>,
     host: Arc<dyn TurnHost>,
     port: Option<Arc<dyn LifecyclePort>>,
     target: TurnIdentity,
@@ -412,7 +412,7 @@ impl TurnHooks {
     ) -> Self {
         Self {
             turn: Arc::new(Turn {
-                state,
+                state: Arc::downgrade(&state),
                 host,
                 port,
                 target,
@@ -428,7 +428,10 @@ impl TurnHooks {
 
     pub(crate) fn provider_mode(&self, mode: ChatMode, provider_mode_id: &str) -> bool {
         let target = &self.turn.target;
-        let mut state = locked(&self.turn.state);
+        let Some(state) = self.turn.state.upgrade() else {
+            return false;
+        };
+        let mut state = locked(&state);
         let Some((live, config)) = state.conversations.get(&target.conversation_id) else {
             return false;
         };
@@ -447,12 +450,16 @@ impl TurnHooks {
                 .provider_modes
                 .insert(target.conversation_id.clone(), mode);
         }
-        self.notifications().mode_changed(mode, provider_mode_id);
+        self.notifications()
+            .mode_changed(&state, mode, provider_mode_id);
         true
     }
 
     pub(crate) fn plan_approved(&self) {
-        let mut state = locked(&self.turn.state);
+        let Some(state) = self.turn.state.upgrade() else {
+            return;
+        };
+        let mut state = locked(&state);
         state
             .provider_modes
             .remove(&self.turn.target.conversation_id);
@@ -461,6 +468,17 @@ impl TurnHooks {
 
     pub(crate) fn notifications(&self) -> MutexGuard<'_, TurnNotifications> {
         locked(&self.turn.notifications)
+    }
+
+    pub(crate) fn with_notifications<T>(
+        &self,
+        action: impl FnOnce(Option<&ChatState>, &mut TurnNotifications) -> T,
+    ) -> T {
+        // A delivery must enqueue before releasing either lock. When callers also
+        // hold the host session, its lock precedes these two.
+        let state = self.turn.state.upgrade();
+        let state = state.as_deref().map(locked);
+        action(state.as_deref(), &mut self.notifications())
     }
 
     pub(crate) fn live_model(&self) -> Option<String> {
@@ -605,7 +623,8 @@ impl TurnHooks {
     /// conversation is gone or belongs to another identity.
     pub(crate) fn mode(&self) -> Option<(ChatMode, bool)> {
         let target = &self.turn.target;
-        let state = locked(&self.turn.state);
+        let state = self.turn.state.upgrade()?;
+        let state = locked(&state);
         let (live, config) = state.conversations.get(&target.conversation_id)?;
         (live.project_id == target.project_id && live.session_id == target.session_id).then(|| {
             (

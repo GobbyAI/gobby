@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 use super::ChatHosts;
-use super::state::{ApprovalWrite, Callbacks, Session};
+use super::state::{Callbacks, Session, SessionWrite};
 use crate::turn_hooks::ToolRefusal;
 use crate::ws_config::ChatMode;
 use crate::ws_decisions::{
@@ -219,7 +219,9 @@ impl Drop for Registration<'_> {
             .or(self.close_without_call)
             && let Some(hooks) = state.current_hooks(turn)
         {
-            hooks.notifications().remove_approval(&self.token);
+            hooks.with_notifications(|state, notifications| {
+                notifications.remove_approval(state, &self.token);
+            });
         }
     }
 }
@@ -259,18 +261,18 @@ impl Session {
                 return Err(ToolRefusal::Stopped);
             }
             if let Some(hooks) = state.current_hooks(turn) {
-                let mut notifications = hooks.notifications();
-                match &kind {
+                hooks.with_notifications(|state, notifications| match &kind {
                     Kind::Tool { key, input } => notifications.pending_approval(
+                        state,
                         id,
                         key,
                         Arc::clone(&token),
                         input.arguments(),
                         matches!(input, ApprovalInput::WithoutCall(_)),
                     ),
-                    Kind::Plan(plan) => notifications.pending_plan(plan),
+                    Kind::Plan(plan) => notifications.pending_plan(state, plan),
                     Kind::Question(_) => {}
-                }
+                });
             }
             state.pending.insert(
                 id.into(),
@@ -301,7 +303,9 @@ impl Session {
                     if state.pending.get(id).is_some_and(|entry| Arc::ptr_eq(&entry.token, &registration.token)) {
                         state.pending.remove(id);
                         if let Some(hooks) = state.current_hooks(turn) {
-                            hooks.notifications().remove_approval(&registration.token);
+                            hooks.with_notifications(|state, notifications| {
+                                notifications.remove_approval(state, &registration.token);
+                            });
                         }
                         return Ok(None);
                     }
@@ -481,7 +485,7 @@ impl DecisionHost for ChatHosts {
                             return Ok(DecisionOutcome::NotPending);
                         };
                         state.writes += 1;
-                        let write = ApprovalWrite(session.clone());
+                        let write = SessionWrite(session.clone());
                         let deadline = Instant::now() + PERSIST_LIMIT;
                         // A shutting-down runtime may drop the write task inside spawn.
                         drop(state);
@@ -517,11 +521,15 @@ impl DecisionHost for ChatHosts {
                     ChatDecision::Tool { decision, .. } => {
                         if decision == ToolDecision::Approve {
                             if let Some(hooks) = state.current_hooks(&turn) {
-                                hooks.notifications().allow(&token);
+                                hooks.with_notifications(|state, notifications| {
+                                    notifications.allow(state, &token);
+                                });
                             }
                             let _ = reply.send(Reply::Allowed);
                         } else if let Some(hooks) = state.current_hooks(&turn) {
-                            hooks.notifications().remove_approval(&token);
+                            hooks.with_notifications(|state, notifications| {
+                                notifications.remove_approval(state, &token);
+                            });
                         }
                         None
                     }

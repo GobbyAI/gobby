@@ -374,14 +374,12 @@ struct Output {
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let value = serde_json::from_str(&text).expect("JSON reply");
-                self.frames.lock().expect("frames").push(value);
-                self.notify.notify_one();
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            let value = serde_json::from_str(&text).expect("JSON reply");
+            self.frames.lock().expect("frames").push(value);
+            self.notify.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -396,7 +394,8 @@ impl Output {
             loop {
                 let ended = self.frames.lock().expect("frames").iter().any(|frame| {
                     frame["request_id"] == request
-                        && (frame["done"] == true || frame["type"] == "error")
+                        && (frame["done"] == true
+                            || matches!(frame["type"].as_str(), Some("error" | "chat_error")))
                 });
                 if ended {
                     return;
@@ -1191,6 +1190,19 @@ async fn a_prompt_is_acknowledged_only_after_the_host_reports_it_delivered() {
         .send(Err(TurnStreamError::Internal))
         .expect("the turn runs");
     chat.output.ended("failed").await;
+    assert!(
+        chat.output
+            .frames
+            .lock()
+            .expect("frames")
+            .iter()
+            .any(|frame| {
+                frame["request_id"] == "failed"
+                    && frame["type"] == "chat_error"
+                    && frame["code"] == "INTERNAL_ERROR"
+                    && frame["error"] == "An error occurred. Check daemon logs for details."
+            })
+    );
     assert_eq!(chat.port.acknowledged(), 0, "the host failed first");
 
     let live = chat.turn("delivered").await;

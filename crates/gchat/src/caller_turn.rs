@@ -8,7 +8,7 @@ use gobby_core::family::websocket::{WsHandlerError, WsSender};
 
 use crate::ws_config::{ChatMode, ConfigTarget};
 use crate::ws_heartbeat::{ChatRuntime, caller_permits};
-use crate::ws_turn::{PROVIDERS, TurnEnd, TurnHost, TurnIdentity, TurnOwner, TurnRequest, error};
+use crate::ws_turn::{PROVIDERS, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error};
 
 const UNAVAILABLE: &str = "Chat target is unavailable";
 
@@ -93,7 +93,7 @@ impl ChatRuntime {
             injected_context: None,
         };
         let launched = self
-            .launch_turn(&host, id, request, Arc::clone(&sink), TurnOwner::Caller)
+            .launch_turn(&host, id, request, Arc::clone(&sink), None)
             .await;
         let finished = match launched {
             Ok(finished) => finished,
@@ -242,6 +242,7 @@ impl ChatRuntime {
         state.conversations.remove(conversation_id);
         state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);
+        state.revoke_turn_delivery(conversation_id);
         Ok(())
     }
 }

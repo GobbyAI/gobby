@@ -154,18 +154,16 @@ struct Output {
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let value: Value = serde_json::from_str(&text).expect("JSON reply");
-                if value["done"] == true {
-                    let request = value["request_id"].as_str().unwrap_or_default();
-                    push(&self.log, Step::Done(request.to_owned()));
-                }
-                self.frames.lock().expect("frames").push(value);
-                self.notify.notify_one();
+        if let WsFrame::Text(text) = frame {
+            let value: Value = serde_json::from_str(&text).expect("JSON reply");
+            if value["done"] == true {
+                let request = value["request_id"].as_str().unwrap_or_default();
+                push(&self.log, Step::Done(request.to_owned()));
             }
-            Ok(())
-        })
+            self.frames.lock().expect("frames").push(value);
+            self.notify.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -443,7 +441,9 @@ async fn a_blocked_before_agent_ends_the_turn_without_streaming() {
     fixture
         .output
         .wait_for(|frame| {
-            frame["request_id"] == "blocked" && (frame["done"] == true || frame["type"] == "error")
+            frame["request_id"] == "blocked"
+                && (frame["done"] == true
+                    || matches!(frame["type"].as_str(), Some("error" | "chat_error")))
         })
         .await;
 
@@ -465,6 +465,12 @@ async fn a_blocked_before_agent_ends_the_turn_without_streaming() {
         "no content reaches the socket: {:?}",
         fixture.output.frames()
     );
+    assert!(fixture.output.frames().iter().any(|frame| {
+        frame["type"] == "chat_error"
+            && frame["code"] == "INTERNAL_ERROR"
+            && frame["request_id"] == "blocked"
+            && frame["error"] == BLOCK_REASON
+    }));
 }
 
 /// C3 (FAIL at RED). A completed turn evaluates Stop after its done frame.
@@ -718,7 +724,11 @@ async fn a_runtime_without_a_lifecycle_port_behaves_as_today() {
             Step::Done("turn".into()),
             Step::Prepared("running".into()),
             Step::Streamed("running".into()),
+            Step::Done("running".into()),
             Step::Ended(OTHER_SESSION.into(), TurnEnd::Stop),
         ]
     );
+    assert!(fixture.output.frames().iter().any(|frame| {
+        frame["request_id"] == "running" && frame["done"] == true && frame["interrupted"] == true
+    }));
 }

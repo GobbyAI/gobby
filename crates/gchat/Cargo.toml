@@ -12,6 +12,7 @@ description = "Workspace-private gdaemon chat conversation family"
 workspace = true
 
 [dependencies]
+anyhow = "1"
 axum = { version = "0.8", default-features = false }
 base64 = "0.22"
 chrono = "0.4"

@@ -30,8 +30,10 @@ mod interactions;
 mod lifecycle;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
+mod recipients;
 #[path = "tests/relaunch.rs"]
 mod relaunch;
+mod storage;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
@@ -94,6 +96,7 @@ struct Fake {
     rules: Mutex<Option<Value>>,
     row: Mutex<Option<TurnIdentity>>,
     root: Mutex<Option<PathBuf>>,
+    launch_resume_id: Mutex<Option<String>>,
     missing: AtomicBool,
     ended: AtomicBool,
     read_failed: AtomicBool,
@@ -107,6 +110,7 @@ struct Fake {
     switch_failed: AtomicBool,
     report_failed: AtomicBool,
     stream_failed: AtomicBool,
+    completion: Mutex<Option<TurnCompletion>>,
     hold_stop: AtomicBool,
     hold_interrupt: AtomicBool,
     hold_persist: AtomicBool,
@@ -171,7 +175,7 @@ impl HostPorts for Fake {
                 },
                 daemon_port: 1,
                 websocket_port: 2,
-                provider_resume_id: None,
+                provider_resume_id: self.launch_resume_id.lock().unwrap().clone(),
                 session_ref: None,
                 source_session_id: None,
                 history: LaunchHistory::None,
@@ -302,10 +306,16 @@ impl ProviderHost for Provider {
     fn start<'a>(
         &'a self,
         request: &'a TurnRequest,
-        _launch: ProviderLaunch,
+        launch: ProviderLaunch,
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.1.record(&format!("start {}", self.0));
+            if let Some(effort) = launch.reasoning_effort.as_deref() {
+                self.1.record(&format!("effort {effort}"));
+            }
+            if let Some(resume_id) = launch.provider_resume_id.as_deref() {
+                self.1.record(&format!("resume {resume_id}"));
+            }
             if self.1.hold_start.load(Ordering::SeqCst) {
                 self.1.starting.notify_one();
                 self.1.resume_start.notified().await;
@@ -397,6 +407,10 @@ impl ProviderHost for Provider {
             if request.request_id == lifecycle::ORPHAN_CANCEL {
                 lifecycle::emit_orphan_before_stop(output).await?;
             }
+            if request.request_id == storage::PANIC_AFTER_OUTPUT {
+                lifecycle::emit_orphan_before_stop(output).await?;
+                std::panic::resume_unwind(Box::new(storage::PANIC_PAYLOAD));
+            }
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
                 return Err(TurnStreamError::Internal);
@@ -407,13 +421,19 @@ impl ProviderHost for Provider {
                     .await
                     .map_err(|_| TurnStreamError::Internal)?;
             }
-            Ok(TurnCompletion {
-                sdk_session_id: "fixture-sdk".into(),
-                tool_calls_count: 0,
-                usage: None,
-                context_window: None,
-                duration_ms: None,
-            })
+            Ok(self
+                .1
+                .completion
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(TurnCompletion {
+                    sdk_session_id: "fixture-sdk".into(),
+                    tool_calls_count: 0,
+                    usage: None,
+                    context_window: None,
+                    duration_ms: None,
+                }))
         })
     }
 
@@ -529,6 +549,24 @@ impl Rig {
 
     fn frames(&self) -> Vec<Value> {
         std::mem::take(&mut *self.output.0.lock().unwrap())
+    }
+
+    async fn bind_peer(&self) -> Arc<Output> {
+        let output = Arc::new(Output::default());
+        let connection = WsConnection {
+            id: WsConnectionId::new(2),
+            caller: Caller::BreakGlass,
+            sender: output.clone(),
+        };
+        self.runtime
+            .handle(&connection, "heartbeat", json!({"conversation_id": ID}))
+            .await
+            .unwrap();
+        assert_eq!(
+            self.runtime.connection_conversation(connection.id),
+            Some((ID.into(), PROJECT.into()))
+        );
+        output
     }
 
     async fn receive_frames(
@@ -927,14 +965,11 @@ async fn failed_activation_never_sends_a_prompt() {
     rig.fake.activation_failed.store(true, Ordering::SeqCst);
     rig.send("chat_message", TURN).await;
     tokio::time::timeout(WAIT, async {
-        while !rig
-            .output
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|frame| frame["type"] == "error")
-        {
+        while !rig.output.0.lock().unwrap().iter().any(|frame| {
+            frame["type"] == "chat_error"
+                && frame["code"] == "INTERNAL_ERROR"
+                && frame["error"] == "An error occurred. Check daemon logs for details."
+        }) {
             tokio::task::yield_now().await;
         }
     })

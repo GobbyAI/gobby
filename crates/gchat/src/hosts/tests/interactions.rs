@@ -433,6 +433,41 @@ async fn start_flagged_approval(rig: &Rig) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn flagged_approval_pending_and_removal_keep_order_for_each_live_socket() {
+    let rig = Rig::new();
+    rig.send("chat_message", "bind-approval-peer").await;
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut Vec::new(), |frame| frame["done"] == true)
+        .await
+        .expect("warmup turn finishes before peer binds");
+    let peer = rig.bind_peer().await;
+    let mut owner_frames = start_flagged_approval(&rig).await;
+
+    let decide = async {
+        assert_eq!(
+            rig.decide(&target(), tool("subagent-call", ToolDecision::Approve))
+                .await,
+            DecisionOutcome::Quiet
+        );
+        rig.fake.finish.notify_one();
+    };
+    let ((), result) = tokio::join!(
+        decide,
+        rig.receive_frames(&mut owner_frames, |frame| frame["done"] == true)
+    );
+    result.expect("the decision releases the provider stream");
+    let peer_frames = peer.0.lock().unwrap();
+    for frames in [owner_frames.as_slice(), peer_frames.as_slice()] {
+        let statuses: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["tool_call_id"] == "subagent-call")
+            .map(|frame| frame["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, ["pending_approval", "completed"]);
+    }
+}
+
+#[tokio::test]
 async fn approval_without_call_replays_arguments_and_leaves_the_next_call_independent() {
     let rig = Rig::new();
     let mut frames = start_flagged_approval(&rig).await;
