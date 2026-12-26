@@ -32,6 +32,14 @@ pub(super) struct Finished {
 impl Translator {
     pub fn translate(&mut self, event: &ClaudeEvent) -> Vec<TurnEvent> {
         match event {
+            // A subagent's messages belong to the tool call that started it.
+            ClaudeEvent::Partial(message)
+            | ClaudeEvent::Assistant(message)
+            | ClaudeEvent::User(message)
+                if !message["parent_tool_use_id"].is_null() =>
+            {
+                Vec::new()
+            }
             ClaudeEvent::Partial(message) => {
                 let event = &message["event"];
                 let usage = &event["message"]["usage"];
