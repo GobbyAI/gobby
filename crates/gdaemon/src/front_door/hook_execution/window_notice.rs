@@ -94,7 +94,8 @@ impl HookExecution {
         let pane = pool
             .transaction(None, async |tx| live_for_session(tx, row.id).await)
             .await
-            .inspect_err(|error| tracing::warn!(%error, "The pane of a session cannot be read"))
+            // The error can hold the hub's address.
+            .inspect_err(|_| tracing::warn!("The pane of a session cannot be read"))
             .ok()?;
         if pane.is_some() {
             return None;
