@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::session_variables::SessionVariableMutation;
-use gobby_sessions::chat_rows::{activate, approve, read};
+use gobby_sessions::chat_rows::{activate, approve, lock_turn_row, read};
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::mutate::{StatusSink, status_effect_sink};
 use serde_json::{Value, json};
@@ -17,6 +17,145 @@ use support::{PROJECT, SESSION, with_fixture, with_session};
 
 const LIMIT: Duration = Duration::from_secs(10);
 const KEY: &str = "Read";
+
+#[test]
+fn turn_row_accepts_the_current_provider_during_idle_and_handoff() -> Result<()> {
+    with_session("active", async |pool| {
+        as_chat(&pool).await?;
+        for status in ["active", "idle", "awaiting_handoff"] {
+            pool.transaction(None, async |tx| {
+                tx.execute(
+                    "UPDATE sessions SET status = $2 WHERE id = $1",
+                    &[&SESSION, &status],
+                )
+                .await?;
+                Ok::<_, TransactionError>(())
+            })
+            .await?;
+            let row = pool
+                .transaction(None, async |tx| {
+                    lock_turn_row(tx, SESSION, PROJECT, "codex").await
+                })
+                .await?
+                .expect("the current web chat row permits this turn write");
+            assert_eq!(row.id, SESSION);
+            assert_eq!(row.status.as_deref(), Some(status));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn turn_row_refuses_non_chat_foreign_provider_and_ended_rows() -> Result<()> {
+    with_session("active", async |pool| {
+        let non_chat = pool
+            .transaction(None, async |tx| {
+                lock_turn_row(tx, SESSION, PROJECT, "codex").await
+            })
+            .await?;
+        assert!(non_chat.is_none());
+        as_chat(&pool).await?;
+        for (session, project, provider) in [
+            (Uuid::nil(), PROJECT, "codex"),
+            (SESSION, Uuid::nil(), "codex"),
+            (SESSION, PROJECT, "claude"),
+        ] {
+            let row = pool
+                .transaction(None, async |tx| {
+                    lock_turn_row(tx, session, project, provider).await
+                })
+                .await?;
+            assert!(row.is_none(), "foreign or missing session row");
+        }
+        for status in ["completed", "expired", "deleted"] {
+            pool.transaction(None, async |tx| {
+                tx.execute(
+                    "UPDATE sessions SET status = $2 WHERE id = $1",
+                    &[&SESSION, &status],
+                )
+                .await?;
+                Ok::<_, TransactionError>(())
+            })
+            .await?;
+            let row = pool
+                .transaction(None, async |tx| {
+                    lock_turn_row(tx, SESSION, PROJECT, "codex").await
+                })
+                .await?;
+            assert!(row.is_none(), "ended session with status {status}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn turn_row_waits_for_variables_before_locking_the_session() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        as_chat(&pool).await?;
+        let (observer, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+        let connection = tokio::spawn(connection);
+        let pool = Arc::new(pool);
+        let worker = pool.clone();
+        let task = pool
+            .transaction(None, async |tx| {
+                tx.acquire_lock(&SessionVariableMutation {
+                    session_id: SESSION,
+                })
+                .await?;
+                let mut task = tokio::spawn(async move {
+                    worker
+                        .transaction(None, async |tx| {
+                            lock_turn_row(tx, SESSION, PROJECT, "codex").await
+                        })
+                        .await
+                });
+                let waited = tokio::time::timeout(LIMIT, async {
+                    tokio::select! {
+                        _ = &mut task => false,
+                        () = wait_for_advisory_waiter(&observer) => true,
+                    }
+                })
+                .await
+                .expect("turn write must reach the variables lock");
+                assert!(
+                    waited,
+                    "turn write returned before the variables key was released"
+                );
+                observer
+                    .query_one(
+                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE NOWAIT",
+                        &[&SESSION],
+                    )
+                    .await
+                    .expect("turn write holds no session row lock yet");
+                Ok::<_, TransactionError>(task)
+            })
+            .await?;
+        assert!(tokio::time::timeout(LIMIT, task).await???.is_some());
+        drop(observer);
+        connection.await??;
+        Ok(())
+    })
+}
+
+async fn wait_for_advisory_waiter(observer: &tokio_postgres::Client) {
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    loop {
+        tick.tick().await;
+        let row = observer
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_stat_activity a \
+                 ON a.pid = l.pid WHERE a.datname = current_database() \
+                 AND l.locktype = 'advisory' AND NOT l.granted)",
+                &[],
+            )
+            .await
+            .expect("observe advisory lock waiters");
+        if row.get::<_, bool>(0) {
+            return;
+        }
+    }
+}
 
 async fn as_chat(pool: &Pool) -> Result<()> {
     pool.transaction(None, async |tx| {
@@ -218,26 +357,10 @@ fn activation_waits_for_variables_before_locking_row() -> Result<()> {
                         .transaction(None, async |tx| activate(tx, SESSION, PROJECT, sink).await)
                         .await
                 });
-                let waiting =
-                    async {
-                        let mut tick = tokio::time::interval(Duration::from_millis(20));
-                        loop {
-                            tick.tick().await;
-                            let row = observer.query_one(
-                            "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_stat_activity a \
-                             ON a.pid = l.pid WHERE a.datname = current_database() \
-                             AND l.locktype = 'advisory' AND NOT l.granted)",
-                            &[],
-                        ).await.unwrap();
-                            if row.get::<_, bool>(0) {
-                                break;
-                            }
-                        }
-                    };
                 let waited = tokio::time::timeout(LIMIT, async {
                     tokio::select! {
                         _ = &mut task => false,
-                        () = waiting => true,
+                        () = wait_for_advisory_waiter(&observer) => true,
                     }
                 })
                 .await

@@ -23,6 +23,16 @@ pub async fn read(
     tx.query_opt_as(&sql, &[&session, &project]).await
 }
 
+/// Acquire the session authority required for a turn's storage operation.
+pub async fn lock_turn_row(
+    _tx: &Transaction<'_>,
+    _session: Uuid,
+    _project: Uuid,
+    _provider: &str,
+) -> Result<Option<SessionRow>, TransactionError> {
+    Ok(None)
+}
+
 async fn locked_status(
     tx: &Transaction<'_>,
     session: Uuid,
