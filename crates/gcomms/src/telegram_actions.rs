@@ -127,8 +127,10 @@ impl fmt::Debug for MailboxDelivery {
 }
 
 /// What an accepted mailbox send reported (Python's `MailboxSendResult.wake_results`).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MailboxReceipt {
+    /// The session whose mailbox holds the message. A repeated send keeps the first one.
+    pub recipient: Uuid,
     pub wake_results: Vec<Value>,
 }
 
@@ -457,7 +459,7 @@ impl TelegramActionController {
             .await?;
         if operator_pending {
             self.comms
-                .complete_operator_message(message.id, session_id)
+                .complete_operator_message(message.id, receipt.recipient)
                 .await?;
         }
         tracing::debug!(

@@ -628,7 +628,10 @@ impl ActionComms for ActionHost {
                 )
                 .await
                 .map_err(StoreError::from)?;
-            Ok(MailboxReceipt::default())
+            Ok(MailboxReceipt {
+                recipient: delivery.target_session_id,
+                wake_results: Vec::new(),
+            })
         })
     }
 

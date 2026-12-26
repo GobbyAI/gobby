@@ -13,6 +13,7 @@ use gobby_comms::telegram_fallback::NO_ELIGIBLE_RUNNING_NOTICE;
 use gobby_core::domain_error::DomainError;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::comms_activation::OperatorIoInputs;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
 use serde_json::{Value, json};
@@ -362,6 +363,27 @@ async fn a_gone_target_moves_only_to_an_eligible_seat() -> Result<()> {
     Ok(())
 }
 
+/// The saved holder was deleted while the daemon was down, so no transition ever names it.
+#[tokio::test]
+async fn a_restored_target_without_a_session_moves_to_an_eligible_seat() -> Result<()> {
+    let native = Native::new().await?;
+    let successor = native.eligible_seat().await?;
+    let channel = native
+        .saved_channel("native-restore", Uuid::new_v4())
+        .await?;
+    let waiting = native.waiting(&channel, "sent while down").await?;
+    native.start(&channel).await?;
+    assert_eq!(native.target(&channel).await?, json!(successor));
+    assert_eq!(
+        native.mailbox().await?,
+        [native.delivered(waiting, successor, "sent while down")]
+    );
+    assert_eq!(native.wakes.take(), [(waiting, successor)]);
+    assert!(native.rig.pending(&channel).await?.is_empty());
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
 /// The listener drains before its fallback, as Python does: the drain clears the operator's own
 /// chat without a word, and only the topic, which no drain or poll reconciles, gets the notice.
 #[tokio::test]
@@ -404,6 +426,123 @@ async fn a_deleted_target_with_no_eligible_seat_is_cleared_with_the_notice() -> 
         .collect();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(notices[0].1, json!(7));
+    Ok(())
+}
+
+/// The daemon lost its lease and won it back while a transition waited in the listener's queue.
+/// Both holders have only a topic target, which no poll reconciles, and the queue keeps their
+/// order: once the second is settled, the first has had its turn.
+#[tokio::test]
+async fn a_transition_from_a_lost_lease_writes_nothing_after_the_lease_returns() -> Result<()> {
+    const DEPLOYMENT: &str = "native-operator-fixture";
+    let native = Native::new().await?;
+    let stale = native.seat("active").await?;
+    let current = native.seat("active").await?;
+    let channel = native
+        .saved_targets(
+            "native-fence",
+            json!({"topic:4200:7": stale, "topic:4200:8": current}),
+        )
+        .await?;
+    native.start(&channel).await?;
+    let client = native.rig.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO deployment_runtime \
+               (deployment_token, fencing_epoch, grant_signing_secret) \
+             VALUES ($1, 1, 'synthetic')",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    native.rig.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+    client
+        .execute(
+            "DELETE FROM sessions WHERE id = ANY($1)",
+            &[&vec![stale, current]],
+        )
+        .await?;
+
+    // The first transition's drain waits here until the lease has changed hands.
+    let held = native
+        .rig
+        .activation
+        .inbound()
+        .binding_lock(channel.id)
+        .await;
+    native.transition(stale, "deleted");
+    client
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    drop(client);
+    native.rig.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    drop(held);
+    native.transition(current, "deleted");
+
+    eventually("the current transition is settled", async || {
+        let targets = native.rig.config(&channel).await?["telegram_agent_targets"].clone();
+        Ok(targets["topic:4200:8"].is_null() && native.sent(NO_ELIGIBLE_RUNNING_NOTICE) > 0)
+    })
+    .await?;
+    native.rig.activation.runtime().stop().await;
+    assert_eq!(
+        native.rig.config(&channel).await?["telegram_agent_targets"],
+        json!({"topic:4200:7": stale}),
+        "the stale transition cleared its target"
+    );
+    let notices = native.loopback.calls("sendMessage");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["message_thread_id"], json!(8));
+    assert!(native.mailbox().await?.is_empty());
+    assert!(native.wakes.take().is_empty());
+    Ok(())
+}
+
+/// A waiting row reaches the attached session whoever sent it, but only the enrolled operator's
+/// own row may replace what the seat's composer holds.
+#[tokio::test]
+async fn a_message_of_another_identity_never_gets_the_operator_mark() -> Result<()> {
+    let native = Native::new().await?;
+    let holder = native.seat("active").await?;
+    let channel = native.saved_channel("native-identity", holder).await?;
+    let stranger = native.waiting(&channel, "from a stranger").await?;
+    let unknown = native.waiting(&channel, "from nobody").await?;
+    let operator = native.waiting(&channel, "from the operator").await?;
+    let client = native.rig.pool.get().await?;
+    let other = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO comms_identities (id, channel_id, external_user_id, metadata_json) \
+             VALUES ($1, $2, '4999', $3)",
+            &[
+                &other,
+                &channel.id,
+                &json!({"telegram_dm_conversation_id": CHAT}),
+            ],
+        )
+        .await?;
+    for (message, identity) in [(stranger, Some(other)), (unknown, None)] {
+        client
+            .execute(
+                "UPDATE comms_messages SET identity_id = $2 WHERE id = $1",
+                &[&message, &identity],
+            )
+            .await?;
+    }
+    drop(client);
+
+    native.start(&channel).await?;
+    let mut expected = [
+        native.delivered(stranger, holder, "from a stranger"),
+        native.delivered(unknown, holder, "from nobody"),
+        native.delivered(operator, holder, "from the operator"),
+    ];
+    expected[0].4 = false;
+    expected[1].4 = false;
+    assert_eq!(native.mailbox().await?, expected);
+    native.rig.activation.runtime().stop().await;
     Ok(())
 }
 
