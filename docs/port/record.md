@@ -10777,3 +10777,18 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 <!-- gport:kept found:POST-CLEAN -->
 <!-- gport:end found:POST-CLEAN -->
+
+### CHAT-2 AGY launch boundary (#27271)
+
+The native AGY host stays dormant. Before spawn it consumes the launch proof
+against the final launch inputs and the executable's current path and file
+identity. A same-user process with write access to the executable or its
+containing directories can still replace it between that check and exec, even
+on hosts with native file identity. Security accepted this residual for the
+dormant host only (`a11e6431`). Fake process validation exercises the Unix
+fixture path. Windows file-identity behavior is unverified in this slice.
+
+Before issuing the production proof, #27437 must verify the installed hook and
+ensure the executable and its parent directories are unwritable by the agent
+sandbox. An SRT launch also requires the proof to bind the exact immutable
+configuration bytes loaded by the wrapper.
