@@ -169,7 +169,6 @@ fn expansion_validation_reports_missing_compiled_and_applied_runs() -> Result<()
         assert_eq!(
             compiled,
             json!({
-                "success": true,
                 "run_id": run_id,
                 "compiled": {
                     "valid": true, "errors": [], "task_count": 1, "phase_count": 1,
