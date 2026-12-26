@@ -3569,6 +3569,7 @@ dependencies = [
  "flate2",
  "gobby-core",
  "gobby-test-support",
+ "percent-encoding",
  "postgres",
  "reqwest",
  "rustix",
