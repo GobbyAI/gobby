@@ -278,11 +278,9 @@ where
             );
             return Ok(ServeExit::Exit);
         };
-        // The recovery order runs only for a worker served by the Rust runner.
         let (writer, admission) = crate::state::worker_admission(form, runner).unzip();
-        let recovery = writer
-            .as_ref()
-            .map(|_| (RecoveryRegistry::default(), RecoveryProgress::new()));
+        let recovery = (runner == RunnerMode::Rust)
+            .then(|| (RecoveryRegistry::default(), RecoveryProgress::new()));
         let pool = pool.context("backend requires database_url")?;
         let database_url = bootstrap
             .database_url
@@ -407,9 +405,9 @@ where
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
-            extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
-        let delivery = recovery.as_ref().map(|(_, progress)| {
+        let delivery = recovery.as_ref().filter(|_| writer.is_some()).map(|(_, progress)| {
+            extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
             let url = bootstrap.database_url.as_deref();
             let ports = crate::completion_delivery::hub_ports(&pool, home, url);
             let (ops, progress) = (supervisor.worker_ops(), progress.clone());
@@ -633,21 +631,22 @@ where
                 }
             }
         }
-        if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
-            (recovery, started.as_ref(), writer)
+        if let (Some((native, progress, start_horizon_ms)), Ok(started)) =
+            (recovery, started.as_ref())
         {
-            let driver = Arc::new(
-                RecoveryDriver::new(
-                    RECOVERY_ORDER,
-                    native,
-                    started.activation.clone(),
-                    started.ctx.clone(),
-                    progress,
-                    bootstrap.mode,
-                    start_horizon_ms,
-                )
-                .with_admission(writer),
+            let driver = RecoveryDriver::new(
+                RECOVERY_ORDER,
+                native,
+                started.activation.clone(),
+                started.ctx.clone(),
+                progress,
+                bootstrap.mode,
+                start_horizon_ms,
             );
+            let driver = Arc::new(match writer {
+                Some(writer) => driver.with_admission(writer),
+                None => driver,
+            });
             let _ = cron_owner.set(Arc::downgrade(&driver));
             supervisor = supervisor.with_recovery(driver);
         }
