@@ -8,6 +8,7 @@ pub mod agent_effects;
 pub mod agent_prompt_sweep;
 pub mod agent_spawn;
 pub(crate) mod agent_spawn_facts;
+pub mod agent_spawn_http;
 pub mod agent_spawn_preview;
 mod agent_tools;
 pub use agent_tools::coordination_wait;

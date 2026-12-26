@@ -40,7 +40,7 @@ mod mcp_merge;
 #[path = "mcp_agent_waits.rs"]
 mod mcp_agent_waits;
 #[path = "mcp_spawn_agent.rs"]
-mod mcp_spawn_agent;
+pub(crate) mod mcp_spawn_agent;
 
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(

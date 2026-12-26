@@ -9211,6 +9211,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Native spawn completion replay (#27399).** While `spawn_agent` stays in Proxy, Python replays the durable `completion_subscribers` ledger on startup through `CompletionSubscriberRecovery` in `crates/gdaemon/src/lifecycle/recovery.rs` and `src/gobby/runner_lifecycle_agents.py`. Before native activation, `crates/gdaemon/src/completion_delivery.rs` and `crates/gdaemon/src/agent_spawn/retirement.rs` must carry that replay into Rust and retry undelivered completions on the same lease. Keep each subscriber pending until delivery is acknowledged and retry pending rows in bounded passes. Prove that an interruption after retirement commits and before delivery wakes the subscriber once without repeating cleanup.
 
+- **Native spawn HTTP startup confirmation (#27401, D124).** When the adapter cannot confirm an admitted run, HTTP 503 tells the caller to check the run before retrying. This is a named difference from Python. The local reply carries `run_id`, `child_session_id`, and the guidance in `detail`. The remote `spawn_in_doubt` reply carries `run_id`, `terminal_id`, and the guidance in `error`. It omits `child_session_id`, which the native host did not supply. For batches, the item uses `error`. The adapter waits up to 30 seconds for a queued local launch. A completed successful run counts as started, including a run without a stored PID. A failed, timed-out, or cancelled run retains its identifiers in the failure response. A failed claim after web-chat registration retains the committed conversation identifier. Task-update delivery remains best effort and uses the active lease.
+
 <!-- gport:end found:AG-1 -->
 
 ### AG-2

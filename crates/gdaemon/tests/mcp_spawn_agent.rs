@@ -10,7 +10,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_daemon::agent_spawn::{SpawnHost, SpawnIo, TerminalHealth};
 use gobby_daemon::hub_launch::HubLaunchReply;
 use gobby_daemon::hub_launch::composition::{
-    AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute,
+    AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
 };
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_daemon::node_commands::Sandbox;
@@ -46,7 +46,7 @@ const LOCAL: &str =
     include_str!("../../../tests/contracts/agents_launch/cases/local_spawn_tool.json");
 
 #[derive(Default)]
-struct FakeIo {
+pub(crate) struct FakeIo {
     hub: AtomicUsize,
     node: AtomicUsize,
     hub_refuses: bool,
@@ -80,6 +80,35 @@ struct FakeIo {
     received_sandbox: Mutex<Option<Sandbox>>,
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
+    last_launch: Mutex<Option<LaunchIdentity>>,
+}
+
+#[cfg(unix)]
+impl FakeIo {
+    pub(crate) fn for_http(hub_refuses: bool) -> Self {
+        Self {
+            hub_refuses,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_http_remote_in_doubt() -> (Self, &'static str) {
+        (
+            Self {
+                lose_node_reply: true,
+                ..Self::default()
+            },
+            NODE,
+        )
+    }
+
+    pub(crate) fn dispatches(&self) -> usize {
+        self.hub.load(Ordering::SeqCst) + self.node.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn last_launch(&self) -> Option<LaunchIdentity> {
+        self.last_launch.lock().expect("launch log").clone()
+    }
 }
 
 impl SpawnIo for FakeIo {
@@ -102,6 +131,7 @@ impl SpawnIo for FakeIo {
     ) -> BoxFut<'a, LaunchReceipt> {
         Box::pin(async move {
             let identity = launch.identity;
+            *self.last_launch.lock().expect("launch log") = Some(identity.clone());
             *self.launch_budget.lock().unwrap() =
                 Some(deadline.saturating_duration_since(Instant::now()));
             if let Some(pause) = &self.launch_pause {
