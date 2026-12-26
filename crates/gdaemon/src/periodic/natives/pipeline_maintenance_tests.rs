@@ -1,0 +1,399 @@
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
+use gobby_pipelines::executions::{ExecutionStore, StepStatus};
+use gobby_test_support::database::RunDatabase;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::provider_capabilities::tests::migrated_database;
+use crate::periodic::registry::SegmentSpec;
+use crate::periodic::run_lease::RunLease;
+
+const DEPLOYMENT: &str = "pipeline-maintenance-fixture";
+const PROJECT: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000001);
+const STOPPED_OWNER: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000005);
+const STOPPED_CLAIM: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000007);
+
+async fn run_expiry(_lease: &RunLease, _at: DateTime<Utc>) -> io::Result<()> {
+    Ok(())
+}
+
+#[derive(Default)]
+struct HeartbeatPass {
+    stalled_failed: i64,
+    stale_task_candidates: i64,
+    stale_tasks_recovered: i64,
+    running: i64,
+}
+
+async fn run_heartbeat(_lease: &RunLease, _at: DateTime<Utc>) -> io::Result<HeartbeatPass> {
+    Ok(HeartbeatPass::default())
+}
+
+async fn recover_stale_claim(
+    _lease: &RunLease,
+    _task: Uuid,
+    _owner: Uuid,
+    _at: DateTime<Utc>,
+) -> io::Result<bool> {
+    Ok(false)
+}
+
+fn oracle() -> Value {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline_execution/maintenance.json"
+    )))
+    .expect("valid Python maintenance recording")
+}
+
+#[test]
+fn overlays_match_the_default_python_slots_and_pipeline_cut() {
+    let groups = crate::periodic::steps::groups();
+    for (group, step) in [
+        ("approval-timeout-expiry", "approval-timeout-expiry"),
+        ("system-automation", "pipeline-maintenance"),
+    ] {
+        let worker = groups
+            .iter()
+            .find(|spec| spec.group == group)
+            .expect("worker group");
+        assert!(worker.segments.iter().any(|segment| match segment {
+            SegmentSpec::Python { steps } => steps.iter().any(|name| name == step),
+            _ => false,
+        }));
+        let overlays = super::registered()
+            .filter(|entry| entry.group == group && entry.step == step)
+            .collect::<Vec<_>>();
+        let [native] = overlays.as_slice() else {
+            panic!("expected one native overlay for {group}/{step}");
+        };
+        assert!(native.hub_only);
+        assert!(native.spec.is_none());
+        assert_eq!(native.family, Some("pipelines"));
+        assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE4-CUT"));
+    }
+}
+
+struct Fixture {
+    pool: Arc<Pool>,
+    lease: RunLease,
+    at: DateTime<Utc>,
+    _database: RunDatabase,
+}
+
+impl Fixture {
+    async fn open() -> Result<Self> {
+        let database = tokio::task::spawn_blocking(migrated_database).await??;
+        let pool = Arc::new(Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 4,
+                application_name: "pipeline-maintenance-test".into(),
+                acquire_timeout: Duration::from_secs(10),
+            },
+        )?);
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'synthetic')",
+                &[&DEPLOYMENT],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'pipeline-maintenance')",
+                &[&PROJECT],
+            )
+            .await?;
+        drop(client);
+        let fence = WriteFence::new(DEPLOYMENT, 1);
+        pool.rebind_fence(fence.clone());
+        let lease = RunLease::new(Arc::clone(&pool), &fence).context("admit fixture lease")?;
+        let at = "2030-01-01T00:00:00Z".parse()?;
+        Ok(Self {
+            pool,
+            lease,
+            at,
+            _database: database,
+        })
+    }
+
+    async fn seed_expiry(&self, name: &str, age: i64) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        let started = self.at - TimeDelta::seconds(age);
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status)
+                 VALUES ($1, $2, $3, 'waiting_approval')",
+                &[&id, &name, &PROJECT],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO step_executions
+                     (execution_id, step_id, status, started_at, approval_token, approval_timeout_seconds)
+                 VALUES ($1, $2, 'waiting_approval', $3, $2, 60)",
+                &[&id, &name, &started],
+            )
+            .await?;
+        Ok(id)
+    }
+
+    async fn expiry_row(&self, execution_id: Uuid) -> Result<Value> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT pe.status, se.status, se.error
+                   FROM pipeline_executions pe JOIN step_executions se ON se.execution_id = pe.id
+                  WHERE pe.id = $1",
+                &[&execution_id],
+            )
+            .await?;
+        Ok(json!({
+            "execution": row.get::<_, String>(0),
+            "step": {
+                "status": row.get::<_, String>(1),
+                "error": row.get::<_, Option<String>>(2),
+            },
+        }))
+    }
+
+    async fn seed_claim_owners(&self) -> Result<()> {
+        self.pool.get().await?.batch_execute(
+            "INSERT INTO users (id, email, name, password_hash) VALUES
+                 ('d0274470-0000-4000-8000-000000000002', 'pipeline-maintenance@example.test', 'Fixture', 'fixture');
+             INSERT INTO machines (id, hostname, owner_user_id) VALUES
+                 ('d0274470-0000-4000-8000-000000000003', 'pipeline-maintenance-test', 'd0274470-0000-4000-8000-000000000002');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES
+                 ('d0274470-0000-4000-8000-000000000004', 'live', 'd0274470-0000-4000-8000-000000000003', 'codex', 'd0274470-0000-4000-8000-000000000001', 'active'),
+                 ('d0274470-0000-4000-8000-000000000005', 'stopped', 'd0274470-0000-4000-8000-000000000003', 'codex', 'd0274470-0000-4000-8000-000000000001', 'stopped');
+             INSERT INTO tasks (id, project_id, title, seq_num, path_cache, claimed_by_session_id) VALUES
+                 ('d0274470-0000-4000-8000-000000000006', 'd0274470-0000-4000-8000-000000000001', 'live-owner', 91001, '91001', 'd0274470-0000-4000-8000-000000000004'),
+                 ('d0274470-0000-4000-8000-000000000007', 'd0274470-0000-4000-8000-000000000001', 'stopped-owner', 91002, '91002', 'd0274470-0000-4000-8000-000000000005');",
+        ).await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .batch_execute(
+            "ALTER TABLE step_executions ADD CONSTRAINT fixture_declines_one_expiry
+             CHECK (step_id <> 'oldest-failed-write' OR status <> 'failed')",
+        )
+        .await?;
+    let mut cases = Vec::new();
+    for (name, age) in [
+        ("oldest-failed-write", 62),
+        ("older", 61),
+        ("at-cutoff", 60),
+        ("newer", 59),
+    ] {
+        cases.push((name, fixture.seed_expiry(name, age).await?));
+    }
+    run_expiry(&fixture.lease, fixture.at).await?;
+    let mut observed = Map::new();
+    for (name, id) in cases {
+        observed.insert(name.into(), fixture.expiry_row(id).await?);
+    }
+    assert_eq!(Value::Object(observed), oracle()["expiry"]["rows"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_and_expiry_cannot_both_win() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let store = ExecutionStore::new(Arc::clone(&fixture.pool), Some(PROJECT));
+    let approved = fixture.seed_expiry("approval-wins", 61).await?;
+    assert!(
+        store
+            .consume_step_approval("approval-wins", StepStatus::Pending, None, None)
+            .await?
+            .is_some()
+    );
+    let racing = fixture.seed_expiry("same-step-race", 61).await?;
+    let (pass, decision) = tokio::join!(
+        run_expiry(&fixture.lease, fixture.at),
+        store.consume_step_approval("same-step-race", StepStatus::Pending, None, None),
+    );
+    pass?;
+    let approval_won = decision?.is_some();
+    let row = fixture.expiry_row(racing).await?;
+    assert_ne!(approval_won, row["execution"] == "cancelled");
+    assert_eq!(
+        row["step"]["status"],
+        if approval_won { "pending" } else { "failed" }
+    );
+
+    let expired = fixture.seed_expiry("expiry-wins", 61).await?;
+    run_expiry(&fixture.lease, fixture.at).await?;
+    assert!(
+        store
+            .consume_step_approval("expiry-wins", StepStatus::Pending, None, None)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        fixture.expiry_row(approved).await?["step"]["status"],
+        "pending"
+    );
+    assert_eq!(fixture.expiry_row(expired).await?["execution"], "cancelled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn superseded_lease_cannot_write_even_after_rebind() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let expired = fixture.seed_expiry("fenced-expiry", 61).await?;
+    fixture.pool.revoke_fence();
+    assert!(run_expiry(&fixture.lease, fixture.at).await.is_err());
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    let new_fence = WriteFence::new(DEPLOYMENT, 2);
+    fixture.pool.rebind_fence(new_fence.clone());
+    assert!(run_expiry(&fixture.lease, fixture.at).await.is_err());
+    assert_eq!(
+        fixture.expiry_row(expired).await?["execution"],
+        "waiting_approval"
+    );
+    let new_lease = RunLease::new(Arc::clone(&fixture.pool), &new_fence).context("new lease")?;
+    run_expiry(&new_lease, fixture.at).await?;
+    assert_eq!(fixture.expiry_row(expired).await?["execution"], "cancelled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_replays_the_python_execution_claim_and_count_results() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed_claim_owners().await?;
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO pipeline_executions (pipeline_name, project_id, status, updated_at, session_id)
+             VALUES ('at-cutoff', $1, 'running', $2, 'd0274470-0000-4000-8000-000000000005'),
+                    ('newer-running', $1, 'running', $3, 'd0274470-0000-4000-8000-000000000005'),
+                    ('older-pending', $1, 'pending', $4, NULL),
+                    ('older-running-dead', $1, 'running', $4, 'd0274470-0000-4000-8000-000000000005'),
+                    ('older-running-live', $1, 'running', $4, 'd0274470-0000-4000-8000-000000000004')",
+            &[
+                &PROJECT,
+                &(fixture.at - TimeDelta::seconds(120)),
+                &(fixture.at - TimeDelta::seconds(119)),
+                &(fixture.at - TimeDelta::seconds(121)),
+            ],
+        )
+        .await?;
+    drop(client);
+    let observed = run_heartbeat(&fixture.lease, fixture.at).await?;
+    let cases = oracle();
+    let expected = &cases["heartbeat"];
+    assert_eq!(json!(observed.running), expected["running"]);
+    assert_eq!(json!(observed.stalled_failed), expected["stalled_failed"]);
+    assert_eq!(
+        json!(observed.stale_task_candidates),
+        expected["stale_task_candidates"]
+    );
+    assert_eq!(
+        json!(observed.stale_tasks_recovered),
+        expected["stale_tasks_recovered"]
+    );
+    let client = fixture.pool.get().await?;
+    let executions = client
+        .query(
+            "SELECT pipeline_name, status, updated_at, outputs_json::jsonb
+           FROM pipeline_executions WHERE project_id = $1",
+            &[&PROJECT],
+        )
+        .await?;
+    let mut execution_state = Map::new();
+    for row in executions {
+        let name = row.get::<_, String>(0);
+        let age = match name.as_str() {
+            "at-cutoff" => 120,
+            "newer-running" => 119,
+            _ => 121,
+        };
+        execution_state.insert(
+            name,
+            json!({
+                "status": row.get::<_, String>(1),
+                "touched": row.get::<_, DateTime<Utc>>(2) != fixture.at - TimeDelta::seconds(age),
+                "outputs": row.get::<_, Option<Value>>(3),
+            }),
+        );
+    }
+    assert_eq!(Value::Object(execution_state), expected["executions"]);
+    let claims = client
+        .query(
+            "SELECT title, claimed_by_session_id IS NOT NULL FROM tasks WHERE project_id = $1",
+            &[&PROJECT],
+        )
+        .await?;
+    let claim_state = claims
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), json!(row.get::<_, bool>(1))))
+        .collect::<Map<_, _>>();
+    assert_eq!(Value::Object(claim_state), expected["claims_retained"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_claim_recovery_rechecks_the_owner_after_candidate_selection() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed_claim_owners().await?;
+    let client = fixture.pool.get().await?;
+    let owner: Uuid = client
+        .query_one(
+            "SELECT claimed_by_session_id FROM tasks WHERE id = $1",
+            &[&STOPPED_CLAIM],
+        )
+        .await?
+        .get(0);
+    assert_eq!(owner, STOPPED_OWNER);
+    client
+        .execute(
+            "UPDATE sessions SET status = 'active' WHERE id = $1",
+            &[&owner],
+        )
+        .await?;
+    assert!(!recover_stale_claim(&fixture.lease, STOPPED_CLAIM, owner, fixture.at).await?);
+    let retained: Option<Uuid> = client
+        .query_one(
+            "SELECT claimed_by_session_id FROM tasks WHERE id = $1",
+            &[&STOPPED_CLAIM],
+        )
+        .await?
+        .get(0);
+    assert_eq!(retained, Some(owner));
+    client
+        .execute(
+            "UPDATE sessions SET status = 'stopped' WHERE id = $1",
+            &[&owner],
+        )
+        .await?;
+    assert!(recover_stale_claim(&fixture.lease, STOPPED_CLAIM, owner, fixture.at).await?);
+    Ok(())
+}

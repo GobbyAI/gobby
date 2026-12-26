@@ -903,3 +903,6 @@ mod capability_refresh_tests {
         assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE1-CUT"));
     }
 }
+
+#[cfg(test)]
+mod pipeline_maintenance_tests;
