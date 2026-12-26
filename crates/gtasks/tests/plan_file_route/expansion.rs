@@ -25,6 +25,9 @@ macro_rules! expansion_case {
     };
 }
 
+#[path = "expansion_output.rs"]
+mod output;
+
 const CASES: [(&str, &str, &str); 12] = [
     expansion_case!("catalog_plans_mcp_get_expansion_run_completed"),
     expansion_case!("catalog_plans_mcp_get_expansion_run_failed"),
