@@ -1096,15 +1096,20 @@ fn same_lease_cancelled_in_doubt_launch_stops_then_retires() -> Result<()> {
 
 #[test]
 fn recovered_live_spawn_transfers_the_requested_claim() -> Result<()> {
-    recovered_live_spawn_claim(true)
+    recovered_live_spawn_claim(true, false)
 }
 
 #[test]
 fn recovered_live_spawn_does_not_transfer_an_unrequested_claim() -> Result<()> {
-    recovered_live_spawn_claim(false)
+    recovered_live_spawn_claim(false, false)
 }
 
-fn recovered_live_spawn_claim(claim: bool) -> Result<()> {
+#[test]
+fn recovered_live_spawn_keeps_the_claim_of_a_third_session() -> Result<()> {
+    recovered_live_spawn_claim(true, true)
+}
+
+fn recovered_live_spawn_claim(claim: bool, moved_claim: bool) -> Result<()> {
     fixture(
         FakeIo {
             lost_hub_replies: 1,
@@ -1118,6 +1123,23 @@ fn recovered_live_spawn_claim(claim: bool) -> Result<()> {
             let run = read_id(&answer, "run_id");
             let child = read_id(&answer, "child_session_id");
             wait_for_phase(pool, run, "uncertain").await?;
+            if moved_claim {
+                pool.get()
+                    .await?
+                    .execute(
+                        "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                        &[&TASK, &CALLER],
+                    )
+                    .await?;
+            } else if !claim {
+                pool.get()
+                    .await?
+                    .execute(
+                        "UPDATE agent_runs SET task_id = $2::text::uuid WHERE id = $1",
+                        &[&run, &TASK],
+                    )
+                    .await?;
+            }
             pool.get()
                 .await?
                 .execute(
@@ -1132,9 +1154,26 @@ fn recovered_live_spawn_claim(claim: bool) -> Result<()> {
             wait_for_status(pool, run, "running")
                 .await
                 .context("live exact terminal was not finalized")?;
-            let expected_owner = if claim { child } else { PARENT.parse()? };
+            let expected_owner = if moved_claim {
+                CALLER.parse()?
+            } else if claim {
+                child
+            } else {
+                PARENT.parse()?
+            };
             assert_eq!(task_owner(pool).await?, expected_owner);
             assert_eq!(receipt_count(pool, run).await?, 1);
+            let receipt_claim: bool = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT (metadata_json->>'claim')::bool FROM inter_session_messages
+                     WHERE message_type = 'agent_started' AND metadata_json->>'run_id' = $1",
+                    &[&run.to_string()],
+                )
+                .await?
+                .get(0);
+            assert_eq!(receipt_claim, claim);
             assert!(io.stopped_terminal.lock().unwrap().is_none());
             Ok(())
         },
