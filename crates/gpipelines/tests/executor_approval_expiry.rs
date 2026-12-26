@@ -10,6 +10,7 @@
 mod executor_support;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gobby_core::domain_error::DomainError;
 use gobby_pipelines::executions::{ExecutionStatus, StepExecution, StepStatus, StepUpdate};
@@ -348,6 +349,49 @@ fn token_can_be_consumed_before_the_deadline() {
     assert_eq!(outcome_without(&approved, TOKEN), "ok:waiting_approval");
     assert_eq!(only_step(&fx, run).status, StepStatus::Pending);
     assert!(only_step(&fx, run).approval_token.is_none());
+}
+
+#[test]
+fn approval_deadline_is_checked_after_waiting_for_the_step_lock() {
+    let Some(fx) = Fixture::new() else { return };
+    let (run, step) = overdue(&fx, PROJECT, "gated", TOKEN, 5);
+    let before = (fx.steps(run), fx.execution(run));
+    fx.sql(&format!(
+        "BEGIN; SELECT id FROM step_executions WHERE id = {step} FOR UPDATE"
+    ));
+    let store = fx.store();
+    let decision = fx.spawn(async move { approve_step(&store, TOKEN, None).await });
+    fx.run(async {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut observe = tokio::time::interval(Duration::from_millis(25));
+            let mut blocked_before_deadline = false;
+            loop {
+                observe.tick().await;
+                let state = fx.query_one(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_locks
+                         WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                     ), started_at + approval_timeout_seconds * INTERVAL '1 second' <= clock_timestamp()
+                     FROM step_executions WHERE id = $1",
+                    &[&step],
+                );
+                let blocked: bool = state.get(0);
+                let expired: bool = state.get(1);
+                assert!(!decision.is_finished(), "decision completed while the step was locked");
+                blocked_before_deadline |= blocked && !expired;
+                if expired {
+                    assert!(blocked_before_deadline && blocked, "observe the live decision wait past the deadline");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("observe the lock and deadline on the fixture database");
+    });
+    fx.sql("COMMIT");
+    let approved = fx.run(decision).expect("approval command finished");
+    assert_eq!(outcome_without(&approved, TOKEN), TOKEN_REFUSED);
+    assert_eq!((fx.steps(run), fx.execution(run)), before);
 }
 
 /// Port rule, narrower than storage/pipelines.py:42-56: an external id and source can name a

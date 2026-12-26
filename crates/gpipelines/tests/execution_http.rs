@@ -409,6 +409,24 @@ fn execution_http_expired_decisions_preserve_settled_rows() {
     };
     let case = &surface.oracle["approvals"];
     surface.seed_definition(&case["http_approve"]["waiting_database"]["execution"]);
+    let refusals = ["approve", "reject"].map(|decision| {
+        let recorded = &case[format!("http_{decision}")];
+        let (_, used) = approval(&surface, decision);
+        let path = format!("/{decision}/{used}");
+        replay(
+            surface.request(Method::POST, &path, Body::empty()),
+            &recorded["decision"],
+        );
+        let reused = surface.request(Method::POST, &path, Body::empty());
+        let unknown = surface.request(
+            Method::POST,
+            &format!("/{decision}/unknown-token"),
+            Body::empty(),
+        );
+        assert_eq!(reused, unknown);
+        replay(unknown.clone(), &recorded["reused_token"]);
+        (decision, unknown)
+    });
     let (id, token) = approval(&surface, "approve");
     let step = surface.fx.steps(id)[0].id;
     surface.fx.sql(&format!(
@@ -417,10 +435,10 @@ fn execution_http_expired_decisions_preserve_settled_rows() {
           WHERE id = {step}"
     ));
     let before = (surface.fx.execution(id), surface.fx.steps(id));
-    for decision in ["approve", "reject"] {
-        replay(
+    for (decision, refusal) in &refusals {
+        assert_eq!(
             surface.request(Method::POST, &format!("/{decision}/{token}"), Body::empty()),
-            &case[format!("http_{decision}")]["reused_token"],
+            *refusal,
         );
         assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
     }
@@ -430,10 +448,10 @@ fn execution_http_expired_decisions_preserve_settled_rows() {
         .expect("settle the expired approval before testing its token");
     surface.assert_persisted(id, &surface.oracle["approval_expiry"]["expired_database"]);
     let before = (surface.fx.execution(id), surface.fx.steps(id));
-    for decision in ["approve", "reject"] {
-        replay(
+    for (decision, refusal) in refusals {
+        assert_eq!(
             surface.request(Method::POST, &format!("/{decision}/{token}"), Body::empty()),
-            &case[format!("http_{decision}")]["reused_token"],
+            refusal,
         );
         assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
     }
@@ -527,4 +545,30 @@ fn execution_http_admission_confines_reads_and_denies_mutations() {
         assert_eq!(status, expected, "{path}: {body}");
     }
     assert_eq!(surface.fx.execution_count(), 2);
+}
+
+#[test]
+fn execution_http_confined_browser_cannot_decide_with_valid_local_token() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let case = &surface.oracle["approvals"]["http_approve"];
+    surface.seed_definition(&case["waiting_database"]["execution"]);
+    let (id, token) = approval(&surface, "approve");
+    let before = (surface.fx.execution(id), surface.fx.steps(id));
+    for decision in ["approve", "reject"] {
+        let path = format!("/{decision}/{token}");
+        let valid = surface
+            .fx
+            .run(surface.send(Method::POST, &path, confined(), Body::empty()));
+        let unknown = surface.fx.run(surface.send(
+            Method::POST,
+            &format!("/{decision}/unknown-token"),
+            confined(),
+            Body::empty(),
+        ));
+        assert_eq!(valid.0, StatusCode::FORBIDDEN, "{decision}");
+        assert_eq!(valid, unknown, "{decision}");
+        assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
+    }
 }
