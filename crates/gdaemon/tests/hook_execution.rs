@@ -4506,12 +4506,14 @@ mod agy {
     #[test]
     fn the_hub_store_ends_an_execution_after_ten_continuations() -> Result<()> {
         let hub = agy_hub()?;
+        // Keep this fresh-receipt budget check within the redelivery grace.
+        // Accounting for carried receipts is tracked in #27397.
+        let now = chrono::Utc::now();
         let mut forced = Vec::new();
         for (turn, execution) in (1..=11).map(|turn| (turn, 7)).chain([(12, 8)]) {
             let delivery = agy(&hub, "PostInvocation", json!({"executionNum": execution}))
                 .envelope(&format!("n-1767225600000-agy-{turn}"));
-            let store =
-                HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(chrono::Utc::now));
+            let store = HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(move || now));
             let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(Arc::new(store)))?;
             let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
             assert_eq!(response["injectSteps"], unforced()["injectSteps"]);
