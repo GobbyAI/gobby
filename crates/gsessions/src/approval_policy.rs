@@ -327,6 +327,9 @@ pub struct PlanScratch<'a> {
     pub provider: &'a str,
     pub home: &'a Path,
     pub temp_roots: &'a [PathBuf],
+    /// The provider's own id of this conversation, once it is known. Grok and AGY keep plan
+    /// files per conversation.
+    pub conversation: Option<&'a str>,
 }
 
 /// Providers and their directory in the user's home (`provider_metadata`, providers/registry.py).

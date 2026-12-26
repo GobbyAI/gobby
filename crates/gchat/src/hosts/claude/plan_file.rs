@@ -34,6 +34,7 @@ impl Chat {
             provider: "claude",
             home: &home,
             temp_roots: &[],
+            conversation: None,
         };
         if !are_plan_mode_write_paths_allowed(tool, fields, &root, &scratch) {
             return;

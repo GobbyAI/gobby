@@ -943,6 +943,7 @@ impl<'a> ScratchRoots<'a> {
             provider: self.provider,
             home: &self.home,
             temp_roots: &self.temp_roots,
+            conversation: None,
         }
     }
 }

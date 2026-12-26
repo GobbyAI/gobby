@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -539,6 +539,7 @@ impl Workspace {
             provider: "claude",
             home: &self.base.path().join("home"),
             temp_roots: &[self.base.path().join("temp")],
+            conversation: None,
         })
     }
 }
@@ -636,84 +637,137 @@ fn plan_mode_admits_only_plan_artifacts_and_scratch_files() {
     assert!(!workspace.plan_allows("Write", &json!({})));
 }
 
+/// Each provider, its directory, and where the conversation `own` keeps its plan files. The
+/// sources are named in crates/gworkflows/tests/rule_1h_paths_plan_write.rs.
+const PLAN_PLACES: [(&str, &str, Option<&str>); 5] = [
+    ("claude", ".claude", Some("plans/new.md")),
+    ("codex", ".codex", None),
+    ("droid", ".factory", Some("specs/new.md")),
+    ("grok", ".grok", Some("sessions/cwd/own/plan.md")),
+    ("agy", ".gemini", Some("antigravity-cli/brain/own/new.md")),
+];
+
+impl Workspace {
+    /// Judges a write below the home directory, which lies in a temporary directory here: a
+    /// path in a provider's directory must not pass as a temporary file.
+    fn home_allows(&self, provider: &str, conversation: Option<&str>, path: &Path) -> bool {
+        let home = self.base.path().join("home");
+        let input = json!({"file_path": home.join(path)});
+        let scratch = PlanScratch {
+            provider,
+            home: &home,
+            temp_roots: std::slice::from_ref(&home),
+            conversation,
+        };
+        are_plan_mode_write_paths_allowed("Write", object(&input), &self.root(), &scratch)
+    }
+}
+
 /// Stricter than Python, which admits every file in the provider's directory. Its settings can
 /// name commands that other sessions run.
 #[test]
-fn plan_mode_admits_only_plan_files_in_the_providers_directory() {
+fn plan_mode_admits_each_providers_own_plan_place_only() {
+    let workspace = Workspace::new();
+    let mut admitted = Vec::new();
+    let mut expected = Vec::new();
+    for (provider, own, place) in PLAN_PLACES.into_iter().chain([("unknown", "", None)]) {
+        expected.extend(place.map(|place| format!("{provider}: {own}/{place}")));
+        for (_, directory, _) in PLAN_PLACES {
+            for path in [
+                "plans/new.md",
+                "plans/new.json",
+                "plans/sub/new.md",
+                "specs/new.md",
+                "specs/new.json",
+                "specs/sub/new.md",
+                "sessions/plan.md",
+                "sessions/cwd/plan.md",
+                "sessions/cwd/own/plan.md",
+                "sessions/cwd/own/notes.md",
+                "sessions/cwd/own/goal/plan.md",
+                "sessions/own/cwd/plan.md",
+                "antigravity-cli/brain/new.md",
+                "antigravity-cli/brain/own/new.md",
+                "antigravity-cli/brain/own/new.json",
+                "antigravity-cli/brain/own/sub/new.md",
+                "antigravity-cli/settings.json",
+                "new.md",
+                "settings.json",
+                "settings.local.json",
+                "agents/new.md",
+                "skills/a/SKILL.md",
+            ] {
+                if workspace.home_allows(provider, Some("own"), &Path::new(directory).join(path)) {
+                    admitted.push(format!("{provider}: {directory}/{path}"));
+                }
+            }
+        }
+    }
+    assert_eq!(admitted, expected);
+}
+
+/// Grok and AGY keep plan files per conversation. A chat gets only its own, and none before
+/// its conversation is known.
+#[test]
+fn plan_mode_admits_no_plan_file_of_another_conversation() {
+    let workspace = Workspace::new();
+    let mut admitted = Vec::new();
+    for (provider, directory, place) in PLAN_PLACES {
+        let Some(place) = place else { continue };
+        for conversation in [None, Some(""), Some("other"), Some("cwd")] {
+            if workspace.home_allows(provider, conversation, &Path::new(directory).join(place)) {
+                admitted.push((provider, conversation));
+            }
+        }
+    }
+    let shared = ["claude", "droid"].map(|provider| {
+        [None, Some(""), Some("other"), Some("cwd")].map(|conversation| (provider, conversation))
+    });
+    assert_eq!(admitted, shared.concat());
+}
+
+#[test]
+fn plan_mode_refuses_a_link_in_place_of_a_plan_file_or_its_folders() {
     use std::os::unix::fs::symlink;
 
     let workspace = Workspace::new();
     let base = workspace.base.path();
-    let home = base.join("home");
+    let outside = base.join("outside");
     let mut admitted = Vec::new();
-    for (provider, directory, other) in [
-        ("claude", ".claude", ".codex"),
-        ("codex", ".codex", ".factory"),
-        ("droid", ".factory", ".grok"),
-        ("grok", ".grok", ".gemini"),
-        ("agy", ".gemini", ".claude"),
-    ] {
-        let own = home.join(directory);
-        let plans = own.join("plans");
-        for directory in [
-            &plans.join("sub"),
-            &own.join("agents"),
-            &own.join("skills/a"),
-        ] {
-            fs::create_dir_all(directory).expect("create directory");
-        }
+    for (provider, directory, place) in PLAN_PLACES {
+        let Some(place) = place else { continue };
+        let own = base.join("home").join(directory);
+        let file = own.join(place);
+        fs::create_dir_all(own.join("agents")).expect("create directory");
+        fs::create_dir_all(file.parent().expect("plan folder")).expect("create directory");
         fs::write(own.join("settings.json"), "{}").expect("write settings");
-        symlink(own.join("settings.json"), plans.join("settings.md")).expect("create link");
-        symlink(base.join("outside/new.md"), plans.join("out.md")).expect("create link");
-        let mut judge = |case: &str, path: PathBuf| {
-            let input = json!({"file_path": path});
-            let scratch = PlanScratch {
-                provider,
-                home: &home,
-                temp_roots: &[base.join("temp")],
-            };
-            if are_plan_mode_write_paths_allowed(
-                "Write",
-                object(&input),
-                &workspace.root(),
-                &scratch,
-            ) {
-                admitted.push(format!("{provider}: {case}"));
+        for target in [own.join("settings.json"), outside.join("new.md")] {
+            symlink(&target, &file).expect("create link");
+            if workspace.home_allows(provider, Some("own"), &file) {
+                admitted.push(format!("{provider}: {place} links to {}", target.display()));
             }
-        };
-        for path in [
-            "plans/new.md",
-            "settings.json",
-            "settings.local.json",
-            "agents/new.md",
-            "skills/a/SKILL.md",
-            "new.md",
-            "plans/sub/new.md",
-            "plans/new.json",
-            "plans/settings.md",
-            "plans/out.md",
-            "plans",
-        ] {
-            judge(path, own.join(path));
+            fs::remove_file(&file).expect("remove link");
         }
-        judge("another provider", home.join(other).join("plans/new.md"));
-        for (case, target) in [
-            ("plans links to agents", own.join("agents")),
-            ("plans links outside", base.join("outside")),
-        ] {
-            fs::remove_dir_all(&plans)
-                .or_else(|_| fs::remove_file(&plans))
-                .expect("remove plans");
-            symlink(target, &plans).expect("create link");
-            judge(case, plans.join("new.md"));
+        for folder in Path::new(place).ancestors().skip(1) {
+            if folder.as_os_str().is_empty() {
+                break;
+            }
+            let folder = own.join(folder);
+            fs::remove_dir_all(&folder).expect("remove folder");
+            for target in [&own.join("agents"), &outside] {
+                symlink(target, &folder).expect("create link");
+                if workspace.home_allows(provider, Some("own"), &file) {
+                    admitted.push(format!(
+                        "{provider}: {} links to {}",
+                        folder.display(),
+                        target.display()
+                    ));
+                }
+                fs::remove_file(&folder).expect("remove link");
+            }
         }
-        fs::remove_file(&plans).expect("remove link");
     }
-    assert_eq!(
-        admitted,
-        ["claude", "codex", "droid", "grok", "agy"]
-            .map(|provider| format!("{provider}: plans/new.md"))
-    );
+    assert!(admitted.is_empty(), "{admitted:#?}");
 }
 
 #[test]

@@ -40,9 +40,10 @@ fn input(path: impl AsRef<Path>) -> Json {
     json!({"file_path": path.as_ref()})
 }
 
+/// The active provider has a real name, because the name decides where its plan files lie.
 fn dirs() -> Vec<(String, String)> {
     vec![
-        ("active".into(), ".active".into()),
+        ("claude".into(), ".active".into()),
         ("inactive".into(), ".inactive".into()),
     ]
 }
@@ -222,16 +223,16 @@ fn hub_plan_write_uses_trusted_context_and_requires_every_target() {
         .map(|(label, tool, current, expected)| {
             (
                 label,
-                local(&host, PLAN_WRITE, &write(tool, "active", current)),
+                local(&host, PLAN_WRITE, &write(tool, "claude", current)),
                 Some(expected),
             )
         }),
     );
-    let mut injected = write(input(CURRENT), "active", false);
+    let mut injected = write(input(CURRENT), "claude", false);
     injected
         .keywords
         .push(("project_path".into(), value(&json!("/untrusted"))));
-    let mut event_keyword = write(json!({}), "active", false);
+    let mut event_keyword = write(json!({}), "claude", false);
     event_keyword.keywords.push((
         "event_data".into(),
         value(&json!({"canonical_file_path": CURRENT})),
@@ -252,13 +253,13 @@ fn hub_plan_write_uses_trusted_context_and_requires_every_target() {
             local(
                 &host,
                 PLAN_WRITE,
-                &args(&[input(".gobby/plans/other.md"), json!("active")]),
+                &args(&[input(".gobby/plans/other.md"), json!("claude")]),
             ),
             Some(true),
         ),
         (
             "no structured or canonical path",
-            local(&hub.host(), PLAN_WRITE, &write(json!({}), "active", false)),
+            local(&hub.host(), PLAN_WRITE, &write(json!({}), "claude", false)),
             Some(false),
         ),
     ]);
@@ -274,10 +275,10 @@ fn hub_current_artifact_checks_both_spelling_and_resolution() {
     fs::write(&artifact, "").expect("canonical file");
     fs::write(&elsewhere, "").expect("other file");
     symlink(&artifact, &alias).expect("alias link");
-    let alias_result = local(&host, PLAN_WRITE, &write(input(alias), "active", true));
+    let alias_result = local(&host, PLAN_WRITE, &write(input(alias), "claude", true));
     fs::remove_file(&artifact).expect("remove fixture file");
     symlink(&elsewhere, &artifact).expect("canonical name redirected");
-    let other_result = local(&host, PLAN_WRITE, &write(input(CURRENT), "active", true));
+    let other_result = local(&host, PLAN_WRITE, &write(input(CURRENT), "claude", true));
     let no_project = PathHost {
         plan_project_path: None,
         ..host.clone()
@@ -304,7 +305,7 @@ fn hub_current_artifact_checks_both_spelling_and_resolution() {
             local(
                 &no_project,
                 PLAN_WRITE,
-                &write(input(CURRENT), "active", true),
+                &write(input(CURRENT), "claude", true),
             ),
             Some(false),
         ),
@@ -313,7 +314,7 @@ fn hub_current_artifact_checks_both_spelling_and_resolution() {
             local(
                 &no_project,
                 PLAN_WRITE,
-                &write(input(hub.temp.join("note")), "active", false),
+                &write(input(hub.temp.join("note")), "claude", false),
             ),
             Some(true),
         ),
@@ -322,7 +323,7 @@ fn hub_current_artifact_checks_both_spelling_and_resolution() {
             local(
                 &invalid_project,
                 PLAN_WRITE,
-                &write(input(hub.temp.join("note")), "active", false),
+                &write(input(hub.temp.join("note")), "claude", false),
             ),
             Some(false),
         ),
@@ -344,14 +345,14 @@ fn hub_scratch_checks_provider_roots_before_temp() {
     }
     let linked = PathHost {
         plan_provider_dirs: vec![
-            ("active".into(), ".active".into()),
+            ("claude".into(), ".active".into()),
             ("inactive".into(), ".inactive-link".into()),
         ],
         ..host.clone()
     };
     let escaped = PathHost {
         plan_provider_dirs: vec![
-            ("active".into(), ".inactive-link".into()),
+            ("claude".into(), ".inactive-link".into()),
             ("inactive".into(), ".inactive".into()),
         ],
         ..host.clone()
@@ -363,7 +364,7 @@ fn hub_scratch_checks_provider_roots_before_temp() {
     let nested_first = PathHost {
         plan_provider_dirs: vec![
             ("inactive".into(), ".active/plans".into()),
-            ("active".into(), ".active".into()),
+            ("claude".into(), ".active".into()),
         ],
         ..host.clone()
     };
@@ -383,17 +384,17 @@ fn hub_scratch_checks_provider_roots_before_temp() {
     check([
         (
             "active directory",
-            when(&host, input(active.join("plans/draft.md")), " ACTIVE "),
+            when(&host, input(active.join("plans/draft.md")), " CLAUDE "),
             Some(true),
         ),
         (
             "home-relative active directory",
-            when(&host, input("~/.active/plans/draft.md"), "active"),
+            when(&host, input("~/.active/plans/draft.md"), "claude"),
             Some(true),
         ),
         (
             "OS temp",
-            when(&host, input(hub.temp.join("draft")), "active"),
+            when(&host, input(hub.temp.join("draft")), "claude"),
             Some(true),
         ),
         (
@@ -401,7 +402,7 @@ fn hub_scratch_checks_provider_roots_before_temp() {
             local(
                 &host,
                 PLAN_WRITE,
-                &write(input(hub.temp.join("draft")), "active", true),
+                &write(input(hub.temp.join("draft")), "claude", true),
             ),
             Some(true),
         ),
@@ -416,32 +417,32 @@ fn hub_scratch_checks_provider_roots_before_temp() {
         ),
         (
             "POSIX temp",
-            when(&host, input("/tmp/pair-f-draft"), "active"),
+            when(&host, input("/tmp/pair-f-draft"), "claude"),
             Some(true),
         ),
         (
             "relative scratch rejected",
-            when(&no_project, input(".active/plans/draft.md"), "active"),
+            when(&no_project, input(".active/plans/draft.md"), "claude"),
             Some(false),
         ),
         (
             "home-relative scratch without a project",
-            when(&no_project, input("~/.active/plans/draft.md"), "active"),
+            when(&no_project, input("~/.active/plans/draft.md"), "claude"),
             Some(true),
         ),
         (
             "looping project plan link",
-            when(&host, input(".gobby/plans/loop.md"), "active"),
+            when(&host, input(".gobby/plans/loop.md"), "claude"),
             Some(false),
         ),
         (
             "looping scratch link",
-            when(&host, input(hub.temp.join("loop")), "active"),
+            when(&host, input(hub.temp.join("loop")), "claude"),
             Some(false),
         ),
         (
             "path below looping scratch link",
-            when(&host, input(hub.temp.join("loop/x")), "active"),
+            when(&host, input(hub.temp.join("loop/x")), "claude"),
             Some(false),
         ),
         (
@@ -456,12 +457,12 @@ fn hub_scratch_checks_provider_roots_before_temp() {
         ),
         (
             "empty metadata denies scratch",
-            when(&missing_metadata, input(hub.temp.join("draft")), "active"),
+            when(&missing_metadata, input(hub.temp.join("draft")), "claude"),
             Some(false),
         ),
         (
             "inactive under temp",
-            when(&host, input(inactive.join("plans/draft.md")), "active"),
+            when(&host, input(inactive.join("plans/draft.md")), "claude"),
             Some(false),
         ),
         (
@@ -469,23 +470,23 @@ fn hub_scratch_checks_provider_roots_before_temp() {
             when(
                 &host,
                 input(active.join("../.inactive/plans/draft.md")),
-                "active",
+                "claude",
             ),
             Some(false),
         ),
         (
             "inactive symlink into temp",
-            when(&linked, input(foreign.join("draft")), "active"),
+            when(&linked, input(foreign.join("draft")), "claude"),
             Some(false),
         ),
         (
             "candidate symlink to inactive root",
-            when(&linked, input(active.join("escape/draft")), "active"),
+            when(&linked, input(active.join("escape/draft")), "claude"),
             Some(false),
         ),
         (
             "active provider root escapes home",
-            when(&escaped, input(foreign.join("draft")), "active"),
+            when(&escaped, input(foreign.join("draft")), "claude"),
             Some(false),
         ),
         (
@@ -493,7 +494,7 @@ fn hub_scratch_checks_provider_roots_before_temp() {
             when(
                 &nested_first,
                 input(active.join("plans/draft.md")),
-                "active",
+                "claude",
             ),
             Some(false),
         ),
@@ -502,13 +503,13 @@ fn hub_scratch_checks_provider_roots_before_temp() {
             when(
                 &parent_first,
                 input(active.join("plans/draft.md")),
-                "active",
+                "claude",
             ),
             Some(true),
         ),
         (
             "unusable configured temp leaves POSIX temp available",
-            when(&unavailable_temp, input("/tmp/pair-f-draft"), "active"),
+            when(&unavailable_temp, input("/tmp/pair-f-draft"), "claude"),
             Some(true),
         ),
     ]);
@@ -603,7 +604,7 @@ fn node_plan_write_uses_only_resolved_node_targets_and_roots() {
             host,
             &mut NativeCompiler,
             PLAN_WRITE,
-            &write(input(path), "active", current),
+            &write(input(path), "claude", current),
         )
     };
     let unavailable = PathHost {
@@ -703,7 +704,7 @@ fn hub_provider_directory_admits_only_its_plan_files() {
     let hub = Hub::new();
     let host = hub.host();
     let active = hub.home.join(".active");
-    let when = |tool| local(&host, PLAN_WRITE, &write(tool, "active", false));
+    let when = |tool| local(&host, PLAN_WRITE, &write(tool, "claude", false));
     let plan = active.join("plans/draft.md");
     // Judged before `plans` exists: a provider without the directory gets no wider access.
     let refused =
@@ -736,11 +737,150 @@ fn hub_provider_directory_admits_only_its_plan_files() {
             local(
                 &linked.host(),
                 PLAN_WRITE,
-                &write(input("~/.active/plans/draft.md"), "active", false),
+                &write(input("~/.active/plans/draft.md"), "claude", false),
             ),
             Some(false),
         ),
     ]));
+}
+
+fn on_node(host: &PathHost, args: &Args) -> Reply {
+    let checkout = LocalCheckout::default();
+    let mut node = Node::default();
+    let mut reads = CheckoutReads::new(
+        EpochScope::Remote(MACHINE),
+        "/node/work",
+        &checkout,
+        &mut node,
+    );
+    call_path_helper(&mut reads, host, &mut NativeCompiler, PLAN_WRITE, args)
+}
+
+/// Each provider, its directory, and where it keeps its own plan files. Sources, read
+/// 2026-12-26 without running a provider:
+/// - claude: `.claude/plans/`, src/gobby/servers/session_changes.py.
+/// - codex: no plan file found, so nothing is admitted.
+/// - droid: 15 dated plan files directly in `.factory/specs`.
+/// - grok: its user guide, 19-plan-mode.md, "The Plan File":
+///   `sessions/<cwd>/<session-id>/plan.md`.
+/// - agy: one `implementation_plan.md` of 2026-05-22 in a conversation's directory, with the
+///   metadata type `ARTIFACT_TYPE_IMPLEMENTATION_PLAN`. Other names occur beside it.
+const PLAN_PLACES: [(&str, &str, Option<&str>); 5] = [
+    ("claude", ".claude", Some("plans/draft.md")),
+    ("codex", ".codex", None),
+    ("droid", ".factory", Some("specs/draft.md")),
+    ("grok", ".grok", Some("sessions/cwd/own/plan.md")),
+    ("agy", ".gemini", Some("antigravity-cli/brain/own/draft.md")),
+];
+
+/// Paths tried in every provider's directory: each plan place, one level above and below it,
+/// its neighbors, and files that configure a provider.
+const TRIED: [&str; 21] = [
+    "plans/draft.md",
+    "plans/draft.json",
+    "plans/sub/draft.md",
+    "specs/draft.md",
+    "specs/draft.json",
+    "specs/sub/draft.md",
+    "sessions/plan.md",
+    "sessions/cwd/plan.md",
+    "sessions/cwd/own/plan.md",
+    "sessions/cwd/own/notes.md",
+    "sessions/cwd/own/goal/plan.md",
+    "antigravity-cli/brain/draft.md",
+    "antigravity-cli/brain/own/draft.md",
+    "antigravity-cli/brain/own/draft.json",
+    "antigravity-cli/brain/own/sub/draft.md",
+    "antigravity-cli/settings.json",
+    "draft.md",
+    "settings.json",
+    "hooks/start.sh",
+    "skills/sample/SKILL.md",
+    "commands/sample.md",
+];
+
+/// Every provider may write its own plan place and nothing else in any provider's directory.
+/// An unknown provider may write none.
+fn check_plan_places(home: &Path, judge: impl Fn(&PathHost, &Args) -> Reply, host: PathHost) {
+    let host = PathHost {
+        plan_provider_dirs: PLAN_PLACES
+            .map(|(provider, directory, _)| (provider.into(), directory.into()))
+            .into(),
+        ..host
+    };
+    let mut wrong = Vec::new();
+    for (provider, own, place) in PLAN_PLACES.into_iter().chain([("unknown", "", None)]) {
+        for (_, directory, _) in PLAN_PLACES {
+            for path in TRIED {
+                let target = home.join(directory).join(path);
+                let expected = directory == own && Some(path) == place;
+                let reply = judge(&host, &write(input(&target), provider, false));
+                if !matches!(reply, Some(Ok(Value::Bool(actual))) if actual == expected) {
+                    wrong.push(format!("{provider}, {directory}/{path}: {reply:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn hub_admits_each_providers_own_plan_place_only() {
+    let hub = Hub::new();
+    check_plan_places(
+        &hub.home,
+        |host, args| local(host, PLAN_WRITE, args),
+        hub.host(),
+    );
+}
+
+#[test]
+fn node_admits_each_providers_own_plan_place_only() {
+    let host = PathHost {
+        plan_project_path: Some("/node/work".into()),
+        ..PathHost::default()
+    };
+    check_plan_places(Path::new("/node/home"), on_node, host);
+}
+
+#[test]
+fn hub_refuses_a_link_in_place_of_a_plan_file_or_its_folders() {
+    let mut wrong = Vec::new();
+    for (provider, directory, place) in PLAN_PLACES {
+        let Some(place) = place else { continue };
+        let hub = Hub::new();
+        let host = PathHost {
+            plan_provider_dirs: vec![(provider.into(), directory.into())],
+            ..hub.host()
+        };
+        let own = hub.home.join(directory);
+        let file = own.join(place);
+        fs::create_dir_all(own.join("commands")).expect("commands directory");
+        fs::create_dir_all(file.parent().expect("plan folder")).expect("plan folder");
+        fs::write(own.join("settings.json"), "{}").expect("settings file");
+        let judge = || local(&host, PLAN_WRITE, &write(input(&file), provider, false));
+
+        symlink(own.join("settings.json"), &file).expect("linked plan file");
+        let linked_file = judge();
+        fs::remove_file(&file).expect("remove link");
+        let mut replies = vec![(place.to_owned(), linked_file)];
+        for folder in Path::new(place).ancestors().skip(1) {
+            if folder.as_os_str().is_empty() {
+                break;
+            }
+            fs::remove_dir_all(own.join(folder)).expect("remove folder");
+            symlink(own.join("commands"), own.join(folder)).expect("linked folder");
+            replies.push((folder.display().to_string(), judge()));
+            fs::remove_file(own.join(folder)).expect("remove link");
+        }
+        wrong.extend(
+            replies
+                .into_iter()
+                .filter(|(_, reply)| !matches!(reply, Some(Ok(Value::Bool(false)))))
+                .map(|(link, _)| format!("{provider}: {link} is a link")),
+        );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -750,23 +890,7 @@ fn node_provider_directory_admits_only_its_plan_files() {
         plan_provider_dirs: dirs(),
         ..PathHost::default()
     };
-    let when = |tool| {
-        let checkout = LocalCheckout::default();
-        let mut node = Node::default();
-        let mut reads = CheckoutReads::new(
-            EpochScope::Remote(MACHINE),
-            "/node/work",
-            &checkout,
-            &mut node,
-        );
-        call_path_helper(
-            &mut reads,
-            &host,
-            &mut NativeCompiler,
-            PLAN_WRITE,
-            &write(tool, "active", false),
-        )
-    };
+    let when = |tool| on_node(&host, &write(tool, "claude", false));
     let active = Path::new("/node/home/.active");
     let plan = active.join("plans/draft.md");
     let refused =
@@ -837,7 +961,7 @@ fn node_plan_write_requires_available_roots_even_without_scratch() {
     check([
         (
             "node plan with an unavailable provider root",
-            answer(true, "active"),
+            answer(true, "claude"),
             Some(false),
         ),
         (
