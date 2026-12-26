@@ -2,7 +2,7 @@
 #[cfg(unix)]
 use super::*;
 #[cfg(unix)]
-use gobby_daemon::node_commands::{CONTRACT_VERSION, SpawnPayload};
+use gobby_daemon::node_commands::{CONTRACT_VERSION, DroidMode, SpawnPayload};
 #[cfg(unix)]
 use gobby_daemon::nodes::agents::{
     agy_gate::ensure_agy_support_within,
@@ -888,6 +888,142 @@ async fn launch_spawns_and_commits() -> Result<()> {
     ] {
         assert!(!fs::read_to_string(path)?.contains(token));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn droid_launch_fixture(mode: DroidMode, resume: Option<&str>) -> Result<LaunchFixture> {
+    let mut fixture = LaunchFixture::new().await?;
+    executable(&fixture.tree.path("bin").join("droid"), "exit 0")?;
+    fixture.payload.provider = "droid".into();
+    fixture.payload.droid_mode = mode;
+    fixture.payload.resume_session_id = resume.map(str::to_owned);
+    Ok(fixture)
+}
+
+#[cfg(unix)]
+fn droid_settings_from_spawn(fixture: &LaunchFixture) -> Result<(PathBuf, Vec<String>)> {
+    let requests = fixture.host.requests();
+    let spawn = requests
+        .iter()
+        .find(|request| request["method"] == "spawn")
+        .context("Droid spawn")?;
+    let argv: Vec<String> = serde_json::from_value(spawn["argv"].clone())?;
+    let executable = fixture.tree.path("bin").join("droid");
+    let executable = fs::canonicalize(executable)?;
+    let provider = argv
+        .iter()
+        .position(|arg| Path::new(arg) == executable)
+        .context("fake Droid executable in spawn")?;
+    let argv = argv[provider + 1..].to_vec();
+    let mut settings = argv.windows(2).filter(|pair| pair[0] == "--settings");
+    let path = PathBuf::from(&settings.next().context("provider settings path")?[1]);
+    assert!(settings.next().is_none(), "one provider settings argument");
+    Ok((path, argv))
+}
+
+#[cfg(unix)]
+fn verify_droid_settings_file(fixture: &LaunchFixture, path: &Path) -> Result<()> {
+    assert!(path.is_absolute());
+    assert!(fs::symlink_metadata(path)?.is_file());
+    assert!(fs::canonicalize(path)?.starts_with(&fixture.agents.home));
+    assert_eq!(file_mode(path)?, 0o600);
+    assert_eq!(
+        file_mode(path.parent().context("settings directory")?)?,
+        0o700
+    );
+    let settings: Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(settings, json!({"hooks": {"hooksDisabled": false}}));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_fresh_exec_delivers_private_settings_to_the_host() -> Result<()> {
+    let fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.launch().await?;
+    let (path, argv) = droid_settings_from_spawn(&fixture)?;
+    assert_eq!(argv.first().map(String::as_str), Some("exec"));
+    assert!(!argv.iter().any(|arg| arg == "--session-id"));
+    verify_droid_settings_file(&fixture, &path)?;
+    assert!(path.exists(), "keep the settings while the child is live");
+    fixture.host.clear_inventory();
+    reconcile(&fixture.agents).await?;
+    assert!(!path.exists(), "remove settings after confirmed child exit");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_resume_exec_delivers_private_settings_to_the_host() -> Result<()> {
+    let fixture = droid_launch_fixture(DroidMode::Exec, Some("fixture-resume")).await?;
+    fixture.launch().await?;
+    let (path, argv) = droid_settings_from_spawn(&fixture)?;
+    assert_eq!(argv.first().map(String::as_str), Some("exec"));
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--session-id", "fixture-resume"])
+    );
+    verify_droid_settings_file(&fixture, &path)?;
+    {
+        let mut state = fixture.agents.state.lock().await;
+        state
+            .cancelled
+            .insert(fixture.payload.run_id.clone(), u64::MAX);
+        state.commit(&fixture.agents.home, &fixture.agents.changed)?;
+    }
+    reconcile(&fixture.agents).await?;
+    assert!(path.exists(), "cancel alone does not prove child exit");
+    fixture.host.clear_inventory();
+    reconcile(&fixture.agents).await?;
+    assert!(
+        !path.exists(),
+        "remove settings after cancelled child is gone"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_interactive_refuses_before_contacting_terminal_host() -> Result<()> {
+    let fixture = droid_launch_fixture(DroidMode::Interactive, None).await?;
+    let failure = launch_with(
+        &fixture.agents,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.tree.path("workspace"),
+    )
+    .await
+    .expect_err("unwitnessed interactive launch must refuse");
+    assert_eq!(failure.reason, ExitReason::PrepareFailed);
+    assert!(
+        !fixture
+            .host
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "spawn")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_refused_commit_removes_settings_after_aborting_child() -> Result<()> {
+    let fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.host.reject_next_commit();
+    let failure = launch_with(
+        &fixture.agents,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.tree.path("workspace"),
+    )
+    .await
+    .expect_err("fake host refused commit");
+    let (path, _) = droid_settings_from_spawn(&fixture)?;
+    assert_eq!(failure.reason, ExitReason::LaunchFailed);
+    assert!(!path.exists(), "remove settings after the aborted start");
     Ok(())
 }
 
