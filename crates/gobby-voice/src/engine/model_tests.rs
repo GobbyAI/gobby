@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,6 +22,35 @@ const FIRST_MISSING: &str = "config.json";
 const PINS: &[(PinnedArtifact, u64)] = &test_pins(3);
 const SHORT_PIN: &[(PinnedArtifact, u64)] = &test_pins(2);
 const LONG_PIN: &[(PinnedArtifact, u64)] = &test_pins(4);
+
+pub(super) fn fixture_paths(executable: PathBuf, model_dir: PathBuf) -> LocalSpeechPaths {
+    LocalSpeechPaths::from_pins(executable, model_dir, PINS)
+}
+
+fn private_folder(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn write_model(root: &Path, filename: &str, bytes: &[u8]) {
+    let path = root.join(filename);
+    private_folder(path.parent().unwrap());
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+pub(super) fn write_fixture_models(root: &Path) {
+    for (pin, _) in PINS {
+        write_model(root, pin.filename, BYTES);
+    }
+}
 
 const fn test_pins(config_len: u64) -> [(PinnedArtifact, u64); 7] {
     [
@@ -95,9 +124,9 @@ async fn fixture() -> Fixture {
     script.push_str("exec /bin/sleep 12\n");
     std::fs::write(&executable, script).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir(&model_dir).unwrap();
-    std::fs::write(model_dir.join(PINS[0].0.filename), BYTES).unwrap();
-    let mut paths = LocalSpeechPaths::from_pins(executable, model_dir, PINS);
+    private_folder(&model_dir);
+    write_model(&model_dir, PINS[0].0.filename, BYTES);
+    let mut paths = fixture_paths(executable, model_dir);
     let (requests_tx, requests) = mpsc::unbounded_channel();
     paths.test_download = Some(DownloadSource::Stream(requests_tx));
     Fixture {
@@ -267,9 +296,7 @@ async fn try_invalid_body(pins: &'static [(PinnedArtifact, u64)], body: Body) ->
     let mut fixture = fixture().await;
     fixture.paths.pins = pins;
     for (pin, _) in pins.iter().filter(|(pin, _)| pin.filename != FIRST_MISSING) {
-        let path = fixture.paths.model_dir.join(pin.filename);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, BYTES).unwrap();
+        write_model(&fixture.paths.model_dir, pin.filename, BYTES);
     }
     let engine = fixture.engine();
     let speech = engine.synthesize("first").await.unwrap();

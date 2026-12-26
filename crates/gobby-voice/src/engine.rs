@@ -13,6 +13,8 @@ mod local;
 mod model_pins;
 #[cfg(all(test, unix))]
 mod model_tests;
+#[cfg(all(test, unix))]
+mod reply_tests;
 mod runtime;
 
 pub use runtime::SpeechRuntime;

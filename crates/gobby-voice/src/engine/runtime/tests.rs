@@ -8,6 +8,7 @@ use tempfile::TempDir;
 use tokio::time::{advance, pause, resume, sleep, timeout};
 
 use super::*;
+use crate::engine::model_tests::{fixture_paths, write_fixture_models};
 
 const BOUND: Duration = Duration::from_secs(8);
 
@@ -33,14 +34,14 @@ impl Fixture {
             ),
         };
         Self {
-            paths: LocalSpeechPaths::new(dir.path().join("fake-gvoice"), dir.path().to_owned()),
+            paths: fixture_paths(dir.path().join("fake-gvoice"), dir.path().to_owned()),
             _dir: dir,
             epoch,
         }
     }
 
     fn provision_weights(&self) {
-        std::fs::write(self.paths.model_dir.join("model.safetensors"), b"fixture").unwrap();
+        write_fixture_models(&self.paths.model_dir);
     }
 
     async fn install_ready_child(&self) {
