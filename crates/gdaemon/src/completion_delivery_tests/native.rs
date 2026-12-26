@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 use super::{RUN, subscribers_database};
 
+#[path = "wake_intent.rs"]
+mod wake_intent;
+
 const DEPLOYMENT: &str = "native-completion-test";
 const MACHINE: Uuid = Uuid::from_u128(0x5201);
 const FOREIGN: Uuid = Uuid::from_u128(0x5202);
@@ -239,10 +242,12 @@ async fn native_delivery_matches_the_recorded_plain_and_signoff_notices() -> Res
     )?;
     // The Existing worker entry supplies the stored error, even when it is null.
     expected["error"] = Value::Null;
-    assert_eq!(
-        hub.notices(RUN).await?,
-        vec![(FIRST, message.into(), expected)]
-    );
+    // Routing state is separate from the notice fields recorded by the Python oracle.
+    let mut notices = hub.notices(RUN).await?;
+    for (_, _, metadata) in &mut notices {
+        metadata.as_object_mut().unwrap().remove("wake_requested");
+    }
+    assert_eq!(notices, vec![(FIRST, message.into(), expected)]);
     assert!(hub.subscribers(RUN).await?.is_empty());
 
     let signed = Uuid::new_v4();
