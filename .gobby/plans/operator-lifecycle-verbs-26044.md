@@ -544,6 +544,8 @@ Targets:
 - `crates/gclient/src/command/service/launchd.rs`
 - `crates/gclient/src/command/service/systemd.rs`
 - `crates/gclient/src/command/service/tests.rs`
+- `crates/gcore/src/pid_file.rs`
+- `crates/gcore/tests/pid_file_record.rs`
 
 **Research context:**
 
@@ -551,6 +553,7 @@ Targets:
 - The unit is Rust text with the fields of the two templates under `src/gobby/install/shared/services/`. It runs `gdaemon serve` from the resolved gdaemon, named by its absolute path, with the home as working directory and the installing shell's PATH with gdaemon's directory first. It carries no `GOBBY_BACKEND_COMMAND` and names no Python. No uv step runs.
 - Install prints no `Python:` or `CLI:` line, names the distribution, and prints that distribution's upgrade line.
 - Install and enable reserve the commanded start (1.2). When the service manager never starts the unit, release the reservation; Python leaves it live for 30 seconds (`docs/port/record.md`, line 2664).
+- 1.2 has only the operator's unconditional cancellation, which could remove a newer reservation. This leaf adds a cancellation to gobby-core that compares the issued nonce and nonce path with the current reservation under its lock. A mismatch leaves both files untouched. The wire format and the unconditional cancellation stay.
 - `service.rs` exports the start, stop and restart calls that 3.2, 3.3 and 3.4 use.
 - Goldens: every `cli_v1a_service` case; install takes a fixture copy (D9). Test to replay: `tests/cli/test_cli_service.py`. Path values are quoted for XML and for systemd. Security read required.
 
@@ -564,6 +567,7 @@ Targets:
 - 3.5.4 - A manager that starts nothing leaves no reservation. test: `crates/gclient/src/command/service/tests.rs::a_failed_enable_releases_the_reservation`.
 - 3.5.5 - Tests write to temporary unit directories only. test: `crates/gclient/src/command/service/tests.rs::unit_paths_stay_in_the_test_home`.
 - 3.5.6 - A reservation that gclient issues at 1800000000.0000067 is expired at 1800000030.0000067, with the features that gclient ships. test: `crates/gclient/src/command/service/tests.rs::a_reservation_expires_exactly`.
+- 3.5.7 - A cancellation with the issued nonce removes that reservation, and a newer reservation survives it. test: `crates/gcore/tests/pid_file_record.rs::a_late_cancel_keeps_a_newer_reservation`.
 
 ### 3.6 status (depends: 1.4, 2.3, 3.1, 3.5)
 `kind: deliverable`
