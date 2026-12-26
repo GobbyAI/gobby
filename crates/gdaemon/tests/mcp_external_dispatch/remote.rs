@@ -10,6 +10,9 @@ use axum::http::{Method, Response, StatusCode};
 use futures_util::stream;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, mpsc};
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
 
 use super::*;
 
@@ -43,6 +46,20 @@ impl Write for CapturedLog {
     }
 }
 
+fn capture_daemon_log() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    let routes = tracing_subscriber::fmt::layer()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_filter(filter_fn(|record| {
+            gobby_daemon::logging::classify::surface_for_target(record.target()).is_some()
+        }));
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(routes));
+    tracing::trace!(target: "gobby.mcp", "MCP fixture log capture started");
+    (captured, guard)
+}
+
 #[derive(Default)]
 struct Peer {
     stream: Mutex<Option<mpsc::Sender<String>>>,
@@ -52,6 +69,7 @@ struct Peer {
     late_id: Mutex<Option<Value>>,
     late_started: Notify,
     late_sent: Notify,
+    connect_started: Notify,
 }
 
 fn response(status: StatusCode, kind: &str, body: impl Into<Body>) -> Response<Body> {
@@ -97,6 +115,7 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     }
     let legacy = path == "/messages";
     let wire_auth = path == "/wire-auth";
+    let hang_connect = path == "/held-connect";
     let redact = path == "/redact";
     if redact
         && !request
@@ -136,6 +155,10 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     };
     let mut answer = json!({"jsonrpc": "2.0", "id": id});
     match message["method"].as_str() {
+        Some("initialize") if hang_connect => {
+            peer.connect_started.notify_one();
+            return std::future::pending().await;
+        }
         Some("initialize") if wire_auth => {
             peer.calls.fetch_add(1, Ordering::Relaxed);
             return with_wire_headers(response(
@@ -228,6 +251,35 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
 
 #[path = "wire.rs"]
 mod wire;
+
+#[tokio::test]
+async fn shutdown_interrupts_an_unanswered_initialize() -> Result<()> {
+    let world = World::new().await?;
+    let peer = Arc::new(Peer::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/held-connect", listener.local_addr()?);
+    let app = Router::new().fallback(handle).with_state(peer.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    world.server(SERVER, "http", Some(&url)).await?;
+    let entry = world.entry(true);
+
+    let call = call(&entry, PROJECT, SERVER, "echo", json!({}), None, 12.0);
+    let shutdown = async {
+        tokio::time::timeout(WAIT, peer.connect_started.notified())
+            .await
+            .context("the fixture did not receive initialize")?;
+        tokio::time::timeout(WAIT, world.backend.shutdown())
+            .await
+            .context("shutdown waited for a hanging initialize")?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (reply, stopped) = tokio::join!(call, shutdown);
+    server.abort();
+    stopped?;
+    assert!(!matches!(reply.form, RestForm::ToolResult));
+    assert!(world.backend.status().iter().all(|row| !row.connected));
+    Ok(())
+}
 
 #[tokio::test]
 async fn known_secret_values_are_removed_from_application_results_and_inventory() -> Result<()> {
@@ -389,14 +441,7 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
 
 #[tokio::test]
 async fn external_http_and_sse_use_gateway_tool_result_and_failure_forms() -> Result<()> {
-    let captured = CapturedLog::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _logs = tracing::subscriber::set_default(subscriber);
+    let (captured, _logs) = capture_daemon_log();
     let world = World::new().await?;
     let peer = Arc::new(Peer::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -434,6 +479,8 @@ async fn external_http_and_sse_use_gateway_tool_result_and_failure_forms() -> Re
     world.backend.shutdown().await;
     server.abort();
     let capture = captured.0.lock().unwrap();
-    assert!(!String::from_utf8_lossy(&capture).contains(RAW_DETAIL));
+    let captured = String::from_utf8_lossy(&capture);
+    assert!(captured.contains("MCP fixture log capture started"));
+    assert!(!captured.contains(RAW_DETAIL));
     Ok(())
 }

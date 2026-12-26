@@ -107,6 +107,13 @@ impl NativeRuntime {
         self.tools.as_ref()
     }
 
+    /// Drain the explicitly composed external backend before the owner drops its runtime.
+    pub(crate) async fn shutdown_external(&self) {
+        if let Some(external) = self.tools().and_then(|tools| tools.external()) {
+            external.shutdown().await;
+        }
+    }
+
     /// The Host and Origin allowance read at start, or none when the mount serves nothing
     /// natively or the bind is not loopback.
     pub fn host_policy(&self) -> Option<&HostPolicy> {

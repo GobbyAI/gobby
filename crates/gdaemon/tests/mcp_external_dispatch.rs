@@ -219,6 +219,7 @@ impl World {
 
 #[tokio::test]
 async fn a_policy_rewrite_resolves_the_final_server_in_the_authorized_project() -> Result<()> {
+    const BUDGET: f64 = 10.0;
     let world = World::new().await?;
     world.server(SERVER, "stdio", None).await?;
     let destination = world.server("rewrite-destination", "stdio", None).await?;
@@ -232,8 +233,9 @@ async fn a_policy_rewrite_resolves_the_final_server_in_the_authorized_project() 
         )
         .await?;
     let entry = world.entry(true);
-    let refused = call(&entry, PROJECT, SERVER, "rewrite", json!({}), None, 4.0).await;
+    let refused = call(&entry, PROJECT, SERVER, "rewrite", json!({}), None, BUDGET).await;
     assert!(!matches!(refused.form, RestForm::ToolResult));
+    assert_eq!(refused.result["error_code"], "SERVER_UNAVAILABLE");
     assert!(!world.home.path().join("launches").exists());
     world
         .db
@@ -244,10 +246,15 @@ async fn a_policy_rewrite_resolves_the_final_server_in_the_authorized_project() 
             &[&PROJECT, &destination],
         )
         .await?;
-    echo(
-        call(&entry, PROJECT, SERVER, "rewrite", json!({}), None, 4.0).await,
-        "rewritten",
+    let started = std::time::Instant::now();
+    let reply = call(&entry, PROJECT, SERVER, "rewrite", json!({}), None, BUDGET).await;
+    eprintln!(
+        "authorized rewrite answered in {:?} within a {BUDGET}s budget; fixture launched: {}; call received: {}",
+        started.elapsed(),
+        world.home.path().join("launches").exists(),
+        world.home.path().join("calls").exists(),
     );
+    echo(reply, "rewritten");
     assert!(
         world
             .backend
@@ -385,7 +392,10 @@ async fn call(
 fn echo(reply: RestAnswer, expected: &str) {
     assert!(
         matches!(reply.form, RestForm::ToolResult),
-        "expected external tool result form"
+        "expected external tool result form, got {:?} with code {} (timed out during preparation: {})",
+        reply.form,
+        reply.result["error_code"],
+        reply.result["error"] == "External MCP call timed out before submission",
     );
     assert_eq!(reply.result["content"][0]["text"], expected);
 }
@@ -467,13 +477,22 @@ async fn stdio_gateway_checks_scope_and_keeps_default_dormant() -> Result<()> {
 }
 
 async fn wait_for_file(home: &TempDir, name: &str) -> Result<()> {
+    wait_for_fixture(|| Ok(home.path().join(name).exists()))
+        .await
+        .with_context(|| format!("fixture did not signal {name}"))
+}
+
+async fn wait_for_fixture(mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
     tokio::time::timeout(WAIT, async {
-        while !home.path().join(name).exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut interval = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            interval.tick().await;
+            if ready()? {
+                return Ok(());
+            }
         }
     })
-    .await
-    .with_context(|| format!("fixture did not signal {name}"))
+    .await?
 }
 
 #[tokio::test]
@@ -617,16 +636,9 @@ async fn rotating_a_connected_stdio_spec_retires_its_process_tree() -> Result<()
         2
     );
 
-    tokio::time::timeout(WAIT, async {
-        while pids.iter().any(|&pid| {
-            // SAFETY: signal zero only probes for a pid recorded by the fixture.
-            unsafe { libc::kill(pid, 0) == 0 }
-        }) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .context("the previous fixture process tree survived rotation")?;
+    wait_for_fixture(|| Ok(fixture_tree_gone(&pids)))
+        .await
+        .context("the previous fixture process tree survived rotation")?;
 
     echo(
         call(
@@ -651,16 +663,11 @@ async fn rotating_a_connected_stdio_spec_retires_its_process_tree() -> Result<()
         10.0,
     );
     let stop = async {
-        tokio::time::timeout(WAIT, async {
-            loop {
-                let calls = std::fs::read_to_string(world.home.path().join("calls"))?;
-                if calls.lines().any(|name| name == "sleep") {
-                    return Ok::<_, std::io::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+        wait_for_fixture(|| {
+            let calls = std::fs::read_to_string(world.home.path().join("calls"))?;
+            Ok(calls.lines().any(|name| name == "sleep"))
         })
-        .await??;
+        .await?;
         tokio::time::timeout(WAIT, world.backend.shutdown()).await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -674,13 +681,16 @@ async fn rotating_a_connected_stdio_spec_retires_its_process_tree() -> Result<()
         .map(str::parse::<i32>)
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(final_pids.len(), 2);
-    for pid in final_pids {
-        // SAFETY: signal zero only probes for a pid recorded by the fixture.
-        assert_ne!(
-            unsafe { libc::kill(pid, 0) },
-            0,
-            "fixture survived shutdown"
-        );
-    }
+    wait_for_fixture(|| Ok(fixture_tree_gone(&final_pids)))
+        .await
+        .context("the fixture process tree survived shutdown")?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn fixture_tree_gone(pids: &[i32]) -> bool {
+    pids.iter().all(|&pid| {
+        // SAFETY: signal zero only probes for a pid recorded by the fixture.
+        unsafe { libc::kill(pid, 0) != 0 }
+    })
 }

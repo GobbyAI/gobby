@@ -6,6 +6,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::FutureExt as _;
@@ -13,6 +14,7 @@ use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend};
 use gobby_terminals::family::RouteLatch;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_rustls::rustls::ServerConfig;
 
 use super::{ListenerShared, PublicListener, serve_with_runtime};
@@ -22,6 +24,9 @@ use crate::front_door::auth::AuthState;
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::stop::budget::by_end;
 use crate::state::RuntimeState;
+
+/// Covers both five-second stdio stop phases with room for scheduling and reaping.
+const EXTERNAL_MCP_DRAIN: Duration = Duration::from_secs(12);
 
 /// What the runtime owner task runs.
 pub(super) struct Owner {
@@ -92,6 +97,9 @@ pub(super) async fn serve_owned(
             tokio::spawn(RuntimeState::hold_refused(supervisor, shutdown)),
         ),
     };
+    let mcp = context
+        .as_ref()
+        .and_then(|context| context.extension::<crate::mcp::runtime::NativeRuntime>());
     let mut owner_result = None;
     let mut signalled = false;
     let mut signal = pin!(signal);
@@ -121,6 +129,16 @@ pub(super) async fn serve_owned(
         task.abort();
     }
     stop.send_replace(true);
+    if let Some(mcp) = mcp {
+        let cap = Instant::now() + EXTERNAL_MCP_DRAIN;
+        let deadline = stop_control.socket_cut().map_or(cap, |cut| cut.min(cap));
+        if by_end(Some(deadline), mcp.shutdown_external())
+            .await
+            .is_none()
+        {
+            tracing::warn!(target: "gobby.mcp", "external MCP shutdown exceeded its teardown allocation");
+        }
+    }
     let finished = match owner_result {
         Some(finished) => finished,
         None => lifecycle.await,

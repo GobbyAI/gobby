@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gobby_core::mcp::ToolRegistry;
 
 use super::dispatch::{NoPostDispatch, PostDispatch};
+use super::external::ExternalBackend;
 use super::intercept::CallerSessions;
 use super::leases::Leases;
 use super::proxy_backend::ProxyBackend;
@@ -21,13 +22,25 @@ pub struct NativeTools {
     post_dispatch: Arc<dyn PostDispatch>,
     leases: Option<Arc<Leases>>,
     proxy: Option<Arc<ProxyBackend>>,
+    external: Option<Arc<ExternalBackend>>,
     pub(super) compare: Option<super::compare::CompareBackend>,
 }
 
 impl NativeTools {
     /// Supplies the external backend explicitly. The default has no native external backend.
-    pub fn with_external(self, _backend: Arc<super::external::ExternalBackend>) -> Self {
+    pub fn with_external(mut self, backend: Arc<ExternalBackend>) -> Self {
+        self.external = Some(backend);
         self
+    }
+
+    pub(super) fn external(&self) -> Option<&Arc<ExternalBackend>> {
+        self.external.as_ref()
+    }
+
+    pub(super) fn external_for(&self, server: &str) -> Option<&Arc<ExternalBackend>> {
+        self.external
+            .as_ref()
+            .filter(|_| self.registry.tools(server).next().is_none())
     }
 
     /// Native tools over `registry`, routed by `table`, with caller sessions resolved by
@@ -44,6 +57,7 @@ impl NativeTools {
             post_dispatch: Arc::new(NoPostDispatch),
             leases: None,
             proxy: None,
+            external: None,
             compare: None,
         }
     }

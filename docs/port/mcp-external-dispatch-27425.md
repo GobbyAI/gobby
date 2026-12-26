@@ -29,4 +29,10 @@ Windows compilation is assigned to release CI.
 
 As in Python, a secret interpolated into a stdio launch argument is visible in the child process arguments.
 
-The activation task owns the decision to enable the native path by default. It must account for remote rows marked `requires_oauth`, stdio `loopback_browser` hooks without a declared loopback configuration, and stored `runtime_launch` declarations whose config path, contents or ownership fail native admission. It also owns trusted home and log directory admission for the native runtime.
+The activation task owns the decision to enable the native path by default. It must account for WebSocket rows, remote rows marked `requires_oauth`, stdio `loopback_browser` hooks without a declared loopback configuration, and stored `runtime_launch` declarations whose config path, contents or ownership fail native admission. It also owns trusted home and log directory admission for the native runtime.
+
+Before enabling external dispatch, route any internal server still served by Python explicitly or finish moving it into the native registry. The external selector otherwise claims server names absent from that registry. Before exposing inventory refresh on a route, admit the caller and bind the project on the route. The internal refresh operation takes only the admitted project and checks its scope and lease before writing.
+
+The daemon signals lifecycle shutdown before waiting for the external pool. The wait ends at the socket teardown deadline or after 12 seconds, whichever comes first. The pool cancels pending requests and initializes, closes connections concurrently, and uses the existing child watchdog for stdio process cleanup.
+
+The gateway constructs its HTTP response from the sanitized tool payload and local response metadata. Transport failures cross the backend boundary as a fixed message and code. Any upstream authentication challenge stays inside the transport and cannot become a response header, an error string, or a log message at that boundary. Daemon logging accepts only Gobby targets, so it excludes the SDK's raw protocol traces even at trace level.

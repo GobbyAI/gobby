@@ -88,6 +88,8 @@ URL or URI. They never print a header value, an env value, an argument value, a 
   There are no health pings.
 - **No replay.** A connection found closed before the request is written reconnects once. A
   failure after the write answers `transport_closed` and never replays the request.
+- **Shutdown.** The pool refuses new requests, cancels pending requests and initialization,
+  then closes the server connections concurrently. Shutdown waits for process-tree teardown.
 - **Deadline and cancel.** A request that reaches its deadline, or is cancelled, while upstream
   sends `notifications/cancelled` and answers `timeout` or `cancelled`. The notification is sent
   in the background, so the answer never waits on it. The deadline and cancel are checked again
