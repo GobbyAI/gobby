@@ -54,14 +54,7 @@ impl ProvidersFamily {
     /// A family that reads `health` for web chat availability, and `ai` for the registry and
     /// the usage reporters.
     pub fn with_services(health: Arc<dyn WebChatHealth>, ai: Arc<AiState>) -> Self {
-        let usage = ai.local_store().map(|store| {
-            let agy = Arc::new(AgyUsage::new(Arc::clone(&ai)));
-            Arc::new(
-                UsageService::new(Arc::clone(&store.pool), &store.machine_id)
-                    .with_reporter("agy", Arc::<AgyUsage>::clone(&agy))
-                    .with_support("agy", agy),
-            )
-        });
+        let usage = ai.provider_usage();
         Self {
             services: Some(ProvidersServices { health, ai, usage }),
         }
@@ -81,6 +74,29 @@ impl ProvidersFamily {
                 usage: Some(usage),
             }),
         }
+    }
+}
+
+impl AiState {
+    /// Share provider capacity observations and in-flight refreshes with all transports.
+    pub fn provider_usage(self: &Arc<Self>) -> Option<Arc<UsageService>> {
+        let store = self.local_store()?;
+        let mut cached = self
+            .provider_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(usage) = cached.upgrade() {
+            return Some(usage);
+        }
+        let agy = Arc::new(AgyUsage::new(Arc::clone(self)));
+        let usage = Arc::new(
+            UsageService::new(Arc::clone(&store.pool), &store.machine_id)
+                .with_reporter("agy", Arc::<AgyUsage>::clone(&agy))
+                .with_support("agy", agy),
+        );
+        // The reporter owns the AI state, so the cache must not own the service.
+        *cached = Arc::downgrade(&usage);
+        Some(usage)
     }
 }
 

@@ -56,6 +56,24 @@ pub async fn cleanup_tool_metrics(
     now: DateTime<Utc>,
     retention_days: i32,
 ) -> Result<u64, IterationError> {
+    cleanup_metrics(pool, now, retention_days, None).await
+}
+
+pub(crate) async fn cleanup_project_tool_metrics(
+    pool: &Pool,
+    now: DateTime<Utc>,
+    retention_days: i32,
+    project: uuid::Uuid,
+) -> Result<u64, IterationError> {
+    cleanup_metrics(pool, now, retention_days, Some(project)).await
+}
+
+async fn cleanup_metrics(
+    pool: &Pool,
+    now: DateTime<Utc>,
+    retention_days: i32,
+    project: Option<uuid::Uuid>,
+) -> Result<u64, IterationError> {
     if retention_days < 1 {
         return Err(IterationError::InvalidToolRetention);
     }
@@ -66,6 +84,7 @@ pub async fn cleanup_tool_metrics(
             .query_one(
                 "WITH archived AS (
                 DELETE FROM tool_metrics WHERE last_called_at < $1
+                  AND ($2::uuid IS NULL OR project_id = $2)
                 RETURNING project_id, server_name, tool_name, last_called_at,
                           call_count, success_count, failure_count, total_latency_ms
              ), rollup AS (
@@ -95,7 +114,7 @@ pub async fn cleanup_tool_metrics(
                 RETURNING 1
              )
              SELECT COUNT(*) FROM archived",
-                &[&cutoff],
+                &[&cutoff, &project],
             )
             .await?;
         Ok(row.try_get::<_, i64>(0)? as u64)

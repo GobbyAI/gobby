@@ -219,6 +219,14 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
+    let capacity = deps
+        .services
+        .get::<Arc<gobby_ai::AiState>>()
+        .and_then(|ai| ai.as_ref().provider_usage());
+    families.push(gobby_obs::metrics_tools::family(
+        Arc::clone(&deps.pool),
+        capacity,
+    ));
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
     }
