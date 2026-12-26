@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gobby_core::family::websocket::{WsFrame, WsSender};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::ws_config::ChatMode;
@@ -12,6 +12,7 @@ struct ApprovalNotice {
     id: String,
     token: Arc<()>,
     allowed: bool,
+    tool_without_call: Option<String>,
 }
 
 pub(crate) struct TurnNotifications {
@@ -52,16 +53,28 @@ impl TurnNotifications {
         drop(self.sender.send(WsFrame::Text(frame.to_string())));
     }
 
-    pub(crate) fn pending_approval(&mut self, id: &str, tool: &str, token: Arc<()>) {
+    pub(crate) fn pending_approval(
+        &mut self,
+        id: &str,
+        tool: &str,
+        token: Arc<()>,
+        arguments_without_call: Option<&Map<String, Value>>,
+    ) {
         self.approvals.retain(|notice| notice.id != id);
         self.approvals.push(ApprovalNotice {
             id: id.into(),
             token,
             allowed: false,
+            tool_without_call: arguments_without_call.map(|_| tool.to_owned()),
         });
-        self.notify(self.frame("tool_status", json!({
-            "tool_call_id": id, "status": "pending_approval", "tool_name": tool, "arguments": {},
-        })));
+        let empty = Map::new();
+        self.notify(self.frame(
+            "tool_status",
+            json!({
+                "tool_call_id": id, "status": "pending_approval", "tool_name": tool,
+                "arguments": arguments_without_call.unwrap_or(&empty),
+            }),
+        ));
     }
 
     pub(crate) fn mode_changed(&self, mode: ChatMode, provider_mode_id: &str) {
@@ -79,18 +92,51 @@ impl TurnNotifications {
     }
 
     pub(crate) fn remove_approval(&mut self, token: &Arc<()>) {
-        self.approvals
-            .retain(|notice| !Arc::ptr_eq(&notice.token, token));
+        self.settle_approval(token, false);
     }
 
     pub(crate) fn allow(&mut self, token: &Arc<()>) {
-        if let Some(notice) = self
+        self.settle_approval(token, true);
+    }
+
+    fn settle_approval(&mut self, token: &Arc<()>, allowed: bool) {
+        let Some(index) = self
             .approvals
-            .iter_mut()
-            .find(|notice| Arc::ptr_eq(&notice.token, token))
-        {
-            notice.allowed = true;
+            .iter()
+            .position(|notice| Arc::ptr_eq(&notice.token, token))
+        else {
+            return;
+        };
+        if allowed && self.approvals[index].tool_without_call.is_none() {
+            self.approvals[index].allowed = true;
+        } else {
+            let notice = self.approvals.remove(index);
+            self.close_without_call(notice, allowed);
         }
+    }
+
+    pub(crate) fn close_pending_without_call(&mut self) {
+        let notices: Vec<_> = self
+            .approvals
+            .extract_if(.., |notice| notice.tool_without_call.is_some())
+            .collect();
+        for notice in notices {
+            self.close_without_call(notice, false);
+        }
+    }
+
+    fn close_without_call(&self, notice: ApprovalNotice, allowed: bool) {
+        let Some(tool) = notice.tool_without_call else {
+            return;
+        };
+        let (status, field) = if allowed {
+            ("completed", "result")
+        } else {
+            ("error", "error")
+        };
+        let mut fields = json!({"tool_call_id": notice.id, "status": status, "tool_name": tool});
+        fields[field] = json!("Subagent tool approval closed. This chat omits the tool result.");
+        self.notify(self.frame("tool_status", fields));
     }
 
     pub(crate) fn take_approval(&mut self, id: &str) -> Option<String> {

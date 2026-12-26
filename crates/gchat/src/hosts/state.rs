@@ -49,6 +49,15 @@ struct ActiveTurn {
 }
 
 impl State {
+    fn clear_active_turn(&mut self) -> bool {
+        self.pending.clear();
+        let Some(active) = self.active.take() else {
+            return false;
+        };
+        active.hooks.notifications().close_pending_without_call();
+        true
+    }
+
     pub fn is_live(&self, token: &Arc<()>) -> bool {
         !self.ending
             && !self.must_stop
@@ -228,8 +237,7 @@ impl Session {
             return false;
         }
         state.ending = ending;
-        state.pending.clear();
-        if state.active.take().is_some() {
+        if state.clear_active_turn() {
             self.interrupt(&mut state);
         }
         true
@@ -241,8 +249,7 @@ impl Session {
             if !state.is_live(turn) {
                 return;
             }
-            state.active = None;
-            state.pending.clear();
+            state.clear_active_turn();
             self.interrupt(&mut state);
         }
         self.join_interrupt().await;
@@ -295,8 +302,7 @@ impl Drop for TurnGuard<'_> {
             .as_ref()
             .is_some_and(|turn| Arc::ptr_eq(&turn.token, &self.token))
         {
-            state.active = None;
-            state.pending.clear();
+            state.clear_active_turn();
             if !self.finished {
                 self.session.interrupt(&mut state);
             }
