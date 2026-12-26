@@ -328,7 +328,6 @@ impl ChatHosts {
         // Launch resolution does not start the provider. Cancellation here
         // leaves the confirmed stop available to the next prepare.
         let gate = starting.gate.take();
-        let user_mode = request.live_config.as_ref().map(|config| config.mode);
         let mut request = request.clone();
         row.model = model.or_else(|| request.model.clone()).or(row.model);
         request.model.clone_from(&row.model);
@@ -345,6 +344,7 @@ impl ChatHosts {
             .launch(name, &request, &row)
             .await
             .map_err(|_| UNAVAILABLE)?;
+        let effective_mode = launch.permission_mode;
         starting.gate = gate;
         let result = session.provider.start(&request, launch).await;
         if let Ok(started) = result
@@ -352,13 +352,12 @@ impl ChatHosts {
         {
             {
                 let mut state = session.state();
-                if let Some(mode) = user_mode
-                    && state
-                        .started
-                        .as_ref()
-                        .is_some_and(|previous| previous.config.mode != mode)
+                if state
+                    .started
+                    .as_ref()
+                    .is_some_and(|previous| previous.config.mode != effective_mode)
                 {
-                    state.plan.set_mode(mode);
+                    state.plan.set_mode(effective_mode);
                 }
                 state.ended_row = row.ended;
                 state.started = Some(started.clone());
