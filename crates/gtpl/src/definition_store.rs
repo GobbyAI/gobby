@@ -310,6 +310,18 @@ pub async fn read_named_agent_definition_in(
         .map(effective))
 }
 
+/// List the project's effective definitions, including disabled rows that shadow global rows.
+pub async fn list_effective_agent_definitions(
+    txn: &Transaction<'_>,
+    project_id: Uuid,
+) -> Result<Vec<EffectiveAgentDefinition>, ReadFailed> {
+    Ok(resolved(txn, None, Some(project_id))
+        .await?
+        .into_iter()
+        .map(effective)
+        .collect())
+}
+
 fn effective(row: StoredRow) -> EffectiveAgentDefinition {
     EffectiveAgentDefinition {
         identity: AgentDefinitionIdentity {

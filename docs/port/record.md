@@ -3726,6 +3726,23 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Before #27393 activation, `save_expansion_qa_result` must accept only runs of projects the caller may see, with a row in which a foreign project's run is unchanged. It takes any run id today, so a caller of another project could store a passing QA result. `reset_expansion_output` needs the same row for a caller confined to one project, because its project argument can name another one.
 - Recorded differences (#27393, expansion apply and reset): (1) Reset deletes a phase's ancestors only on a chain that reaches the run's parent. Python's `_ancestor_ids_between` also returns the ancestors of a chain that never meets it, so a declared root that the run did not create can be deleted. (2) Reset orders its deletions by the parent links, where Python uses `path_cache`, which can be incomplete. (3) The "Expansion apply completed" log entry commits with the apply; Python writes it afterwards. (4) File wiring is one transaction; Python uses one per task. (5) A cancelled run is refused with nothing written; Python creates the tasks and then raises. (6) An apply locks existing leaves by id, where Python uses the order of the spec. (7) Queued memory reviews of a reopened parent are withdrawn after the commit; Python withdraws them inside the transaction. A crash in between leaves an outdated review queued.
 - Recorded differences (#27393, `run_expansion_qa_coverage`): (1) The plan must lie in the checkout's plan folder with no symlink on its path; Python reads any file the caller names. (2) `project_id` must be the run's project, and a caller bound to another project or without a verified one is refused; only a daemon-owned call may name none. Python checks none of this. (3) A plan or manifest that is refused leaves the task's artifact pointers as they were; Python has already moved them.
+- Before expansion-family activation, an end-to-end run-scope check must prove that `validate_expansion_run` and every other read by run ID serve only runs of projects the caller can see.
+- #27392 model-backed expansion activation requires guarded repository context. Until then, the
+  native compiler refuses the model-backed path before provider access. Collect at most eight
+  Git-tracked regular files from the pinned checkout through existing descriptor-relative project
+  reads, with no symlink component and no files below `.git` or `.gobby`. Compare names
+  case-insensitively and omit `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_*`, `.netrc`,
+  `.npmrc`, `.pypirc`, and filenames containing `credential` or `secret` with a `.json`, `.yaml`,
+  `.yml`, `.toml`, `.ini`, or `.txt` suffix. Apply per-file and aggregate byte caps from an existing
+  shared bound or gobby-config, require UTF-8, and omit whole files above either cap. Show omissions
+  only as counts with fixed reasons and keep their paths and content out of logs. Use project
+  verification commands before daemon defaults.
+  Render excerpts and commands as untrusted text and never execute the commands. Python already
+  limits context to eight files, decodes UTF-8, and checks resolved checkout containment. The
+  native activation gate adds tracked-only selection, link and sensitive-name exclusions, and byte
+  caps. Activation evidence covers tracked, untracked and ignored inputs, links in the file and
+  parent components, traversal, each name group, both caps, command precedence, and a recorded
+  prompt comparison with Python.
 <!-- gport:end debt:PLANS -->
 
 ### AI-2: AI 2: embedding switch and the serving lease
