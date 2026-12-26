@@ -183,6 +183,7 @@ pub(super) fn response_from_row(row: &Value) -> HookResponse {
             trigger_action: recorded.trigger_action,
             metadata: recorded.metadata,
             context_parts: recorded.context_parts,
+            plan_write: None,
         };
     }
     let decision = match row.get("verdict").and_then(Value::as_str) {

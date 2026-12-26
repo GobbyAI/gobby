@@ -118,6 +118,7 @@ impl LifecyclePort for Port {
             LifecyclePass {
                 decision,
                 prompt_delivery,
+                plan_write: None,
             }
         })
     }

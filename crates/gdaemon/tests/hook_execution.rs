@@ -307,6 +307,8 @@ struct Seen {
     completeness: Option<Value>,
     reference: Option<Value>,
     effort: Option<Value>,
+    /// The session type and mode a chat's event names.
+    chat: [Option<Value>; 2],
 }
 
 type Reply = fn() -> Result<DriverOutcome, DriverError>;
@@ -359,6 +361,8 @@ impl RuleDriver for Recorder {
                 completeness: input.event.data.get("tool_output_completeness").cloned(),
                 reference: input.event.data.get("tool_output_reference").cloned(),
                 effort: input.event.data.get("effort").cloned(),
+                chat: ["session_type", "chat_mode"]
+                    .map(|key| input.event.metadata.get(key).cloned()),
             });
         }
         let reply = (self.reply)();
@@ -1001,6 +1005,7 @@ fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
             completeness: None,
             reference: None,
             effort: None,
+            chat: [None, None],
         })
     );
     Ok(())

@@ -391,6 +391,9 @@ impl ProviderHost for Provider {
             if request.request_id == interactions::FLAGGED_APPROVAL {
                 interactions::drive_flagged_approval(output, &callbacks).await?;
             }
+            if request.request_id == interactions::REPLACED_INPUT_APPROVAL {
+                interactions::drive_replaced_input(output, &callbacks, &self.1).await?;
+            }
             if request.request_id == lifecycle::ORPHAN_CANCEL {
                 lifecycle::emit_orphan_before_stop(output).await?;
             }

@@ -1,5 +1,7 @@
 //! Shared, in-memory hook events and responses.
 
+use std::path::PathBuf;
+
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
@@ -225,6 +227,10 @@ pub struct HookResponse {
     pub trigger_action: Option<String>,
     pub metadata: Map<String, Value>,
     pub context_parts: Vec<ContextPart>,
+    /// The resolved targets of this call that a blocking rule's plan write check let through,
+    /// when no rule of the pass failed or blocked. The rule pass alone sets it. It is never
+    /// read from an event, a variable or a rule, and never stored or sent out.
+    pub plan_write: Option<Vec<PathBuf>>,
 }
 
 impl PartialEq for HookResponse {
@@ -247,6 +253,7 @@ impl PartialEq for HookResponse {
             && self.modify_args == other.modify_args
             && self.trigger_action == other.trigger_action
             && self.metadata == other.metadata
+            && self.plan_write == other.plan_write
     }
 }
 
