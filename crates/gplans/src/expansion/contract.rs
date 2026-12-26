@@ -24,7 +24,7 @@ const PHASE_ENTRY_CRITERION: &str = concat!(
     "exact command, test-quality evidence, and test-types audit ",
     "(mypy ratchet) evidence for Python test changes."
 );
-const AGENT_SELECTION_MARKER: &str = concat!(
+pub(super) const AGENT_SELECTION_MARKER: &str = concat!(
     "## Agent Selection\nUnassigned: no unique enabled spawn definition matches ",
     "the category and domain. Choose an assigned_agent explicitly or update ",
     "definition routing declarations."

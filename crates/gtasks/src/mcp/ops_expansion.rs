@@ -1,9 +1,10 @@
-//! The dormant expansion run reads and QA receipt on the Tasks operations server.
+//! Dormant expansion run reads, validation and QA on the Tasks operations server.
 
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_plans::expansion::{validate_applied_run, validate_compiled_spec};
 use gobby_plans::expansion_runs::{self, ExpansionRun};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -18,6 +19,7 @@ recorded!(GetExpansionRun, RUN_SCHEMA);
 recorded!(GetLatestExpansionRun, LATEST_SCHEMA);
 recorded!(SaveExpansionQaResult, SAVE_QA_SCHEMA);
 recorded!(CheckExpansionQaResult, RUN_SCHEMA);
+recorded!(ValidateExpansionRun, RUN_SCHEMA);
 
 pub(super) fn tools(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     vec![
@@ -68,6 +70,15 @@ pub(super) fn tools(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
                 Ok(check_answer(run_id, run.qa_result))
             },
         ),
+        read_tool::<ValidateExpansionRun, _, _>(
+            pool,
+            "validate_expansion_run",
+            "Validate a compiled or applied expansion run.",
+            "Validate a compiled or applied expansion run. Requires: run_id",
+            |pool, _, args| async move {
+                validate_run(&pool, args.str("run_id").unwrap_or_default()).await
+            },
+        ),
     ]
 }
 
@@ -88,6 +99,33 @@ async fn get_run(pool: &Pool, run_id: &str) -> Result<Option<ExpansionRun>, Tool
     pool.transaction(None, async |tx| expansion_runs::get(tx, id).await)
         .await
         .map_err(transaction_failure)
+}
+
+async fn validate_run(pool: &Pool, run_id: &str) -> Result<Value, ToolError> {
+    let id = parse_run_id(run_id)?;
+    pool.transaction(None, async |tx| {
+        let Some(run) = expansion_runs::get(tx, id).await? else {
+            return Ok(missing_run(run_id));
+        };
+        let Some(compiled_spec) = run.compiled_spec else {
+            return Ok(json!({"error": format!("Expansion run {run_id} has no compiled spec")}));
+        };
+        let compiled = validate_compiled_spec(&compiled_spec);
+        let applied = match run.task_id_map.as_ref() {
+            Some(mapping) if expansion_runs::json_truthy(mapping) => match mapping.as_object() {
+                Some(mapping) => {
+                    validate_applied_run(tx, run.project_id, &compiled_spec, mapping).await?
+                }
+                None => {
+                    json!({"valid": false, "errors": ["Applied task mapping must be an object"]})
+                }
+            },
+            _ => Value::Null,
+        };
+        Ok(json!({"success": true, "run_id": run_id, "compiled": compiled, "applied": applied}))
+    })
+    .await
+    .map_err(transaction_failure)
 }
 
 async fn latest(

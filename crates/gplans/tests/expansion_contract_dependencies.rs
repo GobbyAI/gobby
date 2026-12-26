@@ -47,12 +47,14 @@ deferral:
   category: docs
   task_type: task
   validation_criteria: Verify preparation
+  tdd: false
   labels: ["covers:synthetic-dependencies:1.1:1.1.1"]
   source_section: "1.1"
 - title: Report
   category: docs
   task_type: task
   validation_criteria: Verify reporting
+  tdd: false
   depends_on: ["1.1"]
   labels: ["covers:synthetic-dependencies:2.1:2.1.1"]
   source_section: "2.1"
