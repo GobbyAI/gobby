@@ -3,19 +3,23 @@
 mod reconciliation;
 
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use gobby_core::{
     domain_error::DomainError,
     family::FamilyContext,
     machine::read_machine_id_from_home,
-    postgres_pool::{FenceCapture, Pool, Transaction},
+    postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
 };
 use serde_json::json;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::{
@@ -28,6 +32,7 @@ use crate::{
 
 const LOCAL_EXPIRY_LIMIT: i64 = 50;
 const REGISTRY_SCAN_LIMIT: i64 = 1_000;
+type ExpiryCursor = (DateTime<Utc>, Uuid);
 
 /// One operation in the hourly isolation pass, in worker order.
 #[derive(Clone, Copy)]
@@ -52,6 +57,7 @@ pub(crate) struct Candidate {
     path: String,
     source: Option<String>,
     pub(super) version: String,
+    cleanup_after: Option<DateTime<Utc>>,
 }
 
 impl Candidate {
@@ -90,15 +96,7 @@ pub async fn run(
     let mut count = 0;
     match step {
         Step::ExpiredWorktrees => {
-            let rows = candidates(
-                &pool,
-                machine,
-                Kind::Worktree,
-                Selection::LocalExpiry,
-                LOCAL_EXPIRY_LIMIT,
-            )
-            .await?;
-            count = expire(ctx, rows, &stopped).await?;
+            count = expire(ctx, &pool, machine, &stopped).await?;
         }
         Step::ExpiredClones => {
             let rows = candidates(
@@ -107,6 +105,7 @@ pub async fn run(
                 Kind::Clone,
                 Selection::LocalExpiry,
                 LOCAL_EXPIRY_LIMIT,
+                None,
             )
             .await?;
             count = u64::try_from(rows.len())?;
@@ -121,6 +120,7 @@ pub async fn run(
                 Kind::Worktree,
                 Selection::Missing,
                 REGISTRY_SCAN_LIMIT,
+                None,
             )
             .await?;
             let clones = candidates(
@@ -129,14 +129,24 @@ pub async fn run(
                 Kind::Clone,
                 Selection::Missing,
                 REGISTRY_SCAN_LIMIT,
+                None,
             )
             .await?;
+            let effects = ctx
+                .extension::<Arc<dyn MachineEffects>>()
+                .context("missing checkout cleanup needs machine effects")?;
             for candidate in worktrees.into_iter().chain(clones) {
                 if stopped() {
                     return Ok(count);
                 }
                 if provably_absent(Path::new(&candidate.path)).await {
-                    count += u64::from(purge_missing(ctx, &pool, &candidate).await?);
+                    match purge_missing(&**effects, &pool, &candidate).await {
+                        Ok(removed) => count += u64::from(removed),
+                        Err(WriteError(_, Some(kind))) if !FenceCapture::current_refused() => {
+                            tracing::warn!(checkout_id = %candidate.id, error_kind = kind, "Missing checkout cleanup failed");
+                        }
+                        Err(WriteError(error, _)) => return Err(error.into()),
+                    }
                 }
             }
         }
@@ -151,6 +161,7 @@ async fn candidates(
     kind: Kind,
     selection: Selection,
     limit: i64,
+    after: Option<ExpiryCursor>,
 ) -> Result<Vec<Candidate>> {
     let table = kind.table();
     let path = kind.path_column();
@@ -172,15 +183,20 @@ async fn candidates(
         ),
     };
     let conn = pool.get().await?;
+    let after_date = after.map(|(when, _)| when);
+    let after_id = after.map(|(_, id)| id);
     let rows = conn
         .query(
             &format!(
-                "SELECT w.id, w.project_id, w.machine_id, w.{path}, pc.root_path, w.xmin::text
+                "SELECT w.id, w.project_id, w.machine_id, w.{path}, pc.root_path, w.xmin::text,
+                        w.cleanup_after
                  FROM {table} w LEFT JOIN project_checkouts pc
                       ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
-                 WHERE w.machine_id=$1 {predicate} ORDER BY {order} LIMIT $2"
+                 WHERE w.machine_id=$1 {predicate}
+                   AND ($3::timestamptz IS NULL OR (w.cleanup_after, w.id) > ($3, $4::uuid))
+                 ORDER BY {order} LIMIT $2"
             ),
-            &[&machine, &limit],
+            &[&machine, &limit, &after_date, &after_id],
         )
         .await?;
     rows.iter()
@@ -193,6 +209,7 @@ async fn candidates(
                 path: row.try_get(3)?,
                 source: row.try_get(4)?,
                 version: row.try_get(5)?,
+                cleanup_after: row.try_get(6)?,
             })
         })
         .collect()
@@ -200,29 +217,92 @@ async fn candidates(
 
 async fn expire(
     ctx: &FamilyContext,
-    candidates: Vec<Candidate>,
+    pool: &Pool,
+    machine: Uuid,
     stopped: &impl Fn() -> bool,
 ) -> Result<u64> {
+    let effects = ctx
+        .extension::<Arc<dyn MachineEffects>>()
+        .context("expiry needs machine effects for target cleanup")?;
     let mut count = 0;
-    for candidate in candidates {
-        if stopped() {
+    let mut examined = 0;
+    let mut after = None;
+    let mut seen = HashSet::new();
+    while examined < REGISTRY_SCAN_LIMIT && !stopped() {
+        let limit = LOCAL_EXPIRY_LIMIT.min(REGISTRY_SCAN_LIMIT - examined);
+        let rows = candidates(
+            pool,
+            machine,
+            Kind::Worktree,
+            Selection::LocalExpiry,
+            limit,
+            after,
+        )
+        .await?;
+        let full_page = i64::try_from(rows.len())? == limit;
+        for candidate in rows {
+            if stopped() {
+                return Ok(u64::try_from(count)?);
+            }
+            examined += 1;
+            after = Some((
+                candidate
+                    .cleanup_after
+                    .context("missing expiry timestamp")?,
+                candidate.id,
+            ));
+            if !seen.insert(candidate.id) {
+                continue;
+            }
+            match deletion::remove_hourly(ctx, &candidate).await {
+                Ok(Outcome::Removed { .. }) => {
+                    count += 1;
+                    if let Some(_guard) = effects
+                        .local_checkout_removal_guard(PathBuf::from(&candidate.path))
+                        .await
+                    {
+                        cleanup_absent_targets(&**effects, &candidate).await;
+                    } else {
+                        tracing::warn!(checkout_id = %candidate.id, error_kind = "path_guard", "Could not clean targets for expired checkout");
+                    }
+                    if count == LOCAL_EXPIRY_LIMIT {
+                        return Ok(u64::try_from(count)?);
+                    }
+                }
+                Ok(Outcome::Missing | Outcome::Refused(_)) => (),
+                Ok(Outcome::Incomplete(_)) => {
+                    tracing::warn!(checkout_id = %candidate.id, "Hourly checkout removal is incomplete");
+                }
+                Err(WriteError(_, Some(kind))) if !FenceCapture::current_refused() => {
+                    tracing::warn!(checkout_id = %candidate.id, error_kind = kind, "Hourly checkout removal failed");
+                }
+                Err(WriteError(error, _)) => return Err(error.into()),
+            }
+        }
+        if !full_page {
             break;
         }
-        match deletion::remove_hourly(ctx, &candidate).await {
-            Ok(Outcome::Removed { .. }) => count += 1,
-            Ok(Outcome::Missing | Outcome::Refused(_)) => (),
-            Ok(Outcome::Incomplete(_)) => {
-                tracing::warn!(checkout_id = %candidate.id, "Hourly checkout removal is incomplete");
-            }
-            Err(error) if FenceCapture::current_refused() => {
-                return Err(anyhow::anyhow!(error.to_string()));
-            }
-            Err(error) => {
-                tracing::warn!(checkout_id = %candidate.id, %error, "Hourly checkout removal failed");
+    }
+    Ok(u64::try_from(count)?)
+}
+
+pub(crate) fn row_failure(error: &TransactionError) -> Option<&'static str> {
+    match error {
+        TransactionError::Row(_) => Some("row"),
+        TransactionError::Server(error) => {
+            let code = error.code()?.code();
+            if code.starts_with("23") {
+                Some("constraint")
+            } else if code.starts_with("22") {
+                Some("data")
+            } else if matches!(code, "55P03" | "40P01") {
+                Some("contention")
+            } else {
+                None
             }
         }
+        _ => None,
     }
-    Ok(count)
 }
 
 /// Called after locking the candidate row and before reserving the destructive effect.
@@ -291,7 +371,7 @@ pub(crate) async fn last_candidate_recheck(
              FROM agent_runs r LEFT JOIN sessions s ON s.id=r.child_session_id
              WHERE r.machine_id=$1 AND (r.worktree_id=$2 OR s.workspace_path=$3
                                         OR starts_with(s.workspace_path,$3 || '/'))
-             ORDER BY r.id FOR UPDATE OF r",
+             ORDER BY r.id FOR UPDATE OF r NOWAIT",
             &[&candidate.machine, &worktree, &candidate.path],
         )
         .await?;
@@ -338,26 +418,12 @@ pub(crate) async fn finish_local_expiry(
     })
 }
 
-async fn purge_missing(ctx: &FamilyContext, pool: &Pool, candidate: &Candidate) -> Result<bool> {
-    let effects = ctx
-        .extension::<Arc<dyn MachineEffects>>()
-        .context("missing checkout cleanup needs machine effects")?;
-    let remove = effects
-        .prepare_local_workspace_removal()
-        .await
-        .context("missing checkout cleanup needs prepared machine effects")?;
-    pool.fenced_transaction(None, async |tx| -> Result<bool, WriteError> {
-        let table = candidate.kind.table();
-        let found = tx
-            .query_opt(&format!("SELECT 1 FROM {table} WHERE id=$1 FOR UPDATE"), &[&candidate.id])
-            .await?;
-        if found.is_none()
-            || !last_candidate_recheck(pool, tx, candidate, Expected::Missing).await?
-            || !provably_absent(Path::new(&candidate.path)).await
-        {
-            return Ok(false);
-        }
-        let outcome = remove(LocalWorkspaceRemove {
+async fn cleanup_absent_targets(effects: &dyn MachineEffects, candidate: &Candidate) -> bool {
+    if !provably_absent(Path::new(&candidate.path)).await {
+        return false;
+    }
+    let outcome = effects
+        .local_workspace_remove(LocalWorkspaceRemove {
             project_id: candidate.project,
             mode: candidate.kind.mode(),
             path: PathBuf::from(&candidate.path),
@@ -370,15 +436,59 @@ async fn purge_missing(ctx: &FamilyContext, pool: &Pool, candidate: &Candidate) 
             surface: LocalRemovalSurface::MissingRegistry,
         })
         .await;
-        if !matches!(outcome, LocalRemoveOutcome::Removed) {
-            tracing::warn!(checkout_id = %candidate.id, "Could not clean targets for absent checkout");
+    if !matches!(outcome, LocalRemoveOutcome::Removed) {
+        tracing::warn!(checkout_id = %candidate.id, error_kind = "target_cleanup", "Could not clean targets for absent checkout");
+        return false;
+    }
+    true
+}
+
+async fn purge_missing(
+    effects: &dyn MachineEffects,
+    pool: &Pool,
+    candidate: &Candidate,
+) -> Result<bool, WriteError> {
+    let Some(_guard) = effects
+        .local_checkout_removal_guard(PathBuf::from(&candidate.path))
+        .await
+    else {
+        return Ok(false);
+    };
+    // Keep the row for retry if recursive target cleanup fails. Release database
+    // locks during that cleanup and recheck the same row before committing removal.
+    let eligible = pool
+        .fenced_transaction_bounded(Instant::now() + Duration::from_secs(15), None, async |tx| {
+            missing_candidate_is_current(pool, tx, candidate).await
+        })
+        .await?;
+    if !eligible || !cleanup_absent_targets(effects, candidate).await {
+        return Ok(false);
+    }
+    pool.fenced_transaction_bounded(Instant::now() + Duration::from_secs(15), None, async |tx| {
+        if !missing_candidate_is_current(pool, tx, candidate).await? {
             return Ok(false);
         }
         deletion::finalize_removed(tx, candidate.identity(), Some(&candidate.path)).await?;
         Ok(true)
     })
     .await
-    .map_err(|error| anyhow::anyhow!(error.0.to_string()))
+}
+
+async fn missing_candidate_is_current(
+    pool: &Pool,
+    tx: &Transaction<'_>,
+    candidate: &Candidate,
+) -> Result<bool, WriteError> {
+    let table = candidate.kind.table();
+    let found = tx
+        .query_opt(
+            &format!("SELECT 1 FROM {table} WHERE id=$1 FOR UPDATE"),
+            &[&candidate.id],
+        )
+        .await?;
+    Ok(found.is_some()
+        && last_candidate_recheck(pool, tx, candidate, Expected::Missing).await?
+        && provably_absent(Path::new(&candidate.path)).await)
 }
 
 async fn provably_absent(path: &Path) -> bool {

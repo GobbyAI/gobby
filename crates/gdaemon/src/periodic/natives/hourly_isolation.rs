@@ -82,7 +82,7 @@ impl NativeStep for IsolationMaintenance {
             let result = hourly_isolation::run(&family, step, || *stop.0.borrow()).await;
             let (count, error) = match result {
                 Ok(count) => (Some(count), None),
-                Err(error) => (None, Some(error.to_string())),
+                Err(_) => (None, Some("isolation_maintenance_failed".into())),
             };
             NativeOutcome {
                 ok: error.is_none(),

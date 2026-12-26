@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+use tokio::time::Instant;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -167,7 +169,9 @@ pub(crate) async fn delete(
     options: Options,
     surface: LocalRemovalSurface,
 ) -> Result<Outcome, DomainError> {
-    remove(ctx, (kind, id), project, caller, options, surface, None).await
+    remove(ctx, (kind, id), project, caller, options, surface, None)
+        .await
+        .map_err(|error| error.0)
 }
 
 pub(crate) async fn remove_cleanup(
@@ -193,12 +197,13 @@ pub(crate) async fn remove_cleanup(
         Some(cleanup),
     )
     .await
+    .map_err(|error| error.0)
 }
 
 pub(crate) async fn remove_hourly(
     ctx: &FamilyContext,
     candidate: &Candidate,
-) -> Result<Outcome, DomainError> {
+) -> Result<Outcome, WriteError> {
     remove(
         ctx,
         (candidate.kind, candidate.id),
@@ -212,17 +217,18 @@ pub(crate) async fn remove_hourly(
 }
 
 /// Keep domain refusals distinct from storage errors across the transaction boundary.
-pub(crate) struct WriteError(pub(crate) DomainError);
+pub(crate) struct WriteError(pub(crate) DomainError, pub(crate) Option<&'static str>);
 
 impl From<TransactionError> for WriteError {
     fn from(error: TransactionError) -> Self {
-        Self(DomainError::internal(error))
+        let row_failure = hourly_isolation::row_failure(&error);
+        Self(DomainError::internal(error), row_failure)
     }
 }
 
 impl From<DomainError> for WriteError {
     fn from(error: DomainError) -> Self {
-        Self(error)
+        Self(error, None)
     }
 }
 
@@ -299,7 +305,7 @@ async fn remove(
     options: Options,
     surface: LocalRemovalSurface,
     cleanup: Option<Cleanup<'_>>,
-) -> Result<Outcome, DomainError> {
+) -> Result<Outcome, WriteError> {
     let (kind, id) = target;
     let pool = ctx
         .serve_pool()
@@ -340,8 +346,16 @@ async fn remove(
     } else {
         None
     };
-    let reserved = pool
-        .transaction(None, async |tx| -> Result<_, WriteError> {
+    let reserve = {
+        async |tx: &Transaction<'_>| -> Result<_, WriteError> {
+            if hourly.is_some() {
+                tx.query_one(
+                    "SELECT set_config('lock_timeout', '5s', true),
+                            set_config('statement_timeout', '10s', true)",
+                    &[],
+                )
+                .await?;
+            }
             let expiry = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
                 format!(" AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}")
             } else {
@@ -438,13 +452,17 @@ async fn remove(
             };
             if let Some(candidate) = hourly {
                 if let Some(remove) = hourly_local_removal {
-                    if !hourly_isolation::last_candidate_recheck(
-                        &pool,
-                        tx,
-                        candidate,
-                        Expected::Expired,
+                    if !tokio::time::timeout(
+                        Duration::from_secs(20),
+                        hourly_isolation::last_candidate_recheck(
+                            &pool,
+                            tx,
+                            candidate,
+                            Expected::Expired,
+                        ),
                     )
-                    .await?
+                    .await
+                    .map_err(|_| TransactionError::DeadlinePassed)??
                     {
                         return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
                     }
@@ -494,9 +512,16 @@ async fn remove(
                 prior,
                 version,
             }))
-        })
-        .await
-        .map_err(|error| error.0)?;
+        }
+    };
+    let reserved = if hourly.is_some() {
+        // Do not cancel an in-flight local mutation and release its row locks.
+        // The SQL waits and local Git commands have separate bounds.
+        pool.fenced_transaction_until(Instant::now() + Duration::from_secs(10), None, reserve)
+            .await?
+    } else {
+        pool.transaction(None, reserve).await?
+    };
     let Reservation {
         row_project,
         machine,
@@ -710,7 +735,6 @@ async fn remove(
         })
     })
     .await
-    .map_err(|error| error.0)
 }
 
 pub(crate) async fn resolve_reference(

@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use gobby_core::{
     family::FamilyContext,
     git_child::{GitExit, run_git},
-    postgres_pool::{LockTarget, Pool, TransactionError},
+    postgres_pool::{FenceCapture, LockTarget, Pool, TransactionError},
 };
 use uuid::Uuid;
 
@@ -20,6 +20,8 @@ use crate::{
     deletion::Kind,
     effects::{InspectedCheckout, LocalCheckoutInspection, MachineEffects},
 };
+
+use super::row_failure;
 
 struct ReconciliationLock(Uuid);
 
@@ -100,7 +102,17 @@ pub(super) async fn run(
                 if inspected.path == path
                     && let Some(_guard) = effects.local_checkout_removal_guard(path).await
                 {
-                    count += register(pool, kind, machine, &project, &inspected, identity).await?;
+                    match register(pool, kind, machine, &project, &inspected, identity).await {
+                        Ok(registered) => count += registered,
+                        Err(error) => {
+                            let Some(kind) =
+                                row_failure(&error).filter(|_| !FenceCapture::current_refused())
+                            else {
+                                return Err(error.into());
+                            };
+                            tracing::warn!(project_id = %project.id, error_kind = kind, "Checkout registration failed");
+                        }
+                    }
                 }
             }
         }
