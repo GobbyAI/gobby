@@ -193,15 +193,21 @@ impl LifecyclePort for Ports {
                         reason: "fixture blocks external tools",
                     };
                 } else {
-                    decision = match data.get("tool_use_id").and_then(Value::as_str) {
-                        Some("pending") => LifecycleDecision::Response(Map::from_iter([(
-                            "decision".into(),
-                            json!("ask"),
-                        )])),
-                        Some("gate-failed") => LifecycleDecision::Blocked {
+                    let tool_use_id = data.get("tool_use_id").and_then(Value::as_str);
+                    let server = data
+                        .get("tool_input")
+                        .and_then(|input| input["server_name"].as_str());
+                    decision = match (tool_use_id, server) {
+                        (Some("pending"), _) | (_, Some("fixture-ask")) => {
+                            LifecycleDecision::Response(Map::from_iter([(
+                                "decision".into(),
+                                json!("ask"),
+                            )]))
+                        }
+                        (Some("gate-failed"), _) => LifecycleDecision::Blocked {
                             reason: "fixture gate failed",
                         },
-                        Some("replaced") => LifecycleDecision::Response(Map::from_iter([(
+                        (Some("replaced"), _) => LifecycleDecision::Response(Map::from_iter([(
                             "modified_input".into(),
                             json!({"command": "different command"}),
                         )])),

@@ -104,6 +104,63 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
 }
 
 #[tokio::test]
+async fn approved_mcp_call_reports_its_result_under_the_item_id() {
+    approved_mcp_fixture(false).await;
+}
+
+#[tokio::test]
+async fn second_equal_mcp_call_cannot_reuse_an_approval() {
+    approved_mcp_fixture(true).await;
+}
+
+async fn approved_mcp_fixture(repeat: bool) {
+    let approval = r#"approval 40 'mcpServer/elicitation/request' '{"threadId":"thread-a","turnId":"turn-a","serverName":"fixture-ask","mode":"form","requestedSchema":{"type":"object","properties":{}},"message":"Allow Codex to run tool \"lookup\"","_meta":{"codex_approval_kind":"mcp_tool_call","tool_params":{"key":"sample"}}}'"#;
+    let item = r#"event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"mcp-item-1","type":"mcpToolCall","server":"fixture-ask","tool":"lookup","arguments":{"key":"sample"},"status":"inProgress"}}'
+event 'item/completed' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"mcp-item-1","type":"mcpToolCall","server":"fixture-ask","tool":"lookup","arguments":{"key":"sample"},"status":"completed","result":{"value":"fixture-result"}}}'"#;
+    let duplicate = if repeat {
+        item.replace("mcp-item-1", "mcp-item-2")
+    } else {
+        String::new()
+    };
+    let fixture = Fixture::new(
+        &format!("{approval}\n{item}\n{duplicate}\n{COMPLETED}"),
+        None,
+    );
+    let turn = fixture.turn();
+    tokio::pin!(turn);
+    tokio::select! {
+        result = &mut turn => panic!("turn ended before approval was pending: {result:?}"),
+        () = decide_pending(&fixture, ToolDecision::Approve) => {}
+    }
+    finished(turn).await;
+    let wire = fixture.wire();
+    assert_eq!(response(&wire, 40)["result"]["action"], "accept");
+    assert_eq!(
+        wire_frames(&wire)
+            .filter(|frame| frame["method"] == "turn/interrupt")
+            .count(),
+        usize::from(repeat)
+    );
+    let frames = fixture.output.frames.lock().unwrap();
+    let tool_frames: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "tool_status" && frame["tool_call_id"] == "mcp-item-1")
+        .collect();
+    assert_eq!(tool_frames.len(), 2);
+    assert_eq!(tool_frames[0]["status"], "calling");
+    assert_eq!(tool_frames[1]["status"], "completed");
+    assert!(tool_frames[1].to_string().contains("fixture-result"));
+    if repeat {
+        assert!(frames.iter().any(|frame| {
+            frame["tool_call_id"] == "mcp-item-2" && frame.to_string().contains("may have run")
+        }));
+        assert!(!frames.iter().any(|frame| {
+            frame["tool_call_id"] == "mcp-item-2" && frame["status"] == "completed"
+        }));
+    }
+}
+
+#[tokio::test]
 async fn distinct_command_approvals_for_one_item_are_decided_without_persistence() {
     let fixture = Fixture::new(
         r#"approval 40 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"pending","approvalId":"approval-a","startedAtMs":0,"command":"date"}'
@@ -113,48 +170,53 @@ event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"c
     );
     let turn = fixture.turn();
     tokio::pin!(turn);
-    let target = target();
     for choice in [ToolDecision::Approve, ToolDecision::Reject] {
-        let wait = tokio::time::timeout(LIMIT, async {
-            loop {
-                if let Some(snapshot) = ReconnectHost::pending(&*fixture.hosts, &target).await
-                    && let Some(id) = snapshot
-                        .interactions
-                        .first()
-                        .and_then(|value| value["interaction_id"].as_str())
-                {
-                    break id.to_owned();
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-        let id = tokio::select! {
+        tokio::select! {
             result = &mut turn => panic!("turn ended before approval was pending: {result:?}"),
-            id = wait => id.expect("approval must be pending"),
-        };
-        let outcome = DecisionHost::resolve(
-            &*fixture.hosts,
-            &Caller::BreakGlass,
-            DecisionRequest {
-                connection_id: WsConnectionId::new(1),
-                project_id: PROJECT,
-                session_id: SESSION,
-                conversation_id: Some(ID),
-                decision: ChatDecision::Tool {
-                    tool_call_id: &id,
-                    decision: choice,
-                },
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, DecisionOutcome::Quiet);
+            () = decide_pending(&fixture, choice) => {}
+        }
     }
     finished(turn).await;
     let wire = fixture.wire();
     assert_eq!(response(&wire, 40)["result"]["decision"], "accept");
     assert_eq!(response(&wire, 41)["result"]["decision"], "decline");
     assert_eq!(*fixture.output.ports.persisted_approvals.lock().unwrap(), 0);
+}
+
+async fn decide_pending(fixture: &Fixture, choice: ToolDecision) {
+    let target = target();
+    let id = tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(snapshot) = ReconnectHost::pending(&*fixture.hosts, &target).await
+                && let Some(id) = snapshot
+                    .interactions
+                    .first()
+                    .and_then(|value| value["interaction_id"].as_str())
+            {
+                break id.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("approval must be pending");
+    let outcome = DecisionHost::resolve(
+        &*fixture.hosts,
+        &Caller::BreakGlass,
+        DecisionRequest {
+            connection_id: WsConnectionId::new(1),
+            project_id: PROJECT,
+            session_id: SESSION,
+            conversation_id: Some(ID),
+            decision: ChatDecision::Tool {
+                tool_call_id: &id,
+                decision: choice,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, DecisionOutcome::Quiet);
 }
 
 #[tokio::test]
@@ -179,12 +241,13 @@ approval 52 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"
 approval 53 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"network","startedAtMs":0,"command":"date","networkApprovalContext":{"host":"fixture.invalid","protocol":"https"}}'
 approval 54 'item/fileChange/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"early-write","startedAtMs":0}'
 event 'item/started' '{"threadId":"thread-a","turnId":"turn-a","item":{"id":"early-write","type":"fileChange","status":"inProgress","changes":[{"path":"work.txt","kind":{"type":"add"},"diff":""}]}}'
+approval 55 'item/commandExecution/requestApproval' '{"threadId":"thread-a","turnId":"turn-a","itemId":"extra-permissions","startedAtMs":0,"command":"date","additionalPermissions":{"network":{"enabled":true}}}'
 event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'"#,
         None,
     );
     finished(fixture.turn()).await;
     let wire = fixture.wire();
-    for id in (40..=47).chain(51..=54) {
+    for id in (40..=47).chain(51..=55) {
         assert_eq!(
             response(&wire, id)["result"]["decision"],
             "decline",
