@@ -141,7 +141,7 @@ pub(crate) async fn serve(state: Option<&AdminState>, request: Request<Body>) ->
         STATS => stats::serve(state.pool.as_deref(), reach, &pairs).await,
         TIMESERIES => tokens::timeseries(state.pool.as_deref(), reach, &pairs).await,
         USAGE => tokens::usage(state.pool.as_deref(), reach, &pairs).await,
-        LEDGER => ledger::serve(state.pool.as_deref(), admission::of(&parts), &pairs).await,
+        LEDGER => ledger::serve(state.pool.as_deref(), &parts, &pairs).await,
         CURRENT => metrics::current(state.started),
         SNAPSHOTS => metrics::snapshots(state.pool.as_deref(), &pairs).await,
         TRACES => traces::list(state.pool.as_deref(), reach, &pairs).await,

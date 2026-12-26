@@ -49,10 +49,6 @@ impl ToolFamily for MetricsTools {
                 schema["definitions"] = json!({"invocation": invocation});
                 schema["$ref"] = json!("#/definitions/invocation");
             }
-            let read_only = !matches!(
-                name,
-                "reset_metrics" | "reset_tool_metrics" | "cleanup_old_metrics"
-            );
             tools.push(
                 ToolDefinition::from_input_schema(
                     name,
@@ -63,7 +59,7 @@ impl ToolFamily for MetricsTools {
                         async move { owner.call(name, &ctx, &arguments).await }
                     },
                 )
-                .read_only(read_only),
+                .read_only(is_read_only(name)),
             );
         };
         add(
@@ -181,7 +177,7 @@ impl MetricsTools {
         context: &ToolContext,
         args: &Value,
     ) -> Result<Value, ToolError> {
-        let caller_project = caller_project(context)?;
+        let caller_project = caller_project(context.caller.as_ref(), is_read_only(name))?;
         let server = text(args, "server_name");
         let tool = text(args, "tool_name");
         match name {
@@ -319,14 +315,25 @@ impl MetricsTools {
     }
 }
 
-fn caller_project(context: &ToolContext) -> Result<Option<Uuid>, ToolError> {
-    match &context.caller {
+fn is_read_only(name: &str) -> bool {
+    !matches!(
+        name,
+        "reset_metrics" | "reset_tool_metrics" | "cleanup_old_metrics"
+    )
+}
+
+fn caller_project(caller: Option<&ToolCaller>, read_only: bool) -> Result<Option<Uuid>, ToolError> {
+    match caller {
         Some(ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. }) => {
             Uuid::parse_str(project_id)
                 .map(Some)
                 .map_err(|_| failed("Invalid calling project"))
         }
-        _ => Ok(None),
+        Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }) => Ok(None),
+        Some(ToolCaller::DaemonOwned { .. }) | None if read_only => {
+            Err(failed("A verified caller is required to read metrics"))
+        }
+        Some(ToolCaller::DaemonOwned { .. }) | None => Ok(None),
     }
 }
 
