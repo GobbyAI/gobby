@@ -103,16 +103,8 @@ pub async fn admit(
     }
 
     let api_key = principal == Some(Principal::ApiKey);
-    if (api_key || break_glass.is_some())
-        && SESSION_SELECTOR_HEADERS
-            .iter()
-            .any(|name| headers.contains_key(*name))
-    {
-        return Err(Box::new(refusal(
-            StatusCode::FORBIDDEN,
-            "Session selection requires a credential bound to that session",
-            "session_requires_bound_credential",
-        )));
+    if api_key || break_glass.is_some() {
+        refuse_session_selector(headers)?;
     }
     if browser_cookie {
         return Err(Box::new(browser_authority_refused()));
@@ -163,6 +155,54 @@ pub async fn admit(
         // An agent principal whose first `Authorization` value is no agent token.
         Some(Principal::Agent) => Err(Box::new(presence_refusal(path))),
     }
+}
+
+/// Require an operator credential before the checked route reads its stop identity.
+pub(super) fn checked_operator(
+    state: &FrontDoorState,
+    parts: &Parts,
+) -> Result<Caller, Box<Response<Body>>> {
+    let headers = &parts.headers;
+    let principal = principal(state, parts)?.ok_or_else(|| Box::new(missing_auth()))?;
+    if headers.get_all(AUTHORIZATION).iter().nth(1).is_some() || agent_bearer(headers).is_some() {
+        return Err(Box::new(presence_refusal(parts.uri.path())));
+    }
+    if session_cookie(headers).is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX)) {
+        return Err(Box::new(browser_authority_refused()));
+    }
+    match principal {
+        Principal::ApiKey => {
+            refuse_session_selector(headers)?;
+            Ok(Caller::ApiKey(copy_headers(
+                headers,
+                authenticated_headers(),
+            )))
+        }
+        Principal::BreakGlass => {
+            refuse_session_selector(headers)?;
+            headers
+                .get(break_glass::HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| Caller::BreakGlass(value.to_owned()))
+                .ok_or_else(|| Box::new(missing_auth()))
+        }
+        Principal::Browser => Err(Box::new(browser_authority_refused())),
+        Principal::Agent => Err(Box::new(presence_refusal(parts.uri.path()))),
+    }
+}
+
+fn refuse_session_selector(headers: &HeaderMap) -> Result<(), Box<Response<Body>>> {
+    if SESSION_SELECTOR_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return Err(Box::new(refusal(
+            StatusCode::FORBIDDEN,
+            "Session selection requires a credential bound to that session",
+            "session_requires_bound_credential",
+        )));
+    }
+    Ok(())
 }
 
 /// A caller class shared admission verified that the admin rows serve.

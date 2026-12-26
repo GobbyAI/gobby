@@ -7,7 +7,7 @@ use std::time::Duration;
 use gobby_core::json::{indent::dumps2, Json};
 use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
-use reqwest::{Client, Method, Response, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
@@ -181,6 +181,42 @@ impl OperatorClient {
             .await
     }
 
+    pub(super) async fn checked_shutdown(
+        &self,
+        identity: HeaderValue,
+        force: bool,
+        terminals: bool,
+    ) -> Result<OperatorReply, CommandError> {
+        let query = [
+            ("force", if force { "true" } else { "false" }),
+            ("terminals", if terminals { "true" } else { "false" }),
+        ];
+        let response = self
+            .request_builder(
+                Method::POST,
+                &["api", "admin", "shutdown", "checked"],
+                &query,
+                None,
+                None,
+                DEADLINE,
+            )?
+            .header("x-gobby-stop-identity", identity)
+            .send()
+            .await
+            .map_err(|error| unanswered(&error))?;
+        let status = response.status();
+        let bytes = if status.is_server_error() {
+            Vec::new()
+        } else {
+            Self::read_body(response, MAX_ERROR_BODY).await?
+        };
+        Ok(OperatorReply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
     /// Set the total timeout for one request, including its response body.
     pub(crate) async fn request_with_deadline(
         &self,
@@ -237,6 +273,19 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<reqwest::Result<Response>, CommandError> {
+        let request = self.request_builder(method, path, query, project, body, deadline)?;
+        Ok(request.send().await)
+    }
+
+    fn request_builder(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<RequestBuilder, CommandError> {
         // URL parsing can normalize dot segments and discard tabs and newlines.
         if path
             .iter()
@@ -264,7 +313,7 @@ impl OperatorClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        Ok(request.send().await)
+        Ok(request)
     }
 
     /// The body, or nothing when it is longer than `success_limit` for a success and
