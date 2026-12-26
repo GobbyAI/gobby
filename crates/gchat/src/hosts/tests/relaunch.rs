@@ -49,8 +49,7 @@ impl HostPorts for Relaunch {
         row: &'a StoredChat,
     ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
         Box::pin(async move {
-            let mut launch = self.fake.launch(provider, request, row).await?;
-            launch.provider_resume_id = Some("fixture-resume".into());
+            let launch = self.fake.launch(provider, request, row).await?;
             self.fake.record("launch");
             self.launches
                 .lock()
@@ -99,7 +98,6 @@ impl ProviderHost for Relaunch {
         launch: ProviderLaunch,
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
-            assert_eq!(launch.provider_resume_id.as_deref(), Some("fixture-resume"));
             let result = self.provider().start(request, launch).await?;
             if self.fail_start.load(Ordering::SeqCst) {
                 if self.fail_cleanup.load(Ordering::SeqCst) {
@@ -169,8 +167,21 @@ async fn prepare(rig: &Rig, provider: &str) -> Arc<Session> {
 
 async fn prepare_with_feedback(rig: &Rig) -> Arc<Session> {
     let session = prepare(rig, "agy").await;
-    session.state().plan.feedback = Some("pending fixture feedback".into());
+    {
+        let mut state = session.state();
+        state.approved.push("live-only".into());
+        state.plan.feedback = Some("pending fixture feedback".into());
+    }
     session
+}
+
+fn assert_retained_feedback(session: &Session) {
+    let state = session.state();
+    assert!(state.approved.iter().any(|key| key == "live-only"));
+    assert_eq!(
+        state.plan.feedback.as_deref(),
+        Some("pending fixture feedback")
+    );
 }
 
 async fn assert_refused(rig: &Rig) {
@@ -226,10 +237,7 @@ async fn lost_child_gets_one_fresh_launch_and_keeps_the_session() {
             .ends_with(&["stop".into(), "launch".into(), "start agy".into()])
     );
     assert_retained(&rig, &original);
-    assert_eq!(
-        original.state().plan.feedback.as_deref(),
-        Some("pending fixture feedback")
-    );
+    assert_retained_feedback(&original);
     stream(&rig, "after-loss").await;
 }
 
@@ -272,39 +280,40 @@ async fn launch_failure_has_no_start_and_a_good_retry_still_streams() {
     assert_eq!(provider.launch_count(), 3);
     assert_eq!(provider.calls_to("stop"), 1);
     assert_retained(&rig, &original);
-    assert_eq!(
-        original.state().plan.feedback.as_deref(),
-        Some("pending fixture feedback")
-    );
+    assert_retained_feedback(&original);
     stream(&rig, "after-good-retry").await;
+}
+
+async fn assert_start_cleanup(mismatch: bool) {
+    let (provider, rig) = rig();
+    let original = prepare_with_feedback(&rig).await;
+    provider.needed.store(true, Ordering::SeqCst);
+    provider.fail_start.store(!mismatch, Ordering::SeqCst);
+    rig.fake.wrong_provider.store(mismatch, Ordering::SeqCst);
+    assert_refused(&rig).await;
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["start agy".into(), "stop".into()])
+    );
+    assert_retained(&rig, &original);
+    provider.fail_start.store(false, Ordering::SeqCst);
+    rig.fake.wrong_provider.store(false, Ordering::SeqCst);
+    prepare(&rig, "agy").await;
+    assert_eq!(provider.launch_count(), 3);
+    assert_retained(&rig, &original);
+    assert_retained_feedback(&original);
+    stream(&rig, "after-cleanup").await;
 }
 
 #[tokio::test]
 async fn failed_start_is_cleaned_up_before_a_fresh_retry() {
-    for mismatch in [false, true] {
-        let (provider, rig) = rig();
-        let original = prepare_with_feedback(&rig).await;
-        provider.needed.store(true, Ordering::SeqCst);
-        provider.fail_start.store(!mismatch, Ordering::SeqCst);
-        rig.fake.wrong_provider.store(mismatch, Ordering::SeqCst);
-        assert_refused(&rig).await;
-        assert!(
-            rig.fake
-                .calls()
-                .ends_with(&["start agy".into(), "stop".into()])
-        );
-        assert_retained(&rig, &original);
-        provider.fail_start.store(false, Ordering::SeqCst);
-        rig.fake.wrong_provider.store(false, Ordering::SeqCst);
-        prepare(&rig, "agy").await;
-        assert_eq!(provider.launch_count(), 3);
-        assert_retained(&rig, &original);
-        assert_eq!(
-            original.state().plan.feedback.as_deref(),
-            Some("pending fixture feedback")
-        );
-        stream(&rig, "after-cleanup").await;
-    }
+    assert_start_cleanup(false).await;
+}
+
+#[tokio::test]
+async fn mismatched_start_is_cleaned_up_before_a_fresh_retry() {
+    assert_start_cleanup(true).await;
 }
 
 #[tokio::test]
@@ -371,10 +380,15 @@ async fn slow_relaunch_does_not_block_a_different_chat() {
     provider.needed.store(true, Ordering::SeqCst);
     rig.fake.hold_stop.store(true, Ordering::SeqCst);
     let hosts = rig.hosts.clone();
-    let relaunch = tokio::spawn(async move { hosts.prepare(&request("agy")).await });
-    tokio::time::timeout(WAIT, rig.fake.stopped.notified())
-        .await
-        .expect("slow relaunch reached Stop");
+    let mut relaunch = tokio::spawn(async move { hosts.prepare(&request("agy")).await });
+    let stop_began = tokio::select! {
+        _ = rig.fake.stopped.notified() => true,
+        result = &mut relaunch => {
+            result.expect("prepare task completed").expect("prepare without relaunch");
+            false
+        }
+    };
+    assert!(stop_began, "prepare reused the host without stopping it");
 
     let mut other = request("claude");
     other.target.conversation_id = "different-chat".into();
@@ -409,34 +423,48 @@ async fn active_turn_refuses_relaunch_without_stopping_its_host() {
     assert_eq!(provider.launch_count(), 1);
     assert!(!rig.fake.calls().iter().any(|call| call == "stop"));
     rig.fake.finish.notify_one();
+    rig.receive_frames(&mut Vec::new(), |frame| {
+        frame["request_id"] == "keep-current" && frame["sdk_session_id"] == "fixture-sdk"
+    })
+    .await
+    .expect("the running turn still completes normally");
+    prepare(&rig, "agy").await;
+    assert_eq!(provider.launch_count(), 2);
+}
+
+async fn assert_interrupt_relaunch(interrupt_fails: bool) {
+    let (provider, rig) = rig();
+    begin_stream(&rig, "old-turn").await;
+    let original = rig.hosts.session(&target()).unwrap();
+    let old = rig.hosts.callbacks(&target()).unwrap();
+    rig.fake
+        .interrupt_failed
+        .store(interrupt_fails, Ordering::SeqCst);
+    let end = async {
+        interactions::wait_for_prompt(&rig).await.unwrap();
+        rig.hosts.end(&target(), TurnEnd::Stop).await.unwrap();
+    };
+    let (approval, ()) = tokio::join!(old.approval("old-turn", "pending", "Write"), end);
+    assert!(approval.is_err());
+    assert!(rig.pending().await.is_none());
+    rig.fake.finish.notify_one();
+    prepare(&rig, "agy").await;
+    assert_eq!(provider.launch_count(), 2);
+    assert_retained(&rig, &original);
+    begin_stream(&rig, "new-turn").await;
+    assert!(old.hooks("old-turn").is_err());
+    assert!(old.hooks("new-turn").is_err());
+    rig.fake.finish.notify_one();
 }
 
 #[tokio::test]
 async fn interrupted_turn_relaunches_and_drops_stale_callbacks() {
-    for interrupt_fails in [false, true] {
-        let (provider, rig) = rig();
-        begin_stream(&rig, "old-turn").await;
-        let original = rig.hosts.session(&target()).unwrap();
-        let old = rig.hosts.callbacks(&target()).unwrap();
-        rig.fake
-            .interrupt_failed
-            .store(interrupt_fails, Ordering::SeqCst);
-        let end = async {
-            interactions::wait_for_prompt(&rig).await.unwrap();
-            rig.hosts.end(&target(), TurnEnd::Stop).await.unwrap();
-        };
-        let (approval, ()) = tokio::join!(old.approval("old-turn", "pending", "Write"), end);
-        assert!(approval.is_err());
-        assert!(rig.pending().await.is_none());
-        rig.fake.finish.notify_one();
-        prepare(&rig, "agy").await;
-        assert_eq!(provider.launch_count(), 2);
-        assert_retained(&rig, &original);
-        begin_stream(&rig, "new-turn").await;
-        assert!(old.hooks("old-turn").is_err());
-        assert!(old.hooks("new-turn").is_err());
-        rig.fake.finish.notify_one();
-    }
+    assert_interrupt_relaunch(false).await;
+}
+
+#[tokio::test]
+async fn failed_interrupt_relaunches_and_drops_stale_callbacks() {
+    assert_interrupt_relaunch(true).await;
 }
 
 #[tokio::test]
@@ -446,10 +474,15 @@ async fn dropped_relaunch_cleans_up_and_keeps_the_same_session() {
     provider.needed.store(true, Ordering::SeqCst);
     rig.fake.hold_start.store(true, Ordering::SeqCst);
     let hosts = rig.hosts.clone();
-    let preparing = tokio::spawn(async move { hosts.prepare(&request("agy")).await });
-    tokio::time::timeout(WAIT, rig.fake.starting.notified())
-        .await
-        .expect("relaunch reached Start");
+    let mut preparing = tokio::spawn(async move { hosts.prepare(&request("agy")).await });
+    let start_began = tokio::select! {
+        _ = rig.fake.starting.notified() => true,
+        result = &mut preparing => {
+            result.expect("prepare task completed").expect("prepare without relaunch");
+            false
+        }
+    };
+    assert!(start_began, "prepare reused the host without a new Start");
     preparing.abort();
     assert!(
         preparing
