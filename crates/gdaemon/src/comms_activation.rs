@@ -163,12 +163,13 @@ impl CommsActivation {
             .or(decision_locks)
             .unwrap_or_default();
         let threads = Arc::new(Mutex::new(ThreadMap::new(MAX_THREADS)));
+        let limiter = Arc::new(gobby_comms::rate_limiter::TokenBucketRateLimiter::default());
         let sender = NativeSend::new(NativeSendParts {
             pool: Arc::clone(&inputs.pool),
             machine_id: inputs.machine_id,
             channels: view.clone(),
             config: config.clone(),
-            limiter: Arc::default(),
+            limiter: Arc::clone(&limiter),
             threads: Arc::clone(&threads),
             events: Arc::new(NoEvents),
         });
@@ -212,7 +213,7 @@ impl CommsActivation {
             DEFAULT_POLL_INTERVAL,
             policy,
         ));
-        let runtime = Arc::new(ChannelRuntime::new(
+        let runtime = Arc::new(ChannelRuntime::new_with_limiter(
             inputs.pool,
             Arc::new(StoreAdapterFactory {
                 adapters: inputs.adapters,
@@ -223,6 +224,7 @@ impl CommsActivation {
             Arc::new(PreparedSecrets::default()),
             policy,
             polling,
+            limiter,
         ));
         view.bind(&runtime)?;
         Ok(Some(Self {

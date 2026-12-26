@@ -15,10 +15,12 @@ use uuid::Uuid;
 
 use crate::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
-    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
+    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, RateLimitReporter,
+    RateLimitSink, SecretLookup,
 };
 use crate::commands::telegram_bot_commands;
 use crate::model::ChannelConfig;
+use crate::platform_http::MAX_RETRY_WAIT;
 use crate::telegram_attachments;
 use crate::telegram_callbacks::{KeyboardScope, TelegramCallbackRegistry};
 use crate::telegram_decisions::{EditError, StoredEdit};
@@ -152,6 +154,7 @@ pub struct TelegramAdapter {
     api_root: String,
     writer: Arc<dyn ChannelConfigWriter>,
     callback_admission: Option<Arc<dyn CallbackAdmission>>,
+    rate_limit: RateLimitReporter,
     state: Mutex<State>,
 }
 
@@ -168,6 +171,7 @@ impl TelegramAdapter {
             api_root: api_root.to_owned(),
             writer,
             callback_admission: None,
+            rate_limit: RateLimitReporter::default(),
             state: Mutex::new(State {
                 session: None,
                 offsets: Offsets::default(),
@@ -462,7 +466,9 @@ impl TelegramAdapter {
             }
             let http = self.http()?;
             match http
-                .post_json("answerCallbackQuery", &payload, None, &rate_limited)
+                .post_json("answerCallbackQuery", &payload, None, &|wait| {
+                    self.rate_limited(wait);
+                })
                 .await
             {
                 Ok(_) => {}
@@ -597,12 +603,9 @@ impl TelegramAdapter {
                 payload["message_thread_id"] = json!(thread_id);
             }
             let answer = http
-                .post_json(
-                    "sendMessage",
-                    &payload,
-                    message.id.as_deref(),
-                    &rate_limited,
-                )
+                .post_json("sendMessage", &payload, message.id.as_deref(), &|wait| {
+                    self.rate_limited(wait)
+                })
                 .await
                 .map_err(http_error)?;
             if !answer.get("ok").is_some_and(truthy) {
@@ -623,9 +626,22 @@ impl TelegramAdapter {
         }
         Ok(message_ids)
     }
+
+    /// Report a Telegram rate limit, including one returned by a single attempt.
+    pub fn rate_limited(&self, wait: Duration) {
+        tracing::warn!(
+            wait_seconds = wait.as_secs_f64(),
+            "Telegram rate limited a call"
+        );
+        self.rate_limit.report(wait.min(MAX_RETRY_WAIT));
+    }
 }
 
 impl ChannelAdapter for TelegramAdapter {
+    fn bind_rate_limit(&self, sink: RateLimitSink) {
+        self.rate_limit.bind(sink);
+    }
+
     fn supports_webhooks(&self) -> bool {
         true
     }
@@ -712,7 +728,7 @@ impl ChannelAdapter for TelegramAdapter {
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async move {
             let http = self.http()?;
-            telegram_attachments::send_attachment(&http, message, attachment, bytes).await
+            telegram_attachments::send_attachment(self, &http, message, attachment, bytes).await
         })
     }
 
@@ -724,7 +740,7 @@ impl ChannelAdapter for TelegramAdapter {
     ) -> AdapterCall<'a, FetchedAttachment> {
         Box::pin(async move {
             let http = self.http()?;
-            telegram_attachments::fetch_attachment(&http, attachment, into, max_bytes).await
+            telegram_attachments::fetch_attachment(self, &http, attachment, into, max_bytes).await
         })
     }
 }
@@ -851,15 +867,6 @@ pub(crate) fn truthy(value: &Value) -> bool {
         Value::Array(items) => !items.is_empty(),
         Value::Object(fields) => !fields.is_empty(),
     }
-}
-
-/// Telegram asked for a pause. Python reports it to the manager's rate limiter; nothing
-/// listens here yet.
-pub(crate) fn rate_limited(wait: Duration) {
-    tracing::warn!(
-        wait_seconds = wait.as_secs_f64(),
-        "Telegram rate limited a call"
-    );
 }
 
 fn config_error(text: &str) -> AdapterError {

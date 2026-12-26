@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity,
-    SecretLookup,
+    RateLimitReporter, RateLimitSink, SecretLookup,
 };
 use crate::model::ChannelConfig;
 use crate::platform_http::{Failure, PlatformHttp, PlatformHttpError};
@@ -65,6 +65,7 @@ struct Token {
 pub struct TeamsAdapter {
     loopback: Option<Loopback>,
     state: Mutex<ConnectionState>,
+    rate_limit: RateLimitReporter,
 }
 
 impl TeamsAdapter {
@@ -180,9 +181,12 @@ impl TeamsAdapter {
         )?;
         let path = format!("v3/conversations/{segment}/activities");
         let answer = connector
-            .send(Method::POST, &path, &|_| {}, |request| {
-                request.json(&activity)
-            })
+            .send(
+                Method::POST,
+                &path,
+                &|wait| self.rate_limit.report(wait),
+                |request| request.json(&activity),
+            )
             .await?;
         response_id(&answer.json(PLATFORM)?)
     }
@@ -453,6 +457,10 @@ fn response_id(value: &Value) -> Result<Option<String>, AdapterError> {
 }
 
 impl ChannelAdapter for TeamsAdapter {
+    fn bind_rate_limit(&self, sink: RateLimitSink) {
+        self.rate_limit.bind(sink);
+    }
+
     fn supports_webhooks(&self) -> bool {
         true
     }
