@@ -7,6 +7,7 @@ mod hook_retention;
 mod memory_background;
 mod model_metadata;
 mod observability;
+mod pipeline_maintenance;
 mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;

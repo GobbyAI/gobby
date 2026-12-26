@@ -10582,6 +10582,17 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   - Before activation, event delivery (gobby#23415 on #27442): prove recipient admission at the actual project and person boundary. `approval_required` carries an approval token, and frames carry run inputs and outputs. An event with a token must never reach an agent connection. `PipelineEvents` takes only the event, the execution id and the payload, so the scope is supplied or resolved at composition.
   - Before activation, exec output (gobby#23409 and gobby#23418 on #27442): set and enforce bounds on the exec adapter's output capture before either stream is wired. The dormant adapter captures both streams uncapped.
   - Before activation, webhooks (lead request through gobby#23415 on #27442): composition must keep the shared webhook transport, which follows no redirects and rejects private targets. It must not substitute another client.
+- **Pipeline maintenance activation (#27447).** Python closes the approval's child
+  in a separate best-effort write after committing expiry. If a crash, lease loss,
+  or write failure separates those commits, the expiry scan cannot recover the
+  child because the step is already terminal. Criterion 11 of #27448 owns
+  recovering that closure after lease loss, crash, or close failure before native
+  expiry is enabled. The native close requires the execution's bound child in its
+  owning project. An absent binding leaves the child open for recovery. Python heartbeat
+  also probes liveness separately from the stalled execution update. Before
+  enabling native heartbeat, protect owner and active-run liveness through that
+  update and test a session or run that becomes live after the probe. The dormant
+  overlays leave both slots on Python until the pipelines cut.
 
 <!-- gport:end found:PIPE-2 -->
 
