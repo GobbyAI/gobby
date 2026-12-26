@@ -547,6 +547,51 @@ async fn merge_refuses_incoming_attributes_that_hide_conflicts() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_refuses_symlink_addition_change_and_removal() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    for operation in ["add", "change", "remove"] {
+        let fixture = Fixture::open(Base::Unchanged).await?;
+        let target = fixture.checkout();
+        let source_link = fixture.worktree.join("tracked-link");
+        let target_link = target.join("tracked-link");
+        if operation != "add" {
+            symlink("tracked.txt", &target_link)?;
+            git(&target, &["add", "--", "tracked-link"])?;
+            git(&target, &["commit", "-m", "Track link"])?;
+            git(&fixture.worktree, &["merge", "--ff-only", "main"])?;
+            std::fs::remove_file(&source_link)?;
+        }
+        if operation != "remove" {
+            symlink("new-destination.txt", &source_link)?;
+        }
+        git(&fixture.worktree, &["add", "-A", "--", "tracked-link"])?;
+        git(&fixture.worktree, &["commit", "-m", "Change link state"])?;
+        let before = fixture.git_state()?;
+        let index = git(&target, &["ls-files", "--stage"])?;
+        let rows = fixture.rows().await?;
+
+        let reply = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+
+        assert_eq!(reply["result"]["success"], false, "{operation}: {reply}");
+        let error = reply["result"]["error"]
+            .as_str()
+            .context("symlink refusal")?;
+        assert!(error.contains("symbolic link"), "{operation}: {reply}");
+        assert_eq!(fixture.git_state()?, before, "{operation}");
+        assert_eq!(git(&target, &["ls-files", "--stage"])?, index);
+        if operation == "add" {
+            assert!(target_link.symlink_metadata().is_err());
+        } else {
+            assert_eq!(std::fs::read_link(target_link)?, Path::new("tracked.txt"));
+        }
+        assert_eq!(fixture.rows().await?, rows);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_lease_refuses_merge_reconciliation() -> Result<()> {
     use crate::ag4_checkouts_fence::{arm, rotate};
@@ -593,6 +638,112 @@ async fn assert_fenced_writes(fixture: &Fixture) -> Result<()> {
     assert_eq!(pushed["result"]["isError"], true, "{pushed}");
     assert_eq!(fixture.git_state()?, git_before);
     assert_eq!(fixture.rows().await?, rows_before);
+    Ok(())
+}
+
+fn assert_unsettled(reply: &Value) {
+    assert_ne!(reply["result"]["merged"], true, "{reply}");
+    assert_ne!(reply["result"]["success"], true, "{reply}");
+    assert!(reply["result"].to_string().contains("unsettled"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_can_settle_under_a_new_lease_without_a_second_commit() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rebind};
+    use std::{sync::Arc, time::Duration};
+
+    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let target = fixture.checkout();
+    let target_ref = target.join(".git/refs/heads/main");
+    let before = std::fs::read_to_string(&target_ref)?;
+    let rows = fixture.rows().await?;
+    // Reads can proceed while row settlement waits for the write lock.
+    owner
+        .batch_execute("BEGIN; LOCK TABLE worktrees IN SHARE MODE")
+        .await?;
+    let mut merge = tokio::spawn({
+        let fixture = Arc::clone(&fixture);
+        async move { fixture.merge(json!({"worktree_id": WORKTREE})).await }
+    });
+    let landed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                reply = &mut merge => anyhow::bail!("merge answered before moving the ref: {}", reply?),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    let observed = std::fs::read_to_string(&target_ref)?;
+                    if observed != before {
+                        return Ok(observed);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    fixture.pool.revoke_fence();
+    owner.batch_execute("ROLLBACK").await?;
+    let landed = landed.context("waiting for target ref move")??;
+    let reply = merge.await?;
+    assert_unsettled(&reply);
+    assert_eq!(fixture.rows().await?, rows);
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, landed);
+
+    rebind(&owner, &fixture.pool).await?;
+    let retry = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(retry["result"]["merged"], true, "{retry}");
+    assert_eq!(retry["result"]["merge_sha"], landed.trim(), "{retry}");
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, landed);
+    assert_eq!(fixture.status().await?["status"], "merged");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_revoked_while_waiting_for_prewrite_authority_preserves_checkout() -> Result<()> {
+    use std::{sync::Arc, time::Duration};
+    use tokio_postgres::NoTls;
+
+    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
+    let owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
+    let target = fixture.checkout();
+    let before = fixture.git_state()?;
+    let index = git(&target, &["ls-files", "--stage"])?;
+    let rows = fixture.rows().await?;
+    let (observer, connection) = tokio_postgres::connect(fixture._database.url(), NoTls).await?;
+    tokio::spawn(connection);
+    owner
+        .batch_execute("BEGIN; LOCK TABLE deployment_runtime IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let mut merge = tokio::spawn({
+        let fixture = Arc::clone(&fixture);
+        async move { fixture.merge(json!({"worktree_id": WORKTREE})).await }
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                reply = &mut merge => anyhow::bail!("merge answered before checking write authority: {}", reply?),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    let waiting: bool = observer.query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() \
+                         AND application_name='gobby-gdaemon-ag4-sync-fixture' \
+                         AND wait_event_type='Lock' AND query LIKE '%deployment_runtime%')",
+                        &[],
+                    ).await?.get(0);
+                    if waiting {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    fixture.pool.revoke_fence();
+    owner.batch_execute("ROLLBACK").await?;
+    reached.context("waiting for checkout write authority check")??;
+    let reply = merge.await?;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(fixture.git_state()?, before);
+    assert_eq!(git(&target, &["ls-files", "--stage"])?, index);
+    assert_eq!(fixture.rows().await?, rows);
     Ok(())
 }
 
@@ -819,6 +970,114 @@ async fn push_refuses_repository_credential_helpers() -> Result<()> {
     assert!(!reply.to_string().contains("fixture-credential-placeholder"));
     assert_eq!(fixture.git_state()?, before);
     assert_eq!(fixture.rows().await?, rows);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_refuses_url_credentials_without_echoing_them() -> Result<()> {
+    const PASSWORD: &str = "fixture-password-marker";
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let config = fixture.checkout().join(".git/config");
+    let original = std::fs::read_to_string(&config)?;
+    std::fs::write(
+        config,
+        format!(
+            "{original}\n[remote \"credential-fixture\"]\n\turl = https://fixture-user:{PASSWORD}@127.0.0.1:1/no-repo\n"
+        ),
+    )?;
+    let before = fixture.git_state()?;
+    let reply = fixture
+        .push(json!({"worktree_id": WORKTREE, "remote": "credential-fixture"}))
+        .await;
+    assert!(
+        !reply.to_string().contains(PASSWORD),
+        "push echoed credentials"
+    );
+    assert_eq!(reply["result"]["success"], false);
+    let error = reply["result"]["error"].as_str().context("push refusal")?;
+    assert!(error.contains("credential"), "missing credential refusal");
+    assert_eq!(fixture.git_state()?, before);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_lease_lost_while_git_runs_is_unsettled_without_retry() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rebind};
+    use std::{sync::Arc, time::Duration};
+    use tokio::net::TcpListener;
+
+    let fixture = Arc::new(Fixture::open(Base::WorktreeAhead).await?);
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ssh://{}/fixture.git", listener.local_addr()?);
+    git(&fixture.checkout(), &["remote", "add", "held", &endpoint])?;
+    let before = fixture.git_state()?;
+    let rows = fixture.rows().await?;
+    let mut push = tokio::spawn({
+        let fixture = Arc::clone(&fixture);
+        async move {
+            fixture
+                .push(json!({"worktree_id": WORKTREE, "remote": "held"}))
+                .await
+        }
+    });
+    let stream = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::select! {
+            reply = &mut push => anyhow::bail!("push answered before opening the fixture transport: {}", reply?),
+            connected = listener.accept() => Ok(connected?.0),
+        }
+    })
+    .await
+    .context("waiting for the loopback SSH connection")??;
+    rebind(&owner, &fixture.pool).await?;
+    drop(stream);
+    let reply = tokio::time::timeout(Duration::from_secs(15), &mut push)
+        .await
+        .context("push did not settle after transport closed")??;
+    assert_unsettled(&reply);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "push opened a second connection"
+    );
+    assert_eq!(fixture.git_state()?, before);
+    assert_eq!(fixture.rows().await?, rows);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_and_push_suppress_repository_hooks() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open(Base::WorktreeAhead).await?;
+    let target = fixture.checkout();
+    let remote = fixture.root.join("remote.git");
+    for hook in [
+        target.join(".git/hooks/post-merge"),
+        target.join(".git/hooks/pre-push"),
+        target.join(".git/hooks/reference-transaction"),
+        remote.join("hooks/reference-transaction"),
+    ] {
+        std::fs::write(&hook, "#!/bin/sh\n: > hook-ran\n")?;
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    let merge = fixture.merge(json!({"worktree_id": WORKTREE})).await;
+    assert_eq!(merge["result"]["merged"], true, "{merge}");
+    let push = fixture
+        .push(json!({"worktree_id": WORKTREE, "target_branch": "published"}))
+        .await;
+    assert_eq!(push["result"]["target_branch"], "published", "{push}");
+    assert_eq!(push["result"]["error"], Value::Null, "{push}");
+    assert_eq!(
+        git(&remote, &["rev-parse", "refs/heads/published"])?,
+        git(&fixture.worktree, &["rev-parse", "HEAD"])?
+    );
+    for directory in [&target, &fixture.worktree, &remote] {
+        assert!(!directory.join("hook-ran").exists(), "{directory:?}");
+    }
     Ok(())
 }
 
