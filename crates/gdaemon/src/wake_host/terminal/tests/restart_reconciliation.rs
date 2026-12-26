@@ -276,7 +276,7 @@ async fn observe_parked_run_revocation(fail_first: bool) -> Result<ParkedRevocat
             // An extra grant leaves a dependency that makes the issuer's DROP ROLE fail.
             client
                 .batch_execute(&format!(
-                    "CREATE TABLE fixture_revoke_dependency (id integer);
+                    "CREATE TEMP TABLE fixture_revoke_dependency (id integer);
                      GRANT SELECT ON fixture_revoke_dependency TO {role}"
                 ))
                 .await?;
