@@ -6,6 +6,7 @@ use std::time::Duration;
 use gobby_core::acp::PromptInput;
 use gobby_core::acp::claude::ClaudeEvent;
 use gobby_core::route_family::BoxFut;
+use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -29,7 +30,7 @@ mod process;
 mod tests;
 
 use delivery::Delivery;
-use hooks::Turn;
+use hooks::{Staged, Turn};
 use ports::ClaudePort;
 use process::{Process, failure};
 
@@ -66,6 +67,9 @@ struct ChatState {
     resume: Option<String>,
     /// History Claude does not have yet.
     history: LaunchHistory,
+    /// Context that did not fit the answer to an automatic compaction. It joins the queue at
+    /// the main agent's next answer. A daemon restart before that loses it.
+    owed: Vec<Value>,
     transcript_reported: bool,
     turn: Option<Arc<Turn>>,
 }
@@ -106,6 +110,7 @@ impl Chat {
             model: launch.model.clone(),
             resume: launch.provider_resume_id.clone(),
             history,
+            owed: Vec::new(),
             transcript_reported: false,
             turn: None,
         };
@@ -192,6 +197,7 @@ impl Chat {
             request_id: request.request_id.clone(),
             parts: Mutex::new(parts),
             delivery: AsyncMutex::new(Delivery::new()),
+            rests: AsyncMutex::default(),
             failed: Notify::new(),
         });
         self.state().turn = Some(turn.clone());
@@ -304,15 +310,17 @@ impl Chat {
     }
 
     /// Store the queue once Claude has the answers. After a failure all of it stays owed,
-    /// so context can be repeated and is never lost.
+    /// so queued context can be repeated and is not lost.
     async fn settle_delivery(&self, turn: &Turn, event: &ClaudeEvent) {
         let mut delivery = turn.delivery.lock().await;
         let Some(settled) = delivery.observe(event) else {
             return;
         };
-        if self.port.commit(&self.target, &settled.rest).await.is_err() {
+        let Staged { context, owed } = &settled.rest;
+        if self.port.commit(&self.target, context).await.is_err() {
             return;
         }
+        self.state().owed.drain(..*owed);
         if settled.prompt {
             {
                 let mut state = self.state();

@@ -1,4 +1,5 @@
 //! Answers to the CLI's hooks and permission requests, under the authority of one turn.
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -26,9 +27,27 @@ pub(super) struct Turn {
     /// Context the prompt hook still has to send.
     pub parts: Mutex<Vec<String>>,
     /// Held while an answer takes from the queue and while the queue is stored.
-    pub delivery: AsyncMutex<Delivery<StagedContext>>,
+    pub delivery: AsyncMutex<Delivery<Staged>>,
+    /// Context that did not fit a subagent's answer, by agent. It goes with the turn.
+    pub rests: AsyncMutex<HashMap<String, Vec<Value>>>,
     /// Session context could not be read, which ends the turn.
     pub failed: Notify,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let entries: usize = self.rests.get_mut().values().map(Vec::len).sum();
+        if entries > 0 {
+            tracing::warn!(entries, "Context for subagents was dropped with its turn");
+        }
+    }
+}
+
+/// What is left after an answer to the main agent.
+pub(super) struct Staged {
+    pub context: StagedContext,
+    /// How many entries of `ChatState::owed` it took in.
+    pub owed: usize,
 }
 
 pub(super) fn control(chat: Weak<Chat>) -> ClaudeControlCallback {
@@ -110,14 +129,17 @@ async fn refuse(chat: Option<&Chat>, name: &Value, input: &Value, id: &Value) ->
     }
 }
 
-/// Context given to a subagent never reaches the main agent.
-fn from_subagent(input: &Value) -> bool {
-    input["agent_id"].as_str().is_some_and(|id| !id.is_empty())
-        || input["transcript_path"].as_str().is_some_and(|path| {
+/// The subagent a hook runs in, by its id or else by its transcript. Context given to a
+/// subagent never reaches the main agent.
+fn subagent(input: &Value) -> Option<&str> {
+    let id = input["agent_id"].as_str().filter(|id| !id.is_empty());
+    id.or_else(|| {
+        input["transcript_path"].as_str().filter(|path| {
             Path::new(path)
                 .components()
                 .any(|part| part.as_os_str() == "subagents")
         })
+    })
 }
 
 fn answer(name: &str, context: Option<String>) -> Value {
@@ -138,7 +160,7 @@ impl Chat {
 
     async fn report_transcript(&self, input: &Value) {
         let path = input["transcript_path"].as_str();
-        let Some(path) = path.filter(|path| !path.is_empty() && !from_subagent(input)) else {
+        let Some(path) = path.filter(|path| !path.is_empty() && subagent(input).is_none()) else {
             return;
         };
         if std::mem::replace(&mut self.state().transcript_reported, true) {
@@ -181,15 +203,13 @@ impl Chat {
             mcp_server: mcp.map(|(server, _)| server.into()),
             mcp_tool: mcp.map(|(_, tool)| tool.into()),
         };
-        let own = hooks.after_tool(result).await.take();
-        let context = match id {
-            Some(id) if !from_subagent(input) => {
-                let parts = own.into_iter().collect();
-                self.page(turn, Anchor::Tool(id), parts)
-                    .await
-                    .unwrap_or_default()
-            }
-            _ => own,
+        let parts = hooks.after_tool(result).await.take().into_iter().collect();
+        let context = match (subagent(input), id) {
+            (None, Some(id)) => self
+                .page(turn, Anchor::Tool(id), parts)
+                .await
+                .unwrap_or_default(),
+            (agent, _) => self.page_apart(turn, agent, parts).await,
         };
         answer("PostToolUse", context)
     }
@@ -213,12 +233,12 @@ impl Chat {
         }];
         parts.extend(hooks.pre_compact(trigger).await.take());
         // An automatic compaction does not say whether it is a subagent's.
-        let context = if trigger == "manual" && !from_subagent(input) {
-            self.page(turn, Anchor::Compaction, parts)
+        let context = match subagent(input) {
+            None if trigger == "manual" => self
+                .page(turn, Anchor::Compaction, parts)
                 .await
-                .unwrap_or_default()
-        } else {
-            Some(parts.join("\n\n"))
+                .unwrap_or_default(),
+            agent => self.page_apart(turn, agent, parts).await,
         };
         answer("PreCompact", context)
     }
@@ -231,15 +251,59 @@ impl Chat {
         parts: Vec<String>,
     ) -> Result<Option<String>, ()> {
         let mut delivery = turn.delivery.lock().await;
-        let staged = delivery.latest();
-        let paged = self.port.page(&self.target, staged, &[], parts).await;
-        let Ok((context, staged)) = paged else {
+        let latest = delivery.latest();
+        let taken = latest.map_or(0, |staged| staged.owed);
+        let staged = latest.map(|staged| &staged.context);
+        // Only a settled delivery shortens it, under the same lock.
+        let owed = self.state().owed.clone();
+        let paged = self
+            .port
+            .page(&self.target, staged, &owed[taken..], parts)
+            .await;
+        let Ok((text, context)) = paged else {
             turn.failed.notify_one();
             return Err(());
         };
-        if context.is_some() || matches!(anchor, Anchor::Prompt) {
-            delivery.answered(anchor, staged);
+        if text.is_some() || matches!(anchor, Anchor::Prompt) {
+            let owed = owed.len();
+            delivery.answered(anchor, Staged { context, owed });
         }
-        Ok(context)
+        Ok(text)
+    }
+
+    /// Fit an answer that takes nothing from the queue, because it goes to a subagent or no
+    /// event can prove that the main agent got it. What does not fit follows with the same
+    /// subagent's next answer, or else with the main agent's.
+    async fn page_apart(
+        &self,
+        turn: &Turn,
+        agent: Option<&str>,
+        parts: Vec<String>,
+    ) -> Option<String> {
+        // Held over the page, so that parallel hooks of one subagent get different pages.
+        let mut rests = turn.rests.lock().await;
+        let rest = agent.and_then(|agent| rests.get(agent)).cloned();
+        let staged = StagedContext {
+            stored: Vec::new(),
+            rest: rest.unwrap_or_default(),
+        };
+        if staged.rest.is_empty() && parts.is_empty() {
+            return None;
+        }
+        let paged = self
+            .port
+            .page(&self.target, Some(&staged), &[], parts)
+            .await;
+        let Ok((text, StagedContext { rest, .. })) = paged else {
+            turn.failed.notify_one();
+            return None;
+        };
+        match agent {
+            Some(agent) => {
+                rests.insert(agent.to_owned(), rest);
+            }
+            None => self.state().owed.extend(rest),
+        }
+        text
     }
 }
