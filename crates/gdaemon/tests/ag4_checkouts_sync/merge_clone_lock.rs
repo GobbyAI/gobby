@@ -3,8 +3,11 @@ use anyhow::{Context, Result, ensure};
 use gobby_agents::checkout_merge_test::inherit_mutation_locks;
 use gobby_core::durable_file::try_exclusive_lock;
 use std::fs::{File, OpenOptions};
+use std::io;
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -62,6 +65,23 @@ fn until(description: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<(
     Ok(())
 }
 
+fn holds_descriptor((device, inode): (u64, u64), across_exec: bool) -> bool {
+    (3..256).any(|fd| {
+        let mut stat = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat accepts closed descriptors and initializes stat only on success.
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        let stat = unsafe { stat.assume_init() };
+        if stat.st_dev as u128 != device as u128 || stat.st_ino as u128 != inode as u128 {
+            return false;
+        }
+        // SAFETY: F_GETFD takes no variadic argument and accepts any descriptor number.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        !across_exec || (flags >= 0 && flags & libc::FD_CLOEXEC == 0)
+    })
+}
+
 fn owner(root: &Path, inherit: bool) -> Result<()> {
     let target = lock_file(root, "target.lock")?;
     let clone = lock_file(root, "clone.lock")?;
@@ -78,6 +98,25 @@ fn owner(root: &Path, inherit: bool) -> Result<()> {
     if inherit {
         inherit_mutation_locks(&mut child, &[&target, &clone])?;
     }
+    let target_metadata = target.metadata()?;
+    let clone_metadata = clone.metadata()?;
+    let identities = [
+        (target_metadata.dev(), target_metadata.ino()),
+        (clone_metadata.dev(), clone_metadata.ino()),
+    ];
+    let trace = File::create(root.join("pre-exec-holds"))?;
+    // SAFETY: the callback only uses async-signal-safe descriptor operations.
+    // Its owned trace file keeps the output descriptor open through the callback.
+    unsafe {
+        child.pre_exec(move || {
+            let bytes =
+                identities.map(|identity| b'0' + u8::from(holds_descriptor(identity, true)));
+            if libc::write(trace.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) != 2 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     ensure!(child.status()?.success(), "inherited lock child failed");
     until("owner release", || Ok(root.join("release").exists()))
 }
@@ -86,16 +125,7 @@ fn writer(root: &Path) -> Result<()> {
     let mut holds = String::new();
     for name in ["target.lock", "clone.lock"] {
         let file = std::fs::metadata(root.join(name))?;
-        let found = (3..256).any(|fd| {
-            let mut stat = MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: fstat accepts a raw descriptor, including a closed one. The
-            // result is read only on success, when fstat initialized it.
-            if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-                return false;
-            }
-            let stat = unsafe { stat.assume_init() };
-            stat.st_dev as u128 == file.dev() as u128 && stat.st_ino as u128 == file.ino() as u128
-        });
+        let found = holds_descriptor((file.dev(), file.ino()), false);
         holds.push_str(&format!("{name}={found}\n"));
     }
     std::fs::write(root.join("writer-holds"), holds)?;
@@ -124,7 +154,7 @@ fn lock_subprocess() -> Result<()> {
     }
 }
 
-fn after_owner_death(role: &str) -> Result<([bool; 2], String, String)> {
+fn after_owner_death(role: &str) -> Result<([bool; 2], String)> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     git(root, &["init", "--initial-branch=main"])?;
@@ -166,20 +196,22 @@ fn after_owner_death(role: &str) -> Result<([bool; 2], String, String)> {
         Ok(try_exclusive_lock(&target)? && try_exclusive_lock(&clone)?)
     })?;
     assert_eq!(git(root, &["rev-parse", REF])?.trim_end(), incoming);
+    let pre_exec = std::fs::read_to_string(root.join("pre-exec-holds"))?;
+    let shell = std::fs::read_to_string(root.join("shell-holds"))?;
+    let writer = std::fs::read_to_string(root.join("writer-holds"))?;
     Ok((
         held,
-        std::fs::read_to_string(root.join("shell-holds"))?,
-        std::fs::read_to_string(root.join("writer-holds"))?,
+        format!("pre-exec target/clone: {pre_exec}\nshell: {shell}writer: {writer}"),
     ))
 }
 
 #[test]
 fn surviving_mutator_descendant_holds_both_checkout_locks_after_owner_death() -> Result<()> {
-    let (held, shell, writer) = after_owner_death("owner")?;
+    let (held, trace) = after_owner_death("owner")?;
     assert_eq!(
         held,
         [true, true],
-        "successor took a lock before descendant exit\nshell: {shell}writer: {writer}"
+        "successor took a lock before descendant exit\n{trace}"
     );
     Ok(())
 }
