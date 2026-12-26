@@ -663,6 +663,11 @@ fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result
         assert_eq!(captured.len(), 64 * 1024, "{stream}");
         assert!(captured.bytes().all(|byte| byte == expected_byte));
     }
+    let control = run("make -f Verify.mk timeout", 10);
+    assert_eq!(control["success"], true, "{control}");
+    fs::remove_file(gateway.root.join("verification-started"))?;
+    fs::remove_file(gateway.root.join("verification-finished"))?;
+
     let timeout_args = json!({
         "worktree_id": WORKTREE, "command": "make -f Verify.mk timeout", "timeout": 3,
     });
@@ -696,7 +701,7 @@ fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result
     assert!(gateway.root.join("verification-started").is_file());
     // A surviving descendant would write its marker five seconds after launch.
     let late_write = runtime.block_on(async {
-        tokio::time::timeout_at(started_at + Duration::from_millis(5_100), async {
+        tokio::time::timeout_at(started_at + Duration::from_secs(6), async {
             let mut observations = tokio::time::interval(Duration::from_millis(10));
             while !gateway.root.join("verification-finished").exists() {
                 observations.tick().await;
