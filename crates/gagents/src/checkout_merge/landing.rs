@@ -75,6 +75,9 @@ impl Effects {
         let result = self
             .run(target, authority, Change::StashGobby(&marker))
             .await;
+        if result.is_err() {
+            target.reserve_recovery();
+        }
         self.stash = target
             .stash_by_marker(&marker)
             .await
@@ -246,7 +249,10 @@ pub(super) async fn land(
         Err(Stop::Denied(error)) => return Err(error),
         Err(Stop::Unsettled) => return Ok(unsettled(names, target_name, &effects)),
     };
-    let cutover = names.cutover_required(authority.pool, task).await?;
+    let cutover = match names.cutover_required(authority.pool, task).await {
+        Ok(cutover) => cutover,
+        Err(_) => return Ok(unsettled(names, target_name, &effects)),
+    };
     if project.current().is_err()
         || repositories
             .target

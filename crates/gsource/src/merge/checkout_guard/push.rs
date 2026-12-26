@@ -245,9 +245,13 @@ impl GuardedCheckout {
             ("GIT_ALLOW_PROTOCOL", OsStr::new(destination.protocol())),
             ("GIT_SSH_COMMAND", OsStr::new(SSH)),
             ("GIT_SSH_VARIANT", OsStr::new("ssh")),
+            ("HOME", scratch_path),
+            ("XDG_CONFIG_HOME", scratch_path),
         ];
         let refspec = format!("{source}:{target}");
         let mut args = vec![
+            "-c",
+            "http.followRedirects=false",
             "push",
             "--no-verify",
             "--no-follow-tags",
