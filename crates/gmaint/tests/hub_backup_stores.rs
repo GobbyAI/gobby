@@ -298,6 +298,22 @@ async fn qdrant_fixture(responses: Vec<(String, Vec<u8>)>) -> (String, Server) {
                 socket.write_all(&response).await?;
                 continue;
             }
+            if status == "paced" {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                );
+                socket.write_all(header.as_bytes()).await?;
+                for (index, chunk) in response.chunks(response.len().div_ceil(4)).enumerate() {
+                    if index > 0 {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                    }
+                    if socket.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
             let header = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 response.len()
@@ -621,6 +637,79 @@ async fn qdrant_oversized_snapshot_cleans_up_both_copies() {
 async fn qdrant_snapshot_timeout_cleans_up_both_copies() {
     let error = failed_transfer("stall", Vec::new(), "timed out").await;
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn qdrant_snapshot_can_stream_past_the_read_timeout() {
+    let root = tempdir().unwrap();
+    let mut responses = snapshot_prefix("ours.snapshot");
+    let expected = b"steady payload";
+    responses.push(("paced".into(), expected.to_vec()));
+    responses.push(qdrant_json(json!(true)));
+    let (url, server) = qdrant_fixture(responses).await;
+    let options = qdrant::CaptureOptions {
+        request_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let (artifacts, _) = tokio::time::timeout(
+        WAIT,
+        qdrant::capture(
+            &url,
+            None,
+            root.path(),
+            Some(&options),
+            &CancelSignal::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect("steady snapshot traffic should outlive the per-read limit");
+    assert_eq!(artifacts[0].size_bytes, expected.len() as u64);
+    assert_eq!(
+        fs::read(root.path().join(&artifacts[0].path)).unwrap(),
+        expected
+    );
+    let requests = tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        requests[6].line,
+        "DELETE /collections/memory/snapshots/ours.snapshot?wait=true HTTP/1.1"
+    );
+}
+
+#[tokio::test]
+async fn qdrant_json_keeps_its_total_timeout() {
+    let root = tempdir().unwrap();
+    let (_, body) = qdrant_json(json!({"collections": [{"name": "memory"}]}));
+    let (url, server) = qdrant_fixture(vec![("paced".into(), body)]).await;
+    let options = qdrant::CaptureOptions {
+        request_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let error = tokio::time::timeout(
+        WAIT,
+        qdrant::capture(
+            &url,
+            None,
+            root.path(),
+            Some(&options),
+            &CancelSignal::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect_err("the collection listing has a total deadline even while receiving data");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    let requests = tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!root.path().join("qdrant").exists());
 }
 
 #[tokio::test]
