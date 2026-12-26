@@ -1580,24 +1580,41 @@ async fn sandbox_settings_must_hold_the_lists_that_gobby_resolved() {
 
 #[tokio::test]
 async fn resolved_lists_that_protect_nothing_start_nothing() {
-    let changes: [fn(&mut SandboxLists); 4] = [
+    let changes: [fn(&mut SandboxLists); 3] = [
         |lists| lists.deny_read.clear(),
         |lists| lists.deny_write.clear(),
-        |lists| lists.allow_write = vec!["/".into()],
         |lists| lists.allowed_domains = vec!["*".into()],
     ];
-    for change in changes {
-        let rig = Rig::new(TURNS);
+    for (case, change) in changes.into_iter().enumerate() {
         let mut lists = rendered_lists();
         change(&mut lists);
-        let mut settings = rendered_settings();
-        settings["sandbox"]["filesystem"]["denyRead"] = json!(lists.deny_read);
-        settings["sandbox"]["filesystem"]["denyWrite"] = json!(lists.deny_write);
-        settings["sandbox"]["filesystem"]["allowWrite"] = json!(lists.allow_write);
-        settings["sandbox"]["network"]["allowedDomains"] = json!(lists.allowed_domains);
-        rig.fake.state().sandbox_lists = Some(lists);
-        assert!(!rig.starts_with(&settings).await, "{settings}");
+        assert!(!starts_with_lists(&lists).await, "case {case}");
     }
+}
+
+#[tokio::test]
+async fn resolved_lists_that_open_the_root_start_nothing() {
+    let mut started = Vec::new();
+    for root in ["/", "//", "/.", "/**", "/fixture/.."] {
+        let mut lists = rendered_lists();
+        lists.allow_write.push(root.into());
+        if starts_with_lists(&lists).await {
+            started.push(root);
+        }
+    }
+    assert!(started.is_empty(), "{started:?}");
+}
+
+/// Whether a process starts when the settings hold exactly these resolved lists.
+async fn starts_with_lists(lists: &SandboxLists) -> bool {
+    let rig = Rig::new(TURNS);
+    let mut settings = rendered_settings();
+    settings["sandbox"]["filesystem"]["denyRead"] = json!(lists.deny_read);
+    settings["sandbox"]["filesystem"]["denyWrite"] = json!(lists.deny_write);
+    settings["sandbox"]["filesystem"]["allowWrite"] = json!(lists.allow_write);
+    settings["sandbox"]["network"]["allowedDomains"] = json!(lists.allowed_domains);
+    rig.fake.state().sandbox_lists = Some(lists.clone());
+    rig.starts_with(&settings).await
 }
 
 #[tokio::test]
