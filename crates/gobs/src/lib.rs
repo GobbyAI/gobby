@@ -18,6 +18,7 @@ use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 mod admin;
 mod authority;
 pub mod hook_runtime;
+pub mod hub_stats;
 pub mod maintenance;
 pub mod metrics_tools;
 pub mod observations;
@@ -38,6 +39,17 @@ pub enum MetricsOwner {
     Python,
     /// The native daemon writes snapshots and serves live metrics from its registry.
     Native,
+}
+
+impl MetricsOwner {
+    /// Resolve the same process-owned selection for live readers and the snapshot job.
+    /// Wave 5 must drain the Python snapshot writer before selecting `Native`.
+    pub fn from_context(ctx: &FamilyContext) -> Self {
+        ctx.extension::<Self>()
+            .as_deref()
+            .copied()
+            .unwrap_or_default()
+    }
 }
 
 /// The observability family and the state its start hook takes from the context.

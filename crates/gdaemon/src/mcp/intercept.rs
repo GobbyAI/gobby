@@ -152,6 +152,7 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
                 cancel,
                 policy: runtime.host_policy(),
                 metrics_pool: runtime.metrics_pool.as_ref(),
+                status: runtime.status,
                 tools,
                 table,
                 parts: &parts,
@@ -177,6 +178,7 @@ pub(super) struct Call<'a> {
     cancel: &'a Arc<Registry>,
     pub(super) policy: Option<&'a HostPolicy>,
     metrics_pool: Option<&'a Arc<Pool>>,
+    status: Option<super::status::Status>,
     pub(super) tools: &'a Arc<NativeTools>,
     pub(super) table: &'a Arc<SessionTable>,
     pub(super) parts: &'a Parts,
@@ -228,6 +230,9 @@ impl Call<'_> {
             }
             "list_tools" => discovery::list_tools(self, &id, &parameters).await,
             "get_tool_schema" => discovery::get_tool_schema(self, &id, &parameters).await,
+            "status" if self.tools.table().backend("gobby", "status") == Backend::Native => Some(
+                super::status::serve(self.status, self.parts, &id, self.session, &parameters),
+            ),
             _ => None,
         }
     }

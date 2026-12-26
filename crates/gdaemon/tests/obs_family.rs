@@ -119,6 +119,7 @@ const SHARED_DB_CASES: &[&str] = &[
 ];
 
 const OBS_PATHS: &[&str] = &[
+    "/api/admin/metrics",
     "/api/admin/status",
     "/api/admin/config",
     "/api/admin/stats",
@@ -161,14 +162,17 @@ async fn obs_claims_only_its_native_reads_with_their_browser_scope() {
             .any(|claim| claim.matches(&Method::GET, path, false));
         assert_eq!(
             claimed,
-            CLAIMED_GETS.contains(&path) || CLAIMED_READS.contains(&path),
+            CLAIMED_GETS.contains(&path)
+                || CLAIMED_READS.contains(&path)
+                || path == "/api/admin/metrics",
             "GET {path} claim"
         );
         if claimed {
             // Unmodeled observations carry no project, so a confined browser is refused
             // there (coordinator ruling 3a6863d1); the status serves the whole daemon,
             // so it is refused too (ruling 3067013c). Every other read is project-scoped.
-            let expected = if path == UNMODELED || path == "/api/admin/status" {
+            let expected = if matches!(path, UNMODELED | "/api/admin/status" | "/api/admin/metrics")
+            {
                 ObjectScope::Refuse
             } else {
                 ObjectScope::ProjectSelector
@@ -263,7 +267,10 @@ async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
             let door = FrontDoor::new(state.clone(), RouteTable::new(FAMILIES, &routes, &state));
             // The claimed reads leave the Compare leg until ruling S5.
             for path in OBS_PATHS.iter().filter(|path| {
-                !(claims_active && (CLAIMED_GETS.contains(*path) || CLAIMED_READS.contains(*path)))
+                !(claims_active
+                    && (CLAIMED_GETS.contains(*path)
+                        || CLAIMED_READS.contains(*path)
+                        || **path == "/api/admin/metrics"))
             }) {
                 let uri = format!("{path}?limit=1&tag=%20");
                 let expected = answer(&baseline, &uri).await;
@@ -817,11 +824,7 @@ async fn prometheus_retains_documented_native_dimensions_with_the_backend_down()
     let cookie = format!("gobby_session={TOKEN}");
     let case = Case::load("obs_admin_metrics_operator".to_owned())?;
     let reply = door.get(&case_uri(&case)?, Some(&cookie)).await?;
-    case.assert_status(&reply);
-    assert_eq!(
-        reply.headers["content-type"],
-        "text/plain; version=1.0.0; charset=utf-8"
-    );
+    prometheus::assert_recorded_response(&case, &reply);
     let body = std::str::from_utf8(&reply.bytes)?;
     assert_eq!(
         body.lines()

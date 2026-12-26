@@ -74,6 +74,10 @@ async fn replay(case_name: &str, operator: bool) -> Result<(Observed, Value, usi
     extensions.insert(gobby_obs::MetricsStarted(
         Instant::now() - Duration::from_secs(45),
     ));
+    extensions.insert(gobby_daemon::mcp::StatusPorts {
+        http: 60887,
+        websocket: 60888,
+    });
     let mount = GatewayMount::Native;
     let (_backend, status) =
         tokio::sync::watch::channel(gobby_core::family::BackendStatus::Starting { pid: 100 });
@@ -248,6 +252,13 @@ async fn mcp_status_operator_matches_the_recording() -> Result<()> {
     );
     assert_eq!(reply["result"]["content"][0]["type"], "text");
     let mut actual = reply["result"]["structuredContent"].clone();
+    assert_eq!(actual["http_port"], 60887);
+    assert_eq!(actual["websocket_port"], 60888);
+    assert!(
+        actual["uptime_seconds"]
+            .as_f64()
+            .is_some_and(|value| value >= 45.0)
+    );
     for key in ["http_port", "websocket_port", "uptime_seconds"] {
         assert!(actual[key].is_number(), "{key}: {actual}");
         actual[key] = json!("@mask@");

@@ -78,6 +78,18 @@ fn metric(body: &str, series: &str) -> Result<f64> {
     Ok(value.parse()?)
 }
 
+pub(super) fn assert_recorded_response(case: &Case, reply: &Reply) {
+    let recorded = &case.fixture["response"];
+    assert_eq!(
+        recorded["status"].as_u64(),
+        Some(u64::from(reply.status.as_u16()))
+    );
+    assert_eq!(
+        recorded["headers"]["content-type"].as_str(),
+        reply.headers[CONTENT_TYPE].to_str().ok(),
+    );
+}
+
 #[tokio::test]
 async fn merges_native_and_python_series_once_after_privacy_filtering() -> Result<()> {
     let db = open_db().await?;
@@ -94,8 +106,7 @@ async fn merges_native_and_python_series_once_after_privacy_filtering() -> Resul
     let cookie = format!("gobby_session={TOKEN}");
     let case = Case::load("obs_admin_metrics_operator".to_owned())?;
     let reply = door.get(PATH, Some(&cookie)).await?;
-    case.assert_status(&reply);
-    assert_eq!(reply.headers[CONTENT_TYPE], FORMAT);
+    assert_recorded_response(&case, &reply);
     let body = std::str::from_utf8(&reply.bytes)?;
     assert_eq!(
         body.lines()
@@ -120,60 +131,84 @@ async fn merges_native_and_python_series_once_after_privacy_filtering() -> Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn keeps_native_metrics_when_the_worker_is_invalid_slow_or_unavailable() -> Result<()> {
+async fn scrape_with_worker_fault(worker_reply: WorkerReply) -> Result<usize> {
     let db = open_db().await?;
     seed_operator(&db).await?;
     let cookie = format!("gobby_session={TOKEN}");
     Telemetry::global().set_gauge("background_tasks_active", &[], 1.0);
-    for worker_reply in [
-        WorkerReply::Text(
-            "daemon_uptime_seconds{session=\"private-python-project-fixture\" 42\n".to_owned(),
-        ),
-        WorkerReply::NeverReady,
-        WorkerReply::Unavailable,
-    ] {
-        let worker = Worker::new(worker_reply);
-        let door = ObsDoor::with_metrics(&db, true, true, Some(worker.clone())).await?;
-        let reply = tokio::time::timeout(Duration::from_secs(4), door.get(PATH, Some(&cookie)))
-            .await
-            .context("worker scrape exceeded the test deadline")??;
-        assert_eq!(reply.status, StatusCode::OK);
-        assert_eq!(reply.headers[CONTENT_TYPE], FORMAT);
-        let body = std::str::from_utf8(&reply.bytes)?;
-        assert_eq!(metric(body, "background_tasks_active")?, 1.0);
-        assert!(!body.contains(PRIVATE));
-        assert_eq!(worker.calls.load(Ordering::Relaxed), 1);
-    }
+    let worker = Worker::new(worker_reply);
+    let door = ObsDoor::with_metrics(&db, true, true, Some(worker.clone())).await?;
+    let reply = tokio::time::timeout(Duration::from_secs(4), door.get(PATH, Some(&cookie)))
+        .await
+        .context("worker scrape exceeded the test deadline")??;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers[CONTENT_TYPE], FORMAT);
+    let body = std::str::from_utf8(&reply.bytes)?;
+    assert_eq!(metric(body, "background_tasks_active")?, 1.0);
+    assert!(!body.contains(PRIVATE));
+    Ok(worker.calls.load(Ordering::Relaxed))
+}
+
+#[tokio::test]
+async fn keeps_native_metrics_when_the_worker_is_invalid() -> Result<()> {
+    let calls = scrape_with_worker_fault(WorkerReply::Text(
+        "daemon_uptime_seconds{session=\"private-python-project-fixture\" 42\n".to_owned(),
+    ))
+    .await?;
+    assert_eq!(calls, 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn both_export_switches_and_missing_auth_prevent_a_worker_scrape() -> Result<()> {
+async fn keeps_native_metrics_when_the_worker_is_slow() -> Result<()> {
+    assert_eq!(scrape_with_worker_fault(WorkerReply::NeverReady).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn keeps_native_metrics_when_the_worker_is_unavailable() -> Result<()> {
+    assert_eq!(scrape_with_worker_fault(WorkerReply::Unavailable).await?, 1);
+    Ok(())
+}
+
+async fn scrape_with_gate(metrics: bool, prometheus: bool, case_name: &str) -> Result<usize> {
     let db = open_db().await?;
     seed_operator(&db).await?;
     let cookie = format!("gobby_session={TOKEN}");
     Telemetry::global().set_gauge("background_tasks_active", &[], 1.0);
-    for (metrics, prometheus, case_name) in [
-        (false, true, "obs_admin_metrics_metrics_off"),
-        (true, false, "obs_admin_metrics_prometheus_off"),
-        (true, true, "obs_admin_metrics_none"),
-    ] {
-        let worker = Worker::new(WorkerReply::Text(WORKER.to_owned()));
-        let door = ObsDoor::with_metrics(&db, metrics, prometheus, Some(worker.clone())).await?;
-        let authenticated = !metrics || !prometheus;
-        let reply = door
-            .get(PATH, authenticated.then_some(cookie.as_str()))
-            .await?;
-        Case::load(case_name.to_owned())?.assert_status(&reply);
-        if authenticated {
-            assert_eq!(reply.headers[CONTENT_TYPE], FORMAT);
-            assert!(!std::str::from_utf8(&reply.bytes)?.contains("background_tasks_active"));
-        } else {
-            assert_eq!(reply.json()?["code"], "missing_auth");
-        }
-        assert_eq!(worker.calls.load(Ordering::Relaxed), 0);
+    let worker = Worker::new(WorkerReply::Text(WORKER.to_owned()));
+    let door = ObsDoor::with_metrics(&db, metrics, prometheus, Some(worker.clone())).await?;
+    let authenticated = !metrics || !prometheus;
+    let reply = door
+        .get(PATH, authenticated.then_some(cookie.as_str()))
+        .await?;
+    assert_recorded_response(&Case::load(case_name.to_owned())?, &reply);
+    if authenticated {
+        assert!(!std::str::from_utf8(&reply.bytes)?.contains("background_tasks_active"));
+    } else {
+        assert_eq!(reply.json()?["code"], "missing_auth");
     }
+    Ok(worker.calls.load(Ordering::Relaxed))
+}
+
+#[tokio::test]
+async fn disabled_metrics_prevents_a_worker_scrape() -> Result<()> {
+    let calls = scrape_with_gate(false, true, "obs_admin_metrics_metrics_off").await?;
+    assert_eq!(calls, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_prometheus_prevents_a_worker_scrape() -> Result<()> {
+    let calls = scrape_with_gate(true, false, "obs_admin_metrics_prometheus_off").await?;
+    assert_eq!(calls, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_auth_prevents_a_worker_scrape() -> Result<()> {
+    let calls = scrape_with_gate(true, true, "obs_admin_metrics_none").await?;
+    assert_eq!(calls, 0);
     Ok(())
 }
 
