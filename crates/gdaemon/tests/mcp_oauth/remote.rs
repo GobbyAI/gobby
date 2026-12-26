@@ -28,6 +28,7 @@ pub const HOLD_REFRESH: u8 = 4;
 pub const MALFORMED: u8 = 5;
 pub const PLAIN_ONLY: u8 = 6;
 pub const BACKOFF_REGISTRATION: u8 = 7;
+pub const HOLD_DISCOVERY: u8 = 8;
 
 pub struct Remote {
     pub fixture: Arc<Fixture>,
@@ -60,6 +61,8 @@ pub struct Fixture {
     pub rotated_bearer_calls: AtomicUsize,
     pub refresh_arrived: Notify,
     pub release_refresh: Notify,
+    pub discovery_arrived: Notify,
+    pub release_discovery: Notify,
 }
 
 impl Remote {
@@ -93,6 +96,8 @@ impl Remote {
             rotated_bearer_calls: AtomicUsize::new(0),
             refresh_arrived: Notify::new(),
             release_refresh: Notify::new(),
+            discovery_arrived: Notify::new(),
+            release_discovery: Notify::new(),
         });
         let router = Router::new()
             .route("/mcp", get(resource).post(resource))
@@ -238,6 +243,10 @@ async fn protected(State(fixture): State<Arc<Fixture>>) -> Json<Value> {
 }
 
 async fn metadata(State(fixture): State<Arc<Fixture>>) -> Json<Value> {
+    if fixture.mode.load(Ordering::SeqCst) == HOLD_DISCOVERY {
+        fixture.discovery_arrived.notify_one();
+        fixture.release_discovery.notified().await;
+    }
     let issuer = fixture.issuer.lock().expect("fixture issuer mutex");
     let token_endpoint = fixture
         .token_endpoint

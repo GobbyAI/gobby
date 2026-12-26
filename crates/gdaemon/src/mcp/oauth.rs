@@ -215,7 +215,8 @@ impl OAuthService {
         let new_client = state.client.is_none();
         if new_client {
             let time = now();
-            match protocol::register(target, &discovery.metadata, &callback.uri, time).await? {
+            match protocol::register(self, target, &discovery.metadata, &callback.uri, time).await?
+            {
                 RegistrationReply::Registered(client) => state.client = Some(client),
                 RegistrationReply::Backoff { kind, retry_after } => {
                     state.backoff(retry_after, time);
@@ -261,8 +262,8 @@ impl OAuthService {
         let CallbackReply::Authorized(code) = callback_reply else {
             return Err(OAuthError::ConsentDenied);
         };
-        self.ensure_authority().await?;
         match protocol::token(
+            self,
             target,
             &token_endpoint,
             client,
@@ -343,7 +344,16 @@ impl OAuthService {
         if net::url(&current.token_endpoint)? != endpoint {
             return Err(OAuthError::AuthorizationRequired);
         }
-        match protocol::token(target, &endpoint, client, Grant::Refresh(refresh), time).await {
+        match protocol::token(
+            self,
+            target,
+            &endpoint,
+            client,
+            Grant::Refresh(refresh),
+            time,
+        )
+        .await
+        {
             Ok(TokenReply::Granted(replacement)) => {
                 let changed = replacement.access_token != tokens.access_token;
                 state.replace_tokens(replacement, time, true);
@@ -361,6 +371,7 @@ impl OAuthService {
                 self.save(target, &state).await?;
                 Err(kind)
             }
+            Err(OAuthError::StaleLease) => Err(OAuthError::StaleLease),
             Err(error) => {
                 state.backoff(None, time);
                 self.save(target, &state).await?;

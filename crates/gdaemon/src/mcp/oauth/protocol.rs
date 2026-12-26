@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::net::{json_body, url};
 use super::store::{Metadata, Registration, Resource, Token, retry_delay};
-use super::{OAuthError, OAuthTarget};
+use super::{OAuthError, OAuthService, OAuthTarget};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CHALLENGE_BYTES: usize = 4096;
@@ -171,6 +171,7 @@ async fn metadata_doc<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) async fn register(
+    service: &OAuthService,
     target: &OAuthTarget,
     metadata: &Metadata,
     redirect: &Url,
@@ -196,16 +197,15 @@ pub(super) async fn register(
         "response_types": ["code"],
         "token_endpoint_auth_method": method,
     });
-    let response = target
+    let request = target
         .client(&endpoint)
         .await?
         .post(endpoint)
         .header(header::CONTENT_TYPE, "application/json")
         .body(registration.to_string())
-        .timeout(HTTP_TIMEOUT)
-        .send()
-        .await
-        .map_err(|_| OAuthError::Network)?;
+        .timeout(HTTP_TIMEOUT);
+    service.ensure_authority().await?;
+    let response = request.send().await.map_err(|_| OAuthError::Network)?;
     let status = response.status();
     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         return Ok(RegistrationReply::Backoff {
@@ -332,6 +332,7 @@ fn client_auth(client: &Registration) -> Result<ClientAuth<'_>, OAuthError> {
 }
 
 pub(super) async fn token(
+    service: &OAuthService,
     target: &OAuthTarget,
     endpoint: &Url,
     client: &Registration,
@@ -380,6 +381,7 @@ pub(super) async fn token(
     if let ClientAuth::Basic(header) = auth {
         request = request.header(header::AUTHORIZATION, header);
     }
+    service.ensure_authority().await?;
     let response = request.send().await.map_err(|_| OAuthError::Network)?;
     let status = response.status();
     if status.is_success() {

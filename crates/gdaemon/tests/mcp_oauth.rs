@@ -18,8 +18,8 @@ use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use remote::{
-    BACKOFF, BACKOFF_REGISTRATION, DENIAL, ECHO, HOLD_REFRESH, MALFORMED, PLAIN_ONLY, Remote,
-    browser, returned_callback,
+    BACKOFF, BACKOFF_REGISTRATION, DENIAL, ECHO, HOLD_DISCOVERY, HOLD_REFRESH, MALFORMED,
+    PLAIN_ONLY, Remote, browser, returned_callback,
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Method, Request, StatusCode, Url};
@@ -732,6 +732,59 @@ async fn oauth_lease_loss_or_replacement_while_refresh_is_in_flight_refuses_the_
     for replaced in [false, true] {
         assert_stale_refresh(replaced).await;
     }
+}
+
+#[tokio::test]
+async fn oauth_refresh_dispatch_refuses_a_lease_lost_during_issuer_discovery() {
+    let local = Local::new().await;
+    local.require_login().await;
+    let fixture = &local.remote.fixture;
+    fixture.mode(HOLD_DISCOVERY);
+    let before = fixture.token_calls.load(Ordering::SeqCst);
+    let (result, ()) = tokio::join!(
+        local.service.refresh_due(&local.target, after_expiry()),
+        revoke_during_discovery(&local),
+    );
+    assert!(matches!(result, Err(OAuthError::StaleLease)));
+    assert_eq!(fixture.token_calls.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn oauth_registration_dispatch_refuses_a_lease_lost_during_issuer_discovery() {
+    let local = Local::new().await;
+    let fixture = &local.remote.fixture;
+    fixture.mode(HOLD_DISCOVERY);
+    let (result, ()) = tokio::join!(local.login(), revoke_during_discovery(&local));
+    assert!(matches!(result, Err(OAuthError::StaleLease)));
+    assert_eq!(fixture.registration_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.token_calls.load(Ordering::SeqCst), 0);
+}
+
+async fn revoke_during_discovery(local: &Local) {
+    let fixture = &local.remote.fixture;
+    timeout(WAIT_BOUND, fixture.discovery_arrived.notified())
+        .await
+        .expect("issuer discovery reached the loopback fixture");
+    local.pool.revoke_fence();
+    fixture.release_discovery.notify_one();
+}
+
+#[tokio::test]
+async fn oauth_code_dispatch_refuses_a_lease_lost_after_the_callback() {
+    let local = Local::new().await;
+    let result = local
+        .service
+        .login(&local.target, LOGIN_TIMEOUT, async |url| {
+            complete_callback(url).await?;
+            local.pool.revoke_fence();
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(OAuthError::StaleLease)));
+    assert_eq!(
+        local.remote.fixture.exchange_calls.load(Ordering::SeqCst),
+        0
+    );
 }
 
 async fn assert_stale_refresh(replaced: bool) {
