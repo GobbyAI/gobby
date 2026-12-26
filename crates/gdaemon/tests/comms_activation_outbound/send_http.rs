@@ -13,7 +13,7 @@ use tower_service::Service;
 use super::fixtures::{Rig, WAIT};
 use super::report;
 
-fn operator() -> Admission {
+pub(super) fn operator() -> Admission {
     Admission::Admitted(Caller::ApiKey {
         user_id: "21000000-0000-4000-8000-000000000001".into(),
         machine_id: "21000000-0000-4000-8000-000000000002".into(),

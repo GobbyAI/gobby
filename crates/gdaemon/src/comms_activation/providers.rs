@@ -33,8 +33,9 @@ use uuid::Uuid;
 
 const SECRET: &str = "$secret:";
 const STORE_ONLY: &str = "communications credentials must be store references";
-const UNRESOLVED: &str = "a referenced communications credential did not resolve";
-const EMPTY: &str = "a referenced communications credential is empty";
+/// The two refusals of a missing credential. Channel answers name them `credentials`.
+pub const UNRESOLVED: &str = "a referenced communications credential did not resolve";
+pub const EMPTY: &str = "a referenced communications credential is empty";
 const NOT_A_GENERATION: &str = "adapter is not a provider generation";
 const RETIRED: &str = "channel generation retired";
 const UNBOUND: &str = "communications sink is not bound";

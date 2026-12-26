@@ -17,7 +17,7 @@ const SERVER: &str = "gobby-communications";
 const PROJECT: &str = "7c1d2e3f-0000-4000-8000-0000000000c3";
 const MISSING: &str = "pair2-channel-does-not-exist";
 
-fn seat(session: Uuid) -> ToolContext {
+pub(super) fn seat(session: Uuid) -> ToolContext {
     let session_id = session.to_string();
     ToolContext {
         session_id: Some(session_id.clone()),
@@ -104,7 +104,7 @@ fn tools(rig: &Rig, directory: Directory) -> Result<ToolRegistry> {
     ))])?)
 }
 
-async fn call(
+pub(super) async fn call(
     tools: &ToolRegistry,
     tool: &str,
     context: ToolContext,

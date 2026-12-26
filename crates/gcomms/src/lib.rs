@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod attachment_send;
 pub mod attachments;
+pub mod channels;
 pub mod commands;
 pub mod decision_store;
 pub mod discord;

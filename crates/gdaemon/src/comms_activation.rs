@@ -1,6 +1,7 @@
 //! Dormant daemon composition for the native communications owner.
 
 pub mod attachment_delivery;
+pub mod channel_owner;
 mod inbound_store;
 pub mod ingress;
 pub mod operator_directory;
