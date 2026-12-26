@@ -32,7 +32,7 @@ async fn refused(capture: &gobby_core::postgres_pool::FenceCapture) -> Result<()
 
 #[test]
 fn a_stale_host_does_not_dispatch_an_admitted_background_launch() -> Result<()> {
-    fixture_with_binding(FakeIo::default(), async |pool, registry, io, binding| {
+    fixture_with_binding(FakeIo::default(), async |pool, registry, io, binding, _| {
         let mut args = spawn_arguments();
         args["task_id"] = json!(TASK);
         let capture = pool.capture_fence();
@@ -70,7 +70,7 @@ fn a_stale_host_does_not_dispatch_an_admitted_background_launch() -> Result<()> 
         assert_eq!(new_io.absence_checks.load(Ordering::SeqCst), 1);
         assert_eq!(new_io.hub.load(Ordering::SeqCst), 1);
         assert_eq!(run_status(pool, run).await?, "cancelled");
-        assert_eq!(*new_io.compensated_run.lock().unwrap(), Some(run));
+        assert_eq!(*new_io.compensated_run.lock().unwrap(), Some((run, false)));
         let old_mutex = pool
             .get()
             .await?
@@ -88,6 +88,127 @@ fn a_stale_host_does_not_dispatch_an_admitted_background_launch() -> Result<()> 
 }
 
 #[test]
+fn a_lease_keeps_an_uncertain_login_and_retries_proven_absence_after_restart() -> Result<()> {
+    use gobby_runtime::managed::{IssueRequest, OwnerKind};
+    use gobby_runtime::managed_credentials_for_home;
+    use std::time::SystemTime;
+
+    let launch = Arc::new(Pause::default());
+    fixture_with_binding(
+        FakeIo {
+            launch_pause: Some(Arc::clone(&launch)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, _, binding, database_url| {
+            let mut args = spawn_arguments();
+            args["task_id"] = json!(TASK);
+            let first = call(registry, PARENT, args.clone()).await?;
+            let run = read_id(&first, "run_id");
+            let child = read_id(&first, "child_session_id");
+            notified(&launch.entered).await?;
+
+            let home = tempfile::tempdir()?;
+            let issuer = Arc::new(managed_credentials_for_home(
+                Arc::clone(pool),
+                database_url.to_owned(),
+                MACHINE.parse()?,
+                home.path(),
+            ));
+            let login = issuer
+                .issue(IssueRequest {
+                    managed_execution_id: run,
+                    owner_kind: OwnerKind::AgentRun,
+                    session_id: child,
+                    agent_run_id: Some(run),
+                    expires_at: SystemTime::now() + Duration::from_secs(300),
+                    requested_project_path: None,
+                })
+                .await?;
+            assert!(role_can_login(pool, &login.role_name).await?);
+
+            binding.send_replace(None);
+            pool.revoke_fence();
+            store_epoch(pool, 2).await?;
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            let uncertain = Arc::new(FakeIo {
+                uncertain_run: Some(run),
+                credentials: Some(Arc::clone(&issuer)),
+                ..FakeIo::default()
+            });
+            binding.send_replace(Some(test_host(pool, &uncertain)?));
+            assert_eq!(
+                call(registry, PARENT, args.clone()).await?["success"],
+                false
+            );
+            assert_eq!(run_status(pool, run).await?, "pending");
+            assert!(role_can_login(pool, &login.role_name).await?);
+            assert!(login.bootstrap_path.exists());
+
+            binding.send_replace(None);
+            pool.revoke_fence();
+            store_epoch(pool, 3).await?;
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 3));
+            let successor = Arc::new(FakeIo {
+                absent_run: Some(run),
+                credentials: Some(Arc::clone(&issuer)),
+                revoke_unavailable: true,
+                ..FakeIo::default()
+            });
+            binding.send_replace(Some(test_host(pool, &successor)?));
+            let _ = call(registry, PARENT, args.clone()).await?;
+            assert_eq!(run_status(pool, run).await?, "cancelled");
+            let pending_retirement: bool = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT COALESCE(resume_metadata_json->>'native_spawn_phase' = 'retire', false)
+                     FROM agent_runs WHERE id = $1",
+                    &[&run],
+                )
+                .await?
+                .get(0);
+            let retry_was_recorded =
+                successor.revoke_needs_retry.load(Ordering::SeqCst) && pending_retirement;
+            assert!(role_can_login(pool, &login.role_name).await?);
+            assert_eq!(successor.cleanup_count.load(Ordering::SeqCst), 0);
+
+            binding.send_replace(None);
+            pool.revoke_fence();
+            store_epoch(pool, 4).await?;
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 4));
+            let restarted = Arc::new(FakeIo {
+                credentials: Some(Arc::clone(&issuer)),
+                ..FakeIo::default()
+            });
+            binding.send_replace(Some(test_host(pool, &restarted)?));
+            let _ = call(registry, PARENT, args).await?;
+            let stands = role_can_login(pool, &login.role_name).await?;
+            if stands {
+                issuer
+                    .revoke(run, None, "synthetic-fixture-cleanup")
+                    .await?;
+            }
+            assert!(retry_was_recorded, "the failed revoke was not recorded");
+            assert!(!stands, "the retired attempt's role still accepts logins");
+            assert!(!login.bootstrap_path.exists());
+            Ok(())
+        },
+    )
+}
+
+async fn role_can_login(pool: &Pool, role: &str) -> Result<bool> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = $1 AND rolcanlogin)",
+            &[&role],
+        )
+        .await?
+        .get(0))
+}
+
+#[test]
 fn removing_and_replacing_the_spawn_host_cannot_reauthorize_old_health_work() -> Result<()> {
     let health = Arc::new(Pause::default());
     fixture_with_binding(
@@ -96,7 +217,7 @@ fn removing_and_replacing_the_spawn_host_cannot_reauthorize_old_health_work() ->
             health_pause: Some(Arc::clone(&health)),
             ..FakeIo::default()
         },
-        async |pool, registry, io, binding| {
+        async |pool, registry, io, binding, _| {
             let capture = pool.capture_fence();
             let answer = capture
                 .clone()
@@ -167,6 +288,38 @@ fn accepted_remote_launch_replays_the_recorded_pending_result() -> Result<()> {
         assert_eq!(io.hub.load(Ordering::SeqCst), 0);
         Ok(())
     })
+}
+
+#[test]
+fn a_remote_spawn_carries_the_bound_bootstrap_roots_from_the_hub() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let bound_dir = tempfile::tempdir()?;
+    assert!(!bound_dir.path().starts_with(home.path()));
+    let bound_credential_roots = [
+        "custom-daemon.yaml",
+        "capability_signing_key",
+        ".capability_signing_key-staging",
+        "break_glass",
+        ".break_glass-staging",
+    ]
+    .map(|entry| bound_dir.path().join(entry).to_string_lossy().into_owned())
+    .to_vec();
+    fixture(
+        FakeIo {
+            bound_credential_roots,
+            ..FakeIo::default()
+        },
+        async |_, registry, io| {
+            let mut args = spawn_arguments();
+            args["machine"] = json!(NODE);
+            assert_eq!(call(registry, PARENT, args).await?["success"], true);
+            let received = io.received_credential_roots.lock().unwrap();
+            for root in &io.bound_credential_roots {
+                assert!(received.contains(root));
+            }
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -280,7 +433,7 @@ fn hub_refusal_settles_the_attempt_and_keeps_the_parent_claim() -> Result<()> {
             assert_eq!(receipt_count(pool, run).await?, 0);
             assert_eq!(io.hub.load(Ordering::SeqCst), 1);
             notified(&io.compensation_finished).await?;
-            assert_eq!(*io.compensated_run.lock().unwrap(), Some(run));
+            assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, false)));
             Ok(())
         },
     )
@@ -633,7 +786,10 @@ fn an_explicit_zero_timeout_does_not_impose_a_run_timeout() -> Result<()> {
         let row = pool
             .get()
             .await?
-            .query_one("SELECT timeout_seconds FROM agent_runs WHERE id = $1", &[&run])
+            .query_one(
+                "SELECT timeout_seconds FROM agent_runs WHERE id = $1",
+                &[&run],
+            )
             .await?;
         assert_eq!(row.get::<_, Option<f32>>(0), None);
         Ok(())
@@ -666,23 +822,70 @@ fn a_cancelled_run_after_launch_compensates_without_transferring_the_task() -> R
         async |pool, registry, io| {
             let mut args = spawn_arguments();
             args["task_id"] = json!(TASK);
+            args["cleanup_isolation_on_failure"] = json!(true);
             let answer = call(registry, PARENT, args).await?;
             let run = read_id(&answer, "run_id");
             notified(&launch.entered).await?;
-            pool.get()
+            let terminal: Uuid = pool
+                .get()
                 .await?
-                .execute(
+                .query_one(
                     "UPDATE agent_runs SET status = 'cancelled', completed_at = now()
-                     WHERE id = $1 AND status = 'pending'",
+                     WHERE id = $1 AND status = 'pending' RETURNING terminal_id",
                     &[&run],
                 )
-                .await?;
+                .await?
+                .get(0);
             launch.release.notify_one();
             notified(&launch.returned).await?;
             notified(&io.compensation_finished).await?;
 
-            assert_eq!(*io.compensated_run.lock().unwrap(), Some(run));
+            assert_eq!(*io.stopped_terminal.lock().unwrap(), Some(terminal));
+            assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
+            assert_eq!(io.cleanup_count.load(Ordering::SeqCst), 1);
             assert_eq!(run_status(pool, run).await?, "cancelled");
+            assert_eq!(task_owner(pool).await?.to_string(), PARENT);
+            assert_eq!(receipt_count(pool, run).await?, 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn unconfirmed_stop_keeps_owned_isolation_available_for_recovery() -> Result<()> {
+    let launch = Arc::new(Pause::default());
+    fixture(
+        FakeIo {
+            launch_pause: Some(Arc::clone(&launch)),
+            stop_unconfirmed: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["task_id"] = json!(TASK);
+            args["cleanup_isolation_on_failure"] = json!(true);
+            let answer = call(registry, PARENT, args).await?;
+            let run = read_id(&answer, "run_id");
+            notified(&launch.entered).await?;
+            let terminal: Uuid = pool
+                .get()
+                .await?
+                .query_one(
+                    "UPDATE agent_runs SET status = 'cancelled', completed_at = now()
+                     WHERE id = $1 AND status = 'pending' RETURNING terminal_id",
+                    &[&run],
+                )
+                .await?
+                .get(0);
+            launch.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while *io.stopped_terminal.lock().unwrap() != Some(terminal) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert_eq!(io.cleanup_count.load(Ordering::SeqCst), 0);
+            assert!(io.compensated_run.lock().unwrap().is_none());
             assert_eq!(task_owner(pool).await?.to_string(), PARENT);
             assert_eq!(receipt_count(pool, run).await?, 0);
             Ok(())
@@ -741,7 +944,10 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
             .await?;
             drop(observer);
             wait_for_status(pool, run, "running").await?;
-            assert_eq!(task_owner(pool).await?, read_id(&answer, "child_session_id"));
+            assert_eq!(
+                task_owner(pool).await?,
+                read_id(&answer, "child_session_id")
+            );
             assert_eq!(receipt_count(pool, run).await?, 1);
             Ok(())
         },

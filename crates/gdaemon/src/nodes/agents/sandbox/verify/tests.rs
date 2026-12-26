@@ -54,7 +54,11 @@ fn srt_verification_refuses_a_held_install_lock_within_a_bound() -> Result<()> {
     release_tx.send(())?;
     owner.join().unwrap()?;
     probe.join().unwrap();
-    assert!(result.context("verification waited on the held install lock")?.is_err());
+    assert!(
+        result
+            .context("verification waited on the held install lock")?
+            .is_err()
+    );
     Ok(())
 }
 

@@ -14,8 +14,8 @@ use gobby_daemon::hub_launch::composition::{
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -52,13 +52,22 @@ struct FakeIo {
     uncertain_after_launch: bool,
     health_checks: AtomicUsize,
     absent_run: Option<Uuid>,
+    uncertain_run: Option<Uuid>,
     absence_checks: AtomicUsize,
     launch_pause: Option<Arc<Pause>>,
     health_pause: Option<Arc<Pause>>,
     inserted_user_content_in_argv: AtomicBool,
     launch_budget: Mutex<Option<Duration>>,
-    compensated_run: Mutex<Option<Uuid>>,
+    compensated_run: Mutex<Option<(Uuid, bool)>>,
+    stopped_terminal: Mutex<Option<Uuid>>,
+    stop_unconfirmed: bool,
+    cleanup_count: AtomicUsize,
+    revoke_unavailable: bool,
+    revoke_needs_retry: AtomicBool,
+    bound_credential_roots: Vec<String>,
+    received_credential_roots: Mutex<Vec<String>>,
     compensation_finished: tokio::sync::Notify,
+    credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
 }
 
 impl SpawnIo for FakeIo {
@@ -116,7 +125,9 @@ impl SpawnIo for FakeIo {
                         prior_attempt: None,
                     }))
                 }
-                LaunchRoute::Node(_) => {
+                LaunchRoute::Node(payload) => {
+                    *self.received_credential_roots.lock().unwrap() =
+                        payload.credential_authority_roots.clone();
                     self.node.fetch_add(1, Ordering::SeqCst);
                     if self.lose_node_reply {
                         LaunchOutcome::InDoubt
@@ -132,15 +143,37 @@ impl SpawnIo for FakeIo {
         })
     }
 
-    fn compensate(&self, run: Uuid, _: bool) -> BoxFut<'_, ()> {
+    fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, ()> {
         Box::pin(async move {
-            *self.compensated_run.lock().unwrap() = Some(run);
+            if self.revoke_unavailable {
+                self.revoke_needs_retry.store(true, Ordering::SeqCst);
+                self.compensation_finished.notify_one();
+                return;
+            }
+            if let Some(credentials) = &self.credentials {
+                let outcome = credentials
+                    .revoke(run, None, "synthetic-spawn")
+                    .await
+                    .unwrap();
+                if !outcome.completed {
+                    self.revoke_needs_retry.store(true, Ordering::SeqCst);
+                    self.compensation_finished.notify_one();
+                    return;
+                }
+            }
+            *self.compensated_run.lock().unwrap() = Some((run, clean_isolation));
+            if clean_isolation {
+                self.cleanup_count.fetch_add(1, Ordering::SeqCst);
+            }
             self.compensation_finished.notify_one();
         })
     }
 
     fn health(&self, run: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
         Box::pin(async move {
+            if self.uncertain_run == Some(run) {
+                return TerminalHealth::Uncertain;
+            }
             if self.absent_run == Some(run) {
                 self.absence_checks.fetch_add(1, Ordering::SeqCst);
                 return TerminalHealth::Dead { snapshot: None };
@@ -413,14 +446,14 @@ fn fixture(
     io: FakeIo,
     test: impl AsyncFnOnce(&Pool, &ToolRegistry, &FakeIo) -> Result<()>,
 ) -> Result<()> {
-    fixture_with_binding(io, async |pool, registry, io, _| {
+    fixture_with_binding(io, async |pool, registry, io, _, _| {
         test(pool, registry, io).await
     })
 }
 
 fn fixture_with_binding(
     io: FakeIo,
-    test: impl AsyncFnOnce(&Arc<Pool>, &ToolRegistry, &FakeIo, &TestSpawnBinding) -> Result<()>,
+    test: impl AsyncFnOnce(&Arc<Pool>, &ToolRegistry, &FakeIo, &TestSpawnBinding, &str) -> Result<()>,
 ) -> Result<()> {
     let url = database_url_for_tests().expect("isolated hub URL");
     let guard =
@@ -451,7 +484,7 @@ fn fixture_with_binding(
             let mut services = Extensions::new();
             services.insert(receiver);
             let registry = registry(&pool, &mut services)?;
-            test(&pool, &registry, &io, &binding).await
+            test(&pool, &registry, &io, &binding, database.url()).await
         });
     drop(pool);
     database.teardown().expect("drop spawn fixture");
