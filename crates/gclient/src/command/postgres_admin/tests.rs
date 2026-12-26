@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::path::Path;
 
-use crate::command::operator::{OperatorOutput, cli_golden::CliGolden};
+use crate::command::operator::{cli_golden::CliGolden, OperatorOutput};
 use crate::command::schema;
 
 const POSTGRES_GOLDENS: &[&str] = &[
@@ -197,9 +197,7 @@ fn schema_reports_a_version_only_after_apply_and_identity_succeed() {
     assert_ne!(identity_fails.exit, 0);
     assert!(identity_fails.stdout.is_empty());
     assert!(identity_fails.stderr.contains("apply completed"));
-    assert!(
-        identity_fails
-            .stderr
-            .contains("version could not be confirmed")
-    );
+    assert!(identity_fails
+        .stderr
+        .contains("version could not be confirmed"));
 }

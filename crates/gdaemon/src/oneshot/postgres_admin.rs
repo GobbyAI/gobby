@@ -3,10 +3,62 @@
 use super::{Caller, not_ported};
 
 #[derive(Debug, clap::Args)]
-pub struct Options {}
+pub struct Options {
+    #[command(subcommand)]
+    operation: Operation,
+}
 
-pub fn run(_options: Options, caller: Caller) -> i32 {
+#[derive(Debug, clap::Subcommand)]
+enum Operation {
+    RepairCodeIndex,
+    ScopedRoles,
+    ForceRevokeRun {
+        execution_id: uuid::Uuid,
+        #[arg(long)]
+        release: bool,
+    },
+}
+
+pub fn run(options: Options, caller: Caller) -> i32 {
+    let _ = options.operation;
     not_ported("postgres-admin", caller)
+}
+
+#[cfg(test)]
+struct AdminConnection {
+    home: std::path::PathBuf,
+    url: String,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+enum Failure {
+    Refused,
+    NotPorted,
+}
+
+#[cfg(test)]
+impl Failure {
+    fn class(&self) -> &'static str {
+        match self {
+            Self::Refused => "spawned_agent_refused",
+            Self::NotPorted => "not_ported",
+        }
+    }
+}
+
+#[cfg(test)]
+fn dispatch(
+    options: Options,
+    refusal: impl FnOnce() -> Option<&'static str>,
+    open: impl FnOnce() -> Result<AdminConnection, Failure>,
+) -> Result<serde_json::Value, Failure> {
+    if refusal().is_some() {
+        return Err(Failure::Refused);
+    }
+    let AdminConnection { home, url } = open()?;
+    let _ = (options.operation, home, url);
+    Err(Failure::NotPorted)
 }
 
 #[cfg(test)]
@@ -193,36 +245,53 @@ mod tests {
                 }))
                 .map_err(|_| io::Error::other("could not issue the isolated role fixture"))
         };
-        let named = issue(0)?;
-        let sibling = issue(1)?;
+        let mut issued = Vec::new();
+        let observation = (|| -> anyhow::Result<_> {
+            let named = issue(0)?;
+            issued.push(runs[0]);
+            let sibling = issue(1)?;
+            issued.push(runs[1]);
 
-        let result = run_as_operator(
-            home.path(),
-            database.url(),
-            Operation::ForceRevokeRun {
-                execution_id: runs[0],
-                release: false,
-            },
-        );
-        let named_retired = !named.bootstrap_path.exists();
-        let sibling_kept = sibling.bootstrap_path.exists();
-        let live = |run| {
-            runtime
-                .block_on(manager.live_binding_generation(run))
-                .ok()
-                .flatten()
-        };
-        let generations = (live(runs[0]), live(runs[1]));
-        for run in runs {
-            runtime
-                .block_on(manager.revoke(run, None, "test-cleanup"))
-                .map_err(|_| io::Error::other("could not revoke the isolated role fixture"))?;
-        }
+            let result = run_as_operator(
+                home.path(),
+                database.url(),
+                Operation::ForceRevokeRun {
+                    execution_id: runs[0],
+                    release: false,
+                },
+            );
+            let named_retired = !named.bootstrap_path.exists();
+            let sibling_kept = sibling.bootstrap_path.exists();
+            let live = |run| {
+                runtime
+                    .block_on(manager.live_binding_generation(run))
+                    .map_err(|_| io::Error::other("could not read the fixture binding generation"))
+            };
+            let generations = (live(runs[0])?, live(runs[1])?);
+            Ok((result, named_retired, sibling_kept, generations))
+        })();
+        let cleanup_failures = issued
+            .into_iter()
+            .filter(|run| {
+                !runtime
+                    .block_on(manager.revoke(*run, None, "test-cleanup"))
+                    .is_ok_and(|outcome| outcome.completed)
+            })
+            .count();
         drop(manager);
         drop(runtime);
         drop(connection);
-        database.teardown()?;
+        let teardown = database.teardown();
+        if cleanup_failures != 0 {
+            let message = format!("could not revoke {cleanup_failures} isolated fixture roles");
+            return Err(match observation {
+                Ok(_) => anyhow::anyhow!(message),
+                Err(error) => error.context(message),
+            });
+        }
+        teardown?;
 
+        let (result, named_retired, sibling_kept, generations) = observation?;
         let output =
             result.map_err(|_| io::Error::other("force-revoke did not return a status"))?;
         assert_eq!(output["revoked_count"], 1);
