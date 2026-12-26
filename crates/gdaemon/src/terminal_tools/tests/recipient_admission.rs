@@ -1,9 +1,20 @@
 use super::*;
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 
 const ALLOW_WAKE: &str = "notify_fixture_recipient";
 const NO_LIVE_TERMINAL: &str = "send_keys_no_live_terminal";
 
-fn install_seat(db: &mut postgres::Client, session: &str, role: &str, body: Value) -> Result<()> {
+fn install_seat(
+    db: &mut postgres::Client,
+    session: &str,
+    role: &str,
+    mut body: Value,
+) -> Result<()> {
+    body["name"] = json!(role);
+    body["prompts"] = json!({"agent": "Wake admission fixture."});
+    body["workflows"] = json!({"rule_selectors": {"include": []}});
+    AgentDefinitionBody::validate(body.clone(), InputMode::RejectExtras)
+        .map_err(|issues| anyhow!("invalid wake fixture definition {role}: {issues:?}"))?;
     db.execute(
         "INSERT INTO agent_definitions (id, project_id, name, enabled, definition_json, source)
          VALUES ($1, $2::text::uuid, $3, true, $4, 'custom')",
@@ -32,7 +43,7 @@ fn workerless_wake(
         &mut db,
         TARGET,
         recipient,
-        json!({"name": recipient, "message_sender_capabilities": [ALLOW_WAKE]}),
+        json!({"message_sender_capabilities": [ALLOW_WAKE]}),
     )?;
     if let Some(capabilities) = sender_capabilities {
         let sender = "synthetic-wake-sender";
@@ -40,7 +51,7 @@ fn workerless_wake(
             &mut db,
             CALLER,
             sender,
-            json!({"name": sender, "capabilities": capabilities}),
+            json!({"capabilities": capabilities}),
         )?;
     }
     db.execute(
@@ -215,6 +226,7 @@ fn send_wake_admits_the_operator_when_definitions_are_unavailable() -> Result<()
 
 #[test]
 fn send_wake_refuses_a_bearer_with_another_dispatch_session() -> Result<()> {
+    let mut codes = Vec::new();
     for caller in [
         ToolCaller::Session {
             session_id: TARGET.into(),
@@ -237,10 +249,14 @@ fn send_wake_refuses_a_bearer_with_another_dispatch_session() -> Result<()> {
         else {
             return Ok(());
         };
-        assert_eq!(
-            response["error_code"], "send_keys_caller_mismatch",
-            "{response}"
-        );
+        codes.push(response["error_code"].clone());
     }
+    assert_eq!(
+        codes,
+        [
+            json!("send_keys_caller_mismatch"),
+            json!("send_keys_caller_mismatch")
+        ]
+    );
     Ok(())
 }
