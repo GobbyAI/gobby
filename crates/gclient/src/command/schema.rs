@@ -2,18 +2,112 @@
 //!
 //! That subcommand admits any caller, so this verb asks for admission before it starts it.
 
-use super::operator::OperatorOutput;
-use super::operator_dispatch::{not_ported, OperatorContext};
+use gobby_core::host_usage::file_identity;
+use serde_json::Value;
 
-pub async fn run(_arguments: &[String], _context: &OperatorContext) -> OperatorOutput {
-    not_ported("schema")
+use super::gdaemon_exec::Gdaemon;
+use super::operator::OperatorOutput;
+use super::operator_dispatch::OperatorContext;
+use super::postgres_admin::{capture_native, failure, text, unknown_option, usage_error};
+use super::rollback::python_repr;
+use super::CommandError;
+
+const GROUP_USAGE: &str = "gobby schema [OPTIONS] COMMAND [ARGS]...";
+const APPLY_USAGE: &str = "gobby schema apply [OPTIONS]";
+const GROUP_HELP: &str = "Usage: gobby schema [OPTIONS] COMMAND [ARGS]...\n\n\
+  \x20\x20Inspect or apply the hub schema migration chain.\n\n\
+  Options:\n\
+  \x20\x20--help  Show this message and exit.\n\n\
+  Commands:\n\
+  \x20\x20apply  Apply every pending migration.\n";
+const APPLY_HELP: &str = "Usage: gobby schema apply [OPTIONS]\n\n\
+  \x20\x20Apply every pending migration.\n\n\
+  Options:\n\
+  \x20\x20--help  Show this message and exit.\n";
+
+pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+    let arguments = arguments.to_vec();
+    let context = context.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut candidate: Option<(Gdaemon, (u64, u64))> = None;
+        run_with(
+            &arguments,
+            || gobby_core::activation::refusal("schema apply", false),
+            |args| {
+                let changed =
+                    || CommandError::connection("Error: gdaemon generation could not be confirmed");
+                if candidate.is_none() {
+                    let daemon = context.gdaemon()?;
+                    let identity = file_identity(daemon.path()).ok_or_else(changed)?;
+                    candidate = Some((daemon, identity));
+                }
+                let (daemon, identity) = candidate.as_ref().ok_or_else(changed)?;
+                if file_identity(daemon.path()) != Some(*identity) {
+                    return Err(changed());
+                }
+                let output = capture_native(daemon.path(), args)?;
+                if args == ["schema", "version", "--json"]
+                    && file_identity(daemon.path()) != Some(*identity)
+                {
+                    return Err(changed());
+                }
+                Ok(output)
+            },
+        )
+    })
+    .await
+    .unwrap_or_else(|_| failure("Schema apply could not run"))
 }
 
-#[cfg(test)]
 pub(super) fn run_with(
-    _arguments: &[String],
-    _refusal: impl FnOnce() -> Option<&'static str>,
-    _launch: impl FnMut(&[&str]) -> Result<OperatorOutput, super::CommandError>,
+    arguments: &[String],
+    refusal: impl FnOnce() -> Option<&'static str>,
+    mut launch: impl FnMut(&[&str]) -> Result<OperatorOutput, CommandError>,
 ) -> OperatorOutput {
-    not_ported("schema")
+    let words: Vec<_> = arguments.iter().map(String::as_str).collect();
+    let error = match words.as_slice() {
+        [] => {
+            return OperatorOutput {
+                exit: 2,
+                stderr: GROUP_HELP.into(),
+                ..OperatorOutput::default()
+            }
+        }
+        ["--help", ..] => return text(GROUP_HELP),
+        ["apply", "--help", ..] => return text(APPLY_HELP),
+        ["apply", option, ..] if option.starts_with('-') => {
+            unknown_option(APPLY_USAGE, "gobby schema apply", option)
+        }
+        ["apply", extra, ..] => usage_error(
+            APPLY_USAGE,
+            "gobby schema apply",
+            &format!("Got unexpected extra argument ({extra})"),
+        ),
+        ["apply"] => {
+            if let Some(reason) = refusal() {
+                return failure(reason);
+            }
+            if !launch(&["schema", "apply"]).is_ok_and(|output| output.exit == 0) {
+                return failure("Schema apply failed");
+            }
+            let version = launch(&["schema", "version", "--json"])
+                .ok()
+                .filter(|output| output.exit == 0)
+                .and_then(|output| serde_json::from_str::<Value>(&output.stdout).ok())
+                .and_then(|identity| identity["latest_version"].as_u64());
+            return match version {
+                Some(version) => text(&format!("Schema is at version {version}\n")),
+                None => failure("Schema apply completed but the version could not be confirmed"),
+            };
+        }
+        [option, ..] if option.starts_with('-') => {
+            unknown_option(GROUP_USAGE, "gobby schema", option)
+        }
+        [command, ..] => usage_error(
+            GROUP_USAGE,
+            "gobby schema",
+            &format!("No such command {}.", python_repr(command)),
+        ),
+    };
+    OperatorOutput::from_error(error)
 }

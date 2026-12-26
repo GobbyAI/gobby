@@ -1,11 +1,27 @@
 //! `gdaemon postgres-admin`: index repair, scoped roles and forced revocation.
 
-use super::{Caller, not_ported};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use gobby_codeindex::{DEFAULT_LOCK_POLL, RepairOptions, repair_bm25_indexes};
+use gobby_core::activation;
+use gobby_core::postgres::connect_readonly;
+use gobby_core::postgres_pool::{Pool, PoolSettings, quote_identifier};
+use gobby_core::schema::auth_schema_for;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::Caller;
+
+const DEFAULT_REPAIR_TIMEOUT: Duration = Duration::from_secs(900);
 
 #[derive(Debug, clap::Args)]
 pub struct Options {
     #[command(subcommand)]
-    operation: Option<Operation>,
+    operation: Operation,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -13,63 +29,256 @@ enum Operation {
     RepairCodeIndex,
     ScopedRoles,
     ForceRevokeRun {
-        execution_id: uuid::Uuid,
+        execution_id: Uuid,
         #[arg(long)]
         release: bool,
     },
 }
 
 pub fn run(options: Options, caller: Caller) -> i32 {
-    let _ = options.operation;
-    not_ported("postgres-admin", caller)
+    let result = dispatch(
+        options,
+        || activation::refusal("postgres-admin", caller.agent_token_present()),
+        open_admin,
+    );
+    write_outcome(result, &mut io::stdout().lock(), &mut io::stderr().lock())
 }
 
-#[cfg(test)]
 struct AdminConnection {
-    home: std::path::PathBuf,
+    home: PathBuf,
     url: String,
+    repair_timeout: Duration,
 }
 
-#[cfg(test)]
 #[derive(Debug)]
 enum Failure {
-    Refused,
-    NotPorted,
+    Refused(&'static str),
     HubUnavailable,
+    Configuration,
+    Repair,
+    ScopedRoles,
+    Revocation,
 }
 
-#[cfg(test)]
 impl Failure {
     fn class(&self) -> &'static str {
         match self {
-            Self::Refused => "spawned_agent_refused",
-            Self::NotPorted => "not_ported",
+            Self::Refused(_) => "spawned_agent_refused",
             Self::HubUnavailable => "postgres_unavailable",
+            Self::Configuration => "postgres_admin_configuration_failed",
+            Self::Repair => "postgres_admin_repair_failed",
+            Self::ScopedRoles => "postgres_admin_scoped_roles_failed",
+            Self::Revocation => "postgres_admin_revocation_failed",
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Refused(reason) => reason,
+            Self::HubUnavailable => "PostgreSQL administration could not connect to the hub",
+            Self::Configuration => "PostgreSQL administration could not read its configuration",
+            Self::Repair => "PostgreSQL administration could not repair the code index",
+            Self::ScopedRoles => "PostgreSQL administration could not read scoped roles",
+            Self::Revocation => "PostgreSQL administration could not change operator revocation",
         }
     }
 }
 
-#[cfg(test)]
 fn write_outcome(
-    _outcome: Result<serde_json::Value, Failure>,
-    _stdout: &mut impl std::io::Write,
-    _stderr: &mut impl std::io::Write,
+    outcome: Result<Value, Failure>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
 ) -> i32 {
-    1
+    match outcome {
+        Ok(value) => i32::from(writeln!(stdout, "{value}").is_err()),
+        Err(error) => {
+            if !matches!(error, Failure::Refused(_)) {
+                let _ = writeln!(stdout, "{}", json!({"error": error.class()}));
+            }
+            let _ = writeln!(stderr, "{}", error.message());
+            1
+        }
+    }
 }
 
-#[cfg(test)]
 fn dispatch(
     options: Options,
     refusal: impl FnOnce() -> Option<&'static str>,
-    open: impl FnOnce() -> Result<AdminConnection, Failure>,
-) -> Result<serde_json::Value, Failure> {
-    if refusal().is_some() {
-        return Err(Failure::Refused);
+    open: impl FnOnce(&Operation) -> Result<AdminConnection, Failure>,
+) -> Result<Value, Failure> {
+    if let Some(reason) = refusal() {
+        return Err(Failure::Refused(reason));
     }
-    let AdminConnection { home, url } = open()?;
-    let _ = (options.operation, home, url);
-    Err(Failure::NotPorted)
+    let connection = open(&options.operation)?;
+    match options.operation {
+        Operation::RepairCodeIndex => repair(&connection),
+        Operation::ScopedRoles => scoped_roles(&connection.url),
+        Operation::ForceRevokeRun {
+            execution_id,
+            release,
+        } => change_revocation(connection, execution_id, release),
+    }
+}
+
+fn open_admin(operation: &Operation) -> Result<AdminConnection, Failure> {
+    let home = gobby_core::gobby_home().map_err(|_| Failure::Configuration)?;
+    let url = crate::startup::hub::resolve_database_url().map_err(|_| Failure::HubUnavailable)?;
+    let repair_timeout = match operation {
+        Operation::RepairCodeIndex => published_repair_timeout(&url, &home)?,
+        _ => DEFAULT_REPAIR_TIMEOUT,
+    };
+    Ok(AdminConnection {
+        home,
+        url,
+        repair_timeout,
+    })
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Failure::HubUnavailable)
+}
+
+fn pool(url: &str) -> Result<Pool, Failure> {
+    Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-postgres-admin".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .map_err(|_| Failure::HubUnavailable)
+}
+
+fn published_repair_timeout(url: &str, home: &Path) -> Result<Duration, Failure> {
+    let runtime = runtime()?;
+    let pool = pool(url)?;
+    let deployment = gobby_core::deployment::deployment_token(home);
+    let state = runtime
+        .block_on(gobby_runtime::config::active_state(&pool, &deployment))
+        .map_err(|error| {
+            if gobby_runtime::managed::is_pool_unavailable(error.as_ref()) {
+                Failure::HubUnavailable
+            } else {
+                Failure::Configuration
+            }
+        })?;
+    let Some(value) = state.as_ref().and_then(|state| {
+        state
+            .document
+            .active_values
+            .get("code_index.maintenance_index_timeout_seconds")
+    }) else {
+        return Ok(DEFAULT_REPAIR_TIMEOUT);
+    };
+    value
+        .as_u64()
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .ok_or(Failure::Configuration)
+}
+
+fn repair(connection: &AdminConnection) -> Result<Value, Failure> {
+    let mut report = repair_bm25_indexes(
+        &connection.url,
+        &RepairOptions {
+            timeout: connection.repair_timeout,
+            lock_poll: DEFAULT_LOCK_POLL,
+            fence: None,
+        },
+    )
+    .map_err(|_| Failure::Repair)?;
+    for index in &mut report.indexes {
+        if index.error.is_some() {
+            index.error = Some("Code index verification or repair failed".into());
+        }
+        for check in &mut index.checks {
+            if !check.passed {
+                check.details = Some("Code index verification failed".into());
+            }
+        }
+    }
+    serde_json::to_value(report).map_err(|_| Failure::Repair)
+}
+
+fn scoped_roles(url: &str) -> Result<Value, Failure> {
+    let mut connection = connect_readonly(url).map_err(|_| Failure::HubUnavailable)?;
+    read_scoped_roles(&mut connection).map_err(|_| Failure::ScopedRoles)
+}
+
+fn read_scoped_roles(connection: &mut postgres::Client) -> anyhow::Result<Value> {
+    let schema: String = connection
+        .query_one("SELECT current_schema()::text", &[])?
+        .try_get(0)?;
+    let auth = quote_identifier(&auth_schema_for(&schema))?;
+    let rows = connection.query(
+        &format!(
+            "SELECT role_name::text, managed_execution_id, owner_kind, agent_run_id, session_id,\
+             project_id, expires_at, login_capable, active_sessions FROM {auth}.list_active_principals()"
+        ),
+        &[],
+    )?;
+    let mut roles = Vec::with_capacity(rows.len());
+    for row in rows {
+        let expires: DateTime<Utc> = row.try_get::<_, SystemTime>(6)?.into();
+        let precision = if expires.timestamp_subsec_micros() == 0 {
+            SecondsFormat::Secs
+        } else {
+            SecondsFormat::Micros
+        };
+        roles.push(json!({
+            "role_name": row.try_get::<_, &str>(0)?,
+            "managed_execution_id": row.try_get::<_, Uuid>(1)?,
+            "owner_kind": row.try_get::<_, &str>(2)?,
+            "agent_run_id": row.try_get::<_, Option<Uuid>>(3)?,
+            "session_id": row.try_get::<_, Uuid>(4)?,
+            "project_id": row.try_get::<_, Uuid>(5)?,
+            "expires_at": expires.to_rfc3339_opts(precision, false),
+            "login_capable": row.try_get::<_, bool>(7)?,
+            "active_sessions": row.try_get::<_, i64>(8)?,
+        }));
+    }
+    Ok(Value::Array(roles))
+}
+
+fn change_revocation(
+    connection: AdminConnection,
+    execution_id: Uuid,
+    release: bool,
+) -> Result<Value, Failure> {
+    let runtime = runtime()?;
+    let machine = gobby_core::machine::read_machine_id_from_home(&connection.home)
+        .ok()
+        .and_then(|value| Uuid::parse_str(&value).ok())
+        .ok_or(Failure::Configuration)?;
+    let pool = Arc::new(pool(&connection.url)?);
+    let manager = gobby_runtime::managed_credentials_for_home(
+        pool,
+        connection.url,
+        machine,
+        &connection.home,
+    );
+    runtime.block_on(async {
+        let failed = |error| {
+            if gobby_runtime::managed::is_pool_unavailable(&error) {
+                Failure::HubUnavailable
+            } else {
+                Failure::Revocation
+            }
+        };
+        if release {
+            let released = manager
+                .release_forced_revocation(execution_id)
+                .await
+                .map_err(failed)?;
+            return Ok(json!({"released": released}));
+        }
+        let outcome = manager.force_revoke(execution_id).await.map_err(failed)?;
+        Ok(json!({"completed": outcome.completed, "revoked_count": outcome.revoked_count}))
+    })
 }
 
 #[cfg(test)]
@@ -81,17 +290,20 @@ mod tests {
     use gobby_test_support::database::start_extension_free_run_database;
     use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
-    use super::{AdminConnection, Failure, Operation, Options, dispatch, write_outcome};
+    use super::{
+        AdminConnection, DEFAULT_REPAIR_TIMEOUT, Failure, Operation, Options, dispatch,
+        write_outcome,
+    };
 
     #[test]
     fn an_unmarked_caller_without_a_credential_cannot_open_the_hub() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let result = dispatch(
             Options {
-                operation: Some(Operation::ScopedRoles),
+                operation: Operation::ScopedRoles,
             },
             || gobby_core::activation::refusal_for_test("postgres-admin", home.path()),
-            || panic!("a caller without an operator credential reached hub setup"),
+            |_| panic!("a caller without an operator credential reached hub setup"),
         );
         let failure = result.expect_err("an unmarked caller without a credential must be refused");
         assert_eq!(failure.class(), "spawned_agent_refused");
@@ -101,19 +313,10 @@ mod tests {
     #[test]
     fn failed_hub_connection_has_fixed_diagnostics() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
-        prepare_operator(home.path());
-        let result = dispatch(
-            Options {
-                operation: Some(Operation::ScopedRoles),
-            },
-            || gobby_core::activation::refusal_for_test("postgres-admin", home.path()),
-            || {
-                connect_readwrite_without_grant(
-                    "host=127.0.0.1 port=0 user=fixture-user connect_timeout=1",
-                )
-                .map_err(|_| Failure::HubUnavailable)?;
-                panic!("an invalid fixture hub endpoint accepted a connection");
-            },
+        let result = run_as_operator(
+            home.path(),
+            "host=127.0.0.1 port=0 user=fixture-user connect_timeout=1",
+            Operation::ScopedRoles,
         );
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -408,17 +611,16 @@ mod tests {
         home: &Path,
         url: &str,
         operation: Operation,
-    ) -> Result<serde_json::Value, super::Failure> {
+    ) -> Result<serde_json::Value, Failure> {
         prepare_operator(home);
         dispatch(
-            Options {
-                operation: Some(operation),
-            },
+            Options { operation },
             || gobby_core::activation::refusal_for_test("postgres-admin", home),
-            || {
+            |_| {
                 Ok(AdminConnection {
                     home: home.to_path_buf(),
                     url: url.into(),
+                    repair_timeout: DEFAULT_REPAIR_TIMEOUT,
                 })
             },
         )
