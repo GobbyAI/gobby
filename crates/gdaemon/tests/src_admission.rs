@@ -836,6 +836,15 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
         )
         .await?;
         assert_eq!(git(&["status", "--porcelain=v2", "--branch"])?, before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let hook = repo.path().join(".git/hooks/post-checkout");
+            // This inert hook would make a switch return failure if Git ran it.
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n")?;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+        }
         let request = source_request(
             Method::POST,
             &format!("{CHECKOUT}?project_id={PROJECT}"),
@@ -898,6 +907,8 @@ fn native_checkout_replays_python_refusals_without_changing_git_state() -> Resul
         checked(&["add", "tracked.txt"])?;
         checked(&commit)?;
         checked(&["switch", "main"])?;
+        checked(&["remote", "add", "origin", "."])?;
+        checked(&["update-ref", "refs/remotes/origin/remote-only", "HEAD"])?;
         std::fs::write(&tracked, "local edits\n")?;
         let before = checked(&["status", "--porcelain=v2", "--branch"])?;
         let refs = checked(&["show-ref", "--heads"])?;
@@ -927,6 +938,11 @@ fn native_checkout_replays_python_refusals_without_changing_git_state() -> Resul
                 r#"{"branch_name":"missing"}"#,
                 StatusCode::NOT_FOUND,
                 "Local branch not found: missing",
+            ),
+            (
+                r#"{"branch_name":"remote-only"}"#,
+                StatusCode::NOT_FOUND,
+                "Local branch not found: remote-only",
             ),
             (
                 r#"{"branch_name":"bad..ref"}"#,
