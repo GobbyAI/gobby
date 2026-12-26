@@ -340,7 +340,9 @@ const PROVIDER_DIRECTORIES: [(&str, &str); 5] = [
 
 impl PlanScratch<'_> {
     /// `is_plan_scratch_path` (providers/path_policy.py:89) for a path that is already absolute
-    /// and resolved. A provider directory takes precedence over the temporary directories.
+    /// and resolved. A provider directory takes precedence over the temporary directories. Python
+    /// admits all of it, with the settings that name commands for other sessions. Here only the
+    /// Markdown files directly in its `plans` count, and none when `plans` is a link.
     fn admits(&self, target: &Path) -> bool {
         let Some(home) = resolve_path(self.home) else {
             return false;
@@ -359,7 +361,9 @@ impl PlanScratch<'_> {
             return false;
         }
         if let Some((_, root)) = roots.iter().find(|(_, root)| target.starts_with(root)) {
-            return root == own;
+            return root == own
+                && target.parent() == Some(own.join("plans").as_path())
+                && target.extension().is_some_and(|suffix| suffix == "md");
         }
         self.temp_roots
             .iter()
