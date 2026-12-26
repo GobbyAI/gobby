@@ -4,6 +4,8 @@ use gobby_sessions::mutate::{SessionLock, StatusSink};
 
 use super::*;
 
+mod removal;
+
 async fn register(fixture: &Fixture, external_id: &str, workspace: &Path) -> Result<Uuid> {
     let sink: StatusSink = Arc::new(|_| {});
     HookRows::new(&fixture.pool, &sink, None, fixture.machine)
@@ -94,10 +96,10 @@ async fn registration_admitted_before_expiry_protects_the_checkout_before_bindin
     }
     drop(observer);
 
-    let expiry = fixture.run(EXPIRED_WORKTREES).await;
+    let expiry = tokio::time::timeout(Duration::from_secs(5), fixture.run(EXPIRED_WORKTREES)).await;
     barrier.commit().await?;
-    let session = registration.await?;
-    expiry?;
+    let session = tokio::time::timeout(Duration::from_secs(5), registration).await??;
+    expiry.context("expiry must return while checkout admission is busy")??;
 
     assert!(checkout.join("tracked.txt").is_file());
     assert!(fixture.rows(Kind::Worktree).await?.contains(&id));
@@ -136,7 +138,26 @@ async fn a_retiring_clone_does_not_bind_the_hook_session() -> Result<()> {
 async fn unmanaged_registration_keeps_its_workspace() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
-    let session = register(&fixture, "source-checkout-hook", &fixture.source).await?;
+    let mut blocker = fixture.pool.get().await?;
+    let barrier = blocker.transaction().await?;
+    let key = format!(
+        "checkout-admission:{}:{}",
+        fixture.machine,
+        path(&fixture.source)?
+    );
+    barrier
+        .query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&key],
+        )
+        .await?;
+    let session = tokio::time::timeout(
+        Duration::from_secs(5),
+        register(&fixture, "source-checkout-hook", &fixture.source),
+    )
+    .await;
+    barrier.rollback().await?;
+    let session = session.context("an unmanaged path must bypass checkout admission")??;
     assert_eq!(
         workspace_for(&fixture, session).await?.as_deref(),
         Some(path(&fixture.source)?)
@@ -174,5 +195,46 @@ async fn an_expired_hook_session_revives_without_its_retiring_checkout() -> Resu
     assert!(changed);
     assert_eq!(row.status.as_deref(), Some("active"));
     assert_eq!(workspace_for(&fixture, session).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_live_hook_registration_keeps_its_session_and_rebinds_after_release() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "busy-live-hook")?;
+    fixture
+        .register_expired(Kind::Worktree, "busy-live-hook", &checkout)
+        .await?;
+    let mut blocker = fixture.pool.get().await?;
+    let barrier = blocker.transaction().await?;
+    let key = format!(
+        "checkout-admission:{}:{}",
+        fixture.machine,
+        path(&checkout)?
+    );
+    barrier
+        .query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&key],
+        )
+        .await?;
+
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let session = register(&fixture, "busy-live-hook", &checkout).await?;
+        Ok::<_, anyhow::Error>((session, workspace_for(&fixture, session).await?))
+    })
+    .await;
+    barrier.rollback().await?;
+    let (session, workspace_while_busy) =
+        observed.context("live registration exceeded its bound")??;
+    let reentered = register(&fixture, "busy-live-hook", &checkout).await?;
+
+    assert_eq!(workspace_while_busy, None);
+    assert_eq!(reentered, session);
+    assert_eq!(
+        workspace_for(&fixture, session).await?.as_deref(),
+        Some(path(&checkout)?)
+    );
     Ok(())
 }
