@@ -387,11 +387,19 @@ fn a_failed_close_is_logged_and_holds_up_no_other_file() -> Result<()> {
         ))
         .await?;
         let drained = seat.drain().await;
+        // The restart barrier spends the same budget as the failed close and returns first. Its
+        // pass goes on and reaches the next file while the row is still held.
+        let handled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while seat.queued(LATER_FILE) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         held.batch_execute("ROLLBACK").await?;
         drop(held);
         drained?;
         assert!(seat.queued(FILE), "the failed close is tried again");
-        assert!(!seat.queued(LATER_FILE), "the next file is handled");
+        assert!(handled.is_ok(), "the next file is handled");
         assert_closed(&seat.variables(PEER).await?, CALL, &other);
         let lines = logged(&logs, "archived hook could not close its call")?;
         assert_eq!(lines.len(), 1, "{lines:?}");
