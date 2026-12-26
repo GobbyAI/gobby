@@ -572,6 +572,8 @@ fn merge_verification_runs_only_the_configured_command_in_the_checkout() -> Resu
     assert_eq!(admitted["exit_code"], 0, "{admitted}");
     assert_eq!(admitted["stdout"], format!("{}\n", gateway.root.display()));
     assert_eq!(admitted["stderr"], "");
+    assert!(admitted.get("stdout_truncated").is_none());
+    assert!(admitted.get("stderr_truncated").is_none());
     let literal = run("/bin/echo README.m?");
     assert_eq!(literal["exit_code"], 0, "{literal}");
     assert_eq!(literal["stdout"], "README.m?\n", "{literal}");
@@ -622,6 +624,40 @@ fn register_verification(gateway: &Gateway, commands: Value) -> Result<()> {
 }
 
 #[test]
+fn merge_verification_requires_a_test_target_beyond_option_values() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gateway = Gateway::open()?;
+    let fixture = gateway.root.join("pytest");
+    fs::write(&fixture, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")?;
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700))?;
+    let options_only = "./pytest --maxfail 1";
+    let scoped = "./pytest --maxfail 1 tests/test_fixture.py";
+    register_verification(
+        &gateway,
+        json!({"unit_tests": options_only, "custom": {"scoped": scoped}}),
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let run = |command| {
+        runtime.block_on(gateway.call(
+            "verify_in_worktree",
+            &json!({"worktree_id": WORKTREE, "command": command, "timeout": 5}),
+        ))
+    };
+    let refused = run(options_only);
+    assert_eq!(
+        refused,
+        recorded!("verify_in_worktree_unscoped_test")["response"]
+    );
+    let admitted = run(scoped);
+    assert_eq!(admitted["exit_code"], 0, "{admitted}");
+    assert_eq!(admitted["stdout"], "--maxfail\n1\ntests/test_fixture.py\n");
+    Ok(())
+}
+
+#[test]
 fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result<()> {
     let gateway = Gateway::open()?;
     let env_names = r#"/usr/bin/perl -e 'print "$_\n" for sort keys %ENV'"#;
@@ -668,6 +704,8 @@ fn merge_verification_bounds_output_and_cleans_up_timed_out_children() -> Result
     );
     let output = run("make -f Verify.mk output", 5);
     assert_eq!(output["exit_code"], 0, "{output}");
+    assert_eq!(output["stdout_truncated"], true);
+    assert_eq!(output["stderr_truncated"], true);
     for (stream, expected_byte) in [("stdout", b'x'), ("stderr", b'y')] {
         let captured = output[stream].as_str().context("captured stream")?;
         assert_eq!(captured.len(), 64 * 1024, "{stream}");
@@ -923,15 +961,22 @@ fn merge_loses_model_authority(tool: &str) -> Result<Value> {
     assert_eq!(fs::read(gateway.root.join(".git/index"))?, index);
     assert_eq!(fs::read(gateway.root.join("README.md"))?, file);
     let mut db = connect_readwrite_without_grant(gateway._database.url())?;
-    let row = db.query_one("SELECT status,resolved_content FROM merge_conflicts", &[])?;
+    let row = db.query_one(
+        "SELECT status,resolved_content,resolution_id FROM merge_conflicts",
+        &[],
+    )?;
     assert_eq!(row.get::<_, String>(0), "pending");
     assert_eq!(row.get::<_, Option<String>>(1), None);
+    if tool == "merge_start" {
+        assert_eq!(reply["resolution_id"], row.get::<_, Uuid>(2).to_string());
+    }
     Ok(reply)
 }
 
 #[test]
 fn merge_start_does_not_store_a_model_answer_after_lease_rotation() -> Result<()> {
     let reply = merge_loses_model_authority("merge_start")?;
+    assert_eq!(reply["next_step"], "merge_status", "{reply}");
     assert_eq!(reply["success"], false, "{reply}");
     Ok(())
 }
