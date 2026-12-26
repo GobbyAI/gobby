@@ -688,13 +688,14 @@ fn merge_verification_looks_up_bare_names_only_in_absolute_path_entries() -> Res
     fs::create_dir(&fixtures)?;
     let shadowed = "printf expected";
     let missing = "gobby-merge-missing-fixture";
+    let effective_path = "/usr/bin/perl -e 'print $ENV{PATH}'";
     for entry in [gateway.root.join("printf"), fixtures.join(missing)] {
         fs::write(&entry, "#!/bin/sh\nprintf shadowed\n")?;
         fs::set_permissions(entry, fs::Permissions::from_mode(0o755))?;
     }
     register_verification(
         &gateway,
-        json!({"custom": {"stdout": shadowed, "missing": missing}}),
+        json!({"custom": {"stdout": shadowed, "missing": missing, "path": effective_path}}),
     )?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -712,6 +713,9 @@ fn merge_verification_looks_up_bare_names_only_in_absolute_path_entries() -> Res
         json!([0, "expected", "verification_executable_not_found"]),
         "found: {found}, refused: {refused}",
     );
+    let child_path = run(effective_path);
+    assert_eq!(child_path["exit_code"], 0, "{child_path}");
+    assert_eq!(child_path["stdout"], "/usr/bin:/bin", "{child_path}");
     Ok(())
 }
 
