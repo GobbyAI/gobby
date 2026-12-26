@@ -230,14 +230,14 @@ pub(super) async fn run(
                         // Refuse root and merge commits before applying anything.
                         let parents = repo.text(&["rev-list","--parents","-1",oid]).await?;
                         if parents.split_ascii_whitespace().count()!=2 { return Err(Error::Refused); }
-                        repo.preflight(oid).await?;
+                        repo.preflight_pick(oid).await?;
                         targets.push(oid);
                     }
                     let mut expected = head;
                     let mut expected_index = index;
                     let mut stdout = Vec::new();
                     for oid in targets {
-                        repo.preflight(oid).await?;
+                        repo.preflight_pick(oid).await?;
                         repo.idle().await?;
                         if repo.oid("HEAD").await? != expected || repo.branch().await? != branch || repo.index().await? != expected_index { return Err(Error::Refused); }
                         let output = checkout.change(tx,&["cherry-pick","--no-gpg-sign","--",oid]).await?;

@@ -28,6 +28,9 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 const LINK: &str = "120000 ";
 /// Names one `git check-attr` process gets.
 const ATTR_BATCH: usize = 1024;
+/// Bytes those names may take as arguments. The smallest limit of a supported host is 1 MiB, on
+/// macOS, for all arguments and the environment; everything beside the names is a few KiB.
+const ATTR_BATCH_BYTES: usize = 256 * 1024;
 
 /// What every child runs with, whatever the repository sets. The guard reads the same table.
 const FIXED: [(&str, &str); 16] = [
@@ -197,6 +200,8 @@ impl Repository {
     pub(super) async fn merge_tree(&self, a: &str, b: &str) -> Result<GitOutput, Error> {
         self.preflight(a).await?;
         self.check_attrs(Some(b)).await?;
+        // A prediction refuses what the merge itself would refuse.
+        self.links_unchanged(a, b).await?;
         let objects = self
             .text(&[
                 "rev-parse",
@@ -326,7 +331,17 @@ impl Repository {
         // `diff` is left out: a named diff driver runs only through a `diff` setting, and
         // `config` admits none.
         const ATTRS: [&str; 3] = ["filter", "merge", "working-tree-encoding"];
-        for batch in names.chunks(ATTR_BATCH) {
+        let mut rest = names.as_slice();
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let fit = rest.iter().take(ATTR_BATCH).take_while(|name| {
+                // Each argument also takes a closing NUL and a pointer.
+                bytes += name.len() + 1 + size_of::<usize>();
+                bytes <= ATTR_BATCH_BYTES
+            });
+            // One name alone always goes; if the host refuses it, so does this check.
+            let (batch, after) = rest.split_at(fit.count().max(1));
+            rest = after;
             let mut args = vec!["check-attr", "-z"];
             args.extend(ATTRS);
             args.push("--");
@@ -364,19 +379,26 @@ impl Repository {
             .collect()
     }
 
-    /// Refuses a change to any tracked link between HEAD, the target and their merge bases. With
-    /// the same links at the same paths on every side, no path above one has changed either.
-    async fn links_unchanged(&self, target: &str) -> Result<(), Error> {
-        let bases = self.run(&["merge-base", "--all", "HEAD", target]).await?;
+    /// Refuses a merge of two commits when a tracked link differs between them and their merge
+    /// bases.
+    async fn links_unchanged(&self, a: &str, b: &str) -> Result<(), Error> {
+        let bases = self.run(&["merge-base", "--all", a, b]).await?;
         let bases = match bases.status {
             // Histories without a common commit have no base to compare.
             GitExit::Code(1) if bases.stdout.is_empty() => String::new(),
             _ => stdout(bases)?,
         };
-        let head = self.links("HEAD").await?;
-        for commit in std::iter::once(target).chain(bases.split_ascii_whitespace()) {
-            let other = self.links(commit).await?;
-            if let Some((path, _)) = head.symmetric_difference(&other).next() {
+        let mut others = vec![b];
+        others.extend(bases.split_ascii_whitespace());
+        self.same_links(a, &others).await
+    }
+
+    /// With the same links at the same paths in every commit, no path above one differs either.
+    async fn same_links(&self, commit: &str, others: &[&str]) -> Result<(), Error> {
+        let links = self.links(commit).await?;
+        for other in others {
+            let other = self.links(other).await?;
+            if let Some((path, _)) = links.symmetric_difference(&other).next() {
                 return Err(Error::RefusedLink(path.clone()));
             }
         }
@@ -518,11 +540,17 @@ impl Repository {
             .collect()
     }
 
+    /// The check before a cherry-pick, which Git merges against the commit's own parent.
+    pub(super) async fn preflight_pick(&self, commit: &str) -> Result<(), Error> {
+        self.preflight(commit).await?;
+        self.same_links("HEAD", &[&format!("{commit}^1")]).await
+    }
+
     pub(super) async fn preflight(&self, target: &str) -> Result<(), Error> {
         self.config().await?;
         self.check_attrs(None).await?;
         self.check_attrs(Some(target)).await?;
-        self.links_unchanged(target).await?;
+        self.links_unchanged("HEAD", target).await?;
         let changed = self
             .text(&[
                 "diff",
@@ -626,7 +654,8 @@ fn admitted_setting(key: &str, value: &str) -> bool {
         return match *name {
             "core.hooksPath" => !value.is_empty(),
             "commit.gpgSign" | "gc.auto" => true,
-            // Old Git reads a boolean here as the path of a program, so `fsmonitor` stays strict.
+            // `core.fsmonitor` among them: it can name a program. The oldest Git that Gobby
+            // supports, 2.38, reads `false` as a boolean that turns it off.
             _ => value == *fixed,
         };
     }
