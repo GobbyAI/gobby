@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gobby_core::dependencies::{
-    DependencyOptions, DependencyState, collect_dependency_report, required_dependency_errors,
+    DependencyOptions, DependencyState, DependencyStatus, collect_dependency_report,
+    required_dependency_errors,
 };
 use gobby_core::version_pins::{IMPECCABLE_RELEASE, OCR_PACKAGE, OCR_VERSION};
 use tempfile::TempDir;
@@ -28,7 +29,7 @@ fn fixture() -> Result<(TempDir, DependencyOptions)> {
         gobby_home: temp.path().join("gobby"),
         search_path: bin.into_os_string(),
         managed_services: true,
-        include_srt: false,
+        srt: None,
         include_ocr: false,
         deadline: None,
     };
@@ -170,8 +171,7 @@ fn ocr_is_checked_without_running_it() -> Result<()> {
     assert!(
         status
             .and_then(|row| row.error.as_deref())
-            .is_some_and(|error| error
-                .contains("bin/ocr.js is missing or does not match the pinned OCR release"))
+            .is_some_and(|error| error.contains("does not match the pinned OCR release"))
     );
     Ok(())
 }
@@ -191,6 +191,30 @@ fn a_hung_probe_times_out() -> Result<()> {
     assert_eq!(
         report.required.get("git").map(|row| row.state),
         Some(DependencyState::TimedOut)
+    );
+    Ok(())
+}
+
+#[test]
+fn srt_status_comes_from_the_daemon_reader() -> Result<()> {
+    let (_temp, mut options) = fixture()?;
+    assert!(
+        !collect_dependency_report(&options)
+            .required
+            .contains_key("srt")
+    );
+    let status = DependencyStatus {
+        state: DependencyState::Unavailable,
+        error: Some("SRT verifier unavailable".to_owned()),
+        ..DependencyStatus::default()
+    };
+    options.srt = Some(serde_json::from_str(&serde_json::to_string(&status)?)?);
+    let report = collect_dependency_report(&options);
+    assert_eq!(report.required.get("srt"), Some(&status));
+    assert!(
+        required_dependency_errors(&report)
+            .iter()
+            .any(|error| error == "SRT verifier unavailable")
     );
     Ok(())
 }
