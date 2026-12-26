@@ -477,6 +477,49 @@ pub async fn claim_operator_question(
     .await
 }
 
+/// Marks the waiting row `message_id` with the offline notice of its conversation. `false`
+/// when the row no longer waits, or a waiting row of the conversation already has the mark.
+///
+/// The channel row serializes the claims: two of them may name different rows, which the
+/// update's own row locks would not order.
+pub async fn claim_offline_notice(
+    pool: &Pool,
+    channel_id: Uuid,
+    conversation_id: &str,
+    message_id: Uuid,
+) -> Result<bool, StoreError> {
+    pool.transaction(None, async |tx| {
+        tx.execute(
+            "SELECT 1 FROM comms_channels WHERE id = $1 FOR NO KEY UPDATE",
+            &[&channel_id],
+        )
+        .await?;
+        // The conversation of a row is `telegram_actions::conversation_key`.
+        let marked = tx
+            .execute(
+                "UPDATE comms_messages AS msg
+                 SET metadata_json = msg.metadata_json || '{\"offline_notice\":true}'::jsonb
+                 WHERE msg.id = $1 AND msg.channel_id = $2 AND msg.direction = 'inbound'
+                   AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb
+                   AND NOT msg.metadata_json ? 'offline_notice'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM comms_messages AS other
+                     WHERE other.channel_id = $2 AND other.direction = 'inbound'
+                       AND other.metadata_json @> '{\"operator_pending\":true}'::jsonb
+                       AND other.metadata_json ? 'offline_notice'
+                       AND COALESCE(
+                         NULLIF(other.metadata_json->>'conversation_id', ''),
+                         'dm:' || (other.metadata_json->>'chat_id')
+                       ) = $3
+                   )",
+                &[&message_id, &channel_id, &conversation_id],
+            )
+            .await?;
+        Ok(marked == 1)
+    })
+    .await
+}
+
 /// Python's `get_message_by_platform_id` statement with its optional filters written as
 /// `$n IS NULL OR ...`. The channel is matched through its unique name, as Python's join
 /// does; `LIMIT 1` is Python's `fetchone`.

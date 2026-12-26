@@ -17,6 +17,7 @@ from gobby.agents.spawn_executor_providers import (
     ProviderSpawnPlan,
     _agent_prompt_prefix,
     _prepare_provider_sandbox,
+    prepare_agy_spawn,
     prepare_claude_spawn,
     prepare_codex_spawn,
     prepare_grok_spawn,
@@ -34,6 +35,67 @@ from gobby.utils.project_context import get_project_sandbox_config
 from tests.agents.prepared_spawn import prepared_spawn
 from tests.fixtures.agent_definitions import make_agent_definition
 from tests.fixtures.workspace_seat import WorkspaceSeat
+
+
+@pytest.mark.parametrize(
+    ("execution_mode", "prompt_flag"),
+    [
+        ("interactive", "--prompt-interactive"),
+        ("one_shot", "--print"),
+        ("unknown", "--print"),
+        (None, "--print"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_agy_spawn_uses_requested_terminal_lifetime(
+    monkeypatch: pytest.MonkeyPatch, execution_mode: str | None, prompt_flag: str
+) -> None:
+    from gobby.agents.provider_capabilities import agent_run_is_headless
+
+    request, _, _ = _sandbox_request()
+    request = replace(
+        request,
+        provider="agy",
+        prompt="--literal prompt",
+        model="gemini-2.5-flash",
+        effective_reasoning_effort="high",
+        session_manager=MagicMock(),
+        resume_metadata_json={"execution_mode": execution_mode} if execution_mode else {},
+    )
+    monkeypatch.setattr(
+        "gobby.agents.spawn_executor_providers._prepare_managed_code_index",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "gobby.agents.spawn_executor_providers._prepare_provider_sandbox",
+        AsyncMock(return_value=SandboxLaunch(backend="srt", enforced=True)),
+    )
+    record_launch = MagicMock()
+    monkeypatch.setattr(
+        "gobby.agents.spawn_executor_providers._record_resume_launch_details", record_launch
+    )
+    monkeypatch.setattr("gobby.agents.spawn_executor_providers.pre_approve_directory", MagicMock())
+
+    plan = await prepare_agy_spawn(request)
+
+    assert isinstance(plan, ProviderSpawnPlan)
+    assert plan.command == [
+        "agy",
+        "--dangerously-skip-permissions",
+        "--add-dir",
+        "/workspace",
+        "--model",
+        "gemini-2.5-flash",
+        "--effort",
+        "high",
+        prompt_flag,
+        "--literal prompt",
+        "--sandbox=false",
+    ]
+    cli_mode = record_launch.call_args.kwargs.get("provider_cli_mode")
+    assert agent_run_is_headless(
+        SimpleNamespace(provider="agy", resume_metadata_json={"provider_cli_mode": cli_mode})
+    ) == (execution_mode != "interactive")
 
 
 def test_spawn_preamble_renders_launch_assignment(monkeypatch: pytest.MonkeyPatch) -> None:

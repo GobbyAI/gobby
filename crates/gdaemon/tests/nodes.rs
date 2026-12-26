@@ -1393,6 +1393,48 @@ async fn silent_or_malformed_channel_is_closed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn malformed_node_reply_warning_omits_the_rejected_value() -> Result<()> {
+    const MARKER: &str = "synthetic-node-secret-marker";
+    channel_database(async |db| {
+        let file = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file.reopen()?))
+            .finish();
+        let _logs = tracing::subscriber::set_default(subscriber);
+        let hub = channel_hub(db, channel_timing()).await?;
+        let mut peer = open_channel(hub.addr).await?;
+        hello(&mut peer, "reply fixture").await?;
+        ack(&mut peer, db.machine).await?;
+
+        let malformed = serde_json::json!({
+            "type": "reply",
+            "v": 5,
+            "request_id": "fixture-request",
+            "ok": false,
+            "error": {"code": "fixture", "message": "fixture", "stage": MARKER},
+        });
+        peer.send(PeerMessage::Text(malformed.to_string().into()))
+            .await?;
+        peer.send(PeerMessage::Ping(Bytes::from_static(b"after-reply")))
+            .await?;
+        let pong = tokio::time::timeout(TIMEOUT, peer.next())
+            .await?
+            .context("node channel closed before pong")??;
+        assert!(matches!(pong, PeerMessage::Pong(payload) if payload == b"after-reply"[..]));
+
+        let log = std::fs::read_to_string(file.path())?;
+        assert!(log.contains("dropping malformed node reply"));
+        assert!(
+            !log.contains(MARKER),
+            "node warning included the rejected value"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn node_channel_reconnects_with_backoff() -> Result<()> {
     let mut timing = channel_timing();
     timing.backoff_start = Duration::from_millis(100);

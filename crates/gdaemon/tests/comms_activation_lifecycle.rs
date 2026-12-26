@@ -16,7 +16,7 @@ use gobby_comms::adapter::{
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, HubInboundSink, InboundCall, InboundComms, InboundIdentity,
-    OperatorQuestionClaim, OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionClaim, OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::{InboundSink, PollingManager, SinkError};
@@ -375,8 +375,12 @@ impl InboundComms for ChannelLookup {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
+    ) -> InboundCall<'a, OperatorTarget> {
         panic!("stale poll reconciled an operator target")
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
 
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {

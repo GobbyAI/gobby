@@ -148,7 +148,7 @@ pub(super) fn owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 /// Opens an existing file for reading without following a final symlink or blocking on a FIFO.
-pub(crate) fn open_regular_read(path: &Path) -> io::Result<File> {
+pub fn open_regular_read(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

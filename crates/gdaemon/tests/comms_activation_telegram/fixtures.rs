@@ -19,7 +19,7 @@ use gobby_comms::adapter::{
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::polling::InboundSink;
@@ -396,8 +396,12 @@ impl InboundComms for Actions {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
+    ) -> InboundCall<'a, OperatorTarget> {
+        Box::pin(async { Ok(OperatorTarget::Nobody) })
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
         unreachable!("the composed store owns operator message lookup")
@@ -713,23 +717,29 @@ impl TelegramChatPolicy for ChatProbe {
 }
 
 impl TurnHost for ChatProbe {
-    fn resolve(&self, conversation: &str, _: Option<&str>) -> Option<TurnIdentity> {
-        self.targets.get(conversation).cloned()
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move { Ok(self.targets.get(conversation).cloned()) })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        self.turns.lock().unwrap().push(request.target.clone());
-        Ok(TurnSession {
-            config: LiveConfig {
-                provider: Some("codex".into()),
-                ..LiveConfig::default()
-            },
-            message_id: "fixture-chat-message".into(),
-            session_ref: "#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            self.turns.lock().unwrap().push(request.target.clone());
+            Ok(TurnSession {
+                config: LiveConfig {
+                    provider: Some("codex".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: "fixture-chat-message".into(),
+                session_ref: "#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -747,9 +757,11 @@ impl TurnHost for ChatProbe {
         })
     }
 
-    fn end(&self, target: &TurnIdentity, _: TurnEnd) -> Result<(), String> {
-        self.resets.lock().unwrap().push(target.clone());
-        Ok(())
+    fn end<'a>(&'a self, target: &'a TurnIdentity, _: TurnEnd) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.resets.lock().unwrap().push(target.clone());
+            Ok(())
+        })
     }
 
     fn live_model(&self, target: &TurnIdentity) -> Option<String> {

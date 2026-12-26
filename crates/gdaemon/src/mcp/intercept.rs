@@ -437,6 +437,10 @@ impl Call<'_> {
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
+                        caller_machine: context
+                            .effect_authority
+                            .as_ref()
+                            .and_then(EffectAuthority::verified_machine),
                         principal: handler_principal(&context),
                         caller: handler_caller(&context),
                         machine_id: tools.machine().map(str::to_owned),

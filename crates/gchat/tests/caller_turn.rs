@@ -102,25 +102,31 @@ impl Drop for BlockedStream<'_> {
 }
 
 impl TurnHost for FakeHost {
-    fn resolve(&self, conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        Some(target(conversation))
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move { Ok(Some(target(conversation))) })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        self.push(Event::Prepared(request.request_id.clone()));
-        Ok(TurnSession {
-            config: LiveConfig {
-                mode: ChatMode::Plan,
-                provider: Some(request.provider.clone().unwrap_or_else(|| "claude".into())),
-                agent_name: Some("default".into()),
-                ..LiveConfig::default()
-            },
-            message_id: "fixture-message".into(),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            self.push(Event::Prepared(request.request_id.clone()));
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode: ChatMode::Plan,
+                    provider: Some(request.provider.clone().unwrap_or_else(|| "claude".into())),
+                    agent_name: Some("default".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: "fixture-message".into(),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -150,9 +156,15 @@ impl TurnHost for FakeHost {
         })
     }
 
-    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String> {
-        self.push(Event::Ended(target.clone(), reason));
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.push(Event::Ended(target.clone(), reason));
+            Ok(())
+        })
     }
 
     fn live_model(&self, _target: &TurnIdentity) -> Option<String> {

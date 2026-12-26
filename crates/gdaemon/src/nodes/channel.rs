@@ -337,9 +337,9 @@ async fn hub_channel(mut socket: WebSocket, nodes: Arc<HubNodes>, machine: Uuid,
                     Message::Close(_) => break,
                     Message::Text(text) => match serde_json::from_str(&text) {
                         Ok(reply) => commands.resolve(reply),
-                        Err(error) => tracing::warn!(
+                        Err(_) => tracing::warn!(
                             target: "gobby.nodes.channel",
-                            "dropping malformed node reply: {error}"
+                            "dropping malformed node reply"
                         ),
                     },
                     Message::Ping(_) if last_write.elapsed() >= timing.heartbeat_write && write.is_finished() => {

@@ -237,19 +237,25 @@ struct ControlledTurn {
 }
 
 impl TurnHost for ControlledTurn {
-    fn resolve(&self, _conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        None
+    fn resolve<'a>(
+        &'a self,
+        _conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move { Ok(None) })
     }
 
-    fn prepare(&self, _request: &TurnRequest) -> Result<TurnSession, String> {
-        Ok(TurnSession {
-            config: LiveConfig::default(),
-            message_id: "fixture-message".into(),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            Ok(TurnSession {
+                config: LiveConfig::default(),
+                message_id: "fixture-message".into(),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -269,8 +275,12 @@ impl TurnHost for ControlledTurn {
         })
     }
 
-    fn end(&self, _target: &TurnIdentity, _reason: TurnEnd) -> Result<(), String> {
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move { Ok(()) })
     }
 }
 

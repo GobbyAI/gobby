@@ -8,6 +8,7 @@ mod cleanup;
 pub mod cli_attachments;
 pub mod codex_items;
 pub mod family;
+pub mod hosts;
 pub mod lifecycle;
 mod query;
 pub mod resume_read;

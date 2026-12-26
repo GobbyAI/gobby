@@ -231,3 +231,13 @@ async fn an_operator_question_is_claimed_only_under_the_lease() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn an_offline_notice_is_claimed_only_under_the_lease() -> Result<()> {
+    writes_only_under_the_lease(async |pool, planted| {
+        store::claim_offline_notice(pool, planted.channel, "dm:42", planted.pending)
+            .await
+            .map(drop)
+    })
+    .await
+}

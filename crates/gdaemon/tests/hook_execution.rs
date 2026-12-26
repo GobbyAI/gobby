@@ -2694,11 +2694,17 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
         ),
     ] {
         let receipts = Receipts::new(no_receipt);
+        let pass = Recorder::new(reply);
+        let has_queue_carrier = source == "droid";
         let execution = binding(
             &hub,
             Parts {
                 codex: Some(codex_port(&Built::default())),
-                ..with_receipts(&Recorder::new(reply), &receipts)
+                ..if has_queue_carrier {
+                    with_receipts(&pass, &receipts)
+                } else {
+                    Parts::with(&pass)
+                }
             },
         );
         let door = scripted_door(&home.path, Arc::new(execution), json!({}));
@@ -2719,18 +2725,11 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             "droid prompt" => droid_prompt_effects.clone(),
             _ => json!(StagedEffects::default()),
         };
-        // A call without a header still reaches its source's row by the body's external id
-        // (session_lookup.py:602), and its denial is asked for that session.
-        let resolved = session.or(match source {
-            "claude" => claude,
-            "codex" => codex,
-            _ => droid,
-        });
-        let asks = resolved
-            .filter(|_| want != proceeds)
-            .map(|session| {
+        // Droid can still bind by the body's external id when the header is absent.
+        let asks = has_queue_carrier
+            .then(|| {
                 asked(
-                    session,
+                    DROID_SESSION,
                     &envelope_id,
                     effects,
                     event_name != "UserPromptSubmit",
@@ -2870,7 +2869,7 @@ fn prepared_receipt() -> Value {
     })
 }
 
-/// A bound Grok or Droid delivery from the hub, under the `ENVELOPE` admission.
+/// A bound delivery from the hub, under the `ENVELOPE` admission.
 fn bound(source: &'static str, hook_type: &'static str, session: &str, cwd: &str) -> Delivery {
     let mut input = hub_tool_call(cwd);
     input["hook_event_name"] = json!(hook_type);
@@ -2879,6 +2878,296 @@ fn bound(source: &'static str, hook_type: &'static str, session: &str, cwd: &str
         .source(source)
         .header(session)
         .envelope(ENVELOPE)
+}
+
+#[test]
+fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Result<()> {
+    const CODEX_SESSION: &str = "22222222-3333-4444-8555-666666666666";
+    const AGY_SESSION: &str = "55555555-6666-4777-8888-999999999999";
+    const OTHER_CLAUDE: &str = "55555555-6666-4777-8888-999999999998";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(CODEX_SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    hub.session(AGY_SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    hub.session(OTHER_CLAUDE, "other-claude", HUB, "claude", PROJECT)?;
+    hub.variables(
+        OTHER_CLAUDE,
+        &json!({"_carried_context": [["fixture", "other session queue"]]}),
+    )?;
+    let mut failures = Vec::new();
+    for (source, hook, session, channel) in [
+        ("claude", "pre-tool-use", SESSION, "additionalContext"),
+        ("codex", "PreToolUse", CODEX_SESSION, "systemMessage"),
+        (
+            "codex",
+            "UserPromptSubmit",
+            CODEX_SESSION,
+            "additionalContext",
+        ),
+        ("agy", "PostInvocation", AGY_SESSION, "injectSteps"),
+    ] {
+        let variable = carried_context_variable(channel).context("a carried queue")?;
+        let other_channel = match (source, channel) {
+            ("codex", "systemMessage") => Some("_carried_context"),
+            ("codex", "additionalContext") => Some("_carried_context_systemMessage"),
+            _ => None,
+        };
+        let vars = other_channel.map_or_else(
+            || json!({}),
+            |key| json!({ key: [["fixture", "other channel queue"]] }),
+        );
+        hub.variables(session, &vars)?;
+        let pass = Recorder::new(|| carrying(staging(), two_pages()));
+        let receipts = Receipts::new(prepared);
+        let execution = binding(
+            &hub,
+            Parts {
+                codex: Some(codex_port(&Built::default())),
+                ..with_receipts(&pass, &receipts)
+            },
+        );
+        let delivery = if source == "agy" {
+            Delivery::claude(
+                hook,
+                EpochScope::Local,
+                json!({
+                    "conversationId": EXTERNAL,
+                    "workspacePaths": [hub.project_dir],
+                    "machine_id": HUB,
+                }),
+            )
+            .source(source)
+            .header(session)
+            .envelope(ENVELOPE)
+        } else {
+            bound(source, hook, session, &hub.project_dir)
+        };
+        let outcome = run(&execution, &delivery)?;
+        let asks = receipts.seen();
+        let staged = asks
+            .first()
+            .and_then(|ask| ask.staged_effects["session_variables"].get(variable.as_ref()));
+        let rendered = outcome.ok().map(|outcome| json!(outcome.response));
+        let delivered = rendered.as_ref().and_then(|response| match channel {
+            "additionalContext" => response["hookSpecificOutput"][channel].as_str(),
+            "injectSteps" => response[channel][0]["ephemeralMessage"].as_str(),
+            _ => response[channel].as_str(),
+        });
+        let queued = staged.and_then(Value::as_array);
+        let line_count = |text: &str| {
+            text.lines()
+                .filter(|line| *line == "synthetic context line")
+                .count()
+        };
+        let delivered_lines = delivered.map_or(0, line_count);
+        let queued_lines = queued
+            .into_iter()
+            .flatten()
+            .map(|row| row.get(1).and_then(Value::as_str).map_or(0, line_count))
+            .sum::<usize>();
+        let receipted = rendered.as_ref().is_some_and(|response| {
+            response.get("_gobby_delivery_receipt") == Some(&prepared_receipt())
+        });
+        // Codex prepends its first-prompt identity block. That block can fill the first
+        // delivery, leaving the fresh context behind the continuation notice.
+        let first_page = delivered_lines > 0
+            || (source == "codex"
+                && hook == "UserPromptSubmit"
+                && delivered.is_some_and(|text| text.contains(session)));
+        if !receipted
+            || !first_page
+            || queued_lines == 0
+            || delivered_lines + queued_lines != two_pages().lines().count()
+            || delivered.is_some_and(|text| {
+                text.contains("other session queue") || text.contains("other channel queue")
+            })
+            || other_channel.is_some_and(|key| {
+                asks.first()
+                    .is_some_and(|ask| ask.staged_effects["session_variables"].get(key).is_some())
+            })
+            || asks.len() != 1
+            || asks.first().is_none_or(|ask| ask.session_id != session)
+        {
+            failures.push((
+                source,
+                hook,
+                receipted,
+                delivered_lines,
+                queued_lines,
+                asks.len(),
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "context and receipt remainder (source, hook, receipted, delivered, queued, preparations): {failures:?}"
+    );
+    Ok(())
+}
+
+/// Python's context paging corpus drains older text before fresh text, in order, with each
+/// rendered page below the limit. The native hub makes the queue visible at acknowledgment.
+#[test]
+fn acknowledging_a_context_page_drains_the_queue_once() -> Result<()> {
+    use gobby_core::write_fence::WriteFence;
+    use gobby_daemon::hook_receipt_ack::{HubReceiptAck, ReceiptAck, ReceiptAckOutcome};
+
+    const FENCE: &str = "carried-context-fixture";
+    const VARIABLE: &str = "_carried_context";
+    const QUEUED: &str = "ordered line queued";
+    fn fresh() -> String {
+        (0..240)
+            .map(|index| format!("ordered line {index:03} {}", "x".repeat(72)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.variables(SESSION, &json!({ VARIABLE: [["older", QUEUED]] }))?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, 2, 'synthetic')",
+        &[&FENCE],
+    )?;
+    let fenced_pool = |epoch| -> Result<Arc<Pool>> {
+        Ok(Arc::new(
+            Pool::build(
+                hub.database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-carried-context-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?
+            .with_fence(WriteFence::new(FENCE, epoch)),
+        ))
+    };
+    let ack = HubReceiptAck::new(fenced_pool(2)?);
+    let superseded = HubReceiptAck::new(fenced_pool(1)?);
+    let revoked = fenced_pool(2)?;
+    revoked.revoke_fence();
+    let revoked = HubReceiptAck::new(revoked);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let hub_id = uuid(HUB)?;
+    let mut queue = || -> Result<Value> {
+        let row = admin.query_one(
+            "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        let vars: Value = row.try_get(0)?;
+        Ok(vars[VARIABLE].clone())
+    };
+
+    let mut lines = Vec::new();
+    let mut first_receipt = None;
+    for page in 0..8 {
+        let reply: Reply = if page == 0 {
+            || carrying(allow(), fresh())
+        } else {
+            allow
+        };
+        let pass = Recorder::new(reply);
+        let execution = binding(
+            &hub,
+            Parts {
+                receipts: Some(receipt_store(Arc::clone(&hub.pool)).0),
+                ..Parts::with(&pass)
+            },
+        );
+        let envelope = format!("n-1767225600000-context-page-{page}");
+        let delivery =
+            bound("claude", "pre-tool-use", SESSION, &hub.project_dir).envelope(&envelope);
+        let before = queue()?;
+        let response = run(&execution, &delivery)?
+            .map_err(|error| anyhow::anyhow!("page {page} did not render: {error:?}"))?
+            .response;
+        let text = response["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .context("a rendered context page")?;
+        ensure!(text.len() <= ADDITIONAL_CONTEXT_LIMIT, "page {page} fits");
+        lines.extend(
+            text.lines()
+                .filter(|line| line.starts_with("ordered line "))
+                .map(str::to_owned),
+        );
+        assert_eq!(queue()?, before, "preparation leaves the queue untouched");
+
+        let receipt = &response["_gobby_delivery_receipt"];
+        let id = uuid(
+            receipt["receipt_id"]
+                .as_str()
+                .context("a prepared receipt")?,
+        )?;
+        let generation = i32::try_from(
+            receipt["delivery_generation"]
+                .as_i64()
+                .context("receipt generation")?,
+        )?;
+        if page == 0 {
+            let refusal = runtime.block_on(ack.acknowledge(hub_id, id, generation + 1, &envelope));
+            ensure!(
+                matches!(refusal, ReceiptAckOutcome::Unknown),
+                "an unissued receipt generation cannot commit: {refusal:?}"
+            );
+            assert_eq!(queue()?, before, "refused acknowledgment loses nothing");
+            for (label, stale) in [("superseded", &superseded), ("revoked", &revoked)] {
+                let refusal =
+                    runtime.block_on(stale.acknowledge(hub_id, id, generation, &envelope));
+                ensure!(
+                    matches!(refusal, ReceiptAckOutcome::Failed),
+                    "{label} authority cannot commit: {refusal:?}"
+                );
+                assert_eq!(queue()?, before, "{label} authority writes nothing");
+            }
+        }
+        let outcome = runtime.block_on(ack.acknowledge(hub_id, id, generation, &envelope));
+        ensure!(
+            matches!(outcome, ReceiptAckOutcome::Committed { .. }),
+            "page {page} commits: {outcome:?}"
+        );
+        if page == 0 {
+            first_receipt = Some((id, generation, envelope));
+            let remainder = queue()?;
+            ensure!(remainder.is_array(), "page one leaves a remainder");
+            let receipts = Receipts::new(prepared);
+            let pass = Recorder::new(allow);
+            let replay = binding(&hub, with_receipts(&pass, &receipts));
+            let mut admitted = delivery.admitted();
+            admitted.replayed = true;
+            let _ = runtime.block_on(replay.execute(admitted));
+            ensure!(
+                receipts.seen().iter().all(|ask| {
+                    ask.staged_effects["session_variables"]
+                        .get(VARIABLE)
+                        .is_none()
+                }),
+                "replay does not stage a change to the queue"
+            );
+            assert_eq!(queue()?, remainder, "replay leaves the remainder intact");
+        }
+        if queue()?.is_null() {
+            break;
+        }
+    }
+
+    assert_eq!(lines.join("\n"), format!("{QUEUED}\n{}", fresh()));
+    assert_eq!(queue()?, Value::Null, "the queue drains");
+    let (id, generation, envelope) = first_receipt.context("the first receipt")?;
+    let outcome = runtime.block_on(ack.acknowledge(hub_id, id, generation, &envelope));
+    ensure!(
+        matches!(outcome, ReceiptAckOutcome::Committed { .. }),
+        "first receipt acknowledgment is idempotent"
+    );
+    assert_eq!(
+        queue()?,
+        Value::Null,
+        "duplicate acknowledgment cannot restore the first remainder"
+    );
+    Ok(())
 }
 
 /// degradation.py:168-221: a bound Grok or Droid delivery whose remainder a receipt can carry
@@ -3789,9 +4078,9 @@ fn droid_tool_deny() -> Value {
     })
 }
 
-/// One warning names the delivery's keys, sorted, and none of its values (droid.py:131-138).
+/// One warning reports the count of delivery keys without logging any keys or values.
 #[test]
-fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Result<()> {
+fn a_droid_session_start_without_a_session_id_warns_with_key_count_only() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let binding = binding(&hub, Parts::with(&Recorder::new(allow)));
     let mut unnamed = Delivery::claude(
@@ -3828,10 +4117,17 @@ fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Res
     };
     assert!(line.contains("WARN"), "{line}");
     assert!(
-        line.contains(r#"input_data_keys=["cwd", "machine_id", "source"]"#),
+        line.ends_with("Droid SessionStart missing session id input_key_count=3"),
         "{line}"
     );
-    for value in ["synthetic-value", HUB, hub.project_dir.as_str()] {
+    for value in [
+        "cwd",
+        "machine_id",
+        "source",
+        "synthetic-value",
+        HUB,
+        hub.project_dir.as_str(),
+    ] {
         assert!(!line.contains(value), "{line}");
     }
     Ok(())
@@ -4296,12 +4592,13 @@ mod agy {
         let hub = agy_hub()?;
         let allowed: Reply = || carrying(staging(), two_pages());
         let denied: Reply = || carrying(staging_deny(), two_pages());
+        let unbroken: Reply = || carrying(staging_deny(), "x".repeat(10_000));
         let mut wrong = Vec::new();
         for (name, hook_type, reply, want) in [
             (
                 "denied turn end",
                 "PostInvocation",
-                denied,
+                unbroken,
                 Ok((receipted(forced()), false)),
             ),
             ("allowed turn end", "PostInvocation", allowed, uncarried()),
@@ -4309,8 +4606,13 @@ mod agy {
         ] {
             let receipts = Receipts::new(|| counted(1));
             let delivery = agy(&hub, hook_type, json!({"executionNum": 7}));
-            let (answer, _, _) =
-                run_passes(&hub, &delivery, (allow, reply), Some(receipts.clone()))?;
+            let (answer, _, _) = run_passes(
+                &hub,
+                &delivery,
+                (allow, reply),
+                want.is_ok()
+                    .then(|| -> Arc<dyn ReceiptPreparation> { receipts.clone() }),
+            )?;
             let asks = want
                 .is_ok()
                 .then(|| Prepared {
