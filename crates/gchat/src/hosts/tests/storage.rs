@@ -354,3 +354,38 @@ async fn assert_empty_history(pool: &Pool) -> Result<()> {
     assert!(history.messages.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn runtime_saves_partial_once_before_the_successor_after_failed_interrupt() -> Result<()> {
+    let Some((_database, pool)) = fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new();
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    rig.send("chat_message", lifecycle::ORPHAN_CANCEL).await;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    rig.receive_frames(&mut Vec::new(), |frame| frame["content"] == "ready to stop")
+        .await?;
+
+    fail_interrupt_and_stop(&rig).await;
+    rig.start().await;
+
+    let history = store::history(&pool, SESSION, 0, 10).await?;
+    let messages: Vec<_> = history
+        .messages
+        .iter()
+        .map(|message| (message.role.as_str(), message.content.as_str()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            ("user", "hello"),
+            ("assistant", "ready to stop"),
+            ("user", "hello")
+        ],
+        "the stopped turn must finish its partial save before the successor writes"
+    );
+    assert_eq!(history.max_seq, 3);
+    Ok(())
+}

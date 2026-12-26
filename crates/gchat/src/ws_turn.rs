@@ -178,6 +178,15 @@ impl ChatRuntime {
         self
     }
 
+    /// Supply the session database and status sink for native turn storage.
+    pub fn with_turn_storage(
+        self,
+        _pool: Arc<gobby_core::postgres_pool::Pool>,
+        _status_sink: Option<gobby_sessions::mutate::StatusSink>,
+    ) -> Self {
+        self
+    }
+
     pub(crate) async fn handle_turn(
         &self,
         connection: &WsConnection,
