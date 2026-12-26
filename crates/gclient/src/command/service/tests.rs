@@ -6,7 +6,9 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ExitStatus, Output};
 
-use gobby_core::pid_file::{probe_daemon_lock, reservation_is_live, ProbeState};
+use gobby_core::pid_file::{
+    claim_pid_file, probe_daemon_lock, reservation_is_live, ProbeState, Role,
+};
 use serde::Deserialize;
 use tempfile::TempDir;
 
@@ -168,9 +170,15 @@ fn unit_values_are_quoted() -> io::Result<()> {
     let daemon = paths.home.join("A&<\"' %n $USER").join("gdaemon");
     let plist = unit_text::render(Backend::Launchd, paths, &daemon, OsStr::new("/usr/bin"))?;
     assert!(plist.contains("A&amp;&lt;&quot;&apos; %n $USER/gdaemon"));
+    assert!(unit_text::render(Backend::Systemd, paths, &daemon, OsStr::new("/usr/bin")).is_err());
+    let daemon = paths.home.join("space %n $USER").join("gdaemon");
     let unit = unit_text::render(Backend::Systemd, paths, &daemon, OsStr::new("/usr/bin"))?;
-    assert!(unit.contains("%%n"));
-    assert!(unit.contains("$$USER"));
+    let command = unit
+        .lines()
+        .find(|line| line.starts_with("ExecStart="))
+        .unwrap_or_default();
+    assert!(command.starts_with("ExecStart=\":/"));
+    assert!(command.ends_with("/space %%n $USER/gdaemon\" serve"));
     let newline = paths.home.join("bad\nExecStart=/elsewhere");
     let rendered = unit_text::render(Backend::Systemd, paths, &newline, OsStr::new("/usr/bin"));
     assert!(rendered.is_err() || !rendered?.lines().any(|line| line == "ExecStart=/elsewhere"));
@@ -202,6 +210,83 @@ fn a_failed_enable_releases_the_reservation() -> io::Result<()> {
         );
         assert_ne!(output.exit, 0);
         assert!(attempted);
+        assert_eq!(probe_daemon_lock(&pid)?, ProbeState::Absent);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_live_daemon_is_left_alone() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let pid = fixture.paths.pid_file();
+    let direct = [
+        vec!["install".to_owned(), "--verbose".to_owned()],
+        vec!["uninstall".to_owned(), "--yes".to_owned()],
+        vec!["disable".to_owned()],
+    ];
+    let live = claim_pid_file(&pid, Role::Daemon)?.expect("fixture daemon should claim the lock");
+    for backend in [Backend::Launchd, Backend::Systemd] {
+        fixture.install_unit(backend)?;
+        for args in &direct {
+            let output = run_with(args, &fixture.context, &fixture.paths, backend, |_, _| {
+                panic!("a live daemon must be left alone")
+            });
+            assert_ne!(output.exit, 0);
+            assert!(output.stderr.contains("gobby stop"));
+        }
+        let output = run_with(
+            &["enable".to_owned()],
+            &fixture.context,
+            &fixture.paths,
+            backend,
+            |_, _| panic!("enable must leave the running daemon alone"),
+        );
+        assert_eq!(output.exit, 0);
+    }
+    drop(live);
+
+    fs::write(
+        fixture.paths.gobby_home.join("gobby.pid.lock"),
+        b"invalid record",
+    )?;
+    for backend in [Backend::Launchd, Backend::Systemd] {
+        for args in &direct {
+            let output = run_with(args, &fixture.context, &fixture.paths, backend, |_, _| {
+                panic!("a malformed record must refuse the service change")
+            });
+            assert_ne!(output.exit, 0);
+            assert!(output.stderr.contains("gobby stop"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_daemon_starts_during_a_service_change() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let pid = fixture.paths.pid_file();
+    for backend in [Backend::Launchd, Backend::Systemd] {
+        fixture.install_unit(backend)?;
+        let mut stopped = false;
+        let output = run_with(
+            &["disable".to_owned()],
+            &fixture.context,
+            &fixture.paths,
+            backend,
+            |_, args| {
+                if args
+                    .iter()
+                    .any(|arg| matches!(arg.to_str(), Some("bootout" | "disable" | "stop")))
+                {
+                    stopped = true;
+                    assert_eq!(probe_daemon_lock(&pid)?, ProbeState::Maintenance);
+                    assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
+                }
+                Ok(manager_output(0))
+            },
+        );
+        assert_eq!(output.exit, 0);
+        assert!(stopped);
         assert_eq!(probe_daemon_lock(&pid)?, ProbeState::Absent);
     }
     Ok(())
