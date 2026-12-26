@@ -1036,6 +1036,190 @@ fn a_claim_and_a_spawn_start_use_the_same_task_first_lock_order() -> Result<()> 
     )
 }
 
+#[test]
+fn same_lease_cancelled_prepare_retires_after_preparation_finishes() -> Result<()> {
+    let prepare = Arc::new(Pause::default());
+    fixture(
+        FakeIo {
+            prepare_pause: Some(Arc::clone(&prepare)),
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["cleanup_isolation_on_failure"] = json!(true);
+            let run = read_id(&call(registry, PARENT, args).await?, "run_id");
+            notified(&prepare.entered).await?;
+            end_prepared_run(pool, run).await?;
+            let answer = call(registry, PARENT, spawn_arguments()).await?;
+            wait_for_status(pool, read_id(&answer, "run_id"), "running").await?;
+            assert_eq!(native_phase(pool, run).await?.as_deref(), Some("prepare"));
+            assert!(io.compensated_run.lock().unwrap().is_none());
+            assert!(io.stopped_terminal.lock().unwrap().is_none());
+            prepare.release.notify_one();
+            notified(&prepare.returned).await?;
+            notified(&io.compensation_finished)
+                .await
+                .context("same lease did not retire the cancelled preparation")?;
+            assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
+            assert!(io.stopped_terminal.lock().unwrap().is_none());
+            assert_eq!(io.hub.load(Ordering::SeqCst), 1);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn same_lease_cancelled_in_doubt_launch_stops_then_retires() -> Result<()> {
+    fixture(
+        FakeIo {
+            lost_hub_replies: 1,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["cleanup_isolation_on_failure"] = json!(true);
+            let run = read_id(&call(registry, PARENT, args).await?, "run_id");
+            wait_for_phase(pool, run, "uncertain").await?;
+            let terminal = end_prepared_run(pool, run).await?;
+            let _ = call(registry, PARENT, spawn_arguments()).await?;
+            notified(&io.compensation_finished)
+                .await
+                .context("same lease did not finish retirement after an in-doubt launch")?;
+            assert_eq!(*io.stopped_terminal.lock().unwrap(), Some(terminal));
+            assert_eq!(*io.compensated_run.lock().unwrap(), Some((run, true)));
+            assert_eq!(io.cleanup_count.load(Ordering::SeqCst), 1);
+            assert_eq!(receipt_count(pool, run).await?, 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn recovered_live_spawn_transfers_the_requested_claim() -> Result<()> {
+    recovered_live_spawn_claim(true)
+}
+
+#[test]
+fn recovered_live_spawn_does_not_transfer_an_unrequested_claim() -> Result<()> {
+    recovered_live_spawn_claim(false)
+}
+
+fn recovered_live_spawn_claim(claim: bool) -> Result<()> {
+    fixture(
+        FakeIo {
+            lost_hub_replies: 1,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let mut args = spawn_arguments();
+            args["task_id"] = json!(TASK);
+            args["claim"] = json!(claim);
+            let answer = call(registry, PARENT, args).await?;
+            let run = read_id(&answer, "run_id");
+            let child = read_id(&answer, "child_session_id");
+            wait_for_phase(pool, run, "uncertain").await?;
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE terminals SET state = 'live', host_epoch = 'fixture-epoch',
+                            locator = jsonb_build_object('host_terminal_id', id),
+                            locator_key = 'native:fixture-epoch:' || id::text
+                     WHERE agent_run_id = $1",
+                    &[&run],
+                )
+                .await?;
+            let _ = call(registry, PARENT, spawn_arguments()).await?;
+            wait_for_status(pool, run, "running")
+                .await
+                .context("live exact terminal was not finalized")?;
+            let expected_owner = if claim { child } else { PARENT.parse()? };
+            assert_eq!(task_owner(pool).await?, expected_owner);
+            assert_eq!(receipt_count(pool, run).await?, 1);
+            assert!(io.stopped_terminal.lock().unwrap().is_none());
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn unresolved_launches_do_not_starve_the_ninth_attempt() -> Result<()> {
+    fixture(
+        FakeIo {
+            lost_hub_replies: 9,
+            scan_health: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO config_store (key, value) VALUES ('max_active_agents', '20')
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[],
+                )
+                .await?;
+            let mut attempts = Vec::new();
+            for _ in 0..9 {
+                let answer = call(registry, PARENT, spawn_arguments()).await?;
+                assert_eq!(answer["success"], true);
+                let run = read_id(&answer, "run_id");
+                wait_for_phase(pool, run, "uncertain").await?;
+                attempts.push(run);
+            }
+            let target = attempts.pop().unwrap();
+            *io.dead_scan_run.lock().unwrap() = Some(target);
+            for _ in 0..3 {
+                let _ = call(registry, PARENT, spawn_arguments()).await?;
+            }
+            wait_for_status(pool, target, "cancelled")
+                .await
+                .context("uncertain older launches starved the ninth attempt")?;
+            for run in attempts {
+                assert_eq!(run_status(pool, run).await?, "pending");
+            }
+            Ok(())
+        },
+    )
+}
+
+async fn end_prepared_run(pool: &Pool, run: Uuid) -> Result<Uuid> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "UPDATE agent_runs SET status = 'cancelled', completed_at = now()
+             WHERE id = $1 AND status = 'pending' RETURNING terminal_id",
+            &[&run],
+        )
+        .await?
+        .get(0))
+}
+
+async fn native_phase(pool: &Pool, run: Uuid) -> Result<Option<String>> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT resume_metadata_json->>'native_spawn_phase' FROM agent_runs WHERE id = $1",
+            &[&run],
+        )
+        .await?
+        .get(0))
+}
+
+async fn wait_for_phase(pool: &Pool, run: Uuid, phase: &str) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if native_phase(pool, run).await?.as_deref() == Some(phase) {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("spawn attempt did not enter the expected phase")?
+}
+
 async fn run_status(pool: &Pool, run: Uuid) -> Result<String> {
     Ok(pool
         .get()

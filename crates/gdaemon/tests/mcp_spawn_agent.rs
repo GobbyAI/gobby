@@ -48,6 +48,7 @@ struct FakeIo {
     hub: AtomicUsize,
     node: AtomicUsize,
     hub_refuses: bool,
+    lost_hub_replies: usize,
     node_offline: bool,
     lose_node_reply: bool,
     dead_after_launch: bool,
@@ -55,8 +56,12 @@ struct FakeIo {
     health_checks: AtomicUsize,
     absent_run: Option<Uuid>,
     uncertain_run: Option<Uuid>,
+    scan_health: bool,
+    dead_scan_run: Mutex<Option<Uuid>>,
     absence_checks: AtomicUsize,
     launch_pause: Option<Arc<Pause>>,
+    prepare_pause: Option<Arc<Pause>>,
+    prepare_count: AtomicUsize,
     health_pause: Option<Arc<Pause>>,
     inserted_user_content_in_argv: AtomicBool,
     launch_budget: Mutex<Option<Duration>>,
@@ -75,6 +80,27 @@ struct FakeIo {
 }
 
 impl SpawnIo for FakeIo {
+    fn prepare_hub<'a>(
+        &'a self,
+        _: &'a gobby_daemon::node_commands::SpawnPayload,
+        cwd: &'a str,
+    ) -> BoxFut<'a, Option<gobby_daemon::agent_spawn::LaunchPlan>> {
+        Box::pin(async move {
+            if self.prepare_count.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some(pause) = &self.prepare_pause
+            {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+                pause.returned.notify_one();
+            }
+            Some(gobby_daemon::agent_spawn::LaunchPlan {
+                argv: Vec::new(),
+                env: Default::default(),
+                cwd: cwd.to_owned(),
+            })
+        })
+    }
+
     fn node_connected(&self, machine: Uuid) -> bool {
         machine.to_string() == NODE && !self.node_offline
     }
@@ -112,7 +138,13 @@ impl SpawnIo for FakeIo {
                     });
                     self.inserted_user_content_in_argv
                         .fetch_or(carries_user_content, Ordering::SeqCst);
-                    self.hub.fetch_add(1, Ordering::SeqCst);
+                    let dispatch = self.hub.fetch_add(1, Ordering::SeqCst);
+                    if dispatch < self.lost_hub_replies {
+                        return LaunchReceipt {
+                            identity,
+                            outcome: LaunchOutcome::InDoubt,
+                        };
+                    }
                     LaunchOutcome::HubReply(Box::new(HubLaunchReply {
                         success: !self.hub_refuses,
                         status: if self.hub_refuses {
@@ -192,6 +224,13 @@ impl SpawnIo for FakeIo {
 
     fn health(&self, run: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
         Box::pin(async move {
+            if self.scan_health {
+                return if *self.dead_scan_run.lock().unwrap() == Some(run) {
+                    TerminalHealth::Dead { snapshot: None }
+                } else {
+                    TerminalHealth::Uncertain
+                };
+            }
             if self.uncertain_run == Some(run) {
                 return TerminalHealth::Uncertain;
             }

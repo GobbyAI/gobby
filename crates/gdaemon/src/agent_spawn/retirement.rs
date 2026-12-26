@@ -1,5 +1,8 @@
 //! Fenced recovery for the interval between credential issuance and settled startup.
 
+#[cfg(test)]
+mod tests;
+
 #[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;

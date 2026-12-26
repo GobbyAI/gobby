@@ -62,6 +62,40 @@ fn srt_verification_refuses_a_held_install_lock_within_a_bound() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn srt_verification_serializes_two_lock_holders_within_the_bound() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = install_root(home.path());
+    let (held_tx, held_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel(1);
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+    let first_root = root.clone();
+    let first = std::thread::spawn(move || {
+        with_install_lock(&first_root, || {
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(HANG_GUARD).unwrap();
+            Ok(())
+        })
+    });
+    held_rx.recv_timeout(HANG_GUARD)?;
+    let second = std::thread::spawn(move || {
+        start_tx.send(()).unwrap();
+        result_tx.send(with_install_lock(&root, || Ok(()))).unwrap();
+    });
+    start_rx.recv_timeout(HANG_GUARD)?;
+    let early = result_rx.recv_timeout(Duration::from_millis(100));
+    release_tx.send(())?;
+    first.join().unwrap()?;
+    second.join().unwrap();
+    assert!(
+        matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+        "verification should wait briefly for the first verifier"
+    );
+    result_rx.recv_timeout(HANG_GUARD)??;
+    Ok(())
+}
+
 fn node_script(dir: &Path, body: &str) -> Result<PathBuf> {
     let path = dir.join("node");
     fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
