@@ -172,6 +172,56 @@ async fn stop_and_supersede_join_the_guard_interrupt_before_a_successor() {
     }
 }
 
+pub(super) const ORPHAN_CANCEL: &str = "orphan-cancel";
+
+pub(super) async fn emit_orphan_before_stop(output: &mut TurnOutput<'_>) -> Result<(), String> {
+    use crate::turn_output::{ToolResultEvent, TurnEvent};
+
+    output
+        .event(TurnEvent::ToolResult(ToolResultEvent {
+            tool_call_id: "cancelled-orphan".into(),
+            success: true,
+            result: Some(json!("orphan result")),
+            error: None,
+            locations: None,
+            content_blocks: None,
+            raw_output: None,
+        }))
+        .await
+        .map_err(|_| "output closed".to_owned())?;
+    output
+        .chunk(TurnChunk {
+            content: "ready to stop".into(),
+            content_blocks: Vec::new(),
+        })
+        .await
+        .map_err(|_| "output closed".to_owned())
+}
+
+#[tokio::test]
+async fn cancelling_discards_buffered_orphan_results_before_a_successor() {
+    let rig = Rig::new();
+    rig.send("chat_message", ORPHAN_CANCEL).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["content"] == "ready to stop")
+        .await
+        .expect("orphan has reached the output boundary");
+    rig.send("stop_chat", ORPHAN_CANCEL).await;
+    rig.send("chat_message", "after-orphan-cancel").await;
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["request_id"] == "after-orphan-cancel" && frame["done"] == true
+    })
+    .await
+    .expect("successor has completed");
+    assert!(rig.fake.calls().iter().any(|call| call == "interrupt"));
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["tool_call_id"] != "cancelled-orphan")
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn failed_or_late_interrupt_stops_the_session_before_restart() {
     for late in [false, true] {
@@ -385,6 +435,9 @@ impl crate::ws_config::ConfigHost for Fake {
             match effect {
                 ConfigEffect::CancelTurn { .. } => self.record("cancel"),
                 ConfigEffect::PersistIdle { .. } => self.record("store"),
+                ConfigEffect::SyncLiveMode { .. } => self.record("sync mode"),
+                ConfigEffect::ReleasePlanAsRequestChanges { .. } => self.record("release plan"),
+                ConfigEffect::PersistModeVariables { .. } => self.record("persist mode"),
                 ConfigEffect::StopConversation { .. } => {
                     self.record("stop conversation");
                     let hosts = self.switch_hosts.lock().unwrap().upgrade();

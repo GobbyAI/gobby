@@ -2,6 +2,9 @@ use serde_json::Value;
 
 use super::{ToolCallEvent, ToolResultEvent};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default)]
 pub(crate) struct AssistantBlocks;
 

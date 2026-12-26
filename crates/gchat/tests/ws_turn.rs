@@ -22,6 +22,9 @@ const DELETED_SESSION: &str = "22222222-0000-4000-8000-000000000002";
 const SESSION_REF: &str = "fixture-project#1";
 const MESSAGE_ID: &str = "fixture-message";
 
+#[path = "ws_turn/output_events.rs"]
+mod output_events;
+
 #[derive(Default)]
 struct Output(Mutex<Vec<Value>>, Notify);
 
@@ -277,6 +280,12 @@ impl TurnHost for FakeHost {
                 std::future::pending::<()>().await;
             }
             let provider = fixture_provider(request);
+            for event in output_events::script(&request.content, provider) {
+                output
+                    .event(event)
+                    .await
+                    .map_err(|_| "output closed".to_owned())?;
+            }
             output
                 .chunk(TurnChunk {
                     content: format!("hello from the fake {provider} agent"),
@@ -284,6 +293,9 @@ impl TurnHost for FakeHost {
                 })
                 .await
                 .map_err(|_| "output closed".to_owned())?;
+            if let Some(completion) = output_events::completion(&request.content, provider) {
+                return Ok(completion);
+            }
             let sdk_session_id = match (request.content.as_str(), provider) {
                 ("no sdk session", _) => "",
                 (_, "codex") => "thread-1",

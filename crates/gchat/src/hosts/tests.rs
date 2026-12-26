@@ -25,6 +25,8 @@ use crate::ws_turn::TurnChunk;
 
 mod interactions;
 mod lifecycle;
+#[path = "tests/provider_mode.rs"]
+mod provider_mode;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
@@ -80,6 +82,10 @@ impl WsSender for Output {
 
 #[derive(Default)]
 struct Fake {
+    normal_mode: AtomicBool,
+    mode_gate_results: Mutex<Vec<provider_mode::ObservedGate>>,
+    provider_mode_ready: Notify,
+    resume_mode_probe: Notify,
     calls: Mutex<Vec<String>>,
     rules: Mutex<Option<Value>>,
     row: Mutex<Option<TurnIdentity>>,
@@ -123,7 +129,9 @@ struct Fake {
 
 impl Fake {
     fn mode(&self) -> ChatMode {
-        if self.plan_mode.load(Ordering::SeqCst) {
+        if self.normal_mode.load(Ordering::SeqCst) {
+            ChatMode::Normal
+        } else if self.plan_mode.load(Ordering::SeqCst) {
             ChatMode::Plan
         } else {
             ChatMode::Bypass
@@ -304,11 +312,28 @@ impl ProviderHost for Provider {
                     .map_err(|_| "plan did not resolve".to_owned())?;
                 output
                     .chunk(TurnChunk {
-                        content: "after decision".into(),
+                        content: String::new(),
+                        content_blocks: vec![json!({"type": "text", "content": "after decision"})],
+                    })
+                    .await
+                    .map_err(|_| "output closed".to_owned())?;
+                output
+                    .chunk(TurnChunk {
+                        content: "continued after decision".into(),
                         content_blocks: Vec::new(),
                     })
                     .await
                     .map_err(|_| "output closed".to_owned())?;
+            }
+            if let Some(probe) = provider_mode::Probe::from_request(&request.request_id) {
+                provider_mode::drive(probe, &self.1, output, &callbacks, &request.request_id)
+                    .await?;
+            }
+            if request.request_id == interactions::APPROVAL_ORDER {
+                interactions::drive_approval_order(output, &callbacks).await?;
+            }
+            if request.request_id == lifecycle::ORPHAN_CANCEL {
+                lifecycle::emit_orphan_before_stop(output).await?;
             }
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
@@ -399,6 +424,10 @@ impl Rig {
             })
             .collect();
         let hosts = Arc::new(ChatHosts::with_providers(fake.clone(), providers));
+        Self::with_hosts(fake, hosts)
+    }
+
+    fn with_hosts(fake: Arc<Fake>, hosts: Arc<ChatHosts>) -> Self {
         let runtime = ChatRuntime::with_config_host(fake.clone())
             .with_turn_host(hosts.clone())
             .with_decision_host(hosts.clone())
@@ -438,6 +467,23 @@ impl Rig {
 
     fn frames(&self) -> Vec<Value> {
         std::mem::take(&mut *self.output.0.lock().unwrap())
+    }
+
+    async fn receive_frames(
+        &self,
+        frames: &mut Vec<Value>,
+        until: impl Fn(&Value) -> bool,
+    ) -> Result<(), tokio::time::error::Elapsed> {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                frames.extend(self.frames());
+                if frames.iter().any(&until) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
     }
 
     async fn decide(&self, target: &TurnIdentity, decision: ChatDecision<'_>) -> DecisionOutcome {
