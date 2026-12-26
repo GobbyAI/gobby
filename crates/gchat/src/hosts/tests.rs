@@ -284,11 +284,15 @@ impl ProviderHost for Provider {
         approved: bool,
         feedback: Option<&str>,
     ) -> Option<String> {
-        if mode == ChatMode::Normal && self.1.provider_mode_context.load(Ordering::SeqCst) {
-            Some("Provider mode instructions".into())
-        } else {
-            super::interactions::managed_mode_context(mode, approved, feedback)
+        let custom = self.1.provider_mode_context.load(Ordering::SeqCst);
+        if custom && mode == ChatMode::Normal {
+            return Some("Provider mode instructions".into());
         }
+        let mut context = super::interactions::managed_mode_context(mode, approved, feedback)?;
+        if custom {
+            context.push_str(provider_mode::PLAN_CONTEXT_MARKER);
+        }
+        Some(context)
     }
 
     fn start<'a>(

@@ -418,6 +418,28 @@ async fn provider_restriction_survives_the_next_turn_and_resets_with_the_live_co
     assert!(!prompts[2].contains("<plan-mode"));
 }
 
+pub(super) const PLAN_CONTEXT_MARKER: &str = "\nProvider Plan instructions";
+
+#[tokio::test]
+async fn next_turn_injects_provider_context_for_effective_plan_mode() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    rig.fake.provider_mode_context.store(true, Ordering::SeqCst);
+    rig.send("chat_message", TIGHTEN).await;
+    finish_probe(&rig).await;
+    rig.send("chat_message", RESTORED).await;
+    finish_probe(&rig).await;
+
+    let prompts = rig.fake.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains(PLAN_CONTEXT_MARKER));
+    assert!(
+        prompts[1].contains(PLAN_CONTEXT_MARKER),
+        "second turn must inject the provider's Plan context: {:?}",
+        prompts[1]
+    );
+}
+
 #[tokio::test]
 async fn restored_session_reads_stored_choice_without_previous_provider_restriction() {
     let rig = Rig::new();
