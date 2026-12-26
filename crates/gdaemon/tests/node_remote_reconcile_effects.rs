@@ -791,14 +791,6 @@ fn stopped(stopped: bool) -> ReplyResult {
     })
 }
 
-async fn record_original_epoch(fixture: &Fixture) -> Result<()> {
-    fixture
-        .setup(&format!(
-            "UPDATE terminals SET host_epoch = 'reconcile-effects-host' WHERE id = '{TERM}'"
-        ))
-        .await
-}
-
 fn failure(code: &str) -> EffectFailure {
     EffectFailure {
         code: code.to_owned(),
@@ -1176,36 +1168,26 @@ async fn refused_absent_settlements_change_nothing() -> Result<()> {
         r#"{"reconciliation_pending": true}"#,
         r#""{\"daemon_stop_resume_phase\": \"prepared\"}""#,
     ] {
-        for terminal_state in ["live", "pending"] {
-            let Some(fixture) = Fixture::new("running", metadata, terminal_state).await? else {
-                return Ok(());
-            };
-            record_original_epoch(&fixture).await?;
-            let before = fixture.rows().await?;
-            let row = absent(NODE, RUN, TERM);
-            let applied = if terminal_state == "live" {
-                apply_absent_started(
-                    &fixture.pool,
-                    sink(),
-                    row,
-                    fixture.attempt_generation().await?,
-                    died_inputs(),
-                )
-                .await?
-            } else {
-                apply_fence_stopped(
-                    &fixture.pool,
-                    sink(),
-                    row,
-                    fixture.attempt_generation().await?,
-                    Ok(&stopped(true)),
-                    died_inputs(),
-                )
-                .await?
-            };
-            assert_eq!(applied, None, "{metadata} {terminal_state}");
-            assert_eq!(fixture.rows().await?, before, "{metadata} {terminal_state}");
-        }
+        let Some(fixture) = Fixture::new("running", metadata, "live").await? else {
+            return Ok(());
+        };
+        let before = fixture.rows().await?;
+        let row = absent(NODE, RUN, TERM);
+        let attempt = fixture.attempt_generation().await?;
+        let started =
+            apply_absent_started(&fixture.pool, sink(), row, attempt, died_inputs()).await?;
+        let fenced = apply_fence_stopped(
+            &fixture.pool,
+            sink(),
+            row,
+            attempt,
+            Ok(&stopped(true)),
+            died_inputs(),
+        )
+        .await?;
+        assert_eq!(started, None, "{metadata}");
+        assert_eq!(fenced, None, "{metadata}");
+        assert_eq!(fixture.rows().await?, before, "{metadata}");
     }
     Ok(())
 }
@@ -1235,13 +1217,12 @@ async fn an_absence_of_a_terminal_the_run_moved_off_leaves_both_untouched() -> R
     Ok(())
 }
 
-/// A proven fence of a pending terminal its run moved off fails only that terminal (#27047).
+/// Proof for an old terminal cannot settle the run after it moves to a replacement (#27047).
 #[tokio::test]
-async fn a_fence_of_a_terminal_the_run_moved_off_fails_only_the_terminal() -> Result<()> {
-    let Some(fixture) = Fixture::new("running", "{}", "pending").await? else {
+async fn exact_stop_proof_of_a_terminal_the_run_moved_off_leaves_the_run_untouched() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
         return Ok(());
     };
-    record_original_epoch(&fixture).await?;
     fixture.move_run_to_other_terminal().await?;
     let before = fixture.rows().await?;
     let applied = apply_fence_stopped(
@@ -1253,14 +1234,8 @@ async fn a_fence_of_a_terminal_the_run_moved_off_fails_only_the_terminal() -> Re
         died_inputs(),
     )
     .await?;
-    assert_eq!(applied, Some(settled(true, None, false)));
-    assert_eq!(
-        fixture.rows().await?,
-        Rows {
-            terminal_state: "exited".to_owned(),
-            ..before
-        }
-    );
+    assert_eq!(applied, None);
+    assert_eq!(fixture.rows().await?, before);
     assert_eq!(
         fixture.other_terminal().await?,
         ("pending".to_owned(), Some(RUN))
@@ -1269,7 +1244,7 @@ async fn a_fence_of_a_terminal_the_run_moved_off_fails_only_the_terminal() -> Re
 }
 
 #[tokio::test]
-async fn a_proven_fence_fails_the_pending_terminal_and_its_run() -> Result<()> {
+async fn exact_stop_proof_cannot_settle_a_pending_terminal_without_identity() -> Result<()> {
     let Some(fixture) = Fixture::new("running", "{}", "pending").await? else {
         return Ok(());
     };
@@ -1287,8 +1262,16 @@ async fn a_proven_fence_fails_the_pending_terminal_and_its_run() -> Result<()> {
     .await?;
     assert_eq!(unwitnessed, None);
     assert_eq!(fixture.rows().await?, before);
+    Ok(())
+}
 
-    record_original_epoch(&fixture).await?;
+#[tokio::test]
+async fn exact_stop_proof_requires_a_matching_original_epoch() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    let attempt = fixture.attempt_generation().await?;
+    let before = fixture.rows().await?;
     let other_epoch = ReplyResult::StopExact(StopExactResult {
         status: StopExactStatus::Stopped,
         observed_host_epoch: Some("another-epoch".to_owned()),
@@ -1310,16 +1293,16 @@ async fn a_proven_fence_fails_the_pending_terminal_and_its_run() -> Result<()> {
         sink(),
         absent(NODE, RUN, TERM),
         attempt,
-        Ok(&proof),
+        Ok(&stopped(true)),
         died_inputs(),
     )
     .await?;
     assert_eq!(
         applied,
-        Some(settled(true, Some(DeadTerminalReason::Died), true))
+        Some(settled(false, Some(DeadTerminalReason::Died), true))
     );
     let rows = fixture.rows().await?;
-    assert_eq!(rows.terminal_state, "exited");
+    assert_eq!(rows.terminal_state, "live");
     assert_eq!(rows.run_status, "error");
     assert_eq!(rows.run_error.as_deref(), Some(DIED));
     assert_eq!(rows.session_status, "expired");
@@ -1553,10 +1536,9 @@ async fn absent_started_without_authority_proof(
 /// Ruling 6032d3d7 (B): a proof taken before a respawn must not fail the new attempt.
 #[tokio::test]
 async fn a_fence_proof_from_before_a_respawn_changes_nothing() -> Result<()> {
-    let Some(fixture) = Fixture::new("running", "{}", "pending").await? else {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
         return Ok(());
     };
-    record_original_epoch(&fixture).await?;
     let snapshot_attempt = fixture.attempt_generation().await?;
     fixture
         .setup(&format!(
@@ -1899,15 +1881,13 @@ async fn an_absent_report_admitted_without_a_current_lease_cannot_write_a_hold()
         };
         let row = absent(NODE, RUN, TERM);
         let before = fixture.rows().await?;
-        let effect = admission
-            .scope(apply_absent_started(
-                &fixture.pool,
-                sink(),
-                row,
-                attempt,
-                died_inputs(),
-            ))
-            .await;
+        let apply = apply_absent_started(&fixture.pool, sink(), row, attempt, died_inputs());
+        let effect = if superseded {
+            // In-flight work retains its admitted epoch, which PostgreSQL now rejects.
+            admission.scope(apply).await
+        } else {
+            apply.await
+        };
         assert!(effect.is_err(), "superseded={superseded}");
         assert_eq!(fixture.rows().await?, before, "superseded={superseded}");
         let client = fixture.pool.get().await?;
