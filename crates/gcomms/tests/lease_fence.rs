@@ -6,10 +6,14 @@ mod captures;
 #[path = "common/hub.rs"]
 mod hub;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
+use gobby_comms::answer_ledger::{AnswerTurns, HubAnswerLedger, TurnOutcome};
 use gobby_comms::inbound::{InboundIdentity, OperatorQuestionClaim, OperatorQuestionFeedback};
 use gobby_comms::model::CommsIdentity;
 use gobby_comms::store::{self, StoreError};
+use gobby_comms::telegram_decisions::AnswerLedger;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::write_fence::WriteFence;
 use hub::Fixture;
@@ -17,6 +21,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 const DEPLOYMENT: &str = "comms-lease-fixture";
+
+/// The machine of the planted session (`common/hub.rs`).
+const MACHINE: Uuid = Uuid::from_u128(0x7c1d2e3f_0000_4000_8000_0000000000c2);
 
 /// The rows each write below has something to change on.
 struct Planted {
@@ -26,6 +33,12 @@ struct Planted {
     identity: Uuid,
     /// A pending inbound operator row.
     pending: Uuid,
+    /// Decision answers owed to the session, by outcome.
+    pending_answer: Uuid,
+    started_answer: Uuid,
+    failed_answer: Uuid,
+    /// An answered decision at generation 0.
+    decision: Uuid,
 }
 
 /// The captured rows, an unlinked identity, a pending operator row and one its mailbox has
@@ -41,7 +54,36 @@ async fn plant(hub: &Fixture) -> Result<Planted> {
         channel: serde_json::from_value(seeded["channel_id"].clone())?,
         identity: Uuid::new_v4(),
         pending: Uuid::new_v4(),
+        pending_answer: Uuid::new_v4(),
+        started_answer: Uuid::new_v4(),
+        failed_answer: Uuid::new_v4(),
+        decision: Uuid::new_v4(),
     };
+    let answer = |outcome: &str| json!({"answer_delivery": "responder", "answer_outcome": outcome, "answer_attempt": 1});
+    for (id, metadata) in [
+        (planted.pending_answer, answer("pending")),
+        (planted.started_answer, answer("started")),
+        (planted.failed_answer, answer("failed")),
+        (planted.decision, json!({"callback_state": "answered"})),
+    ] {
+        hub.client
+            .execute(
+                "INSERT INTO comms_messages \
+                   (id, channel_id, direction, content, platform_message_id, status, \
+                    metadata_json) \
+                 VALUES ($1, $2, 'inbound', 'approve', $3, 'received', $4)",
+                &[&id, &planted.channel, &id.to_string(), &metadata],
+            )
+            .await?;
+        hub.client
+            .execute(
+                "INSERT INTO inter_session_messages \
+                   (id, from_session, to_session, content, sent_at, message_type) \
+                 VALUES ($1, $2, $2, 'approve', now(), 'telegram_message')",
+                &[&id, &planted.session],
+            )
+            .await?;
+    }
     hub.client
         .execute(
             "INSERT INTO comms_identities (id, channel_id, external_user_id, metadata_json) \
@@ -114,7 +156,7 @@ fn is_stale<T>(result: &Result<T, StoreError>) -> bool {
 /// `write` is refused with nothing changed after a successor raised the epoch, and after the
 /// pool's own authority was revoked. Under the current epoch it changes a row.
 async fn writes_only_under_the_lease(
-    write: impl AsyncFn(&Pool, &Planted) -> Result<(), StoreError>,
+    write: impl AsyncFn(&Arc<Pool>, &Planted) -> Result<(), StoreError>,
 ) -> Result<()> {
     let Some(hub) = Fixture::open().await? else {
         return Ok(());
@@ -150,6 +192,89 @@ async fn writes_only_under_the_lease(
         "the current lease writes its row"
     );
     Ok(())
+}
+
+/// [`writes_only_under_the_lease`] over the answer ledger of the planted session's machine.
+async fn ledger_writes_only_under_the_lease(
+    write: impl AsyncFn(&HubAnswerLedger, &Planted) -> Result<(), StoreError>,
+) -> Result<()> {
+    writes_only_under_the_lease(async |pool, planted| {
+        write(&HubAnswerLedger::new(Arc::clone(pool), MACHINE), planted).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_answer_is_claimed_only_under_the_lease() -> Result<()> {
+    ledger_writes_only_under_the_lease(async |ledger, planted| {
+        ledger
+            .claim_answer(planted.pending_answer, 1, "mine")
+            .await
+            .map(drop)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_answer_is_blocked_only_under_the_lease() -> Result<()> {
+    ledger_writes_only_under_the_lease(async |ledger, planted| {
+        ledger
+            .block_answer(planted.pending_answer, 1)
+            .await
+            .map(drop)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_answer_is_settled_only_under_the_lease() -> Result<()> {
+    ledger_writes_only_under_the_lease(async |ledger, planted| {
+        ledger
+            .settle_answer(planted.started_answer, 1, TurnOutcome::Delivered)
+            .await
+            .map(drop)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_answer_is_retried_only_under_the_lease() -> Result<()> {
+    ledger_writes_only_under_the_lease(async |ledger, planted| {
+        ledger
+            .consume_retry(planted.failed_answer, 1, "42")
+            .await
+            .map(drop)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn answers_are_swept_only_under_the_lease() -> Result<()> {
+    ledger_writes_only_under_the_lease(async |ledger, _| {
+        ledger.sweep_in_doubt_answers("mine").await.map(drop)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_shown_status_is_recorded_only_under_the_lease() -> Result<()> {
+    ledger_writes_only_under_the_lease(async |ledger, planted| {
+        ledger
+            .mark_status_shown(planted.failed_answer, "1:failed")
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_answered_generation_advances_only_under_the_lease() -> Result<()> {
+    ledger_writes_only_under_the_lease(async |ledger, planted| {
+        ledger
+            .advance_answered_generation(planted.decision, 0)
+            .await
+            .map(drop)
+    })
+    .await
 }
 
 #[tokio::test]
