@@ -1,8 +1,14 @@
+use gobby_agents::runs::RunReadError;
+use gobby_agents::termination::{
+    RemotePromptFailure, RemotePromptFailureOutcome, settle_remote_prompt_delivery_failure,
+};
+use gobby_core::postgres_pool::TransactionError;
 use gobby_daemon::completion_delivery::{RevokeFailure, RevokeRun};
 use gobby_daemon::node_commands::{
     CommandFrame, OkReply, ReplyFrame, ReplyResult, ReplyTag, StopExactCommand, StopExactResult,
     StopExactStatus, TrueFlag,
 };
+use gobby_daemon::nodes::prompt_delivery_failure::replay_held_prompt_failure;
 
 use super::*;
 
@@ -389,6 +395,191 @@ async fn prompt_failure_starts_no_effects_with_an_indeterminate_commit() -> Resu
         prompt_stop_marker(&fixture.pool, RUN).await?,
         ("running".into(), Value::Null),
     );
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+    Ok(())
+}
+
+struct AcknowledgingCompletion<'a>(&'a Fixture);
+
+impl CompletionDelivery for AcknowledgingCompletion<'_> {
+    fn deliver_completion(
+        &self,
+        handoff: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        Box::pin(async move {
+            let CompletionHandoff::Existing { run_id, .. } = handoff else {
+                panic!("a replay must hand off the existing terminal run");
+            };
+            let acknowledged = self
+                .0
+                .pool
+                .get()
+                .await
+                .expect("read the completion fixture")
+                .execute(
+                    "DELETE FROM completion_subscribers WHERE completion_id = $1",
+                    &[&run_id],
+                )
+                .await
+                .expect("acknowledge the retained completion subscriber");
+            assert_eq!(acknowledged, 1, "completion has exactly one pending waiter");
+            self.0
+                .effects
+                .0
+                .lock()
+                .unwrap()
+                .push(Effect::Completion(run_id));
+            Ok(())
+        })
+    }
+}
+
+async fn commit_failure_without_effects(fixture: &Fixture) -> Result<()> {
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+            &[&RUN, &PARENT],
+        )
+        .await?;
+    let failure = RemotePromptFailure {
+        machine_id: NODE,
+        run_id: RUN,
+        reason: "fixture prompt delivery failed",
+        held_terminals: &[],
+    };
+    let outcome =
+        settle_remote_prompt_delivery_failure(&fixture.pool, Arc::new(|_| {}), &failure).await?;
+    assert!(matches!(
+        outcome,
+        RemotePromptFailureOutcome::Settled { terminal: Some(_) }
+    ));
+    let (status, marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    assert_eq!(status, "error");
+    assert_exact_marker(&marker, true);
+    assert!(fixture.effects.0.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_replay_recovers_a_commit_whose_acknowledgment_was_lost() -> Result<()> {
+    if let Some(effects) = replay_prompt_failure_effects(false).await? {
+        assert_eq!(effects, [Effect::Revoke(RUN), Effect::Completion(RUN)]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_replay_does_not_deliver_an_acknowledged_completion_again() -> Result<()> {
+    if let Some(effects) = replay_prompt_failure_effects(true).await? {
+        assert_eq!(effects, [Effect::Revoke(RUN)]);
+    }
+    Ok(())
+}
+
+async fn replay_prompt_failure_effects(already_delivered: bool) -> Result<Option<Vec<Effect>>> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(None);
+    };
+    commit_failure_without_effects(&fixture).await?;
+    let delivery = AcknowledgingCompletion(&fixture);
+    if already_delivered {
+        delivery
+            .deliver_completion(CompletionHandoff::Existing {
+                run_id: RUN,
+                message: None,
+            })
+            .await
+            .expect("acknowledge the completion before replay");
+        fixture.effects.0.lock().unwrap().clear();
+    }
+
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke(&fixture, RevokeResponse::Incomplete);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+    let replay = replay_held_prompt_failure(&services, RUN);
+    tokio::pin!(replay);
+    tokio::time::timeout(EFFECT_BOUND, async {
+        let frame = tokio::select! {
+            result = &mut replay => panic!("replay returned before exact stop: {result:?}"),
+            command = commands.recv() => expect_exact_frame(command),
+        };
+        assert_eq!(
+            fixture.effects.0.lock().unwrap().as_slice(),
+            [Effect::Revoke(RUN)]
+        );
+        // Other epochs cannot prove group stop. That hold must never starve a waiter.
+        commands.resolve(stop_reply(frame.request_id, "another-host-epoch"));
+        replay.await
+    })
+    .await??;
+    let (status, marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    assert_eq!(status, "error");
+    assert_exact_marker(&marker, true);
+    let pending = fixture
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM completion_subscribers WHERE completion_id = $1",
+            &[&RUN],
+        )
+        .await?
+        .get::<_, i64>(0);
+    assert_eq!(pending, 0);
+    let effects = std::mem::take(&mut *fixture.effects.0.lock().unwrap());
+    Ok(Some(effects))
+}
+
+#[tokio::test]
+async fn prompt_failure_replay_refuses_a_superseded_lease() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    commit_failure_without_effects(&fixture).await?;
+    let before = prompt_stop_marker(&fixture.pool, RUN).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke(&fixture, RevokeResponse::Incomplete);
+    let delivery = AcknowledgingCompletion(&fixture);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+    let replay = tokio::time::timeout(EFFECT_BOUND, async {
+        tokio::select! {
+            biased;
+            command = commands.recv() => panic!("stale replay sent a command: {command:?}"),
+            result = replay_held_prompt_failure(&services, RUN) => result,
+        }
+    })
+    .await?;
+    assert!(matches!(
+        replay,
+        Err(RunReadError::Transaction(TransactionError::Stale(_)))
+    ));
+    assert_eq!(prompt_stop_marker(&fixture.pool, RUN).await?, before);
     assert!(fixture.effects.0.lock().unwrap().is_empty());
     Ok(())
 }

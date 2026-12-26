@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use gobby_agents::capture::{Held, RunTerminal, StopOutcome};
+use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::termination::{
     RemotePromptFailure, RemotePromptFailureOutcome, settle_remote_prompt_delivery_failure,
@@ -34,6 +35,14 @@ pub struct PromptFailureServices<'a> {
     pub completion: &'a dyn CompletionDelivery,
     pub sessions: StatusSink,
     pub held_terminals: &'a [Uuid],
+}
+
+/// Replay the remaining effects of a committed remote prompt-delivery failure.
+pub async fn replay_held_prompt_failure(
+    _services: &PromptFailureServices<'_>,
+    _run_id: Uuid,
+) -> Result<(), RunReadError> {
+    Ok(())
 }
 
 /// The hub front door binds admission before calling this handler.
