@@ -79,7 +79,7 @@ async fn matching_interrupt_response_and_idle_reuse_child_without_late_output() 
     fixture.stop().await;
 }
 
-async fn wait_for_replacement(first_child_end: &str) {
+async fn wait_for_replacement(first_child_end: &str) -> (bool, usize) {
     let fixture = Fixture::new("", ChatMode::Bypass);
     let mut init_reply = initialized();
     init_reply["id"] = json!("gobby-init-1");
@@ -94,14 +94,12 @@ async fn wait_for_replacement(first_child_end: &str) {
         fixture.turn("replacement", PROMPT).await,
         CallerTurnEnd::Finished
     );
-    assert_eq!(completed(&fixture.frames(), "replacement"), 1);
     assert!(fixture.record(1).is_some());
-    assert!(
-        fixture.record(2).is_some(),
-        "a failed interrupt must invalidate the original process"
-    );
+    let launched = fixture.record(2).is_some();
+    let completions = completed(&fixture.frames(), "replacement");
     assert!(fixture.record(3).is_none());
     fixture.stop().await;
+    (launched, completions)
 }
 
 #[tokio::test]
@@ -111,19 +109,26 @@ async fn rejected_interrupt_invalidates_child_even_if_idle_follows() {
         "factoryProtocolVersion":"1.25.0", "id":"gobby-interrupt-3",
         "error":{"code":-32601,"message":"fixture method refused"}
     });
-    wait_for_replacement(&format!("stdout {rejected}\nstdout {}\nhang", idle())).await;
+    let replacement =
+        wait_for_replacement(&format!("stdout {rejected}\nstdout {}\nhang", idle())).await;
+    assert_eq!(replacement, (true, 1));
 }
 
 #[tokio::test]
 async fn silent_interrupt_invalidates_child_even_when_already_idle() {
-    wait_for_replacement(&format!("stdout {}\nhang", idle())).await;
+    assert_eq!(
+        wait_for_replacement(&format!("stdout {}\nhang", idle())).await,
+        (true, 1)
+    );
 }
 
 #[tokio::test]
 async fn unrelated_successful_response_cannot_settle_the_interrupt() {
     let mut unrelated = response(json!({}));
     unrelated["id"] = json!("gobby-other-3");
-    wait_for_replacement(&format!("stdout {unrelated}\nstdout {}\nhang", idle())).await;
+    let replacement =
+        wait_for_replacement(&format!("stdout {unrelated}\nstdout {}\nhang", idle())).await;
+    assert_eq!(replacement, (true, 1));
 }
 
 #[tokio::test]

@@ -89,10 +89,11 @@ async fn question_on_permission_rpc_is_cancelled_without_ending_the_turn() {
         json!({"questions":[{"question":"fixture question"}]}),
         "read",
     );
-    expect_permission(ChatMode::Bypass, vec![question], "cancel").await;
+    let gates = expect_permission(ChatMode::Bypass, vec![question], "cancel").await;
+    assert!(gates.is_empty());
 }
 
-async fn resolve_plan(decision: PlanDecision<'_>, selected_option: &str) {
+async fn resolve_plan(decision: PlanDecision<'_>, selected_option: &str) -> usize {
     const PLAN: &str = "## Fixture plan\n\n1. Read the local fixture.";
     let exit = tool("plan-1", "ExitSpecMode", json!({"plan":PLAN}), "write");
     let script = format!(
@@ -122,28 +123,27 @@ async fn resolve_plan(decision: PlanDecision<'_>, selected_option: &str) {
         DecisionOutcome::PlanResolved { .. }
     ));
     assert_eq!(turn.await, CallerTurnEnd::Finished);
-    assert_eq!(
-        completed(&fixture.frames(), "plan"),
-        1,
-        "child must see {selected_option}"
-    );
+    let completions = completed(&fixture.frames(), "plan");
     fixture.stop().await;
+    completions
 }
 
 #[tokio::test]
 async fn plan_exit_shows_the_plan_before_releasing_approved_permission() {
-    resolve_plan(PlanDecision::Approve { option_id: None }, "proceed_once").await;
+    let completions = resolve_plan(PlanDecision::Approve { option_id: None }, "proceed_once").await;
+    assert_eq!(completions, 1, "child must see proceed_once");
 }
 
 #[tokio::test]
 async fn plan_exit_with_requested_changes_cancels_permission() {
-    resolve_plan(
+    let completions = resolve_plan(
         PlanDecision::RequestChanges {
             feedback: Some("review the second file"),
         },
         "cancel",
     )
     .await;
+    assert_eq!(completions, 1, "child must see cancel");
 }
 
 #[tokio::test]
@@ -374,8 +374,10 @@ async fn create_respects_the_stored_plan_ceiling() {
         json!({"file_path":"fixture.txt", "content":"ok"}),
         "write",
     );
-    expect_permission(ChatMode::Bypass, vec![create.clone()], "proceed_once").await;
-    expect_permission(ChatMode::Plan, vec![create], "cancel").await;
+    let allowed = expect_permission(ChatMode::Bypass, vec![create.clone()], "proceed_once").await;
+    let denied = expect_permission(ChatMode::Plan, vec![create], "cancel").await;
+    assert_eq!(allowed[0]["tool_name"], "Write");
+    assert_eq!(denied[0]["tool_name"], "Write");
 }
 
 #[tokio::test]
@@ -388,11 +390,13 @@ async fn edit_respects_the_stored_plan_ceiling() {
         }),
         "write",
     );
-    expect_permission(ChatMode::Bypass, vec![edit.clone()], "proceed_once").await;
-    expect_permission(ChatMode::Plan, vec![edit], "cancel").await;
+    let allowed = expect_permission(ChatMode::Bypass, vec![edit.clone()], "proceed_once").await;
+    let denied = expect_permission(ChatMode::Plan, vec![edit], "cancel").await;
+    assert_eq!(allowed[0]["tool_name"], "Edit");
+    assert_eq!(denied[0]["tool_name"], "Edit");
 }
 
-async fn in_flight_mode_change(refuse_persist: bool, expected_edit_reply: &str) {
+async fn in_flight_mode_change(refuse_persist: bool, expected_edit_reply: &str) -> usize {
     let mut read_request = request(vec![read("read-1")]);
     read_request["id"] = json!("first-read");
     let mut read_reply = reply("proceed_once");
@@ -441,22 +445,19 @@ async fn in_flight_mode_change(refuse_persist: bool, expected_edit_reply: &str) 
         DecisionOutcome::Quiet,
     );
     assert_eq!(turn.await, CallerTurnEnd::Finished);
-    assert_eq!(
-        completed(&fixture.frames(), "mode-change"),
-        1,
-        "child must see {expected_edit_reply}"
-    );
+    let completions = completed(&fixture.frames(), "mode-change");
     fixture.stop().await;
+    completions
 }
 
 #[tokio::test]
 async fn next_in_bound_edit_observes_the_settled_mode_change() {
-    in_flight_mode_change(false, "proceed_once").await;
+    assert_eq!(in_flight_mode_change(false, "proceed_once").await, 1);
 }
 
 #[tokio::test]
 async fn next_in_bound_edit_refuses_when_the_mode_change_is_unsettled() {
-    in_flight_mode_change(true, "cancel").await;
+    assert_eq!(in_flight_mode_change(true, "cancel").await, 1);
 }
 
 #[tokio::test]
@@ -475,7 +476,11 @@ async fn synthetic_apply_patch_requires_every_target_to_be_in_bound() {
     expect_permission(ChatMode::Bypass, vec![patch("second.txt")], "proceed_once").await;
     expect_permission(ChatMode::Bypass, vec![patch("../outside.txt")], "cancel").await;
     let unreadable = tool("patch-2", "ApplyPatch", json!({"patch": "opaque"}), "write");
-    expect_permission(ChatMode::Bypass, vec![unreadable], "cancel").await;
+    let gates = expect_permission(ChatMode::Bypass, vec![unreadable], "cancel").await;
+    assert!(
+        gates.is_empty(),
+        "unreadable targets must never reach policy"
+    );
 }
 
 #[tokio::test]
@@ -486,6 +491,8 @@ async fn execute_respects_the_stored_plan_ceiling() {
         json!({"command":"printf ok > fixture.txt"}),
         "execute",
     );
-    expect_permission(ChatMode::Bypass, vec![execute.clone()], "proceed_once").await;
-    expect_permission(ChatMode::Plan, vec![execute], "cancel").await;
+    let allowed = expect_permission(ChatMode::Bypass, vec![execute.clone()], "proceed_once").await;
+    let denied = expect_permission(ChatMode::Plan, vec![execute], "cancel").await;
+    assert_eq!(allowed[0]["tool_name"], "Bash");
+    assert_eq!(denied[0]["tool_name"], "Bash");
 }
