@@ -197,6 +197,32 @@ async fn uncorrelated_initialization_never_delivers_a_prompt() {
 }
 
 #[tokio::test]
+async fn prepare_after_failed_initialization_waits_for_confirmed_reap() {
+    let mut rejected = initialized();
+    rejected["result"] = Value::Null;
+    let replacement = success_script().replacen("launch 1", "launch 2", 1);
+    let script = format!("{START}reply-json-rpc {rejected}\nhang\n{replacement}");
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    fixture.fail_child_stops(2);
+
+    assert!(fixture.prepare("failed-init").await.is_err());
+    assert!(fixture.record(1).is_some());
+    let refused = fixture.prepare("blocked-by-reap").await.is_err();
+    assert!(
+        fixture.record(2).is_none(),
+        "Droid must not launch again while initialization cleanup is unconfirmed"
+    );
+    assert!(refused);
+
+    fixture.stop().await;
+    let (_, started) = fixture.prepare("after-reap").await.expect("replacement");
+    assert!(started);
+    assert!(fixture.record(2).is_some());
+    assert!(fixture.record(3).is_none());
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn connected_turn_delivers_text_and_one_terminal_frame() {
     let script = format!(
         "{}stdout {}\nstdout {}\nstdout {}\nhang\n",

@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 
 use super::permissions;
+#[cfg(unix)]
+use super::success_script;
 use super::{
     Fixture, PROMPT, completed, idle, initialized, notification, response, start_and_read_prompt,
     text,
@@ -39,7 +41,7 @@ async fn failed_child_stop_retains_ownership_until_the_retry_reaps_it() {
         CallerTurnEnd::Finished
     );
     assert_eq!(completed(&fixture.frames(), "before-stop"), 1);
-    fixture.fail_next_child_stop().await;
+    fixture.fail_child_stops(1);
 
     assert!(fixture.stop_attempt().await.is_err());
     let retained_after_failure = fixture.owns_child().await;
@@ -51,6 +53,129 @@ async fn failed_child_stop_retains_ownership_until_the_retry_reaps_it() {
     assert!(!fixture.owns_child().await);
     assert!(fixture.record(1).is_some());
     assert!(fixture.record(2).is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_stop_refuses_a_fresh_turn_until_the_original_child_is_reaped() {
+    let script = success_script();
+    let fixture = Fixture::new(
+        &format!("{script}{}", script.replacen("launch 1", "launch 2", 1)),
+        ChatMode::Bypass,
+    );
+    assert_eq!(
+        fixture.turn("before-stop", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(completed(&fixture.frames(), "before-stop"), 1);
+    let first_pid = fixture.child_id().await;
+    assert!(child_exists(first_pid));
+    fixture.fail_child_stops(2);
+
+    assert!(fixture.stop_attempt().await.is_err());
+    assert_eq!(
+        fixture.turn("blocked-by-stop", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(completed(&fixture.frames(), "blocked-by-stop"), 0);
+    assert!(
+        fixture.record(2).is_none(),
+        "Droid must not launch a replacement while stop remains unconfirmed"
+    );
+
+    fixture.stop().await;
+    assert!(!child_exists(first_pid));
+    assert_eq!(
+        fixture.turn("after-stop", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(completed(&fixture.frames(), "after-stop"), 1);
+    assert!(fixture.record(2).is_some());
+    assert!(fixture.record(3).is_none());
+    fixture.stop().await;
+}
+
+#[cfg(unix)]
+fn signal_child(signal: &str, pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("signal fixture child")
+        .success()
+}
+
+#[cfg(unix)]
+fn child_exists(pid: u32) -> bool {
+    signal_child("-0", pid)
+}
+
+#[cfg(unix)]
+fn parent_pid(pid: u32) -> u32 {
+    let parent = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "ppid="])
+        .output()
+        .expect("query fixture parent PID");
+    assert!(parent.status.success());
+    std::str::from_utf8(&parent.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("fixture parent PID")
+}
+
+#[cfg(unix)]
+struct PausedWatchdog(u32);
+
+#[cfg(unix)]
+impl Drop for PausedWatchdog {
+    fn drop(&mut self) {
+        signal_child("-CONT", self.0);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_confirms_the_same_watchdog_stop_before_replacement() {
+    let script = success_script();
+    let fixture = Fixture::new(
+        &format!("{script}{}", script.replacen("launch 1", "launch 2", 1)),
+        ChatMode::Bypass,
+    );
+    assert_eq!(
+        fixture.turn("before-watchdog-stop", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(completed(&fixture.frames(), "before-watchdog-stop"), 1);
+    let first_pid = fixture.child_id().await;
+    let watchdog_pid = parent_pid(first_pid);
+    assert!(watchdog_pid > 1 && watchdog_pid != std::process::id());
+    assert_eq!(parent_pid(watchdog_pid), std::process::id());
+    assert!(signal_child("-STOP", watchdog_pid));
+    let watchdog = PausedWatchdog(watchdog_pid);
+    let no_receipt = std::time::Duration::from_millis(100);
+
+    assert!(
+        tokio::time::timeout(no_receipt, fixture.stop_attempt())
+            .await
+            .is_err(),
+        "stop must stay pending without confirmation"
+    );
+    assert!(child_exists(first_pid));
+    assert!(!matches!(
+        tokio::time::timeout(no_receipt, fixture.prepare("before-confirmed-reap")).await,
+        Ok(Ok(_))
+    ));
+    assert!(fixture.record(2).is_none());
+
+    drop(watchdog);
+    fixture.stop().await;
+    assert!(!child_exists(first_pid));
+    let (_, started) = fixture.prepare("after-confirmed-reap").await.unwrap();
+    assert!(started);
+    assert!(fixture.record(2).is_some());
+    assert!(fixture.record(3).is_none());
+    fixture.stop().await;
 }
 
 async fn interrupt_active_turn(fixture: &Fixture) {

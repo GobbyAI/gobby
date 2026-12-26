@@ -32,22 +32,44 @@ struct Session {
     connection: Option<Connection>,
     resume: Option<String>,
     persona_due: bool,
+    stopping: bool,
 }
 
 impl Host {
     #[cfg(test)]
     fn fixture(
         program: std::path::PathBuf,
+        watchdog: std::path::PathBuf,
         sandbox: Option<gobby_core::acp::SandboxPrepare>,
     ) -> Self {
         Self {
-            connector: Some(Connector { program, sandbox }),
+            connector: Some(Connector {
+                program,
+                watchdog,
+                sandbox,
+                stop_failures: Default::default(),
+            }),
             ..Self::default()
         }
     }
 
     fn session(&self, target: &TurnIdentity) -> Option<Arc<AsyncMutex<Session>>> {
         self.sessions.lock().ok()?.get(target).cloned()
+    }
+
+    fn forget(
+        &self,
+        target: &TurnIdentity,
+        session: &Arc<AsyncMutex<Session>>,
+    ) -> Result<(), String> {
+        let mut sessions = self.sessions.lock().map_err(|_| UNAVAILABLE)?;
+        if sessions
+            .get(target)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            sessions.remove(target);
+        }
+        Ok(())
     }
 }
 
@@ -57,25 +79,31 @@ impl Session {
         connector: &Connector,
         target: &TurnIdentity,
     ) -> Result<(), TurnStreamError> {
-        if self
-            .connection
-            .as_mut()
-            .is_some_and(|connection| !connection.exited())
-        {
+        if self.stopping {
+            return Err(TurnStreamError::Connection);
+        }
+        if self.connection.as_mut().is_some_and(Connection::can_reuse) {
             return Ok(());
         }
         self.close().await?;
-        let connection = connector
-            .connect(&self.launch, target, self.resume.as_deref())
-            .await?;
+        let connection = self
+            .connection
+            .insert(connector.spawn(&self.launch, target).await?);
+        if let Err(error) = connection
+            .initialize(&self.launch, self.resume.as_deref())
+            .await
+        {
+            let _ = self.close().await;
+            return Err(error);
+        }
         self.resume = Some(connection.sdk_session.clone());
-        self.connection = Some(connection);
         Ok(())
     }
 
     async fn close(&mut self) -> Result<(), TurnStreamError> {
-        if let Some(connection) = self.connection.take() {
+        if let Some(connection) = self.connection.as_mut() {
             connection.shutdown().await?;
+            self.connection = None;
         }
         Ok(())
     }
@@ -137,6 +165,9 @@ impl ProviderHost for Host {
             .ok()
             .flatten()
             .ok_or(UNAVAILABLE)?;
+            // A failed initialization can leave a still-owned child after prepare returns.
+            // The shared per-identity gate serializes starts and stops.
+            self.stop(&request.target).await?;
             let mut config = request.live_config.clone().unwrap_or_default();
             config.provider = Some("droid".into());
             config.workspace_generation = launch.workspace_generation;
@@ -156,20 +187,24 @@ impl ProviderHost for Host {
                 plan_auto_switch: false,
                 available_commands: None,
             };
-            let mut session = Session {
+            let session = Arc::new(AsyncMutex::new(Session {
                 resume: launch.provider_resume_id.clone(),
                 launch,
                 connection: None,
                 persona_due: true,
-            };
-            session
-                .attach(connector, &request.target)
-                .await
-                .map_err(|_| UNAVAILABLE)?;
+                stopping: false,
+            }));
             self.sessions
                 .lock()
                 .map_err(|_| UNAVAILABLE)?
-                .insert(request.target.clone(), Arc::new(AsyncMutex::new(session)));
+                .insert(request.target.clone(), session.clone());
+            let mut state = session.lock().await;
+            if state.attach(connector, &request.target).await.is_err() {
+                if state.connection.is_none() {
+                    self.forget(&request.target, &session)?;
+                }
+                return Err(UNAVAILABLE.into());
+            }
             Ok(started)
         })
     }
@@ -235,8 +270,8 @@ impl ProviderHost for Host {
             };
             let mut session = session.lock().await;
             if let Some(connection) = &mut session.connection
-                && connection.active
-                && stream::interrupt(connection).await.is_err()
+                && (connection.retiring
+                    || (connection.active && stream::interrupt(connection).await.is_err()))
             {
                 session.close().await.map_err(|_| UNAVAILABLE)?;
             }
@@ -253,11 +288,12 @@ impl ProviderHost for Host {
             let connector = self.connector.as_ref().ok_or(UNAVAILABLE)?;
             let session = self.session(target).ok_or(UNAVAILABLE)?;
             let mut session = session.lock().await;
-            if session
-                .connection
-                .as_ref()
-                .is_some_and(|connection| connection.model.as_deref() == Some(model))
-            {
+            if session.stopping {
+                return Err(UNAVAILABLE.into());
+            }
+            if session.connection.as_mut().is_some_and(|connection| {
+                connection.can_reuse() && connection.model.as_deref() == Some(model)
+            }) {
                 return Ok(());
             }
             session.close().await.map_err(|_| UNAVAILABLE)?;
@@ -272,20 +308,13 @@ impl ProviderHost for Host {
 
     fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async move {
-            let session = self
-                .sessions
-                .lock()
-                .map_err(|_| UNAVAILABLE)?
-                .remove(target);
-            let Some(session) = session else {
+            let Some(session) = self.session(target) else {
                 return Ok(StopOutcome::AlreadyGone);
             };
-            session
-                .lock()
-                .await
-                .close()
-                .await
-                .map_err(|_| UNAVAILABLE)?;
+            let mut state = session.lock().await;
+            state.stopping = true;
+            state.close().await.map_err(|_| UNAVAILABLE)?;
+            self.forget(target, &session)?;
             Ok(StopOutcome::Stopped)
         })
     }

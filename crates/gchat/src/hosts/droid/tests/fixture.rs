@@ -70,7 +70,7 @@ impl Fixture {
             reject_launch: AtomicBool::new(false),
             sandbox_policy: policy,
         });
-        let provider = Arc::new(Host::fixture(program, prepare));
+        let provider = Arc::new(Host::fixture(program.clone(), program, prepare));
         let hosts = Arc::new(ChatHosts::with_providers(
             ports.clone(),
             HashMap::from([("droid", provider.clone() as Arc<dyn ProviderHost>)]),
@@ -273,15 +273,25 @@ impl Fixture {
             .expect("fixture child stop must finish")
     }
 
-    pub(super) async fn fail_next_child_stop(&self) {
+    pub(super) fn fail_child_stops(&self, count: usize) {
+        self.provider
+            .connector
+            .as_ref()
+            .expect("Droid fixture connector")
+            .stop_failures
+            .store(count, Ordering::Relaxed);
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn child_id(&self) -> u32 {
         let session = self.provider.session(&target()).expect("Droid session");
         session
             .lock()
             .await
             .connection
-            .as_mut()
-            .expect("Droid child")
-            .fail_next_stop = true;
+            .as_ref()
+            .and_then(super::super::Connection::child_id)
+            .expect("Droid child ID")
     }
 
     pub(super) async fn owns_child(&self) -> bool {

@@ -1,11 +1,16 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use gobby_core::acp::{SandboxOptions, SandboxPrepare, SandboxRequest};
 use gobby_core::child::{
     BASE_ENV_ALLOW, ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, ProviderEnvironment, StdioSpec,
-    StopLadder, compose_env,
+    StopLadder, Watchdog, compose_env,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -28,7 +33,10 @@ const REAP_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct Connector {
     pub(super) program: PathBuf,
+    pub(super) watchdog: PathBuf,
     pub(super) sandbox: Option<SandboxPrepare>,
+    #[cfg(test)]
+    pub(super) stop_failures: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -45,39 +53,28 @@ impl Drop for Cleanup {
 pub(super) struct Connection {
     child: Option<OwnedChild>,
     cleanup: Cleanup,
-    writer: ChildStdin,
-    reader: BufReader<ChildStdout>,
+    pipes: Option<(ChildStdin, BufReader<ChildStdout>)>,
     partial: Vec<u8>,
     sequence: u64,
     pub(super) sdk_session: String,
     pub(super) model: Option<String>,
     pub(super) active: bool,
     pub(super) writing: bool,
+    pub(super) retiring: bool,
     pub(super) pending_permission: Option<Value>,
     #[cfg(test)]
-    pub(super) fail_next_stop: bool,
+    stop_failures: Arc<AtomicUsize>,
 }
 
 impl Connector {
-    pub(super) async fn connect(
+    pub(super) async fn spawn(
         &self,
         launch: &ProviderLaunch,
         target: &TurnIdentity,
-        resume: Option<&str>,
     ) -> Result<Connection, TurnStreamError> {
-        let mut connection = self.spawn(launch, target).await?;
-        if let Err(error) = connection.initialize(launch, resume).await {
-            let _ = connection.shutdown().await;
-            return Err(error);
+        if !self.program.is_absolute() || !self.watchdog.is_absolute() {
+            return Err(TurnStreamError::Internal);
         }
-        Ok(connection)
-    }
-
-    async fn spawn(
-        &self,
-        launch: &ProviderLaunch,
-        target: &TurnIdentity,
-    ) -> Result<Connection, TurnStreamError> {
         let mut argv = vec![self.program.clone().into_os_string()];
         argv.extend(
             [
@@ -148,27 +145,33 @@ impl Connector {
             .stdin(StdioSpec::Piped)
             .stdout(StdioSpec::Piped)
             .stderr(StdioSpec::Null);
-        let mut child = OwnedChild::spawn(spec, OwnerLoss::Survive)
-            .await
-            .map_err(|_| TurnStreamError::Connection)?;
-        let (Some(writer), Some(reader)) = (child.take_stdin(), child.take_stdout()) else {
-            let _ = child.stop(StopLadder::immediate_force(REAP_LIMIT)).await;
-            return Err(TurnStreamError::Connection);
-        };
+        let mut child = OwnedChild::spawn(
+            spec,
+            OwnerLoss::ReapTree {
+                watchdog: Watchdog::new(&self.watchdog),
+            },
+        )
+        .await
+        .map_err(|_| TurnStreamError::Connection)?;
+        // Keep the child attached even when a required pipe is missing. Initialization will
+        // fail and the session will retain it until checked shutdown confirms cleanup.
+        let pipes = child
+            .take_stdin()
+            .zip(child.take_stdout().map(BufReader::new));
         Ok(Connection {
             child: Some(child),
             cleanup,
-            writer,
-            reader: BufReader::new(reader),
+            pipes,
             partial: Vec::new(),
             sequence: 1,
             sdk_session: String::new(),
             model: None,
             active: false,
             writing: false,
+            retiring: false,
             pending_permission: None,
             #[cfg(test)]
-            fail_next_stop: false,
+            stop_failures: self.stop_failures.clone(),
         })
     }
 }
@@ -186,7 +189,7 @@ fn child_markers(env: &mut ProviderEnvironment) {
 }
 
 impl Connection {
-    async fn initialize(
+    pub(super) async fn initialize(
         &mut self,
         launch: &ProviderLaunch,
         resume: Option<&str>,
@@ -229,13 +232,22 @@ impl Connection {
         format!("gobby-{kind}-{}", self.sequence)
     }
 
-    pub(super) fn exited(&mut self) -> bool {
-        self.child
-            .as_mut()
-            .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+    pub(super) fn can_reuse(&mut self) -> bool {
+        !self.retiring
+            && !self.sdk_session.is_empty()
+            && self
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn child_id(&self) -> Option<u32> {
+        self.child.as_ref().and_then(OwnedChild::id)
     }
 
     pub(super) async fn send(&mut self, frame: Value) -> Result<(), TurnStreamError> {
+        let (writer, _) = self.pipes.as_mut().ok_or(TurnStreamError::Connection)?;
         let mut line = serde_json::to_vec(&frame).map_err(|_| TurnStreamError::Internal)?;
         if line.len() >= FRAME_LIMIT {
             return Err(TurnStreamError::Internal);
@@ -243,8 +255,8 @@ impl Connection {
         line.push(b'\n');
         self.writing = true;
         timeout(WRITE_LIMIT, async {
-            self.writer.write_all(&line).await?;
-            self.writer.flush().await
+            writer.write_all(&line).await?;
+            writer.flush().await
         })
         .await
         .map_err(|_| TurnStreamError::Timeout)?
@@ -258,7 +270,8 @@ impl Connection {
             return Err(TurnStreamError::Timeout);
         }
         let remaining = FRAME_LIMIT.saturating_sub(self.partial.len());
-        let mut bounded = (&mut self.reader).take(remaining as u64);
+        let (_, reader) = self.pipes.as_mut().ok_or(TurnStreamError::Connection)?;
+        let mut bounded = reader.take(remaining as u64);
         let read = timeout_at(deadline, bounded.read_until(b'\n', &mut self.partial))
             .await
             .map_err(|_| TurnStreamError::Timeout)?
@@ -274,14 +287,21 @@ impl Connection {
         parsed
     }
 
-    pub(super) async fn shutdown(mut self) -> Result<(), TurnStreamError> {
+    pub(super) async fn shutdown(&mut self) -> Result<(), TurnStreamError> {
+        self.retiring = true;
         #[cfg(test)]
-        if std::mem::take(&mut self.fail_next_stop) {
+        if self
+            .stop_failures
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+        {
             return Err(TurnStreamError::Connection);
         }
         if let Some(child) = self.child.as_mut() {
             child
-                .stop(StopLadder::immediate_force(REAP_LIMIT))
+                .stop_checked(StopLadder::immediate_force(REAP_LIMIT))
                 .await
                 .map_err(|_| TurnStreamError::Connection)?;
         }
@@ -299,7 +319,9 @@ impl Drop for Connection {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
                     let cleanup = Cleanup(Some(cleanup));
-                    let _ = child.stop(StopLadder::immediate_force(REAP_LIMIT)).await;
+                    let _ = child
+                        .stop_checked(StopLadder::immediate_force(REAP_LIMIT))
+                        .await;
                     drop(cleanup);
                 });
             } else {
