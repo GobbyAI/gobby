@@ -22,6 +22,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
 
+#[cfg(unix)]
+#[path = "ag4_checkouts_sync/merge_clone.rs"]
+mod merge_clone;
+
 pub(crate) const PROJECT: Uuid = uuid::uuid!("b4481904-7270-4b2d-af72-4b5ce8bf119a");
 pub(crate) const MACHINE: Uuid = uuid::uuid!("87a74ce1-9d33-469a-b5dc-22b0a940e11f");
 const OWNER: Uuid = uuid::uuid!("326fbe4c-eacf-4b4d-b3d0-cac0bdf60ab2");
