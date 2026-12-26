@@ -12,6 +12,7 @@ use gobby_codeindex::jobs::native as code_index;
 use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::write_fence::WriteFence;
 
 use super::{
     BackendConfig, BackendSupervisor, HUB_BOOTSTRAP, LEASE_DATABASE_URL, NODE_BOOTSTRAP,
@@ -126,14 +127,15 @@ fn edit_trigger_declares_its_own_hub_group_behind_the_cut() {
 const GENERATION: [&str; 2] = [code_index::SYNC_STEP, code_index::TRIGGER_STEP];
 
 /// A family context that holds everything the two generation steps' constructors read, over
-/// a pool that never connects.
-fn served(home: &Path) -> FamilyContext {
+/// a locally fenced pool that never connects.
+fn served(home: &Path, fence: &WriteFence) -> FamilyContext {
     std::fs::write(
         home.join("machine_id"),
         "6f0b7a52-3c1e-4c55-9d1e-2b8f1c7d4a01",
     )
     .expect("the machine id");
     let pool = crate::native_pools::build_serve(LEASE_DATABASE_URL).expect("an unconnected pool");
+    pool.rebind_fence(fence.clone());
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
     extensions.insert(EditTrigger::new());
@@ -156,9 +158,14 @@ fn served(home: &Path) -> FamilyContext {
 fn production(mode: &str, routes: &BTreeMap<String, RouteBackend>) -> Arc<Registry> {
     let home = lease_home(mode);
     let config = BackendConfig::from_command_json(home.path(), None).expect("the default config");
-    let supervisor =
+    let fence = WriteFence::new("code-index-registration-fixture", 1);
+    let mut supervisor =
         BackendSupervisor::with_runner(None, claim(home.path()), config, RunnerMode::Rust)
-            .with_native_families(&served(home.path()), &activation_plan(FAMILIES, routes));
+            .with_native_families(
+                &served(home.path(), &fence),
+                &activation_plan(FAMILIES, routes),
+            );
+    supervisor.fence = Some(fence);
     supervisor.production_lease(false).0
 }
 
