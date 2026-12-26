@@ -477,7 +477,7 @@ async fn unproven_checkout_results(
     git(&ignored, &["check-ignore", "private-notes.txt"])?;
     fs::write(unmerged.join("tracked.txt"), "only in this checkout")?;
     git(&unmerged, &["commit", "-am", "unmerged fixture commit"])?;
-    fixture.register_expired(kind, "safe", &safe).await?;
+    let safe_id = fixture.register_expired(kind, "safe", &safe).await?;
     let mut keep = BTreeSet::from([
         fixture.register_expired(kind, "dirty", &dirty).await?,
         fixture
@@ -575,9 +575,18 @@ async fn unproven_checkout_results(
         }
     }
 
-    fixture.run(step).await?;
-
-    assert!(!safe.exists());
+    let native = fixture.bind(step)?;
+    let (_stop, receiver) = watch::channel(false);
+    let outcome = native.run(NativeStop(receiver)).await;
+    ensure!(outcome.ok, "{step} failed: {:?}", outcome.error);
+    match kind {
+        Kind::Worktree => assert!(!safe.exists()),
+        Kind::Clone => {
+            keep.insert(safe_id);
+            assert_eq!(outcome.count, Some(u64::try_from(keep.len())?));
+            assert!(safe.join("tracked.txt").is_file());
+        }
+    }
     assert_eq!(fs::read_to_string(&notes)?, "private checkout notes");
     assert!(!fixture.home.join("expiry-filter-ran").exists());
     let removed = [
@@ -647,7 +656,7 @@ async fn expired_worktrees_keep_unproven_work_and_remove_the_safe_checkout() -> 
 }
 
 #[tokio::test]
-async fn expired_clones_keep_unproven_work_and_remove_the_safe_checkout() -> Result<()> {
+async fn expired_clones_report_candidates_without_removing_checkouts() -> Result<()> {
     let (removed, refusals) = unproven_checkout_results(Kind::Clone, EXPIRED_CLONES).await?;
     assert!(
         removed.is_empty(),
