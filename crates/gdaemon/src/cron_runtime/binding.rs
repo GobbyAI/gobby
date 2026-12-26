@@ -35,6 +35,8 @@ use super::{CLEANUP_GROUP, CronRuntime, TICK_GROUP};
 #[cfg(all(test, unix))]
 mod fence_tests;
 #[cfg(all(test, unix))]
+mod nightly_tests;
+#[cfg(all(test, unix))]
 mod tests;
 
 pub struct CronSettings {

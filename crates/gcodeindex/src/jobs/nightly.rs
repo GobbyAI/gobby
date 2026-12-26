@@ -20,6 +20,7 @@ use super::sync::{IndexedProject, StoreError};
 use command::{ScopedGcode, UNCONFIRMED_CHILD};
 
 mod command;
+pub mod production;
 
 pub const DEFAULT_REPORT_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
