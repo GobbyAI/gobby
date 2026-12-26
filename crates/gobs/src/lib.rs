@@ -30,6 +30,16 @@ pub use admin::collect_current_metrics;
 /// Monotonic process start shared by live metrics reads and periodic snapshots.
 pub struct MetricsStarted(pub std::time::Instant);
 
+/// Exclusive writer of metric snapshots during the observability cutover.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MetricsOwner {
+    /// The Python worker writes snapshots and contributes live Prometheus metrics.
+    #[default]
+    Python,
+    /// The native daemon writes snapshots and serves live metrics from its registry.
+    Native,
+}
+
 /// The observability family and the state its start hook takes from the context.
 pub struct ObsFamily {
     admin: OnceLock<admin::AdminState>,

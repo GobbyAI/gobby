@@ -8,12 +8,14 @@ const FORMAT: &str = "text/plain; version=1.0.0; charset=utf-8";
 const PRIVATE: &str = "private-python-project-fixture";
 const WORKER: &str = concat!(
     "# TYPE automation_events_total counter\n",
-    "automation_events_total{component=\"cron\",outcome=\"fired\",project=\"private-python-project-fixture\"} 5\n",
+    "automation_events_total{component=\"cron\",outcome=\"fired\",project=\"private-python-project-fixture\",deployment_hint=\"private-deployment-fixture\"} 5\n",
     "automation_events_total{component=\"cron\",outcome=\"fired\",project=\"second-private-fixture\"} 3\n",
     "# TYPE background_tasks_active gauge\n",
     "background_tasks_active 2\n",
     "# TYPE memory_saves_succeeded_total counter\n",
     "memory_saves_succeeded_total 42\n",
+    "# TYPE arbitrary_worker_series gauge\n",
+    "arbitrary_worker_series 3\n",
 );
 const RULE_SECONDS: &str = "rule_evaluation_duration_seconds";
 const PYTHON_BOUNDS: [&str; 14] = [
@@ -112,6 +114,8 @@ async fn merges_native_and_python_series_once_after_privacy_filtering() -> Resul
     assert_eq!(metric(body, "memory_saves_succeeded_total")?, 42.0);
     assert!(!body.contains(PRIVATE));
     assert!(!body.contains("second-private-fixture"));
+    assert!(!body.contains("private-deployment-fixture"));
+    assert!(!body.contains("arbitrary_worker_series"));
     assert_eq!(worker.calls.load(Ordering::Relaxed), 1);
     Ok(())
 }
@@ -170,6 +174,24 @@ async fn both_export_switches_and_missing_auth_prevent_a_worker_scrape() -> Resu
         }
         assert_eq!(worker.calls.load(Ordering::Relaxed), 0);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retains_native_metrics_when_the_worker_exceeds_the_response_limit() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    Telemetry::global().set_gauge("background_tasks_active", &[], 1.0);
+    let body = format!("{WORKER}# {}\n", "x".repeat(4 * 1024 * 1024));
+    let worker = Worker::new(WorkerReply::Text(body));
+    let door = ObsDoor::with_metrics(&db, true, true, Some(worker.clone())).await?;
+    let cookie = format!("gobby_session={TOKEN}");
+    let reply = door.get(PATH, Some(&cookie)).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = std::str::from_utf8(&reply.bytes)?;
+    assert_eq!(metric(body, "background_tasks_active")?, 1.0);
+    assert!(!body.contains("memory_saves_succeeded_total"));
+    assert_eq!(worker.calls.load(Ordering::Relaxed), 1);
     Ok(())
 }
 
@@ -252,5 +274,79 @@ async fn retains_native_histogram_with_incompatible_worker_bounds() -> Result<()
     assert_eq!(histogram.first_bucket, 1.0);
     assert_eq!(histogram.third_bucket, 1.0);
     assert!((histogram.sum - 0.003).abs() < 1e-12);
+    Ok(())
+}
+
+struct OwnerObservation {
+    current: Value,
+    exported: Reply,
+    worker_calls: usize,
+}
+
+async fn observe_metrics_owner(owner: Option<gobby_obs::MetricsOwner>) -> Result<OwnerObservation> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let python_snapshot = json!({
+        "counters": {"memory_saves_succeeded_total": {"value": 5, "labels": {}}},
+        "gauges": {},
+        "histograms": {},
+        "uptime_seconds": 3600,
+    });
+    db.client
+        .execute(
+            "INSERT INTO metric_snapshots (timestamp, metrics_json) VALUES (now(), $1)",
+            &[&python_snapshot],
+        )
+        .await?;
+    Telemetry::global().set_gauge("background_tasks_active", &[], 1.0);
+    let python = Worker::new(WorkerReply::Text(WORKER.to_owned()));
+    let door = ObsDoor::with_metrics_owner(&db, true, true, Some(python.clone()), owner).await?;
+    let cookie = format!("gobby_session={TOKEN}");
+    let current = door.get("/api/metrics/current", Some(&cookie)).await?;
+    let exported = door.get(PATH, Some(&cookie)).await?;
+    assert_eq!(current.status, StatusCode::OK);
+    Ok(OwnerObservation {
+        current: current.json()?,
+        exported,
+        worker_calls: python.calls.load(Ordering::Relaxed),
+    })
+}
+
+#[tokio::test]
+async fn native_metrics_owner_ignores_the_python_snapshot_and_scrape() -> Result<()> {
+    let observation = observe_metrics_owner(Some(gobby_obs::MetricsOwner::Native)).await?;
+    assert!(
+        observation.current["counters"]
+            .get("memory_saves_succeeded_total")
+            .is_none()
+    );
+    assert_eq!(
+        observation.current["gauges"]["background_tasks_active"]["value"].as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(observation.exported.status, StatusCode::OK);
+    let exported = std::str::from_utf8(&observation.exported.bytes)?;
+    assert!(!exported.contains("memory_saves_succeeded_total"));
+    assert_eq!(metric(exported, "background_tasks_active")?, 1.0);
+    assert_eq!(observation.worker_calls, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_metrics_owner_retains_the_python_snapshot_and_scrape() -> Result<()> {
+    let observation = observe_metrics_owner(None).await?;
+    assert_eq!(
+        observation.current["counters"]["memory_saves_succeeded_total"]["value"],
+        5
+    );
+    assert_eq!(
+        observation.current["gauges"]["background_tasks_active"]["value"].as_f64(),
+        Some(1.0)
+    );
+    assert_eq!(observation.exported.status, StatusCode::OK);
+    let exported = std::str::from_utf8(&observation.exported.bytes)?;
+    assert_eq!(metric(exported, "memory_saves_succeeded_total")?, 42.0);
+    assert_eq!(metric(exported, "background_tasks_active")?, 1.0);
+    assert_eq!(observation.worker_calls, 1);
     Ok(())
 }

@@ -313,6 +313,16 @@ impl ObsDoor {
         prometheus_enabled: bool,
         python: Option<Arc<dyn InternalCall>>,
     ) -> Result<Self> {
+        Self::with_metrics_owner(db, metrics_enabled, prometheus_enabled, python, None).await
+    }
+
+    async fn with_metrics_owner(
+        db: &TestDb,
+        metrics_enabled: bool,
+        prometheus_enabled: bool,
+        python: Option<Arc<dyn InternalCall>>,
+        owner: Option<gobby_obs::MetricsOwner>,
+    ) -> Result<Self> {
         let pool = Arc::new(Pool::build(
             db.url(),
             PoolSettings {
@@ -339,6 +349,9 @@ impl ObsDoor {
         let mut extensions = Extensions::new();
         if let Some(python) = python {
             extensions.insert(python);
+        }
+        if let Some(owner) = owner {
+            extensions.insert(owner);
         }
         extensions.insert(gobby_obs::MetricsStarted(
             Instant::now() - Duration::from_secs(45),

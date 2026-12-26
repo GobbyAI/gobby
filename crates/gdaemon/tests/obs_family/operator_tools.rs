@@ -5,6 +5,7 @@ use gobby_daemon::mcp::dispatch::{
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::surface::GatewayMount;
+use std::sync::atomic::AtomicUsize;
 
 use crate::http_replay::mcp_session::{replay_bearer, session_call_as, session_door, stub_answer};
 use crate::http_replay::{Door, Presents};
@@ -12,6 +13,11 @@ use crate::mcp_intercept::FixtureSessions;
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 struct AllowOperatorReads;
+
+enum Observed {
+    Rest { status: StatusCode, bytes: Bytes },
+    Mcp(Value),
+}
 
 impl PreDispatch for AllowOperatorReads {
     fn deadline(&self) -> Duration {
@@ -27,7 +33,7 @@ impl PreDispatch for AllowOperatorReads {
     }
 }
 
-async fn replay(case_name: &str) -> Result<(Value, Value)> {
+async fn replay(case_name: &str, operator: bool) -> Result<(Observed, Value, usize)> {
     let case = Case::load(case_name.to_owned())?;
     let db = open_db().await?;
     if case.fixture["seed"].is_array() {
@@ -63,68 +69,134 @@ async fn replay(case_name: &str) -> Result<(Value, Value)> {
     };
     let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let target = relay.local_addr()?;
-    let stub = Router::new().route(
-        "/mcp",
-        axum::routing::post(|headers: HeaderMap, body: Bytes| async move {
-            let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
-            let message = serde_json::from_slice(&body).expect("worker gets JSON-RPC");
-            let unexpected = json!({"jsonrpc": "2.0", "id": 2, "error": {
-                "code": -32601, "message": "operator tool fell through to the worker"
-            }});
-            stub_answer(
-                &message,
-                header("authorization"),
-                header("mcp-session-id"),
-                &unexpected,
-            )
-            .map(Body::new)
-        }),
-    );
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let observed_rest_calls = Arc::clone(&worker_calls);
+    let observed_mcp_calls = Arc::clone(&worker_calls);
+    let stub = Router::new()
+        .route(
+            "/mcp",
+            axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+                observed_mcp_calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+                    let message = serde_json::from_slice(&body).expect("worker gets JSON-RPC");
+                    let unexpected = json!({"jsonrpc": "2.0", "id": 2, "error": {
+                        "code": -32601, "message": "operator tool fell through to the worker"
+                    }});
+                    stub_answer(
+                        &message,
+                        header("authorization"),
+                        header("mcp-session-id"),
+                        &unexpected,
+                    )
+                    .map(Body::new)
+                }
+            }),
+        )
+        .fallback(move || {
+            let relay_calls = Arc::clone(&observed_rest_calls);
+            async move {
+                relay_calls.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(json!({"error": "operator fixture reached the REST worker"})),
+                )
+            }
+        });
     let relay_task = tokio::spawn(async move { axum::serve(relay, stub).await });
     let home = tempfile::tempdir()?;
     let (address, door_task) = session_door(&door, target, home.path()).await;
-    let reply = observe(address, invocation).await;
+    let reply = observe(address, invocation, operator).await;
     door_task.abort();
     relay_task.abort();
-    Ok((reply?, case.fixture["response"].clone()))
+    Ok((
+        reply?,
+        case.fixture["response"].clone(),
+        worker_calls.load(Ordering::Relaxed),
+    ))
 }
 
-async fn observe(address: SocketAddr, invocation: &Value) -> Result<Value> {
-    if invocation["transport"] == "rest" {
+async fn observe(address: SocketAddr, invocation: &Value, operator: bool) -> Result<Observed> {
+    let rest = invocation["transport"] == "rest";
+    if !rest && operator {
+        return session_call_as(address, &address.to_string(), invocation)
+            .await
+            .map(Observed::Mcp)
+            .map_err(|error| anyhow::anyhow!("status replay: {error:?}"));
+    }
+
+    let client = reqwest::Client::new();
+    let request = if rest {
         let server = invocation["server"].as_str().context("recorded server")?;
         let tool = invocation["tool"].as_str().context("recorded tool")?;
-        let reply = reqwest::Client::new()
+        client
             .post(format!("http://{address}/api/mcp/{server}/tools/{tool}"))
-            .header(axum::http::header::AUTHORIZATION, replay_bearer())
             .json(&invocation["arguments"])
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?;
-        Ok(serde_json::from_slice(&reply.bytes().await?)?)
     } else {
-        session_call_as(address, &address.to_string(), invocation)
-            .await
-            .map_err(|error| anyhow::anyhow!("status replay: {error:?}"))
-    }
+        client
+            .post(format!("http://{address}/mcp"))
+            .header(
+                axum::http::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .json(
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": invocation["tool"], "arguments": invocation["arguments"]
+                }}),
+            )
+    };
+    let request = if operator {
+        request.header(axum::http::header::AUTHORIZATION, replay_bearer())
+    } else {
+        request
+    };
+    let reply = request.timeout(Duration::from_secs(10)).send().await?;
+    let status = StatusCode::from_u16(reply.status().as_u16())?;
+    Ok(Observed::Rest {
+        status,
+        bytes: reply.bytes().await?,
+    })
 }
 
 #[tokio::test]
 async fn hub_stats_operator_matches_the_recording() -> Result<()> {
-    let (reply, expected) = replay("obs_hub_stats_operator").await?;
-    assert_eq!(reply, expected);
+    let (Observed::Rest { status, bytes }, expected, worker_calls) =
+        replay("obs_hub_stats_operator", true).await?
+    else {
+        anyhow::bail!("expected a REST response");
+    };
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "worker REST calls: {worker_calls}, response: {bytes:?}"
+    );
+    assert_eq!(worker_calls, 0);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, expected);
     Ok(())
 }
 
 #[tokio::test]
 async fn hub_stats_unknown_argument_matches_the_recording() -> Result<()> {
-    let (reply, expected) = replay("obs_hub_stats_unknown_argument").await?;
-    assert_eq!(reply, expected);
+    let (Observed::Rest { status, bytes }, expected, worker_calls) =
+        replay("obs_hub_stats_unknown_argument", true).await?
+    else {
+        anyhow::bail!("expected a REST response");
+    };
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "worker REST calls: {worker_calls}, response: {bytes:?}"
+    );
+    assert_eq!(worker_calls, 0);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, expected);
     Ok(())
 }
 
 #[tokio::test]
 async fn mcp_status_operator_matches_the_recording() -> Result<()> {
-    let (reply, expected) = replay("obs_mcp_status_operator").await?;
+    let (Observed::Mcp(reply), expected, _) = replay("obs_mcp_status_operator", true).await? else {
+        anyhow::bail!("expected an MCP response");
+    };
     assert_eq!(reply["jsonrpc"], expected["jsonrpc"]);
     assert_eq!(reply["id"], expected["id"]);
     assert_eq!(reply["result"]["isError"], false, "{reply}");
@@ -135,5 +207,29 @@ async fn mcp_status_operator_matches_the_recording() -> Result<()> {
         actual[key] = json!("@mask@");
     }
     assert_eq!(actual, expected["result"]["structuredContent"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_stats_rejects_a_request_without_operator_credentials() -> Result<()> {
+    let (Observed::Rest { status, .. }, _, worker_calls) =
+        replay("obs_hub_stats_unknown_argument", false).await?
+    else {
+        anyhow::bail!("expected the HTTP refusal");
+    };
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(worker_calls, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_status_rejects_a_request_without_operator_credentials() -> Result<()> {
+    let (Observed::Rest { status, .. }, _, worker_calls) =
+        replay("obs_mcp_status_operator", false).await?
+    else {
+        anyhow::bail!("expected the HTTP refusal");
+    };
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(worker_calls, 0);
     Ok(())
 }
