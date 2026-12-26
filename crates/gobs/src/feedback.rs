@@ -14,11 +14,12 @@ use uuid::Uuid;
 
 use self::findings::Findings;
 use self::store::{Batch, Run};
-pub use reads::FeedbackFilter;
+pub use reads::{FeedbackFilter, FeedbackReadScope};
 
 mod actions;
 mod digest;
 mod findings;
+pub mod http;
 mod reads;
 mod report;
 mod store;
@@ -31,6 +32,33 @@ pub struct FeedbackConfig {
     pub max_tasks_per_run: usize,
     pub reviewer_timeout: Duration,
 }
+
+impl Default for FeedbackConfig {
+    fn default() -> Self {
+        Self {
+            project_root: PathBuf::new(),
+            prompt_name: "feedback/review".into(),
+            max_rows_per_run: 200,
+            max_tasks_per_run: 10,
+            reviewer_timeout: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Caller identity verified at the daemon's tool admission boundary.
+#[derive(Clone, Copy)]
+pub struct ReviewerIdentity {
+    pub session_id: Uuid,
+    pub agent_run_id: Uuid,
+    pub project_id: Uuid,
+    pub machine_id: Uuid,
+}
+
+const LIVE_REVIEWER: &str = "SELECT a.id FROM agent_runs a
+    JOIN sessions s ON s.id = a.child_session_id AND s.machine_id = a.machine_id
+    WHERE a.id = $1 AND s.id = $2 AND s.project_id = $3 AND a.machine_id = $4
+      AND a.status IN ('pending', 'running') AND a.completed_at IS NULL
+      AND s.status IN ('active', 'paused', 'waiting', 'idle')";
 
 /// A reviewer supplies findings and synthesis. The daemon chooses the report destination.
 #[derive(Clone)]
@@ -130,6 +158,7 @@ impl FeedbackReviewService {
         started_at: DateTime<Utc>,
     ) -> Result<Value, FeedbackError> {
         let capture = crate::authority::admit(&self.pool)?;
+        capture.with_current_binding(&self.pool, || ())?;
         capture
             .clone()
             .scope(async {
@@ -141,13 +170,13 @@ impl FeedbackReviewService {
                     Batch::Frozen(run) => {
                         let mut cancellation =
                             CancelledRun(Some((self.pool.clone(), capture.clone(), id)));
-                        let result = self.review_frozen(reviewer, run, capture).await;
+                        let result = self.review_frozen(reviewer, run, capture.clone()).await;
+                        cancellation.0 = None;
                         if let Err(error) = &result {
+                            capture.with_current_binding(&self.pool, || ())?;
                             let failed = store::fail_run(&self.pool, id, &error.to_string()).await;
-                            cancellation.0 = None;
                             failed?;
                         }
-                        cancellation.0 = None;
                         result
                     }
                 }
@@ -199,37 +228,98 @@ impl FeedbackReviewService {
         findings: Value,
         summary: &str,
     ) -> Result<Value, FeedbackError> {
+        self.submit(id, admitted_session, None, findings, summary)
+            .await
+    }
+
+    /// Submit using the caller's verified session, run, machine and project.
+    pub async fn submit_assigned_review(
+        &self,
+        id: Uuid,
+        reviewer: ReviewerIdentity,
+        findings: Value,
+        summary: &str,
+    ) -> Result<Value, FeedbackError> {
+        self.submit(id, reviewer.session_id, Some(reviewer), findings, summary)
+            .await
+    }
+
+    async fn submit(
+        &self,
+        id: Uuid,
+        admitted_session: Uuid,
+        reviewer: Option<ReviewerIdentity>,
+        findings: Value,
+        summary: &str,
+    ) -> Result<Value, FeedbackError> {
         if summary.trim().is_empty() {
             return Err(FeedbackError::Invalid(
                 "A nonblank Markdown summary is required".into(),
             ));
         }
         let capture = crate::authority::admit(&self.pool)?;
+        capture.with_current_binding(&self.pool, || ())?;
         let pool = self.pool.clone();
-        let root = self.config.project_root.clone();
+        let configured_root = self.config.project_root.clone();
         let summary = summary.to_owned();
         // Once started, keep the transaction alive through its publication and commit,
         // even if the request future awaiting the result is cancelled.
         tokio::spawn(capture.clone().scope(async move {
             pool.fenced_transaction(None, async |tx| {
                 let run = store::locked_run(tx, id).await?;
-                run.require_running()?;
-                let owner: Option<Uuid> = assigned_reviewer(&run)?;
-                let caller = tx
-                    .query_opt(
-                        "SELECT child_session_id FROM agent_runs WHERE id = $1",
-                        &[&owner],
+                capture.with_current_binding(&pool, || ())?;
+                let owner = assigned_reviewer(&run)?;
+                let authorized = if let Some(reviewer) = reviewer {
+                    owner == Some(reviewer.agent_run_id)
+                        && tx
+                            .query_opt(
+                                &format!("{LIVE_REVIEWER} FOR SHARE OF a, s"),
+                                &[
+                                    &reviewer.agent_run_id,
+                                    &reviewer.session_id,
+                                    &reviewer.project_id,
+                                    &reviewer.machine_id,
+                                ],
+                            )
+                            .await?
+                            .is_some()
+                } else {
+                    tx.query_opt(
+                        "SELECT 1 FROM agent_runs WHERE id = $1 AND child_session_id = $2",
+                        &[&owner, &admitted_session],
                     )
                     .await?
-                    .map(|row| row.try_get::<_, Option<Uuid>>(0))
-                    .transpose()?
-                    .flatten();
-                if caller != Some(admitted_session) {
+                    .is_some()
+                };
+                if !authorized {
                     return Err(FeedbackError::Invalid(
                         "Only the assigned reviewer may submit this review".into(),
                     ));
                 }
+                run.require_running()?;
                 Findings::validate(&findings, &run.observations)?;
+                let root = if configured_root.is_absolute() {
+                    configured_root
+                } else if let Some(reviewer) = reviewer {
+                    let row = tx
+                        .query_opt(
+                            "SELECT root_path FROM project_checkouts
+                             WHERE project_id = $1 AND machine_id = $2 FOR SHARE",
+                            &[&reviewer.project_id, &reviewer.machine_id],
+                        )
+                        .await?;
+                    row.map(|row| PathBuf::from(row.get::<_, String>(0)))
+                        .filter(|path| path.is_absolute())
+                        .ok_or_else(|| {
+                            FeedbackError::Invalid(
+                                "Feedback project checkout is unavailable".into(),
+                            )
+                        })?
+                } else {
+                    return Err(FeedbackError::Invalid(
+                        "Feedback project checkout is unavailable".into(),
+                    ));
+                };
                 let path = report::destination(&root, &run);
                 let destination = report_path(&path)?;
                 if run.actions["report_path"].as_str() != Some(destination) {
@@ -237,10 +327,21 @@ impl FeedbackReviewService {
                         "Feedback review has no valid Markdown destination".into(),
                     ));
                 }
+                if let Some(previous) = &run.findings {
+                    if previous == &findings && run.digest.as_deref() == Some(summary.as_str()) {
+                        return Ok(
+                            json!({"success": true, "run_id": id, "report_path": destination}),
+                        );
+                    }
+                    return Err(FeedbackError::Invalid(
+                        "Feedback review was already submitted".into(),
+                    ));
+                }
                 let previous = store::report_history(tx, &run, destination).await?;
                 let digest =
                     digest::render(tx, previous, &run, &findings, &run.actions, false).await?;
                 let manuscript = report::combine(&summary, &digest);
+                capture.with_current_binding(&pool, || ())?;
                 tx.execute(
                     "UPDATE feedback_review_runs SET findings = $2, digest_md = $3 WHERE id = $1",
                     &[&id, &findings, &summary],
@@ -289,14 +390,18 @@ impl FeedbackReviewService {
         capture: FenceCapture,
     ) -> Result<Value, FeedbackError> {
         let mut attempts = Vec::new();
-        let (answer, validated) = self.distill(reviewer, &run, &mut attempts).await?;
+        let (answer, validated) = self
+            .distill(reviewer, &run, &mut attempts, &capture)
+            .await?;
         let mut actions = actions::initial_outcomes(&validated);
         let path = report::destination(&self.config.project_root, &run);
         let destination = report_path(&path)?;
         actions["review_attempts"] = json!(attempts);
         actions["reviewer_agent_run_id"] = json!(answer.agent_run_id);
         actions["report_path"] = json!(destination);
+        capture.with_current_binding(&self.pool, || ())?;
         store::checkpoint(&self.pool, run.id, &answer.findings, &actions).await?;
+        capture.with_current_binding(&self.pool, || ())?;
         actions::apply(
             &mut actions::Filing {
                 pool: &self.pool,
@@ -316,6 +421,7 @@ impl FeedbackReviewService {
             let destination = report_path(&path)?;
             pool.fenced_transaction(None, async |tx| {
                 store::locked_run(tx, run.id).await?.require_running()?;
+                capture.with_current_binding(&pool, || ())?;
                 let previous = store::report_history(tx, &run, destination).await?;
                 let digest =
                     digest::render(tx, previous, &run, &answer.findings, &actions, true).await?;
@@ -344,6 +450,7 @@ impl FeedbackReviewService {
         reviewer: &impl Reviewer,
         run: &Run,
         attempts: &mut Vec<Value>,
+        capture: &FenceCapture,
     ) -> Result<(ReviewerResult, Findings), FeedbackError> {
         let prompt = load_prompt(&self.pool, &self.config.prompt_name, None)
             .await
@@ -365,6 +472,7 @@ impl FeedbackReviewService {
             )
             .map_err(|error| FeedbackError::Invalid(error.to_string()))?;
         for index in 0..2 {
+            capture.with_current_binding(&self.pool, || ())?;
             let started = Utc::now();
             attempts.push(
                 json!({"phase": "review", "status": "running", "started_at": started.to_rfc3339()}),
@@ -373,6 +481,7 @@ impl FeedbackReviewService {
             let timeout = self.config.reviewer_timeout;
             let result =
                 tokio::time::timeout(timeout, reviewer.review(&prompt, run.id, timeout)).await;
+            capture.with_current_binding(&self.pool, || ())?;
             let result = match result {
                 Ok(result) => result.map_err(FeedbackError::from),
                 Err(_) => Err(FeedbackError::Timeout),
@@ -413,6 +522,7 @@ impl FeedbackReviewService {
                     }
                 }
             }
+            capture.with_current_binding(&self.pool, || ())?;
             store::attempts(&self.pool, run.id, attempts).await?;
             if !retry {
                 return outcome;
@@ -431,8 +541,10 @@ impl Drop for CancelledRun {
         if let (Some((pool, capture, id)), Ok(runtime)) =
             (self.0.take(), tokio::runtime::Handle::try_current())
         {
-            runtime.spawn(capture.scope(async move {
-                let _ = store::interrupt_cancelled_run(&pool, id).await;
+            runtime.spawn(capture.clone().scope(async move {
+                if capture.with_current_binding(&pool, || ()).is_ok() {
+                    let _ = store::interrupt_cancelled_run(&pool, id).await;
+                }
             }));
         }
     }

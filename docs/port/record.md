@@ -10886,3 +10886,23 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 - **Found Work** `crates/gdaemon/src/state_services.rs` publishes the existing fenced active pool for hook barrier classification after service startup, and clears the binding before service teardown. `crates/gdaemon/src/native_pools.rs` shares the existing two-second database wait bound with front-door authentication.
 - A latched Notification waited for a session row while barrier classification waited for an agent run row. Both operations used the serve pool. Classification now uses the lease-scoped active pool and the Notification drain keeps its serve connection. A fresh key lookup can reach the existing admission gate while both recovery operations are waiting.
 - If the serve pool is occupied anyway, the key lookup returns the existing typed unavailable response within the CLI deadline. Key usage bookkeeping runs separately with the captured write fence. Shutdown after admission opens still has the protected-runs wait in `crates/gdaemon/src/admin_lifecycle/bindings.rs` and the handoff guard in `crates/gdaemon/src/admin_lifecycle/handlers.rs`.
+
+### #27418 Feedback route admission
+
+Coordinator rulings `c1c48276-ee7a-4713-ac6b-d0058cae95e8` and
+`0f98361c-8a84-4eeb-a4bb-e1187062a8a0` tighten the Python feedback read contract
+for confined browsers. The Feedback tab's status and run list use the project's
+backlog and runs whose entire frozen batch still resolves to that project. The
+status omits the global schedule. Detail and pages use the same whole-batch
+check. A mixed, foreign, or historically unowned batch answers like an unknown
+run. Review initiation, entries, and the global latest run require operator scope.
+
+Operator browser and CLI requests retain the recorded response shapes. The MCP
+reviewer receives its assigned run through a verified, live reviewer identity.
+An identical replay returns the persisted submission result under the review
+row lock. The report follows the assigned checkout and frozen destination.
+
+The feedback HTTP family and the three MCP tools default to Proxy. The native
+POST has no live reviewer binding. Before activation, verify real reviewer
+admission and carry forward #27417's project and directory admission, input
+bounds, platform support, and report recovery conditions.

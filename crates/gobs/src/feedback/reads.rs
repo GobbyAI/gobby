@@ -3,7 +3,30 @@ use std::collections::HashSet;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{FeedbackError, FeedbackReviewService};
+use super::{FeedbackError, FeedbackReviewService, LIVE_REVIEWER, ReviewerIdentity};
+
+/// Scope at the public HTTP or MCP read boundary.
+#[derive(Clone, Copy)]
+pub enum FeedbackReadScope {
+    Operator,
+    Project(Uuid),
+    Assigned(ReviewerIdentity),
+}
+
+const PROJECT_RUNS: &str = "SELECT to_jsonb(r) FROM feedback_review_runs r
+    CROSS JOIN LATERAL (SELECT CASE WHEN jsonb_typeof(r.observations) = 'array'
+               THEN r.observations ELSE '[]'::jsonb END AS items) frozen
+    WHERE ($2::uuid IS NULL OR r.id = $2) AND r.rows_considered > 0
+      AND jsonb_array_length(frozen.items) = r.rows_considered
+      AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements(frozen.items) item
+          LEFT JOIN session_feedback f ON f.id = CASE
+              WHEN item->>'id' ~ '^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'
+              THEN (item->>'id')::uuid END
+          LEFT JOIN sessions s ON s.id = f.session_id AND s.id::text = item->>'session_id'
+          WHERE s.project_id IS DISTINCT FROM $1
+      )
+    ORDER BY r.created_at DESC, r.id DESC LIMIT $3";
 
 /// Filters for the newest-first feedback backlog view.
 #[derive(Default)]
@@ -15,6 +38,71 @@ pub struct FeedbackFilter<'a> {
 }
 
 impl FeedbackReviewService {
+    pub async fn visible_run(
+        &self,
+        scope: FeedbackReadScope,
+        id: Uuid,
+    ) -> Result<Option<Value>, FeedbackError> {
+        match scope {
+            FeedbackReadScope::Operator => self.get_run(id).await,
+            FeedbackReadScope::Project(project) => {
+                let client = self.pool.get().await?;
+                Ok(client
+                    .query_opt(PROJECT_RUNS, &[&project, &Some(id), &1_i64])
+                    .await?
+                    .map(|row| row.get(0)))
+            }
+            FeedbackReadScope::Assigned(reviewer) => {
+                let client = self.pool.get().await?;
+                Ok(client
+                    .query_opt(
+                        &format!(
+                            "SELECT to_jsonb(r) FROM feedback_review_runs r
+                                  WHERE r.id = $5 AND r.status = 'running'
+                                    AND r.actions->>'reviewer_agent_run_id' = $1::uuid::text
+                                    AND EXISTS ({LIVE_REVIEWER})"
+                        ),
+                        &[
+                            &reviewer.agent_run_id,
+                            &reviewer.session_id,
+                            &reviewer.project_id,
+                            &reviewer.machine_id,
+                            &id,
+                        ],
+                    )
+                    .await?
+                    .map(|row| row.get(0)))
+            }
+        }
+    }
+
+    pub async fn project_runs(
+        &self,
+        project: Uuid,
+        limit: i64,
+    ) -> Result<Vec<Value>, FeedbackError> {
+        page_limit(limit)?;
+        let client = self.pool.get().await?;
+        Ok(client
+            .query(PROJECT_RUNS, &[&project, &Option::<Uuid>::None, &limit])
+            .await?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
+
+    pub async fn project_backlog(&self, project: Uuid) -> Result<i64, FeedbackError> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query_one(
+                "SELECT count(*) FROM session_feedback f JOIN sessions s ON s.id = f.session_id
+                 WHERE s.project_id = $1 AND NOT f.reviewed",
+                &[&project],
+            )
+            .await?
+            .get(0))
+    }
+
     pub async fn get_run(&self, id: Uuid) -> Result<Option<Value>, FeedbackError> {
         let client = self.pool.get().await?;
         let row = client
@@ -87,8 +175,19 @@ impl FeedbackReviewService {
         offset: usize,
         limit: i64,
     ) -> Result<Value, FeedbackError> {
+        self.visible_observations_page(FeedbackReadScope::Operator, id, offset, limit)
+            .await
+    }
+
+    pub async fn visible_observations_page(
+        &self,
+        scope: FeedbackReadScope,
+        id: Uuid,
+        offset: usize,
+        limit: i64,
+    ) -> Result<Value, FeedbackError> {
         let limit = page_limit(limit)?;
-        let run = self.required_run(id).await?;
+        let run = self.required_run(scope, id).await?;
         let observations = array(&run["observations"]);
         let items = page(observations, offset, limit);
         Ok(json!({
@@ -104,8 +203,19 @@ impl FeedbackReviewService {
         offset: usize,
         limit: i64,
     ) -> Result<Value, FeedbackError> {
+        self.visible_results_page(FeedbackReadScope::Operator, id, offset, limit)
+            .await
+    }
+
+    pub async fn visible_results_page(
+        &self,
+        scope: FeedbackReadScope,
+        id: Uuid,
+        offset: usize,
+        limit: i64,
+    ) -> Result<Value, FeedbackError> {
         let limit = page_limit(limit)?;
-        let run = self.required_run(id).await?;
+        let run = self.required_run(scope, id).await?;
         let clusters = array(&run["findings"]["clusters"]);
         let items = page(clusters, offset, limit);
         let ids: HashSet<_> = items
@@ -137,10 +247,21 @@ impl FeedbackReviewService {
         }))
     }
 
-    async fn required_run(&self, id: Uuid) -> Result<Value, FeedbackError> {
-        self.get_run(id)
+    async fn required_run(
+        &self,
+        scope: FeedbackReadScope,
+        id: Uuid,
+    ) -> Result<Value, FeedbackError> {
+        self.visible_run(scope, id)
             .await?
-            .ok_or_else(|| FeedbackError::Invalid(format!("Unknown feedback review run: {id}")))
+            .ok_or_else(|| match scope {
+                FeedbackReadScope::Operator => {
+                    FeedbackError::Invalid(format!("Unknown feedback review run: {id}"))
+                }
+                FeedbackReadScope::Project(_) | FeedbackReadScope::Assigned(_) => {
+                    FeedbackError::Invalid("Unknown feedback review run".into())
+                }
+            })
     }
 }
 
