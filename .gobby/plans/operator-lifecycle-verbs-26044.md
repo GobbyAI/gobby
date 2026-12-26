@@ -579,6 +579,7 @@ Targets:
 - 3.5.11 - The exported restart turns its claim into the start reservation without an unclaimed interval, and a failed restart removes only that reservation. test: `crates/gclient/src/command/service/tests.rs::a_service_restart_hands_its_claim_to_the_start`.
 - 3.5.12 - A unit file or a loaded job that names another home, an unreadable unit, and a unit without `GOBBY_HOME` outside the default home each refuse every verb that changes something, before the claim and again under it, with no manager call but the one query. test: `crates/gclient/src/command/service/tests.rs::a_service_of_another_home_is_left_alone`.
 - 3.5.13 - An install with `--verbose` writes the same unit, stdout and exit status as one without it, and adds one fixed line on stderr. test: `crates/gclient/src/command/service/tests.rs::verbose_install_reports_that_logging_follows_configuration`.
+- 3.5.14 - A unit that sets `GOBBY_HOME` twice is refused, even with equal values, with no manager call and the unit unchanged. test: `crates/gclient/src/command/service/tests.rs::an_ambiguous_home_refuses_without_manager_calls`.
 
 ### 3.6 status (depends: 1.4, 2.3, 3.1, 3.5)
 `kind: deliverable`
