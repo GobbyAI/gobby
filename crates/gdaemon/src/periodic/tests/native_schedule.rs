@@ -85,17 +85,20 @@ async fn a_native_row_runs_on_the_registry_schedule() {
     let registry = registry_with_defaults(vec![row]);
     bind(&registry, &first);
     bind(&registry, &second);
-    let authority = AuthorityFixture::new();
-    let handle = authority.driver(&registry);
 
-    // A previous worker generation proves requests are observable. Its valid schedule omits
-    // the row. Attaching a native generation must not contact that worker again.
+    // Use the worker driver to prove requests are observable before testing the native driver
+    // with the same row. The worker's valid schedule omits the row.
     let worker = FakeWorker::scheduling(&[]);
-    attach(&handle, GENERATION - 1, &worker);
+    let worker_handle = driver(&registry);
+    attach(&worker_handle, GENERATION - 1, &worker);
     settle_for(SECOND).await;
     assert_eq!(worker.frames().len(), 1);
     assert_eq!(worker.frames()[0].op, "periodic.schedule");
+    worker_handle.drain().await;
+    let worker_request_count = worker.frames().len();
 
+    let authority = AuthorityFixture::new();
+    let handle = authority.driver(&registry);
     let origin = Instant::now();
     assert!(authority.attach(&handle));
     settle_for(5 * SECOND - MS).await;
@@ -105,7 +108,7 @@ async fn a_native_row_runs_on_the_registry_schedule() {
     assert_eq!(first.began(), [origin + 5 * SECOND]);
     assert_eq!(second.began(), first.ended());
     assert_eq!(second.run_count(), 1);
-    assert_eq!(worker.frames().len(), 1);
+    assert_eq!(worker.frames().len(), worker_request_count);
     assert!(last_result(&registry, "queue-row").is_some_and(|result| result.ok));
     handle.drain().await;
 }
@@ -132,12 +135,15 @@ async fn run_error_case(
         bind(&registry, probe);
     }
     let authority = AuthorityFixture::new();
-    let handle = authority.driver(&registry);
-    if let Some(worker) = worker {
+    let handle = if let Some(worker) = worker {
+        let handle = driver(&registry);
         attach(&handle, GENERATION, worker);
+        handle
     } else {
+        let handle = authority.driver(&registry);
         assert!(authority.attach(&handle));
-    }
+        handle
+    };
     settle_for(SECOND).await;
     let result = last_result(&registry, "errors");
     handle.drain().await;
@@ -288,6 +294,11 @@ async fn a_missing_cohort_member_withholds_rows_linked_through_another_cohort() 
 
     use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
 
+    const FIRST: &str = "prune-startup-marks";
+    const BRIDGE_FIRST: &str = "prune-empty-sessions";
+    const BRIDGE_LAST: &str = "prune-thread-hosts";
+    const LAST: &str = "expire-stale-sessions";
+
     struct ProbeFamily;
 
     impl RouteFamily<()> for ProbeFamily {
@@ -306,7 +317,7 @@ async fn a_missing_cohort_member_withholds_rows_linked_through_another_cohort() 
 
     for last_bound in [false, true] {
         let [first, bridge_first, bridge_last, last] =
-            ["first", "bridge-first", "bridge-last", "last"].map(|step| ProbeNative::new(step, MS));
+            [FIRST, BRIDGE_FIRST, BRIDGE_LAST, LAST].map(|step| ProbeNative::new(step, MS));
         let registry = registry_with_defaults(vec![
             group("first-row", vec![python(first.step)]),
             group(
@@ -320,16 +331,16 @@ async fn a_missing_cohort_member_withholds_rows_linked_through_another_cohort() 
                 &[
                     OwnerRow {
                         keys: &[
-                            OwnerKey::PeriodicStep("first"),
-                            OwnerKey::PeriodicStep("bridge-first"),
+                            OwnerKey::PeriodicStep(FIRST),
+                            OwnerKey::PeriodicStep(BRIDGE_FIRST),
                         ],
                         family: "schedule-cohort-probe",
                         cut: |_| true,
                     },
                     OwnerRow {
                         keys: &[
-                            OwnerKey::PeriodicStep("bridge-last"),
-                            OwnerKey::PeriodicStep("last"),
+                            OwnerKey::PeriodicStep(BRIDGE_LAST),
+                            OwnerKey::PeriodicStep(LAST),
                         ],
                         family: "schedule-cohort-probe",
                         cut: |_| true,
@@ -367,7 +378,7 @@ async fn a_missing_cohort_member_withholds_rows_linked_through_another_cohort() 
         }
         assert_eq!(
             withheld(&registry, "last-row").as_deref(),
-            (!last_bound).then_some("withheld:no_native_owner:last"),
+            (!last_bound).then_some("withheld:no_native_owner:expire-stale-sessions"),
         );
         handle.drain().await;
     }
