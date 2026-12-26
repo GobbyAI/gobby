@@ -540,9 +540,35 @@ fn approval_continuation_keeps_the_lease_that_consumed_the_token() {
         .run(async { tokio::time::timeout(Duration::from_secs(8), pending).await })
         .expect("approval settled")
         .expect("approval returned HTTP status");
-    assert_eq!(refused, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
     assert!(surface.runner.commands().is_empty());
+    assert_eq!(refused, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let pool = surface.fx.pool();
+    replay(
+        surface.fx.run(pool.capture_fence().scope(surface.send(
+            Method::POST,
+            &format!("/approve/{token}"),
+            operator(),
+            Body::empty(),
+        ))),
+        &case["reused_token"],
+    );
+    assert_eq!((surface.fx.execution(id), surface.fx.steps(id)), before);
+    assert!(surface.runner.commands().is_empty());
+
+    let (fresh_id, fresh_token) = approval(&surface, "approve");
+    replay(
+        surface.fx.run(pool.capture_fence().scope(surface.send(
+            Method::POST,
+            &format!("/approve/{fresh_token}"),
+            operator(),
+            Body::empty(),
+        ))),
+        &case["decision"],
+    );
+    surface.assert_persisted(fresh_id, &case["decided_database"]);
+    assert_eq!(surface.runner.commands(), vec!["synthetic echo approved"]);
 }
 
 fn approval(surface: &Surface, decision: &str) -> (Uuid, String) {
