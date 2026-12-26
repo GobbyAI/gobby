@@ -471,6 +471,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
     ) -> Value {
         let reference = &args.session_id;
         let keys = args.keys.as_str();
+        let api_key_owner = self.effects.native_gate.is_some()
+            && matches!(&ctx.caller, Some(ToolCaller::ApiKey { .. }));
+        if api_key_owner
+            && crate::mcp::in_process::ApiKeyDispatchCaller::from_context(ctx).is_none()
+        {
+            return unconfirmed();
+        }
         // Only a verified caller with a dispatch session reaches terminal effects.
         let (Some(caller), Some(sender)) = (&ctx.caller, ctx.session_id.as_deref()) else {
             return refused(
@@ -499,31 +506,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             Err(_) => return unconfirmed(),
         };
-        if !wake && speed_command(keys) {
-            return refused(
-                "send_keys_speed_command_forbidden",
-                "send_keys cannot toggle provider speed mode; ask the user to run it",
-            );
-        }
-        if wake {
-            let (Ok(sender_id), Ok(recipient)) =
-                (Uuid::parse_str(sender), Uuid::parse_str(&target.id))
-            else {
-                return unconfirmed();
-            };
-            let sender = if matches!(caller, ToolCaller::DaemonOwned { .. }) {
-                Sender::Daemon
-            } else {
-                Sender::Session(sender_id)
-            };
-            let facts = MailboxFacts(Arc::clone(&self.pool));
-            match recipient_policy(&facts, sender, &[recipient]).await {
-                Ok(withheld) if withheld.contains(&recipient) => {
-                    return refused(RECIPIENT_REFUSED, REFUSAL);
-                }
-                Ok(_) => {}
-                Err(_) => return unconfirmed(),
-            }
+        let forbidden_speed_command = !wake && speed_command(keys);
+        if !api_key_owner
+            && let Some(response) = self
+                .send_policy_refusal(caller, sender, &target.id, wake, forbidden_speed_command)
+                .await
+        {
+            return response;
         }
         // The gate and the write act only on the pane bound to the target. Python's gate falls
         // back to the pane the stored context names (storage/terminals.py:430); native never
@@ -553,7 +542,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                     return unconfirmed();
                 }
                 if let Some(response) = self
-                    .send_policy_refusal(sender, &target.id, wake, forbidden_speed_command)
+                    .send_policy_refusal(caller, sender, &target.id, wake, forbidden_speed_command)
                     .await
                 {
                     return response;
@@ -626,6 +615,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
 
     async fn send_policy_refusal(
         &self,
+        caller: &ToolCaller,
         sender: &str,
         target: &str,
         wake: bool,
@@ -638,13 +628,21 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             ));
         }
         if wake {
-            match self.effects.recipient_policy(sender, target).await {
-                Ok(RecipientPolicy::RecipientPolicy { withheld }) => {
-                    if withheld.iter().any(|session| session == target) {
-                        return Some(refused("message_recipient_not_allowed", RECIPIENT_REFUSAL));
-                    }
+            let (Ok(sender_id), Ok(recipient)) = (Uuid::parse_str(sender), Uuid::parse_str(target))
+            else {
+                return Some(unconfirmed());
+            };
+            let sender = if matches!(caller, ToolCaller::DaemonOwned { .. }) {
+                Sender::Daemon
+            } else {
+                Sender::Session(sender_id)
+            };
+            let facts = MailboxFacts(Arc::clone(&self.pool));
+            match recipient_policy(&facts, sender, &[recipient]).await {
+                Ok(withheld) if withheld.contains(&recipient) => {
+                    return Some(refused(RECIPIENT_REFUSED, REFUSAL));
                 }
-                // A failed policy read is a D84 divergence: Python's read cannot fail here.
+                Ok(_) => {}
                 Err(_) => return Some(unconfirmed()),
             }
         }
