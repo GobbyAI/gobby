@@ -9,7 +9,7 @@ use gobby_agents::capture::{Held, RunTerminal, StopOutcome, TerminalIncarnation}
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_core::bootstrap::HubDatabaseBootstrap;
-use gobby_core::family::{Extensions, FamilyContext};
+use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::process_identity::group::System;
 use gobby_core::route_family::BoxFut;
@@ -19,6 +19,7 @@ use gobby_runtime::managed::ManagedCredentials;
 use gobby_runtime::managed_credentials_for_home;
 use gobby_runtime::spawn_grant::{SpawnGrantRequest, issue_spawn_grant};
 use gobby_terminals::repository;
+use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -35,7 +36,7 @@ use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
 
-use super::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth, isolation};
+use super::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
 
 #[derive(Clone)]
 pub(crate) struct Binding {
@@ -80,25 +81,50 @@ impl Binding {
             return;
         };
         let Some(worker) = context.extension::<WorkerOps>() else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "worker",
+                "Native spawn host unavailable"
+            );
             return;
         };
         let Some(database_url) = &bootstrap.database_url else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "hub_database",
+                "Native spawn host unavailable"
+            );
             return;
         };
         let Some(machine) = gobby_core::machine::read_machine_id_from_home(home)
             .ok()
             .and_then(|id| id.parse().ok())
         else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "machine_identity",
+                "Native spawn host unavailable"
+            );
             return;
         };
         let config_home = home.to_owned();
         let Ok(Ok(installation)) =
             tokio::task::spawn_blocking(move || verify_srt_installation(&config_home)).await
         else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "sandbox",
+                "Native spawn host unavailable"
+            );
             return;
         };
         let front_door_url = format!("http://127.0.0.1:{}", bootstrap.daemon_port);
         let Some(user_home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "user_home",
+                "Native spawn host unavailable"
+            );
             return;
         };
         let context_for_launch = LaunchContext {
@@ -137,6 +163,7 @@ impl Binding {
                 home,
             ),
             bootstrap_path: self.bootstrap_path.clone(),
+            config: context.subscribe_config(),
             fence,
         };
         if let Ok(host) = SpawnHost::new(
@@ -153,6 +180,12 @@ impl Binding {
             let host = Arc::new(host.with_completion(completion).with_occupancy(occupancy));
             host.start_retirement_sweep();
             self.slot.send_replace(Some(host));
+        } else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "write_fence",
+                "Native spawn host unavailable"
+            );
         }
     }
 
@@ -173,6 +206,7 @@ struct HostIo {
     terminals: Arc<RunTerminals>,
     credentials: ManagedCredentials,
     bootstrap_path: PathBuf,
+    config: watch::Receiver<ConfigEpoch>,
     fence: WriteFence,
 }
 
@@ -242,6 +276,10 @@ async fn compensate_spawn(
 }
 
 impl SpawnIo for HostIo {
+    fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
+        Some(Arc::clone(&self.config.borrow().active_values))
+    }
+
     fn node_connected(&self, machine: Uuid) -> bool {
         self.nodes.registry.is_connected(machine)
     }
@@ -275,9 +313,11 @@ impl SpawnIo for HostIo {
         cwd: &'a str,
     ) -> BoxFut<'a, Option<LaunchPlan>> {
         Box::pin(async move {
-            let cwd = isolation::prepare(&self.pool, &self.home, self.machine, payload, cwd)
-                .await
-                .ok()?;
+            let (cwd, branch) =
+                isolation::prepare(&self.pool, &self.home, self.machine, payload, cwd)
+                    .await
+                    .ok()?;
+            let run = payload.run_id.parse().ok()?;
             let runtime = issue_spawn_grant(
                 &self.pool,
                 &self.credentials,
@@ -289,13 +329,23 @@ impl SpawnIo for HostIo {
                     machine: self.machine,
                     project: payload.project_id.parse().ok()?,
                     child: payload.session_id.parse().ok()?,
-                    run: payload.run_id.parse().ok()?,
+                    run,
                 },
             )
-            .await
-            .ok()?;
-            let (home, mut context, payload) =
+            .await;
+            let Ok(runtime) = runtime else {
+                tracing::warn!(run_id = %run, stage = "credential_grant", "Agent launch credential unavailable");
+                return None;
+            };
+            let (home, mut context, mut payload) =
                 (self.home.clone(), self.launch.clone(), payload.clone());
+            dispatch::add_isolation_context(
+                &mut payload.prompt,
+                payload.workspace.mode,
+                branch.as_deref(),
+                cwd.to_str()?,
+                &payload.source_root,
+            );
             context.cache_env.insert(
                 "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".to_owned(),
                 runtime.grant_path.to_str()?.to_owned(),
@@ -323,22 +373,11 @@ impl SpawnIo for HostIo {
         ))
     }
 
-    fn stop_unsettled_launch(&self, run: Uuid, terminal: Uuid) -> BoxFut<'_, bool> {
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
         Box::pin(async move {
-            let Ok(Some(row)) = self
-                .pool
-                .read_snapshot(async |tx| repository::get(tx, terminal).await)
-                .await
-            else {
-                return false;
-            };
-            if row.agent_run_id != Some(run) || row.machine_id != self.machine {
-                return false;
-            }
-            let port = self.terminals.terminal(run, terminal);
-            let bound = TerminalIncarnation::from(&row);
+            let port = self.terminals.terminal(run, terminal.terminal_id);
             matches!(
-                port.stop(Some(&bound), Duration::from_secs(10)).await,
+                port.stop(Some(&terminal), Duration::from_secs(10)).await,
                 Ok(Held::Attempt(StopOutcome::Confirmed))
             )
         })

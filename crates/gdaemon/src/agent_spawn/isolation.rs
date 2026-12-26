@@ -16,11 +16,12 @@ pub(super) async fn prepare(
     machine: Uuid,
     payload: &SpawnPayload,
     cwd: &str,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<(PathBuf, Option<String>)> {
     match payload.workspace.mode {
         SpawnMode::None | SpawnMode::Existing => {
             let cwd = PathBuf::from(cwd);
-            return Ok(tokio::task::spawn_blocking(move || cwd.canonicalize()).await??);
+            let cwd = tokio::task::spawn_blocking(move || cwd.canonicalize()).await??;
+            return Ok((cwd, None));
         }
         SpawnMode::Worktree | SpawnMode::Clone => {}
     }
@@ -71,7 +72,7 @@ pub(super) async fn prepare(
         bind(tx, run, project, child, machine, &record).await
     })
     .await?;
-    Ok(record.path)
+    Ok((record.path, Some(record.branch_name)))
 }
 
 async fn bind(

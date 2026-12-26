@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use gobby_agents::spawn_eligibility::MAX_AGENT_DEPTH;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 use crate::hub_launch::HubLaunchRequest;
@@ -17,39 +17,115 @@ use super::admission::Attempt;
 use super::preflight::Selection;
 use super::request::SpawnArgs;
 
-pub(super) fn payload(
-    attempt: &Attempt,
+const STANDING_SEAT_SUFFIX: &str = concat!(
+    "\n\nThis is an interactive standing seat. Remain available between turns and tasks. ",
+    "An idle prompt, completed task, or finished runbook does not end this seat. ",
+    "Call gobby-agents:end_agent_run only when explicitly directed to end the seat.",
+);
+
+pub(super) fn add_isolation_context(
+    prompt: &mut String,
+    mode: SpawnMode,
+    branch: Option<&str>,
+    cwd: &str,
+    source: &str,
+) {
+    let (title, path_label, source_label, action) = match mode {
+        SpawnMode::Worktree => (
+            "Worktree context",
+            "Worktree path",
+            "Main repo",
+            "Commit your changes to the worktree branch when done.",
+        ),
+        SpawnMode::Clone => (
+            "Clone context",
+            "Clone path",
+            "Source repo",
+            "Push your changes when ready to share with the original repository.",
+        ),
+        SpawnMode::None | SpawnMode::Existing => return,
+    };
+    let branch = branch.unwrap_or("unknown");
+    let context = format!(
+        "{title}\n- Branch: {branch}\n- {path_label}: {cwd}\n- {source_label}: {source}\n\n{action}\n\n---\n\n"
+    );
+    prompt.insert_str(0, &context);
+}
+
+pub(super) fn resolve_sandbox(
     selected: &Selection,
-    args: &SpawnArgs,
+    settings: Option<&Map<String, Value>>,
     write_grant: Option<&Value>,
-) -> SpawnPayload {
-    let id = &attempt.identity;
+) -> Option<Sandbox> {
+    let mut config = serde_json::to_value(Sandbox {
+        enabled: true,
+        backend: SandboxBackend::Srt,
+        mode: SandboxMode::Restrictive,
+        allow_network: false,
+        extra_read_paths: Vec::new(),
+        extra_write_paths: Vec::new(),
+        extra_deny_read_paths: Vec::new(),
+        extra_deny_write_paths: Vec::new(),
+        allowed_domains: Vec::new(),
+        denied_domains: Vec::new(),
+        allow_git_network: false,
+        allow_package_registries: false,
+        allow_unix_sockets: Vec::new(),
+    })
+    .ok()?;
+    if let Some(settings) = settings {
+        for (field, value) in config.as_object_mut()? {
+            if let Some(active) = settings.get(&format!("agent_sandbox.{field}")) {
+                *value = active.clone();
+            }
+        }
+    }
+    let mut sandbox: Sandbox = serde_json::from_value(config).ok()?;
+    if !sandbox.enabled || sandbox.backend != SandboxBackend::Srt {
+        return None;
+    }
     let trusted = selected
         .network
         .as_deref()
         .or_else(|| selected.body["network"].as_str())
         == Some("trusted");
-    let allowed_domains = if trusted {
-        serde_json::from_str::<Value>(include_str!(
+    if trusted {
+        let seed = serde_json::from_str::<Value>(include_str!(
             "../../../../src/gobby/data/sandbox/trusted_domains.json"
         ))
-        .ok()
-        .and_then(|seed| {
-            seed["categories"].as_object().map(|categories| {
-                categories
-                    .values()
-                    .filter_map(Value::as_array)
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-        })
-        .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+        .ok()?;
+        for domains in seed["categories"].as_object()?.values() {
+            for domain in domains.as_array()? {
+                sandbox.allowed_domains.push(domain.as_str()?.to_owned());
+            }
+        }
+        sandbox.allow_git_network = true;
+        sandbox.allow_package_registries = true;
+    }
+    if let Some(roots) = write_grant.and_then(|grant| grant["canonical_roots"].as_array()) {
+        for entry in roots {
+            let root = entry.as_str()?;
+            if !sandbox.extra_write_paths.iter().any(|path| path == root) {
+                sandbox.extra_write_paths.push(root.to_owned());
+            }
+        }
+    }
+    Some(sandbox)
+}
+
+pub(super) fn payload(
+    attempt: &Attempt,
+    selected: &Selection,
+    args: &SpawnArgs,
+    sandbox: Sandbox,
+) -> SpawnPayload {
+    let id = &attempt.identity;
     let timeout = selected.run_timeout(args).unwrap_or_default() as u64;
+    let execution_mode = selected.execution_mode(args);
+    let mut prompt = args.prompt.clone();
+    if execution_mode == "interactive" {
+        prompt.push_str(STANDING_SEAT_SUFFIX);
+    }
     let mode = if selected.checkout.cwd == selected.root {
         selected.checkout.mode
     } else {
@@ -86,30 +162,10 @@ pub(super) fn payload(
         }),
         provider: selected.provider.clone(),
         model: selected.model.clone(),
-        prompt: args.prompt.clone(),
+        prompt,
         provider_args: Vec::new(),
         reasoning_effort: selected.reasoning(args).effective_effort,
-        sandbox: Sandbox {
-            enabled: true,
-            backend: SandboxBackend::Srt,
-            mode: SandboxMode::Restrictive,
-            allow_network: false,
-            extra_read_paths: Vec::new(),
-            extra_write_paths: write_grant
-                .and_then(|grant| grant["canonical_roots"].as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-            extra_deny_read_paths: Vec::new(),
-            extra_deny_write_paths: Vec::new(),
-            allowed_domains,
-            denied_domains: Vec::new(),
-            allow_git_network: trusted,
-            allow_package_registries: trusted,
-            allow_unix_sockets: Vec::new(),
-        },
+        sandbox,
         timeout_seconds: timeout,
         source_root: selected.root.clone(),
         build_root: selected.build_root.clone(),
@@ -123,7 +179,7 @@ pub(super) fn payload(
             .resume
             .as_ref()
             .map(|resume| resume.target.provider_thread.clone()),
-        execution_mode: args.execution_mode.clone(),
+        execution_mode: Some(execution_mode.to_owned()),
         code_index_preflight: None,
         task_id: args.task_id.clone(),
         extra_env: Default::default(),
@@ -159,7 +215,10 @@ pub(super) async fn run(
             .unwrap_or(&payload.source_root);
         plan = match tokio::time::timeout_at(deadline, host.io.prepare_hub(&payload, cwd)).await {
             Ok(Some(plan)) => plan,
-            Ok(None) | Err(_) => return LaunchOutcome::NotDispatched,
+            Ok(None) | Err(_) => {
+                tracing::warn!(run_id = %attempt.identity.run_id, stage = "prepare", "Agent launch preparation unavailable");
+                return LaunchOutcome::NotDispatched;
+            }
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         LaunchRoute::Hub(HubLaunchRequest {
@@ -181,6 +240,12 @@ pub(super) async fn run(
     };
     if !host.authorized().await {
         return LaunchOutcome::InDoubt;
+    }
+    if attempt.identity.machine_id == host.machine && !host.record_dispatch(attempt).await {
+        return LaunchOutcome::NotDispatched;
+    }
+    if Instant::now() >= deadline {
+        return LaunchOutcome::NotDispatched;
     }
     let result = tokio::time::timeout_at(
         deadline,

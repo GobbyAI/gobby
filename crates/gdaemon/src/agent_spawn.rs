@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gobby_agents::capture::TerminalIncarnation;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_core::mcp::ToolContext;
@@ -27,14 +28,14 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_sessions::mutate::SessionLock;
 use gobby_terminals::workspace_placement::{PlacementAttempt, is_settled, reservation_absent};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
-use crate::node_commands::SpawnPayload;
+use crate::node_commands::{SpawnMode, SpawnPayload};
 
 use self::admission::{Attempt, Reservation};
 use self::request::{SpawnArgs, refusal, routed_refusal};
@@ -70,15 +71,13 @@ pub trait SpawnIo: Send + Sync {
         Box::pin(async move { Some(root.to_owned()) })
     }
 
-    fn compensate(&self, _: Uuid, _: bool) -> BoxFut<'_, bool> {
-        Box::pin(async { true })
-    }
+    fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool>;
 
-    fn stop_unsettled_launch(&self, _: Uuid, _: Uuid) -> BoxFut<'_, bool> {
-        Box::pin(async { false })
-    }
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool>;
 
     fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>>;
+
+    fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>>;
 }
 
 pub struct LaunchPlan {
@@ -252,7 +251,9 @@ impl SpawnHost {
             .transaction(None, async |tx| {
                 // Task claims take the task row before session-variable locks.
                 let locked_task = match args.task_id.as_deref() {
-                    Some(reference) => admission::lock_task(tx, selection.project, reference).await?,
+                    Some(reference) => {
+                        admission::lock_task(tx, selection.project, reference).await?
+                    }
                     None => None,
                 };
                 let actor = &selection.authority.actor;
@@ -320,6 +321,15 @@ impl SpawnHost {
                 selection.effort = current.effort;
                 selection.body = current.body;
                 selection.resume = current.resume;
+                let settings = self.io.sandbox_settings();
+                let Some(sandbox) =
+                    dispatch::resolve_sandbox(&selection, settings.as_deref(), grant.as_ref())
+                else {
+                    return Ok(Err(routed_refusal(
+                        "sandbox_required",
+                        "Native spawn requires an enabled SRT sandbox policy",
+                    )));
+                };
                 admission::prepare(
                     self,
                     tx,
@@ -327,9 +337,10 @@ impl SpawnHost {
                     &args,
                     locked_task,
                     &reservation,
-                    grant.as_ref(),
+                    (grant.as_ref(), &sandbox),
                 )
                 .await
+                .map(|result| result.map(|attempt| (attempt, sandbox)))
             })
             .await;
         if let Some(attempt) = reservation.placement
@@ -343,8 +354,8 @@ impl SpawnHost {
             self.release_placement(attempt);
         }
         let result = result.map_err(|_| SpawnError::Failed)?;
-        let attempt = match result {
-            Ok(attempt) => attempt,
+        let (attempt, sandbox) = match result {
+            Ok(prepared) => prepared,
             Err(refusal) => return Ok(refusal),
         };
         let id = &attempt.identity;
@@ -372,8 +383,24 @@ impl SpawnHost {
                 },
             })
         };
-        let mut payload = dispatch::payload(&attempt, &selection, &args, grant.as_ref());
+        let mut payload = dispatch::payload(&attempt, &selection, &args, sandbox);
         payload.credential_authority_roots = credential_roots;
+        if !remote {
+            let mode = if selection.checkout.worktree.is_some() {
+                SpawnMode::Worktree
+            } else if selection.checkout.clone.is_some() {
+                SpawnMode::Clone
+            } else {
+                SpawnMode::None
+            };
+            dispatch::add_isolation_context(
+                &mut payload.prompt,
+                mode,
+                selection.checkout.branch.as_deref(),
+                &selection.checkout.cwd,
+                &selection.root,
+            );
+        }
         let run = id.run_id;
         let terminal = id.terminal_id;
         let (response, receipt) = tokio::sync::oneshot::channel();
@@ -391,7 +418,7 @@ impl SpawnHost {
             work.spawn(FenceCapture::carry(async move {
                 tokio::select! {
                     _ = stop.wait_for(|stopping| *stopping) => {}
-                    () = host.execute(attempt, payload, args.claim, args.cleanup_isolation_on_failure, response) => {}
+                    () = host.execute(attempt, payload, args, response) => {}
                 }
             }));
         }
@@ -474,16 +501,18 @@ impl SpawnHost {
         &self,
         attempt: Attempt,
         payload: SpawnPayload,
-        claim: bool,
-        clean_isolation: bool,
+        args: SpawnArgs,
         response: tokio::sync::oneshot::Sender<RemoteAnswer>,
     ) {
-        let prompt = payload.prompt.clone();
+        let clean_isolation = args.cleanup_isolation_on_failure;
         match dispatch::run(self, &attempt, payload).await {
             LaunchOutcome::HubReply(reply) if reply.success => {
                 let id = &attempt.identity;
                 let receipt_terminal = reply.terminal_id.as_deref().and_then(|id| id.parse().ok());
-                let receipt_child = reply.child_session_id.as_deref().and_then(|id| id.parse().ok());
+                let receipt_child = reply
+                    .child_session_id
+                    .as_deref()
+                    .and_then(|id| id.parse().ok());
                 if receipt_terminal != id.terminal_id
                     || reply.run_id.parse::<Uuid>().ok() != Some(id.run_id)
                     || receipt_child != Some(id.child_session_id)
@@ -494,12 +523,13 @@ impl SpawnHost {
                 let started = self
                     .pool
                     .transaction(None, async |tx| {
-                        settle::started(tx, &attempt, claim, reply.pid).await
+                        settle::started(tx, &attempt, args.claim, reply.pid).await
                     })
                     .await;
                 if started.is_ok_and(|started| started) {
                     self.release_settled_placement(&attempt).await;
-                    self.health_check(&attempt, &prompt, clean_isolation).await;
+                    self.health_check(&attempt, &args.prompt, clean_isolation)
+                        .await;
                 } else {
                     tracing::warn!(run_id = %id.run_id, stage = "settle_start", "Agent start was not committed");
                     let stopping = if let Some(terminal) = receipt_terminal {
@@ -561,7 +591,14 @@ impl SpawnHost {
         let committed = self
             .pool
             .transaction(None, async |tx| {
-                settle::failed(tx, attempt, "error", error, attempt.identity.machine_id == self.machine).await
+                settle::failed(
+                    tx,
+                    attempt,
+                    "error",
+                    error,
+                    attempt.identity.machine_id == self.machine,
+                )
+                .await
             })
             .await;
         if !committed.is_ok_and(|committed| committed) {
@@ -569,7 +606,8 @@ impl SpawnHost {
         }
         self.release_settled_placement(attempt).await;
         if attempt.identity.machine_id == self.machine {
-            self.finish_retirement(attempt.identity.run_id, clean_isolation).await;
+            self.finish_retirement(attempt.identity.run_id, clean_isolation)
+                .await;
         }
         if let Some(completion) = &self.completion {
             let _ = completion

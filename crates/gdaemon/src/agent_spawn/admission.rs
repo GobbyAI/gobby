@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::agent_spawn_facts::{active_spawn_counts, slot_cap};
 use crate::hub_launch::composition::LaunchIdentity;
+use crate::node_commands::Sandbox;
 
+use super::SpawnHost;
 use super::preflight::Selection;
 use super::request::{SpawnArgs, refusal, routed_refusal};
 
@@ -64,14 +66,14 @@ pub(super) enum Seat {
     Resumed { previous_run: Option<Uuid> },
 }
 
-struct Task {
+pub(super) struct Task {
     id: Uuid,
     seq: Option<i32>,
     claimant: Option<Uuid>,
     actionable: bool,
 }
 
-async fn task(
+pub(super) async fn lock_task(
     tx: &Transaction<'_>,
     project: Uuid,
     reference: &str,
@@ -99,14 +101,17 @@ async fn task(
 }
 
 pub(super) async fn prepare(
+    host: &SpawnHost,
     tx: &Transaction<'_>,
     selection: &Selection,
     args: &SpawnArgs,
-    local: Uuid,
-    generation: Uuid,
+    locked_task: Option<Task>,
     reservation: &Reservation,
-    write_grant: Option<&Value>,
+    launch_policy: (Option<&Value>, &Sandbox),
 ) -> anyhow::Result<Result<Attempt, Value>> {
+    let (write_grant, sandbox) = launch_policy;
+    let local = host.machine;
+    let generation = host.generation;
     let parent = selection.authority.parent.id;
     let actor = selection.authority.actor.id;
     let project = selection.project;
@@ -143,7 +148,7 @@ pub(super) async fn prepare(
         }
     }
     let task = match args.task_id.as_deref() {
-        Some(reference) => match task(tx, project, reference).await? {
+        Some(reference) => match locked_task {
             Some(task) => {
                 if !task.actionable && !args.allow_closed_task {
                     let display = task
@@ -194,7 +199,12 @@ pub(super) async fn prepare(
         .workflow
         .as_deref()
         .or_else(|| selection.body["workflows"]["pipeline"].as_str());
-    let mode = args.execution_mode.as_deref().unwrap_or("terminal");
+    let mode = selection.execution_mode(args);
+    if !matches!(mode, "one_shot" | "interactive") {
+        return Ok(Err(refusal(
+            "execution_mode must be one_shot or interactive",
+        )));
+    }
     let resolved_reasoning = selection.reasoning(args);
     let reasoning = SpawnVariableReasoning {
         requested_effort: resolved_reasoning.requested_effort.as_deref(),
@@ -231,6 +241,8 @@ pub(super) async fn prepare(
         variables.insert("seat_context".into(), json!(context));
     }
     let cwd = &selection.checkout.cwd;
+    let sandbox = serde_json::to_value(sandbox)?;
+    let sandbox = sandbox.as_object().unwrap_or(&empty);
     let mut metadata = build_resume_metadata(&ResumeLaunchFacts {
         provider: &selection.provider,
         model: selection.model.as_deref(),
@@ -239,7 +251,7 @@ pub(super) async fn prepare(
         reasoning_required: reasoning.required,
         reasoning_status: reasoning.status,
         reasoning_message: resolved_reasoning.message.as_deref(),
-        sandbox_config: &empty,
+        sandbox_config: sandbox,
         cwd,
         project_id: &project_text,
         project_path: &selection.root,
@@ -261,6 +273,14 @@ pub(super) async fn prepare(
     });
     metadata["caller_session_id"] = json!(actor);
     metadata["spawn_host_generation"] = json!(generation);
+    metadata["execution_mode"] = json!(mode);
+    if mode == "interactive" && selection.body["idle_ttl_seconds"].is_number() {
+        metadata["idle_ttl_seconds"] = selection.body["idle_ttl_seconds"].clone();
+    }
+    if selection.machine == local {
+        metadata["native_spawn_phase"] = json!("prepare");
+        metadata["native_spawn_cleanup"] = json!(args.cleanup_isolation_on_failure);
+    }
     let seat = match &selection.resume {
         Some(resume) => {
             let previous_run = resume.target.agent_run_id;

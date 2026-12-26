@@ -765,7 +765,28 @@ impl ManagedCredentials {
         }
     }
 
-    /// `heartbeat` (:123-128): `heartbeat_daemon(machine, 2 minutes)`.
+    /// Exact, unrevoked generations of a local agent run, including an incomplete revoke.
+    pub async fn outstanding_agent_generations(
+        &self,
+        run: Uuid,
+    ) -> Result<Vec<i32>, CredentialError> {
+        let client = self.pool.get().await.map_err(|error| issuance(&error))?;
+        let auth = auth_schema(&client).await.map_err(Failure::into_issuance)?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT credential_generation FROM {auth}.managed_binding_states($1)
+                     WHERE managed_execution_id = $2 AND agent_run_id = $2 AND owner_kind = 'agent_run'"
+                ),
+                &[&self.machine_id, &run],
+            )
+            .await
+            .map_err(|error| issuance(&error))?;
+        rows.iter()
+            .map(|row| row.try_get(0).map_err(|_| CredentialError::Issuance))
+            .collect()
+    }
+
     pub(super) async fn heartbeat(&self) -> Result<(), CredentialError> {
         let auth = self.auth_schema().await.map_err(Failure::into_issuance)?;
         self.write(

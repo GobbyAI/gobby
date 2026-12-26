@@ -107,7 +107,8 @@ impl SpawnHost {
                 };
                 tx.query_opt(
                     "SELECT r.id, r.child_session_id, r.parent_session_id, ter.id,
-                        r.resume_metadata_json->'resumed_spawn', ter.spawn_key
+                        r.resume_metadata_json->'resumed_spawn', ter.spawn_key,
+                        COALESCE(r.resume_metadata_json -> 'native_spawn_cleanup' = 'true'::jsonb, false)
                  FROM task_dispatch_mutex d JOIN tasks t ON t.id = d.task_id
                  JOIN agent_runs r ON r.id = d.run_id JOIN terminals ter ON ter.id = r.terminal_id
                  WHERE t.project_id = $1 AND t.id = $2
@@ -181,6 +182,7 @@ impl SpawnHost {
                     &prior,
                     "cancelled",
                     "Prior lease did not launch the agent",
+                    true,
                 )
                 .await
             })
@@ -188,6 +190,8 @@ impl SpawnHost {
             .map_err(|_| SpawnError::Failed)?;
         if settled {
             self.release_settled_placement(&prior).await;
+            let clean = row.try_get(6).map_err(|_| SpawnError::Failed)?;
+            self.finish_retirement(run_id, clean).await;
         }
         Ok(())
     }

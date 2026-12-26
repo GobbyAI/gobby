@@ -3,6 +3,9 @@ use gobby_core::postgres_pool::Transaction;
 use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_tasks::write::claims::record_successful_claim;
 use gobby_tasks::write::dispatch_mutex::clear_dispatch_mutex_by_run_in;
+use gobby_tasks::write::run_claim_release::{
+    ClaimKind, RunClaim, lock_run_claim_in, release_run_claim_in,
+};
 use gobby_terminals::repository;
 use gobby_terminals::workspace_placement::{bind_owned, rollback_owned};
 use serde_json::json;
@@ -52,7 +55,8 @@ pub(super) async fn started(
     if tx
         .execute(
             "UPDATE agent_runs SET status = 'running', started_at = COALESCE(started_at, now()),
-         updated_at = now(), pid = COALESCE($4, pid)
+         updated_at = now(), pid = COALESCE($4, pid),
+         resume_metadata_json = resume_metadata_json - 'native_spawn_phase'
          WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
          AND status IN ('pending', 'running')",
             &[&run, &child, &id.machine_id, &pid],
@@ -71,12 +75,14 @@ pub(super) async fn started(
             "launch placement is no longer owned"
         );
     }
-    tx.execute(
-        "UPDATE sessions SET status = 'active', updated_at = now()
+    let updated = tx
+        .execute(
+            "UPDATE sessions SET status = 'active', updated_at = now()
          WHERE id = $1 AND agent_run_id = $2",
-        &[&child, &run],
-    )
-    .await?;
+            &[&child, &run],
+        )
+        .await?;
+    anyhow::ensure!(updated == 1, "launch seat is no longer owned");
     if let Some(task) = attempt.claimed_task {
         transfer_claim(tx, attempt, task).await?;
     }
@@ -132,6 +138,7 @@ pub(super) async fn failed(
     attempt: &Attempt,
     status: &'static str,
     error: &str,
+    retire_grant: bool,
 ) -> anyhow::Result<bool> {
     let id = &attempt.identity;
     let run = id.run_id;
@@ -145,11 +152,13 @@ pub(super) async fn failed(
     .await?;
     let changed = tx
         .query_opt(
-            "UPDATE agent_runs SET status = $4, error = $5, completed_at = now(), updated_at = now()
+            "UPDATE agent_runs SET status = $4, error = $5, completed_at = now(), updated_at = now(),
+             resume_metadata_json = CASE WHEN $6 THEN COALESCE(resume_metadata_json, '{}'::jsonb)
+                 || '{\"native_spawn_phase\":\"retire\"}'::jsonb ELSE resume_metadata_json END
          WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
            AND status IN ('pending', 'running') AND ($4 <> 'cancelled' OR status = 'pending')
          RETURNING started_at IS NOT NULL",
-            &[&run, &child, &id.machine_id, &status, &error],
+            &[&run, &child, &id.machine_id, &status, &error, &retire_grant],
         )
         .await?;
     let Some(changed) = changed else {
@@ -181,8 +190,44 @@ pub(super) async fn failed(
         )
         .await?;
     }
-    clear_dispatch_mutex_by_run_in(tx, run).await?;
+    if !retire_grant {
+        clear_dispatch_mutex_by_run_in(tx, run).await?;
+    }
     Ok(true)
+}
+
+pub(super) async fn release_retired_run_claim(
+    tx: &Transaction<'_>,
+    run: Uuid,
+    machine: Uuid,
+) -> anyhow::Result<()> {
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT task_id, child_session_id, claimed_session_id FROM agent_runs
+             WHERE id = $1 AND machine_id = $2 AND started_at IS NOT NULL
+             AND task_id IS NOT NULL AND child_session_id = claimed_session_id
+             AND resume_metadata_json ->> 'native_spawn_phase' = 'retire'",
+            &[&run, &machine],
+        )
+        .await?
+    {
+        let claim = RunClaim {
+            run_id: run,
+            task_id: row.try_get(0)?,
+            session_id: row.try_get(1)?,
+            claimer: row.try_get(2)?,
+            kind: ClaimKind::Owned {
+                owner_may_resume: false,
+            },
+        };
+        if lock_run_claim_in(tx, &claim).await?.is_none()
+            && release_run_claim_in(tx, &claim, chrono::Utc::now()).await?
+        {
+            return Ok(());
+        }
+    }
+    clear_dispatch_mutex_by_run_in(tx, run).await?;
+    Ok(())
 }
 
 pub(super) fn health_error(snapshot: Option<&str>, prompt: &str) -> String {

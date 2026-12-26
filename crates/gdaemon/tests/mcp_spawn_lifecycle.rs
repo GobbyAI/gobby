@@ -325,6 +325,38 @@ fn a_remote_spawn_carries_the_bound_bootstrap_roots_from_the_hub() -> Result<()>
 }
 
 #[test]
+fn a_remote_spawn_carries_the_daemon_sandbox_policy() -> Result<()> {
+    let settings = Map::from_iter([
+        (
+            "agent_sandbox.extra_deny_read_paths".into(),
+            json!(["/fixture/private"]),
+        ),
+        (
+            "agent_sandbox.allowed_domains".into(),
+            json!(["fixture.example"]),
+        ),
+    ]);
+    fixture(
+        FakeIo {
+            sandbox_settings: Some(Arc::new(settings)),
+            ..FakeIo::default()
+        },
+        async |_, registry, io| {
+            let mut args = spawn_arguments();
+            args["machine"] = json!(NODE);
+            assert_eq!(call(registry, PARENT, args).await?["success"], true);
+            let sandbox = io.received_sandbox.lock().unwrap();
+            let sandbox = sandbox.as_ref().unwrap();
+            assert!(sandbox.enabled);
+            assert!(!sandbox.allow_network);
+            assert_eq!(sandbox.extra_deny_read_paths, ["/fixture/private"]);
+            assert_eq!(sandbox.allowed_domains, ["fixture.example"]);
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn expired_local_resume_reuses_the_recorded_child_session() -> Result<()> {
     fixture(FakeIo::default(), async |pool, registry, io| {
         let client = pool.get().await?;
@@ -420,13 +452,21 @@ fn hub_refusal_settles_the_attempt_and_keeps_the_parent_claim() -> Result<()> {
             let answer = call(registry, PARENT, args).await?;
             let run = read_id(&answer, "run_id");
             wait_for_status(pool, run, "error").await?;
-            let row = pool.get().await?.query_one(
-                "SELECT r.error, t.claimed_by_session_id,
-                        EXISTS(SELECT 1 FROM task_dispatch_mutex WHERE run_id = r.id),
-                        EXISTS(SELECT 1 FROM terminals WHERE agent_run_id = r.id AND state <> 'exited')
-                 FROM agent_runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1",
-                &[&run],
-            ).await?;
+            let row = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(row) = pool.get().await?.query_opt(
+                        "SELECT r.error, t.claimed_by_session_id,
+                                EXISTS(SELECT 1 FROM task_dispatch_mutex WHERE run_id = r.id),
+                                EXISTS(SELECT 1 FROM terminals WHERE agent_run_id = r.id AND state <> 'exited')
+                         FROM agent_runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = $1
+                           AND NOT r.resume_metadata_json ? 'native_spawn_phase'",
+                        &[&run],
+                    ).await? {
+                        break Ok::<_, anyhow::Error>(row);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("launch retirement did not finish")??;
             let error: String = row.get(0);
             assert!(!error.contains("Synthetic prompt."));
             assert_eq!(row.get::<_, Uuid>(1).to_string(), PARENT);
@@ -753,7 +793,7 @@ fn a_spawn_keeps_the_definition_timeout_and_prompt_only_seat_context() -> Result
             .execute(
                 "UPDATE agent_definitions SET definition_json = definition_json || $1
                  WHERE name = 'synthetic-open-recipient'",
-                &[&json!({"timeout": 45})],
+                &[&json!({"timeout": 45, "execution_mode": "interactive", "idle_ttl_seconds": 180})],
             )
             .await?;
         let context = json!({"first_job": "Synthetic first job", "worktree": null});
@@ -766,7 +806,9 @@ fn a_spawn_keeps_the_definition_timeout_and_prompt_only_seat_context() -> Result
             .get()
             .await?
             .query_one(
-                "SELECT r.timeout_seconds, v.variables -> 'seat_context'
+                "SELECT r.timeout_seconds, v.variables -> 'seat_context',
+                        r.resume_metadata_json ->> 'execution_mode',
+                        r.resume_metadata_json -> 'idle_ttl_seconds'
                  FROM agent_runs r JOIN session_variables v ON v.session_id = r.child_session_id
                  WHERE r.id = $1",
                 &[&run],
@@ -774,6 +816,8 @@ fn a_spawn_keeps_the_definition_timeout_and_prompt_only_seat_context() -> Result
             .await?;
         assert_eq!(row.get::<_, Option<f32>>(0), Some(45.0));
         assert_eq!(row.get::<_, Option<Value>>(1), Some(context));
+        assert_eq!(row.get::<_, String>(2), "interactive");
+        assert_eq!(row.get::<_, Value>(3), json!(180));
         Ok(())
     })
 }

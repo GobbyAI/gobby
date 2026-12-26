@@ -41,6 +41,16 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub(super) fn execution_mode<'a>(&'a self, args: &'a SpawnArgs) -> &'a str {
+        args.execution_mode.as_deref().unwrap_or_else(|| {
+            if self.resume.is_some() {
+                "interactive"
+            } else {
+                self.body["execution_mode"].as_str().unwrap_or("one_shot")
+            }
+        })
+    }
+
     pub(super) fn run_timeout(&self, args: &SpawnArgs) -> Option<f64> {
         args.timeout
             .or_else(|| self.body["timeout"].as_f64())

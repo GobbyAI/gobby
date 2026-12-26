@@ -1,6 +1,7 @@
 //! Spawn contracts through the dormant native tool with synthetic host effects.
 
 use anyhow::Result;
+use gobby_agents::capture::TerminalIncarnation;
 use gobby_core::family::Extensions;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -12,8 +13,9 @@ use gobby_daemon::hub_launch::composition::{
     AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute,
 };
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_daemon::node_commands::Sandbox;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -66,6 +68,8 @@ struct FakeIo {
     revoke_needs_retry: AtomicBool,
     bound_credential_roots: Vec<String>,
     received_credential_roots: Mutex<Vec<String>>,
+    sandbox_settings: Option<Arc<Map<String, Value>>>,
+    received_sandbox: Mutex<Option<Sandbox>>,
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
 }
@@ -77,6 +81,10 @@ impl SpawnIo for FakeIo {
 
     fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
         Box::pin(async { Some(self.bound_credential_roots.clone()) })
+    }
+
+    fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
+        self.sandbox_settings.clone()
     }
 
     fn launch<'a>(
@@ -132,6 +140,7 @@ impl SpawnIo for FakeIo {
                 LaunchRoute::Node(payload) => {
                     *self.received_credential_roots.lock().unwrap() =
                         payload.credential_authority_roots.clone();
+                    *self.received_sandbox.lock().unwrap() = Some(payload.sandbox.clone());
                     self.node.fetch_add(1, Ordering::SeqCst);
                     if self.lose_node_reply {
                         LaunchOutcome::InDoubt
@@ -147,12 +156,12 @@ impl SpawnIo for FakeIo {
         })
     }
 
-    fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, ()> {
+    fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
         Box::pin(async move {
             if self.revoke_unavailable {
                 self.revoke_needs_retry.store(true, Ordering::SeqCst);
                 self.compensation_finished.notify_one();
-                return;
+                return false;
             }
             if let Some(credentials) = &self.credentials {
                 let outcome = credentials
@@ -162,7 +171,7 @@ impl SpawnIo for FakeIo {
                 if !outcome.completed {
                     self.revoke_needs_retry.store(true, Ordering::SeqCst);
                     self.compensation_finished.notify_one();
-                    return;
+                    return false;
                 }
             }
             *self.compensated_run.lock().unwrap() = Some((run, clean_isolation));
@@ -170,6 +179,14 @@ impl SpawnIo for FakeIo {
                 self.cleanup_count.fetch_add(1, Ordering::SeqCst);
             }
             self.compensation_finished.notify_one();
+            true
+        })
+    }
+
+    fn stop_unsettled_launch(&self, _: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
+        Box::pin(async move {
+            *self.stopped_terminal.lock().unwrap() = Some(terminal.terminal_id);
+            !self.stop_unconfirmed
         })
     }
 
