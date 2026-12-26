@@ -3,6 +3,7 @@
 pub mod attachment_delivery;
 mod inbound_store;
 pub mod ingress;
+mod native_actions;
 mod operator_io;
 pub mod outbound;
 pub mod providers;
@@ -34,7 +35,8 @@ use gobby_sessions::mutate::StatusSink;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use self::inbound_store::HubInboundStore;
+use self::inbound_store::{Answers, HubInboundStore};
+use self::native_actions::NativeActions;
 use self::operator_io::NativeOperator;
 use self::outbound::{NativeSend, NativeSendParts, NoEvents};
 
@@ -194,10 +196,21 @@ impl CommsActivation {
         ));
         let (operator, transcriber) =
             NativeOperator::new(&inputs, view.clone(), sender, operator, files_home, &config);
+        let answers = match inputs.actions {
+            CommsActions::Supplied(actions) => Answers::Supplied(actions),
+            CommsActions::Native(wakes) => Answers::native(NativeActions::new(
+                Arc::clone(&inputs.pool),
+                inputs.machine_id,
+                view.clone(),
+                Arc::clone(&telegram),
+                operator.clone(),
+                wakes,
+            )),
+        };
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
-            inputs.actions,
+            answers,
             Arc::clone(&telegram),
             operator.clone(),
             threads,
@@ -315,9 +328,10 @@ impl CommsActivation {
         Some(self.telegram.publisher())
     }
 
-    /// Takes committed session status effects, to reconcile the operator targets they end.
+    /// Takes committed session status effects, to deliver what waits for a resumed session and
+    /// to reconcile the operator targets an ended one held. Call it on the daemon's runtime.
     pub fn status_listener(&self) -> StatusSink {
-        Arc::new(|_| {})
+        self.operator.status_listener()
     }
 
     /// Last observed platform thread for this channel and session.
