@@ -977,3 +977,6 @@ impl BackendSupervisor {
 #[cfg(all(test, unix))]
 #[path = "periodic_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod native_generation;
