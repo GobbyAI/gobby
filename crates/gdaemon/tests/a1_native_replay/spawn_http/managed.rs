@@ -43,12 +43,18 @@ async fn seed_managed(run: &RunContext<'_>) -> Result<(Value, Seeded), String> {
 fn spawn_http_bound_managed_host_gets_verified_launcher_identity() {
     in_fresh_run(None, async |run| {
         let (mut request, seeded) = seed_managed(run).await?;
+        let other_case = spawn_case("agents_http_batch_web_chat");
+        let other = seed_recording(run, &other_case, &recording(&other_case.name)).await?;
+        assert_ne!(other.project_id, seeded.project_id);
         let family = Box::leak(Box::new(AgentsFamily::new()));
         let (_lease, receiver) = watch::channel(LeaseState::Active);
         let io = Arc::new(FakeIo::for_http(false));
         let (door, frames, _) =
             spawn_door_with_host(run, family, receiver, Some(Arc::clone(&io))).await?;
-        let headers = [bearer(run.operator)];
+        let headers = [
+            bearer(run.operator),
+            ("x-gobby-project-id".to_owned(), other.project_id),
+        ];
 
         let db_before = write_state(run.db).await?;
         for field in ["caller_session_id", "project_id", "origin_machine_id"] {
