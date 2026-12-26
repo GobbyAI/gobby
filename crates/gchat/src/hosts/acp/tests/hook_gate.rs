@@ -2,17 +2,17 @@ use std::future::pending;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gobby_core::acp::{PreToolCallback, PreToolDecision};
 use gobby_core::family::websocket::{WsFrame, WsSendRefused, WsSender};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
-use super::{TIMEOUT, permission_exchange, permission_reply};
+use super::super::permission_callback;
+use super::{TIMEOUT, permission_exchange};
 use crate::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
-use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolRefusal, TurnHooks, TurnPolicy};
+use crate::turn_hooks::{TurnHooks, TurnPolicy};
 use crate::turn_output::{TurnNotifications, TurnStreamError};
 use crate::ws_heartbeat::ChatState;
 use crate::ws_turn::{
@@ -27,15 +27,6 @@ enum Hook {
     Ask,
     Failure,
     Timeout,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Gate {
-    Unchanged,
-    Replaced,
-    Denied,
-    Asked,
-    Failed,
 }
 
 struct Port {
@@ -145,7 +136,7 @@ impl WsSender for ReadPolicy {
     }
 }
 
-async fn exchange(hook: Hook, offer_once: bool) -> (Value, Vec<LifecycleEvent>, Option<Gate>) {
+async fn exchange(hook: Hook, offer_once: bool) -> (Value, Vec<LifecycleEvent>) {
     let request = TurnRequest {
         target: TurnIdentity {
             conversation_id: "fixture-conversation".into(),
@@ -175,41 +166,7 @@ async fn exchange(hook: Hook, offer_once: bool) -> (Value, Vec<LifecycleEvent>, 
         Arc::new(Mutex::default()),
         TurnNotifications::new(Arc::new(ReadPolicy), &request, "fixture-message".into()),
     );
-    let observed = Arc::new(Mutex::new(None));
-    let seen = observed.clone();
-    let callback: PreToolCallback = Arc::new(move |request| {
-        assert_eq!(request.tool_use_id.as_deref(), Some("read-1"));
-        assert!(request.permission.is_some());
-        let hooks = hooks.clone();
-        let seen = seen.clone();
-        Box::pin(async move {
-            let answer = hooks
-                .before_tool(ToolCall {
-                    name: request.tool_name,
-                    input: request.tool_input,
-                    tool_use_id: request.tool_use_id,
-                })
-                .await;
-            let (gate, reply) = match answer.gate {
-                ToolGate::Allow(input @ ToolInput::Unchanged(_)) => {
-                    (Gate::Unchanged, permission_reply(input))
-                }
-                ToolGate::Allow(input @ ToolInput::Replaced(_)) => {
-                    (Gate::Replaced, permission_reply(input))
-                }
-                ToolGate::Ask(_) => (Gate::Asked, PreToolDecision::Deny { reason: None }),
-                ToolGate::Refuse(ToolRefusal::Hook(_)) => {
-                    (Gate::Denied, PreToolDecision::Deny { reason: None })
-                }
-                ToolGate::Refuse(ToolRefusal::HookFailed) => {
-                    (Gate::Failed, PreToolDecision::Deny { reason: None })
-                }
-                ToolGate::Refuse(other) => panic!("unexpected tool refusal: {other:?}"),
-            };
-            assert!(seen.lock().unwrap().replace(gate).is_none());
-            Ok(Some(reply))
-        })
-    });
+    let callback = permission_callback(hooks, None, request.request_id);
     let timeout = if matches!(hook, Hook::Timeout) {
         Duration::from_secs(1)
     } else {
@@ -217,62 +174,54 @@ async fn exchange(hook: Hook, offer_once: bool) -> (Value, Vec<LifecycleEvent>, 
     };
     let outcome = permission_exchange(callback, offer_once, timeout).await;
     let events = port.events.lock().unwrap().clone();
-    let gate = observed.lock().unwrap().take();
-    (outcome, events, gate)
+    (outcome, events)
 }
 
 #[tokio::test]
 async fn real_hook_allows_unchanged_input_once() {
-    let (outcome, events, gate) = exchange(Hook::Allow, true).await;
+    let (outcome, events) = exchange(Hook::Allow, true).await;
     assert_eq!(events, [LifecycleEvent::BeforeTool]);
-    assert_eq!(gate, Some(Gate::Unchanged));
     assert_eq!(outcome, json!({"outcome":"selected","optionId":"once"}));
 }
 
 #[tokio::test]
 async fn real_hook_replacement_is_cancelled() {
-    let (outcome, events, gate) = exchange(Hook::Replace, true).await;
+    let (outcome, events) = exchange(Hook::Replace, true).await;
     assert_eq!(events, [LifecycleEvent::BeforeTool]);
-    assert_eq!(gate, Some(Gate::Replaced));
     assert_eq!(outcome, json!({"outcome":"cancelled"}));
 }
 
 #[tokio::test]
 async fn real_hook_denial_is_cancelled() {
-    let (outcome, events, gate) = exchange(Hook::Deny, true).await;
+    let (outcome, events) = exchange(Hook::Deny, true).await;
     assert_eq!(events, [LifecycleEvent::BeforeTool]);
-    assert_eq!(gate, Some(Gate::Denied));
     assert_eq!(outcome, json!({"outcome":"cancelled"}));
 }
 
 #[tokio::test]
 async fn real_hook_ask_without_confirmation_is_cancelled() {
-    let (outcome, events, gate) = exchange(Hook::Ask, true).await;
+    let (outcome, events) = exchange(Hook::Ask, true).await;
     assert_eq!(events, [LifecycleEvent::BeforeTool]);
-    assert_eq!(gate, Some(Gate::Asked));
     assert_eq!(outcome, json!({"outcome":"cancelled"}));
 }
 
 #[tokio::test]
 async fn real_hook_failure_is_cancelled() {
-    let (outcome, events, gate) = exchange(Hook::Failure, true).await;
+    let (outcome, events) = exchange(Hook::Failure, true).await;
     assert_eq!(events, [LifecycleEvent::BeforeTool]);
-    assert_eq!(gate, Some(Gate::Failed));
     assert_eq!(outcome, json!({"outcome":"cancelled"}));
 }
 
 #[tokio::test]
 async fn real_hook_timeout_is_cancelled() {
-    let (outcome, events, gate) = exchange(Hook::Timeout, true).await;
+    let (outcome, events) = exchange(Hook::Timeout, true).await;
     assert_eq!(events, [LifecycleEvent::BeforeTool]);
-    assert_eq!(gate, None);
     assert_eq!(outcome, json!({"outcome":"cancelled"}));
 }
 
 #[tokio::test]
 async fn allow_always_alone_is_cancelled_before_the_hook() {
-    let (outcome, events, gate) = exchange(Hook::Allow, false).await;
+    let (outcome, events) = exchange(Hook::Allow, false).await;
     assert!(events.is_empty());
-    assert_eq!(gate, None);
     assert_eq!(outcome, json!({"outcome":"cancelled"}));
 }

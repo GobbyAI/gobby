@@ -66,6 +66,19 @@ pub(in crate::hosts) async fn permission_exchange(
     offer_once: bool,
     prompt_timeout: Duration,
 ) -> Value {
+    permission_exchanges(callback, offer_once, prompt_timeout, 1, async {})
+        .await
+        .pop()
+        .expect("one permission outcome")
+}
+
+pub(in crate::hosts) async fn permission_exchanges(
+    callback: PreToolCallback,
+    offer_once: bool,
+    prompt_timeout: Duration,
+    prompt_count: usize,
+    after_first: impl Future<Output = ()>,
+) -> Vec<Value> {
     let fixture = Scratch(std::env::temp_dir().join(format!("gchat-acp-{}", Uuid::new_v4())));
     fs::create_dir(&fixture.0).expect("create isolated ACP fixture");
     let cwd = fixture.0.canonicalize().expect("canonical fixture root");
@@ -112,6 +125,33 @@ pub(in crate::hosts) async fn permission_exchange(
     let mut client = AcpClient::start(options, AcpCallbacks::default())
         .await
         .expect("initialize local ACP peer");
+    prompt(&mut client, callback.clone()).await;
+    after_first.await;
+    for _ in 1..prompt_count {
+        prompt(&mut client, callback.clone()).await;
+    }
+    client
+        .create_session(None)
+        .await
+        .expect("flush all permission responses through the peer");
+    client.stop().await;
+    let replies = fs::read_to_string(response).expect("captured permission replies");
+    let replies: Vec<Value> = replies
+        .lines()
+        .map(|reply| serde_json::from_str(reply).expect("valid ACP permission JSON"))
+        .collect();
+    assert_eq!(replies.len(), prompt_count, "one wire response per prompt");
+    replies
+        .into_iter()
+        .enumerate()
+        .map(|(index, reply)| {
+            assert_eq!(reply["id"], 401 + index);
+            reply["result"]["outcome"].clone()
+        })
+        .collect()
+}
+
+async fn prompt(client: &mut AcpClient, callback: PreToolCallback) {
     let mut prompt = client
         .send_with_scoped_permissions(PromptInput::Text("read".into()), callback)
         .await
@@ -129,16 +169,4 @@ pub(in crate::hosts) async fn permission_exchange(
     })
     .await
     .expect("prompt should complete after the permission response");
-    drop(prompt);
-    client
-        .create_session(None)
-        .await
-        .expect("flush all permission responses through the peer");
-    client.stop().await;
-    let replies = fs::read_to_string(response).expect("captured permission replies");
-    let mut replies = replies.lines();
-    let received: Value = serde_json::from_str(replies.next().expect("peer received a reply"))
-        .expect("valid ACP permission JSON");
-    assert!(replies.next().is_none(), "peer received a duplicate reply");
-    received["result"]["outcome"].clone()
 }
