@@ -3862,7 +3862,7 @@ dependencies = [
  "axum",
  "gobby-core",
  "gobby-test-support",
- "rustix 1.1.4",
+ "rustix",
  "serde_json",
  "shlex",
  "tempfile",
