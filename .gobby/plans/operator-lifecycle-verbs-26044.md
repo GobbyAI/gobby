@@ -63,6 +63,7 @@ Attestation `fb1e8684` and the brief's last section name conditions. Their owner
 - The trusted bin directory is created before the first native promotion: the installer, V1B (#26045). 5.3 refuses a missing one.
 - Owner-only protection on Windows: #27153.
 - 2.5 has landed on its named cut before CP-PREDELETE-CUT's commit A, because service starts reach gdaemon directly from then on.
+- #27452 has landed before `stop` (3.2) or any verb that calls it goes live: it proves which daemon answers before a signal is sent.
 
 ## P1: Shared ground
 `kind: framing`
@@ -282,7 +283,7 @@ Targets:
 
 - Reuse `crates/gdaemon/src/admin_lifecycle/handoff_guard.rs::PgHandoffGuard.try_hold` and its release. It holds the lock, reads `set_handoff_pending` markers and ignores one older than 30 minutes.
 - Output contract: exit 0 when clear, nonzero with Python's message when blocked (`src/gobby/cli/_daemon_handoffs.py::protect_pending_handoffs`). `--wait` retries once a second up to the 30 minute limit. A failed hub read refuses.
-- Callers: cutover, hub-backup, pack, unpack, and stop and restart when the route answers the typed 503.
+- Callers: cutover, hub-backup, pack, unpack, and stop and restart when the route answers the typed 503, from #27452 on.
 - Python tests to replay: `tests/cli/test_daemon_handoffs.py`. Security read required: it decides whether a daemon stop may lose a handoff.
 
 **Acceptance:**
@@ -457,26 +458,27 @@ Targets:
 **Research context:**
 
 - Python: `src/gobby/cli/daemon_lifecycle.py::_do_stop`, `_request_admin_stop`, `_admin_stop_outcome`, `_unload_service_job`, `src/gobby/cli/daemon_singleton.py::stop_singleton_gate` and `src/gobby/cli/utils_shutdown.py::stop_daemon`. Options: `--docker`, `--force`, `--wait`, `--terminals`; `--force` with `--wait` is a usage error.
-- Order: activation admission (1.3), the singleton gate over the shared record (1.2), protected runs (1.3), then the admin shutdown route. The route answers 409 `handoff_pending`; `--wait` retries each second up to 30 minutes and `--force` passes force. On the typed 503, run `gdaemon handoff-guard` and use the signal fallback.
+- Order: activation admission (1.3), the singleton gate over the shared record (1.2), protected runs (1.3), then the admin shutdown route. The route answers 409 `handoff_pending`; `--wait` retries each second up to 30 minutes and `--force` passes force.
+- The verb has no signal fallback in this leaf (coordinator's ruling c7609634, 2026-12-26). The route keeps its authenticated, checked 503. The verb refuses on a checked and on an unchecked 503, with and without `--force`, sends no signal, and never repeats the request unchecked, because the reply alone does not prove which process answered. The follow-up #27452 adds that proof and then the fallback. Until it lands, a daemon that answers only 503 cannot be stopped with this verb.
 - `stop.rs` exports the stop function that restart, cutover, restore, hub-backup, pack and unpack call. It stops only a process whose identity the record proves.
 - The answer of the protected-run check can belong to a daemon that is replaced before the stop. The verb records the daemon's process and generation before admission and requires the same identity when it stops. If it changed, the verb stops nothing and asks again or returns. This holds with `--force` too, and the server's own check without force stays. An address from the environment can point away from the recorded daemon, so a refused connection alone never proves that no daemon runs.
 - `Probe::Refused` is a hint only. The probe resolves the host again after the request, and its bind check accepts an unspecified address, or any address where the system allows nonlocal binds. Before a lifecycle decision uses it, pin the resolved addresses to the request and leave an unspecified or unproven target unanswered, with a control for a wildcard and for a changed address. 3.3 needs the singleton record in the same way (readers, 2026-12-25).
-- `gdaemon handoff-guard` (2.1) releases its handoff lock before it exits, so its answer is old when the signal is sent. Before the signal fallback is activated, this leaf proves that no handoff can be staged between the successful check and the signal, and that the signal reaches the daemon generation that was checked (lead's gate, 2026-12-25).
+- `gdaemon handoff-guard` (2.1) releases its handoff lock before it exits, so its answer would be old when a signal is sent. #27452 owns that race: no handoff can be staged between the successful check and the signal, and the signal reaches the daemon generation that was checked (lead's gate, 2026-12-25). It binds the proof to the connection that was actually accepted. gobby#23322 and gobby#23402 read its design before any code.
 - Intended difference from Python, which unloads the service job as part of its stop: this verb first ends the daemon that it admitted, bound to that daemon's identity, and only then calls 3.5's `service_stop`. After a forced end, launchd or systemd may start a new daemon after about 10 seconds. When that daemon takes the singleton first, `service_stop` refuses and the verb reports an incomplete stop. A service-manager failure is never reported as a successful stop (lead's ruling, 2026-12-26). An unknown outcome of the manager's stop leaves 3.5's start hold. This verb's singleton gate cancels an ordinary live reservation as Python does, but it clears that hold only by 3.5's rule.
 - A plain stop leaves the terminal host running. `--docker` calls `gdaemon managed-services stop` (4.1).
 - Goldens: `cli_v1a_stop_not_running`, `cli_v1a_stop_unknown_option`. Tests to replay: `tests/cli/test_daemon_singleton.py`, `tests/cli/test_lifecycle_daemon_commands.py`. Security read required.
 
-**Granularity:** the route path and the signal fallback are one stop with one result. They share the gate and the admission, so they stay together.
+**Granularity:** the gate, the admission, the route and the service stop are one stop with one result, so they stay together. The signal fallback is #27452, because it needs its own design read.
 
 **Acceptance:**
 
 - 3.2.1 - The stop goldens replay. test: `crates/gclient/src/command/stop/tests.rs::goldens_replay`.
 - 3.2.2 - A 409 refuses, `--wait` goes on once it clears, and `--force` passes force. test: `crates/gclient/src/command/stop/tests.rs::a_pending_handoff_holds_the_stop`.
 - 3.2.3 - A process that the record does not prove is never signalled. test: `crates/gclient/src/command/stop/tests.rs::an_unproven_holder_is_left_alone`.
-- 3.2.4 - The typed 503 runs the handoff guard before any signal. test: `crates/gclient/src/command/stop/tests.rs::the_fallback_asks_the_guard_first`.
+- 3.2.4 - An authenticated, checked 503 is a clear refusal with no signal, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::a_checked_503_refuses_without_a_signal`.
 - 3.2.5 - A seat is refused before any request is sent. test: `crates/gclient/src/command/stop/tests.rs::a_seat_sends_nothing`.
 - 3.2.6 - A listener that is replaced between the check and the stop is not stopped, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::a_replaced_daemon_is_not_stopped`.
-- 3.2.7 - A handoff that is staged after the guard's check and before the signal holds the signal, and a daemon generation that changes in that window gets no signal, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::nothing_opens_between_the_guard_and_the_signal`.
+- 3.2.7 - An unchecked 503 is the same refusal with no signal, with and without `--force`, and no answer makes the verb repeat its request unchecked. test: `crates/gclient/src/command/stop/tests.rs::an_unchecked_503_is_never_a_fallback`.
 - 3.2.8 - The service job is stopped only after the admitted daemon has exited. A replacement that takes the singleton after a forced end, and a failing service manager, each give an incomplete stop and a failure exit. test: `crates/gclient/src/command/stop/tests.rs::a_stop_that_leaves_a_daemon_is_incomplete`.
 
 ### 3.3 start (depends: 1.2, 1.3, 1.4, 1.5, 2.2, 2.3, 3.1, 3.5, 4.1)
