@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use super::{Fixture, MACHINE, ORIGINAL, OWNER, PLAN_PATH, PROJECT, RUN, TASK};
 use crate::expansion_compile::{
-    CompileChecks,
-    contract::{Source, open_folder, read_source},
+    CheckoutBusy, CompileChecks,
+    contract::{Source, read_source},
     inputs::parent_task,
     publication::{Recovery, read_run, recover_registered},
     store_compile,
@@ -196,6 +196,7 @@ async fn contended_checkout_leaves_prepare_intact_until_recovery_is_retried() ->
         .context("recovery must release its run lock without waiting for the checkout writer")?
         .err()
         .context("a busy registered checkout must return a retryable refusal")?;
+    assert!(error.is::<CheckoutBusy>());
     assert_eq!(
         error.to_string(),
         "prepared checkout registration is busy; retry expansion"
@@ -380,7 +381,6 @@ async fn real_prepare_commits_the_checkout_binding_with_the_candidate() -> Resul
     let pool = &fixture.pool;
     let root = fixture.root.path().canonicalize()?;
     let (run, source) = checkouts.unprepared_source().await?;
-    let folder = open_folder(source.root.clone(), PROJECT).await?;
     let (_sender, cancelled) = watch::channel(false);
     let checks = CompileChecks {
         spec: fixture.prepared.compiled_spec.clone(),
@@ -392,7 +392,7 @@ async fn real_prepare_commits_the_checkout_binding_with_the_candidate() -> Resul
         &run,
         pool.capture_fence(),
         &cancelled,
-        Some((&folder, &source)),
+        Some(&source),
         &checks,
         Some(&fixture.prepared),
     )
@@ -422,7 +422,6 @@ async fn cancellation_while_prepare_waits_for_checkout_keeps_the_run_unprepared(
     let fixture = &checkouts.fixture;
     let pool = &fixture.pool;
     let (run, source) = checkouts.unprepared_source().await?;
-    let folder = open_folder(source.root.clone(), PROJECT).await?;
     let checks = CompileChecks {
         spec: fixture.prepared.compiled_spec.clone(),
         validation: fixture.prepared.compile_validation.clone(),
@@ -482,7 +481,7 @@ async fn cancellation_while_prepare_waits_for_checkout_keeps_the_run_unprepared(
             &run,
             pool.capture_fence(),
             &cancelled,
-            Some((&folder, &source)),
+            Some(&source),
             &checks,
             Some(&fixture.prepared),
         ),

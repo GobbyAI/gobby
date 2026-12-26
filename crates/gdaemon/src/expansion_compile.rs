@@ -10,18 +10,19 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use gobby_ai::llm::TextGenerationService;
 use gobby_core::family::ConfigEpochPublisher;
-use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_plans::document::decode_plan;
 use gobby_plans::expansion::{
     ContractManifest, compile_qa_checkpoint, prepare_contract_manifest, validate_compiled_spec,
 };
 use gobby_plans::expansion_runs::{self, ExpansionRun, ExpansionStatus};
-use gobby_plans::guarded_files::PlanFolder;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+pub use self::checkout::CheckoutBusy;
+use self::checkout::CheckoutLookup;
 use self::contract::{ContractJob, Source, compile_contract, open_folder, read_source};
 use self::inputs::{Agents, parent_task, tdd_skills};
 use self::publication::{
@@ -188,22 +189,16 @@ impl ExpansionCompiler {
             _ => None,
         };
         ensure_running(&cancelled)?;
-        let folder = if let Some(source) = &source {
-            Some(open_folder(source.root.clone(), run.project_id).await?)
-        } else {
-            None
-        };
         let stored = store_compile(
             &self.pool,
             &run,
             fence.clone(),
             &cancelled,
-            folder.as_ref().zip(source.as_ref()),
+            source.as_ref(),
             &checks,
             prepare.as_ref(),
         )
         .await?;
-        drop(folder);
         if checkpoint(&stored)?.is_some() {
             return Ok(recovered_run(
                 publication::recover_registered(
@@ -225,14 +220,31 @@ async fn store_compile(
     run: &ExpansionRun,
     fence: FenceCapture,
     cancelled: &watch::Receiver<bool>,
-    source: Option<(&PlanFolder, &Source)>,
+    source: Option<&Source>,
     checks: &CompileChecks,
     prepare: Option<&PreparedPlan>,
 ) -> Result<ExpansionRun> {
-    ensure_running(cancelled)?;
     let run_id = run.id;
-    fence.clone().scope(pool.transaction_finalizing_until(
-            Instant::now() + WRITE_TIMEOUT, WRITE_TIMEOUT, None, true, async |tx| {
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let mut previous_contention = None;
+    loop {
+        ensure_running(cancelled)?;
+        let folder = if let Some(source) = source {
+            Some(
+                tokio::time::timeout_at(deadline, open_folder(source.root.clone(), run.project_id))
+                    .await
+                    .map_err(|_| {
+                        previous_contention
+                            .take()
+                            .unwrap_or_else(|| TransactionError::DeadlinePassed.into())
+                    })??,
+            )
+        } else {
+            None
+        };
+        let guarded_source = folder.as_ref().zip(source);
+        let attempt = fence.clone().scope(pool.transaction_finalizing_until(
+            deadline, WRITE_TIMEOUT, None, true, async |tx| {
                 let locked = lock_run(tx, run_id).await?;
                 ensure!(locked.project_id == run.project_id
                     && locked.parent_task_id == run.parent_task_id
@@ -244,9 +256,9 @@ async fn store_compile(
                 }
                 ensure!(locked.status == ExpansionStatus::Running, "run is not admitted for compilation");
                 let prepared = if let Some(prepare) = prepare {
-                    let (folder, source) = source.context("prepared checkout source is missing")?;
+                    let (folder, source) = guarded_source.context("prepared checkout source is missing")?;
                     let root = source.checkout.id
-                        .registered_root(tx, locked.project_id, source.machine, true).await?;
+                        .registered_root(tx, locked.project_id, source.machine, CheckoutLookup::Lock).await?;
                     source.checkout.verify(folder, &root)?;
                     lock_registration(tx, folder, &locked, &source.path, prepare.registry_id).await?;
                     Some(PreparedCheckpoint {
@@ -256,7 +268,7 @@ async fn store_compile(
                 } else {
                     None
                 };
-                if let Some((folder, source)) = source {
+                if let Some((folder, source)) = guarded_source {
                     fence.with_current_binding(pool, || folder.verify_source(&source.path, &source.bytes))??;
                 }
                 ensure_running(cancelled)?;
@@ -281,7 +293,53 @@ async fn store_compile(
                 fence.with_current_binding(pool, || ())?;
                 Ok(stored)
             },
-    )).await
+        )).await;
+        drop(folder);
+        let Err(error) = attempt else {
+            return attempt;
+        };
+        if !error.is::<CheckoutBusy>() {
+            return Err(prepare_deadline_error(error, previous_contention));
+        }
+
+        // Wait for the checkout writer after releasing the run row and plan folder.
+        ensure_running(cancelled)?;
+        let source = source.context("prepared checkout source is missing")?;
+        let ready = fence
+            .clone()
+            .scope(pool.transaction_finalizing_until(
+                deadline,
+                WRITE_TIMEOUT,
+                None,
+                true,
+                async |tx| {
+                    source
+                        .checkout
+                        .id
+                        .registered_root(tx, run.project_id, source.machine, CheckoutLookup::Wait)
+                        .await?;
+                    Ok(())
+                },
+            ))
+            .await;
+        previous_contention = Some(error);
+        if let Err(error) = ready {
+            return Err(prepare_deadline_error(error, previous_contention));
+        }
+    }
+}
+
+fn prepare_deadline_error(
+    error: CompileError,
+    previous_contention: Option<CompileError>,
+) -> CompileError {
+    if matches!(
+        error.downcast_ref::<TransactionError>(),
+        Some(TransactionError::DeadlinePassed)
+    ) {
+        return previous_contention.unwrap_or(error);
+    }
+    error
 }
 
 struct CompileChecks {

@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::checkout::CheckoutPin;
+use super::checkout::{CheckoutLookup, CheckoutPin};
 use super::contract::open_folder;
 use super::{RecoveredPrepare, ensure_running};
 
@@ -182,7 +182,7 @@ pub(super) async fn recover(
                 let root = locked
                     .checkout
                     .id
-                    .registered_root(tx, run.project_id, machine, true)
+                    .registered_root(tx, run.project_id, machine, CheckoutLookup::Lock)
                     .await?;
                 locked.checkout.verify(folder, &root)?;
                 let record =
@@ -258,7 +258,7 @@ pub(super) async fn recover_registered(
             prepared
                 .checkout
                 .id
-                .registered_root(tx, run.project_id, machine, false)
+                .registered_root(tx, run.project_id, machine, CheckoutLookup::Read)
                 .await
         })
         .await?;
