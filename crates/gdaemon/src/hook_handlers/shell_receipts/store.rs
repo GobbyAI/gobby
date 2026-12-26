@@ -529,6 +529,7 @@ impl Store<'_> {
         }
     }
 
+    /// Answers the checkout of a settled call that lost the credit of a file it could not read.
     pub(super) async fn adopt_snapshot(
         &self,
         call_id: &str,
@@ -536,7 +537,8 @@ impl Store<'_> {
         job_tree: Option<&JobTree>,
         completion: Completion,
         cutoff: Option<Instant>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<String>> {
+        let deferred = receipt.is_some_and(|receipt| receipt.output_path.is_some());
         self.transaction_until(cutoff, None, async |txn| {
             let claimed = self.claims(txn).await?;
             txn.acquire_lock(&SessionVariableMutation {
@@ -556,15 +558,15 @@ impl Store<'_> {
                 .as_ref()
                 .and_then(|entry| entry["checkout_root"].as_str())
             else {
-                return Ok(());
+                return Ok(None);
             };
             let registered = self.hold_registration(txn, root).await?;
-            if !registered && completion == Completion::Reported {
-                credit::log_uncredited(self.session, call_id, root);
-                return Ok(());
+            let reported = completion == Completion::Reported;
+            if !registered && reported && deferred {
+                return Ok(None);
             }
             let completed_at = entry.as_ref().and_then(credit::completed_at);
-            mutate_in(
+            let lost = mutate_in(
                 txn,
                 self.session,
                 &[SNAPSHOTS, HASHES, OVERLAPS],
@@ -576,7 +578,7 @@ impl Store<'_> {
                         .remove(call_id)
                         .and_then(|entry| entry.as_object().cloned())
                     else {
-                        return (Ok(()), false);
+                        return (Ok(false), false);
                     };
                     let mut owned: BTreeMap<String, OwnedPath> = snapshot
                         .remove("owned")
@@ -593,14 +595,12 @@ impl Store<'_> {
                             paths.insert(path.clone(), digest);
                         }
                     }
-                    if registered && paths.len() < owned.len() {
-                        credit::log_uncredited(self.session, call_id, root);
-                    }
+                    let lost = !deferred && (registered || reported) && paths.len() < owned.len();
                     if let Some(at) = completed_at {
                         paths.retain(|path, _| credit::unchanged_since(root, path, at));
                     }
                     let adopted = adopt(&mut owned, &paths, &overlaps, &claimed);
-                    if receipt.is_some_and(|receipt| receipt.output_path.is_some()) {
+                    if deferred {
                         snapshot.insert("owned".into(), json!(owned));
                         snapshot.extend(receipt_fields(receipt, job_tree));
                         snapshots.insert(call_id.into(), Value::Object(snapshot));
@@ -618,11 +618,11 @@ impl Store<'_> {
                                 .map(|(path, digest)| (path, json!(digest))),
                         );
                     }
-                    (Ok(()), true)
+                    (Ok(lost), true)
                 },
             )
             .await??;
-            Ok(())
+            Ok(lost.then(|| root.to_owned()))
         })
         .await
     }

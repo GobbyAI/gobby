@@ -322,9 +322,9 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 )
                 .await
             }
-            (store::Record::Settle, Some(root)) => {
-                credit::log_uncredited(*session, call_id, &root);
-                Ok(())
+            // The project no longer has the checkout.
+            (store::Record::Settle, Some(_)) => {
+                self.end_credit(*session, &state.variables, call_id).await
             }
             _ => Ok(()),
         }
@@ -359,7 +359,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         let (Some(store), Some(call_id)) = (self.store(*session), event_call_id(event)) else {
             return Ok(());
         };
-        store
+        let lost = store
             .adopt_snapshot(
                 call_id,
                 event_receipt(event).as_ref(),
@@ -367,7 +367,11 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 store::Completion::Reported,
                 cutoff,
             )
-            .await
+            .await?;
+        if let Some(root) = lost {
+            credit::log_uncredited(*session, call_id, &root);
+        }
+        Ok(())
     }
 
     /// Settle and return only IDs backed by a stored, verified job tree that is now empty.
@@ -437,12 +441,13 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         let calls = store::stopped_calls(&store.read().await?.variables, stopped);
         let mut failed = 0_usize;
         for call_id in &calls.snapshots {
-            failed += usize::from(
-                store
-                    .adopt_snapshot(call_id, None, None, store::Completion::JobsStopped, None)
-                    .await
-                    .is_err(),
-            );
+            let adopted = store
+                .adopt_snapshot(call_id, None, None, store::Completion::JobsStopped, None)
+                .await;
+            if let Ok(Some(root)) = &adopted {
+                credit::log_uncredited(store.session, call_id, root);
+            }
+            failed += usize::from(adopted.is_err());
         }
         for (call_id, root, registration) in &calls.shell {
             let settled = self

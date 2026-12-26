@@ -796,7 +796,8 @@ impl Seat {
             .batch_execute(&format!(
                 "INSERT INTO attention_states (entry_id, session_id, attention_id, payload)
                  VALUES ('session:{session}', '{session}', 'session:{session}',
-                     '{{\"turn_lifecycle\": {{\"started_at\": \"{NEW_TURN}\"}}}}'::jsonb)"
+                     '{{\"turn_lifecycle\": {{\"started_at\": \"{NEW_TURN}\"}}}}'::jsonb)
+                 ON CONFLICT (entry_id) DO UPDATE SET payload = EXCLUDED.payload"
             ))
             .await?;
         Ok(())

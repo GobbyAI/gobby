@@ -7,6 +7,9 @@ use super::*;
 
 /// A file that changes only after the call was completed.
 const LATE: &str = "late.txt";
+/// The checkout's own untracked file. The stored first scan does not list it, so the call is
+/// credited with it as well.
+const PROJECT_FILE: &str = ".gobby/project.json";
 const NEXT_CALL: &str = "exec-2";
 const NEXT_TASK: &str = "27453000-0000-4000-8000-0000000000c2";
 const UNCREDITED: &str = "Shell writes stay uncredited";
@@ -117,7 +120,7 @@ fn a_failed_credit_is_tried_again_and_applied_once() -> Result<()> {
             "the next pass credits the file"
         );
         let after = seat.variables(SESSION).await?;
-        assert_eq!(after[RECORDED], json!([CHANGED]), "{after}");
+        assert_eq!(after[RECORDED], json!([PROJECT_FILE, CHANGED]), "{after}");
         assert!(after["worktree_shell_calls"][CALL].is_null(), "{after}");
         Ok(())
     })
@@ -233,7 +236,7 @@ fn a_retried_credit_never_goes_to_a_task_claimed_meanwhile() -> Result<()> {
             let files = &after["task_edited_files"];
             assert!(files[NEXT_TASK].is_null(), "{after}");
             assert_eq!(
-                files[TASK] == json!([CHANGED]),
+                files[TASK] == json!([PROJECT_FILE, CHANGED]),
                 still_claimed,
                 "claimed {still_claimed}: {after}"
             );
@@ -266,6 +269,30 @@ fn an_owed_credit_ends_with_its_archived_hook_and_says_so() -> Result<()> {
             assert!(lines[0].contains(named), "{named} not in {}", lines[0]);
         }
         assert!(!lines[0].contains("synthetic"), "{}", lines[0]);
+        Ok(())
+    })
+}
+
+/// The project no longer has the checkout when the retry runs. The call's entries end with the retry,
+/// and one line says that the files stay uncredited.
+#[test]
+fn an_owed_credit_ends_with_its_checkout_and_says_so() -> Result<()> {
+    with_inbox(async |seat| {
+        refused_credit(seat).await?;
+        credit_works(seat).await?;
+        seat.pool
+            .get()
+            .await?
+            .batch_execute("DELETE FROM project_checkouts")
+            .await?;
+        let (logs, _guard) = seat.logs()?;
+
+        assert!(seat.pass_runs(FILE).await?, "the retry settles the hook");
+        let after = seat.variables(SESSION).await?;
+        assert!(!credited(&after), "{after}");
+        assert!(after["worktree_shell_calls"][CALL].is_null(), "{after}");
+        assert!(after["claimed_shell_snapshots"][CALL].is_null(), "{after}");
+        assert_eq!(logged(&logs, UNCREDITED)?.len(), 1);
         Ok(())
     })
 }
@@ -353,7 +380,8 @@ fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> 
     with_inbox(async |seat| {
         let failed = refused_credit(seat).await?;
         credit_works(seat).await?;
-        let held = seat.pool.get().await?;
+        // Taken out of the pool, whose two connections the pass needs.
+        let held = deadpool_postgres::Object::take(seat.pool.get().await?);
         held.batch_execute(&format!(
             "BEGIN; SELECT pg_advisory_xact_lock(
                  hashtextextended('hook-shell:{}:{PROJECT}:{}', 0))",
@@ -515,8 +543,9 @@ fn an_unreadable_claimed_file_costs_no_other_file_its_adoption() -> Result<()> {
             .as_object()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(adopted.keys().collect::<Vec<_>>(), [CHANGED, GONE]);
-        assert!(adopted[CHANGED].is_string() && adopted[GONE].is_null());
+        assert_eq!(adopted.len(), 2, "{after}");
+        assert!(adopted[CHANGED].is_string(), "{after}");
+        assert_eq!(adopted.get(GONE), Some(&Value::Null), "{after}");
         assert_eq!(logged(&logs, UNCREDITED)?.len(), 1);
         Ok(())
     })
