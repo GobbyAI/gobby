@@ -1270,6 +1270,145 @@ async fn scoped_permission_cancels_invalid_and_contradictory_execute_frames() {
 }
 
 #[tokio::test]
+async fn scoped_permission_accepts_named_shell_execute() {
+    let mut params = recorded_execute_permission();
+    params["toolCall"]["name"] = json!("run_shell_command");
+    assert_eq!(
+        scoped_permission_dialogue(vec![params], allow()).await,
+        [json!({"outcome":"selected","optionId":"allow"})]
+    );
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_on_callback_error_or_no_decision() {
+    let error: PreToolCallback =
+        Arc::new(|_| Box::pin(async { Err(CallbackError("fixture callback failed".into())) }));
+    let no_decision: PreToolCallback = Arc::new(|_| Box::pin(async { Ok(None) }));
+    for callback in [error, no_decision] {
+        assert_eq!(
+            scoped_permission_dialogue(vec![scoped_permission_request()], callback).await,
+            [json!({"outcome":"cancelled"})]
+        );
+    }
+}
+
+fn permission_interrupt_dialogue(fixture: &Fixture, finish_before_reply: bool, cancel: bool) {
+    let mut script = fixture.expected.clone();
+    let lines = script["lines"].as_array_mut().unwrap();
+    let prompt = lines
+        .iter()
+        .position(|line| line["json"]["method"] == "session/prompt")
+        .unwrap();
+    lines.insert(prompt + 1, json!({
+        "dir":"stdout",
+        "json":{"jsonrpc":"2.0","id":401,"method":"session/request_permission","params":scoped_permission_request()}
+    }));
+    let outcome = json!({"dir":"stdin","json":{"jsonrpc":"2.0","id":401,"result":null}});
+    if finish_before_reply {
+        lines.push(outcome);
+    } else {
+        lines.insert(prompt + 2, outcome);
+    }
+    if cancel {
+        lines.insert(prompt + 2, json!({
+            "dir":"stdin",
+            "json":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}
+        }));
+    }
+    fixture.write_script(&script);
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_on_callback_timeout_or_provider_finish() {
+    use std::time::Duration;
+
+    for finish_before_reply in [false, true] {
+        let fixture = Fixture::new("grok_handshake_prompt");
+        permission_interrupt_dialogue(&fixture, finish_before_reply, false);
+        let mut options = fixture.options();
+        options.prompt_timeout = Some(Duration::from_secs(if finish_before_reply {
+            20
+        } else {
+            1
+        }));
+        let mut client = AcpClient::start(options, AcpCallbacks::default())
+            .await
+            .unwrap();
+        let callback: PreToolCallback = Arc::new(|_| Box::pin(std::future::pending()));
+        let mut turn = client
+            .send_with_scoped_permissions(PromptInput::Text(PROMPT.into()), callback)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = turn.next().await {
+                event.unwrap();
+            }
+        })
+        .await
+        .expect("settle permission and consume prompt result");
+        drop(turn);
+        client.stop().await;
+        assert_eq!(
+            response(&fixture.capture(), 401)["result"]["outcome"],
+            json!({"outcome":"cancelled"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_instead_of_accepting_a_late_decision() {
+    use tokio::sync::Notify;
+
+    let fixture = Fixture::new("grok_handshake_prompt");
+    permission_interrupt_dialogue(&fixture, false, true);
+    let mut client = AcpClient::start(fixture.options(), AcpCallbacks::default())
+        .await
+        .unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let callback: PreToolCallback = {
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        Arc::new(move |_| {
+            let release = Arc::clone(&release);
+            started.notify_one();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let mut turn = client
+        .send_with_scoped_permissions(PromptInput::Text(PROMPT.into()), callback)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                while let Some(event) = turn.next().await {
+                    event.unwrap();
+                }
+            },
+            async {
+                started.notified().await;
+                client.cancel().await.unwrap();
+                release.notify_one();
+            }
+        );
+    })
+    .await
+    .expect("settle permission after cancellation");
+    drop(turn);
+    client.stop().await;
+    assert_eq!(
+        response(&fixture.capture(), 401)["result"]["outcome"],
+        json!({"outcome":"cancelled"})
+    );
+}
+
+#[tokio::test]
 async fn unknown_or_absent_pre_tool_decision_denies_without_side_effects() {
     let fixture = Fixture::new("grok_handshake_pre_tool_bypass");
     let callback = Arc::new(

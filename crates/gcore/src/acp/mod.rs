@@ -162,6 +162,7 @@ pub use session::extract_session_infos;
 /// A started ACP provider connection.
 pub struct AcpClient {
     conn: Arc<protocol::Connection>,
+    scoped_cancel: Option<tokio::sync::watch::Sender<bool>>,
     #[cfg(any(unix, windows))]
     process: crate::child::OwnedChild,
     sandbox_cleanup: launch::SandboxCleanup,

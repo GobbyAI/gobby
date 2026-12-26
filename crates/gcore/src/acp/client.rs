@@ -111,6 +111,7 @@ impl AcpClient {
             });
             let mut client = Self {
                 conn: Arc::new(conn),
+                scoped_cancel: None,
                 process,
                 sandbox_cleanup,
                 session_id: None,
@@ -394,6 +395,7 @@ impl AcpClient {
             }
         };
         let guard = self.conn.reader.clone().lock_owned().await;
+        self.scoped_cancel = None;
         let id = self.conn.next_id();
         *self.conn.active_prompt() = Some(session_id.0.clone());
         let request = json!({
@@ -422,6 +424,10 @@ impl AcpClient {
             request_id: id,
             session_id: session_id.0,
             pre_tool,
+            scoped_cancel: None,
+            pending_permission: None,
+            permission_closed: false,
+            read_ahead: VecDeque::new(),
             pending: VecDeque::new(),
             write: None,
         })
@@ -433,11 +439,18 @@ impl AcpClient {
         input: PromptInput,
         pre_tool: PreToolCallback,
     ) -> Result<AcpPrompt, ClientError> {
-        self.send(input, Some(pre_tool)).await
+        let mut prompt = self.send(input, Some(pre_tool)).await?;
+        let (cancel, receive) = tokio::sync::watch::channel(false);
+        self.scoped_cancel = Some(cancel);
+        prompt.scoped_cancel = Some(receive);
+        Ok(prompt)
     }
 
     /// Notify `session/cancel` for the active prompt's session, if any.
     pub async fn cancel(&mut self) -> Result<(), ClientError> {
+        if let Some(cancel) = &self.scoped_cancel {
+            cancel.send_replace(true);
+        }
         let active = self.conn.active_prompt().clone();
         let target = active.or_else(|| self.session_id.as_ref().map(|id| id.0.clone()));
         let Some(target) = target else {
@@ -455,6 +468,9 @@ impl AcpClient {
     pub async fn stop(&mut self) {
         if self.stopped {
             return;
+        }
+        if let Some(cancel) = &self.scoped_cancel {
+            cancel.send_replace(true);
         }
         self.sandbox_cleanup.run();
         self.conn.terminals.release_all().await;
