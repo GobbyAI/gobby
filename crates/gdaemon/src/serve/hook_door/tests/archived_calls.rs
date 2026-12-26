@@ -57,20 +57,13 @@ fn a_replayed_result_ends_its_call() -> Result<()> {
             seat.store(SESSION, &stored(&seat.root)).await?;
             fs::write(Path::new(&seat.root).join(CHANGED), "changed")?;
             seat.queue(FILE, &hook(seat))?;
-            seat.drain().await?;
-            // The restart barrier can return before its pass has run the hook.
-            let ran = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while !seat.ran(FILE).await? {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                anyhow::Ok(())
-            })
-            .await;
-            assert!(
-                matches!(ran, Ok(Ok(()))),
-                "the hook ran: {ran:?}, still queued: {}",
-                seat.queued(FILE)
-            );
+            // On a busy machine a pass can be cut at its time limit; a later one runs the hook.
+            let mut passes = 0;
+            while !seat.pass_runs(FILE).await? {
+                passes += 1;
+                assert!(seat.queued(FILE), "a hook that did not run stays queued");
+                assert!(passes < 3, "no pass ran the hook");
+            }
             let after = seat.variables(SESSION).await?;
             assert!(
                 !open(&after["task_tool_bindings"][binding(CALL)]),
@@ -81,6 +74,43 @@ fn a_replayed_result_ends_its_call() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// A replay that is cut at its time limit leaves its hook queued and its call open. The next pass
+/// runs the same hook and closes the call.
+#[test]
+fn a_replay_cut_at_its_time_limit_is_tried_again() -> Result<()> {
+    with_inbox(async |seat| {
+        let (logs, _guard) = seat.logs()?;
+        seat.store(SESSION, &background_call(&seat.root)).await?;
+        seat.queue(FILE, &own_result(seat))?;
+
+        let held = seat.pool.get().await?;
+        held.batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM session_variables WHERE session_id = '{SESSION}' FOR UPDATE"
+        ))
+        .await?;
+        let drained = seat.drain().await;
+        let cut = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while logged(&logs, "replayed hook cut at its time limit")?.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await;
+        held.batch_execute("ROLLBACK").await?;
+        drop(held);
+        drained?;
+        assert!(matches!(cut, Ok(Ok(()))), "the replay was cut: {cut:?}");
+        assert!(seat.queued(FILE), "a cut replay keeps its hook");
+        assert!(!seat.ran(FILE).await?);
+        let kept = seat.variables(SESSION).await?;
+        assert!(open(&kept["task_tool_bindings"][binding(CALL)]), "{kept}");
+
+        assert!(seat.pass_runs(FILE).await?, "the next pass runs the hook");
+        assert_closed(&seat.variables(SESSION).await?, CALL, &seat.root);
+        Ok(())
+    })
 }
 
 /// RED: an archived result leaves its background call open. The call is found by its own id or by
@@ -295,6 +325,90 @@ fn an_archived_result_without_a_provable_order_closes_nothing_and_says_so() -> R
         })?;
     }
     Ok(())
+}
+
+/// RED for the unreadable command: no later try reads it either, so the hook is archived whole and
+/// its call stays open, where the selection fence still names it.
+#[test]
+fn an_archived_result_of_an_unparsable_command_is_archived_and_leaves_its_call_open() -> Result<()>
+{
+    for (command, part) in [
+        ("f() ( echo a$$'..\\..'\\\n ); f > out", "echo a"),
+        ("cat <(( )", "cat <"),
+    ] {
+        with_inbox(async |seat| {
+            let (logs, _guard) = seat.logs()?;
+            let before = background_call(&seat.root);
+            let mut hook = own_result(seat);
+            hook["input_data"]["tool_input"] = json!({"cmd": command});
+            seat.store(SESSION, &before).await?;
+            seat.new_turn(SESSION).await?;
+            seat.queue(FILE, &hook)?;
+            seat.drain().await?;
+            assert!(!seat.queued(FILE), "{command}: no longer retried");
+            assert!(!seat.ran(FILE).await?, "an archived hook does not run");
+            assert_eq!(seat.archived_hooks()?, [hook], "the file keeps the hook");
+
+            let after = seat.variables(SESSION).await?;
+            assert_eq!(after, before, "{command}");
+            // What the selection fence names a call by.
+            let call = &after["task_tool_bindings"][binding(CALL)];
+            assert!(open(call), "{call}");
+            assert_eq!(call["fences_switch"], json!(true));
+            assert_eq!(call["task_id"], json!(TASK));
+
+            let lines = logged(&logs, "archived hook closes no call")?;
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            for field in [
+                "event_type=\"after_tool\"".to_owned(),
+                "reason=\"envelope\"".to_owned(),
+                "class=\"parse\"".to_owned(),
+                format!("session_id={SESSION}"),
+            ] {
+                assert!(lines[0].contains(&field), "{field} in {lines:?}");
+            }
+            let log = fs::read_to_string(&logs)?;
+            for private in [part, seat.root.as_str()] {
+                assert!(!log.contains(private), "{private} in {log}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A command whose checkout cannot be read now may be readable later, so its hook stays queued.
+#[test]
+fn an_archived_result_whose_checkout_read_fails_stays_queued_until_it_reads() -> Result<()> {
+    with_inbox(async |seat| {
+        let (logs, _guard) = seat.logs()?;
+        let before = background_call(&seat.root);
+        let looping = seat.home.join("looping");
+        std::os::unix::fs::symlink(&looping, &looping)?;
+        let mut hook = own_result(seat);
+        hook["input_data"]["tool_input"] =
+            json!({"cmd": format!("git -C {} merge x", looping.display())});
+        seat.store(SESSION, &before).await?;
+        seat.new_turn(SESSION).await?;
+        seat.queue(FILE, &hook)?;
+        seat.drain().await?;
+        assert!(seat.queued(FILE), "a failed read is tried again");
+        assert_eq!(seat.archived()?, 0);
+        assert_eq!(seat.variables(SESSION).await?, before);
+        let lines = logged(&logs, "archived hook could not close its call")?;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_private(&lines[0], seat);
+
+        fs::remove_file(&looping)?;
+        seat.drain().await?;
+        assert!(
+            !seat.queued(FILE),
+            "the same hook is archived once it reads"
+        );
+        assert_eq!(seat.archived_hooks()?, [hook]);
+        assert_closed(&seat.variables(SESSION).await?, CALL, &seat.root);
+        Ok(())
+    })
 }
 
 /// RED for the close: a stop between two steps, or between the close and the move, leaves the file
@@ -731,6 +845,18 @@ impl Seat {
             .count())
     }
 
+    /// The hooks that were moved out of the inbox, as their files hold them.
+    fn archived_hooks(&self) -> Result<Vec<Value>> {
+        let mut hooks = Vec::new();
+        for entry in fs::read_dir(self.fixture.inbox.join("quarantine"))? {
+            let path = entry?.path();
+            if !path.to_string_lossy().ends_with(".meta.json") {
+                hooks.push(serde_json::from_slice(&fs::read(path)?)?);
+            }
+        }
+        Ok(hooks)
+    }
+
     async fn drain(&self) -> Result<()> {
         self.fixture
             .recovery()?
@@ -749,6 +875,23 @@ impl Seat {
             .await
             .map_err(|error| anyhow::anyhow!("inbox recovery failed: {error:?}"))?;
         Ok(())
+    }
+
+    /// Whether one pass over the inbox runs the hook. The restart barrier can return before its
+    /// pass ends.
+    async fn pass_runs(&self, file: &str) -> Result<bool> {
+        self.drain().await?;
+        let ran = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !self.ran(file).await? {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await;
+        match ran {
+            Ok(ran) => ran.map(|()| true),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Whether [`SESSION`] has a call in flight in the checkout that a call of [`PEER`] meets.
