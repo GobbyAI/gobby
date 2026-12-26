@@ -636,6 +636,86 @@ fn plan_mode_admits_only_plan_artifacts_and_scratch_files() {
     assert!(!workspace.plan_allows("Write", &json!({})));
 }
 
+/// Stricter than Python, which admits every file in the provider's directory. Its settings can
+/// name commands that other sessions run.
+#[test]
+fn plan_mode_admits_only_plan_files_in_the_providers_directory() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = Workspace::new();
+    let base = workspace.base.path();
+    let home = base.join("home");
+    let mut admitted = Vec::new();
+    for (provider, directory, other) in [
+        ("claude", ".claude", ".codex"),
+        ("codex", ".codex", ".factory"),
+        ("droid", ".factory", ".grok"),
+        ("grok", ".grok", ".gemini"),
+        ("agy", ".gemini", ".claude"),
+    ] {
+        let own = home.join(directory);
+        let plans = own.join("plans");
+        for directory in [
+            &plans.join("sub"),
+            &own.join("agents"),
+            &own.join("skills/a"),
+        ] {
+            fs::create_dir_all(directory).expect("create directory");
+        }
+        fs::write(own.join("settings.json"), "{}").expect("write settings");
+        symlink(own.join("settings.json"), plans.join("settings.md")).expect("create link");
+        symlink(base.join("outside/new.md"), plans.join("out.md")).expect("create link");
+        let mut judge = |case: &str, path: PathBuf| {
+            let input = json!({"file_path": path});
+            let scratch = PlanScratch {
+                provider,
+                home: &home,
+                temp_roots: &[base.join("temp")],
+            };
+            if are_plan_mode_write_paths_allowed(
+                "Write",
+                object(&input),
+                &workspace.root(),
+                &scratch,
+            ) {
+                admitted.push(format!("{provider}: {case}"));
+            }
+        };
+        for path in [
+            "plans/new.md",
+            "settings.json",
+            "settings.local.json",
+            "agents/new.md",
+            "skills/a/SKILL.md",
+            "new.md",
+            "plans/sub/new.md",
+            "plans/new.json",
+            "plans/settings.md",
+            "plans/out.md",
+            "plans",
+        ] {
+            judge(path, own.join(path));
+        }
+        judge("another provider", home.join(other).join("plans/new.md"));
+        for (case, target) in [
+            ("plans links to agents", own.join("agents")),
+            ("plans links outside", base.join("outside")),
+        ] {
+            fs::remove_dir_all(&plans)
+                .or_else(|_| fs::remove_file(&plans))
+                .expect("remove plans");
+            symlink(target, &plans).expect("create link");
+            judge(case, plans.join("new.md"));
+        }
+        fs::remove_file(&plans).expect("remove link");
+    }
+    assert_eq!(
+        admitted,
+        ["claude", "codex", "droid", "grok", "agy"]
+            .map(|provider| format!("{provider}: plans/new.md"))
+    );
+}
+
 #[test]
 fn every_written_path_is_judged() {
     let workspace = Workspace::new();
