@@ -130,6 +130,7 @@ fn settings(parent: &Path, apply: bool) -> NightlySettings {
         timeout: Duration::from_secs(10),
         concurrency: 1,
         apply,
+        report_limit_bytes: 64 * 1024 * 1024,
         receipt_dir: parent.join("reconcile-receipts"),
     }
 }
@@ -535,6 +536,56 @@ fi
             }),
             &[Some("small"), Some("large")][..]
         )
+    );
+}
+
+#[tokio::test]
+async fn nightly_pass_records_an_over_limit_reconcile_report_as_failed() {
+    let fixture = tempfile::tempdir().expect("temporary fixture");
+    let store = Arc::new(Store {
+        projects: vec![project(fixture.path(), "large-report")],
+        ..Store::default()
+    });
+    let binary = fake_gcode(
+        fixture.path(),
+        r#"#!/bin/sh
+if [ "$1" = repair ]; then printf '%s\n' '{}'; exit 0; fi
+printf '%s' '{"success":true,"inventory_digest":"valid","points_scanned":1,"pg_symbols":1}'
+printf '%256s' ''
+"#,
+    );
+    let job = NightlyJob::new(
+        binary,
+        Arc::new(Launch {
+            events: Arc::default(),
+            pid: None,
+        }),
+        store.clone(),
+    );
+    let mut settings = settings(fixture.path(), false);
+    settings.report_limit_bytes = 256;
+    let (_sender, stop) = watch::channel(false);
+
+    let outcome = job.run("oversize-report", settings, stop).await;
+
+    assert_eq!(
+        outcome,
+        JobOutcome::Completed(NightlyReport {
+            completed: 1,
+            failed: 0,
+            skipped: 0
+        })
+    );
+    let receipts = store.receipts.lock().expect("receipts");
+    let [receipt] = receipts.as_slice() else {
+        panic!("expected one receipt, got {receipts:?}");
+    };
+    assert_eq!(receipt.outcome, "failed");
+    assert!(
+        receipt.error.as_deref().is_some_and(|error| {
+            error.contains("gcode reconciliation report exceeded 256 bytes")
+        }),
+        "{receipt:?}"
     );
 }
 

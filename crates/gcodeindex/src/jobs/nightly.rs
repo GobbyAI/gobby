@@ -48,6 +48,7 @@ pub struct NightlySettings {
     pub timeout: Duration,
     pub concurrency: usize,
     pub apply: bool,
+    pub report_limit_bytes: usize,
     pub receipt_dir: PathBuf,
 }
 
