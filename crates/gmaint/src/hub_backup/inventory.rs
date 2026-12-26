@@ -1,12 +1,12 @@
 use std::{
-    fmt::Write as _,
     io::{self, BufReader, Cursor, Read},
     path::Path,
 };
 
 use flate2::bufread::MultiGzDecoder;
+use gobby_core::json::{CANONICAL, Json, dumps};
 use serde::Serialize;
-use serde_json::{Number, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tar::{Archive, EntryType};
 
@@ -61,9 +61,7 @@ fn tar_inventory(source: impl Read, label: &str) -> io::Result<ContentInventory>
                 "{label} refuses linked or special member: {path:?}"
             )));
         };
-        let mut encoded = String::new();
-        encode_json(&record, &mut encoded);
-        records.push(encoded.into_bytes());
+        records.push(canonical_json(&Json::from(&record))?.into_bytes());
     }
     if records.is_empty() {
         return Err(invalid(format!(
@@ -94,22 +92,26 @@ fn normalized_member_path(path: &str) -> Option<String> {
     })
 }
 
+/// Hash Qdrant JSON points with signed or unsigned 64-bit integers and binary64 floats.
 pub fn qdrant_points_digest(points: &[Value]) -> io::Result<String> {
     let mut records = Vec::with_capacity(points.len());
     for point in points {
         let id = point
             .get("id")
             .ok_or_else(|| invalid("Qdrant point content inventory requires a point id"))?;
-        let mut encoded = String::from("{\"id\":");
-        encode_json(id, &mut encoded);
-        encoded.push_str(",\"payload\":");
-        encode_json(&point["payload"], &mut encoded);
-        encoded.push_str(",\"vector\":");
-        encode_json(&point["vector"], &mut encoded);
-        encoded.push('}');
+        let record = Json::Object(vec![
+            ("id".into(), Json::from(id)),
+            ("payload".into(), Json::from(&point["payload"])),
+            ("vector".into(), Json::from(&point["vector"])),
+        ]);
+        let encoded = canonical_json(&record)?;
         records.push(<[u8; 32]>::from(Sha256::digest(encoded.as_bytes())));
     }
     Ok(aggregate_digest(&mut records))
+}
+
+fn canonical_json(value: &Json) -> io::Result<String> {
+    dumps(value, CANONICAL).map_err(|error| invalid(format!("cannot encode inventory: {error:?}")))
 }
 
 fn aggregate_digest<Record: AsRef<[u8]> + Ord>(records: &mut [Record]) -> String {
@@ -121,80 +123,6 @@ fn aggregate_digest<Record: AsRef<[u8]> + Ord>(records: &mut [Record]) -> String
         aggregate.update(bytes);
     }
     hex_digest(&aggregate.finalize())
-}
-
-// Match the v3 producer's compact, sorted Python JSON, including escaped Unicode.
-fn encode_json(value: &Value, output: &mut String) {
-    match value {
-        Value::Null => output.push_str("null"),
-        Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        Value::Number(number) => encode_number(number, output),
-        Value::String(text) => encode_string(text, output),
-        Value::Array(items) => {
-            output.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index != 0 {
-                    output.push(',');
-                }
-                encode_json(item, output);
-            }
-            output.push(']');
-        }
-        Value::Object(fields) => {
-            let mut fields: Vec<_> = fields.iter().collect();
-            fields.sort_unstable_by_key(|(key, _)| *key);
-            output.push('{');
-            for (index, (key, item)) in fields.into_iter().enumerate() {
-                if index != 0 {
-                    output.push(',');
-                }
-                encode_string(key, output);
-                output.push(':');
-                encode_json(item, output);
-            }
-            output.push('}');
-        }
-    }
-}
-
-fn encode_string(text: &str, output: &mut String) {
-    output.push('"');
-    for ch in text.chars() {
-        match ch {
-            '\u{8}' => output.push_str("\\b"),
-            '\u{c}' => output.push_str("\\f"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\u{20}'..='\u{7e}' => output.push(ch),
-            _ => {
-                for unit in ch.encode_utf16(&mut [0; 2]) {
-                    let _ = write!(output, "\\u{unit:04x}");
-                }
-            }
-        }
-    }
-    output.push('"');
-}
-
-fn encode_number(number: &Number, output: &mut String) {
-    if !number.is_f64() {
-        let _ = write!(output, "{number}");
-        return;
-    }
-    let Some(value) = number.as_f64() else {
-        return;
-    };
-    let shortest = format!("{value:?}");
-    if let Some((mantissa, exponent)) = shortest.split_once('e')
-        && let Ok(exponent) = exponent.parse::<i16>()
-    {
-        let _ = write!(output, "{mantissa}e{exponent:+03}");
-    } else {
-        output.push_str(&shortest);
-    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

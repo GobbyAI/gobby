@@ -181,6 +181,11 @@ fn content_digests_match_python() -> TestResult {
         json!({"id": 2, "payload": {"z": "🔑", "a": [1, true]}, "vector": [0.5, -0.0, 1e-7]}),
         json!({"id": "fixture-1", "payload": {"text": "café"}, "vector": {"named": [0.0, 3.5]}}),
         json!({"id": 3}),
+        json!({
+            "id": u64::MAX,
+            "payload": {"min": i64::MIN, "max": i64::MAX, "wide": 9_007_199_254_740_993_u64},
+            "vector": [f64::from_bits(1), f64::MIN_POSITIVE, f64::MAX, 1e-4, 1e16],
+        }),
     ];
     fs::write(&input, serde_json::to_vec(&points)?)?;
     let reference = python_fixture(

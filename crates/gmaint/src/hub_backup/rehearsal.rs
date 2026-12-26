@@ -63,6 +63,10 @@ fn loopback_v4() -> String {
 }
 
 /// Read-only probes over the caller's guarded Docker, PostgreSQL and PID adapters.
+///
+/// Before activation, the caller must prove daemon exclusion through the shared
+/// native PID record and maintenance lock, including live-daemon refusal and an
+/// admitted held claim. A fixture probe establishes profile validation only.
 pub trait RehearsalProbe {
     fn inspect(&self, kind: &str, identity: &str) -> io::Result<Value>;
     fn volume_users(&self, volume: &str) -> io::Result<Vec<String>>;

@@ -229,6 +229,12 @@ fn parent_and_name(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
     })
 }
 
+/// Publish a synced backup without replacing an existing destination.
+///
+/// The caller must exclude mutations to the trusted parent and staging name from
+/// validation through rename. An error after rename can leave the final directory
+/// published. Reconcile the destination, its manifest and artifacts, and parent
+/// durability before retrying. Preserve a directory that was already published.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn publish_staged_backup(staging: &Path, final_root: &Path) -> io::Result<()> {
     let staging = std::path::absolute(staging)?;
