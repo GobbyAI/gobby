@@ -10745,6 +10745,11 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **Dormant restore run, stop half (#26827, landing 1173).** `3b987495757be6fd7011969660e925010ee4c849` landed at `3dcc7a02e162de5e0b1a2d59c3cb99ba37ef3c99` (tree `875a878e`, RED `15d316bd62d9cd9cf2f9cb72aebf797dd98df86c`). Dormant run_restore in `crates/gcore/src/installed_set/promotion/restore/run.rs` ports bin_restore.py:106-145: stage and admit, release check, start check with the staged gdaemon (or none), stop, execute. Pre-stop refusals ("refusing to restore: ...") change nothing; a failed stop returns "the daemon did not stop, so nothing was replaced"; the stage is removed on every path. Stop and start stay caller seams. No new Python differences (coordinator `f0681888`). RED 4775 matched 214 passes and 10 intended failures; GREEN 4776 matched with Clippy clean and promotion 224/224 (gobby#23337, run `a593ec99`). Static gobby#23297, security `R23319-4775-f9d4f237` and `R23319-4776-875a878e`. Activation is unchanged: the four conditions on #26044 (attestation `fb1e8684`).
 
+- **Dormant operator status read (#27360).** Candidate `7ca18c03082ca3df7fdae4d2d4ef1c174cdf9182` is cleared for dormant fifth-train landing. Before the start verb (#27367) consumes `gdaemon status-read`, complete and verify these conditions in isolated tests.
+  - Keep embedding bearer credentials on the configured endpoint's transport. Credential-bearing embedding HTTP bypasses environment proxies and retains the redirect block. Exercise a configured proxy and verify that it receives no bearer credential.
+  - Report a configured FalkorDB as installed and unhealthy when its connection fails. Keep the error class and message fixed. Exercise an unreachable configured endpoint.
+  - Bound reads of checkout hook files and exercise an oversized hook file. These checkout files are distinct from the persisted hook-runtime stamps covered by #27420.
+
 <!-- gport:end found:V1A -->
 
 ### V1B
