@@ -259,6 +259,7 @@ async fn start(rig: &Rig, workspace: &Path, plan_mode: bool) -> Vec<Value> {
 async fn configured_system_prompt_survives_rejection_and_retires_on_delivery() {
     let (workspace, rig, host, port) = fixture(false);
     let root = &workspace.0;
+    fs::write(root.join("can-resume"), "").unwrap();
     *rig.fake.system_prompt_override.lock().unwrap() = Some("system fixture context".into());
     let (mut first, prompt) = begin_turn(&rig, root, TURN).await;
     assert_eq!(

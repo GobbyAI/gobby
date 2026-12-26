@@ -111,7 +111,7 @@ impl RunningClients {
             .collect();
         for target in targets {
             if let Some(slot) = self.get(&target) {
-                self.finish_existing(&target, slot, retire).await?;
+                self.finish_existing(&target, slot, retire, None).await?;
             }
         }
         Ok(())
@@ -143,8 +143,11 @@ impl RunningClients {
         &self,
         target: &TurnIdentity,
         slot: ClientSlot,
+        connection: &Arc<()>,
     ) -> Result<(), String> {
-        self.finish_existing(target, slot, false).await.map(|_| ())
+        self.finish_existing(target, slot, false, Some(connection))
+            .await
+            .map(|_| ())
     }
 
     pub(super) async fn start<T: Send + 'static>(
@@ -186,7 +189,7 @@ impl RunningClients {
         target: &TurnIdentity,
         slot: ClientSlot,
     ) -> Result<StopOutcome, String> {
-        self.finish_existing(target, slot, true).await
+        self.finish_existing(target, slot, true, None).await
     }
 
     async fn finish_existing(
@@ -194,6 +197,7 @@ impl RunningClients {
         target: &TurnIdentity,
         slot: ClientSlot,
         retire: bool,
+        connection: Option<&Arc<()>>,
     ) -> Result<StopOutcome, String> {
         tokio::time::timeout(STOP_LIMIT, async {
             let mut running = slot.lock().await;
@@ -204,6 +208,14 @@ impl RunningClients {
                 return Ok(StopOutcome::AlreadyGone);
             }
             if let Some(running) = running.as_mut() {
+                if let Some(connection) = connection
+                    && !running
+                        .launch
+                        .as_ref()
+                        .is_some_and(|launch| Arc::ptr_eq(&launch.connection, connection))
+                {
+                    return Ok(StopOutcome::AlreadyGone);
+                }
                 self.pause(running).await?;
             }
             Ok(if retire {

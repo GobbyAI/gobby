@@ -21,6 +21,10 @@ use crate::turn_output::TurnStreamError;
 use crate::ws_config::LiveConfig;
 use crate::ws_turn::{TurnCompletion, TurnIdentity, TurnOutput, TurnRequest, TurnSession};
 
+const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+// Initialization and the resume/load pair each have their own request budget.
+const SWITCH_START_LIMIT: Duration = REQUEST_LIMIT.saturating_mul(3);
+
 /// Explicit launch configuration for a registered ACP provider.
 pub struct AcpProviderConfig {
     pub name: String,
@@ -90,7 +94,7 @@ impl ConfiguredAcpHost {
             .await
             .map_err(|_| LifecycleError::Internal)?;
         self.operations
-            .stop(&target)
+            .finish_session(&target.session_id, true)
             .await
             .map_err(|_| LifecycleError::Internal)?;
         let mut retirement = OperationRetirement {
@@ -195,7 +199,7 @@ impl AcpProviderConfig {
             roots: vec![cwd.to_owned()],
             additional_directories: Vec::new(),
             session_id: None,
-            request_timeout: Duration::from_secs(30),
+            request_timeout: REQUEST_LIMIT,
             prompt_timeout: None,
             protocol_version: 1,
             auto_session: false,
@@ -236,7 +240,8 @@ pub(super) struct SessionLaunch {
     websocket_port: u16,
     system_prompt: Option<String>,
     first_prompt: Arc<Mutex<Option<String>>>,
-    pending_model: Option<String>,
+    pub(super) connection: Arc<()>,
+    has_history: bool,
     awaiting_prompt: bool,
 }
 
@@ -337,7 +342,7 @@ impl SessionLaunch {
                 return result.map(|reply| (reply, false));
             }
         }
-        if model.is_some() {
+        if self.has_history {
             return Err(ClientError::Unsupported(
                 "session/resume or session/load".into(),
             ));
@@ -350,20 +355,19 @@ async fn reconnect(
     clients: &RunningClients,
     config: &AcpProviderConfig,
     running: &mut RunningClient,
+    model: Option<&str>,
 ) -> Result<(), TurnStreamError> {
     tokio::time::timeout(STOP_LIMIT, clients.pause(running))
         .await
         .map_err(|_| TurnStreamError::Internal)?
         .map_err(|_| TurnStreamError::Internal)?;
     let launch = running.launch.as_mut().ok_or(TurnStreamError::Internal)?;
-    let model = launch.pending_model.take();
-    match launch.connect(config, model.as_deref()).await {
+    match launch.connect(config, model).await {
         Ok((client, _)) => {
-            if let Some(model) = model {
-                launch.model = model;
-            }
             running.client = client;
-            running.retiring = false;
+            launch.connection = Arc::new(());
+            // A switch is published by its caller only after joining this task.
+            running.retiring = model.is_some();
             launch.awaiting_prompt = true;
             Ok(())
         }
@@ -402,6 +406,10 @@ impl ProviderHost for ConfiguredAcpHost {
             let session_ref = launch
                 .session_ref
                 .unwrap_or_else(|| request.target.session_id.clone());
+            let saved_history = launch
+                .provider_resume_id
+                .as_ref()
+                .is_some_and(|id| !id.trim().is_empty());
             let settings = SessionLaunch {
                 cwd: launch.cwd,
                 model,
@@ -413,7 +421,8 @@ impl ProviderHost for ConfiguredAcpHost {
                 websocket_port: launch.websocket_port,
                 system_prompt: launch.system_prompt_override,
                 first_prompt: Arc::new(Mutex::new(None)),
-                pending_model: None,
+                connection: Arc::new(()),
+                has_history: saved_history,
                 awaiting_prompt: true,
             };
             let worktree_path = settings.cwd.to_str().map(str::to_owned);
@@ -425,7 +434,7 @@ impl ProviderHost for ConfiguredAcpHost {
             let commands = self
                 .clients
                 .start(request.target.clone(), async move {
-                    operations.stop(&target).await?;
+                    operations.finish_session(&target.session_id, true).await?;
                     let (client, reply) = match settings.connect(&config, None).await {
                         Ok(connection) => connection,
                         Err(failure) => {
@@ -489,7 +498,7 @@ impl ProviderHost for ConfiguredAcpHost {
                 return Err(TurnStreamError::Internal);
             }
             self.operations
-                .stop(&request.target)
+                .finish_session(&request.target.session_id, true)
                 .await
                 .map_err(|_| TurnStreamError::Internal)?;
             let live = running.as_mut().ok_or(TurnStreamError::Internal)?;
@@ -499,7 +508,7 @@ impl ProviderHost for ConfiguredAcpHost {
                 // Stop joins this reservation even if the turn drops its future.
                 running = tokio::spawn(async move {
                     let live = running.as_mut().ok_or(TurnStreamError::Internal)?;
-                    reconnect(&clients, &config, live).await?;
+                    reconnect(&clients, &config, live, None).await?;
                     Ok::<_, TurnStreamError>(running)
                 })
                 .await
@@ -517,6 +526,7 @@ impl ProviderHost for ConfiguredAcpHost {
                 .clone();
             let launch = live.launch.as_mut().ok_or(TurnStreamError::Internal)?;
             let first_prompt = launch.first_prompt.clone();
+            let connection = launch.connection.clone();
             let input = output::prompt_input(request, &first_prompt);
             let tools = output::ToolObservations::new(&self.config.name);
             let permission = tools.permission(callbacks.clone(), request.request_id.clone());
@@ -526,15 +536,13 @@ impl ProviderHost for ConfiguredAcpHost {
                 .await;
             if prompt.is_ok() {
                 launch.awaiting_prompt = false;
+                // The provider may act on the prompt before sending its first event.
+                launch.has_history = true;
+            } else {
+                let _ = tokio::time::timeout(STOP_LIMIT, self.clients.pause(live)).await;
             }
             drop(running);
-            let prompt = match prompt {
-                Ok(prompt) => prompt,
-                Err(error) => {
-                    let _ = self.clients.pause_existing(&request.target, slot).await;
-                    return Err(output::stream_error(error));
-                }
-            };
+            let prompt = prompt.map_err(output::stream_error)?;
             match output::stream(
                 prompt,
                 session_id,
@@ -548,11 +556,18 @@ impl ProviderHost for ConfiguredAcpHost {
             {
                 Ok(completion) => Ok(completion),
                 Err(failure) => {
-                    let _ = self.clients.pause_existing(&request.target, slot).await;
-                    Err(match failure {
+                    let error = match failure {
                         output::StreamFailure::Stream(error) => error,
-                        output::StreamFailure::UnapprovedTool => TurnStreamError::Internal,
-                    })
+                        output::StreamFailure::UnapprovedTool => {
+                            tracing::warn!("ACP provider reported an unapproved tool event");
+                            TurnStreamError::Internal
+                        }
+                    };
+                    let _ = self
+                        .clients
+                        .pause_existing(&request.target, slot, &connection)
+                        .await;
+                    Err(error)
                 }
             }
         })
@@ -589,26 +604,50 @@ impl ProviderHost for ConfiguredAcpHost {
                 return Err(UNAVAILABLE.into());
             }
             let slot = self.clients.get(target).ok_or(UNAVAILABLE)?;
-            tokio::time::timeout(STOP_LIMIT, async {
-                let mut running = slot.lock().await;
-                if !self.clients.allows_turn(target, &slot) {
-                    return Err(UNAVAILABLE.into());
-                }
+            let mut running = tokio::time::timeout(STOP_LIMIT, slot.clone().lock_owned())
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            if !self.clients.allows_turn(target, &slot) {
+                return Err(UNAVAILABLE.into());
+            }
+            self.operations
+                .finish_session(&target.session_id, true)
+                .await?;
+            let live = running.as_mut().ok_or(UNAVAILABLE)?;
+            let launch = live.launch.as_ref().ok_or(UNAVAILABLE)?;
+            if !live.retiring
+                && !live.client.process_has_exited()
+                && launch.has_history
+                && !live.client.can_resume_or_load()
+            {
+                return Err(UNAVAILABLE.into());
+            }
+            if !self.clients.allows_turn(target, &slot) {
+                return Err(UNAVAILABLE.into());
+            }
+            let clients = self.clients.clone();
+            let config = self.config.clone();
+            let model = model.to_owned();
+            let switch = tokio::spawn(async move {
                 let live = running.as_mut().ok_or(UNAVAILABLE)?;
-                if live.retiring {
-                    self.clients.pause(live).await?;
-                    return Err(UNAVAILABLE.into());
-                }
-                if !live.client.can_resume_or_load() || live.client.session_id().is_none() {
-                    return Err(UNAVAILABLE.into());
-                }
-                self.clients.pause(live).await?;
-                let launch = live.launch.as_mut().ok_or(UNAVAILABLE)?;
-                launch.pending_model = Some(model.to_owned());
-                Ok(())
-            })
-            .await
-            .map_err(|_| UNAVAILABLE.to_owned())?
+                reconnect(&clients, &config, live, Some(&model))
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                Ok::<_, &'static str>((running, model))
+            });
+            // A timeout drops the join handle; the worker retains the slot and its child.
+            let (mut running, model) =
+                tokio::time::timeout(STOP_LIMIT + SWITCH_START_LIMIT, switch)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?
+                    .map_err(|_| UNAVAILABLE)??;
+            if !self.clients.allows_turn(target, &slot) {
+                return Err(UNAVAILABLE.into());
+            }
+            let live = running.as_mut().ok_or(UNAVAILABLE)?;
+            live.launch.as_mut().ok_or(UNAVAILABLE)?.model = model;
+            live.retiring = false;
+            Ok(())
         })
     }
 
