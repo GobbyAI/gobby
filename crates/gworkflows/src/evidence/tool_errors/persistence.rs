@@ -1,5 +1,7 @@
 //! Dormant session-variable owner for native tool outcomes.
 
+use std::cmp::Reverse;
+
 use chrono::{DateTime, SecondsFormat};
 use gobby_core::json::Json;
 use gobby_core::postgres_pool::Pool;
@@ -64,11 +66,11 @@ pub async fn track_executed_gateway_outcome(
     result: &Value,
     deadline: Instant,
 ) -> Result<(), SessionVariableError> {
+    let error = (classify_raw_tool_result(result).succeeded() == Some(false))
+        .then(|| gateway_error([caller.2, dispatched.2], result));
     let caller = gateway_identity(caller.0, caller.1, caller.2);
     let final_call = gateway_identity(dispatched.0, dispatched.1, dispatched.2);
     let prior = (caller != final_call).then_some(&caller);
-    let error = (classify_raw_tool_result(result).succeeded() == Some(false))
-        .then(|| extract_error_snippet(&Json::from(result)));
     let now = OffsetDateTime::now_utc();
     pool.transaction_until(deadline, None, async |txn| {
         mutate_in(txn, session, &[OPEN_ERRORS], false, |variables| {
@@ -80,6 +82,41 @@ pub async fn track_executed_gateway_outcome(
         .await
     })
     .await
+}
+
+/// The error text to store for a failed gateway call with the caller's and the dispatched
+/// `arguments`. A refusal may quote its `token` argument to the caller; the stored text never
+/// holds it, plain or escaped as JSON.
+fn gateway_error(arguments: [&Map<String, Value>; 2], result: &Value) -> String {
+    let mut tokens: Vec<String> = arguments
+        .iter()
+        .filter_map(|arguments| arguments.get("token")?.as_str())
+        .filter(|token| !token.is_empty())
+        .flat_map(|token| {
+            let quoted = Value::from(token).to_string();
+            [token.to_owned(), quoted[1..quoted.len() - 1].to_owned()]
+        })
+        .collect();
+    // The longest first, so a token inside another one leaves no part of it.
+    tokens.sort_by_key(|token| Reverse(token.len()));
+    extract_error_snippet(&Json::from(&redacted(result, &tokens)))
+}
+
+fn redacted(value: &Value, tokens: &[String]) -> Value {
+    let text = |text: &str| {
+        tokens.iter().fold(text.to_owned(), |text, token| {
+            text.replace(token.as_str(), "[REDACTED]")
+        })
+    };
+    match value {
+        Value::String(value) => Value::String(text(value)),
+        Value::Array(items) => items.iter().map(|item| redacted(item, tokens)).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| (text(key), redacted(value, tokens)))
+            .collect(),
+        other => other.clone(),
+    }
 }
 
 /// Revalidate the admitted caller under the variable mutation lock and update its exact
@@ -210,6 +247,67 @@ mod tests {
             "tool_output": message,
             "is_failure": failure
         })
+    }
+
+    fn token(value: &str) -> Map<String, Value> {
+        Map::from_iter([("token".into(), json!(value))])
+    }
+
+    #[test]
+    fn a_failed_call_is_stored_without_its_tokens() {
+        let refused = |text: &str| json!({"success": false, "error": format!("refused: {text}")});
+        let odd_text = "a\"b\\c\nd";
+        let (none, sent) = (Map::new(), token("sent-value"));
+        let (longer, odd) = (token("sent-value-longer"), token(odd_text));
+        for (caller, dispatched, result, stored) in [
+            (&sent, &sent, refused("sent-value"), "refused: [REDACTED]"),
+            (&sent, &none, refused("sent-value"), "refused: [REDACTED]"),
+            (&none, &sent, refused("sent-value"), "refused: [REDACTED]"),
+            // One token holds the other: no part of the longer one stays.
+            (
+                &sent,
+                &longer,
+                refused("sent-value-longer, sent-value"),
+                "refused: [REDACTED], [REDACTED]",
+            ),
+            // Cleaning the text changes the line break, so the token goes before that.
+            (&odd, &odd, refused(odd_text), "refused: [REDACTED]"),
+            // A refusal as JSON text holds the token escaped.
+            (
+                &odd,
+                &odd,
+                json!({"isError": true, "content": [
+                    {"type": "text", "text": json!({"error": odd_text}).to_string()}
+                ]}),
+                r#"{"error":"[REDACTED]"}"#,
+            ),
+            // A result with no error text is stored whole, as JSON.
+            (
+                &sent,
+                &sent,
+                json!({"success": false, "tried": ["sent-value"]}),
+                r#"{"success":false,"tried":["[REDACTED]"]}"#,
+            ),
+        ] {
+            assert_eq!(
+                gateway_error([caller, dispatched], &result),
+                stored,
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_other_failure_text_is_stored_unchanged() {
+        let result = json!({"success": false, "error": "refused: sent-value"});
+        let named = |name: &str| Map::from_iter([(name.to_owned(), json!("sent-value"))]);
+        for arguments in [Map::new(), named("name"), token(""), token("other-value")] {
+            assert_eq!(
+                gateway_error([&arguments, &arguments], &result),
+                "refused: sent-value",
+                "{arguments:?}"
+            );
+        }
     }
 
     #[test]

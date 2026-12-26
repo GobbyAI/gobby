@@ -391,6 +391,10 @@ mod mcp_policy_bind;
 mod mcp_preflight;
 
 #[cfg(unix)]
+#[path = "mcp_pipeline_tools.rs"]
+mod mcp_pipeline_tools;
+
+#[cfg(unix)]
 #[path = "mcp_proxy_compat.rs"]
 mod mcp_proxy_compat;
 

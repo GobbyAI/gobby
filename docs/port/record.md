@@ -10555,6 +10555,8 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   - Execution ids: a malformed id gets a fixed text. Python shows PostgreSQL's error or raises.
   - `pipeline_eval` (gobby#23332 `69015e01`): an integer beyond 64 bits stays exact text, because `serde_json::Value` cannot hold it. Python returns the number.
   - Before activation, tool list scope: the list shows the exposed pipelines of every project to every caller, as in Python. A call still runs only in the caller's project.
+  - Stored failure record (gobby#23332 `2944b30b`): when a native gateway call fails, `open_tool_errors` stores `[REDACTED]` for the value of any argument named `token`, plain or escaped as JSON. The caller's reply still quotes the token, as in Python. Python also stores it. A secret under another argument name is stored as in Python. Refusals before dispatch store fixed texts that quote no argument; look at this again if `DriverError` ever carries text.
+  - Before activation, whose session a caller may name (gobby#23402; ruling gobby#23332 `8fce438b`): an operator's API key may act for any session, as in Python, so it can start or decide a pipeline under another user's session. Before the pipelines family goes native, the operator decides whether an API key or browser caller may do that, for each of these caller classes. The prepared answer: only the pipeline execution tools refuse it, as for an unknown session, before anything is written.
   - Before activation, WebSocket route: Python converts text arguments on this route only, so its port must convert them. MCP and both REST routes refuse `"7"` for a number in both.
 
 - **Pipeline completion webhook timestamp (#27442).** The Python oracle in
