@@ -591,3 +591,49 @@ fn unscoped() -> Value {
 fn rejected(error: &str) -> Value {
     json!({"success":false,"error":error,"failure_category":"code"})
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_uses_default_path_when_all_entries_are_relative() -> std::io::Result<()> {
+        const CHILD: &str = "GOBBY_TEST_VERIFICATION_DEFAULT_PATH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "merge::verification::tests::verification_uses_default_path_when_all_entries_are_relative",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", ":relative-fixture:")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let directory = held_directory::open(&root)?.into();
+        let argv = ["/usr/bin/perl", "-e", "print $ENV{PATH}"].map(str::to_owned);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(run_configured(
+            directory,
+            &root,
+            &argv,
+            Duration::from_secs(5),
+        ));
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["stdout"], "/usr/bin:/bin", "{result}");
+        Ok(())
+    }
+}
