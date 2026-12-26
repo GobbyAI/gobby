@@ -34,6 +34,8 @@ use crate::ws_turn::{
     TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
 };
 
+mod permissions;
+
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
 const ID: &str = "conversation";
@@ -212,6 +214,8 @@ struct State {
     steps: Vec<&'static str>,
     results: Vec<Option<TurnStreamError>>,
     hold_tools: bool,
+    /// What the BeforeTool rules answer. `Null` stands for rules that failed.
+    judgement: Option<Value>,
     /// The pinned policy, when it is enabled.
     sandbox: Option<Value>,
     sandbox_prepare: Option<SandboxPrepare>,
@@ -424,9 +428,10 @@ impl LifecyclePort for Fake {
         _deadline: Instant,
     ) -> LifecycleFuture<'a, LifecyclePass> {
         Box::pin(async move {
-            let (context, hold) = {
+            let (context, judgement, hold) = {
                 let mut state = self.state();
                 state.evaluated.push(event);
+                let judged = event == LifecycleEvent::BeforeTool;
                 let context = state
                     .contexts
                     .iter()
@@ -434,19 +439,23 @@ impl LifecyclePort for Fake {
                     .map(|(_, context)| *context);
                 (
                     context,
-                    state.hold_tools && event == LifecycleEvent::BeforeTool,
+                    state.judgement.clone().filter(|_| judged),
+                    state.hold_tools && judged,
                 )
             };
             if hold {
                 self.release_tools.notified().await;
             }
             LifecyclePass {
-                decision: context.map_or(LifecycleDecision::NoDecision, |context| {
-                    LifecycleDecision::Response(Map::from_iter([(
+                decision: match (judgement, context) {
+                    (Some(Value::Object(response)), _) => LifecycleDecision::Response(response),
+                    (Some(_), _) => LifecycleDecision::Blocked { reason: "failed" },
+                    (None, Some(context)) => LifecycleDecision::Response(Map::from_iter([(
                         "context".into(),
                         context.into(),
-                    )]))
-                }),
+                    )])),
+                    (None, None) => LifecycleDecision::NoDecision,
+                },
                 prompt_delivery: (event == LifecycleEvent::BeforeAgent).then(|| {
                     PromptDelivery::new(session.session_id, Map::new(), vec!["message".into()])
                 }),
@@ -577,6 +586,7 @@ impl Rig {
                 steps: Vec::new(),
                 results: Vec::new(),
                 hold_tools: false,
+                judgement: None,
                 sandbox: None,
                 sandbox_prepare: None,
                 settings: None,
@@ -1181,19 +1191,69 @@ async fn a_process_gets_only_the_environment_and_servers_of_its_port() {
     );
 }
 
+/// Every key that Gobby's own renderer writes for an enabled sandbox.
+fn rendered_settings() -> Value {
+    json!({
+        "allowManagedPermissionRulesOnly": true,
+        "hooks": {"PreToolUse": [], "Stop": []},
+        "permissions": {"allow": [], "deny": ["WebFetch"], "ask": ["Bash"]},
+        "sandbox": {
+            "enabled": true,
+            "autoAllowBashIfSandboxed": false,
+            "allowUnsandboxedCommands": false,
+            "excludedCommands": [],
+            "enableWeakerNestedSandbox": false,
+            "network": {
+                "allowUnixSockets": [],
+                "allowAllUnixSockets": false,
+                "allowLocalBinding": true,
+                "allowedDomains": ["localhost"],
+            },
+            "filesystem": {
+                "denyRead": ["/private"], "denyWrite": ["/private"], "allowWrite": ["/fixture"],
+            },
+        },
+    })
+}
+
 #[tokio::test]
-async fn settings_that_allow_a_tool_or_hold_a_hook_start_nothing() {
+async fn settings_with_anything_but_the_permitted_keys_start_nothing() {
     let hook = json!([{"hooks": [{"type": "command", "command": "true"}]}]);
-    let refused = [
-        json!({"permissions": {"allow": ["Bash"]}}).to_string(),
-        json!({"permissions": {"defaultMode": "bypassPermissions"}}).to_string(),
-        json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": true}}).to_string(),
-        // Unset, the CLI may allow Bash inside its sandbox by itself.
-        json!({"sandbox": {"enabled": true}}).to_string(),
-        json!({"hooks": {"PreToolUse": hook}}).to_string(),
-        "[]".into(),
-        "{".into(),
-    ];
+    let mut refused = vec!["[]".to_owned(), "{".to_owned()];
+    for (owner, key, value) in [
+        ("", "unknown", json!(false)),
+        ("", "env", json!({"KEY": "value"})),
+        ("", "apiKeyHelper", json!("true")),
+        ("", "allowManagedPermissionRulesOnly", json!(false)),
+        ("/hooks", "PreToolUse", hook),
+        ("/permissions", "allow", json!(["Bash"])),
+        ("/permissions", "defaultMode", json!("bypassPermissions")),
+        ("/permissions", "additionalDirectories", json!(["/"])),
+        ("/sandbox", "unknown", json!(false)),
+        ("/sandbox", "autoAllowBashIfSandboxed", json!(true)),
+        ("/sandbox", "allowUnsandboxedCommands", json!(true)),
+        ("/sandbox", "excludedCommands", json!(["git"])),
+        ("/sandbox", "enableWeakerNestedSandbox", json!(true)),
+        ("/sandbox/network", "unknown", json!(false)),
+        ("/sandbox/network", "allowAllUnixSockets", json!(true)),
+        ("/sandbox/network", "allowUnixSockets", json!(["/socket"])),
+        ("/sandbox/network", "allowLocalBinding", json!("true")),
+        ("/sandbox/network", "allowedDomains", json!("localhost")),
+        ("/sandbox/filesystem", "unknown", json!([])),
+        ("/sandbox/filesystem", "allowWrite", json!([1])),
+        // A sandbox that is switched off is never a file's decision.
+        ("", "sandbox", json!({"enabled": false})),
+    ] {
+        let mut settings = rendered_settings();
+        settings.pointer_mut(owner).unwrap()[key] = value;
+        refused.push(settings.to_string());
+    }
+    // Unset, the CLI may allow Bash inside its sandbox, or run a command outside it.
+    for key in ["autoAllowBashIfSandboxed", "allowUnsandboxedCommands"] {
+        let mut settings = rendered_settings();
+        settings["sandbox"].as_object_mut().unwrap().remove(key);
+        refused.push(settings.to_string());
+    }
     for settings in refused {
         let rig = Rig::new(TURNS);
         let file = rig.root.0.join("settings.json");
@@ -1210,20 +1270,38 @@ async fn settings_that_allow_a_tool_or_hold_a_hook_start_nothing() {
 }
 
 #[tokio::test]
-async fn settings_without_a_rule_reach_the_process() {
-    let rig = Rig::new(TURNS);
-    let file = rig.root.0.join("settings.json");
-    let settings = json!({
-        "hooks": {"PreToolUse": [], "Stop": []},
-        "permissions": {"allow": [], "deny": ["WebFetch"]},
-        "sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false},
-    });
-    fs::write(&file, settings.to_string()).unwrap();
-    rig.fake.state().settings = Some(file.clone());
-    rig.turn("first").await;
-    let starts = rig.logged("start");
-    assert_eq!(starts.len(), 1);
-    assert_eq!(argument(&starts[0], "--settings"), file.to_str());
+async fn the_process_gets_the_settings_that_were_checked() {
+    // Without a sandbox key, the sandbox is the one around the process.
+    let mut unwrapped = rendered_settings();
+    unwrapped.as_object_mut().unwrap().remove("sandbox");
+    for settings in [rendered_settings(), unwrapped] {
+        let rig = Rig::new(TURNS);
+        let file = rig.root.0.join("settings.json");
+        fs::write(&file, settings.to_string()).unwrap();
+        // The sandbox is prepared after the check, and here the file changes meanwhile.
+        let prepare: SandboxPrepare = {
+            let file = file.clone();
+            Arc::new(move |request| {
+                fs::write(&file, r#"{"permissions": {"allow": ["Bash"]}}"#).unwrap();
+                Box::pin(async move {
+                    Ok(SandboxLaunch {
+                        argv: request.argv,
+                        environment_overlay: [].into(),
+                        cleanup: Box::new(|| ()),
+                    })
+                })
+            })
+        };
+        rig.fake.state().settings = Some(file.clone());
+        rig.fake.state().sandbox = Some(json!({"enabled": true}));
+        rig.fake.state().sandbox_prepare = Some(prepare);
+        rig.turn("first").await;
+        let starts = rig.logged("start");
+        assert_eq!(starts.len(), 1);
+        let passed = argument(&starts[0], "--settings").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(passed).unwrap(), settings);
+        assert!(fs::read_to_string(&file).unwrap().contains("Bash\"]}}"));
+    }
 }
 
 #[tokio::test]

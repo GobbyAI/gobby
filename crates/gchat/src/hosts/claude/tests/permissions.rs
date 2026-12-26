@@ -1,0 +1,473 @@
+//! Tool calls, questions and plans that wait for the user, and the live chat mode.
+use super::*;
+use crate::ws_decisions::{
+    ChatDecision, DecisionHost, DecisionOutcome, DecisionRequest, PlanDecision, ToolDecision,
+};
+
+/// Helpers of the fake CLI for one tool call: the hook, then the permission request.
+const CALLS: &str = r#"
+def inside(name):
+    return os.path.join(ROOT, name)
+
+def call(name, arguments, tool_use_id):
+    answer(hook("PreToolUse", tool_name=name, tool_input=arguments, tool_use_id=tool_use_id))
+    answer(permission(name, arguments, tool_use_id=tool_use_id))
+
+def said(text):
+    assistant([{"type": "text", "text": text}])
+
+def result(tool_use_id):
+    send({"type": "user", "parent_tool_use_id": None, "session_id": "fixture",
+          "message": {"role": "user", "content": [
+              {"type": "tool_result", "tool_use_id": tool_use_id, "content": "text"}]}})
+
+"#;
+
+const WRITE: &str = "WRITE = {'file_path': inside('notes'), 'content': 'text'}\n";
+const APPROVE: ToolDecision = ToolDecision::Approve;
+
+fn rig(mode: ChatMode, body: &str) -> Rig {
+    let rig = Rig::new(&format!("{CALLS}{WRITE}{body}"));
+    rig.fake.state().mode = mode;
+    rig
+}
+
+/// One turn around `body`.
+fn one_turn(mode: ChatMode, body: &str) -> Rig {
+    rig(
+        mode,
+        &format!("opening()\nrequest()\n{body}\ndone()\nidle()\n"),
+    )
+}
+
+impl Rig {
+    /// Decide as the user, as soon as the interaction waits. False when none does in time.
+    async fn decide(&self, decision: ChatDecision<'_>) -> bool {
+        let end = Instant::now() + LIMIT;
+        loop {
+            let request = DecisionRequest {
+                connection_id: WsConnectionId::new(1),
+                project_id: PROJECT,
+                session_id: SESSION,
+                conversation_id: Some(ID),
+                decision,
+            };
+            let outcome =
+                DecisionHost::resolve(&self.recorder.hosts, &Caller::BreakGlass, request).await;
+            if outcome.unwrap() != DecisionOutcome::NotPending {
+                return true;
+            }
+            if Instant::now() > end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn decide_tool(&self, tool_call_id: &str, decision: ToolDecision) -> bool {
+        self.decide(ChatDecision::Tool {
+            tool_call_id,
+            decision,
+        })
+        .await
+    }
+
+    async fn decide_plan(&self, tool_call_id: &str, decision: PlanDecision<'_>) -> bool {
+        self.decide(ChatDecision::Plan {
+            tool_call_id: Some(tool_call_id),
+            decision,
+        })
+        .await
+    }
+
+    async fn finished(&self, request: &str) -> bool {
+        eventually(|| {
+            self.frames()
+                .iter()
+                .any(|frame| frame["request_id"] == request && frame["done"] == true)
+        })
+        .await
+    }
+
+    /// The approval prompts the user saw.
+    fn prompts(&self) -> Vec<Value> {
+        let mut frames = self.frames();
+        frames.retain(|frame| frame["status"] == "pending_approval");
+        frames
+    }
+
+    fn count(&self, wanted: LifecycleEvent) -> usize {
+        let evaluated = &self.fake.state().evaluated;
+        evaluated.iter().filter(|event| **event == wanted).count()
+    }
+
+    fn notes(&self) -> Value {
+        json!({"file_path": self.root.0.join("notes"), "content": "text"})
+    }
+
+    /// The user or a rule changed the chat's mode.
+    fn set_mode(&self, mode: ChatMode) {
+        let mut state = self.runtime.state();
+        state.conversations.get_mut(ID).unwrap().1.mode = mode;
+    }
+
+    /// What the CLI logged, reduced to mode changes, prompts and answers.
+    fn order(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.root.0.join("log.jsonl")).unwrap_or_default();
+        log.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|entry| match entry["event"].as_str()? {
+                "control" if entry["request"]["subtype"] == "set_permission_mode" => {
+                    Some(format!("mode {}", entry["request"]["mode"].as_str()?))
+                }
+                "prompt" => Some("prompt".into()),
+                "answer" => Some(entry["name"].as_str()?.into()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn allowed(input: Value) -> Value {
+    json!({"behavior": "allow", "updatedInput": input})
+}
+
+// Tools
+
+#[tokio::test]
+async fn a_question_is_asked_once_for_the_hook_and_the_permission_request() {
+    let rig = one_turn(ChatMode::Normal, "tool('t1')\ncall('Write', WRITE, 't1')");
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", APPROVE).await);
+    assert!(rig.finished("first").await);
+    assert!(!denied(&rig.answers("PreToolUse")[0]));
+    assert_eq!(rig.answers("permission"), [allowed(rig.notes())]);
+    assert_eq!(rig.count(LifecycleEvent::BeforeTool), 1);
+    assert_eq!(rig.count(LifecycleEvent::ToolPermissionRequest), 1);
+    assert_eq!(rig.prompts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_write_tool_stays_inside_the_project() {
+    for (tool, key, content) in [
+        ("Write", "file_path", "'content': 'text'"),
+        ("Edit", "file_path", "'old_string': 'a', 'new_string': 'b'"),
+        ("NotebookEdit", "notebook_path", "'new_source': 'text'"),
+    ] {
+        let rig = one_turn(
+            ChatMode::Bypass,
+            &format!(
+                "call('{tool}', {{'{key}': inside('notes'), {content}}}, 't1')\n\
+                 call('{tool}', {{'{key}': '/outside/notes', {content}}}, 't2')"
+            ),
+        );
+        rig.turn("first").await;
+        for name in ["PreToolUse", "permission"] {
+            let answers = rig.answers(name);
+            assert_eq!(answers.len(), 2, "{tool}");
+            assert!(!denied(&answers[0]), "{tool} {name}");
+            assert!(denied(&answers[1]), "{tool} {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_batched_edit_is_refused_unasked() {
+    let rig = one_turn(ChatMode::Bypass, "call('MultiEdit', WRITE, 't1')");
+    rig.turn("first").await;
+    assert_eq!(rig.answers("permission").len(), 1);
+    assert!(denied(&rig.answers("PreToolUse")[0]));
+    assert!(denied(&rig.answers("permission")[0]));
+    assert!(rig.prompts().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_built_in_tool_asks_in_bypass_mode_and_an_mcp_tool_does_not() {
+    let rig = one_turn(
+        ChatMode::Bypass,
+        "call('mcp__gobby__list_tools', {'server_name': 'gobby'}, 't1')\ncall('Novel', {'a': 1}, 't2')",
+    );
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t2", APPROVE).await);
+    assert!(rig.finished("first").await);
+    assert_eq!(
+        rig.answers("permission"),
+        [
+            allowed(json!({"server_name": "gobby"})),
+            allowed(json!({"a": 1})),
+        ]
+    );
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["tool_call_id"], "t2");
+}
+
+#[tokio::test]
+async fn a_call_the_rules_or_the_user_refuse_is_denied() {
+    let blocked = json!({"decision": "block", "reason": "fixture reason"});
+    for judgement in [blocked, Value::Null] {
+        let rig = one_turn(ChatMode::Bypass, "call('Write', WRITE, 't1')");
+        rig.fake.state().judgement = Some(judgement.clone());
+        rig.turn("first").await;
+        assert_eq!(rig.answers("permission").len(), 1, "{judgement}");
+        let hook = &rig.answers("PreToolUse")[0];
+        assert!(denied(hook), "{judgement}");
+        assert!(denied(&rig.answers("permission")[0]), "{judgement}");
+        if judgement.is_object() {
+            let reason = &hook["hookSpecificOutput"]["permissionDecisionReason"];
+            assert_eq!(reason, "fixture reason");
+        }
+    }
+    let rig = one_turn(
+        ChatMode::Normal,
+        "answer(hook('PreToolUse', tool_name='Write', tool_input=WRITE, tool_use_id='t1'))",
+    );
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", ToolDecision::Reject).await);
+    assert!(rig.finished("first").await);
+    assert!(denied(&rig.answers("PreToolUse")[0]));
+}
+
+#[tokio::test]
+async fn an_approval_holds_for_one_use_of_the_input_the_user_saw() {
+    let rig = one_turn(
+        ChatMode::Normal,
+        "answer(hook('PreToolUse', tool_name='Write', tool_input=WRITE, tool_use_id='t1'))\n\
+         answer(permission('Write', dict(WRITE, content='other'), tool_use_id='t1'))\n\
+         answer(permission('Edit', WRITE, tool_use_id='t1'))\n\
+         answer(permission('Write', WRITE, tool_use_id='t1'))\n\
+         answer(permission('Write', WRITE, tool_use_id='t1'))",
+    );
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", APPROVE).await);
+    assert!(eventually(|| rig.answers("PreToolUse").len() == 1).await);
+    // Another input, another tool, and then a second use, are new questions.
+    assert!(rig.decide_tool("t1", ToolDecision::Reject).await);
+    assert!(eventually(|| rig.answers("permission").len() == 1).await);
+    assert!(rig.decide_tool("t1", ToolDecision::Reject).await);
+    assert!(eventually(|| rig.answers("permission").len() == 3).await);
+    assert!(rig.decide_tool("t1", ToolDecision::Reject).await);
+    assert!(rig.finished("first").await);
+    let answers = rig.answers("permission");
+    assert!(denied(&answers[0]));
+    assert!(denied(&answers[1]));
+    assert_eq!(answers[2], allowed(rig.notes()));
+    assert!(denied(&answers[3]));
+    assert_eq!(rig.prompts().len(), 4);
+}
+
+#[tokio::test]
+async fn an_approval_ends_with_its_turn() {
+    let rig = rig(
+        ChatMode::Normal,
+        "opening()\nrequest()\n\
+         answer(hook('PreToolUse', tool_name='Write', tool_input=WRITE, tool_use_id='t1'))\n\
+         done()\nopening()\nrequest()\n\
+         answer(permission('Write', WRITE, tool_use_id='t1'))\ndone()\nidle()\n",
+    );
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", APPROVE).await);
+    assert!(rig.finished("first").await);
+    assert!(!denied(&rig.answers("PreToolUse")[0]));
+    rig.send("chat_message", "second").await;
+    assert!(rig.decide_tool("t1", ToolDecision::Reject).await);
+    assert!(rig.finished("second").await);
+    assert!(denied(&rig.answers("permission")[0]));
+}
+
+#[tokio::test]
+async fn a_replaced_input_is_the_one_that_runs() {
+    let rig = one_turn(ChatMode::Normal, "call('Write', WRITE, 't1')");
+    let replaced = json!({"file_path": rig.root.0.join("other"), "content": "replaced"});
+    rig.fake.state().judgement = Some(json!({"decision": "modify", "modified_input": replaced}));
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", APPROVE).await);
+    assert!(rig.finished("first").await);
+    let hook = &rig.answers("PreToolUse")[0];
+    assert!(!denied(hook));
+    assert_eq!(rig.answers("permission"), [allowed(replaced)]);
+}
+
+#[tokio::test]
+async fn a_subagents_tool_is_shown_with_its_input_and_closed_after_the_decision() {
+    let rig = one_turn(
+        ChatMode::Normal,
+        "answer(permission('Write', WRITE, tool_use_id='s1', agent_id='subagent'))",
+    );
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("s1", APPROVE).await);
+    assert!(rig.finished("first").await);
+    assert_eq!(rig.answers("permission"), [allowed(rig.notes())]);
+    let mut shown = rig.frames();
+    shown.retain(|frame| frame["type"] == "tool_status" && frame["tool_call_id"] == "s1");
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown[0]["status"], "pending_approval");
+    assert_eq!(shown[0]["tool_name"], "Write");
+    assert_eq!(shown[0]["arguments"], rig.notes());
+    assert_eq!(shown[1]["status"], "completed");
+}
+
+// Questions
+
+const QUESTION: &str = "call('AskUserQuestion', {'questions': [{'question': 'Which?'}], \
+                        'answers': {'Which?': 'invented'}}, 'q1')";
+
+#[tokio::test]
+async fn a_question_returns_the_users_answer_and_never_the_models() {
+    let rig = one_turn(ChatMode::Bypass, QUESTION);
+    rig.send("chat_message", "first").await;
+    let answers = Map::from_iter([("Which?".to_owned(), json!("this"))]);
+    let decision = ChatDecision::Answer {
+        tool_call_id: "q1",
+        answers: &answers,
+    };
+    assert!(rig.decide(decision).await);
+    assert!(rig.finished("first").await);
+    assert_eq!(
+        rig.answers("permission"),
+        [allowed(json!({
+            "questions": [{"question": "Which?"}], "answers": {"Which?": "this"},
+        }))]
+    );
+}
+
+// Plans and modes
+
+const PLAN: &str = "call('ExitPlanMode', {'plan': 'the plan'}, 'p1')";
+
+#[tokio::test]
+async fn an_approved_plan_leaves_plan_mode_and_is_not_asked_again() {
+    let rig = one_turn(
+        ChatMode::Plan,
+        &format!("{PLAN}\ncall('ExitPlanMode', {{}}, 'p2')"),
+    );
+    rig.send("chat_message", "first").await;
+    let approve = PlanDecision::Approve { option_id: None };
+    assert!(rig.decide_plan("p1", approve).await);
+    assert!(rig.finished("first").await);
+    assert_eq!(
+        rig.answers("permission"),
+        [allowed(json!({"plan": "the plan"})), allowed(json!({}))]
+    );
+    assert_eq!(rig.count(LifecycleEvent::PlanPermissionRequest), 1);
+}
+
+#[tokio::test]
+async fn requested_changes_reach_the_model_and_keep_plan_mode() {
+    let rig = one_turn(
+        ChatMode::Plan,
+        &format!("{PLAN}\ncall('Bash', {{'command': 'touch notes'}}, 't1')"),
+    );
+    rig.send("chat_message", "first").await;
+    let changes = PlanDecision::RequestChanges {
+        feedback: Some("smaller steps"),
+    };
+    assert!(rig.decide_plan("p1", changes).await);
+    assert!(rig.finished("first").await);
+    assert!(
+        json!(rig.logged("answer"))
+            .to_string()
+            .contains("smaller steps")
+    );
+    let answers = rig.answers("permission");
+    assert_eq!(answers.len(), 2);
+    assert!(answers.iter().all(denied));
+}
+
+#[tokio::test]
+async fn leaving_plan_mode_without_a_plan_is_denied_unasked() {
+    let rig = one_turn(ChatMode::Plan, "call('ExitPlanMode', {}, 'p1')");
+    rig.turn("first").await;
+    assert_eq!(rig.answers("permission").len(), 1);
+    assert!(denied(&rig.answers("permission")[0]));
+    assert_eq!(rig.count(LifecycleEvent::PlanPermissionRequest), 0);
+}
+
+#[tokio::test]
+async fn a_model_that_enters_plan_mode_can_no_longer_write() {
+    let rig = one_turn(
+        ChatMode::Bypass,
+        "call('EnterPlanMode', {}, 'p1')\ncall('Bash', {'command': 'touch notes'}, 't1')",
+    );
+    rig.turn("first").await;
+    let answers = rig.answers("permission");
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0], allowed(json!({})));
+    assert!(denied(&answers[1]));
+}
+
+#[tokio::test]
+async fn a_mode_changed_between_turns_reaches_the_live_process_before_the_prompt() {
+    for (from, to, expected) in [
+        (ChatMode::Plan, ChatMode::Bypass, "mode default"),
+        (ChatMode::Bypass, ChatMode::Plan, "mode plan"),
+    ] {
+        let rig = rig(from, TURNS);
+        rig.turn("first").await;
+        rig.set_mode(to);
+        rig.turn("second").await;
+        assert_eq!(rig.logged("start").len(), 1);
+        let order = rig.order();
+        let prompts: Vec<usize> = (0..order.len())
+            .filter(|at| order[*at] == "prompt")
+            .collect();
+        assert_eq!(prompts.len(), 2);
+        let changes = &order[prompts[0]..prompts[1]];
+        assert!(changes.iter().any(|entry| entry == expected), "{order:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_mode_loosened_by_an_approved_plan_reaches_the_process_before_the_next_edit() {
+    let rig = one_turn(
+        ChatMode::Plan,
+        &format!("{PLAN}\nuntil('go')\ncall('Write', WRITE, 't1')"),
+    );
+    rig.send("chat_message", "first").await;
+    let approve = PlanDecision::Approve { option_id: None };
+    assert!(rig.decide_plan("p1", approve).await);
+    assert!(eventually(|| rig.answers("permission").len() == 1).await);
+    rig.set_mode(ChatMode::Bypass);
+    rig.touch("go");
+    assert!(rig.finished("first").await);
+    assert_eq!(rig.answers("permission")[1], allowed(rig.notes()));
+    let order = rig.order();
+    let edit = order.iter().rposition(|entry| entry == "permission");
+    let change = order.iter().position(|entry| entry == "mode default");
+    assert!(change.is_some() && change < edit, "{order:?}");
+}
+
+#[tokio::test]
+async fn an_approved_plan_never_ends_looser_than_the_stored_mode() {
+    let rig = one_turn(
+        ChatMode::Plan,
+        &format!("{PLAN}\ncall('Bash', {{'command': 'touch notes'}}, 't1')"),
+    );
+    rig.send("chat_message", "first").await;
+    // The approval changes no stored mode here, so the chat is still in plan mode.
+    let approve = PlanDecision::Approve { option_id: None };
+    assert!(rig.decide_plan("p1", approve).await);
+    assert!(rig.finished("first").await);
+    let answers = rig.answers("permission");
+    assert_eq!(answers.len(), 2);
+    assert!(denied(&answers[1]));
+    assert!(!rig.order().contains(&"mode default".to_owned()));
+}
+
+// Visible output
+
+#[tokio::test]
+async fn text_after_a_tool_starts_after_one_blank_line() {
+    let rig = one_turn(
+        ChatMode::Bypass,
+        "said('before')\ntool('t1')\nresult('t1')\nsaid('after')",
+    );
+    rig.turn("first").await;
+    let text: String = rig
+        .frames()
+        .iter()
+        .filter(|frame| frame["type"] == "chat_stream")
+        .filter_map(|frame| frame["content"].as_str())
+        .collect();
+    assert_eq!(text, "before\n\nafter");
+}
