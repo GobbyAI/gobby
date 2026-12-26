@@ -162,7 +162,7 @@ fn a_failed_credit_is_tried_again_and_applied_once() -> Result<()> {
 }
 
 /// RED: the hook is not tried again. A file that was changed or deleted after the completion is
-/// not credited, because the call cannot be shown to have left it like that.
+/// not credited, because the call cannot be shown to have left it like that. One line says so.
 #[test]
 fn a_retried_credit_leaves_a_file_that_changed_after_the_completion() -> Result<()> {
     for deleted in [false, true] {
@@ -180,9 +180,12 @@ fn a_retried_credit_leaves_a_file_that_changed_after_the_completion() -> Result<
                 write(seat, CHANGED, "changed again")?;
             }
             credit_works(seat).await?;
+            let (logs, _guard) = seat.logs()?;
             assert!(settles(seat).await?, "the next pass settles the call");
             let after = seat.variables(SESSION).await?;
             assert!(!credited(&after), "deleted {deleted}: {after}");
+            let lines = logged(&logs, UNCREDITED)?;
+            assert_eq!(lines.len(), 1, "deleted {deleted}: {lines:?}");
             Ok(())
         })?;
     }

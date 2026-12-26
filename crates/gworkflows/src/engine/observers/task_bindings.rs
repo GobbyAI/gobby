@@ -1,6 +1,6 @@
 //! Task-tool binding cleanup at lifecycle boundaries and on proven native failures.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use gobby_core::shell_credit::{COMPLETED_AT, ShellCredit, UNCREDITED};
 use gobby_sessions::execution_chain::{
@@ -394,14 +394,19 @@ fn clear_pending(
         .map(|key| key.split_once(':').map_or("", |(_, id)| id).to_owned())
         .collect();
     let mut retired = retire_operation_calls(variables, &live)?;
+    // A call can have an entry in both maps, and its lost credit is one line.
+    let mut uncredited = BTreeMap::new();
     for name in SNAPSHOTS {
         if let Some(Value::Object(snapshots)) = variables.get_mut(name) {
             let held = snapshots.len();
             snapshots.retain(|key, entry| {
-                live.contains(key) || keeps_credit(session_id, key, entry, boundary, now)
+                live.contains(key) || keeps_credit(&mut uncredited, key, entry, boundary, now)
             });
             retired |= snapshots.len() != held;
         }
+    }
+    for (call_id, checkout) in uncredited {
+        tracing::warn!(%session_id, call_id, ?checkout, "{UNCREDITED}");
     }
     if changed {
         variables.insert(BINDINGS.into(), Value::Object(kept));
@@ -413,9 +418,10 @@ fn clear_pending(
 }
 
 /// Whether a completed call's entry still waits for its queued hook to credit the call's files. One
-/// whose credit ends here, after its time or with its session, leaves with one line.
+/// whose credit ends here, after its time or with its session, is added to `uncredited` with its
+/// checkout.
 fn keeps_credit(
-    session_id: Uuid,
+    uncredited: &mut BTreeMap<String, String>,
     call_id: &str,
     entry: &Value,
     boundary: Boundary,
@@ -427,7 +433,7 @@ fn keeps_credit(
         ShellCredit::Owed { .. } | ShellCredit::Ended => {
             let root = entry.get("root").or_else(|| entry.get("checkout_root"));
             let checkout = root.and_then(Value::as_str).unwrap_or_default();
-            tracing::warn!(%session_id, call_id, checkout = %checkout, "{UNCREDITED}");
+            uncredited.insert(call_id.to_owned(), checkout.to_owned());
             false
         }
     }

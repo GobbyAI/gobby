@@ -411,17 +411,17 @@ impl Store<'_> {
                     .await?
                     .and_then(|row| row.get::<_, Option<Value>>(0));
                 let Some(call) = state.filter(|call| call["root"].as_str() == Some(root)) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if rerun.is_some_and(|token| registration(&call).as_deref() != Some(token)) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 // Pending/background calls can only be settled by a separate completion proof.
                 if completion == Completion::Reported
                     && (call["pending_receipt"].as_bool() == Some(true)
                         || call["output_path"].is_string())
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let before: Option<Digests> = serde_json::from_value(call["dirty"].clone()).ok();
                 anyhow::ensure!(
@@ -451,51 +451,49 @@ impl Store<'_> {
                 } else {
                     None
                 };
-                let settled =
-                    mutate_in(txn, self.session, &[CALLS, OVERLAPS], false, |variables| {
-                        let mut settled = settle(
-                            &before,
-                            after,
-                            &overlap_paths(variables, root),
-                            overlap,
-                            call["attributable"].as_bool() == Some(true),
-                            &BTreeSet::new(),
-                        );
-                        if let Some(owned) = formatter {
-                            settled.attributable_paths.retain(|path| {
-                                completion == Completion::Reported
-                                    && rerun.is_none()
-                                    && !settled.overlaps.contains(path)
-                                    && owned.as_ref().is_some_and(|proof| {
-                                        proof
-                                            .owned
-                                            .get(path)
-                                            .is_some_and(|digest| before.get(path) == Some(digest))
-                                    })
-                            });
-                        }
-                        if let Some(at) = credit::completed_at(&call) {
-                            settled
-                                .attributable_paths
-                                .retain(|path| credit::unchanged_since(root, path, at));
-                        }
-                        let calls = map_at(variables, CALLS);
-                        calls.remove(call_id);
-                        if calls.is_empty() {
-                            variables.insert(CALLS.into(), Value::Null);
-                        }
-                        let overlaps = map_at(variables, OVERLAPS);
-                        if settled.overlaps.is_empty() {
-                            overlaps.remove(root);
-                        } else {
-                            overlaps.insert(root.into(), json!(settled.overlaps));
-                        }
-                        if overlaps.is_empty() {
-                            variables.insert(OVERLAPS.into(), Value::Null);
-                        }
-                        (settled, true)
-                    })
-                    .await?;
+                let scope = [CALLS, SNAPSHOTS, OVERLAPS];
+                let (settled, lost) = mutate_in(txn, self.session, &scope, false, |variables| {
+                    let mut settled = settle(
+                        &before,
+                        after,
+                        &overlap_paths(variables, root),
+                        overlap,
+                        call["attributable"].as_bool() == Some(true),
+                        &BTreeSet::new(),
+                    );
+                    if let Some(owned) = formatter {
+                        settled.attributable_paths.retain(|path| {
+                            completion == Completion::Reported
+                                && rerun.is_none()
+                                && !settled.overlaps.contains(path)
+                                && owned.as_ref().is_some_and(|proof| {
+                                    proof
+                                        .owned
+                                        .get(path)
+                                        .is_some_and(|digest| before.get(path) == Some(digest))
+                                })
+                        });
+                    }
+                    let attributable = &mut settled.attributable_paths;
+                    let lost = credit::drop_changed(attributable, root, &call)
+                        && !credit::leave_warning(variables, call_id);
+                    let calls = map_at(variables, CALLS);
+                    calls.remove(call_id);
+                    if calls.is_empty() {
+                        variables.insert(CALLS.into(), Value::Null);
+                    }
+                    let overlaps = map_at(variables, OVERLAPS);
+                    if settled.overlaps.is_empty() {
+                        overlaps.remove(root);
+                    } else {
+                        overlaps.insert(root.into(), json!(settled.overlaps));
+                    }
+                    if overlaps.is_empty() {
+                        variables.insert(OVERLAPS.into(), Value::Null);
+                    }
+                    ((settled, lost), true)
+                })
+                .await?;
                 if !settled.attributable_paths.is_empty() {
                     let held = ledger
                         .held_paths(txn, checkout, &settled.attributable_paths)
@@ -521,15 +519,18 @@ impl Store<'_> {
                             .await?;
                     }
                 }
-                Ok(())
+                Ok(lost)
             });
-            if tried.await?.is_some() {
+            if let Some(lost) = tried.await? {
+                if lost {
+                    credit::log_uncredited(self.session, call_id, root);
+                }
                 return Ok(());
             }
         }
     }
 
-    /// Answers the checkout of a settled call that lost the credit of a file it could not read.
+    /// Answers the checkout of a settled call that lost the credit of a file.
     pub(super) async fn adopt_snapshot(
         &self,
         call_id: &str,
@@ -595,10 +596,11 @@ impl Store<'_> {
                             paths.insert(path.clone(), digest);
                         }
                     }
-                    let lost = !deferred && (registered || reported) && paths.len() < owned.len();
                     if let Some(at) = completed_at {
                         paths.retain(|path, _| credit::unchanged_since(root, path, at));
                     }
+                    let lost = paths.len() < owned.len() || snapshot.contains_key(credit::LOST);
+                    let lost = lost && !deferred && (registered || reported);
                     let adopted = adopt(&mut owned, &paths, &overlaps, &claimed);
                     if deferred {
                         snapshot.insert("owned".into(), json!(owned));

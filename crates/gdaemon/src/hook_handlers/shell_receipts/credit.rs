@@ -3,20 +3,23 @@
 //! A credit that fails leaves the call's stored entry with the time the call was completed. The
 //! hook stays queued, and its replay credits the files as they were at that time.
 
-use std::{path::Path, time::Instant};
+use std::{collections::BTreeSet, path::Path, time::Instant};
 
 use gobby_core::{
     session_variables::{SessionVariableMutation, mutate_in},
     shell_credit::{COMPLETED_AT, ShellCredit, UNCREDITED},
 };
 use gobby_workflows::event::HookEvent;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
     ShellReceiptOwner, ShellWriteLedger, event_call_id, now,
     store::{CALLS, SNAPSHOTS, Store, map_at},
 };
+
+/// On a snapshot whose shell entry already lost the credit of a file.
+pub(super) const LOST: &str = "credit_lost";
 
 /// The credit of the call's stored entries. An ended one ends both.
 pub(super) fn stored(variables: &Value, call_id: &str) -> ShellCredit {
@@ -38,6 +41,29 @@ pub(super) fn completed_at(entry: &Value) -> Option<f64> {
     entry.get(COMPLETED_AT)?.as_f64()
 }
 
+/// Takes the files that changed after `call` was completed out of its credit, and answers whether
+/// there were any.
+pub(super) fn drop_changed(paths: &mut BTreeSet<String>, root: &str, call: &Value) -> bool {
+    let held = paths.len();
+    if let Some(at) = completed_at(call) {
+        paths.retain(|path| unchanged_since(root, path, at));
+    }
+    paths.len() < held
+}
+
+/// Leaves the one line about a lost credit to the call's snapshot, which settles after its shell
+/// entry. Answers false for a call without a snapshot.
+pub(super) fn leave_warning(variables: &mut Map<String, Value>, call_id: &str) -> bool {
+    let Some(Value::Object(snapshot)) = variables
+        .get_mut(SNAPSHOTS)
+        .and_then(|snapshots| snapshots.get_mut(call_id))
+    else {
+        return false;
+    };
+    snapshot.insert(LOST.into(), json!(true));
+    true
+}
+
 /// Whether the file is still as it was at `at`. A missing file cannot show that.
 pub(super) fn unchanged_since(root: &str, path: &str, at: f64) -> bool {
     std::fs::symlink_metadata(Path::new(root).join(path))
@@ -50,7 +76,7 @@ pub(super) fn unchanged_since(root: &str, path: &str, at: f64) -> bool {
 
 /// Never logs the command or a file.
 pub(super) fn log_uncredited(session: Uuid, call_id: &str, root: &str) {
-    tracing::warn!(session_id = %session, call_id, checkout = %root, "{UNCREDITED}");
+    tracing::warn!(session_id = %session, call_id, checkout = ?root, "{UNCREDITED}");
 }
 
 impl Store<'_> {
