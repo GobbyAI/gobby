@@ -8,6 +8,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::turn_hooks::TurnPolicy;
+use crate::turn_output::{STREAM_UNAVAILABLE as UNAVAILABLE, TurnStreamError};
+use crate::ws_config::ChatMode;
 use crate::ws_turn::{
     TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
 };
@@ -18,13 +20,13 @@ mod claude;
 mod codex;
 mod droid;
 pub mod interactions;
+pub mod launch;
 pub mod ports;
 pub mod state;
 
+use launch::ProviderLaunch;
 use ports::{HostPorts, StoredChat};
 use state::{Callbacks, STOP_LIMIT, Session};
-
-const UNAVAILABLE: &str = "Chat provider unavailable";
 
 pub enum StopOutcome {
     Stopped,
@@ -32,9 +34,24 @@ pub enum StopOutcome {
 }
 
 pub trait ProviderHost: Send + Sync {
+    /// Render mode context while the chat state is locked. Implementations must
+    /// be pure and include supplied feedback whenever they return context.
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        interactions::managed_mode_context(mode, approved, feedback)
+    }
+
     /// A failed start must leave no provider process behind. A cancelled start
     /// may be partial, so the router calls stop on the provider it selected.
-    fn start<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+    fn start<'a>(
+        &'a self,
+        _request: &'a TurnRequest,
+        _launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async { Err(UNAVAILABLE.into()) })
     }
 
@@ -43,8 +60,8 @@ pub trait ProviderHost: Send + Sync {
         _request: &'a TurnRequest,
         _output: &'a mut TurnOutput<'_>,
         _callbacks: Callbacks,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
-        Box::pin(async { Err(UNAVAILABLE.into()) })
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async { Err(TurnStreamError::Internal) })
     }
 
     fn interrupt<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
@@ -282,6 +299,11 @@ impl TurnHost for ChatHosts {
                 state.started = Some(started.clone());
                 return Ok(started);
             }
+            let launch = self
+                .ports
+                .launch(name, request, &row)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
             let session = Arc::new(Session::new(
                 provider.clone(),
                 self.ports.clone(),
@@ -296,7 +318,7 @@ impl TurnHost for ChatHosts {
                 session: session.clone(),
                 gate: Some(gate),
             };
-            let result = provider.start(request).await;
+            let result = provider.start(request, launch).await;
             let Ok(started) = result else {
                 self.registry.sessions().remove(target);
                 starting.gate.take();
@@ -318,24 +340,25 @@ impl TurnHost for ChatHosts {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             let gate = self.registry.lock(&request.target).await;
             let session = self
                 .registry
                 .ready(&request.target)
-                .await?
-                .ok_or(UNAVAILABLE)?;
+                .await
+                .map_err(|_| TurnStreamError::Internal)?
+                .ok_or(TurnStreamError::Internal)?;
             if session.state().ended_row {
                 self.ports
                     .activate(&request.target)
                     .await
-                    .map_err(|_| UNAVAILABLE)?;
+                    .map_err(|_| TurnStreamError::Internal)?;
                 session.state().ended_row = false;
             }
             let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())
-                .map_err(|_| UNAVAILABLE)?;
+                .map_err(|_| TurnStreamError::Internal)?;
             drop(gate);
             let mut adjusted;
             let request = if let Some(context) = context {
@@ -349,11 +372,7 @@ impl TurnHost for ChatHosts {
             } else {
                 request
             };
-            let result = session
-                .provider
-                .stream(request, output, callbacks)
-                .await
-                .map_err(|_| UNAVAILABLE.into());
+            let result = session.provider.stream(request, output, callbacks).await;
             guard.finished = true;
             result
         })

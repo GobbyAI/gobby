@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_chat::speech::ChatSpeech;
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{
     AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
     PersonaDelivery, WorktreeSelector,
@@ -171,14 +172,14 @@ impl TurnHost for FakeHost {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             let chunks: &[&str] = match request.content.as_str() {
                 "block" => {
                     output
                         .chunk(chunk("unfinished"))
                         .await
-                        .map_err(|_| "output closed".to_owned())?;
+                        .map_err(|_| TurnStreamError::OutputClosed)?;
                     self.started.notify_one();
                     std::future::pending::<()>().await;
                     &[]
@@ -187,8 +188,8 @@ impl TurnHost for FakeHost {
                     output
                         .chunk(chunk("partial"))
                         .await
-                        .map_err(|_| "output closed".to_owned())?;
-                    return Err("fixture failure".into());
+                        .map_err(|_| TurnStreamError::OutputClosed)?;
+                    return Err(TurnStreamError::Internal);
                 }
                 "blank" => &["  ", "\n"],
                 _ => &["hello ", "world"],
@@ -197,7 +198,7 @@ impl TurnHost for FakeHost {
                 output
                     .chunk(chunk(text))
                     .await
-                    .map_err(|_| "output closed".to_owned())?;
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
             }
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk-session".into(),
@@ -417,6 +418,10 @@ async fn blank_failed_or_stopped_turn_speaks_nothing() {
         .log
         .wait_for(|frame| frame["type"] == "error" && frame["request_id"] == "fail")
         .await;
+    assert!(fixture.log.entries().iter().any(|entry| {
+        matches!(entry, Entry::Frame(frame) if frame["request_id"] == "fail"
+            && frame["type"] == "error" && frame["message"] == "Chat provider unavailable")
+    }));
     start_blocked(&fixture, &owner, "stopped").await;
     dispatch(
         &fixture.runtime,

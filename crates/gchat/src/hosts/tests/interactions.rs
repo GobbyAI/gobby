@@ -158,31 +158,208 @@ async fn approval_times_out_and_a_late_decision_is_quiet() {
 async fn live_bound_approval_reports_pending_id_before_decision() {
     let rig = Rig::new();
     let callbacks = rig.start().await;
+    let mut unrelated_outputs = Vec::new();
+    for (id, conversation, project, session) in [
+        (2, "other-conversation", PROJECT, "other-session"),
+        (
+            3,
+            "foreign-conversation",
+            "foreign-project",
+            "foreign-session",
+        ),
+    ] {
+        rig.runtime.register_conversation(
+            conversation.into(),
+            crate::ws_heartbeat::LiveConversation {
+                project_id: project.into(),
+                session_id: session.into(),
+                last_activity: chrono::Utc::now(),
+            },
+        );
+        let sender = Arc::new(Output::default());
+        let connection = WsConnection {
+            id: WsConnectionId::new(id),
+            caller: Caller::BreakGlass,
+            sender: sender.clone(),
+        };
+        rig.runtime
+            .handle(
+                &connection,
+                "heartbeat",
+                json!({"conversation_id": conversation}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.runtime.connection_conversation(connection.id),
+            Some((conversation.into(), project.into()))
+        );
+        unrelated_outputs.push((connection, sender));
+    }
     let approval = callbacks.approval(TURN, "live-read", "Read");
     let observe_and_resolve = async {
         wait_for_prompt(&rig).await.unwrap();
         let pending = rig.pending().await.unwrap();
         assert_eq!(pending.target, target());
         assert_eq!(pending.interactions.len(), 1);
-        let frames = rig.frames();
+        let mut frames = Vec::new();
+        let _ = rig
+            .receive_frames(&mut frames, |frame| frame["status"] == "pending_approval")
+            .await;
         assert_eq!(
             rig.decide(&target(), tool("live-read", ToolDecision::Approve))
                 .await,
             DecisionOutcome::Quiet
         );
-        frames
+        (frames, pending.interactions.into_iter().next().unwrap())
     };
-    let (decision, frames) = tokio::join!(approval, observe_and_resolve);
+    let (decision, (frames, pending)) = tokio::join!(approval, observe_and_resolve);
     assert!(decision.is_ok());
     assert!(rig.pending().await.is_none());
+    for (_, sender) in unrelated_outputs {
+        assert!(
+            sender
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|frame| frame["status"] != "pending_approval")
+        );
+    }
     let approvals: Vec<_> = frames
         .iter()
         .filter(|frame| frame["type"] == "tool_status" && frame["status"] == "pending_approval")
         .collect();
-    assert_eq!(approvals.len(), 1, "{frames:?}");
-    assert_eq!(approvals[0]["tool_call_id"], "live-read");
-    assert_eq!(approvals[0]["request_id"], TURN);
-    assert_eq!(approvals[0]["conversation_id"], ID);
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(
+        approvals[0],
+        &json!({
+            "type": "tool_status",
+            "conversation_id": ID,
+            "message_id": "message",
+            "request_id": TURN,
+            "tool_call_id": "live-read",
+            "status": "pending_approval",
+            "tool_name": pending["tool_name"],
+            "arguments": pending.get("arguments").cloned().unwrap_or_else(|| json!({})),
+        })
+    );
+}
+
+pub(super) const APPROVAL_ORDER: &str = "approval-order";
+pub(super) const UNDECIDED_APPROVAL: &str = "undecided-approval";
+
+async fn emit_tool_call(output: &mut TurnOutput<'_>, id: &str) -> Result<(), TurnStreamError> {
+    use crate::turn_output::{ToolCallEvent, TurnEvent};
+
+    output
+        .event(TurnEvent::ToolCall(ToolCallEvent {
+            tool_call_id: id.into(),
+            tool_name: "Read".into(),
+            server_name: String::new(),
+            arguments: Default::default(),
+            status: None,
+            tool_kind: None,
+            locations: None,
+            content_blocks: None,
+            raw_output: None,
+        }))
+        .await
+        .map_err(|_| TurnStreamError::OutputClosed)
+}
+
+pub(super) async fn drive_approval_order(
+    output: &mut TurnOutput<'_>,
+    callbacks: &Callbacks,
+) -> Result<(), TurnStreamError> {
+    let (first, second) = tokio::join!(
+        callbacks.approval(APPROVAL_ORDER, "oldest", "Read"),
+        callbacks.approval(APPROVAL_ORDER, "matching", "Read"),
+    );
+    first.map_err(|_| TurnStreamError::Internal)?;
+    second.map_err(|_| TurnStreamError::Internal)?;
+    for id in ["matching", "different-provider-id"] {
+        emit_tool_call(output, id).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn drive_undecided_approval(
+    output: &mut TurnOutput<'_>,
+    callbacks: &Callbacks,
+) -> Result<(), TurnStreamError> {
+    let approval = callbacks.approval(UNDECIDED_APPROVAL, "still-pending", "Read");
+    let foreign_call = async {
+        emit_tool_call(output, "foreign-provider-id").await?;
+        output
+            .chunk(TurnChunk {
+                content: "foreign call emitted".into(),
+                content_blocks: Vec::new(),
+            })
+            .await
+            .map_err(|_| TurnStreamError::OutputClosed)
+    };
+    let (decision, sent) = tokio::join!(biased; approval, foreign_call);
+    sent?;
+    decision.map_err(|_| TurnStreamError::Internal)
+}
+
+#[tokio::test]
+async fn foreign_provider_id_cannot_consume_an_undecided_approval() {
+    let rig = Rig::new();
+    rig.send("chat_message", UNDECIDED_APPROVAL).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["content"] == "foreign call emitted"
+    })
+    .await
+    .expect("provider emitted its foreign tool id");
+    let pending = rig.pending().await.expect("approval remains answerable");
+    assert_eq!(pending.interactions.len(), 1);
+    assert_eq!(pending.interactions[0]["interaction_id"], "still-pending");
+    assert_eq!(
+        rig.decide(&target(), tool("still-pending", ToolDecision::Approve))
+            .await,
+        DecisionOutcome::Quiet
+    );
+    assert!(rig.pending().await.is_none());
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("the real approval decision released the waiter");
+    assert!(
+        frames.iter().all(|frame| {
+            frame["status"] != "calling" || frame["tool_call_id"] != "still-pending"
+        })
+    );
+}
+
+#[tokio::test]
+async fn calling_resolves_matching_approval_before_oldest_fallback() {
+    let rig = Rig::new();
+    rig.send("chat_message", APPROVAL_ORDER).await;
+    wait_for_prompt(&rig).await.unwrap();
+    assert_eq!(rig.pending().await.unwrap().interactions.len(), 2);
+    for id in ["oldest", "matching"] {
+        assert_eq!(
+            rig.decide(&target(), tool(id, ToolDecision::Approve)).await,
+            DecisionOutcome::Quiet
+        );
+    }
+    rig.fake.finish.notify_one();
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("the two approved calls finish");
+    let ids: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "tool_status" && frame["status"] == "calling")
+        .map(|frame| frame["tool_call_id"].as_str().expect("tool id"))
+        .collect();
+    assert_eq!(
+        ids,
+        ["matching", "matching", "oldest", "different-provider-id"]
+    );
 }
 
 #[tokio::test]
@@ -312,35 +489,51 @@ async fn approved_plan_splits_live_assistant_message_once() {
             .await,
             DecisionOutcome::PlanResolved { .. }
         ));
-        rig.fake.finish.notify_one();
-        let frames = tokio::time::timeout(WAIT, async {
-            let mut frames = Vec::new();
-            loop {
-                frames.extend(rig.frames());
-                if frames.iter().any(|frame| frame["done"] == true) {
-                    break frames;
+        assert_eq!(
+            rig.decide(
+                &target(),
+                ChatDecision::Plan {
+                    tool_call_id: Some("split-plan"),
+                    decision: PlanDecision::Approve { option_id: None },
                 }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the approved or rejected prompt finishes");
+            )
+            .await,
+            DecisionOutcome::NotPending
+        );
+        rig.fake.finish.notify_one();
+        let mut frames = Vec::new();
+        rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+            .await
+            .expect("the approved or rejected prompt finishes");
         let chunks: Vec<_> = frames
             .iter()
             .filter(|frame| frame["type"] == "chat_stream" && frame["done"] == false)
             .collect();
-        assert_eq!(chunks.len(), 2, "{frames:?}");
+        assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0]["content"], "before decision");
-        assert_eq!(chunks[1]["content"], "after decision");
+        assert_eq!(chunks[1]["content"], "");
+        assert_eq!(
+            chunks[1]["content_blocks"],
+            json!([{"type": "text", "content": "after decision"}])
+        );
+        assert_eq!(chunks[2]["content"], "continued after decision");
         let first = chunks[0]["message_id"]
             .as_str()
             .expect("initial assistant id");
         let second = chunks[1]["message_id"]
             .as_str()
             .expect("final assistant id");
+        assert_eq!(chunks[2]["message_id"], second);
         let done = frames.iter().find(|frame| frame["done"] == true).unwrap();
         assert_eq!(done["message_id"], second);
-        assert_eq!(first != second, approved, "{frames:?}");
+        assert_eq!(first != second, approved);
+        if approved {
+            let suffix = second
+                .strip_prefix("assistant-")
+                .expect("assistant id prefix");
+            assert_eq!(suffix.len(), 12);
+            assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
     }
 }
 
@@ -757,6 +950,34 @@ async fn next_prompt(rig: &Rig, turn: &str) -> (Callbacks, String) {
 }
 
 #[tokio::test]
+async fn normal_mode_context_does_not_settle_plan_feedback() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    rig.fake.provider_mode_context.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    let session = rig
+        .hosts
+        .registry
+        .sessions()
+        .get(&target())
+        .unwrap()
+        .clone();
+    session.state().plan.request_changes(Some("revision A"));
+    finish_prompt(&rig, &callbacks, TURN).await;
+
+    rig.send("chat_message", "normal").await;
+    tokio::time::timeout(WAIT, rig.fake.started.notified())
+        .await
+        .unwrap();
+    let callbacks = rig.hosts.callbacks(&target()).unwrap();
+    let prompt = rig.fake.prompts.lock().unwrap().pop().unwrap_or_default();
+    assert!(prompt.contains("Provider mode instructions"));
+    assert!(!prompt.contains("revision A"));
+    finish_prompt(&rig, &callbacks, "normal").await;
+    assert_eq!(session.state().plan.feedback.as_deref(), Some("revision A"));
+}
+
+#[tokio::test]
 async fn feedback_is_settled_only_for_the_delivered_prompt() {
     for (replacement, send) in [
         (Some("revision B"), "success"),
@@ -878,6 +1099,13 @@ async fn old_callback_results(wire_id: Option<&str>) -> ([bool; 5], bool) {
             .context(ChatMode::Plan)
             .is_some_and(|context| context.contains("owed to the next prompt"));
         assert!(!rig.fake.calls().iter().any(|call| call == "interrupt"));
+        for frame in rig
+            .frames()
+            .iter()
+            .filter(|frame| frame["status"] == "pending_approval")
+        {
+            assert_eq!(frame["tool_call_id"], "current");
+        }
         assert_eq!(
             rig.decide(&target(), tool("current", ToolDecision::Approve))
                 .await,

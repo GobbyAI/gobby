@@ -11,6 +11,7 @@ use super::ports::{HostPorts, StoredChat};
 use super::{ProviderHost, Registry};
 use crate::lifecycle::LifecycleError;
 use crate::turn_hooks::{ToolRefusal, TurnHooks};
+use crate::ws_config::ChatMode;
 use crate::ws_turn::{TurnIdentity, TurnSession};
 
 pub(super) const INTERRUPT_LIMIT: Duration = Duration::from_secs(5);
@@ -128,8 +129,16 @@ impl Session {
             .ok_or(ToolRefusal::Stopped)?
             .config
             .mode;
-        let context = state.plan.context(mode);
-        let feedback = context.as_ref().and_then(|_| state.plan.feedback.clone());
+        let approved = state.plan.approved;
+        let feedback = state
+            .plan
+            .feedback
+            .as_ref()
+            .filter(|_| mode == ChatMode::Plan && !approved);
+        let context = self
+            .provider
+            .mode_context(mode, approved, feedback.map(AsRef::as_ref));
+        let feedback = context.as_ref().and(feedback).cloned();
         let token = Arc::new(());
         state.active = Some(ActiveTurn {
             token: token.clone(),

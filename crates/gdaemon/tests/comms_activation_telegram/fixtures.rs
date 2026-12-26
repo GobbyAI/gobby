@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::LiveConfig;
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::{
@@ -739,7 +740,7 @@ impl TurnHost for ChatProbe {
         &'a self,
         _: &'a TurnRequest,
         _: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async {
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-chat-sdk".into(),

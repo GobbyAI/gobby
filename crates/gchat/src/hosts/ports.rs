@@ -5,7 +5,9 @@ use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
 use crate::ws_config::LiveConfig;
-use crate::ws_turn::TurnIdentity;
+use crate::ws_turn::{TurnIdentity, TurnRequest};
+
+use super::launch::ProviderLaunch;
 
 pub struct StoredChat {
     pub target: TurnIdentity,
@@ -22,6 +24,15 @@ pub trait HostPorts: Send + Sync {
         conversation: &'a str,
         session_hint: Option<&'a str>,
     ) -> BoxFut<'a, Result<Option<StoredChat>, String>>;
+    /// Prepare launch inputs from the authorized row and daemon-owned state.
+    fn launch<'a>(
+        &'a self,
+        _provider: &'a str,
+        _request: &'a TurnRequest,
+        _row: &'a StoredChat,
+    ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
+        Box::pin(async { Err(crate::turn_output::STREAM_UNAVAILABLE.into()) })
+    }
     fn activate<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>>;
     /// Store only the approved key in one transaction. Dropping before commit
     /// leaves no write; dropping during commit leaves its outcome uncertain.

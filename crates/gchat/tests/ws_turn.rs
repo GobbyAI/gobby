@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{
     AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
     PersonaDelivery, WorktreeSelector,
@@ -21,6 +22,9 @@ const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const DELETED_SESSION: &str = "22222222-0000-4000-8000-000000000002";
 const SESSION_REF: &str = "fixture-project#1";
 const MESSAGE_ID: &str = "fixture-message";
+
+#[path = "ws_turn/output_events.rs"]
+mod output_events;
 
 #[derive(Default)]
 struct Output(Mutex<Vec<Value>>, Notify);
@@ -269,7 +273,7 @@ impl TurnHost for FakeHost {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             if request.content == "block" {
                 let _stream = BlockedStream(self, &request.request_id);
@@ -277,13 +281,22 @@ impl TurnHost for FakeHost {
                 std::future::pending::<()>().await;
             }
             let provider = fixture_provider(request);
+            for event in output_events::script(&request.content, provider) {
+                output
+                    .event(event)
+                    .await
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
+            }
             output
                 .chunk(TurnChunk {
                     content: format!("hello from the fake {provider} agent"),
                     content_blocks: Vec::new(),
                 })
                 .await
-                .map_err(|_| "output closed".to_owned())?;
+                .map_err(|_| TurnStreamError::OutputClosed)?;
+            if let Some(completion) = output_events::completion(&request.content, provider) {
+                return Ok(completion);
+            }
             let sdk_session_id = match (request.content.as_str(), provider) {
                 ("no sdk session", _) => "",
                 (_, "codex") => "thread-1",

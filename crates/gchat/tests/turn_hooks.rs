@@ -22,6 +22,7 @@ use gobby_chat::turn_hooks::{
     GateAnswer, PendingAsk, ToolCall, ToolGate, ToolInput, ToolRefusal, ToolResult, TurnHooks,
     TurnPolicy,
 };
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{
     AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
     PersonaDelivery, WorktreeSelector,
@@ -216,7 +217,7 @@ struct Live {
     hooks: TurnHooks,
     injected: Option<String>,
     content: String,
-    finish: oneshot::Sender<Result<(), String>>,
+    finish: oneshot::Sender<Result<(), TurnStreamError>>,
 }
 
 struct Host {
@@ -259,7 +260,7 @@ impl TurnHost for Host {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             let (finish, finished) = oneshot::channel();
             let _ = self.turns.send(Live {
@@ -268,9 +269,7 @@ impl TurnHost for Host {
                 content: request.content.clone(),
                 finish,
             });
-            finished
-                .await
-                .map_err(|_| "the test dropped the turn".to_owned())??;
+            finished.await.map_err(|_| TurnStreamError::Internal)??;
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk-session".into(),
                 tool_calls_count: 0,
@@ -1168,7 +1167,7 @@ async fn a_prompt_is_acknowledged_only_after_the_host_reports_it_delivered() {
     let failed = chat.turn("failed").await;
     failed
         .finish
-        .send(Err("fixture failure".into()))
+        .send(Err(TurnStreamError::Internal))
         .expect("the turn runs");
     chat.output.ended("failed").await;
     assert_eq!(chat.port.acknowledged(), 0, "the host failed first");
