@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 chrono = "0.4"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool"] }
+hex = "0.4"
 postgres = { version = "0.19", features = ["with-uuid-1"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -22,14 +23,15 @@ serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 sha1 = "0.10"
 sha2 = "0.11"
 thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"] }
-uuid = "1"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process"] }
+rustix = { version = "=1.1.4", features = ["fs"] }
 
 [dev-dependencies]
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["rt"] }
 tempfile = "3"
