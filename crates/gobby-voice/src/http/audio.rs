@@ -150,11 +150,30 @@ pub(super) async fn execute(
     let use_local = WhisperSettings::enabled(values)
         && provider.is_none_or(|name| provider_matches(name, "whisper"))
         && model.is_none_or(|model| model == local_model);
+    let mut fallback_deadline = None;
     if use_local
         && let Some(engine) = context.extension::<Arc<dyn SttEngine>>()
         && engine.is_available()
     {
-        match local_audio(engine.as_ref().as_ref(), values, task, &file, &form).await {
+        let duration = values
+            .get("voice.transcription_timeout_seconds")
+            .and_then(Value::as_f64)
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .filter(|duration| !duration.is_zero())
+            .unwrap_or(Duration::from_secs(120));
+        let deadline = Instant::now()
+            .checked_add(duration)
+            .ok_or(AudioError::Timeout(task))?;
+        match local_audio(
+            engine.as_ref().as_ref(),
+            values,
+            task,
+            &file,
+            &form,
+            deadline,
+        )
+        .await
+        {
             Ok(output) => {
                 return Ok(result(
                     output,
@@ -165,7 +184,7 @@ pub(super) async fn execute(
                     &content_type,
                 ));
             }
-            Err(SttError::Unavailable) => {}
+            Err(SttError::Unavailable) => fallback_deadline = Some(deadline),
             Err(SttError::Timeout) => return Err(AudioError::Timeout(task)),
             Err(SttError::Failed) => return Err(AudioError::Upstream(task)),
             Err(SttError::InvalidAudio) => {
@@ -198,6 +217,9 @@ pub(super) async fn execute(
             .map_err(|_| AudioError::Unavailable)?;
     }
     let model = model.unwrap_or(binding.model);
+    if fallback_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline.into()) {
+        return Err(AudioError::Timeout(task));
+    }
     let output = openai::execute(AudioRequest {
         endpoint: binding.url,
         timeout: binding.timeout,
@@ -230,16 +252,8 @@ async fn local_audio(
     task: Task,
     file: &AudioFile,
     form: &AudioForm,
+    deadline: Instant,
 ) -> Result<AudioOutput, SttError> {
-    let duration = values
-        .get("voice.transcription_timeout_seconds")
-        .and_then(Value::as_f64)
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-        .filter(|duration| !duration.is_zero())
-        .unwrap_or(Duration::from_secs(120));
-    let deadline = Instant::now()
-        .checked_add(duration)
-        .ok_or(SttError::Timeout)?;
     let engine_task = match task {
         Task::Transcribe => TranscriptionTask::Transcribe,
         Task::Translate => TranscriptionTask::Translate,
