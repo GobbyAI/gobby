@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::approval_policy::normalize_stored_approval_key;
 use crate::approved_tools::add_approved_tool_in;
 use crate::events::StatusEffects;
-use crate::model::SessionRow;
+use crate::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use crate::mutate::{StatusSink, dispatch_after_commit, status_transition};
 use crate::store::SELECT_SESSIONS;
 
@@ -43,10 +43,9 @@ pub async fn lock_turn_row(
         .query_opt_as(&sql, &[&session, &project, &provider])
         .await?;
     Ok(row.filter(|row| {
-        matches!(
-            row.status.as_deref(),
-            Some("active" | "idle" | "awaiting_handoff")
-        )
+        row.status
+            .as_deref()
+            .is_some_and(|status| TERMINAL_OWNER_STATUSES.contains(&status))
     }))
 }
 
