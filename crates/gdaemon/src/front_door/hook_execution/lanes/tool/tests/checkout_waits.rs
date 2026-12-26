@@ -241,20 +241,50 @@ enum Loss {
     Session,
     /// Another daemon takes the lease over, and this pool is armed with the new one.
     Superseded,
-    /// The daemon gives its lease up. The hook runs under its request's capture, as at the door.
+    /// The daemon gives its lease up and nobody takes it. An admitted hook may still finish.
     Revoked,
 }
 
 const LEASE: &str = "checkout-waits";
 
-fn a_loss_while_waiting_writes_nothing(call: Call, loss: Loss) -> anyhow::Result<()> {
+/// Returns once a try of the checkout lock was seen and has ended. The caller holds that lock in
+/// another transaction, so the try was refused.
+async fn a_try_is_refused(watch: &tokio_postgres::Transaction<'_>) -> anyhow::Result<()> {
+    // Only the login role sees another backend's query text.
+    watch.batch_execute("SET LOCAL ROLE NONE").await?;
+    let deadline = Instant::now() + SPARE / 3;
+    let mut tried: Option<(i32, String)> = None;
+    while Instant::now() < deadline {
+        watch
+            .batch_execute("SELECT pg_stat_clear_snapshot()")
+            .await?;
+        let trying = watch
+            .query_opt(
+                "SELECT pid, xact_start::text FROM pg_stat_activity
+                 WHERE datname = current_database() AND pid <> pg_backend_pid()
+                   AND xact_start IS NOT NULL AND query LIKE '%pg_try_advisory_xact_lock%'",
+                &[],
+            )
+            .await?
+            .map(|row| (row.get(0), row.get(1)));
+        if tried.is_some() && trying != tried {
+            return Ok(());
+        }
+        tried = trying;
+    }
+    anyhow::bail!("no try of the held checkout lock was seen")
+}
+
+/// The hook runs under its request's capture, as at the door, and loses `loss` between two tries.
+fn a_loss_while_waiting(call: Call, loss: Loss) -> anyhow::Result<()> {
     let (_checkout, root) = shell_checkout()?;
     let calls = named(&[call]);
     with_pool(open_calls(&root, &calls), async |pool| {
-        pool.grow_at_startup(3)?;
+        pool.grow_at_startup(4)?;
         add_checkout(pool, &root).await?;
         let before = variables(pool).await?;
         let mut client = pool.get().await?;
+        let mut other = pool.get().await?;
         if loss != Loss::Session {
             let seed = client.build_transaction().start().await?;
             seed.batch_execute("SET LOCAL ROLE NONE").await?;
@@ -271,22 +301,22 @@ fn a_loss_while_waiting_writes_nothing(call: Call, loss: Loss) -> anyhow::Result
         let holder = client.build_transaction().start().await?;
         ShellWait::Checkout.hold(&holder, &root).await?;
         let limits = (Instant::now() + SPARE, None);
+        let capture = pool.capture_fence();
         let ended = Cell::new(false);
         let waiting = async {
             let hook = call.run(pool, owner(), &calls[0].1, &root, limits);
-            let outcome = match loss {
-                Loss::Revoked => pool.capture_fence().scope(hook).await,
-                Loss::Session | Loss::Superseded => hook.await,
-            };
+            let outcome = capture.clone().scope(hook).await;
             ended.set(true);
             outcome
         };
         let losing = async {
-            tokio::time::sleep(SETTLED_IN).await;
-            let early = ended.get();
+            let watch = other.build_transaction().start().await?;
+            a_try_is_refused(&watch).await?;
+            watch.rollback().await?;
+            anyhow::ensure!(!ended.get(), "the hook must wait for the checkout");
             match loss {
                 Loss::Session => {
-                    holder
+                    other
                         .execute(
                             "UPDATE sessions SET machine_id = $2 WHERE id = $1",
                             &[&SESSION, &NODE],
@@ -294,53 +324,75 @@ fn a_loss_while_waiting_writes_nothing(call: Call, loss: Loss) -> anyhow::Result
                         .await?;
                 }
                 Loss::Superseded => {
-                    holder
+                    let fence = WriteFence::new(LEASE, 2);
+                    let taking = other.build_transaction().start().await?;
+                    taking
                         .batch_execute(
                             "SET LOCAL ROLE NONE; UPDATE deployment_runtime SET fencing_epoch = 2",
                         )
                         .await?;
-                    pool.rebind_fence(WriteFence::new(LEASE, 2));
+                    taking.commit().await?;
+                    // The successor's gate: it waits for every try admitted under the old epoch.
+                    let gate = other.build_transaction().start().await?;
+                    gate.execute("SELECT pg_advisory_xact_lock($1)", &[&fence.key()])
+                        .await?;
+                    gate.commit().await?;
+                    pool.rebind_fence(fence);
                 }
-                Loss::Revoked => {
-                    pool.revoke_fence();
-                    // A try admitted before this may still finish, so it must meet the held lock.
-                    tokio::time::sleep(SETTLED_IN).await;
-                }
+                Loss::Revoked => pool.revoke_fence(),
             }
-            holder.commit().await.map(|()| early)
+            holder.rollback().await?;
+            anyhow::Ok(())
         };
-        let (outcome, early) = join(waiting, losing).await;
-        assert!(!early?, "the hook must wait for the checkout");
-        drop(client);
+        let (outcome, lost) = join(waiting, losing).await;
+        lost?;
+        drop((client, other));
 
-        assert!(outcome.is_err(), "{outcome:?}");
+        // The stored state comes first, so that a false answer still shows what was written.
         let after = variables(pool).await?;
-        for key in ["worktree_shell_calls", "task_tool_bindings"] {
-            assert_eq!(after[key], before[key], "{key}");
+        if loss == Loss::Revoked {
+            assert!(!pending(&after, &calls[0].1), "{outcome:?}: {after}");
+            assert!(
+                after.get("worktree_shell_calls").is_none(),
+                "{outcome:?}: {after}"
+            );
+            assert!(outcome.is_ok(), "{outcome:?}");
+        } else {
+            for key in ["worktree_shell_calls", "task_tool_bindings"] {
+                assert_eq!(after[key], before[key], "{key}: {outcome:?}");
+            }
+            assert!(outcome.is_err(), "{outcome:?}");
         }
+        assert_eq!(capture.refused(), loss == Loss::Superseded);
         Ok(())
     })
 }
 
 #[test]
 fn an_edit_release_whose_session_is_lost_while_waiting_writes_nothing() -> anyhow::Result<()> {
-    a_loss_while_waiting_writes_nothing(Call::Edit, Loss::Session)
+    a_loss_while_waiting(Call::Edit, Loss::Session)
 }
 
 #[test]
 fn a_registration_whose_session_is_lost_while_waiting_writes_nothing() -> anyhow::Result<()> {
-    a_loss_while_waiting_writes_nothing(Call::Register, Loss::Session)
+    a_loss_while_waiting(Call::Register, Loss::Session)
 }
 
-/// Every try keeps the lease of the first, so the new lease does not let the old hook write.
+/// Every try keeps the lease of the request, so the new lease does not let the old hook write.
 #[test]
 fn a_registration_whose_lease_is_superseded_while_waiting_writes_nothing() -> anyhow::Result<()> {
-    a_loss_while_waiting_writes_nothing(Call::Register, Loss::Superseded)
+    a_loss_while_waiting(Call::Register, Loss::Superseded)
 }
 
 #[test]
-fn an_edit_release_whose_lease_is_revoked_while_waiting_writes_nothing() -> anyhow::Result<()> {
-    a_loss_while_waiting_writes_nothing(Call::Edit, Loss::Revoked)
+fn an_edit_release_whose_lease_is_superseded_while_waiting_writes_nothing() -> anyhow::Result<()> {
+    a_loss_while_waiting(Call::Edit, Loss::Superseded)
+}
+
+/// The epoch is unchanged, so the admitted hook finishes, as it does without a wait.
+#[test]
+fn an_edit_release_whose_lease_is_revoked_while_waiting_still_finishes() -> anyhow::Result<()> {
+    a_loss_while_waiting(Call::Edit, Loss::Revoked)
 }
 
 /// The checkout stays held past the work cutoff. Then, with `replay`, it is freed and the same
