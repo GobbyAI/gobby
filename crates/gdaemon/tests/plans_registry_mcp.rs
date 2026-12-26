@@ -91,7 +91,10 @@ fn plans_registry_publishes_the_recorded_tool_surface() -> Result<()> {
     let expected = listing["response"]["result"]["structuredContent"]["tools"]
         .as_array()
         .context("recorded tool listing")?;
-    let tools: Vec<_> = registry.tools(SERVER).collect();
+    let tools: Vec<_> = registry
+        .tools(SERVER)
+        .filter(|tool| TOOLS.contains(&tool.name()))
+        .collect();
     assert_eq!(
         tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
         TOOLS

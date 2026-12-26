@@ -129,6 +129,25 @@ impl PlanFolder {
         Ok(bytes)
     }
 
+    pub fn checkout_root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Read a review citation beneath the same held checkout without following links.
+    pub fn read_review_source(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
+        self.verify_folder()?;
+        let checkout = OwnedFd::from(self.checkout.try_clone()?);
+        let file = Target::below(&checkout, relative)
+            .and_then(Target::open_file)
+            .map_err(|error| path_error(error, &self.root.join(relative)))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_PLAN_BYTES {
+            return Err(FileError::Limit);
+        }
+        Ok(bytes)
+    }
+
     pub(crate) fn optional(&self, path: &Path) -> Result<Option<Vec<u8>>, FileError> {
         match self.read(path) {
             Ok(bytes) => Ok(Some(bytes)),

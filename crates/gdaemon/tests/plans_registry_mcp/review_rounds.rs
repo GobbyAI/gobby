@@ -347,7 +347,24 @@ fn replay_recording(hub: &Hub, registry: &ToolRegistry, suffix: &str) -> Result<
     }
     recorded_start(hub, &fixture, &case, &args)?;
     let before = fixture.rows(hub);
-    let mut actual = fixture.call(hub, registry, participant, tool, args)?;
+    let reply = fixture.call(hub, registry, participant, tool, args);
+    if suffix == "validate_plan_review_coverage_refused" {
+        assert_eq!(expected["error"], "evidence_not_found");
+        let error = reply.expect_err("archived coverage arguments must be refused");
+        assert!(
+            matches!(
+                error.downcast_ref::<ToolError>(),
+                Some(ToolError::InvalidArguments(message))
+                    if message.contains("section_ids_checked")
+                        && message.contains("cross_lane_interaction_complete")
+                        && message.contains("routing_decisions")
+            ),
+            "{error}"
+        );
+        assert_eq!(fixture.rows(hub), before, "{suffix}");
+        return Ok(());
+    }
+    let mut actual = reply?;
     if expected["ok"] == false {
         expected.as_object_mut().unwrap().remove("success");
     }

@@ -18,6 +18,7 @@ pub mod plan_file;
 #[cfg(unix)]
 pub mod plan_validation;
 pub mod registry;
+pub mod review;
 pub mod semantic_lint;
 pub mod structure_errors;
 pub mod symbol_targets;
