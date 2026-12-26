@@ -63,6 +63,14 @@ fn success_script() -> String {
     )
 }
 
+fn prompt(sequence: usize, text: &str) -> Value {
+    json!({
+        "jsonrpc":"2.0", "type":"request", "factoryApiVersion":"1.0.0",
+        "factoryProtocolVersion":"1.25.0", "id":format!("gobby-message-{sequence}"),
+        "method":"droid.add_user_message", "params":{"text":text}
+    })
+}
+
 fn completed(frames: &[Value], request: &str) -> usize {
     frames
         .iter()
@@ -146,6 +154,38 @@ async fn connected_turn_delivers_text_and_one_terminal_frame() {
     assert_eq!(completed(&frames, "stream"), 1);
     assert!(frames.iter().all(|frame| frame["type"] != "error"));
     assert_eq!(fixture.trace(), ["prompt delivered", "answer", "done"]);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn child_receives_compaction_context_on_both_prompts_with_persona_only_on_first() {
+    let fixture = Fixture::new("", ChatMode::Bypass);
+    let first = prompt(2, &fixture.expected_prompt("first fixture message", true));
+    let second = prompt(3, &fixture.expected_prompt("second fixture message", false));
+    fixture.set_script(&format!(
+        "{START}reply-json {}\nexpect-stdin-json {first}\nstdout {}\nstdout {}\n\
+         expect-stdin-json {second}\nstdout {}\nstdout {}\nhang\n",
+        initialized(),
+        text(),
+        idle(),
+        text(),
+        idle(),
+    ));
+    assert_eq!(
+        fixture.turn("first", "first fixture message").await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(
+        fixture.turn("second", "second fixture message").await,
+        CallerTurnEnd::Finished
+    );
+    let frames = fixture.frames();
+    assert_eq!(completed(&frames, "first"), 1);
+    assert_eq!(completed(&frames, "second"), 1);
+    assert!(
+        fixture.record(2).is_none(),
+        "the live child owns both turns"
+    );
     fixture.stop().await;
 }
 

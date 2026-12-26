@@ -26,6 +26,8 @@ use crate::ws_turn::{TurnEnd, TurnHost, TurnIdentity, TurnRequest};
 const CONVERSATION: &str = "droid-fixture";
 const SESSION: &str = "22222222-0000-4000-8000-000000000002";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000002";
+const SESSION_REF: &str = "fixture#2";
+const PERSONA: &str = "private fixture persona";
 const WAIT: Duration = Duration::from_secs(5);
 
 pub(super) struct Fixture {
@@ -47,7 +49,7 @@ impl Fixture {
             .expect("write fixture script");
 
         let ports = Arc::new(Ports {
-            cwd: dir.path().to_path_buf(),
+            cwd: dir.path().canonicalize().expect("fixture cwd is canonical"),
             mode,
             reject_launch: AtomicBool::new(false),
         });
@@ -88,6 +90,25 @@ impl Fixture {
 
     pub(super) fn record(&self, launch: usize) -> Option<Record> {
         Record::read(self.dir.path(), launch)
+    }
+
+    pub(super) fn set_script(&self, script: &str) {
+        std::fs::write(self.dir.path().join(".fake-child-script"), script)
+            .expect("replace fixture script before launch");
+    }
+
+    pub(super) fn expected_prompt(&self, prompt: &str, first: bool) -> String {
+        let persona = if first {
+            "private fixture persona\n\n"
+        } else {
+            ""
+        };
+        format!(
+            "{persona}Gobby Session ID: {SESSION_REF}\nProject ID: {PROJECT}\n\
+             Working directory: {}\nSource: droid\n\
+             Use session_id in MCP tool calls (gobby-tasks, gobby-memory, etc.)\n\n{prompt}",
+            self.ports.cwd.display()
+        )
     }
 
     pub(super) fn frames(&self) -> Vec<Value> {
@@ -232,10 +253,10 @@ impl HostPorts for Ports {
                 daemon_port: 1,
                 websocket_port: 2,
                 provider_resume_id: None,
-                session_ref: None,
+                session_ref: Some(SESSION_REF.into()),
                 source_session_id: None,
                 history: LaunchHistory::None,
-                system_prompt_override: None,
+                system_prompt_override: Some(PERSONA.into()),
                 agy_hook_proof: None,
             })
         })
