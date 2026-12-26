@@ -9,7 +9,6 @@ use crate::lifecycle::{
 };
 use crate::speech::ChatSpeech;
 use crate::ws_heartbeat::LiveConversation;
-use crate::ws_turn::TurnOwner;
 
 const SUCCESSOR: &str = "successor";
 
@@ -220,8 +219,8 @@ async fn runtime_shutdown_settles_an_admitted_user_append_without_new_writes() -
             &host,
             ID.into(),
             request("claude"),
-            rig.connection.sender,
-            TurnOwner::Connection(rig.connection.id),
+            rig.connection.sender.clone(),
+            Some(&rig.connection),
         )
         .await
         .expect("fixture turn starts");

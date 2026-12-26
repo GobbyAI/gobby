@@ -177,6 +177,7 @@ pub(crate) enum TurnOwner {
 pub(crate) struct ActiveTurn {
     owner: TurnOwner,
     target: TurnIdentity,
+    token: Arc<()>,
     task: JoinHandle<()>,
     cancellation: watch::Sender<Option<Cancellation>>,
     finished: watch::Receiver<()>,
@@ -185,6 +186,10 @@ pub(crate) struct ActiveTurn {
 impl ActiveTurn {
     pub(crate) fn is_running_for(&self, target: &TurnIdentity) -> bool {
         self.target == *target && !self.task.is_finished()
+    }
+
+    pub(crate) fn matches_delivery(&self, target: &TurnIdentity, token: &Arc<()>) -> bool {
+        self.is_running_for(target) && Arc::ptr_eq(&self.token, token)
     }
 }
 
@@ -359,15 +364,15 @@ impl ChatRuntime {
             "INTERNAL_ERROR",
             "Failed to start chat session. Please try again.",
         );
-        let owner = TurnOwner::Connection(connection.id);
         let sender = Arc::clone(&connection.sender);
-        match self
-            .launch_selected_turn(host, id, request, sender, owner, effort)
+        if self
+            .launch_selected_turn(host, id, request, sender, Some(connection), effort)
             .await
+            .is_err()
         {
-            Ok(_) => Ok(()),
-            Err(_) => send(connection.sender.as_ref(), failure).await,
+            enqueue_direct(connection.sender.as_ref(), failure);
         }
+        Ok(())
     }
 
     /// Supersedes the conversation's running turn, prepares the new one, records
@@ -379,9 +384,9 @@ impl ChatRuntime {
         id: String,
         request: TurnRequest,
         sender: Arc<dyn WsSender>,
-        owner: TurnOwner,
+        connection: Option<&WsConnection>,
     ) -> Result<oneshot::Receiver<Result<(), WsHandlerError>>, String> {
-        self.launch_selected_turn(host, id, request, sender, owner, None)
+        self.launch_selected_turn(host, id, request, sender, connection, None)
             .await
     }
 
@@ -391,9 +396,10 @@ impl ChatRuntime {
         id: String,
         request: TurnRequest,
         sender: Arc<dyn WsSender>,
-        owner: TurnOwner,
+        connection: Option<&WsConnection>,
         effort: Option<&str>,
     ) -> Result<oneshot::Receiver<Result<(), WsHandlerError>>, String> {
+        let owner = connection.map_or(TurnOwner::Caller, |socket| TurnOwner::Connection(socket.id));
         let superseded = timeout(LIFECYCLE_DEADLINE, async {
             match owner {
                 TurnOwner::Connection(_) => self.interrupt(&request.target).await,
@@ -439,12 +445,13 @@ impl ChatRuntime {
                 host_started |= started;
                 selected_model = Some(model.as_str());
             } else {
-                let _ = error(
+                enqueue_direct(
                     sender.as_ref(),
-                    &request.request_id,
-                    "Failed to switch model. The previous model is still active.",
-                )
-                .await;
+                    error_frame(
+                        &request.request_id,
+                        "Failed to switch model. The previous model is still active.",
+                    ),
+                );
             }
         }
         let storage = self
@@ -476,14 +483,13 @@ impl ChatRuntime {
             && let (Some(old), Some(new)) = (previous_model.as_deref(), selected_model)
             && old != new
         {
-            let _ = send(
+            enqueue_direct(
                 sender.as_ref(),
                 json!({
                     "type": "model_switched", "conversation_id": id,
                     "old_model": old, "new_model": new,
                 }),
-            )
-            .await;
+            );
         }
         let lifecycle = self.lifecycle_call(&request.target, &session.config);
         if launched && let Some(lifecycle) = &lifecycle {
@@ -499,6 +505,7 @@ impl ChatRuntime {
             lifecycle.evaluate(LifecycleEvent::SessionStart, data).await;
         }
         let mut state = self.state();
+        let token = Arc::new(());
         let hooks = TurnHooks::new(
             self.shared_state(),
             Arc::clone(host),
@@ -506,10 +513,20 @@ impl ChatRuntime {
             request.target.clone(),
             live_provider(&session.config).to_owned(),
             context_queue(&mut state, &request.target),
-            TurnNotifications::new(Arc::clone(&sender), &request, session.message_id.clone()),
+            TurnNotifications::new(
+                (!web).then(|| sender.clone()),
+                &request,
+                session.message_id.clone(),
+                token.clone(),
+            ),
         );
         if launched || host_started {
             state.provider_modes.remove(&id);
+        }
+        if launched {
+            state
+                .connections
+                .retain(|_, binding| binding.conversation_id != id);
         }
         state.conversations.insert(
             id.clone(),
@@ -523,19 +540,19 @@ impl ChatRuntime {
             ),
         );
         state.pending_configuration.remove(&id);
-        let speech = match owner {
-            TurnOwner::Connection(connection) => {
-                state.connections.insert(
-                    connection,
-                    ChatBinding {
-                        conversation_id: id.clone(),
-                        project_id: Some(request.target.project_id.clone()),
-                    },
-                );
-                self.speech.clone()
-            }
-            TurnOwner::Caller => None,
-        };
+        if let Some(connection) = connection {
+            state.connections.insert(
+                connection.id,
+                ChatBinding::for_connection(
+                    id.clone(),
+                    Some(request.target.project_id.clone()),
+                    Some(request.target.session_id.clone()),
+                    &connection.caller,
+                    &sender,
+                ),
+            );
+        }
+        let speech = web.then(|| self.speech.clone()).flatten();
         let target = request.target.clone();
         let stopped = target.clone();
         let host = Arc::clone(host);
@@ -580,6 +597,7 @@ impl ChatRuntime {
             ActiveTurn {
                 owner,
                 target,
+                token,
                 task,
                 cancellation,
                 finished,
@@ -885,11 +903,15 @@ pub(crate) async fn error(
     request_id: &str,
     message: &str,
 ) -> Result<(), WsHandlerError> {
-    send(
-        sender,
-        json!({"type":"error", "code":"ERROR", "message":message, "request_id":request_id}),
-    )
-    .await
+    send(sender, error_frame(request_id, message)).await
+}
+
+fn error_frame(request_id: &str, message: &str) -> Value {
+    json!({"type":"error", "code":"ERROR", "message":message, "request_id":request_id})
+}
+
+fn enqueue_direct(sender: &dyn WsSender, frame: Value) {
+    drop(sender.send(WsFrame::Text(frame.to_string())));
 }
 
 pub(crate) async fn send(sender: &dyn WsSender, value: Value) -> Result<(), WsHandlerError> {

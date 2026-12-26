@@ -28,6 +28,7 @@ mod interactions;
 mod lifecycle;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
+mod recipients;
 #[path = "tests/relaunch.rs"]
 mod relaunch;
 mod storage;

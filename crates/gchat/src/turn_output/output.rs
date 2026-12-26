@@ -14,7 +14,7 @@ use crate::ws_turn::{TurnChunk, TurnCompletion, TurnRequest, TurnSession, send};
 
 /// The ordered output of one provider turn.
 pub struct TurnOutput<'a> {
-    sender: &'a dyn WsSender,
+    caller_sink: Option<&'a dyn WsSender>,
     request: &'a TurnRequest,
     session: &'a TurnSession,
     hooks: &'a TurnHooks,
@@ -27,17 +27,19 @@ pub struct TurnOutput<'a> {
     early_results: Vec<ToolResultEvent>,
     after_result: bool,
     sent_text: bool,
+    streaming: bool,
+    disconnected: bool,
 }
 
 impl<'a> TurnOutput<'a> {
     pub(crate) fn new(
-        sender: &'a dyn WsSender,
+        caller_sink: Option<&'a dyn WsSender>,
         request: &'a TurnRequest,
         session: &'a TurnSession,
         hooks: &'a TurnHooks,
     ) -> Self {
         Self {
-            sender,
+            caller_sink,
             request,
             session,
             hooks,
@@ -46,6 +48,8 @@ impl<'a> TurnOutput<'a> {
             early_results: Vec::new(),
             after_result: false,
             sent_text: false,
+            streaming: true,
+            disconnected: false,
             segments: Vec::new(),
             storage: None,
             pending_write: None,
@@ -141,7 +145,10 @@ impl<'a> TurnOutput<'a> {
                 }) {
                     tracing::debug!("Ignoring unavailable chat provider mode change");
                 }
-                Ok(())
+                let available = self
+                    .hooks
+                    .with_notifications(|state, notifications| notifications.has_recipients(state));
+                self.check_delivery(available)
             }
             TurnEvent::SessionUsage(usage) => self.usage(usage).await,
             TurnEvent::AvailableCommands(commands) => {
@@ -311,7 +318,16 @@ impl<'a> TurnOutput<'a> {
         Ok(())
     }
 
-    pub(crate) fn done_frame(&self, completion: &TurnCompletion, sdk_id: Option<&str>) -> Value {
+    pub(crate) fn end_stream(&mut self) -> bool {
+        self.streaming = false;
+        self.disconnected
+    }
+
+    pub(crate) async fn done(
+        &mut self,
+        completion: &TurnCompletion,
+        sdk_id: Option<&str>,
+    ) -> Result<(), WsHandlerError> {
         let mut fields =
             json!({"content": "", "done": true, "tool_calls_count": completion.tool_calls_count});
         if !self.session.session_ref.is_empty() {
@@ -328,11 +344,26 @@ impl<'a> TurnOutput<'a> {
         {
             fields["usage"] = json!(usage);
         }
-        self.hooks.notifications().frame("chat_stream", fields)
+        self.emit("chat_stream", fields).await
     }
 
     async fn emit(&mut self, kind: &str, fields: Value) -> Result<(), WsHandlerError> {
-        let frame = self.hooks.notifications().frame(kind, fields);
-        send(self.sender, frame).await
+        if let Some(sink) = self.caller_sink {
+            let frame = self.hooks.notifications().frame(kind, fields);
+            return send(sink, frame).await;
+        }
+        let available = self.hooks.with_notifications(|state, notifications| {
+            notifications.notify(state, || notifications.frame(kind, fields))
+        });
+        self.check_delivery(available)
+    }
+
+    fn check_delivery(&mut self, available: bool) -> Result<(), WsHandlerError> {
+        if self.streaming && !available {
+            self.disconnected = true;
+            Err(WsHandlerError)
+        } else {
+            Ok(())
+        }
     }
 }

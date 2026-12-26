@@ -362,14 +362,12 @@ struct Output {
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let value = serde_json::from_str(&text).expect("JSON reply");
-                self.frames.lock().expect("frames").push(value);
-                self.notify.notify_one();
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            let value = serde_json::from_str(&text).expect("JSON reply");
+            self.frames.lock().expect("frames").push(value);
+            self.notify.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {

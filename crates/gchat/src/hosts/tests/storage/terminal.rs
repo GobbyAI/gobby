@@ -1,7 +1,7 @@
 use gobby_core::family::websocket::{WsDisconnectReason, WsLifecyclePort};
 
 use super::*;
-use crate::ws_turn::{TurnOwner, TurnUsage};
+use crate::ws_turn::TurnUsage;
 
 pub(in crate::hosts::tests) const PANIC_AFTER_OUTPUT: &str = "panic-after-output";
 pub(in crate::hosts::tests) const PANIC_PAYLOAD: &str = "private fixture panic payload";
@@ -56,7 +56,7 @@ async fn pending_web_done_receipt_does_not_delay_history_usage_or_idle() -> Resu
             ID.into(),
             request,
             Arc::new(PendingDone(rig.output.clone())),
-            TurnOwner::Connection(rig.connection.id),
+            Some(&rig.connection),
         )
         .await
         .expect("fixture turn starts");
@@ -120,7 +120,7 @@ async fn completion_after_last_socket_rebinds_still_saves_history_usage_and_idle
             ID.into(),
             request,
             rig.connection.sender.clone(),
-            TurnOwner::Connection(rig.connection.id),
+            Some(&rig.connection),
         )
         .await
         .expect("fixture turn starts");
@@ -223,7 +223,7 @@ async fn provider_panic_keeps_the_partial_reply_and_finishes_idle() -> Result<()
             ID.into(),
             request,
             rig.connection.sender.clone(),
-            TurnOwner::Connection(rig.connection.id),
+            Some(&rig.connection),
         )
         .await
         .expect("fixture turn starts");

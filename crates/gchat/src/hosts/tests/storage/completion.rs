@@ -1,5 +1,5 @@
 use super::*;
-use crate::ws_turn::{TurnOwner, TurnUsage};
+use crate::ws_turn::TurnUsage;
 
 async fn finish(pool: &Arc<Pool>, completion: TurnCompletion) -> Result<Value> {
     let mut rig = Rig::new();
@@ -13,7 +13,7 @@ async fn finish(pool: &Arc<Pool>, completion: TurnCompletion) -> Result<Value> {
             ID.into(),
             request("claude"),
             rig.connection.sender.clone(),
-            TurnOwner::Connection(rig.connection.id),
+            Some(&rig.connection),
         )
         .await
         .expect("fixture turn starts");

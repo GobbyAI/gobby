@@ -80,14 +80,12 @@ struct Output(Arc<Log>);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                self.0.push(Entry::Frame(
-                    serde_json::from_str(&text).expect("JSON reply"),
-                ));
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            self.0.push(Entry::Frame(
+                serde_json::from_str(&text).expect("JSON reply"),
+            ));
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {

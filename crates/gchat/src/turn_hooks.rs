@@ -433,7 +433,8 @@ impl TurnHooks {
                 .provider_modes
                 .insert(target.conversation_id.clone(), mode);
         }
-        self.notifications().mode_changed(mode, provider_mode_id);
+        self.notifications()
+            .mode_changed(&state, mode, provider_mode_id);
         true
     }
 
@@ -450,6 +451,17 @@ impl TurnHooks {
 
     pub(crate) fn notifications(&self) -> MutexGuard<'_, TurnNotifications> {
         locked(&self.turn.notifications)
+    }
+
+    pub(crate) fn with_notifications<T>(
+        &self,
+        action: impl FnOnce(Option<&ChatState>, &mut TurnNotifications) -> T,
+    ) -> T {
+        // A delivery must enqueue before releasing either lock. When callers also
+        // hold the host session, its lock precedes these two.
+        let state = self.turn.state.upgrade();
+        let state = state.as_deref().map(locked);
+        action(state.as_deref(), &mut self.notifications())
     }
 
     pub(crate) fn live_model(&self) -> Option<String> {

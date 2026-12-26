@@ -68,7 +68,9 @@ impl State {
         let Some(active) = self.active.take() else {
             return false;
         };
-        active.hooks.notifications().close_pending_without_call();
+        active.hooks.with_notifications(|state, notifications| {
+            notifications.close_pending_without_call(state);
+        });
         true
     }
 
@@ -234,7 +236,7 @@ impl Session {
         let mut state = self.state();
         let allowed = state.is_live(turn);
         if let Some(hooks) = state.current_hooks(turn) {
-            hooks.notifications().allow(token);
+            hooks.with_notifications(|state, notifications| notifications.allow(state, token));
         }
         if allowed && !state.approved.iter().any(|tool| tool == key) {
             state.approved.push(key.into());

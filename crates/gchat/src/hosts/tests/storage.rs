@@ -465,14 +465,12 @@ impl WsSender for BlockedRefusal {
             }
             _ => false,
         };
-        Box::pin(async move {
-            if refused {
-                self.waiting.notify_one();
-                std::future::pending().await
-            } else {
-                Ok(())
-            }
-        })
+        if refused {
+            self.waiting.notify_one();
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(async { Ok(()) })
+        }
     }
 
     fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {

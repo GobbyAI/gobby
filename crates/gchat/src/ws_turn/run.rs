@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use gobby_core::family::websocket::{WsHandlerError, WsSender};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
@@ -73,14 +73,12 @@ impl TurnControl {
 
     async fn storage_refused(
         &mut self,
-        sender: &dyn WsSender,
+        reply: &DirectReply<'_>,
         request: &TurnRequest,
         message_id: &str,
     ) -> Option<Result<(), WsHandlerError>> {
         let result = self
-            .while_running(terminal_error(
-                sender,
-                self.owner,
+            .while_running(reply.terminal_error(
                 request,
                 message_id,
                 "INTERNAL_ERROR",
@@ -90,13 +88,13 @@ impl TurnControl {
             .await;
         match result {
             Some(result) => Some(result),
-            None => self.interrupted(sender, request, message_id).await,
+            None => self.interrupted(reply, request, message_id).await,
         }
     }
 
     async fn interrupted(
         &self,
-        sender: &dyn WsSender,
+        reply: &DirectReply<'_>,
         request: &TurnRequest,
         message_id: &str,
     ) -> Option<Result<(), WsHandlerError>> {
@@ -108,7 +106,7 @@ impl TurnControl {
             "conversation_id": request.target.conversation_id, "message_id": message_id,
             "content": "", "done": true, "interrupted": true,
         });
-        Some(send_terminal(sender, frame).await)
+        Some(reply.send(frame).await)
     }
 }
 
@@ -121,15 +119,20 @@ pub(super) async fn run_turn(
     session: TurnSession,
 ) -> Option<Result<(), WsHandlerError>> {
     let _stop = hooks.stop_on_drop();
+    let reply = DirectReply {
+        sender,
+        hooks: &hooks,
+        owner: control.owner,
+    };
     match control
-        .while_running(announce(sender, &hooks, &request, &session))
+        .while_running(announce(&reply, &request, &session))
         .await
     {
         Some(Ok(())) => {}
         Some(Err(error)) => return Some(Err(error)),
         None => {
             return control
-                .interrupted(sender, &request, &session.message_id)
+                .interrupted(&reply, &request, &session.message_id)
                 .await;
         }
     }
@@ -139,11 +142,11 @@ pub(super) async fn run_turn(
             WriteResult::Written => {}
             WriteResult::Refused => {
                 return control
-                    .storage_refused(sender, &request, &session.message_id)
+                    .storage_refused(&reply, &request, &session.message_id)
                     .await;
             }
             WriteResult::Failed => {
-                let _ = control.while_running(send(sender, json!({
+                let _ = control.while_running(reply.send(json!({
                     "type": "error", "code": "CHAT_HISTORY_UNAVAILABLE", "request_id": request.request_id,
                     "message": "Your message could not be saved to chat history. The turn will continue.",
                 }))).await;
@@ -152,12 +155,12 @@ pub(super) async fn run_turn(
         if control.cancellation.borrow().is_some() {
             control.idle().await;
             return control
-                .interrupted(sender, &request, &session.message_id)
+                .interrupted(&reply, &request, &session.message_id)
                 .await;
         }
         if storage.status(true).await == WriteResult::Refused {
             return control
-                .storage_refused(sender, &request, &session.message_id)
+                .storage_refused(&reply, &request, &session.message_id)
                 .await;
         }
     }
@@ -182,9 +185,7 @@ pub(super) async fn run_turn(
         }
         Some(Err(reason)) => {
             let result = control
-                .while_running(terminal_error(
-                    sender,
-                    control.owner,
+                .while_running(reply.terminal_error(
                     &request,
                     &session.message_id,
                     "INTERNAL_ERROR",
@@ -197,7 +198,7 @@ pub(super) async fn run_turn(
                 Some(result) => Some(result),
                 None => {
                     control
-                        .interrupted(sender, &request, &session.message_id)
+                        .interrupted(&reply, &request, &session.message_id)
                         .await
                 }
             };
@@ -205,19 +206,22 @@ pub(super) async fn run_turn(
         None => {
             control.idle().await;
             return control
-                .interrupted(sender, &request, &session.message_id)
+                .interrupted(&reply, &request, &session.message_id)
                 .await;
         }
     }
 
-    let mut output = TurnOutput::new(sender, &request, &session, &hooks);
+    let caller_sink = (control.owner == TurnOwner::Caller).then_some(sender);
+    let mut output = TurnOutput::new(caller_sink, &request, &session, &hooks);
     output.set_storage(control.storage.clone());
     let streamed = control
         .while_running(stream_catching_unwind(host, &request, &mut output))
         .await;
     hooks.stop();
+    let disconnected = output.end_stream();
 
     let result = match streamed {
+        _ if disconnected => None,
         Some(Ok(completion)) => {
             let deadline = Instant::now() + LIFECYCLE_DEADLINE;
             if let Some(speech) = control.speech.clone() {
@@ -248,15 +252,9 @@ pub(super) async fn run_turn(
                     {
                         sdk_id = None;
                     }
-                    let frame = output.done_frame(&completion, sdk_id);
-                    let owner = control.owner;
-                    let delivery = async move {
-                        match owner {
-                            TurnOwner::Connection(_) => send_terminal(sender, frame).await,
-                            TurnOwner::Caller => send(sender, frame).await,
-                        }
-                    };
-                    control.while_running(delivery).await
+                    control
+                        .while_running(output.done(&completion, sdk_id))
+                        .await
                 }
                 Some(Err(error)) => Some(Err(error)),
                 None => None,
@@ -281,9 +279,7 @@ pub(super) async fn run_turn(
         Some(Err(failure)) => {
             let (code, message) = failure.client_error();
             control
-                .while_running(terminal_error(
-                    sender,
-                    control.owner,
+                .while_running(reply.terminal_error(
                     &request,
                     &output.message_id(),
                     code,
@@ -306,39 +302,46 @@ pub(super) async fn run_turn(
         Some(result) => Some(result),
         None => {
             control
-                .interrupted(sender, &request, &output.message_id())
+                .interrupted(&reply, &request, &output.message_id())
                 .await
         }
     }
 }
 
-async fn send_terminal(
-    sender: &dyn WsSender,
-    frame: serde_json::Value,
-) -> Result<(), WsHandlerError> {
-    // WebSocket send enqueues on call. Poll once for an immediate refusal, then
-    // leave any pending write receipt to the socket broker.
-    tokio::select! {
-        biased;
-        result = send(sender, frame) => result,
-        () = std::future::ready(()) => Ok(()),
-    }
+struct DirectReply<'a> {
+    sender: &'a dyn WsSender,
+    hooks: &'a TurnHooks,
+    owner: TurnOwner,
 }
 
-async fn terminal_error(
-    sender: &dyn WsSender,
-    owner: TurnOwner,
-    request: &TurnRequest,
-    message_id: &str,
-    code: &str,
-    message: &str,
-    caller_message: &str,
-) -> Result<(), WsHandlerError> {
-    match owner {
-        TurnOwner::Connection(_) => {
-            send_terminal(sender, chat_error_frame(request, message_id, code, message)).await
+impl DirectReply<'_> {
+    async fn send(&self, frame: Value) -> Result<(), WsHandlerError> {
+        match self.owner {
+            TurnOwner::Connection(id) => {
+                self.hooks.with_notifications(|state, notifications| {
+                    notifications.notify_owner(state, id, frame);
+                });
+                Ok(())
+            }
+            TurnOwner::Caller => send(self.sender, frame).await,
         }
-        TurnOwner::Caller => error(sender, &request.request_id, caller_message).await,
+    }
+
+    async fn terminal_error(
+        &self,
+        request: &TurnRequest,
+        message_id: &str,
+        code: &str,
+        message: &str,
+        caller_message: &str,
+    ) -> Result<(), WsHandlerError> {
+        match self.owner {
+            TurnOwner::Connection(_) => {
+                self.send(chat_error_frame(request, message_id, code, message))
+                    .await
+            }
+            TurnOwner::Caller => error(self.sender, &request.request_id, caller_message).await,
+        }
     }
 }
 
@@ -362,19 +365,20 @@ fn valid_sdk_id(id: &str) -> bool {
 }
 
 async fn announce(
-    sender: &dyn WsSender,
-    hooks: &TurnHooks,
+    reply: &DirectReply<'_>,
     request: &TurnRequest,
     session: &TurnSession,
 ) -> Result<(), WsHandlerError> {
     let id = &request.target.conversation_id;
-    send(
-        sender,
-        json!({"type":"tts_status", "conversation_id":id, "status":"idle"}),
-    )
-    .await?;
-    let mode = hooks.event_mode().unwrap_or(session.config.mode).as_str();
-    send(sender, json!({"type":"mode_changed", "conversation_id":id, "mode":mode, "reason":"session_restored"})).await?;
+    reply
+        .send(json!({"type":"tts_status", "conversation_id":id, "status":"idle"}))
+        .await?;
+    let mode = reply
+        .hooks
+        .event_mode()
+        .unwrap_or(session.config.mode)
+        .as_str();
+    reply.send(json!({"type":"mode_changed", "conversation_id":id, "mode":mode, "reason":"session_restored"})).await?;
     let mut info = json!({
         "type": "session_info", "conversation_id": id, "request_id": request.request_id,
         "db_session_id": request.target.session_id, "session_ref": session.session_ref,
@@ -385,7 +389,7 @@ async fn announce(
     if let Some(commands) = &session.available_commands {
         info["available_commands"] = json!(commands);
     }
-    send(sender, info).await
+    reply.send(info).await
 }
 
 async fn before_agent(
