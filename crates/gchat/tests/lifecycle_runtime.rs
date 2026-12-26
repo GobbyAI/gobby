@@ -194,24 +194,30 @@ struct Host {
 }
 
 impl TurnHost for Host {
-    fn resolve(&self, conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        Some(target(conversation))
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move { Ok(Some(target(conversation))) })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        push(&self.log, Step::Prepared(request.request_id.clone()));
-        Ok(TurnSession {
-            config: LiveConfig {
-                mode: ChatMode::Normal,
-                provider: Some("claude".into()),
-                ..LiveConfig::default()
-            },
-            message_id: format!("message-{}", request.request_id),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            push(&self.log, Step::Prepared(request.request_id.clone()));
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode: ChatMode::Normal,
+                    provider: Some("claude".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: format!("message-{}", request.request_id),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -241,9 +247,15 @@ impl TurnHost for Host {
         })
     }
 
-    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String> {
-        push(&self.log, Step::Ended(target.session_id.clone(), reason));
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            push(&self.log, Step::Ended(target.session_id.clone(), reason));
+            Ok(())
+        })
     }
 }
 
@@ -556,6 +568,34 @@ async fn clear_and_delete_evaluate_session_end() {
 /// The decision host: a plan approval resolves the plan, every other decision is quiet.
 struct Decisions;
 
+struct NoPending;
+
+impl DecisionHost for NoPending {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: DecisionRequest<'a>,
+    ) -> BoxFut<'a, Result<DecisionOutcome, DecisionError>> {
+        Box::pin(async { Ok(DecisionOutcome::NotPending) })
+    }
+}
+
+#[tokio::test]
+async fn late_decisions_send_no_notifications_or_mode_change() {
+    let fixture = decisions("claude");
+    let runtime = fixture.runtime.with_decision_host(Arc::new(NoPending));
+    let mode = runtime.live_configuration(SHARED).unwrap().mode;
+    for frame in [
+        json!({"type":"ask_user_response", "conversation_id":SHARED,"tool_call_id":"q","answers":{}}),
+        json!({"type":"tool_approval_response", "conversation_id":SHARED,"tool_call_id":"a","decision":"approve"}),
+        json!({"type":"plan_approval_response", "conversation_id":SHARED,"tool_call_id":"p","decision":"approve"}),
+    ] {
+        dispatch(&runtime, &fixture.connection, frame).await;
+    }
+    assert!(lifecycle(&fixture.log).is_empty());
+    assert_eq!(runtime.live_configuration(SHARED).unwrap().mode, mode);
+}
+
 impl DecisionHost for Decisions {
     fn resolve<'a>(
         &'a self,
@@ -589,7 +629,6 @@ fn decisions(provider: &str) -> Fixture {
         },
         LiveConfig {
             mode: ChatMode::Plan,
-            plan_waiting: true,
             provider: Some(provider.into()),
             ..LiveConfig::default()
         },
