@@ -188,7 +188,7 @@ async fn lock_input_authority(
         return Ok(None);
     };
     let mut machines = vec![bound.machine_id];
-    if let InputCaller::ApiKey(caller) = caller {
+    if matches!(caller, InputCaller::ApiKey(_)) {
         let Some(owner) = &binding.caller else {
             return Ok(None);
         };
