@@ -148,7 +148,7 @@ mod transport;
 
 pub use content::{normalize_acp_tool_name, normalize_available_commands};
 pub use launch::supervisor_main;
-pub use protocol::AcpPrompt;
+pub use protocol::{AcpPrompt, prompt_idle_timeout};
 pub use session::extract_session_infos;
 
 /// A started ACP provider connection.
