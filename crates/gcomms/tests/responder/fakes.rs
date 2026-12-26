@@ -133,6 +133,12 @@ impl Rig {
         self.responder.bind_lease(&fence).await;
     }
 
+    /// The daemon's pool moves on to lease `generation`; the responder is not bound to it yet.
+    pub fn change_lease(&self, generation: i64) {
+        self.pool
+            .rebind_fence(WriteFence::new(DEPLOYMENT, generation));
+    }
+
     /// Lets every task run until it waits.
     pub async fn pass(&self) {
         self.wait(Duration::ZERO).await;

@@ -613,6 +613,33 @@ async fn an_answer_claimed_under_a_lost_lease_never_starts_its_turn() -> Result<
     Ok(())
 }
 
+/// A sweep still being retried when its lease is lost writes nothing under the next one.
+#[tokio::test(start_paused = true)]
+async fn a_sweep_of_a_lost_lease_writes_nothing() -> Result<()> {
+    let rig = Rig::new(Rig::open())?;
+    let mut started = answer("approve", "started", 1);
+    started.metadata_json["answer_epoch"] = json!("earlier");
+    let started = rig.answers.owe(started);
+    let waiting = rig.answers.owe(answer("waiting", "pending", 1));
+    rig.answers.fail("sweep", 1);
+    rig.bind(1).await;
+    assert_eq!(rig.answers.sweeps().len(), 1);
+
+    rig.change_lease(2);
+    rig.wait(Duration::from_secs(120)).await;
+    assert_eq!(rig.answers.outcome(started.id), "started");
+    assert_eq!(rig.answers.outcome(waiting.id), "pending");
+    assert!(rig.comms.shown().is_empty());
+    assert!(rig.backend.turns().is_empty());
+
+    rig.bind(2).await;
+    rig.responder.drain().await;
+    assert_eq!(rig.answers.outcome(started.id), "in_doubt");
+    assert_eq!(rig.answers.outcome(waiting.id), "delivered");
+    assert_eq!(rig.backend.turns(), ["waiting"]);
+    Ok(())
+}
+
 /// A turn that outlives its lease cannot record how it ended.
 #[tokio::test(start_paused = true)]
 async fn a_turn_of_an_earlier_lease_does_not_settle_its_answer() -> Result<()> {
