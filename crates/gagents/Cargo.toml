@@ -11,6 +11,9 @@ description = "Workspace-private gdaemon agents and checkouts families"
 [lints]
 workspace = true
 
+[features]
+checkout-merge-test-support = []
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false }

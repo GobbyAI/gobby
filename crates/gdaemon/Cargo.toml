@@ -118,6 +118,7 @@ nix = { version = "0.29", default-features = false, features = ["user"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+gobby-agents = { path = "../gagents", features = ["checkout-merge-test-support"] }
 axum = { version = "0.8", default-features = false, features = ["http1"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 time = { version = "0.3", features = ["parsing"] }

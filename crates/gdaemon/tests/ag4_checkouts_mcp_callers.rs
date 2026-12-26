@@ -69,6 +69,7 @@ const WITHOUT_NATIVE_HANDLER: &[&str] = &[
     #[cfg(not(unix))]
     "push_branch",
     "create_clone",
+    #[cfg(not(unix))]
     "merge_clone",
 ];
 
@@ -286,7 +287,11 @@ impl Fixture {
                 }
             }
         }
-        assert_eq!(tools.len(), 26, "handled tool count");
+        assert_eq!(
+            tools.len(),
+            if cfg!(unix) { 29 } else { 26 },
+            "handled tool count"
+        );
         tools
     }
 }
