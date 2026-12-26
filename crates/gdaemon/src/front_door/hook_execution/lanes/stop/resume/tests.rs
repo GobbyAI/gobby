@@ -40,7 +40,7 @@ fn queued_provider_resume_keeps_its_row_on_lease_loss() -> anyhow::Result<()> {
                 database.url(),
                 PoolSettings {
                     max_size: 3,
-                    application_name: "gobby-test-provider-resume-lease".into(),
+                    application_name: "gobby-gdaemon-test-provider-resume-lease".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
             )?);
