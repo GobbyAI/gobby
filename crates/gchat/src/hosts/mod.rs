@@ -144,7 +144,6 @@ impl Registry {
     async fn retire(session: &Session) -> Result<(), String> {
         {
             let mut state = session.state();
-            state.started = None;
             state.pending.clear();
             state.relaunch_pending = true;
             state.must_stop = true;
@@ -201,10 +200,7 @@ impl Registry {
 
     async fn ready(&self, target: &TurnIdentity) -> Result<Option<Arc<Session>>, String> {
         Ok(self.current(target).await?.filter(|session| {
-            let ready = {
-                let state = session.state();
-                state.started.is_some() && !state.must_stop && !state.ending
-            };
+            let ready = session.state().host_ready();
             ready && !session.needs_relaunch()
         }))
     }
@@ -332,6 +328,7 @@ impl ChatHosts {
         // Launch resolution does not start the provider. Cancellation here
         // leaves the confirmed stop available to the next prepare.
         let gate = starting.gate.take();
+        let user_mode = request.live_config.as_ref().map(|config| config.mode);
         let mut request = request.clone();
         row.model = model.or_else(|| request.model.clone()).or(row.model);
         request.model.clone_from(&row.model);
@@ -355,6 +352,14 @@ impl ChatHosts {
         {
             {
                 let mut state = session.state();
+                if let Some(mode) = user_mode
+                    && state
+                        .started
+                        .as_ref()
+                        .is_some_and(|previous| previous.config.mode != mode)
+                {
+                    state.plan.set_mode(mode);
+                }
                 state.ended_row = row.ended;
                 state.started = Some(started.clone());
                 state.relaunch_pending = false;
@@ -521,7 +526,7 @@ impl TurnHost for ChatHosts {
             .map(|rules| global_approval_rules(Some(&rules)))
             .unwrap_or_default();
         let state = session.state();
-        if state.must_stop || state.ending || state.started.is_none() {
+        if !state.host_ready() {
             return TurnPolicy::default();
         }
         TurnPolicy {

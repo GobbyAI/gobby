@@ -51,6 +51,10 @@ struct ActiveTurn {
 }
 
 impl State {
+    pub fn host_ready(&self) -> bool {
+        self.started.is_some() && !self.must_stop && !self.ending && !self.relaunch_pending
+    }
+
     pub fn is_live(&self, token: &Arc<()>) -> bool {
         !self.ending
             && !self.must_stop
@@ -131,7 +135,7 @@ impl Session {
         hooks: TurnHooks,
     ) -> Result<(TurnGuard<'a>, Option<String>, Callbacks), ToolRefusal> {
         let mut state = self.state();
-        if state.active.is_some() || state.ending || state.must_stop {
+        if state.active.is_some() || !state.host_ready() {
             return Err(ToolRefusal::Stopped);
         }
         let mode = state
