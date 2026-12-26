@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
+import psutil
 import pytest
 from click.testing import CliRunner
 
@@ -186,9 +187,7 @@ def test_apply_removes_only_inactive_cargo_output_in_the_selected_project(
     assert not ended.exists()
     assert not archived.exists()
     assert not stale.exists()
-    assert all(
-        path.is_dir() for path in (fresh, busy, mixed, other, unknown, impostor)
-    )
+    assert all(path.is_dir() for path in (fresh, busy, mixed, other, unknown, impostor))
     assert not nested_link.exists()
     assert link.is_symlink()
     assert notes.read_text() == "keep this"
@@ -277,10 +276,10 @@ def test_apply_removes_real_cargo_profile_without_following_links(
     )
     (source / "src" / "main.rs").write_text("fn main() {}\n")
     (source / "build.rs").write_text(
-        'fn main() {\n'
+        "fn main() {\n"
         '    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());\n'
         '    std::fs::write(out.join("payload"), b"generated").unwrap();\n'
-        '}\n'
+        "}\n"
     )
     subprocess.run(
         ["cargo", "build", "--offline", "--jobs", "1", "--target-dir", str(target)],
@@ -344,7 +343,70 @@ def test_cargo_profile_with_a_tracked_file_is_kept(
     tracked = target / "debug" / "deps" / "example-0123456789abcdef.d"
     subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, capture_output=True, timeout=10)
     subprocess.run(
-        ["git", "add", "--", str(tracked)], cwd=checkout, check=True, capture_output=True, timeout=10
+        ["git", "add", "--", str(tracked)],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
+    marker = tmp_path / "fsmonitor-ran"
+    monitor = checkout / "fsmonitor"
+    monitor.write_text(f'#!/bin/sh\nprintf ran > "{marker}"\n')
+    monitor.chmod(0o700)
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", str(monitor)],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "foreign-index"))
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
+
+    assert result.exit_code == 0, result.output
+    assert not marker.exists()
+    assert tracked.is_file(), result.output
+    assert tracked.read_text() == "build data\n", result.output
+    assert "Git tracks files in the Cargo target" in result.output
+
+
+@pytest.mark.parametrize("option", [[], ["--json"]], ids=["text", "json"])
+def test_dry_run_lists_direct_profile_files_and_refuses_foreign_root_files(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: list[str]
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    session = project / "seat" / "session-7"
+    eligible = _cargo_workspace_target(session / "eligible")
+    (eligible / "debug" / "notes.txt").write_text("enumerate me")
+    foreign = _cargo_workspace_target(session / "foreign")
+    (foreign / "evidence.log").write_text("keep me")
+    _use_workspace(monkeypatch, project, {7: True})
+    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
+
+    result = CliRunner().invoke(build_sweep_cli.build_sweep, option)
+
+    assert result.exit_code == 0, result.output
+    assert eligible.is_dir() and foreign.is_dir()
+    assert "would-remove" in result.output
+    assert "debug/notes.txt" in result.output
+    assert "unrecognized Cargo output: evidence.log" in result.output
+    if option:
+        report = next(row for row in json.loads(result.output) if row["path"] == str(eligible))
+        assert report["profile_files"] == ["debug/notes.txt"]
+
+
+@pytest.mark.parametrize("location", ["parent", "root", "nested"])
+def test_workspace_cargo_target_does_not_cross_mount_points(
+    runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    project = tmp_path / "workspaces" / "project"
+    target = _cargo_workspace_target(project / "seat" / "session-7" / "target")
+    mounted = {"parent": target.parent, "root": target, "nested": target / "debug" / "deps"}
+    monkeypatch.setattr(
+        psutil, "disk_partitions", lambda all: [SimpleNamespace(mountpoint=str(mounted[location]))]
     )
     _use_workspace(monkeypatch, project, {7: True})
     monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
@@ -352,8 +414,7 @@ def test_cargo_profile_with_a_tracked_file_is_kept(
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
     assert result.exit_code == 0, result.output
-    assert tracked.read_text() == "build data\n", result.output
-    assert "Git tracks files in the Cargo target" in result.output
+    assert target.is_dir(), result.output
 
 
 def test_unavailable_process_probe_keeps_the_target(
@@ -543,7 +604,10 @@ def test_cargo_hard_links_are_counted_once_and_removed_completely(
     incremental.mkdir(parents=True)
     os.link(original, incremental / "abc.o")
     unique_files = (
-        target / "CACHEDIR.TAG", target / ".rustc_info.json", original, original.with_suffix(".d")
+        target / "CACHEDIR.TAG",
+        target / ".rustc_info.json",
+        original,
+        original.with_suffix(".d"),
     )
     size = sum(path.stat().st_size for path in unique_files)
     _use_workspace(monkeypatch, project, {7: True})
