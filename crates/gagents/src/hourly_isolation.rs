@@ -21,8 +21,8 @@ use uuid::Uuid;
 use crate::{
     deletion::{self, CLEANUP_TASK_CLOSED, Kind, Outcome, RemovalIdentity, WriteError},
     effects::{
-        EffectFailure, LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove,
-        MachineEffects, PreparedLocalRemoval, RemoveOutcome, WorkspaceRemove,
+        LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
+        PreparedLocalRemoval,
     },
 };
 
@@ -34,9 +34,9 @@ const REGISTRY_SCAN_LIMIT: i64 = 1_000;
 pub enum Step {
     /// Remove expired worktrees owned by the local machine.
     ExpiredWorktrees,
-    /// Remove expired clones owned by the local machine.
+    /// Count expired local clones pending a shared checkout admission contract.
     ExpiredClones,
-    /// Ask online owners to remove their expired checkouts.
+    /// Retain the remote expiry slot pending receiver-side safety proofs.
     RemoteExpiry,
     /// Remove registrations whose local filesystem paths are absent.
     MissingRecords,
@@ -69,13 +69,11 @@ impl Candidate {
 #[derive(Clone, Copy)]
 enum Selection {
     LocalExpiry,
-    RemoteExpiry,
     Missing,
 }
 
-pub(crate) enum Expected<'a> {
+pub(crate) enum Expected {
     Expired,
-    Reserved(&'a str),
     Missing,
 }
 
@@ -91,46 +89,31 @@ pub async fn run(
     let machine = read_machine_id_from_home(ctx.home())?.parse()?;
     let mut count = 0;
     match step {
-        Step::ExpiredWorktrees | Step::ExpiredClones => {
-            let kind = if matches!(step, Step::ExpiredWorktrees) {
-                Kind::Worktree
-            } else {
-                Kind::Clone
-            };
+        Step::ExpiredWorktrees => {
             let rows = candidates(
                 &pool,
                 machine,
-                kind,
+                Kind::Worktree,
                 Selection::LocalExpiry,
                 LOCAL_EXPIRY_LIMIT,
             )
             .await?;
             count = expire(ctx, rows, &stopped).await?;
         }
-        Step::RemoteExpiry => {
-            let mut rows = candidates(
+        Step::ExpiredClones => {
+            let rows = candidates(
                 &pool,
                 machine,
-                Kind::Worktree,
-                Selection::RemoteExpiry,
-                REGISTRY_SCAN_LIMIT,
+                Kind::Clone,
+                Selection::LocalExpiry,
+                LOCAL_EXPIRY_LIMIT,
             )
             .await?;
-            let remaining = REGISTRY_SCAN_LIMIT - i64::try_from(rows.len())?;
-            if remaining > 0 {
-                rows.extend(
-                    candidates(
-                        &pool,
-                        machine,
-                        Kind::Clone,
-                        Selection::RemoteExpiry,
-                        remaining,
-                    )
-                    .await?,
-                );
-            }
-            count = expire(ctx, rows, &stopped).await?;
+            count = u64::try_from(rows.len())?;
         }
+        // The node removal contract has no unattended safety intent. Keep the slot
+        // inert until the receiving side can prove it preserves local files and refs.
+        Step::RemoteExpiry => (),
         Step::MissingRecords => {
             let worktrees = candidates(
                 &pool,
@@ -171,21 +154,15 @@ async fn candidates(
 ) -> Result<Vec<Candidate>> {
     let table = kind.table();
     let path = kind.path_column();
-    let (scope, predicate, order) = match selection {
+    let (predicate, order) = match selection {
         Selection::Missing => (
-            "=",
             String::new(),
             match kind {
                 Kind::Worktree => "w.created_at DESC, w.id",
                 Kind::Clone => "(w.status='cleanup') DESC, w.created_at DESC, w.id",
             },
         ),
-        Selection::LocalExpiry | Selection::RemoteExpiry => (
-            if matches!(selection, Selection::LocalExpiry) {
-                "="
-            } else {
-                "<>"
-            },
+        Selection::LocalExpiry => (
             format!(
                 "AND w.status='merged' AND w.agent_session_id IS NULL
                  AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}"
@@ -201,7 +178,7 @@ async fn candidates(
                 "SELECT w.id, w.project_id, w.machine_id, w.{path}, pc.root_path, w.xmin::text
                  FROM {table} w LEFT JOIN project_checkouts pc
                       ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
-                 WHERE w.machine_id {scope} $1 {predicate} ORDER BY {order} LIMIT $2"
+                 WHERE w.machine_id=$1 {predicate} ORDER BY {order} LIMIT $2"
             ),
             &[&machine, &limit],
         )
@@ -253,20 +230,13 @@ pub(crate) async fn last_candidate_recheck(
     pool: &Pool,
     tx: &Transaction<'_>,
     candidate: &Candidate,
-    expected: Expected<'_>,
+    expected: Expected,
 ) -> Result<bool, WriteError> {
     let table = candidate.kind.table();
     let path = candidate.kind.path_column();
-    let (version, expiry) = match expected {
-        Expected::Expired => (
-            candidate.version.as_str(),
-            "AND w.status='merged' AND w.cleanup_after < now()",
-        ),
-        Expected::Reserved(version) => (
-            version,
-            "AND w.status='deleting' AND w.cleanup_after < now()",
-        ),
-        Expected::Missing => (candidate.version.as_str(), ""),
+    let expiry = match expected {
+        Expected::Expired => "AND w.status='merged' AND w.cleanup_after < now()",
+        Expected::Missing => "",
     };
     let eligible = tx
         .query_opt(
@@ -292,7 +262,7 @@ pub(crate) async fn last_candidate_recheck(
                 &candidate.machine,
                 &candidate.path,
                 &candidate.source,
-                &version,
+                &candidate.version,
             ],
         )
         .await?;
@@ -366,37 +336,6 @@ pub(crate) async fn finish_local_expiry(
             error, error_code, ..
         } => Outcome::Incomplete(json!({"error": error, "error_code": error_code})),
     })
-}
-
-pub(crate) async fn dispatch_reserved_remote(
-    pool: &Pool,
-    effects: &dyn MachineEffects,
-    candidate: &Candidate,
-    version: &str,
-    request: WorkspaceRemove,
-) -> Result<Option<Result<RemoveOutcome, EffectFailure>>, DomainError> {
-    pool.fenced_transaction(None, async |tx| -> Result<_, WriteError> {
-        let found = tx
-            .query_opt(
-                &format!(
-                    "SELECT 1 FROM {} WHERE id=$1 FOR UPDATE",
-                    candidate.kind.table()
-                ),
-                &[&candidate.id],
-            )
-            .await?;
-        if found.is_none()
-            || !last_candidate_recheck(pool, tx, candidate, Expected::Reserved(version)).await?
-        {
-            return Ok(None);
-        }
-        // Keep the lease and the reservation locked until the delivery result is known.
-        Ok(Some(
-            effects.workspace_remove(candidate.machine, request).await,
-        ))
-    })
-    .await
-    .map_err(|error| error.0)
 }
 
 async fn purge_missing(ctx: &FamilyContext, pool: &Pool, candidate: &Candidate) -> Result<bool> {

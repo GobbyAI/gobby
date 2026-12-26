@@ -564,7 +564,7 @@ async fn unproven_checkout_results(
             let grafted = fixture.checkout(kind, "grafted-history")?;
             fs::write(
                 grafted.join(".git/info/grafts"),
-                fs::read(grafted.join(".git/refs/heads/main"))?,
+                fs::read(fixture.source.join(".git/refs/heads/main"))?,
             )?;
             keep.insert(
                 fixture
@@ -907,6 +907,10 @@ impl MachineEffects for RemoteRemovals {
         })
     }
 
+    fn local_checkout_removal_guard(&self, _path: PathBuf) -> BoxFut<'_, Option<Box<dyn Send>>> {
+        Box::pin(async { Some(Box::new(()) as Box<dyn Send>) })
+    }
+
     fn checkout_status(
         &self,
         _machine: Uuid,
@@ -1011,6 +1015,7 @@ async fn remote_expiry_stays_disabled_until_receivers_prove_unattended_safety() 
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reconciliation_refuses_a_checkout_removed_after_inspection() -> Result<()> {
     let effects = Arc::new(RemoteRemovals {

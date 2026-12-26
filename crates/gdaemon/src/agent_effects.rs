@@ -104,6 +104,20 @@ impl MachineEffects for AgentEffects {
         })
     }
 
+    fn local_checkout_inspect_for_reconciliation(
+        &self,
+        request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        let home = self.home.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                adoption::inspect_for_reconciliation(&home, &request)
+            })
+            .await
+            .map_err(|_| "checkout inspection worker failed".to_owned())?
+        })
+    }
+
     fn local_external_write_roots(
         &self,
         requested: Vec<String>,
@@ -132,6 +146,16 @@ impl MachineEffects for AgentEffects {
             })
             .await
             .map_err(|_| "external write root validation worker failed".to_owned())?
+        })
+    }
+
+    fn local_checkout_removal_guard(&self, path: PathBuf) -> BoxFut<'_, Option<Box<dyn Send>>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || RemovalLock::acquire(&path))
+                .await
+                .ok()?
+                .ok()?
+                .map(|guard| Box::new(guard) as Box<dyn Send>)
         })
     }
 
@@ -370,7 +394,7 @@ fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
     if top.as_deref().map(str::trim).map(Path::new) != Some(request.path.as_path()) {
         return refused("Refusing to delete invalid clone", "invalid_clone_path");
     }
-    if !request.force {
+    if !request.force && request.surface != LocalRemovalSurface::HourlyExpiry {
         match git_text(&request.path, &["status", "--porcelain=v1", "-z"]) {
             Some(status) if status.is_empty() => (),
             Some(_) => return dirty(request.mode),
@@ -571,7 +595,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
     let mut generated = Vec::new();
     let mut force_tree = request.force;
 
-    if exists && !request.force {
+    if exists && !request.force && request.surface != LocalRemovalSurface::HourlyExpiry {
         let Some(status) = git_text(
             &request.path,
             &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -624,7 +648,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             args.push("--force");
         }
         args.extend(["--", path]);
-        if !git_ok(source, &args) {
+        if !removal_git_ok(request, source, &args) {
             return incomplete(
                 "Git worktree removal failed",
                 "worktree_removal_incomplete",
@@ -639,7 +663,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
     } else {
         "-D"
     };
-    if !git_ok(source, &["branch", branch_delete, "--", branch]) {
+    if !removal_git_ok(request, source, &["branch", branch_delete, "--", branch]) {
         return incomplete(
             "Git branch deletion failed",
             "worktree_removal_incomplete",
@@ -658,6 +682,21 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
         );
     }
     LocalRemoveOutcome::Removed
+}
+
+fn removal_git_ok(request: &LocalWorkspaceRemove, root: &Path, args: &[&str]) -> bool {
+    if request.surface != LocalRemovalSurface::HourlyExpiry {
+        return git_ok(root, args);
+    }
+    use gobby_core::git_child::{GitExit, run_git_for_local_removal};
+
+    let args = args
+        .iter()
+        .copied()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+    run_git_for_local_removal(root, &args, Duration::from_secs(30))
+        .is_ok_and(|result| result.status == GitExit::Code(0))
 }
 
 /// Remove only the admitted relative entry, using no-follow directory descriptors for every

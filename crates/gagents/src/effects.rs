@@ -381,6 +381,19 @@ pub trait MachineEffects: Send + Sync {
         Box::pin(async { Err("checkout_adoption_not_bound".into()) })
     }
 
+    /// Inspect a checkout without running repository-configured helpers during maintenance.
+    fn local_checkout_inspect_for_reconciliation(
+        &self,
+        request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        self.local_checkout_inspect(request)
+    }
+
+    /// Acquire the same path guard used by local removal. Dropping the lease releases it.
+    fn local_checkout_removal_guard(&self, _path: PathBuf) -> BoxFut<'_, Option<Box<dyn Send>>> {
+        Box::pin(async { None })
+    }
+
     /// Returns each canonical directory checked by this daemon's sandbox policy.
     fn local_external_write_roots(
         &self,

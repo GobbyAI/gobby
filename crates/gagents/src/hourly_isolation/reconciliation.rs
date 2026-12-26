@@ -81,6 +81,9 @@ pub(super) async fn run(
                 if stopped() {
                     return Ok(count);
                 }
+                let Some(identity) = observe_checkout(path.clone()).await else {
+                    continue;
+                };
                 let request = LocalCheckoutInspection {
                     project_id: project.id,
                     project_name: project.name.clone(),
@@ -88,11 +91,16 @@ pub(super) async fn run(
                     path: path.clone(),
                     source_root: project.source.clone(),
                 };
-                let Ok(inspected) = effects.local_checkout_inspect(request).await else {
+                let Ok(inspected) = effects
+                    .local_checkout_inspect_for_reconciliation(request)
+                    .await
+                else {
                     continue;
                 };
-                if inspected.path == path {
-                    count += register(pool, kind, machine, &project, &inspected).await?;
+                if inspected.path == path
+                    && let Some(_guard) = effects.local_checkout_removal_guard(path).await
+                {
+                    count += register(pool, kind, machine, &project, &inspected, identity).await?;
                 }
             }
         }
@@ -178,6 +186,7 @@ async fn register(
     machine: Uuid,
     project: &Project,
     inspected: &InspectedCheckout,
+    identity: CheckoutObservation,
 ) -> Result<u64, TransactionError> {
     let Some(path) = inspected.path.to_str() else {
         return Ok(0);
@@ -193,7 +202,15 @@ async fn register(
                 &[&project.id, &machine, &root],
             )
             .await?;
-        if source.is_none() {
+        if source.is_none()
+            || !checkout_is_current(identity).await
+            || !tokio::fs::symlink_metadata(&inspected.path)
+                .await
+                .is_ok_and(|entry| entry.is_dir() && !entry.is_symlink())
+            || !tokio::fs::canonicalize(&inspected.path)
+                .await
+                .is_ok_and(|current| current == inspected.path)
+        {
             return Ok(0);
         }
         match kind {
@@ -214,4 +231,33 @@ async fn register(
             ).await,
         }
     }).await
+}
+
+#[cfg(unix)]
+type CheckoutObservation = gobby_core::git_checkout::CheckoutIdentity;
+#[cfg(not(unix))]
+type CheckoutObservation = ();
+
+#[cfg(unix)]
+async fn observe_checkout(path: PathBuf) -> Option<CheckoutObservation> {
+    tokio::task::spawn_blocking(move || CheckoutObservation::at_path(&path).ok())
+        .await
+        .ok()?
+}
+
+#[cfg(not(unix))]
+async fn observe_checkout(_path: PathBuf) -> Option<CheckoutObservation> {
+    None
+}
+
+#[cfg(unix)]
+async fn checkout_is_current(identity: CheckoutObservation) -> bool {
+    tokio::task::spawn_blocking(move || identity.is_current())
+        .await
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+async fn checkout_is_current(_identity: CheckoutObservation) -> bool {
+    false
 }

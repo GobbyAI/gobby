@@ -459,12 +459,7 @@ async fn remove(
                             .await?;
                     return Ok(Err(outcome));
                 }
-                if machine != candidate.machine
-                    || prior != "merged"
-                    || row.get::<_, &str>(9) != candidate.version.as_str()
-                {
-                    return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
-                }
+                return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
             }
             let version = if retain {
                 None
@@ -591,28 +586,15 @@ async fn remove(
             force_delete_branch: options.force_delete_branch,
             merged_into: options.merged_into,
         };
-        let delivered = if let Some(candidate) = hourly {
-            hourly_isolation::dispatch_reserved_remote(
-                &pool,
-                effects.as_ref().as_ref(),
-                candidate,
-                &reservation,
-                request,
-            )
-            .await?
-        } else {
-            Some(effects.workspace_remove(machine, request).await)
-        };
-        match delivered {
-            None => Some(Outcome::Refused(refusal("checkout_cleanup_changed"))),
-            Some(Ok(RemoveOutcome::Removed)) => None,
-            Some(Ok(outcome)) => Some(Outcome::Refused(refusal(match outcome {
+        match effects.workspace_remove(machine, request).await {
+            Ok(RemoveOutcome::Removed) => None,
+            Ok(outcome) => Some(Outcome::Refused(refusal(match outcome {
                 RemoveOutcome::Dirty => "dirty",
                 RemoveOutcome::Unmerged => "unmerged",
                 RemoveOutcome::Busy => "workspace_busy",
                 RemoveOutcome::Removed => unreachable!(),
             }))),
-            Some(Err(err)) => {
+            Err(err) => {
                 let refused = err.stage == Some(DeliveryStage::None);
                 let stage = err.stage.map(|stage| match stage {
                     DeliveryStage::None => "none",
