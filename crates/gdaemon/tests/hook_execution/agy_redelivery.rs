@@ -38,7 +38,16 @@ fn invoke(
     reply: Reply,
 ) -> Result<Value> {
     let delivery = agy(hub, kind, fields).envelope(&envelope(call));
-    let (answer, _, _) = run_passes(hub, &delivery, (allow, reply), Some(Arc::clone(store)))?;
+    invoke_delivery(hub, store, &delivery, reply)
+}
+
+fn invoke_delivery(
+    hub: &Hub,
+    store: &Arc<dyn ReceiptPreparation>,
+    delivery: &Delivery,
+    reply: Reply,
+) -> Result<Value> {
+    let (answer, _, _) = run_passes(hub, delivery, (allow, reply), Some(Arc::clone(store)))?;
     let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
     Ok(response)
 }
@@ -54,14 +63,13 @@ fn age_receipt(admin: &mut postgres::Client, original_call: u32) -> Result<()> {
     Ok(())
 }
 
-fn budget(admin: &mut postgres::Client, execution: i32) -> Result<Option<i32>> {
-    Ok(admin
-        .query_opt(
-            "SELECT count FROM hook_force_continue_budgets
-             WHERE session_id = $1::text::uuid AND execution_num = $2",
-            &[&SESSION, &execution],
-        )?
-        .map(|row| row.get(0)))
+fn budget(admin: &mut postgres::Client, session: &str) -> Result<i64> {
+    let row = admin.query_one(
+        "SELECT COALESCE(SUM(count), 0) FROM hook_force_continue_budgets
+         WHERE session_id = $1::text::uuid",
+        &[&session],
+    )?;
+    Ok(row.get(0))
 }
 
 fn forces(response: &Value) -> bool {
@@ -83,7 +91,7 @@ fn redelivered_post_invocation_stays_within_the_turn_limit() -> Result<()> {
         );
         assert_eq!(receipt["delivery_generation"], 1, "call {call}");
         assert!(forces(&response), "call {call} should force continuation");
-        assert_eq!(budget(&mut admin, 7)?, Some(i32::try_from(call)?));
+        assert_eq!(budget(&mut admin, SESSION)?, i64::from(call));
     }
 
     // Only the eighth call is eligible for carry-forward. Both later deliveries
@@ -95,12 +103,13 @@ fn redelivered_post_invocation_stays_within_the_turn_limit() -> Result<()> {
     assert_eq!(
         [forces(&eleventh), forces(&twelfth)],
         [false, false],
-        "exhausted turn: call 11 receipt {}, call 12 receipt {}, budgets {:?}/{:?}",
+        "exhausted turn: call 11 receipt {}, call 12 receipt {}, total budget {}",
         eleventh["_gobby_delivery_receipt"],
         twelfth["_gobby_delivery_receipt"],
-        budget(&mut admin, 7)?,
-        budget(&mut admin, 8)?,
+        budget(&mut admin, SESSION)?,
     );
+    assert_eq!(eleventh["injectSteps"], unforced()["injectSteps"]);
+    assert_eq!(twelfth["injectSteps"], unforced()["injectSteps"]);
     Ok(())
 }
 
@@ -111,11 +120,11 @@ fn carried_receipt_charges_the_new_delivery_once() -> Result<()> {
     let store = receipt_store(&hub)?;
     let first = post_invocation(&hub, &store, 1, 7)?;
     assert!(forces(&first));
-    assert_eq!(budget(&mut admin, 7)?, Some(1));
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
 
     age_receipt(&mut admin, 1)?;
     let second = post_invocation(&hub, &store, 2, 7)?;
-    let charged = budget(&mut admin, 7)?;
+    let charged = budget(&mut admin, SESSION)?;
     let repeated = post_invocation(&hub, &store, 2, 7)?;
     assert!(forces(&second));
     let receipt = &second["_gobby_delivery_receipt"];
@@ -123,8 +132,8 @@ fn carried_receipt_charges_the_new_delivery_once() -> Result<()> {
     assert_eq!(receipt["delivery_generation"], 2);
     assert_eq!(&repeated["_gobby_delivery_receipt"], receipt);
     assert_eq!(
-        [charged, budget(&mut admin, 7)?],
-        [Some(2), Some(2)],
+        [charged, budget(&mut admin, SESSION)?],
+        [2, 2],
         "a new delivery spends one slot even when it carries an older receipt",
     );
     Ok(())
@@ -225,6 +234,121 @@ fn only_a_new_pre_invocation_zero_resets_the_budget() -> Result<()> {
 }
 
 #[test]
+fn stop_and_post_invocation_share_the_user_turn_budget() -> Result<()> {
+    let hub = agy_hub()?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let store = receipt_store(&hub)?;
+    invoke(
+        &hub,
+        &store,
+        1,
+        "PreInvocation",
+        invocation_fields(0),
+        allow,
+    )?;
+    let mut observed = Vec::new();
+    for call in 2..=13 {
+        let continued = if call % 2 == 0 {
+            forces(&invoke(
+                &hub,
+                &store,
+                call,
+                "PostInvocation",
+                invocation_fields(call / 2 - 1),
+                deny,
+            )?)
+        } else {
+            let response = invoke(
+                &hub,
+                &store,
+                call,
+                "Stop",
+                json!({"executionNum": call, "fullyIdle": true, "terminationReason": "STOP"}),
+                deny,
+            )?;
+            response["decision"] == "continue"
+        };
+        observed.push((continued, budget(&mut admin, SESSION)?));
+    }
+    let within_limit = observed[..10]
+        .iter()
+        .copied()
+        .eq((1..=10).map(|count| (true, count)));
+    assert!(
+        within_limit && !observed[10].0 && !observed[11].0,
+        "both hook kinds share a ten-slot budget: {observed:?}",
+    );
+    Ok(())
+}
+
+#[test]
+fn an_older_turn_start_does_not_refill_the_current_turn() -> Result<()> {
+    let hub = agy_hub()?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let store = receipt_store(&hub)?;
+    let start = |call| {
+        invoke(
+            &hub,
+            &store,
+            call,
+            "PreInvocation",
+            invocation_fields(0),
+            allow,
+        )
+    };
+    start(1)?;
+    for call in 2..=3 {
+        assert!(forces(&post_invocation(&hub, &store, call, 7)?));
+    }
+    start(4)?;
+    let reset = budget(&mut admin, SESSION)?;
+    assert!(forces(&post_invocation(&hub, &store, 5, 7)?));
+    let before_replay = budget(&mut admin, SESSION)?;
+    start(1)?;
+    let after_replay = budget(&mut admin, SESSION)?;
+    assert!(forces(&post_invocation(&hub, &store, 6, 7)?));
+    assert_eq!(
+        [
+            reset,
+            before_replay,
+            after_replay,
+            budget(&mut admin, SESSION)?
+        ],
+        [0, 1, 1, 2],
+        "an older envelope cannot reset a newer turn",
+    );
+    Ok(())
+}
+
+#[test]
+fn a_new_turn_in_another_session_leaves_the_existing_budget() -> Result<()> {
+    const OTHER: &str = "33333333-4444-4555-8666-777777777777";
+    const OTHER_EXTERNAL: &str = "agy-redelivery-other-conversation";
+    let hub = agy_hub()?;
+    hub.session(OTHER, OTHER_EXTERNAL, HUB, "agy", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let store = receipt_store(&hub)?;
+    assert!(forces(&post_invocation(&hub, &store, 1, 7)?));
+    let mut fields = invocation_fields(0);
+    fields["conversationId"] = json!(OTHER_EXTERNAL);
+    let other = agy(&hub, "PreInvocation", fields)
+        .header(OTHER)
+        .envelope(&envelope(2));
+    let (answer, passes, _) = run_passes(&hub, &other, (allow, allow), Some(Arc::clone(&store)))?;
+    answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let other_session = uuid(OTHER)?;
+    assert!(
+        passes
+            .iter()
+            .any(|pass| pass.session_id == Some(other_session))
+    );
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
+    assert!(forces(&post_invocation(&hub, &store, 3, 7)?));
+    assert_eq!(budget(&mut admin, SESSION)?, 2);
+    Ok(())
+}
+
+#[test]
 fn a_lost_receipt_lease_cannot_charge_or_carry_a_continuation() -> Result<()> {
     let hub = agy_hub()?;
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
@@ -249,7 +373,7 @@ fn a_lost_receipt_lease_cannot_charge_or_carry_a_continuation() -> Result<()> {
     let blocked = post_invocation(&hub, &store, 2, 7)?;
     assert!(!forces(&blocked));
     assert!(blocked.get("_gobby_delivery_receipt").is_none());
-    assert_eq!(budget(&mut admin, 7)?, Some(1));
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
     let row = admin.query_one(
         "SELECT current_envelope_id, delivery_generation, state
          FROM hook_receipt_effects WHERE original_envelope_id = $1",
@@ -258,5 +382,36 @@ fn a_lost_receipt_lease_cannot_charge_or_carry_a_continuation() -> Result<()> {
     assert_eq!(row.get::<_, String>(0), envelope(1));
     assert_eq!(row.get::<_, i32>(1), 1);
     assert_eq!(row.get::<_, String>(2), "prepared");
+    Ok(())
+}
+
+#[test]
+fn a_revoked_receipt_lease_can_neither_reset_nor_charge() -> Result<()> {
+    let hub = agy_hub()?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let deployment = "agy-revoked-receipt-fixture";
+    admin.execute(
+        "INSERT INTO deployment_runtime
+         (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'fixture')",
+        &[&deployment],
+    )?;
+    hub.pool.rebind_fence(WriteFence::new(deployment, 1));
+    let store = receipt_store(&hub)?;
+    assert!(forces(&post_invocation(&hub, &store, 1, 7)?));
+    hub.pool.revoke_fence();
+
+    let reset = invoke(
+        &hub,
+        &store,
+        2,
+        "PreInvocation",
+        invocation_fields(0),
+        allow,
+    )?;
+    let blocked = post_invocation(&hub, &store, 3, 7)?;
+    assert!(!forces(&blocked));
+    assert!(reset.get("_gobby_delivery_receipt").is_none());
+    assert!(blocked.get("_gobby_delivery_receipt").is_none());
+    assert_eq!(budget(&mut admin, SESSION)?, 1);
     Ok(())
 }
