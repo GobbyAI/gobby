@@ -789,7 +789,10 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
             let mut parent_client = controls.get().await?;
             let parent_lock = parent_client.transaction().await?;
             parent_lock
-                .query_one("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", &[&ROOT])
+                .query_one(
+                    "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE",
+                    &[&ROOT],
+                )
                 .await?;
             let mut starts = std::pin::pin!(async { tokio::join!(first, second) });
             let both_waiting = async {
@@ -810,7 +813,11 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
                 Ok::<_, anyhow::Error>(())
             };
             tokio::select! {
-                result = &mut starts => panic!("concurrent starts bypassed parent lock: {result:?}"),
+                (first, second) = &mut starts => panic!(
+                    "concurrent starts bypassed parent lock: {:?}, {:?}",
+                    first.as_ref().map(|run| run.id),
+                    second.as_ref().map(|run| run.id),
+                ),
                 waiting = timeout(Duration::from_secs(2), both_waiting) => {
                     waiting.context("both starts reached the locked parent")??;
                 }
@@ -891,7 +898,10 @@ fn reused_run_settling_before_subscription_commit_is_visible_to_the_caller() -> 
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
-            result = &mut start => panic!("reused start returned before subscribing: {result:?}"),
+            result = &mut start => panic!(
+                "reused start returned before subscribing: {:?}",
+                result.as_ref().map(|run| (run.id, run.status)),
+            ),
             ready = timeout(Duration::from_secs(2), subscription_blocked) => {
                 ready.context("start reached its subscription write")??;
             }
