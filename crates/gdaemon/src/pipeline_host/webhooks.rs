@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use gobby_core::webhook_transport::Resolver;
+use gobby_core::webhook_transport::{Resolver, WebhookError, WebhookResponse};
 use gobby_pipelines::executions::PipelineExecution;
 use serde_json::Value;
 
@@ -32,6 +32,12 @@ impl PreparedWebhook {
     }
 
     pub async fn deliver(&self, _resolver: &dyn Resolver) -> Result<(), &'static str> {
+        Err("pipeline webhook is unavailable")
+    }
+
+    pub(super) fn delivery_result(
+        _result: Result<WebhookResponse, WebhookError>,
+    ) -> Result<(), &'static str> {
         Err("pipeline webhook is unavailable")
     }
 }

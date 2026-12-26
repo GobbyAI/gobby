@@ -64,6 +64,14 @@ async def _event_frames() -> list[dict[str, Any]]:
         pipeline_name="synthetic-webhook",
         outputs={"result": "ok"},
     )
+    await broadcast(
+        "approval_required",
+        EXECUTION_ID,
+        step_id="gate",
+        step_name="gate",
+        message="Wait",
+        token="synthetic-token",
+    )
     return receiver.messages
 
 

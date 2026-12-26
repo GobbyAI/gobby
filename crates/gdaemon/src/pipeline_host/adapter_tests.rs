@@ -1,9 +1,10 @@
-use std::io;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::ws::Message;
-use gobby_core::webhook_transport::{Resolution, Resolver};
+use gobby_core::webhook_transport::{Resolution, Resolver, WebhookResponse};
 use gobby_pipelines::executions::{ExecutionStatus, PipelineExecution};
 use gobby_pipelines::executor::PipelineEvents;
 use serde_json::{Value, json};
@@ -180,41 +181,105 @@ impl Resolver for LoopbackDns {
     }
 }
 
-#[tokio::test]
-async fn rejects_private_webhook_before_connecting_and_uses_fixed_error_text() -> io::Result<()> {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let mut request = PreparedWebhook {
-        url: format!(
-            "http://receiver.example.test:{}/synthetic-private-path",
-            listener.local_addr()?.port()
-        ),
-        method: "POST".into(),
-        headers: Default::default(),
-        payload: json!({"value": "synthetic-private-body"}),
-    };
-    assert_eq!(
-        request.deliver(&LoopbackDns).await,
-        Err("pipeline webhook target refused")
-    );
-    request.url = format!("http://{}/synthetic-private-path", listener.local_addr()?);
-    assert_eq!(
-        request.deliver(&LoopbackDns).await,
-        Err("pipeline webhook target refused")
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
-            .await
-            .is_err()
-    );
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogWriter {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("capture log").write(input)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_tracing<T>(future: impl Future<Output = T>) -> io::Result<(T, String)> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || LogWriter(Arc::clone(&sink)))
+        .finish();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = tracing::subscriber::with_default(subscriber, || runtime.block_on(future));
+    let captured = log.lock().expect("captured tracing");
+    Ok((result, String::from_utf8_lossy(&captured).into_owned()))
+}
+
+#[test]
+fn rejects_private_webhook_before_connecting_and_keeps_diagnostics_value_free() -> io::Result<()> {
+    let (attempts, log) = capture_tracing(async {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut request = PreparedWebhook {
+            url: format!(
+                "http://receiver.example.test:{}/synthetic-private-path",
+                listener.local_addr()?.port()
+            ),
+            method: "POST".into(),
+            headers: [("x-notify".into(), "synthetic-private-header".into())].into(),
+            payload: json!({
+                "value": "synthetic-private-body",
+                "token": "synthetic-approval-token",
+                "approve_url": "https://approval.example.test/approve/synthetic-approval-token",
+                "reject_url": "https://approval.example.test/reject/synthetic-approval-token",
+            }),
+        };
+        let named = request.deliver(&LoopbackDns).await;
+        request.url = format!("http://{}/synthetic-private-path", listener.local_addr()?);
+        let literal = request.deliver(&LoopbackDns).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, io::Error>([named, literal])
+    })?;
+    assert_eq!(attempts?, [Err("pipeline webhook target refused"); 2]);
+    assert!(log.contains("pipeline webhook target refused"));
+    for protected in [
+        "receiver.example.test",
+        "synthetic-private-path",
+        "synthetic-private-header",
+        "synthetic-private-body",
+        "synthetic-approval-token",
+        "approval.example.test",
+    ] {
+        assert!(!log.contains(protected));
+    }
+    Ok(())
+}
+
+#[test]
+fn recorded_redirects_and_failure_return_only_the_fixed_error_class() -> io::Result<()> {
+    // gobby-core's pinned_failover_and_no_redirect_or_environment_proxy receives
+    // a real 302 from its local fake and proves there is no second HTTP request.
+    let recorded = corpus();
+    let refusals = recorded["redirects_and_failure"].as_array().unwrap();
+    let (results, log) = capture_tracing(async {
+        refusals
+            .iter()
+            .map(|case| {
+                PreparedWebhook::delivery_result(Ok(WebhookResponse {
+                    status: u16::try_from(case["status"].as_u64().unwrap()).unwrap(),
+                    body: b"synthetic-private-response".to_vec(),
+                }))
+            })
+            .collect::<Vec<_>>()
+    })?;
+    assert_eq!(results, vec![Err("pipeline webhook HTTP failure"); 6]);
+    assert!(log.contains("pipeline webhook HTTP failure"));
+    assert!(!log.contains("synthetic-private-response"));
     Ok(())
 }
 
 #[cfg(unix)]
 mod child {
-    use std::io::{self, Write};
+    use std::io;
     use std::net::Ipv4Addr;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use gobby_pipelines::executor::{
@@ -223,7 +288,7 @@ mod child {
     use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::super::exec::PipelineCommandRunner;
+    use super::{super::exec::PipelineCommandRunner, capture_tracing};
 
     fn request(argv: Vec<String>, timeout_seconds: f64) -> ExecRequest {
         ExecRequest {
@@ -240,6 +305,8 @@ mod child {
             [
                 ("PIPELINE_FIXTURE", "visible"),
                 ("SYNTHETIC_TOKEN", "hidden"),
+                ("SYNTHETIC_API_KEY", "hidden"),
+                ("GOBBY_AGENT_API_TOKEN", "hidden"),
                 ("DATABASE_URL", "hidden"),
                 ("GCODE_DATABASE_URL", "hidden"),
                 ("GOBBY_POSTGRES_DSN", "hidden"),
@@ -260,47 +327,23 @@ mod child {
         assert!(stderr.is_empty());
     }
 
-    struct LogWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for LogWriter {
-        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-            self.0.lock().expect("capture log").write(input)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn spawn_error_and_tracing_omit_the_command_and_environment() -> io::Result<()> {
         let runner =
             PipelineCommandRunner::new(vec![("FIXTURE".into(), "synthetic-env-value".into())]);
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&log);
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || LogWriter(Arc::clone(&sink)))
-            .finish();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let result = tracing::subscriber::with_default(subscriber, || {
-            runtime.block_on(runner.run(request(
-                vec![
-                    "/nonexistent/synthetic-command-text".into(),
-                    "synthetic-command-argument".into(),
-                ],
-                1.0,
-            )))
-        });
+        let (result, log) = capture_tracing(runner.run(request(
+            vec![
+                "/nonexistent/synthetic-command-text".into(),
+                "synthetic-command-argument".into(),
+            ],
+            1.0,
+        )))?;
         let ExecOutcome::SpawnFailed(error) = result else {
             panic!("nonexistent program did not return a spawn error: {result:?}");
         };
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        let captured = log.lock().expect("captured tracing");
-        let reported = format!("{error}: {}", String::from_utf8_lossy(&captured));
+        assert_eq!(error.raw_os_error(), None);
+        let reported = format!("{error}: {log}");
         for protected in [
             "synthetic-command-text",
             "synthetic-command-argument",

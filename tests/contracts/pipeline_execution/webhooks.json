@@ -156,6 +156,16 @@
       "outputs": {
         "result": "ok"
       }
+    },
+    {
+      "type": "pipeline_event",
+      "event": "approval_required",
+      "execution_id": "00000000-0000-4000-8000-000000000001",
+      "timestamp": "UTC",
+      "step_id": "gate",
+      "step_name": "gate",
+      "message": "Wait",
+      "token": "synthetic-token"
     }
   ]
 }
