@@ -17,6 +17,7 @@ use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 
 mod admin;
 mod authority;
+pub mod feedback;
 pub mod hook_runtime;
 pub mod maintenance;
 pub mod observations;
