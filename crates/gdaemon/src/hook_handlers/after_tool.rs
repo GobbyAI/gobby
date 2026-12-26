@@ -194,7 +194,12 @@ async fn settle(
 
     let bash = tool_name == "Bash";
     if bash && !event.data.contains_key("canonical_tool_kind") {
-        ports.normalize_tool_fields(event).await?;
+        // The completion reads none of the normalized fields, so the finished call is completed
+        // before the failure is returned.
+        if let Err(error) = ports.normalize_tool_fields(event).await {
+            ports.complete_task_bindings(event, session_id).await?;
+            return Err(error);
+        }
     }
     let canonical_edit = event
         .data
@@ -205,21 +210,27 @@ async fn settle(
     let edit = ports.is_edit_tool(&tool_name.to_lowercase()) || canonical_edit;
     let pending = flag(&event.data, "_verification_pending");
 
+    let mut outcome = Ok(());
     let (job_tree, shell_recorded) = if bash {
-        // Without its job tree the call's writes stay unsettled: its receipt is kept.
-        let tree = ports.receipt_job_tree(event, session_id).await;
-        let recorded = match &tree {
-            Ok(tree) => ports
-                .record_worktree_shell_writes(event, session_id, tree.as_deref())
-                .await
-                .is_ok(),
-            Err(_) => false,
+        let (tree, recorded) = match ports.receipt_job_tree(event, session_id).await {
+            Ok(tree) => {
+                let recorded = ports
+                    .record_worktree_shell_writes(event, session_id, tree.as_deref())
+                    .await
+                    .is_ok();
+                (tree, recorded)
+            }
+            // The call's writes stay unsettled: its receipt is kept.
+            Err(error) => {
+                outcome = Err(error);
+                (None, false)
+            }
         };
         // edit_attribution.py:268-269: the session id alone, never the error, command or paths.
         if !recorded {
             tracing::warn!(session_id, "Failed to attribute worktree shell writes");
         }
-        (tree.unwrap_or_default(), recorded)
+        (tree, recorded)
     } else {
         (None, false)
     };
@@ -244,12 +255,21 @@ async fn settle(
         ports.release_worktree_edit_calls(event, session_id).await?;
     }
 
-    // A failed deferral still fails the hook, but only after the finished call is completed.
-    let mut deferred = Ok(());
+    // Only a replay can still record the job tree or the deferral of a background call, so either
+    // failure fails the hook, after the completion. For a finished call the kept receipt and the
+    // warning show a missing job tree.
+    let receipt = if bash {
+        background_receipt(&Value::Object(event.data.clone()))
+    } else {
+        None
+    };
+    if receipt.is_none() && !pending {
+        outcome = Ok(());
+    }
     if bash && let Some(execution_id) = execution_id(event) {
-        match background_receipt(&Value::Object(event.data.clone())) {
+        match receipt {
             Some(receipt) => {
-                deferred = ports
+                let deferred = ports
                     .defer_git_operation_call(
                         session_id,
                         &execution_id,
@@ -257,6 +277,7 @@ async fn settle(
                         job_tree.as_deref(),
                     )
                     .await;
+                outcome = outcome.and(deferred);
             }
             None if !pending => logged(
                 "finish git operation",
@@ -268,7 +289,7 @@ async fn settle(
         }
     }
     ports.complete_task_bindings(event, session_id).await?;
-    deferred
+    outcome
 }
 
 /// `tool_execution_id` (`events.py:193`): the wrapped verification id, else the request id.

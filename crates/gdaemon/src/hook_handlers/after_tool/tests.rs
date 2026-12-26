@@ -409,8 +409,8 @@ async fn guarded_step_failures_continue_the_body() {
 }
 
 #[tokio::test]
-async fn unguarded_step_failures_end_the_body() {
-    for (step, last) in [("normalize", 4), ("bindings", 10)] {
+async fn unguarded_step_failures_fail_the_hook_after_the_completion() {
+    for (step, last) in [("normalize", 4), ("bindings", 9)] {
         let ports = Recorder::shell().failing(step);
         let response = after_tool(&mut bash_event(), &ports).await;
 
@@ -421,7 +421,9 @@ async fn unguarded_step_failures_end_the_body() {
             }),
             "{step}",
         );
-        assert_eq!(ports.calls(), BASH_ORDER[..=last], "{step}");
+        let mut expected = BASH_ORDER[..=last].to_vec();
+        expected.push("bindings fixture-platform-session");
+        assert_eq!(ports.calls(), expected, "{step}");
     }
 }
 
@@ -487,22 +489,29 @@ async fn failed_edit_call_release_ends_the_body() {
 }
 
 #[tokio::test]
-async fn failed_git_operation_deferral_fails_the_hook_after_the_completion() {
-    let ports = Recorder::shell().failing("defer_git");
-    let response = after_tool(&mut receipt_event(), &ports).await;
+async fn failed_background_steps_fail_the_hook_after_the_completion() {
+    for (step, tree) in [
+        ("job_tree", "None"),
+        ("defer_git", "Some(\"fixture-tree\")"),
+    ] {
+        let ports = Recorder::shell().failing(step);
+        let response = after_tool(&mut receipt_event(), &ports).await;
 
-    assert_eq!(
-        response,
-        Err(HandlerError::Handler {
-            message: "defer_git failed".into(),
-        }),
-    );
-    let calls = ports.calls();
-    assert_eq!(
-        calls[calls.len() - 2..],
-        [
-            "defer_git fixture-execution Some(\"fixture-job\") Some(\"fixture-tree\")",
-            "bindings fixture-platform-session",
-        ],
-    );
+        assert_eq!(
+            response,
+            Err(HandlerError::Handler {
+                message: format!("{step} failed"),
+            }),
+            "{step}",
+        );
+        let calls = ports.calls();
+        assert_eq!(
+            calls[calls.len() - 2..],
+            [
+                format!("defer_git fixture-execution Some(\"fixture-job\") {tree}"),
+                "bindings fixture-platform-session".to_owned(),
+            ],
+            "{step}",
+        );
+    }
 }
