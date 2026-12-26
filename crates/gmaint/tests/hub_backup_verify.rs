@@ -7,6 +7,10 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use flate2::{Compression, write::GzEncoder};
@@ -57,7 +61,7 @@ network)
             name=$(/bin/cat "$FIXTURE_ROOT/network-name")
             nonce=$(/bin/cat "$FIXTURE_ROOT/network-nonce")
             if [ "$FIXTURE_OWNERSHIP" = network-nonce ]; then nonce=foreign; fi
-            printf '[{"Id":"%s","Name":"%s","Driver":"bridge","Internal":true,"Labels":{"io.gobby.disposable":"true","io.gobby.run-id":"%s"}}]\n' "$3" "$name" "$nonce"
+            printf '[{"Id":"%s","Name":"%s","Driver":"bridge","Internal":false,"Labels":{"io.gobby.disposable":"true","io.gobby.run-id":"%s"}}]\n' "$3" "$name" "$nonce"
             ;;
         rm)
             printf '%s\n' "$3" >> "$FIXTURE_ROOT/network-removals"
@@ -84,6 +88,11 @@ run)
         shift
     done
     [ -s "$FIXTURE_ROOT/name" ] && [ -s "$FIXTURE_ROOT/nonce" ] || exit 90
+    if [ -n "$FIXTURE_PORT" ]; then
+        [ -n "$QDRANT__SERVICE__API_KEY" ] || exit 96
+        [ "$QDRANT__TELEMETRY_DISABLED" = true ] || exit 96
+        (umask 077; printf '%s' "$QDRANT__SERVICE__API_KEY" > "$FIXTURE_ROOT/qdrant-key")
+    fi
     if [ "$FIXTURE_OWNERSHIP" = invalid-id ]; then
         printf 'not-a-container-id\n'
         exit 0
@@ -92,10 +101,6 @@ run)
     case "$FIXTURE_OWNERSHIP" in run-failed-*) exit 1 ;; esac
     ;;
 cp) ;;
-port)
-    [ "$2" = "$FIXTURE_ID" ] && [ "$3" = 6333/tcp ] && [ -n "$FIXTURE_PORT" ] || exit 91
-    printf '127.0.0.1:%s\n' "$FIXTURE_PORT"
-    ;;
 container|inspect)
     for target do :; done
     [ "$target" = "$FIXTURE_ID" ] || exit 92
@@ -116,14 +121,31 @@ container|inspect)
         compose) compose=',"com.docker.compose.project":"existing-hub"' ;;
         malformed) printf 'not JSON\n'; exit 0 ;;
     esac
-    printf '[{"Id":"%s","Name":"/%s","Config":{"Labels":{"io.gobby.disposable":"%s","io.gobby.run-id":"%s"%s}}}]\n' \
-        "$id" "$name" "$disposable" "$nonce" "$compose"
+    settings=
+    if [ -n "$FIXTURE_PORT" ]; then
+        network=$(/bin/cat "$FIXTURE_ROOT/network-name")
+        ip=127.0.0.1
+        extra_port=
+        extra_network=
+        case "$FIXTURE_OWNERSHIP" in
+            public-port) ip=0.0.0.0 ;;
+            extra-port) extra_port=',"6334/tcp":[{"HostIp":"127.0.0.1","HostPort":"6344"}]' ;;
+            extra-network) extra_network=',"foreign":{"NetworkID":"unexpected"}' ;;
+        esac
+        settings=$(printf ',"NetworkSettings":{"Ports":{"6333/tcp":[{"HostIp":"%s","HostPort":"%s"}]%s},"Networks":{"%s":{"NetworkID":"%s"}%s}}' \
+            "$ip" "$FIXTURE_PORT" "$extra_port" "$network" "$FIXTURE_NETWORK" "$extra_network")
+    fi
+    printf '[{"Id":"%s","Name":"/%s","Config":{"Labels":{"io.gobby.disposable":"%s","io.gobby.run-id":"%s"%s}}%s}]\n' \
+        "$id" "$name" "$disposable" "$nonce" "$compose" "$settings"
     ;;
 rm)
     for target do :; done
     printf '%s\n' "$target" >> "$FIXTURE_ROOT/removals"
     [ "$target" = "$FIXTURE_ID" ] || exit 93
-    case "$FIXTURE_OWNERSHIP" in owned|network-nonce|run-failed-owned) ;; *) exit 93 ;; esac
+    case "$FIXTURE_OWNERSHIP" in
+        owned|network-nonce|run-failed-owned|public-port|extra-port|extra-network) ;;
+        *) exit 93 ;;
+    esac
     : > "$FIXTURE_ROOT/removed"
     ;;
 exec)
@@ -333,12 +355,24 @@ fn volume(fixture: &Fixture, matching: bool) -> HubBackupManifest {
     )
 }
 
-async fn qdrant_server() -> (u16, tokio::task::JoinHandle<io::Result<()>>) {
+async fn qdrant_fixture(
+    ownership: &str,
+) -> (
+    Fixture,
+    u16,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = server.local_addr().unwrap().port();
+    let fixture = Fixture::new(ownership, Some(port));
+    let key_file = fixture.state.path().join("qdrant-key");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let request_count = requests.clone();
     let task = tokio::spawn(async move {
         loop {
             let (stream, _) = server.accept().await?;
+            request_count.fetch_add(1, Ordering::Relaxed);
             let mut socket = BufReader::new(stream);
             let mut line = String::new();
             socket.read_line(&mut line).await?;
@@ -356,6 +390,7 @@ async fn qdrant_server() -> (u16, tokio::task::JoinHandle<io::Result<()>>) {
                 }
             };
             let mut content_length = 0;
+            let mut key = None;
             loop {
                 line.clear();
                 if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
@@ -365,10 +400,20 @@ async fn qdrant_server() -> (u16, tokio::task::JoinHandle<io::Result<()>>) {
                     if name.eq_ignore_ascii_case("content-length") {
                         content_length = value.trim().parse().expect("fixture request length");
                     }
+                    if name.eq_ignore_ascii_case("api-key") {
+                        key = Some(value.trim().to_owned());
+                    }
                 }
             }
             let mut request_body = vec![0; content_length];
             socket.read_exact(&mut request_body).await?;
+            let expected_key = fs::read_to_string(&key_file)?;
+            if key.as_deref() != Some(expected_key.as_str()) {
+                socket.get_mut().write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ).await?;
+                continue;
+            }
             let body = json!({"result": result, "status": "ok"});
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -377,7 +422,7 @@ async fn qdrant_server() -> (u16, tokio::task::JoinHandle<io::Result<()>>) {
             socket.get_mut().write_all(header.as_bytes()).await?;
         }
     });
-    (port, task)
+    (fixture, port, requests, task)
 }
 
 fn qdrant(fixture: &Fixture, points: u64, digest: &str) -> HubBackupManifest {
@@ -443,8 +488,7 @@ async fn mismatches_fail_their_store() {
         (2, "expected 2 points, got 1"),
         (1, "source content digest"),
     ] {
-        let (port, server) = qdrant_server().await;
-        let fixture = Fixture::new("owned", Some(port));
+        let (fixture, _, _, server) = qdrant_fixture("owned").await;
         let manifest = qdrant(&fixture, points, &"0".repeat(64));
         let result = fixture.verify("qdrant", &manifest).await;
         server.abort();
@@ -464,12 +508,24 @@ async fn mismatches_fail_their_store() {
 
 #[tokio::test]
 async fn matching_qdrant_snapshot_is_verified_in_its_own_container() {
-    let (port, server) = qdrant_server().await;
-    let fixture = Fixture::new("owned", Some(port));
+    let (fixture, port, requests, server) = qdrant_fixture("owned").await;
     let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
     let result = fixture
         .verify("qdrant", &qdrant(&fixture, 1, &digest))
         .await;
+    if result.is_ok() {
+        assert!(requests.load(Ordering::Relaxed) > 0);
+        let unauthorized = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(WAIT)
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
     server.abort();
     if let Ok(finished) = server.await {
         finished.expect("fixture server must handle every request");
@@ -479,17 +535,17 @@ async fn matching_qdrant_snapshot_is_verified_in_its_own_container() {
     assert_eq!(proof["points_verified"]["memory"], 1);
     assert_eq!(proof["content_digests_verified"]["memory"], digest);
     assert_eq!(fixture.calls("qdrant-mounted"), "synthetic snapshot");
-    assert!(
-        fixture
-            .calls("calls")
-            .contains(&format!("<port>\n<{CONTAINER_ID}>\n<6333/tcp>"))
-    );
+    let calls = fixture.calls("calls");
+    assert!(calls.contains(&format!("<container>\n<inspect>\n<{CONTAINER_ID}>")));
+    let key = fixture.calls("qdrant-key");
+    assert!(key.len() >= 32);
+    assert!(!calls.contains(&key));
+    assert!(!format!("{proof:?}").contains(&key));
     assert_eq!(
         fixture.calls("removals").lines().collect::<Vec<_>>(),
         [CONTAINER_ID]
     );
-    let calls = fixture.calls("calls");
-    assert!(calls.contains("<--internal>"));
+    assert!(!calls.contains("<--internal>"));
     assert!(fixture.state.path().join("network-removed").exists());
     assert_isolated(&calls, NETWORK_ID, Some("127.0.0.1::6333"));
 }
@@ -604,8 +660,7 @@ async fn a_failed_launch_settles_only_a_confirmed_container() {
 
 #[tokio::test]
 async fn a_foreign_network_is_not_removed() {
-    let (port, server) = qdrant_server().await;
-    let fixture = Fixture::new("network-nonce", Some(port));
+    let (fixture, _, _, server) = qdrant_fixture("network-nonce").await;
     let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
     let result = fixture
         .verify("qdrant", &qdrant(&fixture, 1, &digest))
@@ -622,6 +677,31 @@ async fn a_foreign_network_is_not_removed() {
         calls.contains(&format!("<network>\n<inspect>\n<{NETWORK_ID}>")),
         "{calls}"
     );
+}
+
+#[tokio::test]
+async fn qdrant_refuses_unexpected_bindings_before_http() {
+    for ownership in ["public-port", "extra-port", "extra-network"] {
+        let (fixture, _, requests, server) = qdrant_fixture(ownership).await;
+        let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
+        let result = fixture
+            .verify("qdrant", &qdrant(&fixture, 1, &digest))
+            .await;
+        server.abort();
+        if let Ok(finished) = server.await {
+            finished.expect("fixture server must handle every request");
+        }
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("scratch Qdrant binding"),
+            "{ownership}: {error}"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 0, "{ownership}");
+        assert_eq!(
+            fixture.calls("removals").lines().collect::<Vec<_>>(),
+            [CONTAINER_ID]
+        );
+    }
 }
 
 #[tokio::test]
