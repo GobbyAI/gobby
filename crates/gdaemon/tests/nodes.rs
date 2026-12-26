@@ -1479,6 +1479,7 @@ async fn node_key_recheck_warning_omits_the_hub_endpoint() -> Result<()> {
         !log.contains(&address.to_string()),
         "node key recheck warning included the hub endpoint"
     );
+    assert!(log.contains("error_class=pool"));
     Ok(())
 }
 
@@ -1530,6 +1531,7 @@ async fn node_tls_name_warning_omits_the_certificate_name() -> Result<()> {
         !log.contains(CERTIFICATE_NAME),
         "node connection warning included the peer certificate name"
     );
+    assert!(log.contains("error_class=tls_name"));
     Ok(())
 }
 
