@@ -168,7 +168,7 @@ async fn a_plan_file_that_links_out_of_the_project_is_refused_in_plan_mode() {
     let rig = one_turn(
         ChatMode::Plan,
         "os.makedirs(inside('.gobby/plans'))\n\
-         os.symlink(os.path.join(os.path.dirname(ROOT), 'out.md'), inside('.gobby/plans/link.md'))\n\
+         os.symlink('/outside/out.md', inside('.gobby/plans/link.md'))\n\
          call('Write', dict(WRITE, file_path=inside('.gobby/plans/plan.md')), 't1')\n\
          call('Write', dict(WRITE, file_path=inside('.gobby/plans/link.md')), 't2')",
     );

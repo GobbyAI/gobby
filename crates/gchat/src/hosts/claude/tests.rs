@@ -546,13 +546,12 @@ struct Output(Mutex<Vec<Value>>);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let frame = serde_json::from_str(&text).unwrap();
-                self.0.lock().unwrap().push(frame);
-            }
-            Ok(())
-        })
+        // Queued during the call: a caller may drop the receipt.
+        if let WsFrame::Text(text) = frame {
+            let frame = serde_json::from_str(&text).unwrap();
+            self.0.lock().unwrap().push(frame);
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
