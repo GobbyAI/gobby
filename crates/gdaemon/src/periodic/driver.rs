@@ -25,7 +25,7 @@ use crate::lifecycle::no_worker::{NoWorkerAuthority, mapped_receipts};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::periodic::AdmissionDeps;
 use crate::periodic::admission::{
-    Admission, AdmittedGroup, PlanSegment, admit_generation, missing_slot,
+    Admission, AdmittedGroup, PlanSegment, admit_generation, missing_slot, native_schedule,
 };
 use crate::periodic::native_tasks::NativeTasks;
 use crate::periodic::registry::{
@@ -536,10 +536,30 @@ impl Lease {
     /// owner settled and whose owner holds its ready receipt for the generation. Their results
     /// are fenced to it.
     fn start_generation_natives(&mut self, mapped: Option<&BTreeSet<usize>>) {
-        let Some(generation) = self.current.as_ref().map(|current| current.id) else {
+        let Some(current) = self.current.as_ref() else {
             return;
         };
-        for (index, spec) in self.registry.groups().into_iter().enumerate() {
+        let generation = current.id;
+        let mut scheduled = match &current.owner {
+            GenerationOwner::Native(proof) => {
+                let captured = self.registry.capture_attempt();
+                native_schedule(
+                    &self.registry,
+                    &current.succeeded,
+                    captured.as_ref().map(|attempt| &attempt.epoch),
+                    proof,
+                    self.deps,
+                    &current.withheld,
+                )
+            }
+            GenerationOwner::Worker(_) => BTreeMap::new(),
+        };
+        let specs = self.registry.groups();
+        let scheduled_names: BTreeSet<_> = scheduled
+            .keys()
+            .map(|&index| specs[index].group.clone())
+            .collect();
+        for (index, spec) in specs.into_iter().enumerate() {
             let Some(current) = self.current.as_ref() else {
                 return;
             };
@@ -556,40 +576,52 @@ impl Lease {
                 }
                 (None, None) => !selected && spec.origin == GroupOrigin::GenerationNative,
             };
-            if !admitted
-                || authority.is_some_and(|proof| !proof.is_current())
+            if authority.is_some_and(|proof| !proof.is_current())
                 || current.natives.contains_key(&index)
                 || current.withheld.contains(&index)
             {
                 continue;
             }
-            let Some(plan) = self.native_plan(index, &spec, &current.succeeded, Some(generation))
-            else {
-                continue;
+            let (first_run, plan) = if let Some(row) = scheduled.remove(&index) {
+                (row.first_run, row.plan)
+            } else {
+                if !admitted {
+                    continue;
+                }
+                let Some(plan) =
+                    self.native_plan(index, &spec, &current.succeeded, Some(generation))
+                else {
+                    continue;
+                };
+                if let Some(ready) = self.registry.ready(&spec.group)
+                    && !ready(generation)
+                {
+                    self.registry.update(index, Some(generation), |status| {
+                        status.withheld = Some("withheld:not_ready".to_owned());
+                    });
+                    continue;
+                }
+                if authority.is_some()
+                    && selected
+                    && !mapped_receipts(
+                        &self.registry,
+                        &spec,
+                        &current.succeeded,
+                        generation,
+                        |member| {
+                            (member.origin != GroupOrigin::WorkerRow
+                                || scheduled_names.contains(&member.group))
+                                && missing_slot(member, &current.succeeded, self.deps).is_none()
+                        },
+                    )
+                {
+                    self.registry.update(index, Some(generation), |status| {
+                        status.withheld = Some("withheld:owner_binding_unproven".to_owned());
+                    });
+                    continue;
+                }
+                (spec.cadence.first_run, plan)
             };
-            if let Some(ready) = self.registry.ready(&spec.group)
-                && !ready(generation)
-            {
-                self.registry.update(index, Some(generation), |status| {
-                    status.withheld = Some("withheld:not_ready".to_owned());
-                });
-                continue;
-            }
-            if authority.is_some()
-                && selected
-                && !mapped_receipts(
-                    &self.registry,
-                    &spec,
-                    &current.succeeded,
-                    generation,
-                    |member| missing_slot(member, &current.succeeded, self.deps).is_none(),
-                )
-            {
-                self.registry.update(index, Some(generation), |status| {
-                    status.withheld = Some("withheld:owner_binding_unproven".to_owned());
-                });
-                continue;
-            }
             let authority = authority.cloned();
             let due = (spec.origin == GroupOrigin::LeaseNative).then(|| {
                 Arc::clone(self.mapped_due.entry(index).or_insert_with(|| {
@@ -611,7 +643,6 @@ impl Lease {
                 due,
                 ..task
             };
-            let first_run = task.spec.cadence.first_run;
             let name = task.spec.group.clone();
             current.spawn_native(index, name, task.run(None, first_run, plan));
         }
