@@ -224,14 +224,21 @@ async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
         )
         .await?
         .get(0);
-    reconcile_runs(&rig, None, &[]).await?;
-    let login: bool = client
-        .query_one(
-            "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname::text = $1 AND rolcanlogin)",
-            &[&role],
-        )
-        .await?
-        .get(0);
+    let can_login = async || -> Result<bool> {
+        Ok(client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname::text = $1 AND rolcanlogin)",
+                &[&role],
+            )
+            .await?
+            .get(0))
+    };
+    let outcome = async {
+        let before = can_login().await?;
+        reconcile_runs(&rig, None, &[]).await?;
+        Ok::<_, anyhow::Error>((before, can_login().await?))
+    }
+    .await;
     // The isolated database is dropped by the fixture, but login roles are cluster-wide.
     client
         .query_one(
@@ -239,7 +246,9 @@ async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
             &[&run],
         )
         .await?;
-    assert!(!login, "the parked run's database role can still log in");
+    let (before, after) = outcome?;
+    assert!(before, "the fixture database role must start with login access");
+    assert!(!after, "the parked run's database role can still log in");
     Ok(())
 }
 
