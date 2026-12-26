@@ -81,6 +81,13 @@ pub trait AfterToolPorts: Sync {
         job_tree: Option<&str>,
     ) -> impl Future<Output = Result<(), HandlerError>> + Send;
 
+    /// Keeps the time of the call's completion with the files it still has to be credited with.
+    fn mark_credit_owed(
+        &self,
+        event: &HookEvent,
+        session_id: &str,
+    ) -> impl Future<Output = Result<(), HandlerError>> + Send;
+
     /// `_release_worktree_edit_calls`.
     fn release_worktree_edit_calls(
         &self,
@@ -211,29 +218,27 @@ async fn settle(
     let pending = flag(&event.data, "_verification_pending");
 
     let mut outcome = Ok(());
-    let (job_tree, shell_recorded) = if bash {
-        let (tree, recorded) = match ports.receipt_job_tree(event, session_id).await {
+    let mut tree_failed = false;
+    let mut job_tree = None;
+    if bash {
+        outcome = match ports.receipt_job_tree(event, session_id).await {
             Ok(tree) => {
-                let recorded = ports
-                    .record_worktree_shell_writes(event, session_id, tree.as_deref())
+                job_tree = tree;
+                ports
+                    .record_worktree_shell_writes(event, session_id, job_tree.as_deref())
                     .await
-                    .is_ok();
-                (tree, recorded)
             }
             // The call's writes stay unsettled: its receipt is kept.
             Err(error) => {
-                outcome = Err(error);
-                (None, false)
+                tree_failed = true;
+                Err(error)
             }
         };
         // edit_attribution.py:268-269: the session id alone, never the error, command or paths.
-        if !recorded {
+        if outcome.is_err() {
             tracing::warn!(session_id, "Failed to attribute worktree shell writes");
         }
-        (tree, recorded)
-    } else {
-        (None, false)
-    };
+    }
     if !failed && !pending && edit {
         logged(
             "record file mutation",
@@ -242,13 +247,12 @@ async fn settle(
                 .await,
         );
     }
-    if shell_recorded {
-        // edit_attribution.py:176-177: the session id alone, never the error, command or paths.
-        if ports
+    if bash && outcome.is_ok() {
+        outcome = ports
             .adopt_shell_writes(event, session_id, job_tree.as_deref())
-            .await
-            .is_err()
-        {
+            .await;
+        // edit_attribution.py:176-177: the session id alone, never the error, command or paths.
+        if outcome.is_err() {
             tracing::warn!(session_id, "Failed to adopt shell writes to claimed tasks");
         }
     }
@@ -268,15 +272,21 @@ async fn settle(
         );
     }
 
-    // Only a replay can still record the job tree or the deferral of a background call, so either
-    // failure fails the hook, after the completion. For a finished call the kept receipt and the
-    // warning show a missing job tree.
+    // Only a replay can still record the job tree or the deferral of a background call, or credit
+    // the files of a finished one, so each failure fails the hook, after the completion.
     let receipt = if bash {
         background_receipt(&Value::Object(event.data.clone()))
     } else {
         None
     };
     if receipt.is_none() && !pending {
+        if outcome.is_err() {
+            logged(
+                "keep the owed file credit",
+                ports.mark_credit_owed(event, session_id).await,
+            );
+        }
+    } else if !tree_failed {
         outcome = Ok(());
     }
     if bash && let Some(execution_id) = execution_id(event) {

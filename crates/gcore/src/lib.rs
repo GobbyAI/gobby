@@ -72,6 +72,7 @@ pub mod pydantic_int;
 pub mod pyyaml;
 pub mod redaction;
 pub mod session_credential;
+pub mod shell_credit;
 pub mod startup_step;
 pub mod tailscale;
 #[cfg(feature = "tar-reader")]

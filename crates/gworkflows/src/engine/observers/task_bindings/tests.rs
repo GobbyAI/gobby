@@ -26,6 +26,44 @@ fn state(value: Value) -> Map<String, Value> {
     value.as_object().expect("session variable object").clone()
 }
 
+/// The queued hook of a completed call still has to credit its files or say that it cannot (#27453).
+/// Without a hook the entry ends at the first boundary after its time, and always with its session.
+#[test]
+fn a_turn_boundary_keeps_only_the_shell_entries_that_wait_for_their_credit() {
+    let now = OffsetDateTime::now_utc().unix_timestamp() as f64;
+    let entries = |root: &str| {
+        json!({
+            "exec-1": {root: "/fixture", "completed_at": now},
+            "exec-2": {root: "/fixture"},
+            "exec-3": {root: "/fixture", "completed_at": now - 601.0},
+        })
+    };
+    for (boundary, expected) in [
+        (Boundary::Prompt, vec!["exec-1"]),
+        (Boundary::Interrupt, vec!["exec-1"]),
+        (Boundary::TurnEnd, vec!["exec-1"]),
+        (Boundary::SessionEnd, vec![]),
+    ] {
+        let mut variables = state(json!({
+            "task_tool_bindings": {"codex:exec-1": {"pending": false}},
+            "worktree_shell_calls": entries("root"),
+            "claimed_shell_snapshots": entries("checkout_root"),
+        }));
+        assert!(matches!(
+            clear_pending(&mut variables, Uuid::nil(), boundary),
+            Ok(true)
+        ));
+        for name in SNAPSHOTS {
+            let kept: Vec<_> = variables[name]
+                .as_object()
+                .expect("entries")
+                .keys()
+                .collect();
+            assert_eq!(kept, expected, "{boundary:?} {name}");
+        }
+    }
+}
+
 #[test]
 fn task_binding_start_freezes_selection_checkouts_and_outer_call_id() {
     let before = hook(

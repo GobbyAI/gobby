@@ -6,11 +6,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use anyhow::Context as _;
 use gobby_core::{
     deployment::resolve_links,
     hook_ledger::EpochScope,
     postgres_pool::{LockTarget, Pool, Transaction, TransactionError},
     process_identity::{process_birth_identity, process_matches_record},
+    shell_credit::ShellCredit,
 };
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::{
@@ -35,6 +37,7 @@ use crate::{
 };
 
 mod checkout_calls;
+mod credit;
 mod formatter_proof;
 mod job_tree;
 mod registration;
@@ -272,6 +275,12 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             .get("_verification_pending")
             .and_then(Value::as_bool)
             == Some(true);
+        if receipt.is_none()
+            && !pending
+            && credit::stored(&state.variables, call_id) == ShellCredit::Ended
+        {
+            return self.end_credit(*session, &state.variables, call_id).await;
+        }
         match (
             store::record(root.is_some(), pending, receipt.as_ref()),
             root,
@@ -291,7 +300,9 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 let after = if failed_formatter {
                     None
                 } else {
-                    dirty_digests_until(root.clone(), cutoff).await?
+                    let after = dirty_digests_until(root.clone(), cutoff).await?;
+                    // Settled without a scan, the call would lose its credit with no word.
+                    Some(after.context("the checkout could not be scanned")?)
                 };
                 #[cfg(test)]
                 pause::at(pause::Point::Scanned).await;
@@ -310,6 +321,10 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                     store::Completion::Reported,
                 )
                 .await
+            }
+            (store::Record::Settle, Some(root)) => {
+                credit::log_uncredited(*session, call_id, &root);
+                Ok(())
             }
             _ => Ok(()),
         }

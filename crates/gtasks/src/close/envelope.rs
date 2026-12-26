@@ -4,11 +4,13 @@ mod effects;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::FramePublisher;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::shell_credit::{COMPLETED_AT, ShellCredit};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -537,6 +539,7 @@ async fn hydrate(
         "task_files_clean": attribution.complete && attribution.dirty.is_empty() && attribution.unavailable.is_empty(),
         "dirty_checkouts": attribution.dirty,
         "unavailable_checkouts": attribution.unavailable,
+        "uncredited_calls": attribution.uncredited,
         "integration_ancestry": landed,
         "candidate_paths_available": scope.is_some(),
         "candidate_paths": scope.unwrap_or_default(),
@@ -682,6 +685,8 @@ struct Attribution {
     complete: bool,
     dirty: BTreeMap<String, BTreeSet<String>>,
     unavailable: Vec<String>,
+    /// The completed shell calls whose files still wait for their credit, by checkout root.
+    uncredited: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -707,8 +712,37 @@ fn strings(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// The stored entries of completed shell calls: checkout root, call id and entry. A call in flight
+/// has no completion time.
+fn completed_calls(variables: &Value) -> impl Iterator<Item = (&str, &String, &Value)> {
+    [
+        ("worktree_shell_calls", "root"),
+        ("claimed_shell_snapshots", "checkout_root"),
+    ]
+    .into_iter()
+    .flat_map(move |(entries, root)| {
+        variables[entries]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, entry)| entry.get(COMPLETED_AT).is_some())
+            .map(move |(id, entry)| (entry[root].as_str().unwrap_or_default(), id, entry))
+    })
+}
+
+fn uncredited_calls(variables: &Value, now: f64) -> BTreeMap<String, BTreeSet<String>> {
+    let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
+    for (root, id, entry) in completed_calls(variables) {
+        if matches!(ShellCredit::of(entry, now), ShellCredit::Owed { .. }) {
+            calls.entry(root.to_owned()).or_default().insert(id.clone());
+        }
+    }
+    calls
+}
+
 fn attribution_state(variables: &Value, task: &str) -> Value {
     json!([
+        completed_calls(variables).collect::<Vec<_>>(),
         variables["task_edited_files"][task],
         variables["task_edited_file_checkouts"][task],
         variables["task_edited_file_checkouts_history"][task],
@@ -736,8 +770,13 @@ async fn inspect_attribution(
         .filter_map(Value::as_object)
         .flat_map(|checkouts| checkouts.values().flat_map(strings))
         .collect();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |now| now.as_secs_f64());
+    let uncredited = uncredited_calls(variables, now);
     let mut result = Attribution {
-        complete: raw.is_subset(&recorded),
+        complete: raw.is_subset(&recorded) && uncredited.is_empty(),
+        uncredited,
         ..Attribution::default()
     };
     let mut checkouts: BTreeMap<_, _> = live

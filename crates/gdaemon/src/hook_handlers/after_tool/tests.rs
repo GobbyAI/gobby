@@ -126,6 +126,14 @@ impl AfterToolPorts for Recorder {
         self.step("adopt", format!("adopt {job_tree:?}"))
     }
 
+    async fn mark_credit_owed(
+        &self,
+        _event: &HookEvent,
+        _session_id: &str,
+    ) -> Result<(), HandlerError> {
+        Ok(())
+    }
+
     async fn release_worktree_edit_calls(
         &self,
         _event: &HookEvent,

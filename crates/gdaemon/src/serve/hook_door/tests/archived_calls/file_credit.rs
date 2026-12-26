@@ -8,6 +8,7 @@ use super::*;
 /// A file that changes only after the call was completed.
 const LATE: &str = "late.txt";
 const NEXT_CALL: &str = "exec-2";
+const NEXT_TASK: &str = "27453000-0000-4000-8000-0000000000c2";
 const UNCREDITED: &str = "Shell writes stay uncredited";
 /// What the two steps of a credit write: the session's files, then the claimed task's hashes.
 const RECORDED: &str = "session_edited_files";
@@ -172,6 +173,99 @@ fn a_retried_credit_leaves_a_file_another_session_took() -> Result<()> {
         assert!(!credited(&after), "{after}");
         assert!(after["worktree_shell_calls"][CALL].is_null(), "{after}");
         assert_eq!(seat.variables(PEER).await?, taken);
+        Ok(())
+    })
+}
+
+/// The session claims another task between the call and the retry. The retry credits the task that
+/// was selected when the call started, or no task once that claim is gone, and never the new one.
+#[test]
+fn a_retried_credit_never_goes_to_a_task_claimed_meanwhile() -> Result<()> {
+    for still_claimed in [true, false] {
+        with_inbox(async |seat| {
+            seat.pool
+                .get()
+                .await?
+                .batch_execute(&format!(
+                    "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+                     VALUES ('{TASK}', '{PROJECT}', 1, 'Fixture', '{SESSION}'),
+                            ('{NEXT_TASK}', '{PROJECT}', 2, 'Next', NULL)"
+                ))
+                .await?;
+            refused_credit(seat).await?;
+
+            let mut claims = json!({NEXT_TASK: "#2"});
+            if still_claimed {
+                claims[TASK] = json!("#1");
+            }
+            let claimed = json!({
+                "claimed_tasks": claims,
+                "active_task_id": NEXT_TASK,
+                "task_selection_history": [
+                    {"task_id": NEXT_TASK, "epoch": chrono::Utc::now().to_rfc3339()},
+                ],
+            });
+            let client = seat.pool.get().await?;
+            client
+                .execute(
+                    "UPDATE tasks SET claimed_by_session_id =
+                         CASE WHEN id::text = $2 OR $3 THEN $1::uuid END
+                     WHERE id::text = ANY(ARRAY[$2, $4])",
+                    &[&SESSION, &NEXT_TASK, &still_claimed, &TASK],
+                )
+                .await?;
+            credit_works(seat).await?;
+            client
+                .execute(
+                    "UPDATE session_variables SET variables = variables || $2
+                     WHERE session_id = $1",
+                    &[&SESSION, &claimed],
+                )
+                .await?;
+            drop(client);
+
+            assert!(
+                seat.pass_runs(FILE).await?,
+                "the next pass credits the file"
+            );
+            let after = seat.variables(SESSION).await?;
+            assert!(credited(&after), "{after}");
+            let files = &after["task_edited_files"];
+            assert!(files[NEXT_TASK].is_null(), "{after}");
+            assert_eq!(
+                files[TASK] == json!([CHANGED]),
+                still_claimed,
+                "claimed {still_claimed}: {after}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A newer turn archives the hook that waits for its credit. Nothing tries again after that, so the
+/// entry ends with it, and one line says that the files stay uncredited.
+#[test]
+fn an_owed_credit_ends_with_its_archived_hook_and_says_so() -> Result<()> {
+    with_inbox(async |seat| {
+        refused_credit(seat).await?;
+        credit_works(seat).await?;
+        let (logs, _guard) = seat.logs()?;
+        seat.new_turn(SESSION).await?;
+        seat.drain().await?;
+
+        assert_eq!(seat.archived()?, 1);
+        assert!(!seat.ran(FILE).await?);
+        let after = seat.variables(SESSION).await?;
+        assert!(!credited(&after), "{after}");
+        assert!(after["worktree_shell_calls"][CALL].is_null(), "{after}");
+        assert!(after["claimed_shell_snapshots"][CALL].is_null(), "{after}");
+        let lines = logged(&logs, UNCREDITED)?;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for named in [CALL, &seat.root, &SESSION.to_string()] {
+            assert!(lines[0].contains(named), "{named} not in {}", lines[0]);
+        }
+        assert!(!lines[0].contains("synthetic"), "{}", lines[0]);
         Ok(())
     })
 }
@@ -388,6 +482,44 @@ fn a_refused_adoption_is_tried_again_until_its_time_ends() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// A claimed file that cannot be read costs the call's other files nothing: a changed and a deleted
+/// one are still adopted, and one line says that something is not.
+#[test]
+fn an_unreadable_claimed_file_costs_no_other_file_its_adoption() -> Result<()> {
+    const GONE: &str = "gone.txt";
+    const FOLDER: &str = "folder";
+    with_inbox(async |seat| {
+        seat.pool
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+                 VALUES ('{TASK}', '{PROJECT}', 1, 'Fixture', '{SESSION}')"
+            ))
+            .await?;
+        let mut stored = call_without_receipt(&seat.root);
+        let owned = json!({"task_id": TASK, "digest": "before"});
+        stored["claimed_shell_snapshots"][CALL]["owned"] =
+            json!({CHANGED: owned, GONE: owned, FOLDER: owned});
+        seat.store(SESSION, &stored).await?;
+        write(seat, CHANGED, "changed")?;
+        fs::create_dir(Path::new(&seat.root).join(FOLDER))?;
+        seat.queue(FILE, &own_result(seat))?;
+        let (logs, _guard) = seat.logs()?;
+
+        assert!(seat.pass_runs(FILE).await?);
+        let after = seat.variables(SESSION).await?;
+        let adopted = after[ADOPTED][TASK][&seat.root]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(adopted.keys().collect::<Vec<_>>(), [CHANGED, GONE]);
+        assert!(adopted[CHANGED].is_string() && adopted[GONE].is_null());
+        assert_eq!(logged(&logs, UNCREDITED)?.len(), 1);
+        Ok(())
+    })
 }
 
 /// A credit that hangs ends with an error at its own limit. A replay that is cut instead would
