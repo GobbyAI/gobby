@@ -11,7 +11,10 @@ use std::{
     process::Command,
 };
 
-use gobby_core::pid_file::{Role, claim_pid_file};
+use gobby_core::{
+    files_home::{CaptureStep, FilesHome, FilesHomeError},
+    pid_file::{Role, claim_pid_file},
+};
 use gobby_maintenance::files_archive::{
     FilesArchiveError, KEY_FILE_NAMES, SpecialKind,
     bootstrap::{archived_bootstrap, require_archived_machine_id},
@@ -80,14 +83,16 @@ impl Homes {
     }
 
     fn restore(&self, archive: impl Read + Seek) -> TestResult<Result<(), FilesArchiveError>> {
+        self.restore_with(archive, RestoreOptions::default())
+    }
+
+    fn restore_with(
+        &self,
+        archive: impl Read + Seek,
+        options: RestoreOptions<'_>,
+    ) -> TestResult<Result<(), FilesArchiveError>> {
         let claim = maintenance_claim(&self.gobby)?;
-        Ok(restore_files_home(
-            archive,
-            &self.files,
-            &self.gobby,
-            RestoreOptions::default(),
-            &claim,
-        ))
+        Ok(restore_files_home(archive, &self.files, options, &claim))
     }
 
     /// Runs Python with this Gobby home as its own.
@@ -239,8 +244,10 @@ fn archives_cross_both_ways() -> TestResult {
 
 #[test]
 fn unsafe_members_write_nothing() -> TestResult {
+    let elsewhere = tempfile::NamedTempFile::new()?;
+    let target = elsewhere.path().to_str().ok_or("not UTF-8")?;
     let unsafe_members = [
-        member(EntryType::Symlink, "wiki/link", 0o777, "/etc/hosts", b""),
+        member(EntryType::Symlink, "wiki/link", 0o777, target, b""),
         member(EntryType::Symlink, "wiki/link", 0o777, "../../out", b""),
         member(EntryType::Link, "wiki/hard", 0o644, "good.md", b""),
         member(EntryType::Fifo, "wiki/fifo", 0o644, "", b""),
@@ -264,7 +271,7 @@ fn unsafe_members_write_nothing() -> TestResult {
 
     let homes = Homes::new()?;
     homes.put("good.md", b"good")?;
-    symlink("/etc/hosts", homes.files.join("link"))?;
+    symlink(elsewhere.path(), homes.files.join("link"))?;
     let refused = homes.archive()?;
     assert!(
         matches!(
@@ -310,6 +317,7 @@ fn a_live_daemon_refuses_the_claim() -> TestResult {
     );
     drop(daemon);
     let claim = maintenance_claim(&homes.gobby)?;
+    assert_eq!(claim.gobby_home(), homes.gobby);
     assert!(claim_pid_file(&homes.gobby.join("gobby.pid"), Role::Daemon)?.is_none());
     drop(claim);
     assert!(claim_pid_file(&homes.gobby.join("gobby.pid"), Role::Daemon)?.is_some());
@@ -539,8 +547,8 @@ fn a_files_home_around_the_gobby_home_is_refused() -> TestResult {
     // The link gives the same directory a different path text.
     let alias = homes.root.path().canonicalize()?.join("alias");
     symlink(&inner, &alias)?;
-    let claim = maintenance_claim(&homes.gobby)?;
     for (files, gobby) in [(&inner, &inner), (&outer, &inner), (&inner, &alias)] {
+        let claim = maintenance_claim(gobby)?;
         let refused = archive_files_home(files, gobby, &homes.output()?);
         assert!(
             matches!(refused, Err(FilesArchiveError::GobbyHomeInside)),
@@ -551,7 +559,6 @@ fn a_files_home_around_the_gobby_home_is_refused() -> TestResult {
         let refused = restore_files_home(
             Cursor::new(archive),
             files,
-            gobby,
             RestoreOptions::default(),
             &claim,
         );
@@ -571,15 +578,18 @@ fn the_documented_files_home_is_accepted() -> TestResult {
     fs::write(homes.gobby.join(KEY_FILE_NAMES[0]), b"fixture")?;
     homes.files = homes.gobby.join("files");
     private_dir(&homes.files)?;
-    homes.put("USER.md", b"profile")?;
+    // The user's own credentials are ordinary files here.
+    let names = [".env", "USER.md", "tls.key"];
+    for name in names {
+        homes.put(name, name.as_bytes())?;
+    }
     let archive = homes.archive()??;
-    fs::remove_file(homes.files.join("USER.md"))?;
+    for name in names {
+        fs::remove_file(homes.files.join(name))?;
+    }
     homes.restore(Cursor::new(archive))??;
-    let restored = tree(&homes.files)?;
-    assert_eq!(
-        restored,
-        Tree::from([("USER.md".into(), (0o600, Some(b"profile".to_vec())))])
-    );
+    let expected = names.map(|name| (name.to_owned(), (0o600, Some(name.as_bytes().to_vec()))));
+    assert_eq!(tree(&homes.files)?, Tree::from(expected));
     Ok(())
 }
 
@@ -607,7 +617,36 @@ fn the_users_own_credentials_are_archived() -> TestResult {
 #[test]
 fn refusals_carry_no_path() -> TestResult {
     let homes = Homes::new()?;
-    symlink("/etc/hosts", homes.files.join("marker\u{1b}[2J"))?;
+    // The shared module names an entry that an interrupted removal left behind.
+    let capture = homes.files.with_file_name(".files-home.gobby-capture");
+    private_dir(&capture)?;
+    fs::write(capture.join("marker"), b"")?;
+    let parked = FilesHome::hold(&homes.files)?.parked().to_vec();
+    assert_eq!(parked.len(), 1);
+    let after_capture = || FilesHomeError::AfterCapture {
+        step: CaptureStep::Restore,
+        parked: parked.first().cloned(),
+        restored: false,
+    };
+    for error in [
+        FilesArchiveError::from(after_capture()),
+        FilesArchiveError::from(FilesHomeError::StageCleanup {
+            cause: Box::new(after_capture()),
+            cleanup: Box::new(io::Error::other("marker").into()),
+        }),
+        FilesArchiveError::from(io::Error::other("marker")),
+    ] {
+        let mut text = format!("{error} {error:?}");
+        let mut source = Error::source(&error);
+        while let Some(cause) = source {
+            text.push_str(&format!(" {cause} {cause:?}"));
+            source = cause.source();
+        }
+        assert!(!text.contains("marker"), "a path is shown");
+    }
+
+    let elsewhere = tempfile::NamedTempFile::new()?;
+    symlink(elsewhere.path(), homes.files.join("marker\u{1b}[2J"))?;
     let Err(error) = homes.archive()? else {
         return Err("the link was archived".into());
     };
@@ -616,6 +655,164 @@ fn refusals_carry_no_path() -> TestResult {
     let shown = error.operator_path().ok_or("no path")?.for_terminal();
     assert!(shown.starts_with("marker"), "{shown:?}");
     assert!(!shown.chars().any(char::is_control), "{shown:?}");
+    Ok(())
+}
+
+/// A member whose short header name is harmless and whose real name comes before it.
+fn long_named(pax: bool, name: &str) -> Vec<u8> {
+    let extension = if pax {
+        let rest = format!(" path={name}\n");
+        // The record length counts its own digits.
+        let length = (1..=4)
+            .map(|digits| rest.len() + digits)
+            .find(|length| length.to_string().len() + rest.len() == *length)
+            .unwrap_or_default();
+        let record = format!("{length}{rest}");
+        member(EntryType::XHeader, "pax", 0o644, "", record.as_bytes())
+    } else {
+        let bytes = [name.as_bytes(), b"\0"].concat();
+        member(EntryType::GNULongName, "././@LongLink", 0o644, "", &bytes)
+    };
+    [extension, file("harmless.md", b"x")].concat()
+}
+
+#[test]
+fn long_member_names_are_checked() -> TestResult {
+    let long = "long".repeat(40);
+    for pax in [true, false] {
+        // Control: the long name is the one that counts.
+        let homes = Homes::new()?;
+        let name = format!("wiki/{long}.md");
+        homes.restore(Cursor::new(archive_of(&[long_named(pax, &name)])))??;
+        assert!(homes.files.join(&name).is_file());
+        assert!(!homes.files.join("harmless.md").exists());
+
+        for name in [
+            format!("wiki/{long}/../../../escaped.md"),
+            format!("wiki/{long}/.secret_kek"),
+            format!("wiki/{long}/.Secret_Salt/inner.md"),
+        ] {
+            let homes = Homes::new()?;
+            let archive = archive_of(&[file("good.md", b"good"), long_named(pax, &name)]);
+            let refused = homes.restore(Cursor::new(archive))?;
+            let expected = if name.contains("..") {
+                matches!(refused, Err(FilesArchiveError::UnsafeMember))
+            } else {
+                matches!(refused, Err(FilesArchiveError::KeyFile))
+            };
+            assert!(expected, "pax {pax}: {refused:?}");
+            assert!(tree(&homes.files)?.is_empty());
+            assert!(!homes.files.with_file_name("escaped.md").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn links_in_the_destination_are_not_followed() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("a.md"), b"outside")?;
+    let before = tree(outside.path())?;
+    for (link, target) in [
+        ("wiki", outside.path().to_owned()),
+        ("wiki/a.md", outside.path().join("a.md")),
+        ("wiki/a.md", outside.path().join("missing.md")),
+    ] {
+        let homes = Homes::new()?;
+        if link != "wiki" {
+            private_dir(&homes.files.join("wiki"))?;
+        }
+        symlink(target, homes.files.join(link))?;
+        let refused = homes.restore(Cursor::new(archive_of(&[file("wiki/a.md", b"new")])))?;
+        assert!(
+            matches!(refused, Err(FilesArchiveError::FilesHome(_))),
+            "{link}: {refused:?}"
+        );
+        assert_eq!(tree(outside.path())?, before);
+        assert!(fs::symlink_metadata(homes.files.join(link))?.is_symlink());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_recorded_hash_must_match() -> TestResult {
+    let homes = Homes::new()?;
+    let wrong = "0".repeat(64);
+    let options = RestoreOptions {
+        expected_sha256: Some(&wrong),
+        ..RestoreOptions::default()
+    };
+    let archive = archive_of(&[file("USER.md", b"profile")]);
+    let refused = homes.restore_with(Cursor::new(archive), options)?;
+    assert!(
+        matches!(refused, Err(FilesArchiveError::Hash)),
+        "{refused:?}"
+    );
+    assert!(tree(&homes.files)?.is_empty());
+
+    let source = Homes::new()?;
+    source.put("USER.md", b"profile")?;
+    let output = source.output()?;
+    let summary = archive_files_home(&source.files, &source.gobby, &output)?;
+    let options = RestoreOptions {
+        expected_sha256: Some(&summary.sha256),
+        ..RestoreOptions::default()
+    };
+    homes.restore_with(fs::File::open(output)?, options)??;
+    assert_eq!(fs::read(homes.files.join("USER.md"))?, b"profile");
+    Ok(())
+}
+
+/// The limits are Python's: 100,000 members and 100 GiB of file bytes.
+#[test]
+fn the_limits_refuse_before_the_first_write() -> TestResult {
+    let homes = Homes::new()?;
+    let members: Vec<_> = (0..=100_000)
+        .map(|number| member(EntryType::Directory, &format!("d{number}/"), 0o755, "", b""))
+        .collect();
+    let refused = homes.restore(Cursor::new(archive_of(&members)))?;
+    assert!(
+        matches!(refused, Err(FilesArchiveError::Limit)),
+        "{refused:?}"
+    );
+    assert!(tree(&homes.files)?.is_empty());
+
+    // The header alone claims the size; its bytes never come.
+    let mut header = tar::Header::new_gnu();
+    header.set_path("large.bin")?;
+    header.set_entry_type(EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(100 * 1024 * 1024 * 1024 + 1);
+    header.set_cksum();
+    let archive = archive_of(&[file("good.md", b"good"), header.as_bytes().to_vec()]);
+    let refused = homes.restore(Cursor::new(archive))?;
+    assert!(
+        matches!(refused, Err(FilesArchiveError::Limit)),
+        "{refused:?}"
+    );
+    assert!(tree(&homes.files)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_output_inside_the_files_home_is_refused() -> TestResult {
+    let homes = Homes::new()?;
+    homes.put("wiki/a.md", b"a")?;
+    let before = tree(&homes.files)?;
+    let alias = homes.files.with_file_name("alias");
+    symlink(&homes.files, &alias)?;
+    for output in [
+        homes.files.join("files_home.tar"),
+        homes.files.join("wiki/files_home.tar"),
+        alias.join("wiki/files_home.tar"),
+    ] {
+        let refused = archive_files_home(&homes.files, &homes.gobby, &output);
+        assert!(
+            matches!(refused, Err(FilesArchiveError::OutputInsideSource)),
+            "{refused:?}"
+        );
+        assert_eq!(tree(&homes.files)?, before);
+    }
     Ok(())
 }
 

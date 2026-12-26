@@ -3,9 +3,12 @@
 //! The archive is a plain tar that Python also reads and writes. Unlike Python, both directions
 //! refuse a files home that holds a Gobby key file, and no error text carries a path.
 
-use std::{fmt, io, path::Path};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+};
 
-use gobby_core::{files_home::FilesHomeError, pid_file::MaintenanceAdmission};
+use gobby_core::{files_home::FilesHomeError, pid_file::PidFileClaim};
 
 pub mod bootstrap;
 pub mod restore;
@@ -101,8 +104,22 @@ impl FilesArchiveError {
     }
 }
 
+/// The maintenance claim of one Gobby home, released on drop. A restore takes its Gobby home from
+/// here, so it cannot run under the claim of another one.
+pub struct HomeClaim {
+    gobby_home: PathBuf,
+    _claim: PidFileClaim,
+}
+
+impl HomeClaim {
+    pub fn gobby_home(&self) -> &Path {
+        &self.gobby_home
+    }
+}
+
 /// Holds off the daemon and other maintenance of `gobby_home`. Keep it until the last write.
-pub fn maintenance_claim(gobby_home: &Path) -> Result<MaintenanceAdmission, FilesArchiveError> {
+/// A claim that this process already holds refuses as well, its own daemon claim included.
+pub fn maintenance_claim(gobby_home: &Path) -> Result<HomeClaim, FilesArchiveError> {
     let _ = gobby_home;
     Err(unbuilt())
 }
