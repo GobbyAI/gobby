@@ -271,12 +271,17 @@ pub async fn prune_older_than(pool: &Pool, cutoff: DateTime<Utc>) -> Result<u64,
 
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
-mod test_support;
+pub mod test_support;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeDelta;
+    use gobby_core::postgres::connect_readwrite_without_grant;
+    use gobby_core::postgres_pool::PoolSettings;
+    use gobby_core::schema::SchemaRunner;
+    use std::time::Duration;
+    use test_support::{SESSION, with_fixture};
 
     async fn progress_rows_read(pool: &Pool) -> anyhow::Result<i64> {
         let client = pool.get().await?;
@@ -295,9 +300,15 @@ mod tests {
 
     #[test]
     fn records_tool_calls_without_reading_old_history() -> anyhow::Result<()> {
-        use test_support::{SESSION, with_session};
-
-        with_session("active", async |pool| {
+        with_fixture("active", async |_, url| {
+            let pool = Pool::build(
+                url,
+                PoolSettings {
+                    max_size: 1,
+                    application_name: "progress-read-budget".into(),
+                    acquire_timeout: Duration::from_secs(10),
+                },
+            )?;
             let now = Utc::now();
             let tool_call = |at| classify_tool_call("Read", &json!({}), &json!("ok"), at);
             let old = tool_call(now - TimeDelta::days(6));
@@ -324,6 +335,80 @@ mod tests {
                 (0..=32).contains(&rows_read),
                 "recording a new call read {rows_read} loop_progress rows"
             );
+            Ok(())
+        })
+    }
+
+    async fn insert_progress_details(pool: &Pool) -> anyhow::Result<()> {
+        let long_id = json!({"call_id": "x".repeat(8192)}).to_string();
+        let details = [
+            None,
+            Some("broken JSON"),
+            Some(r#"["call_id"]"#),
+            Some(r#"{"call_id":12}"#),
+            Some(r#"{"call_id":"first","call_id":"duplicate"}"#),
+            Some(r#"{"call_id":"bad-surrogate","extra":"\ud800"}"#),
+            Some(r#"{"call_id":"null\u0000byte"}"#),
+            Some(long_id.as_str()),
+        ];
+        let client = pool.get().await?;
+        for detail in details {
+            client
+                .execute(
+                    "INSERT INTO loop_progress (session_id, progress_type, details, recorded_at)
+                     VALUES ($1, 'file_read', $2, now() - interval '6 days')",
+                    &[&SESSION, &detail],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn progress_call_index_upgrades_existing_rows_and_accepts_new_rows() -> anyhow::Result<()> {
+        with_fixture("active", async |pool, url| {
+            pool.get()
+                .await?
+                .batch_execute(
+                    "DROP INDEX IF EXISTS idx_loop_progress_call;
+                     DELETE FROM schema_migrations WHERE version = 517;",
+                )
+                .await?;
+            insert_progress_details(&pool).await?;
+            let tool_call = |at| classify_tool_call("Read", &json!({}), &json!("ok"), at);
+            let now = Utc::now();
+            let stored = record_event(
+                &pool,
+                SESSION,
+                Some("before-upgrade"),
+                tool_call(now - TimeDelta::days(6)),
+            )
+            .await?;
+
+            let url = url.to_owned();
+            let report = tokio::task::spawn_blocking(move || {
+                let mut client = connect_readwrite_without_grant(&url)?;
+                let mut runner = SchemaRunner::new(&mut client, "public")?;
+                let report = runner.apply()?;
+                runner.verify()?;
+                Ok::<_, anyhow::Error>(report)
+            })
+            .await??;
+            assert_eq!(report.migrations_applied, 1);
+            assert!(!report.baseline_applied);
+
+            let replay = record_event(&pool, SESSION, Some("before-upgrade"), tool_call(now)).await?;
+            assert_eq!(replay.recorded_at, stored.recorded_at);
+            let replay = record_event(&pool, SESSION, Some("null\0byte"), tool_call(now)).await?;
+            assert!(replay.recorded_at < now - TimeDelta::days(5));
+            insert_progress_details(&pool).await?;
+            let count: i64 = pool
+                .get()
+                .await?
+                .query_one("SELECT count(*) FROM loop_progress WHERE session_id = $1", &[&SESSION])
+                .await?
+                .try_get(0)?;
+            assert_eq!(count, 17, "both upgrade and new INSERTs must preserve all rows");
             Ok(())
         })
     }
