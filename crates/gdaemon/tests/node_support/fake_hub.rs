@@ -43,10 +43,14 @@ pub struct FakeHub {
 
 impl FakeHub {
     pub async fn start() -> Result<Self> {
+        Self::with_routes(Router::new()).await
+    }
+
+    pub async fn with_routes(routes: Router) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", listener.local_addr()?);
         let state = Arc::new(Mutex::new(HubState::default()));
-        let app = Router::new().fallback(record).with_state(state.clone());
+        let app = routes.merge(Router::new().fallback(record).with_state(state.clone()));
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("fake hub server");
         });

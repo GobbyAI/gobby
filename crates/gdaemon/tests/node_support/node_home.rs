@@ -15,14 +15,23 @@ pub struct NodeHome {
 
 impl NodeHome {
     pub fn new(hub: &fake_hub::FakeHub) -> Result<Self> {
-        Self::with_bootstrap(hub, "", None)
+        Self::with_bootstrap(hub, "", None, NODE_KEY)
     }
 
     pub fn with_projects(hub: &fake_hub::FakeHub, machine: uuid::Uuid) -> Result<Self> {
+        Self::with_projects_key(hub, machine, NODE_KEY)
+    }
+
+    pub fn with_projects_key(
+        hub: &fake_hub::FakeHub,
+        machine: uuid::Uuid,
+        key: &str,
+    ) -> Result<Self> {
         Self::with_bootstrap(
             hub,
             "front_door:\n  routes:\n    projects: native\n",
             Some(machine),
+            key,
         )
     }
 
@@ -30,6 +39,7 @@ impl NodeHome {
         hub: &fake_hub::FakeHub,
         extra: &str,
         machine: Option<uuid::Uuid>,
+        key: &str,
     ) -> Result<Self> {
         let home = tempfile::tempdir()?;
         if let Some(machine) = machine {
@@ -37,7 +47,7 @@ impl NodeHome {
         }
         let path = home.path().join("bootstrap.yaml");
         let contents = format!(
-            "datastore_mode: remote\nhub_daemon_url: {}\napi_key: {NODE_KEY}\n{extra}",
+            "datastore_mode: remote\nhub_daemon_url: {}\napi_key: {key}\n{extra}",
             hub.origin
         );
         std::fs::write(&path, &contents)?;
