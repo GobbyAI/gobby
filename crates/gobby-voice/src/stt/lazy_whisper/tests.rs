@@ -2,14 +2,16 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use axum::{Router, http::StatusCode, routing::get};
+use axum::{Router, body::Body, http::StatusCode, routing::get};
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt, stream};
 use gobby_core::child::{Captured, Cleanup, RunOutcome};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -138,10 +140,9 @@ async fn concurrent_first_loads_fetch_a_missing_model_once() -> io::Result<()> {
         Ok(bytes)
     };
     let deadline = fixture_deadline();
-    let fetch = async || server.fetch().await;
     let (first, second) = tokio::join!(
-        engine.initialize_with_fetch(deadline, fetch, fetch, load),
-        engine.initialize_with_fetch(deadline, fetch, fetch, load),
+        engine.initialize_with_fetch(deadline, server.fetch(), server.fetch(), load),
+        engine.initialize_with_fetch(deadline, server.fetch(), server.fetch(), load),
     );
     let (first, second) = (first?, second?);
     assert!(Arc::ptr_eq(&first, &second));
@@ -173,9 +174,13 @@ async fn rejected_fetch(
     fs::remove_file(cache.join(MODEL.filename))?;
     let engine = fixture::<()>(&cache);
     let server = ModelServer::new(status, body).await?;
-    let fetch = async || server.fetch().await;
     let error = engine
-        .initialize_with_fetch(fixture_deadline(), fetch, fetch, unset_loader)
+        .initialize_with_fetch(
+            fixture_deadline(),
+            server.fetch(),
+            server.fetch(),
+            unset_loader,
+        )
         .await
         .expect_err("a rejected model must never reach the loader");
     let files = fs::read_dir(&cache)?
@@ -185,6 +190,158 @@ async fn rejected_fetch(
     Ok((error.kind(), server.requests.load(Ordering::Relaxed)))
 }
 
+#[tokio::test]
+async fn request_deadline_does_not_restart_a_shared_fetch() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    let path = cache.join(MODEL.filename);
+    fs::remove_file(&path)?;
+    let engine = fixture::<Vec<u8>>(&cache);
+    let (release, body) = oneshot::channel();
+    let body = Mutex::new(Some(body));
+    let server = ModelServer::with_body(move |_| {
+        let gate = body.lock().unwrap().take();
+        let chunks = stream::once(async move {
+            if let Some(gate) = gate {
+                gate.await.map_err(io::Error::other)?;
+            }
+            Ok::<_, io::Error>(Bytes::from_static(b"abc"))
+        });
+        (StatusCode::OK, Body::from_stream(chunks))
+    })
+    .await?;
+
+    let first = engine
+        .initialize_with_fetch(
+            Instant::now() + Duration::from_secs(1),
+            server.fetch(),
+            server.fetch(),
+            read_model,
+        )
+        .await
+        .expect_err("the requester deadline expires while the body is held");
+    assert_eq!(first.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    assert!(!path.exists());
+
+    release.send(()).expect("the fetch still owns the body");
+    let second = engine
+        .initialize_with_fetch(
+            fixture_deadline(),
+            server.fetch(),
+            server.fetch(),
+            read_model,
+        )
+        .await?;
+    assert_eq!(second.as_slice(), b"abc");
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_the_engine_cleans_up_a_stalled_download() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    fs::remove_file(cache.join(MODEL.filename))?;
+    fs::remove_file(cache.join(VAD.filename))?;
+    let engine = fixture::<()>(&cache);
+    let server = ModelServer::with_body(|_| {
+        let chunks =
+            stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"a"))]).chain(stream::pending());
+        (StatusCode::OK, Body::from_stream(chunks))
+    })
+    .await?;
+    let (dropped, drop_observed) = oneshot::channel::<()>();
+    let body = server.fetch();
+    let watched = async move {
+        Ok(body.await?.inspect(move |_| {
+            let _keep_until_body_drops = &dropped;
+        }))
+    };
+    let error = engine
+        .initialize_with_fetch(
+            Instant::now() + Duration::from_secs(1),
+            watched,
+            std::future::pending::<io::Result<stream::Empty<io::Result<Bytes>>>>(),
+            unset_loader,
+        )
+        .await
+        .expect_err("the model download is still in progress");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(fs::read_dir(&cache)?.count(), 1);
+    drop(engine);
+    let cancelled = timeout_at(fixture_deadline(), drop_observed)
+        .await
+        .expect("engine shutdown drops the model body");
+    assert!(cancelled.is_err());
+    assert_eq!(fs::read_dir(cache)?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_fetch_can_retry_after_its_cooldown() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    fs::remove_file(cache.join(MODEL.filename))?;
+    let engine = fixture::<Vec<u8>>(&cache);
+    let server = ModelServer::with_body(|hit| {
+        let status = if hit == 0 {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        (status, Body::from("abc"))
+    })
+    .await?;
+    let request = || {
+        engine.initialize_with_fetch(
+            fixture_deadline(),
+            server.fetch(),
+            server.fetch(),
+            read_model,
+        )
+    };
+
+    assert_eq!(request().await.unwrap_err().kind(), io::ErrorKind::Other);
+    assert!(request().await.is_err());
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert_eq!(request().await?.as_slice(), b"abc");
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_vad_uses_the_same_verified_fetch() -> io::Result<()> {
+    let (_root, cache) = verified_cache()?;
+    fs::remove_file(cache.join(VAD.filename))?;
+    let engine = fixture::<Vec<u8>>(&cache);
+    let server = ModelServer::new(StatusCode::OK, b"hello").await?;
+    let loaded = engine
+        .initialize_with_fetch(
+            fixture_deadline(),
+            server.fetch(),
+            server.fetch(),
+            |_: File, mut vad: File, control: WhisperLoadControl| {
+                control.check()?;
+                let mut bytes = Vec::new();
+                vad.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            },
+        )
+        .await?;
+    assert_eq!(loaded.as_slice(), b"hello");
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+fn read_model(mut model: File, _: File, control: WhisperLoadControl) -> io::Result<Vec<u8>> {
+    control.check()?;
+    let mut bytes = Vec::new();
+    model.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 struct ModelServer {
     url: String,
     client: reqwest::Client,
@@ -192,8 +349,16 @@ struct ModelServer {
     server: tokio::task::JoinHandle<io::Result<()>>,
 }
 
+type ModelBody = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
+
 impl ModelServer {
     async fn new(status: StatusCode, body: &'static [u8]) -> io::Result<Self> {
+        Self::with_body(move |_| (status, Body::from(body))).await
+    }
+
+    async fn with_body(
+        response: impl Fn(usize) -> (StatusCode, Body) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/model", listener.local_addr()?);
         let client = reqwest::Client::builder()
@@ -203,11 +368,12 @@ impl ModelServer {
             .map_err(io::Error::other)?;
         let requests = Arc::new(AtomicUsize::new(0));
         let hits = Arc::clone(&requests);
+        let response = Arc::new(response);
         let router = Router::new().route(
             "/model",
             get(move || async move {
-                hits.fetch_add(1, Ordering::Relaxed);
-                (status, body)
+                let hit = hits.fetch_add(1, Ordering::Relaxed);
+                response(hit)
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
@@ -219,16 +385,18 @@ impl ModelServer {
         })
     }
 
-    async fn fetch(&self) -> io::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
-        let response = self
-            .client
-            .get(&self.url)
-            .send()
-            .await
-            .map_err(io::Error::other)?;
-        let response = response.error_for_status().map_err(io::Error::other)?;
-        let bytes = response.bytes().await.map_err(io::Error::other)?;
-        Ok(futures_util::stream::iter([Ok(bytes)]))
+    fn fetch(&self) -> impl Future<Output = io::Result<ModelBody>> + Send + use<> {
+        let request = self.client.get(&self.url);
+        async move {
+            let response = request.send().await.map_err(io::Error::other)?;
+            let response = response.error_for_status().map_err(io::Error::other)?;
+            let body: ModelBody =
+                Box::pin(stream::try_unfold(response, |mut response| async move {
+                    let chunk = response.chunk().await.map_err(io::Error::other)?;
+                    Ok(chunk.map(|chunk| (chunk, response)))
+                }));
+            Ok(body)
+        }
     }
 }
 
@@ -240,13 +408,17 @@ impl Drop for ModelServer {
 
 // Tests-first shim: exercise the current cache-only behavior at the future fetch seam.
 impl<T: Send + Sync + 'static> LazyWhisper<T> {
-    async fn initialize_with_fetch<S: Stream<Item = io::Result<Bytes>>>(
+    async fn initialize_with_fetch<M, V>(
         &self,
         deadline: Instant,
-        _fetch_model: impl AsyncFnOnce() -> io::Result<S>,
-        _fetch_vad: impl AsyncFnOnce() -> io::Result<S>,
+        _fetch_model: impl Future<Output = io::Result<M>> + Send + 'static,
+        _fetch_vad: impl Future<Output = io::Result<V>> + Send + 'static,
         load: impl FnOnce(File, File, WhisperLoadControl) -> io::Result<T> + Send + 'static,
-    ) -> io::Result<Arc<T>> {
+    ) -> io::Result<Arc<T>>
+    where
+        M: Stream<Item = io::Result<Bytes>> + Send + 'static,
+        V: Stream<Item = io::Result<Bytes>> + Send + 'static,
+    {
         self.initialize(deadline, load).await
     }
 }
