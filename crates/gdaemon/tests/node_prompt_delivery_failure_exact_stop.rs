@@ -35,17 +35,29 @@ async fn prompt_stop_marker(pool: &Pool, run_id: Uuid) -> Result<(String, Value)
 }
 
 fn assert_exact_marker(marker: &Value, terminal_pending: bool) {
+    assert_marker_for_epoch(marker, Some(EPOCH), terminal_pending);
+}
+
+fn assert_marker_for_epoch(marker: &Value, epoch: Option<&str>, terminal_pending: bool) {
     assert_eq!(marker["run_id"], RUN.to_string());
     assert_eq!(marker["terminal_id"], TERM.to_string());
     assert_eq!(marker["machine_id"], NODE.to_string());
     assert_eq!(marker["attempt_generation"], 1);
-    assert_eq!(marker["expected_host_epoch"], EPOCH);
+    assert_eq!(marker["expected_host_epoch"], json!(epoch));
     assert_eq!(marker["workspace_held"], true);
     assert_eq!(marker["prompt_failure"], true);
     assert_eq!(marker["terminal_stop_pending"], terminal_pending);
 }
 
 fn observe_revoke(fixture: &Fixture, response: RevokeResponse) -> RevokeRun {
+    observe_revoke_for_epoch(fixture, response, Some(EPOCH))
+}
+
+fn observe_revoke_for_epoch(
+    fixture: &Fixture,
+    response: RevokeResponse,
+    epoch: Option<&'static str>,
+) -> RevokeRun {
     let pool = fixture.pool.clone();
     let effects = fixture.effects.0.clone();
     Arc::new(move |run_id| {
@@ -56,7 +68,7 @@ fn observe_revoke(fixture: &Fixture, response: RevokeResponse) -> RevokeRun {
                 .await
                 .expect("read the committed failure from the revocation callback");
             assert_eq!(status, "error");
-            assert_exact_marker(&marker, true);
+            assert_marker_for_epoch(&marker, epoch, true);
             effects.lock().unwrap().push(Effect::Revoke(run_id));
             match response {
                 RevokeResponse::Incomplete => Err(RevokeFailure::Incomplete("fixture".into())),
@@ -80,12 +92,19 @@ fn observe_revoke(fixture: &Fixture, response: RevokeResponse) -> RevokeRun {
 }
 
 fn expect_exact_frame(frame: Option<CommandFrame>) -> StopExactCommand {
+    expect_exact_frame_for_epoch(frame, Some(EPOCH))
+}
+
+fn expect_exact_frame_for_epoch(
+    frame: Option<CommandFrame>,
+    epoch: Option<&str>,
+) -> StopExactCommand {
     let Some(CommandFrame::StopExact(frame)) = frame else {
         panic!("expected agent.stop_exact for the committed failure, got {frame:?}");
     };
     assert_eq!(frame.payload.run_id, RUN.to_string());
     assert_eq!(frame.payload.terminal_id, TERM.to_string());
-    assert_eq!(frame.payload.expected_host_epoch.as_deref(), Some(EPOCH));
+    assert_eq!(frame.payload.expected_host_epoch.as_deref(), epoch);
     frame
 }
 
@@ -485,6 +504,122 @@ async fn prompt_failure_replay_records_matching_epoch_stop_only() -> Result<()> 
     if let Some(effects) = replay_prompt_failure_effects(false, EPOCH).await? {
         assert_eq!(effects, [Effect::Revoke(RUN), Effect::Completion(RUN)]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_failure_retries_epochless_stop_and_completes_once() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE terminals SET state = 'pending', locator = NULL, locator_key = NULL,
+             host_epoch = NULL, process = NULL WHERE id = $1",
+            &[&TERM],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+            &[&RUN, &PARENT],
+        )
+        .await?;
+    drop(client);
+
+    let hub = fixture.hub();
+    let (connection, _close, mut commands) = hub.registry.register(NODE);
+    assert!(hub.registry.mark_live(NODE, connection));
+    let revoke = observe_revoke_for_epoch(&fixture, RevokeResponse::Incomplete, None);
+    let delivery = AcknowledgingCompletion(&fixture);
+    let services = PromptFailureServices {
+        nodes: Some(&hub),
+        revoke: Some(&revoke),
+        completion: &delivery,
+        ..fixture.services()
+    };
+
+    let request = submit(failure(RUN), Some(&services));
+    tokio::pin!(request);
+    let frame = tokio::time::timeout(EFFECT_BOUND, async {
+        tokio::select! {
+            reply = &mut request => {
+                expect_response(reply, StatusCode::OK, json!({ "failed": true }))
+                    .await
+                    .expect("the pending attempt must settle");
+                let (status, marker) = prompt_stop_marker(&fixture.pool, RUN)
+                    .await
+                    .expect("read the settled pending attempt");
+                assert_eq!(status, "error");
+                assert_marker_for_epoch(&marker, None, true);
+                panic!("completion followed the committed failure without the null-epoch stop");
+            }
+            command = commands.recv() => expect_exact_frame_for_epoch(command, None),
+        }
+    })
+    .await?;
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Revoke(RUN)]
+    );
+    let (status, marker) = prompt_stop_marker(&fixture.pool, RUN).await?;
+    assert_eq!(status, "error");
+    assert_marker_for_epoch(&marker, None, true);
+    commands.resolve(stop_reply(frame.request_id.clone(), EPOCH));
+    expect_response(
+        tokio::time::timeout(EFFECT_BOUND, request).await?,
+        StatusCode::OK,
+        json!({ "failed": true }),
+    )
+    .await?;
+    assert_eq!(
+        prompt_stop_marker(&fixture.pool, RUN).await?,
+        (status.clone(), marker.clone())
+    );
+
+    let replay = replay_held_prompt_failure(&services, RUN);
+    tokio::pin!(replay);
+    tokio::time::timeout(EFFECT_BOUND, async {
+        let retry = tokio::select! {
+            result = &mut replay => panic!("replay completed before the null-epoch stop: {result:?}"),
+            command = commands.recv() => expect_exact_frame_for_epoch(command, None),
+        };
+        assert_eq!(retry.payload, frame.payload);
+        assert_ne!(retry.request_id, frame.request_id);
+        assert_eq!(
+            fixture.effects.0.lock().unwrap().as_slice(),
+            [
+                Effect::Revoke(RUN),
+                Effect::Completion(RUN),
+                Effect::Revoke(RUN)
+            ]
+        );
+        commands.resolve(ReplyFrame::Ok(OkReply {
+            frame_type: ReplyTag,
+            v: CONTRACT_VERSION,
+            request_id: retry.request_id,
+            ok: TrueFlag,
+            result: ReplyResult::StopExact(StopExactResult {
+                status: StopExactStatus::Absent,
+                observed_host_epoch: Some(EPOCH.into()),
+            }),
+        }));
+        replay.await
+    })
+    .await??;
+    assert_eq!(
+        prompt_stop_marker(&fixture.pool, RUN).await?,
+        (status, marker)
+    );
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [
+            Effect::Revoke(RUN),
+            Effect::Completion(RUN),
+            Effect::Revoke(RUN)
+        ]
+    );
     Ok(())
 }
 

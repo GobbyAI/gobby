@@ -757,6 +757,20 @@ async fn stop_exact_requires_original_epoch_to_prove_absence() -> Result<()> {
                 .any(|request| request["method"] == "list"),
             "absence is checked against authenticated host inventory",
         );
+        if expected_epoch.is_none() {
+            let before = persisted_state(&fixture.launch.agents.home)?;
+            assert!(before.cancelled.contains_key(run_id));
+            let mut late = fixture.spawn("late-null-epoch");
+            late["payload"]["terminal_id"] = json!(terminal_id);
+            error(
+                &fixture.call(late).await,
+                "late-null-epoch",
+                "cancelled",
+                "none",
+            );
+            assert_eq!(persisted_state(&fixture.launch.agents.home)?, before);
+            assert!(host_methods(&fixture).is_empty());
+        }
     }
     Ok(())
 }
