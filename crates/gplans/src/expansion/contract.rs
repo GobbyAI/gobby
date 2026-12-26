@@ -64,6 +64,17 @@ pub fn compile_contract_spec(
     let structure =
         validate_implementation_structure(input.plan_path, input.markdown.as_bytes(), None)
             .map_err(|errors| structural_errors(input.plan_path, &errors).join("\n"))?;
+    compile_contract_structure(input, &structure, |entry| {
+        entry.assigned_agent.clone().or_else(|| select_agent(entry))
+    })
+}
+
+/// Compile an implementation structure already checked by the caller.
+pub fn compile_contract_structure(
+    input: ContractCompileInput<'_>,
+    structure: &crate::validation::PlanStructure<'_>,
+    select_agent: impl Fn(&PlanManifestEntry) -> Option<String>,
+) -> Result<Value, String> {
     let manifest = collect_draft_manifest(&structure.lines, PlanKind::Implementation);
     if manifest.entries.is_empty() {
         return Err("The implementation plan has no task manifest entries".to_owned());
@@ -108,7 +119,7 @@ pub fn compile_contract_spec(
             if let Some(root) = phase_root.filter(|_| multiple_phases) {
                 blockers.retain(|reference| reference != root);
             }
-            let assigned = entry.assigned_agent.clone().or_else(|| select_agent(entry));
+            let assigned = select_agent(entry);
             let mut leaf = leaf_spec(
                 entry,
                 section,

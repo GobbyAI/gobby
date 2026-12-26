@@ -34,8 +34,7 @@ pub mod comms_send_ops;
 pub mod completion_delivery;
 pub mod cron_runtime;
 pub mod cwd_marker_checkouts;
-#[cfg(test)]
-mod expansion_compile;
+pub mod expansion_compile;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;

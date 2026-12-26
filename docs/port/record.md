@@ -3749,6 +3749,22 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Before #27394 activation, bound the number of coverage citations or read the cited files after releasing the database snapshot. The coverage read currently holds a snapshot open while it reads every citation.
 - Before #27393 activation, an end-to-end row must prove that a path declared by expansion cannot authorize a file open or an ownership claim outside the checkout.
 - Before expansion-family activation, an end-to-end run-scope check must prove that `validate_expansion_run` and every other read by run ID serve only runs of projects the caller can see.
+- #27392 model-backed expansion activation requires guarded repository context. Until then, the
+  native compiler refuses the model-backed path before provider access. Collect at most eight
+  Git-tracked regular files from the pinned checkout through existing descriptor-relative project
+  reads, with no symlink component and no files below `.git` or `.gobby`. Compare names
+  case-insensitively and omit `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_*`, `.netrc`,
+  `.npmrc`, `.pypirc`, and filenames containing `credential` or `secret` with a `.json`, `.yaml`,
+  `.yml`, `.toml`, `.ini`, or `.txt` suffix. Apply per-file and aggregate byte caps from an existing
+  shared bound or gobby-config, require UTF-8, and omit whole files above either cap. Show omissions
+  only as counts with fixed reasons and keep their paths and content out of logs. Use project
+  verification commands before daemon defaults.
+  Render excerpts and commands as untrusted text and never execute the commands. Python already
+  limits context to eight files, decodes UTF-8, and checks resolved checkout containment. The
+  native activation gate adds tracked-only selection, link and sensitive-name exclusions, and byte
+  caps. Activation evidence covers tracked, untracked and ignored inputs, links in the file and
+  parent components, traversal, each name group, both caps, command precedence, and a recorded
+  prompt comparison with Python.
 <!-- gport:end debt:PLANS -->
 
 ### AI-2: AI 2: embedding switch and the serving lease

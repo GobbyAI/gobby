@@ -290,6 +290,12 @@ impl TextGenerationService {
         deadlines: Option<GenerationDeadlines>,
         finish: impl Fn(TextGenerationResult) -> Result<T, GenerationFailure>,
     ) -> Result<T, GenerationFailure> {
+        if cancelled
+            .as_ref()
+            .is_some_and(|signal| *signal.borrow() || signal.has_changed().is_err())
+        {
+            return Err(cancellation_error().into());
+        }
         let Some(config) = self.state.config() else {
             return Err(GenerationError::Unavailable(CapabilityUnavailable {
                 provider: None,
@@ -305,16 +311,37 @@ impl TextGenerationService {
             deadlines,
         };
         let call = self.run(input, &config, signal, finish);
-        let Some((total, limit)) = request
+        let total_budget = request
             .total_timeout_seconds
-            .and_then(|total| budget(total).map(|limit| (total, limit)))
-        else {
+            .and_then(|total| budget(total).map(|limit| (total, limit)));
+        if total_budget.is_none() && cancelled.is_none() {
             return call.await;
+        }
+        let external_cancel = async {
+            match cancelled {
+                Some(signal) => cancellation_requested(signal).await,
+                None => std::future::pending().await,
+            }
+        };
+        let timeout = async {
+            match total_budget {
+                Some((total, limit)) => {
+                    tokio::time::sleep(limit).await;
+                    total
+                }
+                None => std::future::pending().await,
+            }
         };
         tokio::pin!(call);
         tokio::select! {
+            biased;
+            () = external_cancel => {
+                cancel.send_replace(true);
+                let _ = call.await;
+                Err(cancellation_error().into())
+            }
             result = &mut call => result,
-            _ = tokio::time::sleep(limit) => {
+            total = timeout => {
                 cancel.send_replace(true);
                 let _ = call.await;
                 Err(GenerationError::Failed(format!(
@@ -374,6 +401,16 @@ impl TextGenerationService {
         })
         .await
         .map_err(|failure| failure.error)
+    }
+
+    /// Cancel the current candidate and wait for its cleanup without trying fallback.
+    pub async fn generate_json_checked_with_cancellation(
+        &self,
+        request: TextGenerationRequest,
+        cancelled: watch::Receiver<bool>,
+        check: impl Fn(&Map<String, Value>) -> Result<(), String>,
+    ) -> Result<Map<String, Value>, GenerationError> {
+        self.generate_checked(request, Some(cancelled), check).await
     }
 
     /// Return the first valid JSON outcome or a body-free exhaustion classification.
