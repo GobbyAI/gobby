@@ -270,25 +270,34 @@ pub struct AbsentSettled {
     pub run_failed: bool,
 }
 
-/// Settle a started terminal the node no longer reports, as `_settle_absent` does: mark it
-/// exited, then fail its still pending or running run with the dead reason. Returns `None`
-/// when the rows are refused or nothing changed.
-/// The absence holds only for the attempt the snapshot saw (ruling 01cdae0d).
+/// Record the hold for the exact absent attempt. A missing node report cannot establish
+/// process-group death or prove that the run's credentials have been cut off.
 pub async fn apply_absent_started(
     pool: &Pool,
-    sessions: StatusSink,
+    _sessions: StatusSink,
     row: AbsentTerminal,
     attempt_generation: i32,
-    inputs: DeadReasonInputs,
+    _inputs: DeadReasonInputs,
 ) -> Result<Option<AbsentSettled>, RunReadError> {
-    settle_absent(
-        pool,
-        sessions,
-        row,
-        attempt_generation,
-        inputs,
-        ExitTransition::MarkExited,
-    )
+    pool.fenced_transaction(None, async |tx| {
+        let Some(run) = lock_run(tx, row.run_id).await? else {
+            return Ok(None);
+        };
+        if run.recovery_protected || !run.active || run.terminal_id != Some(row.terminal_id) {
+            return Ok(None);
+        }
+        let Some(terminal) = get_for_update(tx, row.terminal_id).await? else {
+            return Ok(None);
+        };
+        if terminal.machine_id == row.machine_id
+            && terminal.agent_run_id == Some(row.run_id)
+            && terminal.attempt_generation == attempt_generation
+            && terminal.state == State::Live
+        {
+            gobby_agents::remote_stop::hold_in(tx, row.run_id, &terminal).await?;
+        }
+        Ok(None)
+    })
     .await
 }
 

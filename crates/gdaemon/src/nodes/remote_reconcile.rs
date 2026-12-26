@@ -227,16 +227,12 @@ pub fn select_absent_settlement(
     }
 }
 
-/// Whether a fence reply proves the spawn stopped: a typed `stopped` true, or the
-/// node's `not_found` because it runs nothing for the run. Anything else proves nothing.
+/// Whether a typed fence reply confirms the spawn stopped.
 pub fn fence_proves_stop(reply: Result<&ReplyResult, &EffectFailure>) -> bool {
-    match reply {
-        Ok(result) => matches!(
-            result,
-            ReplyResult::Stopped(StoppedResult { stopped: true })
-        ),
-        Err(failure) => failure.code == "not_found",
-    }
+    matches!(
+        reply,
+        Ok(ReplyResult::Stopped(StoppedResult { stopped: true }))
+    )
 }
 
 /// The cleanup reason for a settled row's run: only a present nonterminal run with
