@@ -4,19 +4,19 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use gobby_core::child::{ChildSpec, OwnedChild, OwnerLoss, StdioSpec, StopLadder};
-use gobby_voice_wire::{Command, Event, FailureClass, read_event, write_command};
+use gobby_voice_wire::{Command, Event, FailureClass, WireError, read_event, write_command};
 use thiserror::Error;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 /// Caller-owned budgets and delivery capacity for the child.
 #[derive(Clone, Copy)]
 pub struct EngineLimits {
     /// Time allowed for launch and readiness.
     pub startup: Duration,
-    /// Time allowed to send one request and deliver its reply.
+    /// Time allowed without progress while sending or reading a reply.
     pub reply: Duration,
     /// Time allowed for a clean shutdown.
     pub shutdown: Duration,
@@ -77,7 +77,6 @@ pub struct LocalReply<'engine> {
 struct Exchange {
     command: Command,
     id: u64,
-    deadline: Instant,
     samples: mpsc::Sender<Vec<u8>>,
     completion: oneshot::Sender<Result<(), LocalEngineError>>,
 }
@@ -85,6 +84,22 @@ struct Exchange {
 struct ChildPipes {
     input: ChildStdin,
     output: ChildStdout,
+}
+
+enum FinishedReply {
+    Done,
+    Failed(LocalEngineError),
+}
+
+#[derive(Clone, Copy)]
+enum CancelCause {
+    Dropped,
+    Stalled,
+}
+
+struct Cancelling {
+    deadline: Instant,
+    cause: CancelCause,
 }
 
 impl LocalEngine {
@@ -159,6 +174,10 @@ impl LocalEngine {
         self.sample_rate
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.requests.is_closed()
+    }
+
     /// A request ID this child has not been sent, for callers sharing it.
     pub fn next_id(&mut self) -> u64 {
         self.last_id += 1;
@@ -183,7 +202,6 @@ impl LocalEngine {
                 reference_text: request.reference_text,
             },
             id: request.id,
-            deadline,
             samples: sample_tx,
             completion: completion_tx,
         };
@@ -220,6 +238,13 @@ impl LocalReply<'_> {
             .unwrap_or(Err(LocalEngineError::Unavailable))
             .err()
             .map(Err)
+    }
+
+    pub(crate) async fn cancel(mut self) {
+        self.samples.close();
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.await;
+        }
     }
 }
 
@@ -260,29 +285,30 @@ async fn supervise(
         let Exchange {
             command,
             id,
-            deadline,
             samples,
             completion,
         } = exchange;
-        let result = tokio::select! {
-            biased;
-            _ = samples.closed() => Err(LocalEngineError::Unavailable),
-            result = timeout_at(deadline, pipes.reply(command, id, &samples)) => {
-                result.unwrap_or(Err(LocalEngineError::ReplyTimeout))
-            }
-        };
+        let result = pipes.reply(command, id, &samples, limits).await;
         drop(samples);
-        if result.is_err() {
-            drop(pipes);
-            let cleanup = stop(&mut child, limits.reap).await;
-            let _ = completion.send(if cleanup.is_ok() {
-                result
-            } else {
-                Err(LocalEngineError::Unavailable)
-            });
-            return cleanup;
+        match result {
+            Ok(FinishedReply::Done) => {
+                let _ = completion.send(Ok(()));
+            }
+            Ok(FinishedReply::Failed(error)) => {
+                let _ = completion.send(Err(error));
+            }
+            Err(error) => {
+                mailbox.close();
+                drop(pipes);
+                let cleanup = stop(&mut child, limits.reap).await;
+                let _ = completion.send(Err(if cleanup.is_ok() {
+                    error
+                } else {
+                    LocalEngineError::Unavailable
+                }));
+                return cleanup;
+            }
         }
-        let _ = completion.send(result);
     }
 }
 
@@ -292,30 +318,133 @@ impl ChildPipes {
         command: Command,
         id: u64,
         samples: &mpsc::Sender<Vec<u8>>,
-    ) -> Result<(), LocalEngineError> {
-        write_command(&mut self.input, &command)
+        limits: EngineLimits,
+    ) -> Result<FinishedReply, LocalEngineError> {
+        if samples.is_closed() {
+            return Ok(FinishedReply::Done);
+        }
+        timeout(limits.reply, write_command(&mut self.input, &command))
             .await
+            .map_err(|_| LocalEngineError::ReplyTimeout)?
             .map_err(|_| LocalEngineError::Protocol)?;
         drop(command);
+        let mut cancelling = None;
         loop {
-            match read_event(&mut self.output).await {
-                Ok(Some(Event::Pcm {
+            let event = self
+                .next_event(id, samples, limits, &mut cancelling)
+                .await?;
+            match event {
+                Event::Pcm {
                     id: actual,
                     samples: pcm,
-                })) if actual == id => {
-                    samples
-                        .send(pcm)
-                        .await
-                        .map_err(|_| LocalEngineError::Unavailable)?;
+                } if actual == id => {
+                    if cancelling.is_none() {
+                        let cause = match timeout(limits.reply, samples.send(pcm)).await {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(_)) => CancelCause::Dropped,
+                            Err(_) => CancelCause::Stalled,
+                        };
+                        cancelling =
+                            Some(Cancelling::send(&mut self.input, id, cause, limits).await?);
+                    }
                 }
-                Ok(Some(Event::Done { id: actual })) if actual == id => return Ok(()),
-                Ok(Some(Event::Failed { id: actual, class })) if actual == id => {
+                Event::Done { id: actual } if actual == id => {
+                    return Ok(cancelling.map_or(FinishedReply::Done, Cancelling::finish));
+                }
+                Event::Failed { id: actual, class } if actual == id => {
+                    if let Some(cancel) = cancelling {
+                        return Ok(cancel.finish());
+                    }
+                    if matches!(
+                        class,
+                        FailureClass::InvalidReference | FailureClass::Synthesis
+                    ) {
+                        return Ok(FinishedReply::Failed(LocalEngineError::Failed(class)));
+                    }
                     return Err(LocalEngineError::Failed(class));
                 }
                 _ => return Err(LocalEngineError::Protocol),
             }
         }
     }
+
+    async fn next_event(
+        &mut self,
+        id: u64,
+        samples: &mpsc::Sender<Vec<u8>>,
+        limits: EngineLimits,
+        cancelling: &mut Option<Cancelling>,
+    ) -> Result<Event, LocalEngineError> {
+        if let Some(cancel) = cancelling {
+            return cancel.read(read_event(&mut self.output)).await;
+        }
+
+        // Keep this read alive if cancellation races with a partially read frame.
+        let event = read_event(&mut self.output);
+        tokio::pin!(event);
+        let cause = tokio::select! {
+            biased;
+            _ = samples.closed() => CancelCause::Dropped,
+            event = &mut event => return checked_event(event),
+            _ = sleep(limits.reply) => CancelCause::Stalled,
+        };
+        let cancel = Cancelling::send(&mut self.input, id, cause, limits).await?;
+        let event = cancel.read(event).await?;
+        *cancelling = Some(cancel);
+        Ok(event)
+    }
+}
+
+impl Cancelling {
+    async fn send(
+        input: &mut ChildStdin,
+        id: u64,
+        cause: CancelCause,
+        limits: EngineLimits,
+    ) -> Result<Self, LocalEngineError> {
+        let deadline = Instant::now()
+            .checked_add(limits.shutdown.min(limits.reap))
+            .ok_or(LocalEngineError::Unavailable)?;
+        let cancel = Self { deadline, cause };
+        timeout_at(deadline, write_command(input, &Command::Cancel { id }))
+            .await
+            .map_err(|_| cancel.timeout_error())?
+            .map_err(|_| LocalEngineError::Protocol)?;
+        Ok(cancel)
+    }
+
+    async fn read(
+        &self,
+        event: impl Future<Output = Result<Option<Event>, WireError>>,
+    ) -> Result<Event, LocalEngineError> {
+        // A continuously readable child also has to produce a terminal frame on time.
+        if Instant::now() >= self.deadline {
+            return Err(self.timeout_error());
+        }
+        checked_event(
+            timeout_at(self.deadline, event)
+                .await
+                .map_err(|_| self.timeout_error())?,
+        )
+    }
+
+    fn timeout_error(&self) -> LocalEngineError {
+        match self.cause {
+            CancelCause::Dropped => LocalEngineError::Unavailable,
+            CancelCause::Stalled => LocalEngineError::ReplyTimeout,
+        }
+    }
+
+    fn finish(self) -> FinishedReply {
+        match self.cause {
+            CancelCause::Dropped => FinishedReply::Done,
+            CancelCause::Stalled => FinishedReply::Failed(LocalEngineError::ReplyTimeout),
+        }
+    }
+}
+
+fn checked_event(event: Result<Option<Event>, WireError>) -> Result<Event, LocalEngineError> {
+    event.ok().flatten().ok_or(LocalEngineError::Protocol)
 }
 
 async fn stop(child: &mut OwnedChild, reap: Duration) -> Result<(), LocalEngineError> {

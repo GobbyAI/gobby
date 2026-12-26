@@ -8,6 +8,7 @@ use futures_util::stream;
 use gobby_core::child::{ChildSpec, OwnerLoss, Watchdog};
 use gobby_core::route_family::BoxFut;
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::{EngineError, LocalSpeechPaths, SpeechChunk, SpeechEngine, SpeechStream};
@@ -31,6 +32,7 @@ struct Generation {
 }
 
 type Chunks = mpsc::Sender<Result<SpeechChunk, EngineError>>;
+const REPLY_STALL_LIMIT: Duration = Duration::from_secs(120);
 
 impl LocalSpeech {
     pub(super) fn new(
@@ -113,6 +115,9 @@ impl Invocation {
         child: &'a mut Option<LocalEngine>,
         cancel: impl Future<Output = ()>,
     ) -> Result<&'a mut LocalEngine, EngineError> {
+        if child.as_ref().is_some_and(LocalEngine::is_closed) {
+            stop(child).await;
+        }
         if child.is_none() {
             if !self.paths.provisioned() {
                 return Err(EngineError::LocalUnprovisioned);
@@ -128,7 +133,7 @@ impl Invocation {
                 ]);
             let limits = EngineLimits {
                 startup: Duration::from_secs(120),
-                reply: Duration::from_secs(120),
+                reply: REPLY_STALL_LIMIT,
                 shutdown: Duration::from_secs(2),
                 reap: Duration::from_secs(5),
                 queue_capacity: NonZeroUsize::MIN,
@@ -171,32 +176,33 @@ impl Generation {
                 }
             })
             .await?;
+        let sample_rate = engine.sample_rate();
+        let id = engine.next_id();
+        let mut reply = engine
+            .speak(SpeakRequest {
+                id,
+                text,
+                reference_wav: voice.reference_wav.to_string_lossy().into_owned(),
+                reference_text: voice.reference_text.clone(),
+            })
+            .await
+            .map_err(classify)?;
         let result = tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => None,
-            _ = tx.closed() => None,
+            _ = self.cancel.cancelled() => Ok(()),
+            _ = tx.closed() => Ok(()),
             result = async {
-                let sample_rate = engine.sample_rate();
-                let id = engine.next_id();
-                let mut reply = engine.speak(SpeakRequest {
-                    id,
-                    text,
-                    reference_wav: voice.reference_wav.to_string_lossy().into_owned(),
-                    reference_text: voice.reference_text.clone(),
-                }).await.map_err(classify)?;
                 while let Some(chunk) = reply.next_chunk().await {
                     let pcm = chunk.map_err(classify)?.into();
-                    tx.send(Ok(SpeechChunk { pcm, sample_rate }))
-                        .await
+                    timeout(REPLY_STALL_LIMIT, tx.send(Ok(SpeechChunk { pcm, sample_rate })))
+                        .await.map_err(|_| EngineError::Upstream)?
                         .map_err(|_| EngineError::Unavailable)?;
                 }
                 Ok(())
-            } => Some(result),
+            } => result,
         };
-        if !matches!(result, Some(Ok(()))) {
-            stop(&mut child).await;
-        }
-        result.unwrap_or(Ok(()))
+        reply.cancel().await;
+        result
     }
 }
 

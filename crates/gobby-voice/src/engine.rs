@@ -95,6 +95,9 @@ impl LocalSpeechPaths {
             if !self.provisioned() {
                 return Err(EngineError::LocalUnprovisioned);
             }
+            if crane.reference_text.trim().is_empty() {
+                return Err(EngineError::InvalidReference);
+            }
             return Ok(Box::new(local::LocalSpeech::new(
                 self.clone(),
                 crane.reference_audio,

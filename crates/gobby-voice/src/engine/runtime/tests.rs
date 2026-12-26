@@ -81,6 +81,19 @@ async fn wait_for_status(
     .await
 }
 
+async fn wait_for_replacement(
+    runtime: &SpeechRuntime,
+    epoch: &ConfigEpoch,
+    former: &Arc<dyn SpeechEngine>,
+) {
+    while runtime
+        .engine(epoch)
+        .is_none_or(|engine| Arc::ptr_eq(&engine, former))
+    {
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn assert_retry(
     fixture: Fixture,
     initial: impl Fn(Option<SpeechStatus>) -> bool,
@@ -180,11 +193,13 @@ async fn warmup_doubles_the_second_failure_delay() {
     fixture.install_ready_child().await;
 
     pause();
-    advance(Duration::from_secs(100)).await;
+    let premature_retry = timeout(
+        Duration::from_secs(100),
+        wait_for_replacement(&runtime, &fixture.epoch, &second),
+    )
+    .await;
     assert!(
-        runtime
-            .engine(&fixture.epoch)
-            .is_some_and(|engine| Arc::ptr_eq(&engine, &second)),
+        premature_retry.is_err(),
         "the second delay must exceed the first delay"
     );
     advance(Duration::from_secs(22)).await;
@@ -223,4 +238,43 @@ async fn warmup_shutdown_interrupts_a_retry_wait() {
         .expect("shutdown must interrupt the retry delay")
         .unwrap();
     assert!(runtime.status(&settings).is_none());
+}
+
+#[tokio::test]
+async fn warmup_backoff_caps_resets_and_retries_on_a_new_epoch() {
+    let mut delays = RetryDelay::new();
+    assert_eq!(
+        [(); 6].map(|()| delays.after_failure().as_secs()),
+        [60, 120, 240, 480, 600, 600]
+    );
+    delays.reset();
+    assert_eq!(delays.after_failure().as_secs(), 60);
+
+    let mut fixture = Fixture::new();
+    fixture.install_ready_child().await;
+    let settings = SpeechSettings::from_epoch(&fixture.epoch);
+    let runtime = Arc::new(SpeechRuntime::new(fixture.paths.clone()));
+    let (config, updates) = watch::channel(fixture.epoch.clone());
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.run(updates, shutdown).await }
+    });
+    wait_for_status(&runtime, &settings, |status| {
+        matches!(status, Some(SpeechStatus::Refused(_)))
+    })
+    .await
+    .expect("the first selection must refuse missing local assets");
+
+    fixture.provision_weights();
+    fixture.epoch.revision += 1;
+    config.send(fixture.epoch.clone()).unwrap();
+    let ready = wait_for_status(&runtime, &settings, |status| {
+        matches!(status, Some(SpeechStatus::Ready))
+    })
+    .await;
+
+    stop.send(()).unwrap();
+    timeout(BOUND, task).await.unwrap().unwrap();
+    assert!(ready.is_ok(), "a new epoch should retry before backoff");
 }

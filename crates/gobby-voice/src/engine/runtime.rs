@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use gobby_core::family::ConfigEpoch;
 use serde_json::{Map, Value};
 use tokio::sync::{oneshot, watch};
+use tokio::time::sleep;
 
 use super::{EngineError, LocalSpeechPaths, SpeechEngine};
 use crate::crane::{CraneSettings, expand_home};
@@ -60,6 +62,9 @@ impl SpeechSettings {
             "local" if paths.is_none_or(|paths| !paths.provisioned()) => {
                 Some(EngineError::LocalUnprovisioned.to_string())
             }
+            "local" if self.crane.reference_text.trim().is_empty() => {
+                Some("Local speech requires a nonempty reference transcript".into())
+            }
             "crane" | "local" => None,
             provider => Some(format!("Unknown TTS provider: {provider}")),
         }
@@ -78,6 +83,27 @@ struct Selected {
     settings: SpeechSettings,
     engine: Option<Arc<dyn SpeechEngine>>,
     status: SpeechStatus,
+}
+
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+const MAX_RETRY: Duration = Duration::from_secs(600);
+
+struct RetryDelay(Duration);
+
+impl RetryDelay {
+    fn new() -> Self {
+        Self(FIRST_RETRY)
+    }
+
+    fn after_failure(&mut self) -> Duration {
+        let delay = self.0;
+        self.0 = (delay * 2).min(MAX_RETRY);
+        delay
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
 }
 
 /// The daemon's native TTS selection and warmup for its active configuration.
@@ -119,25 +145,31 @@ impl SpeechRuntime {
         mut config: watch::Receiver<ConfigEpoch>,
         mut shutdown: oneshot::Receiver<()>,
     ) {
+        let mut backoff = RetryDelay::new();
         loop {
-            let settings = SpeechSettings::from_epoch(&config.borrow());
+            let epoch = config.borrow_and_update().clone();
+            let settings = SpeechSettings::from_epoch(&epoch);
             let selected = self.select(settings.clone());
             let engine = selected.engine.clone();
+            let mut retry = matches!(
+                &selected.status,
+                SpeechStatus::Refused(reason) if reason == &EngineError::LocalUnprovisioned.to_string()
+            );
             self.replace(Some(selected)).await;
-            let change = config.wait_for(|epoch| SpeechSettings::from_epoch(epoch) != settings);
-            tokio::pin!(change);
             if let Some(engine) = engine {
                 let ready = tokio::select! {
                     biased;
                     _ = &mut shutdown => break,
-                    changed = &mut change => {
+                    changed = config.wait_for(|current| SpeechSettings::from_epoch(current) != settings) => {
                         if changed.is_err() {
                             break;
                         }
+                        backoff.reset();
                         continue;
                     }
                     ready = engine.ready() => ready,
                 };
+                retry = ready.is_err();
                 if let Ok(mut current) = self.current.write()
                     && let Some(selected) = current.as_mut()
                 {
@@ -154,9 +186,24 @@ impl SpeechRuntime {
                     };
                 }
             }
-            tokio::select! {
-                _ = &mut shutdown => break,
-                changed = &mut change => if changed.is_err() { break; },
+            if retry {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break,
+                    changed = config.wait_for(|current| current != &epoch) => {
+                        if changed.is_err() { break; }
+                        backoff.reset();
+                    }
+                    _ = sleep(backoff.after_failure()) => {}
+                }
+            } else {
+                backoff.reset();
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    changed = config.wait_for(|current| SpeechSettings::from_epoch(current) != settings) => {
+                        if changed.is_err() { break; }
+                    }
+                }
             }
         }
         self.replace(None).await;

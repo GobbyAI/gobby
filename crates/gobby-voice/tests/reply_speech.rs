@@ -683,26 +683,44 @@ async fn failure_skips_later_sentences_and_reports_once() {
             class: FailureClass::InvalidReference,
         })
         .await
-        + HANG;
+        + &spoken(2, "Next sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
     let fake = FakeEngine::new(&script);
     let engine = fake.start().await;
     let sink = Sink::default();
-    let mut speech = speech(&engine, &sink);
+    let mut failed_reply = speech(&engine, &sink);
 
-    speech.feed("First sentence. Second sentence. ").unwrap();
-    let error = flush(&mut speech).await.expect_err("speech failed");
+    failed_reply
+        .feed("First sentence. Second sentence. ")
+        .unwrap();
+    let error = flush(&mut failed_reply).await.expect_err("speech failed");
     assert!(
         !error.contains(REFERENCE_WAV) && !error.contains(REFERENCE_TEXT),
         "failure text must not carry the reference: {error}"
     );
-    // One outcome: the skipped sentence is not tried against the stopped engine.
     assert_eq!(sink.heard(), [Heard::Finish(SpeechOutcome::Failed)]);
-    drop(speech);
-    // The engine stops its child on a failed reply.
+    drop(failed_reply);
+    let next_sink = Sink::default();
+    let mut next = speech(&engine, &next_sink);
+    next.feed("Next sentence. ").unwrap();
+    flush(&mut next).await.unwrap();
+    assert_eq!(
+        next_sink.heard(),
+        [
+            Heard::Audio(RATE, SECOND_PCM.to_vec()),
+            Heard::Finish(SpeechOutcome::Finished),
+        ]
+    );
+    drop(next);
+    fake.join(engine).await;
     fake.wait_reaped().await;
     assert_eq!(
         fake.command("one.frame").await,
         Some(speak(1, "First sentence."))
+    );
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Next sentence."))
     );
 }
 
