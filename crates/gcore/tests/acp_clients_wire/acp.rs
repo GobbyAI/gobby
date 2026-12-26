@@ -466,6 +466,8 @@ async fn acp_checked_start_deadline_retains_peer_without_exit_confirmation() {
 
 #[cfg(unix)]
 async fn checked_start_notification_flood(lose_watchdog: bool) -> bool {
+    use std::time::Duration;
+
     let fixture = Fixture::new("grok_handshake_prompt");
     if lose_watchdog {
         fs::write(fixture.cwd.join("lose-watchdog"), "").unwrap();
@@ -474,11 +476,22 @@ async fn checked_start_notification_flood(lose_watchdog: bool) -> bool {
         initialize_notification_options(&fixture),
         AcpCallbacks::default(),
     ));
-    let result = tokio::time::timeout(std::time::Duration::from_secs(16), &mut start).await;
+    let notified = fixture.cwd.join("initialize-notified");
+    let wait_for_notification = async {
+        while !notified.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut start => panic!("checked start returned before the first initialize notification"),
+        result = tokio::time::timeout(Duration::from_secs(12), wait_for_notification) => {
+            result.expect("fixture must send its first initialize notification");
+        }
+    }
+    let result = tokio::time::timeout(Duration::from_secs(16), &mut start).await;
     fs::write(fixture.cwd.join("finish-initialize"), "").unwrap();
     if result.is_err()
-        && let Ok(Ok(mut client)) =
-            tokio::time::timeout(std::time::Duration::from_secs(3), start).await
+        && let Ok(Ok(mut client)) = tokio::time::timeout(Duration::from_secs(3), start).await
     {
         let _ = client.stop_checked().await;
     }
@@ -486,7 +499,7 @@ async fn checked_start_notification_flood(lose_watchdog: bool) -> bool {
     else {
         panic!("the continuously notifying peer never answered initialize");
     };
-    assert!(fixture.cwd.join("initialize-notified").is_file());
+    assert!(notified.is_file());
     assert!(matches!(failure.error, ClientError::Timeout(_)));
     failure.unconfirmed.is_some()
 }

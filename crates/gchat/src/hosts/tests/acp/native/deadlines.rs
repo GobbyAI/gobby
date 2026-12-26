@@ -17,6 +17,11 @@ async fn configured_attach_deadline_retires_the_peer_before_retry() {
             .store(2 * usize::from(unconfirmed), Ordering::SeqCst);
         let request = super::super::super::request("grok");
         let mut prepare = rig.hosts.prepare(&request);
+        let attaching = root.join("attaching");
+        tokio::select! {
+            _ = &mut prepare => panic!("prepare returned before the attach test began"),
+            _ = wait_for_record_within(&attaching, Duration::from_secs(12)) => {}
+        }
         let result = timeout(Duration::from_secs(12), &mut prepare).await;
         fs::remove_file(&notifications).unwrap();
         if result.is_err() {

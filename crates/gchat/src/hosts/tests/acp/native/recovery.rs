@@ -623,7 +623,7 @@ async fn stop_waits_for_the_relaunch_to_be_owned_and_reaped() {
     fs::write(root.join("hold-initialize"), "").unwrap();
     send_turn(&rig, "relaunch").await;
     let marker = root.join("initializing");
-    let pid = wait_for_record(&marker).await;
+    let pid = wait_for_record_within(&marker, Duration::from_secs(12)).await;
     let stop_frame = json!({"type":"stop_chat","conversation_id":ID,"request_id":"stop"});
     let mut stop = std::pin::pin!(rig.runtime.handle(&rig.connection, "stop_chat", stop_frame));
     let still_waiting = timeout(Duration::from_millis(150), &mut stop)
@@ -666,7 +666,7 @@ async fn stop_joins_a_cancelled_model_switch_and_reaps_the_replacement() {
     fs::write(root.join("hold-initialize"), "").unwrap();
     let hosts = rig.hosts.clone();
     let switch = tokio::spawn(async move { hosts.switch_model(&target(), "new-model").await });
-    let pid = wait_for_record(&root.join("initializing")).await;
+    let pid = wait_for_record_within(&root.join("initializing"), Duration::from_secs(12)).await;
     switch.abort();
     assert!(switch.await.unwrap_err().is_cancelled());
     let identity = target();
@@ -705,7 +705,7 @@ async fn next_turn_retires_cancelled_switch_and_resumes_with_old_model() {
     fs::write(root.join("hold-initialize"), "").unwrap();
     let hosts = rig.hosts.clone();
     let switch = tokio::spawn(async move { hosts.switch_model(&target(), "new-model").await });
-    let pid = wait_for_record(&root.join("initializing")).await;
+    let pid = wait_for_record_within(&root.join("initializing"), Duration::from_secs(12)).await;
     switch.abort();
     assert!(switch.await.unwrap_err().is_cancelled());
     fs::write(root.join("release-initialize"), "").unwrap();
