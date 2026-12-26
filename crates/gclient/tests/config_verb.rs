@@ -351,6 +351,37 @@ async fn config_validation_escapes_terminal_control_characters() {
 }
 
 #[tokio::test]
+async fn incomplete_patch_acknowledgements_are_never_retried() {
+    let program = OperatorProgram::new();
+    for (field, bad_value) in [
+        ("committed", json!(false)),
+        ("revision", Value::Null),
+        ("apply_status", Value::Null),
+        ("changed_keys", json!([false])),
+        ("pending_restart_keys", Value::Null),
+        ("failed_live_keys", json!([])),
+    ] {
+        let mut reply = committed();
+        reply[field] = bad_value;
+        for flags in [&[][..], &["--json"][..]] {
+            let daemon = MockDaemon::start(OPERATOR).await;
+            enqueue_read(&daemon, 7);
+            daemon.enqueue("PATCH", VALUES, 200, reply.clone());
+            let mut args = vec!["config", "set", "code_index.limit", "20"];
+            args.extend(flags);
+            let output = program.run(daemon.url(), Some(OPERATOR), &args).await;
+            assert_exit(&output, 1);
+            assert!(output.stdout.is_empty());
+            assert!(text(&output.stderr).contains("outcome unknown"));
+            let requests = daemon.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests[1].method, "PATCH");
+        }
+    }
+}
+
+#[tokio::test]
 async fn config_set_help_and_refusal_point_to_the_secrets_command() {
     let program = OperatorProgram::new();
     let daemon = MockDaemon::start(OPERATOR).await;

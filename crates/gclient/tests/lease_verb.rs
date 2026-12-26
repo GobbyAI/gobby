@@ -170,6 +170,35 @@ async fn lease_mutation_refusals_report_the_daemon_reason_once() {
 }
 
 #[tokio::test]
+async fn incomplete_lease_acknowledgements_are_never_retried() {
+    let program = OperatorProgram::new();
+    for (verb, route, reply) in [
+        ("promote", PROMOTE, json!({})),
+        ("promote", PROMOTE, json!({"promoting": false})),
+        ("recover", RECOVER, json!({"promoting": true})),
+        ("recover", RECOVER, json!({"recovered": true})),
+    ] {
+        for flags in [&[][..], &["--json"][..]] {
+            let daemon = MockDaemon::start(OPERATOR).await;
+            daemon.enqueue("POST", route, 200, reply.clone());
+            let mut args = vec!["lease", verb];
+            if verb == "recover" {
+                args.push("--yes");
+            }
+            args.extend(flags);
+            let output = program.run(daemon.url(), Some(OPERATOR), &args).await;
+            assert_exit(&output, 1);
+            assert!(output.stdout.is_empty());
+            assert!(text(&output.stderr).contains("outcome unknown"));
+            let requests = daemon.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].target, route);
+        }
+    }
+}
+
+#[tokio::test]
 async fn lost_lease_mutation_answers_are_never_retried() {
     let program = OperatorProgram::new();
     let promote = MockDaemon::start(OPERATOR).await;
