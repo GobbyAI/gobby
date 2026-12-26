@@ -98,3 +98,21 @@ GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
 
 Use `GOBBY_PIPELINE_COMPLETIONS_CORPUS` to select the scratch recording or
 replay path.
+
+## Execution tools
+
+`tools.json` records the 13 execution tools of the Python workflow registry and
+the `pipeline:` tools it builds for exposed definitions. It holds the full input
+schemas, the exposed tools before and after definitions change, the refusals of
+each tool, list and search pages, history clearing, and the value conversion of
+`pipeline_eval` as Python's type and text. A reply that Python raised is stored
+as `raised` with the exception's type.
+
+Replay with the protected test hub configured:
+
+```sh
+GOBBY_TEST_PROTECT=1 uv run --no-sync pytest \
+  tests/contracts/test_pipeline_execution_tools.py -q
+```
+
+Use `GOBBY_PIPELINE_TOOLS_CORPUS` to select the scratch recording or replay path.

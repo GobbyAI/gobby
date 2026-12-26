@@ -1,0 +1,1848 @@
+{
+  "coercion": [
+    {
+      "input": "true",
+      "type": "bool",
+      "value": "True"
+    },
+    {
+      "input": "FALSE",
+      "type": "bool",
+      "value": "False"
+    },
+    {
+      "input": "7",
+      "type": "int",
+      "value": "7"
+    },
+    {
+      "input": " 7 ",
+      "type": "int",
+      "value": "7"
+    },
+    {
+      "input": "-0",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "input": "+7",
+      "type": "int",
+      "value": "7"
+    },
+    {
+      "input": "1_000",
+      "type": "int",
+      "value": "1000"
+    },
+    {
+      "input": "1__0",
+      "type": "str",
+      "value": "'1__0'"
+    },
+    {
+      "input": "007",
+      "type": "int",
+      "value": "7"
+    },
+    {
+      "input": "0x10",
+      "type": "str",
+      "value": "'0x10'"
+    },
+    {
+      "input": "1.50",
+      "type": "float",
+      "value": "1.5"
+    },
+    {
+      "input": "1e3",
+      "type": "float",
+      "value": "1000.0"
+    },
+    {
+      "input": ".5",
+      "type": "float",
+      "value": "0.5"
+    },
+    {
+      "input": "5.",
+      "type": "float",
+      "value": "5.0"
+    },
+    {
+      "input": "1_0.5",
+      "type": "float",
+      "value": "10.5"
+    },
+    {
+      "input": "inf",
+      "type": "float",
+      "value": "inf"
+    },
+    {
+      "input": "-Infinity",
+      "type": "float",
+      "value": "-inf"
+    },
+    {
+      "input": "nan",
+      "type": "float",
+      "value": "nan"
+    },
+    {
+      "input": "",
+      "type": "str",
+      "value": "''"
+    },
+    {
+      "input": " ",
+      "type": "str",
+      "value": "' '"
+    },
+    {
+      "input": "\u0663",
+      "type": "int",
+      "value": "3"
+    },
+    {
+      "input": "123456789012345678901234567890",
+      "type": "int",
+      "value": "123456789012345678901234567890"
+    },
+    {
+      "input": "synthetic",
+      "type": "str",
+      "value": "'synthetic'"
+    }
+  ],
+  "exposed": {
+    "after_changes": [
+      "pipeline:synthetic-exposed-other",
+      "pipeline:synthetic-exposed-project",
+      "pipeline:synthetic exposed/odd",
+      "pipeline:synthetic-exposed-disable",
+      "pipeline:synthetic-exposed-inputs",
+      "pipeline:synthetic-exposed-plain",
+      "pipeline:synthetic-exposed-rename"
+    ],
+    "at_start": [
+      {
+        "description": "Run the synthetic-exposed-other pipeline",
+        "inputSchema": {
+          "properties": {
+            "continuation_prompt": {
+              "description": "Instructions for what to do when the pipeline completes. Included in the completion notification sent to subscribers.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pipeline:synthetic-exposed-other"
+      },
+      {
+        "description": "Run the synthetic-exposed-project pipeline",
+        "inputSchema": {
+          "properties": {
+            "continuation_prompt": {
+              "description": "Instructions for what to do when the pipeline completes. Included in the completion notification sent to subscribers.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pipeline:synthetic-exposed-project"
+      },
+      {
+        "description": "Run the synthetic exposed/odd pipeline",
+        "inputSchema": {
+          "properties": {
+            "continuation_prompt": {
+              "description": "Instructions for what to do when the pipeline completes. Included in the completion notification sent to subscribers.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pipeline:synthetic exposed/odd"
+      },
+      {
+        "description": "Run the synthetic-exposed-disable pipeline",
+        "inputSchema": {
+          "properties": {
+            "continuation_prompt": {
+              "description": "Instructions for what to do when the pipeline completes. Included in the completion notification sent to subscribers.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pipeline:synthetic-exposed-disable"
+      },
+      {
+        "description": "Synthetic exposed pipeline",
+        "inputSchema": {
+          "properties": {
+            "bare": {
+              "default": "synthetic-bare",
+              "type": "string"
+            },
+            "continuation_prompt": {
+              "description": "Instructions for what to do when the pipeline completes. Included in the completion notification sent to subscribers.",
+              "type": "string"
+            },
+            "needed": {
+              "description": "Synthetic needed input",
+              "type": "integer"
+            },
+            "null_default": {
+              "default": null,
+              "type": "string"
+            },
+            "number": {
+              "default": 7,
+              "type": "string"
+            },
+            "typed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "untyped": {
+              "description": "Synthetic untyped input",
+              "type": "string"
+            }
+          },
+          "required": [
+            "needed",
+            "untyped"
+          ],
+          "type": "object"
+        },
+        "name": "pipeline:synthetic-exposed-inputs"
+      },
+      {
+        "description": "Run the synthetic-exposed-plain pipeline",
+        "inputSchema": {
+          "properties": {
+            "continuation_prompt": {
+              "description": "Instructions for what to do when the pipeline completes. Included in the completion notification sent to subscribers.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pipeline:synthetic-exposed-plain"
+      },
+      {
+        "description": "Run the synthetic-exposed-rename pipeline",
+        "inputSchema": {
+          "properties": {
+            "continuation_prompt": {
+              "description": "Instructions for what to do when the pipeline completes. Included in the completion notification sent to subscribers.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "pipeline:synthetic-exposed-rename"
+      }
+    ],
+    "disabled_call": {
+      "error": "Pipeline 'synthetic-exposed-disable' is disabled",
+      "success": false
+    },
+    "enabled_call": {
+      "raised": "ValueError"
+    },
+    "foreign_project": {
+      "error": "Pipeline 'synthetic-exposed-other' not found",
+      "success": false
+    },
+    "missing_input": {
+      "execution_id": "<id-1>",
+      "message": "Pipeline 'synthetic-exposed-inputs' started. You will be notified when it completes.",
+      "status": "running",
+      "success": true
+    },
+    "new_name_call": {
+      "raised": "ValueError"
+    },
+    "next_start": [
+      "pipeline:synthetic-exposed-other",
+      "pipeline:synthetic-exposed-project",
+      "pipeline:synthetic exposed/odd",
+      "pipeline:synthetic-exposed-inputs",
+      "pipeline:synthetic-exposed-off",
+      "pipeline:synthetic-exposed-plain",
+      "pipeline:synthetic-exposed-renamed"
+    ],
+    "no_project": {
+      "error": "No project context available",
+      "success": false
+    },
+    "no_session": {
+      "error": "No session context available",
+      "success": false
+    },
+    "renamed_call": {
+      "error": "Pipeline 'synthetic-exposed-rename' not found",
+      "success": false
+    },
+    "run": {
+      "execution_id": "<id-2>",
+      "message": "Pipeline 'synthetic-exposed-inputs' started. You will be notified when it completes.",
+      "status": "running",
+      "success": true
+    },
+    "run_rows": [
+      {
+        "continuation_prompt": "Synthetic continuation",
+        "id": "<id-2>",
+        "inputs_json": "{\"needed\":7,\"unlisted\":\"synthetic\"}",
+        "pipeline_name": "synthetic-exposed-inputs",
+        "project_id": "44450000-0000-4000-8000-000000000001",
+        "status": "completed"
+      }
+    ]
+  },
+  "history": {
+    "after_blocked": [
+      [
+        "44450000-0000-4000-8000-000000000001",
+        "synthetic-history"
+      ],
+      [
+        "44450000-0000-4000-8000-000000000001",
+        "synthetic-history-child"
+      ],
+      [
+        "44450000-0000-4000-8000-000000000001",
+        "synthetic-history-kept"
+      ],
+      [
+        "44450000-0000-4000-8000-000000000002",
+        "synthetic-history"
+      ]
+    ],
+    "after_cleared": [
+      [
+        "44450000-0000-4000-8000-000000000001",
+        "synthetic-history-kept"
+      ],
+      [
+        "44450000-0000-4000-8000-000000000002",
+        "synthetic-history"
+      ]
+    ],
+    "blocked": {
+      "blockers": [
+        {
+          "id": "<id-3>",
+          "pipeline_name": "synthetic-history-child",
+          "status": "running"
+        }
+      ],
+      "blocking_count": 1,
+      "can_clear": false,
+      "confirmed": true,
+      "deleted_count": 0,
+      "deleted_descendant_count": 0,
+      "descendant_count": 1,
+      "error": "Refusing to clear pipeline history while selected executions or descendants are active",
+      "matching_count": 1,
+      "pipeline_name": "synthetic-history",
+      "project_id": "44450000-0000-4000-8000-000000000001",
+      "selected_count": 2,
+      "selected_status_counts": {
+        "completed": 1,
+        "running": 1
+      },
+      "status": "blocked",
+      "status_counts": {
+        "completed": 1
+      },
+      "success": false,
+      "terminal_count": 1
+    },
+    "blocked_preview": {
+      "blockers": [
+        {
+          "id": "<id-3>",
+          "pipeline_name": "synthetic-history-child",
+          "status": "running"
+        }
+      ],
+      "blocking_count": 1,
+      "can_clear": false,
+      "confirmed": false,
+      "deleted_count": 0,
+      "deleted_descendant_count": 0,
+      "descendant_count": 1,
+      "matching_count": 1,
+      "pipeline_name": "synthetic-history",
+      "project_id": "44450000-0000-4000-8000-000000000001",
+      "selected_count": 2,
+      "selected_status_counts": {
+        "completed": 1,
+        "running": 1
+      },
+      "status": "blocked",
+      "status_counts": {
+        "completed": 1
+      },
+      "success": true,
+      "terminal_count": 1
+    },
+    "cleared": {
+      "blockers": [],
+      "blocking_count": 0,
+      "can_clear": false,
+      "confirmed": true,
+      "deleted_count": 1,
+      "deleted_descendant_count": 1,
+      "descendant_count": 1,
+      "matching_count": 1,
+      "pipeline_name": "synthetic-history",
+      "project_id": "44450000-0000-4000-8000-000000000001",
+      "selected_count": 2,
+      "selected_status_counts": {
+        "completed": 2
+      },
+      "status": "cleared",
+      "status_counts": {
+        "completed": 1
+      },
+      "success": true,
+      "terminal_count": 1
+    },
+    "nothing_left": {
+      "blockers": [],
+      "blocking_count": 0,
+      "can_clear": false,
+      "confirmed": true,
+      "deleted_count": 0,
+      "deleted_descendant_count": 0,
+      "descendant_count": 0,
+      "matching_count": 0,
+      "pipeline_name": "synthetic-history",
+      "project_id": "44450000-0000-4000-8000-000000000001",
+      "selected_count": 0,
+      "selected_status_counts": {},
+      "status": "empty",
+      "status_counts": {},
+      "success": true,
+      "terminal_count": 0
+    }
+  },
+  "python_sha": "ef73f6c22d47e47879ce148d0a729b1482872503",
+  "queries": {
+    "list": {
+      "blank_status": {
+        "error": "Invalid status ''. Valid: ['pending', 'running', 'waiting_approval', 'completed', 'failed', 'cancelled', 'interrupted']",
+        "success": false
+      },
+      "default": {
+        "executions": [
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-4>",
+            "pipeline_name": "synthetic-query-2",
+            "status": "running"
+          },
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-5>",
+            "pipeline_name": "synthetic-query-1",
+            "status": "failed"
+          },
+          {
+            "created_at": "<timestamp>",
+            "has_review": true,
+            "id": "<id-6>",
+            "pipeline_name": "synthetic-query-0",
+            "status": "completed"
+          },
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-1>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          },
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-2>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "completed": 3,
+          "failed": 1,
+          "running": 1
+        },
+        "success": true,
+        "total": 5
+      },
+      "full_with_steps": {
+        "executions": [
+          {
+            "completed_at": null,
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-4>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-2",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "running",
+            "steps": [
+              {
+                "status": "completed",
+                "step_id": "query-step"
+              }
+            ],
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-5>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-1",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "failed",
+            "steps": [
+              {
+                "error_chars": 18,
+                "error_present": true,
+                "status": "failed",
+                "step_id": "query-step"
+              }
+            ],
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": true,
+            "id": "<id-6>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-0",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "completed",
+            "steps": [
+              {
+                "status": "completed",
+                "step_id": "query-step"
+              }
+            ],
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-1>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-exposed-inputs",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-8>",
+            "status": "completed",
+            "steps": [
+              {
+                "status": "completed",
+                "step_id": "produce"
+              }
+            ],
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-2>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-exposed-inputs",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-9>",
+            "status": "completed",
+            "steps": [
+              {
+                "status": "completed",
+                "step_id": "produce"
+              }
+            ],
+            "updated_at": "<timestamp>"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "completed": 3,
+          "failed": 1,
+          "running": 1
+        },
+        "success": true,
+        "total": 5
+      },
+      "invalid_status": {
+        "error": "Invalid status 'synthetic'. Valid: ['pending', 'running', 'waiting_approval', 'completed', 'failed', 'cancelled', 'interrupted']",
+        "success": false
+      },
+      "malformed_session": {
+        "raised": "InvalidTextRepresentation"
+      },
+      "name": {
+        "executions": [],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "failed": 1
+        },
+        "success": true,
+        "total": 0
+      },
+      "negative_offset": {
+        "error": "Invalid pagination: offset must be >= 0, got -1",
+        "success": false
+      },
+      "parent": {
+        "executions": [],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {},
+        "success": true,
+        "total": 0
+      },
+      "session": {
+        "executions": [
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-5>",
+            "pipeline_name": "synthetic-query-1",
+            "status": "failed"
+          }
+        ],
+        "limit": 1,
+        "offset": 1,
+        "status_summary": {
+          "completed": 1,
+          "failed": 1,
+          "running": 1
+        },
+        "success": true,
+        "total": 3
+      },
+      "status": {
+        "executions": [
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-5>",
+            "pipeline_name": "synthetic-query-1",
+            "status": "failed"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "completed": 3,
+          "failed": 1,
+          "running": 1
+        },
+        "success": true,
+        "total": 1
+      },
+      "text_numbers": {
+        "executions": [
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-5>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-1",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "failed",
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": true,
+            "id": "<id-6>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-0",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "completed",
+            "updated_at": "<timestamp>"
+          }
+        ],
+        "limit": 2,
+        "offset": 1,
+        "status_summary": {
+          "completed": 3,
+          "failed": 1,
+          "running": 1
+        },
+        "success": true,
+        "total": 5
+      },
+      "zero_limit": {
+        "error": "Invalid pagination: limit must be > 0, got 0",
+        "success": false
+      }
+    },
+    "search": {
+      "blank": {
+        "error": "Query must not be empty",
+        "success": false
+      },
+      "error": {
+        "executions": [
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-5>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-1",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "failed",
+            "steps": [
+              {
+                "error_chars": 18,
+                "error_present": true,
+                "status": "failed",
+                "step_id": "query-step"
+              }
+            ],
+            "updated_at": "<timestamp>"
+          }
+        ],
+        "limit": 20,
+        "offset": 0,
+        "query": "haystack",
+        "success": true,
+        "total": 1
+      },
+      "error_off": {
+        "executions": [],
+        "limit": 20,
+        "offset": 0,
+        "query": "haystack",
+        "success": true,
+        "total": 0
+      },
+      "invalid_status": {
+        "error": "Invalid status 'synthetic'. Valid: ['pending', 'running', 'waiting_approval', 'completed', 'failed', 'cancelled', 'interrupted']",
+        "success": false
+      },
+      "name": {
+        "executions": [
+          {
+            "completed_at": null,
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-4>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-2",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "running",
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-5>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-1",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "failed",
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": true,
+            "id": "<id-6>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-0",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "completed",
+            "updated_at": "<timestamp>"
+          }
+        ],
+        "limit": 20,
+        "offset": 0,
+        "query": "synthetic-query",
+        "success": true,
+        "total": 3
+      },
+      "negative_offset": {
+        "error": "Invalid pagination: offset must be >= 0, got -1",
+        "success": false
+      },
+      "output": {
+        "executions": [
+          {
+            "completed_at": null,
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-4>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-2",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "running",
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-5>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-1",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "failed",
+            "updated_at": "<timestamp>"
+          },
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": true,
+            "id": "<id-6>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-0",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "completed",
+            "updated_at": "<timestamp>"
+          }
+        ],
+        "limit": 20,
+        "offset": 0,
+        "query": "needle",
+        "success": true,
+        "total": 3
+      },
+      "output_off": {
+        "executions": [],
+        "limit": 20,
+        "offset": 0,
+        "query": "needle",
+        "success": true,
+        "total": 0
+      },
+      "status": {
+        "executions": [
+          {
+            "completed_at": "<timestamp>",
+            "created_at": "<timestamp>",
+            "has_review": true,
+            "id": "<id-6>",
+            "parent_execution_id": null,
+            "pipeline_name": "synthetic-query-0",
+            "project_id": "44450000-0000-4000-8000-000000000001",
+            "session_id": "<id-7>",
+            "status": "completed",
+            "updated_at": "<timestamp>"
+          }
+        ],
+        "limit": 1,
+        "offset": 0,
+        "query": "synthetic",
+        "success": true,
+        "total": 3
+      },
+      "wildcard": {
+        "executions": [],
+        "limit": 20,
+        "offset": 0,
+        "query": "%",
+        "success": true,
+        "total": 0
+      },
+      "zero_limit": {
+        "error": "Invalid pagination: limit must be > 0, got 0",
+        "success": false
+      }
+    },
+    "status": {
+      "execution": {
+        "completed_at": "<timestamp>",
+        "created_at": "<timestamp>",
+        "id": "<id-6>",
+        "inputs": {
+          "count": 7
+        },
+        "outputs": {
+          "result": [
+            1,
+            null
+          ]
+        },
+        "pipeline_name": "synthetic-query-0",
+        "project_id": "44450000-0000-4000-8000-000000000001",
+        "review": {
+          "verdict": "synthetic"
+        },
+        "session_id": "<id-7>",
+        "status": "completed",
+        "updated_at": "<timestamp>"
+      },
+      "steps": [
+        {
+          "approved_at": null,
+          "approved_by": null,
+          "completed_at": "<timestamp>",
+          "error": null,
+          "id": 4,
+          "output": {
+            "stdout": "synthetic-needle"
+          },
+          "started_at": null,
+          "status": "completed",
+          "step_id": "query-step"
+        }
+      ],
+      "success": true
+    }
+  },
+  "refusals": {
+    "approve_pipeline": {
+      "foreign": {
+        "error": "Invalid or already used approval token: synthetic-foreign-token",
+        "success": false
+      },
+      "malformed": {
+        "error": "Invalid or already used approval token: synthetic-malformed",
+        "success": false
+      },
+      "missing": {
+        "error": "Invalid or already used approval token: 44450000-0000-4000-8000-000000000004",
+        "success": false
+      },
+      "neither": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "error": "Approval decisions need an authenticated caller",
+        "error_code": "forbidden",
+        "success": false
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "cancel_pipeline": {
+      "foreign": {
+        "error": "Execution '<id-10>' not found",
+        "success": false
+      },
+      "malformed": {
+        "raised": "InvalidTextRepresentation"
+      },
+      "missing": {
+        "error": "Execution '44450000-0000-4000-8000-000000000004' not found",
+        "success": false
+      },
+      "neither": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "error": "Execution '44450000-0000-4000-8000-000000000004' not found",
+        "success": false
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "clear_pipeline_execution_history": {
+      "foreign": {
+        "blockers": [],
+        "blocking_count": 0,
+        "can_clear": false,
+        "confirmed": false,
+        "deleted_count": 0,
+        "deleted_descendant_count": 0,
+        "descendant_count": 0,
+        "matching_count": 0,
+        "pipeline_name": "<id-10>",
+        "project_id": "44450000-0000-4000-8000-000000000001",
+        "selected_count": 0,
+        "selected_status_counts": {},
+        "status": "empty",
+        "status_counts": {},
+        "success": true,
+        "terminal_count": 0
+      },
+      "malformed": {
+        "blockers": [],
+        "blocking_count": 0,
+        "can_clear": false,
+        "confirmed": false,
+        "deleted_count": 0,
+        "deleted_descendant_count": 0,
+        "descendant_count": 0,
+        "matching_count": 0,
+        "pipeline_name": "synthetic-malformed",
+        "project_id": "44450000-0000-4000-8000-000000000001",
+        "selected_count": 0,
+        "selected_status_counts": {},
+        "status": "empty",
+        "status_counts": {},
+        "success": true,
+        "terminal_count": 0
+      },
+      "missing": {
+        "blockers": [],
+        "blocking_count": 0,
+        "can_clear": false,
+        "confirmed": false,
+        "deleted_count": 0,
+        "deleted_descendant_count": 0,
+        "descendant_count": 0,
+        "matching_count": 0,
+        "pipeline_name": "44450000-0000-4000-8000-000000000004",
+        "project_id": "44450000-0000-4000-8000-000000000001",
+        "selected_count": 0,
+        "selected_status_counts": {},
+        "status": "empty",
+        "status_counts": {},
+        "success": true,
+        "terminal_count": 0
+      },
+      "neither": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "blockers": [],
+        "blocking_count": 0,
+        "can_clear": false,
+        "confirmed": false,
+        "deleted_count": 0,
+        "deleted_descendant_count": 0,
+        "descendant_count": 0,
+        "matching_count": 0,
+        "pipeline_name": "44450000-0000-4000-8000-000000000004",
+        "project_id": "44450000-0000-4000-8000-000000000001",
+        "selected_count": 0,
+        "selected_status_counts": {},
+        "status": "empty",
+        "status_counts": {},
+        "success": true,
+        "terminal_count": 0
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "evaluate_pipeline": {
+      "foreign": {
+        "items": [
+          {
+            "code": "WORKFLOW_NOT_FOUND",
+            "layer": "structure",
+            "level": "error",
+            "message": "Workflow '<id-10>' not found"
+          }
+        ],
+        "lifecycle_path": [],
+        "step_trace": [],
+        "valid": false,
+        "variables_declared": [],
+        "workflow_name": "<id-10>"
+      },
+      "malformed": {
+        "items": [
+          {
+            "code": "WORKFLOW_NOT_FOUND",
+            "layer": "structure",
+            "level": "error",
+            "message": "Workflow 'synthetic-malformed' not found"
+          }
+        ],
+        "lifecycle_path": [],
+        "step_trace": [],
+        "valid": false,
+        "variables_declared": [],
+        "workflow_name": "synthetic-malformed"
+      },
+      "missing": {
+        "items": [
+          {
+            "code": "WORKFLOW_NOT_FOUND",
+            "layer": "structure",
+            "level": "error",
+            "message": "Workflow '44450000-0000-4000-8000-000000000004' not found"
+          }
+        ],
+        "lifecycle_path": [],
+        "step_trace": [],
+        "valid": false,
+        "variables_declared": [],
+        "workflow_name": "44450000-0000-4000-8000-000000000004"
+      },
+      "neither": {
+        "items": [
+          {
+            "code": "WORKFLOW_NOT_FOUND",
+            "layer": "structure",
+            "level": "error",
+            "message": "Workflow '44450000-0000-4000-8000-000000000004' not found"
+          }
+        ],
+        "lifecycle_path": [],
+        "step_trace": [],
+        "valid": false,
+        "variables_declared": [],
+        "workflow_name": "44450000-0000-4000-8000-000000000004"
+      },
+      "no_project": {
+        "items": [
+          {
+            "code": "WORKFLOW_NOT_FOUND",
+            "layer": "structure",
+            "level": "error",
+            "message": "Workflow '44450000-0000-4000-8000-000000000004' not found"
+          }
+        ],
+        "lifecycle_path": [],
+        "step_trace": [],
+        "valid": false,
+        "variables_declared": [],
+        "workflow_name": "44450000-0000-4000-8000-000000000004"
+      },
+      "no_session": {
+        "items": [
+          {
+            "code": "WORKFLOW_NOT_FOUND",
+            "layer": "structure",
+            "level": "error",
+            "message": "Workflow '44450000-0000-4000-8000-000000000004' not found"
+          }
+        ],
+        "lifecycle_path": [],
+        "step_trace": [],
+        "valid": false,
+        "variables_declared": [],
+        "workflow_name": "44450000-0000-4000-8000-000000000004"
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "fail_pipeline": {
+      "foreign": {
+        "error": "<id-10>",
+        "success": false
+      },
+      "malformed": {
+        "error": "synthetic-malformed",
+        "success": false
+      },
+      "missing": {
+        "error": "44450000-0000-4000-8000-000000000004",
+        "success": false
+      },
+      "neither": {
+        "error": "44450000-0000-4000-8000-000000000004",
+        "success": false
+      },
+      "no_project": {
+        "error": "44450000-0000-4000-8000-000000000004",
+        "success": false
+      },
+      "no_session": {
+        "error": "44450000-0000-4000-8000-000000000004",
+        "success": false
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "get_pipeline_status": {
+      "foreign": {
+        "error": "Execution '<id-10>' not found",
+        "success": false
+      },
+      "malformed": {
+        "error": "Failed to get status: invalid input syntax for type uuid: \"synthetic-malformed\"\nCONTEXT:  unnamed portal parameter $1 = '...'",
+        "success": false
+      },
+      "missing": {
+        "error": "Execution '44450000-0000-4000-8000-000000000004' not found",
+        "success": false
+      },
+      "neither": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "error": "Execution '44450000-0000-4000-8000-000000000004' not found",
+        "success": false
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "get_step_status": {
+      "foreign": {
+        "has_workflow": false,
+        "session_id": "<id-7>",
+        "session_variables": {},
+        "success": true
+      },
+      "malformed": {
+        "has_workflow": false,
+        "session_id": "<id-7>",
+        "session_variables": {},
+        "success": true
+      },
+      "missing": {
+        "has_workflow": false,
+        "session_id": "<id-7>",
+        "session_variables": {},
+        "success": true
+      },
+      "neither": {
+        "error": "session_id is required: pass it on the outer call_tool call, call_tool(server_name='gobby-workflows', tool_name='get_step_status', session_id='<your Gobby Session ID>'). It is never guessed, so one session cannot read another's variables.",
+        "has_workflow": false,
+        "success": false
+      },
+      "no_project": {
+        "has_workflow": false,
+        "session_id": "<id-7>",
+        "session_variables": {},
+        "success": true
+      },
+      "no_session": {
+        "error": "session_id is required: pass it on the outer call_tool call, call_tool(server_name='gobby-workflows', tool_name='get_step_status', session_id='<your Gobby Session ID>'). It is never guessed, so one session cannot read another's variables.",
+        "has_workflow": false,
+        "success": false
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "list_pipeline_executions": {
+      "foreign": {
+        "executions": [
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-1>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          },
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-2>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "completed": 2
+        },
+        "success": true,
+        "total": 2
+      },
+      "malformed": {
+        "executions": [
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-1>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          },
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-2>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "completed": 2
+        },
+        "success": true,
+        "total": 2
+      },
+      "missing": {
+        "executions": [
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-1>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          },
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-2>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "completed": 2
+        },
+        "success": true,
+        "total": 2
+      },
+      "neither": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "executions": [
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-1>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          },
+          {
+            "created_at": "<timestamp>",
+            "has_review": false,
+            "id": "<id-2>",
+            "pipeline_name": "synthetic-exposed-inputs",
+            "status": "completed"
+          }
+        ],
+        "limit": 50,
+        "offset": 0,
+        "status_summary": {
+          "completed": 2
+        },
+        "success": true,
+        "total": 2
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "pipeline_eval": {
+      "foreign": {
+        "value": "<id-10>"
+      },
+      "malformed": {
+        "value": "synthetic-malformed"
+      },
+      "missing": {
+        "value": "44450000-0000-4000-8000-000000000004"
+      },
+      "neither": {
+        "value": "44450000-0000-4000-8000-000000000004"
+      },
+      "no_project": {
+        "value": "44450000-0000-4000-8000-000000000004"
+      },
+      "no_session": {
+        "value": "44450000-0000-4000-8000-000000000004"
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "reject_pipeline": {
+      "foreign": {
+        "error": "Invalid or already used approval token: synthetic-foreign-token",
+        "success": false
+      },
+      "malformed": {
+        "error": "Invalid or already used approval token: synthetic-malformed",
+        "success": false
+      },
+      "missing": {
+        "error": "Invalid or already used approval token: 44450000-0000-4000-8000-000000000004",
+        "success": false
+      },
+      "neither": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "error": "Approval decisions need an authenticated caller",
+        "error_code": "forbidden",
+        "success": false
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "resume_pipeline": {
+      "foreign": {
+        "error": "Execution '<id-10>' not found",
+        "success": false
+      },
+      "malformed": {
+        "raised": "InvalidTextRepresentation"
+      },
+      "missing": {
+        "error": "Execution '44450000-0000-4000-8000-000000000004' not found",
+        "success": false
+      },
+      "neither": {
+        "error": "No session context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "error": "No session context available",
+        "success": false
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "run_pipeline": {
+      "foreign": {
+        "error": "Pipeline '<id-10>' not found",
+        "success": false
+      },
+      "malformed": {
+        "error": "Pipeline 'synthetic-malformed' not found",
+        "success": false
+      },
+      "missing": {
+        "error": "Pipeline '44450000-0000-4000-8000-000000000004' not found",
+        "success": false
+      },
+      "neither": {
+        "error": "No session context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "error": "No session context available",
+        "success": false
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "search_pipeline_executions": {
+      "foreign": {
+        "executions": [],
+        "limit": 20,
+        "offset": 0,
+        "query": "<id-10>",
+        "success": true,
+        "total": 0
+      },
+      "malformed": {
+        "executions": [],
+        "limit": 20,
+        "offset": 0,
+        "query": "synthetic-malformed",
+        "success": true,
+        "total": 0
+      },
+      "missing": {
+        "executions": [],
+        "limit": 20,
+        "offset": 0,
+        "query": "44450000-0000-4000-8000-000000000004",
+        "success": true,
+        "total": 0
+      },
+      "neither": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_project": {
+        "error": "No project context available",
+        "success": false
+      },
+      "no_session": {
+        "executions": [],
+        "limit": 20,
+        "offset": 0,
+        "query": "44450000-0000-4000-8000-000000000004",
+        "success": true,
+        "total": 0
+      },
+      "unknown_argument": {
+        "raised": "ValueError"
+      }
+    },
+    "unknown_session": {
+      "error": "Session 'synthetic-unknown-session' not found",
+      "has_workflow": false,
+      "success": false
+    }
+  },
+  "tools": {
+    "approve_pipeline": {
+      "brief": "Approve a pipeline execution that is waiting for approval. Requires: token",
+      "read_only": false,
+      "schema": {
+        "description": "Approve a pipeline execution that is waiting for approval. The approver recorded is the authenticated caller.",
+        "inputSchema": {
+          "properties": {
+            "token": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "token"
+          ],
+          "type": "object"
+        },
+        "name": "approve_pipeline"
+      }
+    },
+    "cancel_pipeline": {
+      "brief": "Cancel a running pipeline execution and kill associated agents. Requires: execution_id",
+      "read_only": false,
+      "schema": {
+        "description": "Cancel a running pipeline execution and kill associated agents.",
+        "inputSchema": {
+          "properties": {
+            "execution_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "execution_id"
+          ],
+          "type": "object"
+        },
+        "name": "cancel_pipeline"
+      }
+    },
+    "clear_pipeline_execution_history": {
+      "brief": "Preview or clear terminal execution history for one pipeline in the current project. Requires: pi...",
+      "read_only": false,
+      "schema": {
+        "description": "Preview or clear terminal execution history for one pipeline in the current project. Defaults to a non-destructive preview; pass confirm=true to delete. Refuses deletion while any selected execution or descendant is active.",
+        "inputSchema": {
+          "properties": {
+            "confirm": {
+              "default": false,
+              "type": "boolean"
+            },
+            "pipeline_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pipeline_name"
+          ],
+          "type": "object"
+        },
+        "name": "clear_pipeline_execution_history"
+      }
+    },
+    "evaluate_pipeline": {
+      "brief": "Validate a pipeline definition \u2014 structural checks without executing. Requires: name",
+      "read_only": true,
+      "schema": {
+        "description": "Validate a pipeline definition \u2014 structural checks without executing.",
+        "inputSchema": {
+          "properties": {
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "evaluate_pipeline"
+      }
+    },
+    "fail_pipeline": {
+      "brief": "Fail the current pipeline step with an error message. Requires: message",
+      "read_only": false,
+      "schema": {
+        "description": "Fail the current pipeline step with an error message. Used as a guard step to halt execution when a condition is met.",
+        "inputSchema": {
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "name": "fail_pipeline"
+      }
+    },
+    "get_pipeline_status": {
+      "brief": "Get the status of a pipeline execution including step details. Requires: execution_id",
+      "read_only": true,
+      "schema": {
+        "description": "Get the status of a pipeline execution including step details.",
+        "inputSchema": {
+          "properties": {
+            "execution_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "execution_id"
+          ],
+          "type": "object"
+        },
+        "name": "get_pipeline_status"
+      }
+    },
+    "get_step_status": {
+      "brief": "Get agent-step status for the current session.",
+      "read_only": true,
+      "schema": {
+        "description": "Get agent-step status for the current session. Shows the current installed step list and retained session/step variables. Includes the active agent, current step, and exit condition.",
+        "inputSchema": {
+          "properties": {
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "name": "get_step_status"
+      }
+    },
+    "list_pipeline_executions": {
+      "brief": "List pipeline executions with optional filters and offset pagination.",
+      "read_only": true,
+      "schema": {
+        "description": "List pipeline executions with optional filters and offset pagination. Returns a page of executions plus a filter-scoped total and status_summary. Use brief=True (default) for compact output.",
+        "inputSchema": {
+          "properties": {
+            "brief": {
+              "default": true,
+              "type": "boolean"
+            },
+            "include_steps": {
+              "default": false,
+              "type": "boolean"
+            },
+            "limit": {
+              "default": 50,
+              "type": "integer"
+            },
+            "offset": {
+              "default": 0,
+              "type": "integer"
+            },
+            "parent_execution_id": {
+              "type": "string"
+            },
+            "pipeline_name": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "name": "list_pipeline_executions"
+      }
+    },
+    "pipeline_eval": {
+      "brief": "Evaluate and return structured data within a pipeline. Requires: data",
+      "read_only": true,
+      "schema": {
+        "description": "Evaluate and return structured data within a pipeline. Pass a dict of key-value pairs; they become the step output. Use with template expressions to compute values from prior step outputs.",
+        "inputSchema": {
+          "properties": {
+            "data": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "data"
+          ],
+          "type": "object"
+        },
+        "name": "pipeline_eval"
+      }
+    },
+    "reject_pipeline": {
+      "brief": "Reject a pipeline execution that is waiting for approval. Requires: token",
+      "read_only": false,
+      "schema": {
+        "description": "Reject a pipeline execution that is waiting for approval. The rejecter recorded is the authenticated caller.",
+        "inputSchema": {
+          "properties": {
+            "token": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "token"
+          ],
+          "type": "object"
+        },
+        "name": "reject_pipeline"
+      }
+    },
+    "resume_pipeline": {
+      "brief": "Resume a failed pipeline execution. Requires: execution_id",
+      "read_only": false,
+      "schema": {
+        "description": "Resume a failed pipeline execution. Resets steps from the failure point (or from_step if specified) to PENDING, then re-executes. Only works on executions with status 'failed'.",
+        "inputSchema": {
+          "properties": {
+            "execution_id": {
+              "type": "string"
+            },
+            "from_step": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "execution_id"
+          ],
+          "type": "object"
+        },
+        "name": "resume_pipeline"
+      }
+    },
+    "run_pipeline": {
+      "brief": "Run a pipeline by name with given inputs. Requires: name",
+      "read_only": false,
+      "schema": {
+        "description": "Run a pipeline by name with given inputs. project_id is derived from session context. Always returns immediately with execution_id. You will be notified when the pipeline completes.",
+        "inputSchema": {
+          "properties": {
+            "continuation_prompt": {
+              "type": "string"
+            },
+            "inputs": {
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "name": "run_pipeline"
+      }
+    },
+    "search_pipeline_executions": {
+      "brief": "Search pipeline executions by text with offset pagination. Requires: query",
+      "read_only": true,
+      "schema": {
+        "description": "Search pipeline executions by text with offset pagination. Matches pipeline names and optionally step error messages. Combine with status filter to narrow results. Returns a page plus a filter-scoped total.",
+        "inputSchema": {
+          "properties": {
+            "include_steps": {
+              "default": false,
+              "type": "boolean"
+            },
+            "limit": {
+              "default": 20,
+              "type": "integer"
+            },
+            "offset": {
+              "default": 0,
+              "type": "integer"
+            },
+            "query": {
+              "type": "string"
+            },
+            "search_errors": {
+              "default": true,
+              "type": "boolean"
+            },
+            "search_outputs": {
+              "default": false,
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "type": "object"
+        },
+        "name": "search_pipeline_executions"
+      }
+    }
+  },
+  "version": 1
+}
