@@ -2968,8 +2968,14 @@ fn bound_native_context_channels_stage_their_remainder_with_the_receipt() -> Res
         let receipted = rendered.as_ref().is_some_and(|response| {
             response.get("_gobby_delivery_receipt") == Some(&prepared_receipt())
         });
+        // Codex prepends its first-prompt identity block. That block can fill the first
+        // delivery, leaving the fresh context behind the continuation notice.
+        let first_page = delivered_lines > 0
+            || (source == "codex"
+                && hook == "UserPromptSubmit"
+                && delivered.is_some_and(|text| text.contains(session)));
         if !receipted
-            || delivered_lines == 0
+            || !first_page
             || queued_lines == 0
             || delivered_lines + queued_lines != two_pages().lines().count()
             || delivered.is_some_and(|text| {
@@ -4604,7 +4610,8 @@ mod agy {
                 &hub,
                 &delivery,
                 (allow, reply),
-                want.is_ok().then(|| receipts.clone()),
+                want.is_ok()
+                    .then(|| -> Arc<dyn ReceiptPreparation> { receipts.clone() }),
             )?;
             let asks = want
                 .is_ok()
