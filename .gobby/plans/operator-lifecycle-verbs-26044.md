@@ -958,6 +958,13 @@ Targets:
 - 6.4.5 - A directory that is replaced by a link during the restore receives no write outside the root. test: `crates/gmaint/tests/files_archive.rs::a_swapped_directory_is_not_followed`.
 - 6.4.6 - Special mode bits are stripped, and a duplicate member is refused. test: `crates/gmaint/tests/files_archive.rs::special_bits_and_duplicates`.
 - 6.4.7 - The archive and its staging directory are private from their creation. test: `crates/gmaint/tests/files_archive.rs::archives_are_created_private`.
+- 6.4.8 - A Gobby key file name at any depth and in any letter case, as a file or a directory, refuses the archive before any file is opened, and no archive or staging directory stays. test: `crates/gmaint/tests/files_archive.rs::key_files_refuse_the_archive`.
+- 6.4.9 - An archive that holds such a name restores nothing. test: `crates/gmaint/tests/files_archive.rs::key_files_refuse_a_restore`.
+- 6.4.10 - Archive and restore refuse a files_home that is or contains the Gobby home, also through a link. test: `crates/gmaint/tests/files_archive.rs::a_files_home_around_the_gobby_home_is_refused`.
+- 6.4.11 - The user's own `.env`, `*.pem`, `*.key` and `id_*` files are archived and restored. test: `crates/gmaint/tests/files_archive.rs::the_users_own_credentials_are_archived`.
+- 6.4.12 - The documented files_home, inside the Gobby home beside the key file, is accepted. test: `crates/gmaint/tests/files_archive.rs::the_documented_files_home_is_accepted`.
+- 6.4.13 - A refusal carries no path in its error text or debug output, and the operator's terminal text is escaped. test: `crates/gmaint/tests/files_archive.rs::refusals_carry_no_path`.
+- 6.4.14 - The refused key names equal the list that protects them from agent commands. test: `crates/gmaint/tests/files_archive.rs::the_key_names_match_the_protected_list`.
 
 ### 6.5 Verification in disposable containers (depends: 6.2, 6.3, 6.4)
 `kind: deliverable`
