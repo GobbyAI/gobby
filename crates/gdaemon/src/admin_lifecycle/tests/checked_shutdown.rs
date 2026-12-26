@@ -6,7 +6,7 @@ use axum::http::header::AUTHORIZATION;
 use serde_json::{Value, json};
 
 use super::support::{Script, context, key, native_door, peer, ports, request, state};
-use super::{FAMILIES, admission};
+use super::{FAMILIES, admission, stub_target};
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -19,7 +19,7 @@ async fn a_missing_identity_cannot_authorize_checked_shutdown() -> anyhow::Resul
     let home = tempfile::tempdir()?;
     let (stop, mut requests) = StopControl::new();
     let mut state = state(
-        peer(),
+        stub_target().await,
         context(
             home.path(),
             RunnerMode::Rust,
@@ -50,7 +50,7 @@ async fn an_unverified_identity_cannot_get_a_fallback_eligible_503() -> anyhow::
     let home = tempfile::tempdir()?;
     let (stop, mut requests) = StopControl::new();
     let mut state = state(
-        peer(),
+        stub_target().await,
         context(
             home.path(),
             RunnerMode::Rust,
