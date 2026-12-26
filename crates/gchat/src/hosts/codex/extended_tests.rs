@@ -271,6 +271,9 @@ async fn idle_settings_drift_resumes_the_same_thread_before_the_next_prompt() {
         ("approvalsReviewer", Some(json!("auto_review"))),
         ("approvalPolicy", Some(json!("never"))),
         ("sandboxPolicy", Some(json!({"type":"dangerFullAccess"}))),
+        ("unreadableSandbox", Some(Value::Null)),
+        ("excludeSlashTmp", Some(json!(false))),
+        ("excludeTmpdirEnvVar", Some(json!(false))),
         ("cwd", Some(json!("/wrong-fixture-folder"))),
         ("unchanged", None),
     ] {
@@ -278,14 +281,26 @@ async fn idle_settings_drift_resumes_the_same_thread_before_the_next_prompt() {
         let mut settings = json!({
             "approvalsReviewer":"user",
             "approvalPolicy":"on-request",
-            "sandboxPolicy":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[]},
+            "sandboxPolicy":{
+                "type":"workspaceWrite",
+                "networkAccess":false,
+                "writableRoots":[],
+                "excludeSlashTmp":true,
+                "excludeTmpdirEnvVar":true,
+            },
             "cwd":"FIXTURE_CWD",
             "model":"fixture-model",
             "modelProvider":"fixture",
             "collaborationMode":{"mode":"default","settings":{"model":"fixture-model"}},
         });
         if let Some(value) = change {
-            settings[field] = value;
+            match field {
+                "excludeSlashTmp" | "excludeTmpdirEnvVar" => {
+                    settings["sandboxPolicy"][field] = value;
+                }
+                "unreadableSandbox" => settings["sandboxPolicy"] = value,
+                _ => settings[field] = value,
+            }
         }
         let notice = json!({"threadId":"thread-a", "threadSettings":settings})
             .to_string()
@@ -301,7 +316,14 @@ if [ ! -e "$root/fixture-first-turn" ]; then
     printf 'fixture-drift-read\n' >> "$wire"
 fi"#,
         );
-        let fixture = Fixture::new(&script, Some("thread-a"));
+        let fixture = Fixture::scripted(
+            &script,
+            Some("thread-a"),
+            Some("user"),
+            "fixture_strict_tmp=1",
+            "",
+            "turn-a",
+        );
         finished(fixture.turn()).await;
         assert_eq!(
             wire_frames(&fixture.wire())

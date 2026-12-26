@@ -44,6 +44,9 @@ while IFS= read -r input; do
                 transcript=",\"path\":\"$root/fixture-transcript.jsonl\""
             fi
             sandbox='{"type":"workspaceWrite","networkAccess":false,"writableRoots":[]}'
+            if [ "${fixture_strict_tmp:-}" = 1 ]; then
+                sandbox='{"type":"workspaceWrite","networkAccess":false,"writableRoots":[],"excludeSlashTmp":true,"excludeTmpdirEnvVar":true}'
+            fi
             if [ "${FIXTURE_WRAPPED:-}" = 1 ]; then
                 sandbox='{"type":"dangerFullAccess"}'
             fi
