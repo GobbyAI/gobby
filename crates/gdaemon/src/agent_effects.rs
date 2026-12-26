@@ -288,7 +288,7 @@ fn remove_local(
     if request.surface == LocalRemovalSurface::MissingRegistry {
         return match request.path.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                cleanup_targets(home, request, build_root)
+                cleanup_targets(home, request, pool, build_root)
             }
             _ => refused(
                 "Checkout path is no longer absent",
@@ -344,11 +344,21 @@ fn remove_local(
         }
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
+    let deadline = (request.surface == LocalRemovalSurface::HourlyExpiry)
+        .then(|| Instant::now() + Duration::from_secs(60));
+    if let Some(deadline) = deadline
+        && !expiry_safety::all_work_merged(request, deadline)
+    {
+        return refused(
+            "Cannot prove that all checkout work is saved and merged",
+            "checkout_expiry_unproven",
+        );
+    }
     let outcome = if request.surface == LocalRemovalSurface::Recovery {
         let outcome = request.recovery.as_ref().and_then(|reservation| {
             // This worker owns the host lock until Git and target cleanup both exit.
             tokio::runtime::Handle::current()
-                .block_on(reservation.with_current_row(pool, || remove_worktree(request)))
+                .block_on(reservation.with_current_row(pool, || remove_worktree(request, None)))
                 .ok()
                 .flatten()
         });
@@ -369,6 +379,15 @@ fn remove_local(
     {
         return outcome;
     }
+    cleanup_targets(home, request, pool, build_root)
+}
+
+fn cleanup_targets(
+    home: &Path,
+    request: &LocalWorkspaceRemove,
+    pool: &Pool,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
+) -> LocalRemoveOutcome {
     let cleanup_error = match build_root(home, pool) {
         Ok(build_root) => cargo_target::cleanup_checkout_cargo_target_dir(
             &build_root,

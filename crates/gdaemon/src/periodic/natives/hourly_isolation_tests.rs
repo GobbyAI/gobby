@@ -632,6 +632,7 @@ async fn unproven_checkout_results(
                 force_delete_branch: false,
                 merged_into: None,
                 surface: LocalRemovalSurface::HourlyExpiry,
+                recovery: None,
             })
             .await;
         refusals.push((checkout.clone(), outcome));

@@ -1,18 +1,22 @@
 //! Shared checkout deletion transaction for HTTP, MCP, and recovery.
 
+mod finalize;
+
 use crate::checkout_gate::Principal;
 use crate::effects::{
     DeliveryStage, LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome,
     LocalWorkspaceRemove, MachineEffects, RemoveOutcome, WorkspaceMode, WorkspaceRemove,
 };
+use crate::hourly_isolation::{self, Candidate};
 use crate::recovery::{RecoveryReservation, require_current};
+pub(crate) use finalize::{Finalization, RemovalIdentity, finalize_removed};
 use gobby_core::{
     admission::Caller,
     deployment::{resolve_links, resolve_user_path},
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     machine::read_machine_id_from_home,
-    postgres_pool::{FenceCapture, Pool, TransactionError},
+    postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
     project_metadata,
 };
 use serde_json::{Value, json};
@@ -73,7 +77,6 @@ pub(crate) enum Cleanup<'a> {
     StaleWorktree(&'a str),
     ExpiredWorktree(&'a str),
     StaleClone(&'a str),
-    Hourly(&'a Candidate),
 }
 
 impl Cleanup<'_> {
@@ -82,7 +85,6 @@ impl Cleanup<'_> {
             Self::StaleWorktree(version) => ("abandoned", version),
             Self::ExpiredWorktree(version) => ("merged", version),
             Self::StaleClone(version) => ("stale", version),
-            Self::Hourly(candidate) => ("merged", candidate.version.as_str()),
         };
         status == expected && version == selected
     }
@@ -178,6 +180,7 @@ pub(crate) async fn delete(
         Removal::Direct(surface),
     )
     .await
+    .map_err(|error| error.0)
 }
 
 pub(crate) async fn recover(
@@ -195,6 +198,7 @@ pub(crate) async fn recover(
         Removal::Recovery { version, authority },
     )
     .await
+    .map_err(|error| error.0)
 }
 
 pub(crate) async fn remove_cleanup(
@@ -208,7 +212,6 @@ pub(crate) async fn remove_cleanup(
     let kind = match cleanup {
         Cleanup::StaleWorktree(_) | Cleanup::ExpiredWorktree(_) => Kind::Worktree,
         Cleanup::StaleClone(_) => Kind::Clone,
-        Cleanup::Hourly(candidate) => candidate.kind,
     };
     remove(
         ctx,
@@ -232,8 +235,7 @@ pub(crate) async fn remove_hourly(
         Some(candidate.project),
         None,
         Options::default(),
-        LocalRemovalSurface::HourlyExpiry,
-        Some(Cleanup::Hourly(candidate)),
+        Removal::Hourly(candidate),
     )
     .await
 }
@@ -268,6 +270,7 @@ struct Reservation {
 enum Removal<'a> {
     Direct(LocalRemovalSurface),
     Cleanup(Cleanup<'a>),
+    Hourly(&'a Candidate),
     Recovery {
         version: &'a str,
         authority: &'a FenceCapture,
@@ -281,7 +284,7 @@ async fn remove(
     caller: Option<&Principal>,
     options: Options,
     removal: Removal<'_>,
-) -> Result<Outcome, DomainError> {
+) -> Result<Outcome, WriteError> {
     let (kind, id) = target;
     let pool = ctx
         .serve_pool()
@@ -293,13 +296,20 @@ async fn remove(
         .ok()
         .and_then(|id| id.parse::<Uuid>().ok())
         .ok_or_else(|| unavailable("machine identity unavailable"))?;
-    let (surface, cleanup, captured) = match removal {
-        Removal::Direct(surface) => (surface, None, None),
-        Removal::Cleanup(cleanup) => (LocalRemovalSurface::Mcp, Some(cleanup), None),
+    let (surface, cleanup, captured, hourly) = match removal {
+        Removal::Direct(surface) => (surface, None, None, None),
+        Removal::Cleanup(cleanup) => (LocalRemovalSurface::Mcp, Some(cleanup), None, None),
+        Removal::Hourly(candidate) => (
+            LocalRemovalSurface::HourlyExpiry,
+            None,
+            None,
+            Some(candidate),
+        ),
         Removal::Recovery { version, authority } => (
             LocalRemovalSurface::Recovery,
             None,
             Some((version, authority)),
+            None,
         ),
     };
     let recovery = captured.is_some();
@@ -385,7 +395,7 @@ async fn remove(
                 ))));
             }
             let remote = machine != local;
-            if remote
+            if (remote || hourly.is_some())
                 && matches!(kind, Kind::Worktree)
                 && crate::remote_stop::workspace_held_in(tx, id, machine)
                     .await
@@ -435,6 +445,32 @@ async fn remove(
             };
             if let Some((_, authority)) = captured {
                 require_current(authority)?;
+            }
+            if let Some(candidate) = hourly {
+                let Some(remove) = hourly_local_removal else {
+                    return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
+                };
+                if !hourly_isolation::expiry_candidate_is_current(&pool, tx, candidate).await? {
+                    return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
+                }
+                // Keep the row locked through local Git removal. If the daemon stops, the
+                // missing-path sweep can finalize a removed checkout without retrying Git.
+                let request = LocalWorkspaceRemove {
+                    project_id: row_project,
+                    mode: kind.mode(),
+                    path: PathBuf::from(&path),
+                    branch_name: branch,
+                    source_root: PathBuf::from(&source),
+                    base_branch: base,
+                    force: false,
+                    force_delete_branch: false,
+                    merged_into: None,
+                    surface,
+                    recovery: None,
+                };
+                let outcome =
+                    hourly_isolation::finish_local_expiry(tx, candidate, request, remove).await?;
+                return Ok(Err(outcome));
             }
             let version = if retain {
                 None
@@ -675,38 +711,18 @@ async fn remove(
         if let Some((_, authority)) = captured {
             require_current(authority)?;
         }
-        let artifact_id = format!("{}_id", kind.name());
-        if let Some(root) = index_root.as_deref().and_then(Path::to_str) {
-            let overlay: Uuid =
-                gobby_core::project::code_index_id_for_canonical_root(Path::new(root))
-                    .parse()
-                    .map_err(DomainError::internal)?;
-            tx.execute(
-                "DELETE FROM code_indexed_project_states s
-             WHERE s.machine_id=$1 AND s.project_id=$2 AND s.root_path=$3 AND s.project_id<>$4
-             AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=s.project_id)",
-                &[&machine, &overlay, &root, &row_project],
-            )
-            .await?;
-        }
-        let artifacts = tx
-            .execute(
-                &format!(
-                    "UPDATE task_artifacts SET {artifact_id}=NULL, {path_column}=NULL \
-                  WHERE {artifact_id}=$1"
-                ),
-                &[&id],
-            )
-            .await?;
-        tx.execute(
-            "UPDATE sessions SET workspace_path=NULL, workspace_generation=workspace_generation+1
-         WHERE project_id=$1 AND machine_id=$2 AND workspace_path=$3",
-            &[&row_project, &machine, &path],
-        )
-        .await?;
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE id=$1 AND status='deleting'"),
-            &[&id],
+        let checkout = RemovalIdentity {
+            kind,
+            id,
+            project: row_project,
+            machine,
+            path: &path,
+        };
+        let artifacts = finalize_removed(
+            tx,
+            checkout,
+            index_root.as_deref().and_then(Path::to_str),
+            Finalization::Reserved,
         )
         .await?;
         Ok(Outcome::Removed {

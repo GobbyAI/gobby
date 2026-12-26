@@ -24,7 +24,9 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::{
-    deletion::{self, CLEANUP_TASK_CLOSED, Kind, Outcome, RemovalIdentity, WriteError},
+    deletion::{
+        self, CLEANUP_TASK_CLOSED, Finalization, Kind, Outcome, RemovalIdentity, WriteError,
+    },
     effects::{
         LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
         PreparedLocalRemoval,
@@ -436,8 +438,13 @@ pub(crate) async fn finish_local_expiry(
     let branch = request.branch_name.clone();
     Ok(match remove(request).await {
         LocalRemoveOutcome::Removed => {
-            let artifacts =
-                deletion::finalize_removed(tx, candidate.identity(), Some(&candidate.path)).await?;
+            let artifacts = deletion::finalize_removed(
+                tx,
+                candidate.identity(),
+                Some(&candidate.path),
+                Finalization::Hourly,
+            )
+            .await?;
             Outcome::Removed {
                 id: candidate.id,
                 project: candidate.project,
@@ -473,6 +480,7 @@ async fn cleanup_absent_targets(effects: &dyn MachineEffects, candidate: &Candid
             force_delete_branch: false,
             merged_into: None,
             surface: LocalRemovalSurface::MissingRegistry,
+            recovery: None,
         })
         .await;
     if !matches!(outcome, LocalRemoveOutcome::Removed) {
@@ -507,7 +515,13 @@ async fn purge_missing(
         if !missing_candidate_is_current(pool, tx, candidate).await? {
             return Ok(false);
         }
-        deletion::finalize_removed(tx, candidate.identity(), Some(&candidate.path)).await?;
+        deletion::finalize_removed(
+            tx,
+            candidate.identity(),
+            Some(&candidate.path),
+            Finalization::Hourly,
+        )
+        .await?;
         Ok(true)
     })
     .await
