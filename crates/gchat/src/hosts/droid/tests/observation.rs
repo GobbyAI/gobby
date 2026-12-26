@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
@@ -13,6 +13,7 @@ pub(super) struct Observation {
     trace: Mutex<Vec<&'static str>>,
     gates: Mutex<Vec<Value>>,
     before_tool: Mutex<Option<Map<String, Value>>>,
+    pending_context: Mutex<Option<String>>,
 }
 
 impl Observation {
@@ -37,6 +38,10 @@ impl Observation {
     pub(super) fn answer_before_tool(&self, response: Map<String, Value>) {
         *self.before_tool.lock().unwrap() = Some(response);
     }
+
+    pub(super) fn stage_context(&self, text: &str) {
+        *self.pending_context.lock().unwrap() = Some(text.into());
+    }
 }
 
 impl LifecyclePort for Observation {
@@ -48,6 +53,24 @@ impl LifecyclePort for Observation {
         _: Instant,
     ) -> LifecycleFuture<'a, LifecyclePass> {
         Box::pin(async move {
+            if event == LifecycleEvent::BeforeAgent {
+                let context: Map<String, Value> = self
+                    .pending_context
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .map(|text| ("context".into(), json!(text)))
+                    .into_iter()
+                    .collect();
+                return LifecyclePass {
+                    decision: LifecycleDecision::Response(context.clone()),
+                    prompt_delivery: Some(PromptDelivery::new(
+                        session.session_id,
+                        context,
+                        Vec::new(),
+                    )),
+                };
+            }
             let decision = if event == LifecycleEvent::BeforeTool {
                 self.gates.lock().unwrap().push(Value::Object(data));
                 self.before_tool
@@ -60,8 +83,7 @@ impl LifecyclePort for Observation {
             };
             LifecyclePass {
                 decision,
-                prompt_delivery: (event == LifecycleEvent::BeforeAgent)
-                    .then(|| PromptDelivery::new(session.session_id, Map::new(), Vec::new())),
+                prompt_delivery: None,
             }
         })
     }
@@ -72,10 +94,12 @@ impl LifecyclePort for Observation {
         _: Instant,
     ) -> LifecycleFuture<'a, Result<(), LifecycleError>> {
         Box::pin(async move {
-            assert!(
-                delivery.pending().is_some(),
-                "duplicate delivery reservation"
-            );
+            let pending = delivery.pending().expect("duplicate delivery reservation");
+            if let Some(delivered) = pending.staged.get("context").and_then(Value::as_str) {
+                let mut context = self.pending_context.lock().unwrap();
+                assert_eq!(context.as_deref(), Some(delivered));
+                *context = None;
+            }
             self.trace.lock().unwrap().push("prompt delivered");
             delivery.mark_acknowledged();
             Ok(())

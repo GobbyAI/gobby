@@ -6,13 +6,16 @@ use std::time::Duration;
 
 use gobby_core::admission::Caller;
 use gobby_core::child::fake::Record;
-use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
+use gobby_core::family::websocket::{
+    WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+};
 use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
 use super::super::Host;
+use super::mode::ModeConfig;
 use super::observation::Observation;
 use crate::caller_turn::{CallerTurn, CallerTurnEnd};
 use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
@@ -36,6 +39,7 @@ pub(super) struct Fixture {
     ports: Arc<Ports>,
     output: Arc<Output>,
     observation: Arc<Observation>,
+    mode_config: Arc<ModeConfig>,
     dir: TempDir,
 }
 
@@ -59,7 +63,8 @@ impl Fixture {
             HashMap::from([("droid", provider)]),
         ));
         let observation = Arc::new(Observation::default());
-        let runtime = ChatRuntime::default()
+        let mode_config = Arc::new(ModeConfig::default());
+        let runtime = ChatRuntime::with_config_host(mode_config.clone())
             .with_turn_host(hosts.clone())
             .with_decision_host(hosts.clone())
             .with_lifecycle(observation.clone());
@@ -76,6 +81,7 @@ impl Fixture {
             ports,
             output,
             observation,
+            mode_config,
             dir,
         }
     }
@@ -111,6 +117,17 @@ impl Fixture {
         )
     }
 
+    pub(super) fn expected_resume(&self) -> Value {
+        json!({
+            "jsonrpc":"2.0", "type":"request", "factoryApiVersion":"1.0.0",
+            "factoryProtocolVersion":"1.25.0", "id":"gobby-init-1",
+            "method":"droid.initialize_session", "params":{
+                "machineId":"gobby-web-chat", "cwd":self.ports.cwd, "sessionId":"fixture-sdk-1",
+                "modelId":"fixture-model"
+            }
+        })
+    }
+
     pub(super) fn frames(&self) -> Vec<Value> {
         self.output.frames.lock().unwrap().clone()
     }
@@ -128,6 +145,10 @@ impl Fixture {
             panic!("fixture before-tool response must be an object");
         };
         self.observation.answer_before_tool(response);
+    }
+
+    pub(super) fn stage_context(&self, text: &str) {
+        self.observation.stage_context(text);
     }
 
     pub(super) async fn frame_of_type(&self, kind: &str) -> Value {
@@ -188,6 +209,36 @@ impl Fixture {
             .await
             .expect("fixture child stop must finish")
             .expect("fixture child must be reaped");
+    }
+
+    pub(super) async fn interrupt(&self) {
+        let connection = self.connection();
+        let frame = json!({"conversation_id":CONVERSATION});
+        tokio::time::timeout(
+            WAIT,
+            self.runtime.handle_turn(&connection, "stop_chat", &frame),
+        )
+        .await
+        .expect("fixture interrupt must finish")
+        .expect("fixture chat runtime handles stop")
+        .expect("fixture chat sink must accept the stop response");
+    }
+
+    pub(super) async fn set_mode(&self, mode: ChatMode, refuse_persist: bool) {
+        self.mode_config.refuse_persist(refuse_persist);
+        let frame = json!({"conversation_id":CONVERSATION,"mode":mode.as_str()});
+        self.runtime
+            .handle_configuration(&self.connection(), "set_mode", &frame)
+            .await
+            .expect("fixture chat sink must accept the mode response");
+    }
+
+    fn connection(&self) -> WsConnection {
+        WsConnection {
+            id: WsConnectionId::new(1),
+            caller: Caller::BreakGlass,
+            sender: self.output.clone(),
+        }
     }
 }
 

@@ -1,5 +1,9 @@
 #[path = "tests/fixture.rs"]
 mod fixture;
+#[path = "tests/interrupt.rs"]
+mod interrupt;
+#[path = "tests/mode.rs"]
+mod mode;
 #[path = "tests/observation.rs"]
 mod observation;
 #[path = "tests/permissions.rs"]
@@ -186,6 +190,69 @@ async fn child_receives_compaction_context_on_both_prompts_with_persona_only_on_
         fixture.record(2).is_none(),
         "the live child owns both turns"
     );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn partial_prompt_write_does_not_acknowledge_or_consume_owed_context() {
+    const OWED: &str = "private context staged by fixture hook";
+    let fixture = Fixture::new("", ChatMode::Bypass);
+    let retry = prompt(
+        2,
+        &fixture.expected_prompt(&format!("{OWED}\n\nnew message"), true),
+    );
+    let next = prompt(3, &fixture.expected_prompt("following message", false));
+    let mut resume_reply = initialized();
+    resume_reply["id"] = json!("gobby-init-1");
+    fixture.set_script(&format!(
+        "{START}reply-json {}\nexit-after-stdin-byte\n\
+         launch 2\nexpect-stdin-json {}\nstdout {resume_reply}\n\
+         expect-stdin-json {retry}\nstdout {}\nstdout {}\n\
+         expect-stdin-json {next}\nstdout {}\nstdout {}\nhang\n",
+        initialized(),
+        fixture.expected_resume(),
+        text(),
+        idle(),
+        text(),
+        idle(),
+    ));
+    fixture.stage_context(OWED);
+
+    assert_eq!(
+        fixture.turn("broken-write", &"x".repeat(256 * 1024)).await,
+        CallerTurnEnd::Finished
+    );
+    assert!(
+        fixture.trace().is_empty(),
+        "a partial write is never acknowledged"
+    );
+    assert_eq!(completed(&fixture.frames(), "broken-write"), 0);
+    assert!(fixture.record(1).is_some());
+    assert!(
+        fixture.record(2).is_none(),
+        "a partial prompt write is never replayed"
+    );
+
+    assert_eq!(
+        fixture.turn("recovered", "new message").await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(
+        fixture.turn("settled", "following message").await,
+        CallerTurnEnd::Finished
+    );
+    let frames = fixture.frames();
+    assert_eq!(completed(&frames, "recovered"), 1);
+    assert_eq!(completed(&frames, "settled"), 1);
+    assert_eq!(
+        fixture
+            .trace()
+            .iter()
+            .filter(|event| **event == "prompt delivered")
+            .count(),
+        2
+    );
+    assert!(!serde_json::to_string(&frames).unwrap().contains(OWED));
     fixture.stop().await;
 }
 

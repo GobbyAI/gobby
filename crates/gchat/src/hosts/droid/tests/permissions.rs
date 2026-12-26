@@ -3,9 +3,9 @@ use serde_json::{Value, json};
 use super::{Fixture, PROMPT, completed, idle, notification, start_and_read_prompt};
 use crate::caller_turn::CallerTurnEnd;
 use crate::ws_config::ChatMode;
-use crate::ws_decisions::{ChatDecision, DecisionOutcome, PlanDecision};
+use crate::ws_decisions::{ChatDecision, DecisionOutcome, PlanDecision, ToolDecision};
 
-fn request(tools: Vec<Value>) -> Value {
+pub(super) fn request(tools: Vec<Value>) -> Value {
     json!({
         "jsonrpc": "2.0", "type": "request", "factoryApiVersion": "1.0.0",
         "factoryProtocolVersion": "1.25.0", "method": "droid.request_permission",
@@ -23,11 +23,11 @@ fn tool(id: &str, name: &str, input: Value, kind: &str) -> Value {
     })
 }
 
-fn read(id: &str) -> Value {
+pub(super) fn read(id: &str) -> Value {
     tool(id, "Read", json!({"file_path":"README.md"}), "read")
 }
 
-fn reply(selected_option: &str) -> Value {
+pub(super) fn reply(selected_option: &str) -> Value {
     json!({
         "jsonrpc":"2.0", "type":"response", "factoryApiVersion":"1.0.0",
         "factoryProtocolVersion":"1.25.0", "id":"fixture-permission-1",
@@ -311,6 +311,73 @@ async fn edit_respects_the_stored_plan_ceiling() {
     );
     expect_permission(ChatMode::Bypass, vec![edit.clone()], "proceed_once").await;
     expect_permission(ChatMode::Plan, vec![edit], "cancel").await;
+}
+
+async fn in_flight_mode_change(refuse_persist: bool, expected_edit_reply: &str) {
+    let mut read_request = request(vec![read("read-1")]);
+    read_request["id"] = json!("first-read");
+    let mut read_reply = reply("proceed_once");
+    read_reply["id"] = json!("first-read");
+    let edit_request = request(vec![tool(
+        "edit-1",
+        "Edit",
+        json!({"file_path":"fixture.txt", "old_string":"before", "new_string":"after"}),
+        "write",
+    )]);
+    let script = format!(
+        "{}stdout {read_request}\nexpect-stdin-json {read_reply}\nstdout {edit_request}\n\
+         expect-stdin-json {}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        reply(expected_edit_reply),
+        idle(),
+    );
+    let fixture = Fixture::new(&script, ChatMode::Plan);
+    fixture.answer_before_tool(json!({"decision":"ask"}));
+    let turn = fixture.turn("mode-change", PROMPT);
+    tokio::pin!(turn);
+    let frame = tokio::select! {
+        _ = &mut turn => panic!("turn finished before its first permission was visible"),
+        frame = fixture.frame_of_type("tool_status") => frame,
+    };
+    assert_eq!(frame["status"], "pending_approval");
+    assert_eq!(frame["tool_call_id"], "read-1");
+    fixture.set_mode(ChatMode::Bypass, refuse_persist).await;
+    let frames = fixture.frames();
+    if refuse_persist {
+        assert!(frames.iter().any(|frame| frame["code"] == "FIXTURE_CONFIG"));
+    } else {
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["type"] == "mode_changed" && frame["mode"] == "bypass")
+        );
+    }
+    assert_eq!(
+        fixture
+            .decide(ChatDecision::Tool {
+                tool_call_id: "read-1",
+                decision: ToolDecision::Approve
+            })
+            .await,
+        DecisionOutcome::Quiet,
+    );
+    assert_eq!(turn.await, CallerTurnEnd::Finished);
+    assert_eq!(
+        completed(&fixture.frames(), "mode-change"),
+        1,
+        "child must see {expected_edit_reply}"
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn next_in_bound_edit_observes_the_settled_mode_change() {
+    in_flight_mode_change(false, "proceed_once").await;
+}
+
+#[tokio::test]
+async fn next_in_bound_edit_refuses_when_the_mode_change_is_unsettled() {
+    in_flight_mode_change(true, "cancel").await;
 }
 
 #[tokio::test]
