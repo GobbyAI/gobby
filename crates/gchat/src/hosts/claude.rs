@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use gobby_core::acp::PromptInput;
 use gobby_core::acp::claude::ClaudeEvent;
+use gobby_core::acp::{ClientError, PromptInput};
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -50,7 +50,7 @@ pub struct Host {
 struct Chat {
     target: TurnIdentity,
     port: Arc<dyn ClaudePort>,
-    /// The inputs of the next process.
+    /// The inputs of the next process. Held while a process starts or ends.
     launch: AsyncMutex<ProviderLaunch>,
     /// Held by whoever reads the CLI's events.
     reading: AsyncMutex<()>,
@@ -58,7 +58,10 @@ struct Chat {
 }
 
 struct ChatState {
+    /// It stays here until it is known to be gone.
     process: Option<Arc<Process>>,
+    /// A stop has begun, so no process may start or take a prompt.
+    stopped: bool,
     /// The next turn needs a new process.
     stale: bool,
     /// A prompt was sent and its Result has not been read.
@@ -105,6 +108,7 @@ impl Chat {
         let history = std::mem::replace(&mut launch.history, LaunchHistory::None);
         let state = ChatState {
             process: None,
+            stopped: false,
             stale: false,
             busy: false,
             model: launch.model.clone(),
@@ -133,17 +137,20 @@ impl Chat {
         self: &Arc<Self>,
         mode: Option<ChatMode>,
     ) -> Result<Arc<Process>, TurnStreamError> {
-        let old = {
-            let mut state = self.state();
-            match &state.process {
-                Some(process) if !state.stale && !state.busy => return Ok(process.clone()),
-                _ => state.process.take(),
-            }
-        };
-        if let Some(old) = old {
-            let _ = old.client.read().await.disconnect().await;
-        }
         let mut launch = self.launch.lock().await;
+        {
+            let state = self.state();
+            if state.stopped {
+                return Err(TurnStreamError::Internal);
+            }
+            if let Some(process) = &state.process
+                && !state.stale
+                && !state.busy
+            {
+                return Ok(process.clone());
+            }
+        }
+        self.end_process().await.map_err(|error| failure(&error))?;
         {
             let state = self.state();
             launch.model.clone_from(&state.model);
@@ -160,7 +167,32 @@ impl Chat {
         // The model can have changed while the process started.
         state.stale = state.model != launch.model;
         state.busy = false;
+        if state.stopped {
+            // The stop waits for `launch` and ends this process.
+            return Err(TurnStreamError::Internal);
+        }
         Ok(process)
+    }
+
+    /// End the process, if there is one. A call that is cut short can be repeated. The caller
+    /// holds `launch`, so no other process can take its place meanwhile.
+    async fn end_process(&self) -> Result<bool, ClientError> {
+        let Some(process) = self.state().process.clone() else {
+            return Ok(false);
+        };
+        process.client.read().await.disconnect().await?;
+        self.state().process = None;
+        Ok(true)
+    }
+
+    async fn stop(&self) -> Result<bool, ClientError> {
+        {
+            let mut state = self.state();
+            state.stopped = true;
+            state.turn = None;
+        }
+        let _launch = self.launch.lock().await;
+        self.end_process().await
     }
 
     /// History the next prompt owes. A failed read leaves it owed.
@@ -419,6 +451,8 @@ impl ProviderHost for Host {
         launch: ProviderLaunch,
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
+            // A chat that is still here may own a process.
+            self.stop(&request.target).await?;
             let config = LiveConfig {
                 mode: launch.permission_mode,
                 provider: Some("claude".into()),
@@ -483,16 +517,16 @@ impl ProviderHost for Host {
 
     fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async move {
-            let process = self.chats().remove(target).and_then(|chat| {
-                let mut state = chat.state();
-                state.turn = None;
-                state.process.take()
-            });
-            let Some(process) = process else {
+            let Some(chat) = self.chat(target) else {
                 return Ok(StopOutcome::AlreadyGone);
             };
-            let _ = process.client.read().await.disconnect().await;
-            Ok(StopOutcome::Stopped)
+            let ended = chat.stop().await.map_err(|_| UNAVAILABLE)?;
+            self.chats().remove(target);
+            Ok(if ended {
+                StopOutcome::Stopped
+            } else {
+                StopOutcome::AlreadyGone
+            })
         })
     }
 }
