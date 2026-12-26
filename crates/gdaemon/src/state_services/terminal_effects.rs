@@ -63,6 +63,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
         Self {
             ops: self.ops.under_lease(pool),
             invoke_budget: self.invoke_budget,
+            #[cfg(unix)]
+            native_gate: self.native_gate.clone(),
         }
     }
 
