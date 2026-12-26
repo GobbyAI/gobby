@@ -73,6 +73,7 @@ pub struct CodexThreadOptions {
     pub terminal_context: Option<Value>,
     pub model: Option<String>,
     pub approval_policy: Option<String>,
+    /// Setting the reviewer opts into checked start and requires explicit thread authority.
     pub approvals_reviewer: Option<String>,
     pub sandbox: Option<String>,
     pub ephemeral: bool,
@@ -313,23 +314,24 @@ impl CodexClient {
         &self,
         options: CodexThreadOptions,
     ) -> Result<CodexThread, ClientError> {
+        let authority = options
+            .approvals_reviewer
+            .as_ref()
+            .map(|_| ThreadAuthority::requested(&options))
+            .transpose()?;
         let cwd = options
             .cwd
             .as_ref()
             .map(|cwd| cwd.to_string_lossy().into_owned())
             .filter(|cwd| !cwd.is_empty());
-        let sandbox = options.sandbox.map(|sandbox| match sandbox.as_str() {
-            "readOnly" => "read-only".into(),
-            "workspaceWrite" => "workspace-write".into(),
-            "dangerFullAccess" => "danger-full-access".into(),
-            _ => sandbox,
-        });
+        let sandbox = options.sandbox.as_deref().map(sandbox_mode);
         let mut params = Map::new();
         for (key, value) in [
             ("cwd", cwd.clone()),
             ("model", options.model),
             ("approvalPolicy", options.approval_policy),
-            ("sandbox", sandbox),
+            ("approvalsReviewer", options.approvals_reviewer),
+            ("sandbox", sandbox.map(str::to_owned)),
         ] {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
                 params.insert(key.into(), value.into());
@@ -349,15 +351,21 @@ impl CodexClient {
             Some(Value::Object(context)) if !context.is_empty() => Some(context),
             _ => None,
         };
-        let start = Start {
+        let start = authority.is_none().then(|| Start {
             shared: &self.shared,
             id: lock(&self.shared.context).expect_thread(cwd.clone(), terminal_context.clone()),
-        };
+        });
         let result = self.shared.request("thread/start", params.into()).await?;
+        if let Some(authority) = authority {
+            authority.verify(&result, None)?;
+        }
         let data = &result["thread"];
         let thread = thread(data, "");
         let mut context = lock(&self.shared.context);
-        if !context.retired(start.id, &thread.id.0) {
+        if start
+            .as_ref()
+            .is_none_or(|start| !context.retired(start.id, &thread.id.0))
+        {
             remember_cwd(
                 &mut context,
                 &thread.id,
@@ -385,13 +393,30 @@ impl CodexClient {
         Ok(thread)
     }
 
-    #[cfg(test)]
+    /// Resume only after the server confirms the requested thread and authority.
     pub async fn resume_thread_with_options(
         &self,
-        _id: &SessionId,
-        _options: CodexThreadOptions,
+        id: &SessionId,
+        options: CodexThreadOptions,
     ) -> Result<CodexThread, ClientError> {
-        Err(ClientError::Unsupported("verified Codex resume".into()))
+        let authority = ThreadAuthority::requested(&options)?;
+        if id.0.is_empty() {
+            return Err(authority_refusal("thread.id"));
+        }
+        let mut params = json!({
+            "threadId": id.0,
+            "cwd": authority.cwd,
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "sandbox": authority.mode,
+        });
+        if let Some(model) = options.model.filter(|model| !model.is_empty()) {
+            params["model"] = model.into();
+        }
+        let result = self.shared.request("thread/resume", params).await?;
+        authority.verify(&result, Some(id))?;
+        remember_cwd(&mut lock(&self.shared.context), id, &[&result["cwd"]], None);
+        Ok(thread(&result["thread"], ""))
     }
 
     pub async fn list_threads(
@@ -648,6 +673,94 @@ fn start_failure(error: &str, stderr: &[u8], credentials: &[String]) -> ClientEr
         detail = format!("{detail}; stderr: {cut}{tail}");
     }
     ClientError::Launch(format!("Failed to start Codex app-server: {detail}"))
+}
+
+fn sandbox_mode(mode: &str) -> &str {
+    match mode {
+        "readOnly" => "read-only",
+        "workspaceWrite" => "workspace-write",
+        "dangerFullAccess" => "danger-full-access",
+        _ => mode,
+    }
+}
+
+fn authority_refusal(field: &str) -> ClientError {
+    ClientError::Refused(format!(
+        "Codex thread authority could not be verified for {field}"
+    ))
+}
+
+struct ThreadAuthority {
+    cwd: String,
+    mode: &'static str,
+    policy_type: &'static str,
+}
+
+impl ThreadAuthority {
+    fn requested(options: &CodexThreadOptions) -> Result<Self, ClientError> {
+        let cwd = options
+            .cwd
+            .as_deref()
+            .filter(|cwd| cwd.is_absolute())
+            .and_then(|cwd| cwd.to_str())
+            .ok_or_else(|| authority_refusal("cwd"))?;
+        if options.approval_policy.as_deref() != Some("on-request") {
+            return Err(authority_refusal("approvalPolicy"));
+        }
+        if options.approvals_reviewer.as_deref() != Some("user") {
+            return Err(authority_refusal("approvalsReviewer"));
+        }
+        let (mode, policy_type) = match options.sandbox.as_deref().map(sandbox_mode) {
+            Some("read-only") => ("read-only", "readOnly"),
+            Some("workspace-write") => ("workspace-write", "workspaceWrite"),
+            Some("danger-full-access") => ("danger-full-access", "dangerFullAccess"),
+            _ => return Err(authority_refusal("sandbox")),
+        };
+        Ok(Self {
+            cwd: cwd.into(),
+            mode,
+            policy_type,
+        })
+    }
+
+    fn verify(&self, reply: &Value, expected_id: Option<&SessionId>) -> Result<(), ClientError> {
+        let id = reply["thread"]["id"].as_str().filter(|id| !id.is_empty());
+        if id.is_none() || expected_id.is_some_and(|expected| id != Some(expected.0.as_str())) {
+            return Err(authority_refusal("thread.id"));
+        }
+        for (field, expected) in [
+            ("cwd", self.cwd.as_str()),
+            ("approvalPolicy", "on-request"),
+            ("approvalsReviewer", "user"),
+        ] {
+            if reply[field].as_str() != Some(expected) {
+                return Err(authority_refusal(field));
+            }
+        }
+        let sandbox = &reply["sandbox"];
+        if sandbox["type"].as_str() != Some(self.policy_type) {
+            return Err(authority_refusal("sandbox.type"));
+        }
+        // The wire defaults grant no network access or additional writable roots.
+        if sandbox.get("networkAccess").is_some_and(|value| {
+            value.as_bool() != Some(false) || self.policy_type == "dangerFullAccess"
+        }) {
+            return Err(authority_refusal("sandbox.networkAccess"));
+        }
+        if sandbox.get("writableRoots").is_some_and(|roots| {
+            self.policy_type != "workspaceWrite" || !roots.as_array().is_some_and(Vec::is_empty)
+        }) {
+            return Err(authority_refusal("sandbox.writableRoots"));
+        }
+        for field in ["excludeSlashTmp", "excludeTmpdirEnvVar"] {
+            if sandbox.get(field).is_some_and(|flag| {
+                self.policy_type != "workspaceWrite" || flag.as_bool().is_none()
+            }) {
+                return Err(authority_refusal("sandbox"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn string(value: &Value, default: &str) -> String {
