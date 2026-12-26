@@ -1,0 +1,144 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use gobby_core::acp::codex::{
+    CodexCallbacks, CodexClient, CodexLaunchOptions, CodexSandboxAuthority, CodexThread,
+    CodexThreadOptions,
+};
+use gobby_core::acp::{
+    ChildEnvironment, SandboxOptions, SandboxPrepare, SandboxRequest, SessionId,
+};
+use gobby_core::child::{BASE_ENV_ALLOW, EnvPolicy, compose_env};
+use serde_json::json;
+
+use super::Authority;
+use crate::hosts::UNAVAILABLE;
+use crate::hosts::launch::{ProviderLaunch, SandboxPolicy};
+use crate::ws_turn::TurnIdentity;
+
+#[derive(Default)]
+pub(super) struct ProcessConfig {
+    pub(super) executable: PathBuf,
+    pub(super) sandbox_prepare: Option<SandboxPrepare>,
+    pub(super) parent_env: Option<ChildEnvironment>,
+}
+
+pub(super) struct Connection {
+    pub(super) client: CodexClient,
+    pub(super) thread: CodexThread,
+    pub(super) authority: Arc<Authority>,
+    pub(super) retired: AtomicBool,
+}
+
+impl ProcessConfig {
+    pub(super) async fn connect(
+        &self,
+        target: &TurnIdentity,
+        launch: &ProviderLaunch,
+        resume: Option<&str>,
+        model: Option<String>,
+        callbacks: CodexCallbacks,
+    ) -> Result<Connection, String> {
+        let cwd = tokio::fs::canonicalize(&launch.cwd)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let cwd_text = cwd.to_str().ok_or(UNAVAILABLE)?;
+        let allow: Vec<_> = BASE_ENV_ALLOW
+            .iter()
+            .copied()
+            .chain(["CODEX_HOME"])
+            .collect();
+        let parent_env = match &self.parent_env {
+            Some(env) => compose_env(
+                env,
+                &EnvPolicy::Clear {
+                    allow: &allow,
+                    overlay: ChildEnvironment::new(),
+                },
+            ),
+            None => compose_env(
+                &std::env::vars_os().collect(),
+                &EnvPolicy::Clear {
+                    allow: &allow,
+                    overlay: ChildEnvironment::new(),
+                },
+            ),
+        };
+        let mut options = CodexLaunchOptions {
+            command: self.executable.clone(),
+            parent_env,
+            experimental_api: true,
+            ..CodexLaunchOptions::default()
+        };
+        let mut sandbox = CodexSandboxAuthority::WorkspaceWrite {
+            exclude_slash_tmp: false,
+            exclude_tmpdir_env_var: false,
+        };
+        let mut sandbox_mode = "workspace-write";
+        if let SandboxPolicy::Enabled(policy) = &launch.sandbox.policy {
+            let prepare = self.sandbox_prepare.as_ref().ok_or(UNAVAILABLE)?;
+            let argv = options.app_server_argv();
+            let prepared = prepare(SandboxRequest {
+                options: SandboxOptions {
+                    policy: policy.clone(),
+                    run_id: None,
+                },
+                provider: "codex".into(),
+                workspace: cwd.clone(),
+                prompt_file: None,
+                daemon_port: launch.daemon_port,
+                websocket_port: launch.websocket_port,
+                api_base: None,
+                argv: argv.clone(),
+                env: options.parent_env.clone(),
+            })
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+            if prepared.argv.len() > argv.len() && prepared.argv.ends_with(&argv) {
+                sandbox = CodexSandboxAuthority::DangerFullAccess;
+                sandbox_mode = "danger-full-access";
+            } else if policy["mode"].as_str() == Some("restrictive") {
+                sandbox = CodexSandboxAuthority::ReadOnly;
+                sandbox_mode = "read-only";
+            }
+            options.prepared_launch = Some(prepared);
+        }
+        let resume = resume.map(|id| SessionId(id.into()));
+        let authority = Authority::new(cwd_text.into(), resume.clone(), sandbox);
+        let client = CodexClient::connect(options, callbacks)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        client.register_notification_observer("thread/settings/updated", authority.observer());
+        let thread_options = CodexThreadOptions {
+            cwd: Some(cwd),
+            terminal_context: Some(json!({
+                "gobby_session_id": target.session_id,
+                "gobby_web_chat_child": "1",
+            })),
+            model,
+            approval_policy: Some("on-request".into()),
+            approvals_reviewer: Some("user".into()),
+            sandbox: Some(sandbox_mode.into()),
+            experimental_raw_events: true,
+            ..CodexThreadOptions::default()
+        };
+        let thread = match resume {
+            Some(id) => client.resume_thread_with_options(&id, thread_options).await,
+            None => client.start_thread(thread_options).await,
+        };
+        if let Ok(thread) = thread
+            && let Some(sandbox) = thread.sandbox_authority
+            && authority.bind(thread.id.clone(), sandbox)
+        {
+            return Ok(Connection {
+                client,
+                thread,
+                authority,
+                retired: AtomicBool::new(false),
+            });
+        }
+        let _ = client.stop().await;
+        Err(UNAVAILABLE.into())
+    }
+}

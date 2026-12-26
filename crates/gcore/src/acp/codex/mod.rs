@@ -33,8 +33,10 @@ mod prepared_launch_tests;
 mod process_launch;
 mod rpc;
 mod run;
+mod sandbox_authority;
 
 pub use run::CodexRun;
+pub use sandbox_authority::CodexSandboxAuthority;
 
 /// `SubprocessStderrDrain.wait_finished` and `compact_stderr` (`subprocess_stderr.py:17,119`).
 const STDERR_GRACE: Duration = Duration::from_millis(100);
@@ -105,6 +107,8 @@ pub struct CodexThread {
     pub created_at: i64,
     pub path: Option<String>,
     pub ephemeral: bool,
+    /// Effective sandbox policy when the thread was started or resumed with authority checks.
+    pub sandbox_authority: Option<CodexSandboxAuthority>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -370,11 +374,14 @@ impl CodexClient {
             id: lock(&self.shared.context).expect_thread(cwd.clone(), terminal_context.clone()),
         });
         let result = self.shared.request("thread/start", params.into()).await?;
-        if let Some(authority) = authority {
-            authority.verify(&result, None)?;
-        }
+        let sandbox_authority = authority
+            .map(|authority| authority.verify(&result, None))
+            .transpose()?;
         let data = &result["thread"];
-        let thread = thread(data, "");
+        let thread = CodexThread {
+            sandbox_authority,
+            ..thread(data, "")
+        };
         let mut context = lock(&self.shared.context);
         if start
             .as_ref()
@@ -428,9 +435,12 @@ impl CodexClient {
             params["model"] = model.into();
         }
         let result = self.shared.request("thread/resume", params).await?;
-        authority.verify(&result, Some(id))?;
+        let sandbox_authority = Some(authority.verify(&result, Some(id))?);
         remember_cwd(&mut lock(&self.shared.context), id, &[&result["cwd"]], None);
-        Ok(thread(&result["thread"], ""))
+        Ok(CodexThread {
+            sandbox_authority,
+            ..thread(&result["thread"], "")
+        })
     }
 
     pub async fn list_threads(
@@ -753,7 +763,11 @@ impl ThreadAuthority {
         })
     }
 
-    fn verify(&self, reply: &Value, expected_id: Option<&SessionId>) -> Result<(), ClientError> {
+    fn verify(
+        &self,
+        reply: &Value,
+        expected_id: Option<&SessionId>,
+    ) -> Result<CodexSandboxAuthority, ClientError> {
         let id = reply["thread"]["id"].as_str().filter(|id| !id.is_empty());
         if id.is_none() || expected_id.is_some_and(|expected| id != Some(expected.0.as_str())) {
             return Err(authority_refusal("thread.id"));
@@ -771,25 +785,7 @@ impl ThreadAuthority {
         if sandbox["type"].as_str() != Some(self.policy_type) {
             return Err(authority_refusal("sandbox.type"));
         }
-        // The wire defaults grant no network access or additional writable roots.
-        if sandbox.get("networkAccess").is_some_and(|value| {
-            value.as_bool() != Some(false) || self.policy_type == "dangerFullAccess"
-        }) {
-            return Err(authority_refusal("sandbox.networkAccess"));
-        }
-        if sandbox.get("writableRoots").is_some_and(|roots| {
-            self.policy_type != "workspaceWrite" || !roots.as_array().is_some_and(Vec::is_empty)
-        }) {
-            return Err(authority_refusal("sandbox.writableRoots"));
-        }
-        for field in ["excludeSlashTmp", "excludeTmpdirEnvVar"] {
-            if sandbox.get(field).is_some_and(|flag| {
-                self.policy_type != "workspaceWrite" || flag.as_bool().is_none()
-            }) {
-                return Err(authority_refusal("sandbox"));
-            }
-        }
-        Ok(())
+        CodexSandboxAuthority::parse(sandbox).map_err(authority_refusal)
     }
 }
 
@@ -805,6 +801,7 @@ fn thread(data: &Value, default_id: &str) -> CodexThread {
         created_at: data["createdAt"].as_i64().unwrap_or(0),
         path: data["path"].as_str().map(str::to_owned),
         ephemeral: truthy(&data["ephemeral"]),
+        sandbox_authority: None,
     }
 }
 

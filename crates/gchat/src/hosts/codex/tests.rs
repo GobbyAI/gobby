@@ -45,14 +45,19 @@ fn target() -> TurnIdentity {
     }
 }
 
-// The Codex host has no process configuration at RED. Keep the test constructor
-// on the real type so the tests run against the existing refusal.
 fn host_with_executable(
-    _executable: PathBuf,
-    _sandbox_prepare: Option<SandboxPrepare>,
-    _parent_env: Option<ChildEnvironment>,
+    executable: PathBuf,
+    sandbox_prepare: Option<SandboxPrepare>,
+    parent_env: Option<ChildEnvironment>,
 ) -> Host {
-    Host
+    Host {
+        process: super::ProcessConfig {
+            executable,
+            sandbox_prepare,
+            parent_env,
+        },
+        ..Host::default()
+    }
 }
 
 struct Ports {

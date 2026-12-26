@@ -189,7 +189,7 @@ impl ChatHosts {
             ports,
             HashMap::from([
                 ("claude", Arc::new(claude::Host) as Arc<dyn ProviderHost>),
-                ("codex", Arc::new(codex::Host)),
+                ("codex", Arc::new(codex::Host::default())),
                 ("grok", Arc::new(acp::Host)),
                 ("droid", Arc::new(droid::Host)),
                 ("agy", Arc::new(agy::Host)),
