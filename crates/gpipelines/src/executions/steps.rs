@@ -286,12 +286,28 @@ impl ExecutionStore {
         };
         let status_text = status.as_str();
         let waiting = StepStatus::WaitingApproval.as_str();
-        // One conditional UPDATE: the statement that matches the token also clears it,
-        // so concurrent consumers cannot both win. `IS NOT DISTINCT FROM` keeps
-        // Python's `project_id IS NULL` for an unscoped store.
+        // Lock the matching row before consulting the database clock. A decision
+        // that waited on another transaction must still be live when it gets the lock.
+        // Clearing the scoped token in the same statement allows only one consumer.
         let row = self
             .write_opt(
-                "UPDATE step_executions
+                "WITH locked AS MATERIALIZED (
+                     SELECT id, started_at, approval_timeout_seconds
+                     FROM step_executions
+                     WHERE approval_token = $5
+                       AND status = $6
+                       AND execution_id IN (
+                           SELECT id FROM pipeline_executions
+                           WHERE project_id IS NOT DISTINCT FROM $7::uuid
+                       )
+                     FOR UPDATE
+                 ), eligible AS MATERIALIZED (
+                     SELECT id FROM locked
+                     WHERE started_at IS NULL OR approval_timeout_seconds IS NULL
+                        OR started_at + approval_timeout_seconds * INTERVAL '1 second'
+                           > clock_timestamp()
+                 )
+                 UPDATE step_executions
                  SET status = $1,
                      approval_token = NULL,
                      approved_by = $2::text,
@@ -299,12 +315,7 @@ impl ExecutionStore {
                      error = $4::text,
                      completed_at = CASE WHEN $3::boolean THEN NULL
                                          ELSE statement_timestamp() END
-                 WHERE approval_token = $5
-                   AND status = $6
-                   AND execution_id IN (
-                       SELECT id FROM pipeline_executions
-                       WHERE project_id IS NOT DISTINCT FROM $7::uuid
-                   )
+                 WHERE id IN (SELECT id FROM eligible)
                  RETURNING *",
                 &[
                     &status_text,

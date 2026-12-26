@@ -102,12 +102,20 @@ pub fn bad_gateway(target: impl std::fmt::Display, error: impl Error) -> Respons
 }
 
 /// Python's 404 for a request no route claims, which the no-worker form answers where the
-/// worker form would proxy. The log names the method and the path, never the query.
+/// worker form would proxy. The log omits query strings and pipeline decision tokens.
 pub fn not_found<B>(request: &axum::http::Request<B>) -> Response<Body> {
+    let decoded = super::request_path::of(request);
+    let path = if decoded.starts_with("/api/pipelines/approve/") {
+        "/api/pipelines/approve/<redacted>"
+    } else if decoded.starts_with("/api/pipelines/reject/") {
+        "/api/pipelines/reject/<redacted>"
+    } else {
+        request.uri().path()
+    };
     tracing::info!(
         target: "gobby.daemon",
         method = %request.method(),
-        path = %request.uri().path(),
+        path = %path,
         "no route claims this request"
     );
     json_response(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}), false)

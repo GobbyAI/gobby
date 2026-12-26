@@ -214,6 +214,18 @@ impl Fixture {
             .expect("run fixture SQL");
     }
 
+    pub fn query_one(
+        &self,
+        query: &str,
+        params: &[&(dyn postgres::types::ToSql + Sync)],
+    ) -> postgres::Row {
+        self.client
+            .lock()
+            .unwrap()
+            .query_one(query, params)
+            .expect("query fixture row")
+    }
+
     pub fn pool(&self) -> Arc<Pool> {
         Arc::clone(&self.pool)
     }

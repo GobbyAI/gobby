@@ -3672,6 +3672,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "futures-util",
  "gobby-core",
  "gobby-runtime",
  "gobby-templates",

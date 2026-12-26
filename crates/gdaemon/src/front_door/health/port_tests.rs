@@ -1,5 +1,6 @@
 //! The public health contract at the actual front door, without a worker or pool.
 
+use std::io::{Read, Seek};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
@@ -17,7 +18,7 @@ use gobby_core::{
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{BackendState, HealthFamily, SERVED_BY_HEADER};
+use super::{BackendState, HealthFamily, SERVED_BY_HEADER, not_found};
 use crate::{
     front_door::{
         FrontDoor, FrontDoorState,
@@ -32,6 +33,35 @@ use crate::{
 
 const TARGET: &str = "127.0.0.1:9";
 const WAIT: &str = "waiting for the active daemon lease";
+
+#[test]
+fn pipeline_decision_fallback_redacts_tokens_in_logs() {
+    let mut log = tempfile::tempfile().expect("isolated log capture");
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(log.try_clone().expect("clone log writer"))
+        .finish();
+    let token = "synthetic-approval-token-that-must-not-be-logged";
+    let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    tracing::subscriber::with_default(subscriber, || {
+        for action in ["approve", "%72eject"] {
+            let request = Request::post(format!("/api/pipelines/{action}/{token}"))
+                .body(())
+                .expect("decision target");
+            assert_eq!(not_found(&request).status(), StatusCode::NOT_FOUND);
+        }
+    });
+    log.rewind().expect("rewind captured log");
+    let mut captured = String::new();
+    log.read_to_string(&mut captured)
+        .expect("read captured log");
+    assert_eq!(captured.matches("no route claims this request").count(), 2);
+    assert!(!captured.contains(token), "approval token reached the log");
+    assert_eq!(captured.matches("method=POST").count(), 2);
+    assert!(captured.contains("path=/api/pipelines/approve/<redacted>"));
+    assert!(captured.contains("path=/api/pipelines/reject/<redacted>"));
+}
 
 struct FixtureKey(String);
 

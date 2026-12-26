@@ -24,6 +24,7 @@ url = "2"
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
 gobby-test-support = { path = "../gtest-support" }
 postgres = { version = "0.19", features = ["with-uuid-1"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }

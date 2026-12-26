@@ -379,12 +379,17 @@ fn approve_after_cancel_returns_the_cancelled_run() {
             .update_execution_status(run, ExecutionStatus::Cancelled, None, None),
     )
     .expect("cancel the run");
+    let cancelled = fx.execution(run).expect("persisted cancelled run");
     let runner = Runner::new();
     let events = Events::new();
     let executor = executor(&fx, &runner).with_events(events.clone());
     let result = fx.run(executor.approve(TOKEN, Some(REVIEWER), scope()));
     assert_eq!(outcome_without(&result, TOKEN), "ok:cancelled");
-    assert_eq!(result.ok().map(|execution| execution.id), Some(run));
+    assert_eq!(
+        result.expect("terminal resume returns the persisted row"),
+        cancelled
+    );
+    assert_eq!(fx.execution(run).as_ref(), Some(&cancelled));
     assert_approved_but_not_run(&fx, run);
     assert!(runner.commands().is_empty());
     assert_eq!(
