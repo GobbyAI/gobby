@@ -4,11 +4,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::SystemTime;
 
-use chrono::{DateTime, SecondsFormat, SubsecRound as _, Timelike as _, Utc};
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 
 use crate::durable_file::durable_replace;
 use crate::json::{Json, indent::dumps2};
@@ -97,18 +96,11 @@ pub fn write_freeze(
     git_common_dir: &Path,
     request: FreezeRequest<'_>,
 ) -> io::Result<LandingFreeze> {
-    // Python stamps whole microseconds.
-    let now = DateTime::<Utc>::from(SystemTime::now()).trunc_subsecs(6);
-    let precision = if now.nanosecond() == 0 {
-        SecondsFormat::Secs
-    } else {
-        SecondsFormat::Micros
-    };
     let freeze = LandingFreeze {
         on: request.on,
         reason: request.reason.to_owned(),
         set_by_session_id: Some(request.session_id.to_owned()),
-        set_at: Some(now.to_rfc3339_opts(precision, false)),
+        set_at: Some(python_utc_timestamp(OffsetDateTime::now_utc())),
         task_id: request.task_id.map(str::to_owned),
     };
     let text = |value: &Option<String>| value.clone().map_or(Json::Null, Json::Str);
@@ -128,4 +120,22 @@ pub fn write_freeze(
         0o600,
     )?;
     Ok(freeze)
+}
+
+fn python_utc_timestamp(now: OffsetDateTime) -> String {
+    let mut value = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let micros = now.microsecond();
+    if micros != 0 {
+        value.push_str(&format!(".{micros:06}"));
+    }
+    value.push_str("+00:00");
+    value
 }
