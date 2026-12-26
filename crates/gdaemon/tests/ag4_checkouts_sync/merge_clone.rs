@@ -1,4 +1,4 @@
-use super::{Base, CLONE, Fixture, MACHINE, PROJECT, api_key, clone_status, git};
+use super::{Base, CLONE, Fixture, MACHINE, PROJECT, api_key, clone_status, git as fixture_git};
 use anyhow::{Context, Result};
 use gobby_agents::checkout_merge_test::{self, Effect, Observer};
 use serde_json::{Value, json};
@@ -13,6 +13,12 @@ use crate::ag4_checkouts_fence::{arm, rebind, rotate};
 
 const UNKNOWN: &str =
     include_str!("../../../../tests/contracts/v3/worktrees_clone_merge_unknown.json");
+
+fn git(directory: &Path, arguments: &[&str]) -> Result<String> {
+    Ok(fixture_git(directory, arguments)?
+        .trim_end_matches('\n')
+        .to_owned())
+}
 
 async fn call(fixture: &Fixture, arguments: &Value) -> Value {
     fixture
@@ -548,6 +554,29 @@ fn temporary_ref(target: &Path) -> Result<String> {
     Ok(reference)
 }
 
+fn operation_record(fixture: &Fixture) -> std::path::PathBuf {
+    fixture
+        .root
+        .join("gobby/checkout-merge")
+        .join(format!("{MACHINE}-{PROJECT}-{CLONE}.json"))
+}
+
+fn assert_recovery(reply: &Value, record: &Path, reference: &str) {
+    assert_eq!(reply["error_code"], "merge_unsettled", "{reply}");
+    assert_eq!(
+        reply["operation_record"].as_str(),
+        record.to_str(),
+        "{reply}"
+    );
+    assert_eq!(reply["temporary_ref"], reference, "{reply}");
+    assert!(
+        reply["recovery"]
+            .as_str()
+            .is_some_and(|guidance| guidance.contains("restore")),
+        "{reply}"
+    );
+}
+
 async fn lease_at_effect(effect: Effect, supersede: bool) -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
     let target = fixture.root.join("checkout");
@@ -894,10 +923,8 @@ async fn unreadable_operation_record_refuses_retry_and_preserves_the_fetched_ref
     let (mut operation, mut observer) = observe_effect(&fixture, Effect::Merge);
     observed(&mut operation, &mut observer, Effect::Merge).await?;
     let reference = temporary_ref(&target)?;
-    let record = fixture
-        .root
-        .join("gobby/checkout-merge")
-        .join(format!("{MACHINE}-{PROJECT}-{CLONE}.json"));
+    let record = operation_record(&fixture);
+    let record_bytes = std::fs::read(&record)?;
     let mode = std::fs::metadata(&record)?.permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     operation.abort();
@@ -906,11 +933,16 @@ async fn unreadable_operation_record_refuses_retry_and_preserves_the_fetched_ref
     std::fs::write(&record, b"incomplete fixture record\n")?;
 
     let retry = merge(&fixture).await;
-    assert_eq!(retry["error_code"], "merge_unsettled", "{retry}");
+    assert_recovery(&retry, &record, &reference);
     assert_eq!(git(&target, &["rev-parse", &reference])?, source);
     assert_eq!(git(&target, &["rev-parse", "HEAD"])?, target_head);
     assert_eq!(fixture.rows().await?, rows);
-    assert_eq!(std::fs::read(record)?, b"incomplete fixture record\n");
+    assert_eq!(std::fs::read(&record)?, b"incomplete fixture record\n");
+    std::fs::write(&record, record_bytes)?;
+    let recovered = merge(&fixture).await;
+    assert_eq!(recovered["success"], true, "{recovered}");
+    assert_eq!(clone_status(&fixture).await?, "merged");
+    assert_no_temporary_refs(&target)?;
     Ok(())
 }
 
@@ -921,6 +953,7 @@ async fn unchanged_head_alone_does_not_authorize_retry_after_index_changes() -> 
     let target_head = git(&target, &["rev-parse", "HEAD"])?;
     let source = commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
     let rows = fixture.rows().await?;
+    let original = std::fs::read(target.join("tracked.txt"))?;
     let (mut operation, mut observer) = observe_effect(&fixture, Effect::Merge);
     observed(&mut operation, &mut observer, Effect::Merge).await?;
     let reference = temporary_ref(&target)?;
@@ -932,10 +965,59 @@ async fn unchanged_head_alone_does_not_authorize_retry_after_index_changes() -> 
     let index = git(&target, &["ls-files", "--stage"])?;
 
     let retry = merge(&fixture).await;
-    assert_eq!(retry["error_code"], "merge_unsettled", "{retry}");
+    assert_recovery(&retry, &operation_record(&fixture), &reference);
     assert_eq!(git(&target, &["rev-parse", &reference])?, source);
     assert_eq!(git(&target, &["rev-parse", "HEAD"])?, target_head);
     assert_eq!(git(&target, &["ls-files", "--stage"])?, index);
     assert_eq!(fixture.rows().await?, rows);
+    std::fs::write(target.join("tracked.txt"), original)?;
+    git(&target, &["add", "--", "tracked.txt"])?;
+    let recovered = merge(&fixture).await;
+    assert_eq!(recovered["success"], true, "{recovered}");
+    assert_no_temporary_refs(&target)?;
+    assert_eq!(clone_status(&fixture).await?, "merged");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_stash_reports_and_retains_its_exact_oid_before_retry() -> Result<()> {
+    let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
+    let target = fixture.root.join("checkout");
+    let source = commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
+    std::fs::create_dir(target.join(".gobby"))?;
+    let target_head = commit_file(&target, ".gobby/synthetic-sync.txt", "clean sync\n")?;
+    let metadata = target.join(".gobby/synthetic-sync.txt");
+    std::fs::write(&metadata, "retain these changes\n")?;
+    let rows = fixture.rows().await?;
+    let (mut operation, mut observer) = observe_effect(&fixture, Effect::Merge);
+    observed(&mut operation, &mut observer, Effect::Merge).await?;
+    let reference = temporary_ref(&target)?;
+    let stash = git(&target, &["rev-parse", "refs/stash"])?;
+    assert_eq!(git(&target, &["rev-parse", &reference])?, source);
+    assert_eq!(std::fs::read_to_string(&metadata)?, "clean sync\n");
+    assert_eq!(
+        git(
+            &target,
+            &["show", &format!("{stash}:.gobby/synthetic-sync.txt")]
+        )?,
+        "retain these changes"
+    );
+    operation.abort();
+    assert!(operation.await.expect_err("cancelled merge").is_cancelled());
+    drop(observer);
+
+    let retry = merge(&fixture).await;
+    assert_recovery(&retry, &operation_record(&fixture), &reference);
+    assert_eq!(retry["stash_sha"], stash, "{retry}");
+    assert_eq!(git(&target, &["rev-parse", "refs/stash"])?, stash);
+    assert_eq!(git(&target, &["rev-parse", "HEAD"])?, target_head);
+    assert_eq!(fixture.rows().await?, rows);
+
+    git(&target, &["stash", "apply", "--index", &stash])?;
+    let recovered = merge(&fixture).await;
+    assert_eq!(recovered["success"], true, "{recovered}");
+    assert_eq!(std::fs::read_to_string(metadata)?, "retain these changes\n");
+    assert_eq!(git(&target, &["rev-parse", "refs/stash"])?, stash);
+    assert_no_temporary_refs(&target)?;
     Ok(())
 }

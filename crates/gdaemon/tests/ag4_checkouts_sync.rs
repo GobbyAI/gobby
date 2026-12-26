@@ -25,6 +25,9 @@ use uuid::Uuid;
 #[cfg(unix)]
 #[path = "ag4_checkouts_sync/merge_clone.rs"]
 mod merge_clone;
+#[cfg(unix)]
+#[path = "ag4_checkouts_sync/merge_clone_lock.rs"]
+mod merge_clone_lock;
 
 pub(crate) const PROJECT: Uuid = uuid::uuid!("b4481904-7270-4b2d-af72-4b5ce8bf119a");
 pub(crate) const MACHINE: Uuid = uuid::uuid!("87a74ce1-9d33-469a-b5dc-22b0a940e11f");
