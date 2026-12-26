@@ -10,6 +10,7 @@ use axum::routing::get;
 use gobby_core::admission::AgentClaims;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -25,8 +26,11 @@ const SPA: &str = "<main>class B SPA</main>";
 struct LiveTestProject;
 
 impl CapabilityLiveness for LiveTestProject {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { claims.project_id == PROJECT })
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(claims.project_id == PROJECT) })
     }
 }
 

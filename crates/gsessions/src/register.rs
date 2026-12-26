@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::events::StatusEffects;
 use crate::hook_rows::HookMutationScope;
+use crate::hook_rows::run_hook::{RunConversation, VerifiedRun, may_register};
 use crate::http::truthy;
 use crate::model::{SessionRow, terminal_context};
 use crate::mutate::{
@@ -119,6 +120,8 @@ pub(crate) struct RegistrationDetails<'a> {
     pub terminal_context: Option<&'a Map<String, Value>>,
     pub workflow_name: Option<&'a str>,
     pub workspace_path: Option<&'a str>,
+    /// The verified run whose hook registers, which may register only its own conversation.
+    pub run: Option<VerifiedRun>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +138,8 @@ pub(crate) enum RegisterError {
     Disappeared,
     #[error("the bound hook session changed before registration")]
     BindingChanged,
+    #[error("the run may not register that conversation")]
+    RunRefused,
     #[error(transparent)]
     Storage(#[from] TransactionError),
 }
@@ -204,6 +209,19 @@ pub async fn register_session_in(
             .await?
             .row,
     )
+}
+
+/// Run a registration's whole transaction once more when its session row went while it waited
+/// for the variable lock. That lock is the last in the order, so only a new transaction can
+/// look for the identity again.
+pub(crate) async fn retry_disappeared<T, F>(register: impl Fn() -> F) -> Result<T, RegisterError>
+where
+    F: Future<Output = Result<T, RegisterError>>,
+{
+    match register().await {
+        Err(RegisterError::Disappeared) => register().await,
+        answer => answer,
+    }
 }
 
 /// Create the session, or reuse the row that already holds its external identity. A row
@@ -300,32 +318,36 @@ pub(crate) async fn register_with_details(
 
     let mut existing = find(tx, registration, Some(registration.project_id)).await?;
     if existing.is_none() && details.reuse_any_project {
-        if let Some(elsewhere) = find(tx, registration, None).await? {
-            let statement = format!("{SELECT_SESSIONS} WHERE s.id = $1 FOR UPDATE OF s");
-            existing = tx.query_opt_as(&statement, &[&elsewhere.id]).await?;
-            if existing.is_none() {
-                return Err(RegisterError::Disappeared);
-            }
-        }
+        existing = find(tx, registration, None).await?;
     } else if existing.is_none() {
         tx.acquire_lock(&SessionLock::Recovery(registration.project_id))
             .await?;
-        if let Some(elsewhere) = find(tx, registration, None).await? {
-            existing = move_to_project(tx, elsewhere.id, registration.project_id).await?;
+        if let Some(elsewhere) = newest(tx, registration, None).await? {
+            // The move takes the sequence lock, which comes before the variable lock.
+            tx.acquire_lock(&SessionLock::Sequence(registration.project_id))
+                .await?;
+            tx.acquire_lock(&SessionVariableMutation {
+                session_id: elsewhere,
+            })
+            .await?;
+            identified(tx, registration, elsewhere, None).await?;
+            existing = move_to_project(tx, elsewhere, registration.project_id).await?;
             if existing.is_none() {
                 return Err(RegisterError::Disappeared);
             }
         }
     }
     if let Some(existing) = existing {
+        refuse_foreign_run(tx, registration, details.run).await?;
         return reuse(tx, registration, existing, missing_transcript, details, now).await;
     }
 
     let id = Uuid::new_v4();
     let parent = sanitized_parent(tx, id, registration.parent_session_id).await?;
     let sequence = allocate_sequence(tx, registration.project_id).await?;
+    refuse_foreign_run(tx, registration, details.run).await?;
     // A writer outside the registration lock can take the identity first. The insert then
-    // writes nothing and the winning row is reused.
+    // writes nothing and the winning row is reused, but never by a run's hook.
     let inserted = tx
         .execute(
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id,
@@ -359,6 +381,9 @@ pub(crate) async fn register_with_details(
         )
         .await?;
     if inserted == 0 {
+        if details.run.is_some() {
+            return Err(RegisterError::RunRefused);
+        }
         let winner = find(tx, registration, Some(registration.project_id))
             .await?
             .ok_or(RegisterError::Disappeared)?;
@@ -431,35 +456,95 @@ async fn refuse_foreign_owner(
     }
 }
 
+/// Refuse a verified run's hook a conversation that is not its run's. Its row can have moved
+/// since the hook was admitted.
+async fn refuse_foreign_run(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    run: Option<VerifiedRun>,
+) -> Result<(), RegisterError> {
+    let Some(by) = run else {
+        return Ok(());
+    };
+    let reported = RunConversation {
+        by,
+        source: registration.source,
+        conversation: registration.external_id,
+    };
+    if may_register(tx, &reported).await? {
+        Ok(())
+    } else {
+        Err(RegisterError::RunRefused)
+    }
+}
+
 /// The row holding this external identity in `project`, or the most recently updated one
 /// in any project.
 ///
-/// The row in `project` stays locked until the transaction ends, so `reuse` decides on a
-/// status that no other writer can change. A row from elsewhere is locked by its move.
+/// It stays locked until the transaction ends, so `reuse` decides on a status that no other
+/// writer can change. `reuse` can bring an ended session back, so the session's variable lock
+/// comes before its row.
 async fn find(
     tx: &Transaction<'_>,
     registration: &Registration<'_>,
     project: Option<Uuid>,
-) -> Result<Option<SessionRow>, TransactionError> {
-    let lock = if project.is_some() {
-        " FOR UPDATE OF s"
-    } else {
-        ""
+) -> Result<Option<SessionRow>, RegisterError> {
+    let Some(session_id) = newest(tx, registration, project).await? else {
+        return Ok(None);
     };
+    tx.acquire_lock(&SessionVariableMutation { session_id })
+        .await?;
+    identified(tx, registration, session_id, project)
+        .await
+        .map(Some)
+}
+
+/// Lock the row that [`newest`] named, if it still holds this external identity. It can have
+/// changed while this transaction waited for the session's variable lock.
+async fn identified(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    session_id: Uuid,
+    project: Option<Uuid>,
+) -> Result<SessionRow, RegisterError> {
     let statement = format!(
-        "{SELECT_SESSIONS} WHERE s.external_id = $1 AND s.source = $2 AND s.session_type = $3
-         AND ($4::uuid IS NULL OR s.project_id = $4) ORDER BY s.updated_at DESC LIMIT 1{lock}"
+        "{SELECT_SESSIONS} WHERE s.id = $1 AND s.external_id = $2 AND s.source = $3
+         AND s.session_type = $4 AND ($5::uuid IS NULL OR s.project_id = $5) FOR UPDATE OF s"
     );
-    tx.query_opt_as(
-        &statement,
-        &[
-            &registration.external_id,
-            &registration.source,
-            &TERMINAL,
-            &project,
-        ],
-    )
-    .await
+    let row = tx
+        .query_opt_as(
+            &statement,
+            &[
+                &session_id,
+                &registration.external_id,
+                &registration.source,
+                &TERMINAL,
+                &project,
+            ],
+        )
+        .await?;
+    row.ok_or(RegisterError::Disappeared)
+}
+
+/// The ID of the row that [`identified`] locks, read without a lock.
+async fn newest(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    project: Option<Uuid>,
+) -> Result<Option<Uuid>, TransactionError> {
+    let row = tx
+        .query_opt(
+            "SELECT id FROM sessions WHERE external_id = $1 AND source = $2 AND session_type = $3
+             AND ($4::uuid IS NULL OR project_id = $4) ORDER BY updated_at DESC LIMIT 1",
+            &[
+                &registration.external_id,
+                &registration.source,
+                &TERMINAL,
+                &project,
+            ],
+        )
+        .await?;
+    Ok(row.map(|row| row.try_get(0)).transpose()?)
 }
 
 /// Python's `update_existing_session`. An expired terminal session is returned untouched,

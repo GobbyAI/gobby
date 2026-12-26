@@ -69,14 +69,14 @@ impl Maintenance {
                 state.flight = Some(flight.clone());
                 let invalidation = state.invalidation;
                 let service = Arc::clone(self);
-                tokio::spawn(async move {
+                tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
                     let result = service.rebuild(None).await;
                     let mut state = service.reindex.state();
                     send.send_replace(Some(result));
                     if state.invalidation == invalidation {
                         state.flight = None;
                     }
-                });
+                }));
                 flight
             }
         };

@@ -61,6 +61,19 @@ pub enum DaemonError {
     Timeout { request: String },
     #[error("Workspace op refused: {}", .0.reason)]
     Workspace(WorkspaceError),
+    #[error(transparent)]
+    AnswerRefused(AnswerRefusal),
+}
+
+/// Why an attention answer was refused, from the code in the daemon's reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AnswerRefusal {
+    #[error("Prompt changed. Your answer was not sent.")]
+    PromptChanged,
+    #[error("Your answer was not delivered.")]
+    NotDelivered,
+    #[error("Your answer may not have arrived. Check the terminal.")]
+    Uncertain,
 }
 
 impl DaemonError {
@@ -83,7 +96,7 @@ impl DaemonError {
             Self::Unauthorized => 401,
             Self::NotFound => 404,
             Self::Unavailable { .. } | Self::GoingAway => 503,
-            Self::ControlScopeIndeterminate => 409,
+            Self::ControlScopeIndeterminate | Self::AnswerRefused(_) => 409,
             Self::Timeout { .. } => 408,
             Self::Workspace(_) => 400,
             Self::Protocol { detail } => detail
@@ -105,6 +118,7 @@ impl DaemonError {
             Self::ControlScopeIndeterminate => "control_scope_indeterminate",
             Self::Timeout { .. } => "timeout",
             Self::Workspace(_) => "workspace_error",
+            Self::AnswerRefused(_) => "answer_refused",
         }
     }
 

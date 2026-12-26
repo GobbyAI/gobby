@@ -11,7 +11,7 @@ use gobby_core::{
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     machine::read_machine_id_from_home,
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -213,6 +213,25 @@ impl LocalRegistry {
         Ok((project, owner))
     }
 
+    async fn preview(
+        &self,
+        selection: &str,
+        project: Uuid,
+        cutoff: DateTime<Utc>,
+        owner: Option<Uuid>,
+    ) -> Result<Vec<tokio_postgres::Row>, DomainError> {
+        self.pool
+            .get()
+            .await
+            .map_err(DomainError::internal)?
+            .query(
+                &format!("SELECT w.id, to_jsonb(w), w.xmin::text {selection}"),
+                &[&project, &self.machine, &cutoff, &owner],
+            )
+            .await
+            .map_err(DomainError::internal)
+    }
+
     async fn stale(
         &self,
         kind: Kind,
@@ -241,17 +260,15 @@ impl LocalRegistry {
             AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM machines WHERE id=$2 AND owner_user_id=$4))"
         );
         let order = format!("ORDER BY {activity}, w.id LIMIT 50");
-        let conn = self.pool.get().await.map_err(DomainError::internal)?;
         let rows = if dry_run {
-            conn.query(
-                &format!("SELECT w.id, to_jsonb(w), w.xmin::text {eligible} {order}"),
-                &[&project, &self.machine, &cutoff, &owner],
-            )
-            .await
+            self.preview(&format!("{eligible} {order}"), project, cutoff, owner)
+                .await?
         } else {
-            conn.query(
-                &format!(
-                    "WITH candidates AS MATERIALIZED (
+            self.pool
+                .transaction(None, async |tx| -> Result<_, TransactionError> {
+                    tx.query(
+                        &format!(
+                            "WITH candidates AS MATERIALIZED (
                     SELECT w.id, {activity} AS activity {eligible} {order} FOR UPDATE
                 ), marked AS (
                     UPDATE {table} w SET status=$5, updated_at=now()
@@ -259,12 +276,14 @@ impl LocalRegistry {
                     RETURNING w.id, to_jsonb(w) AS payload, w.xmin::text AS version, c.activity
                 )
                 SELECT id, payload, version FROM marked ORDER BY activity, id"
-                ),
-                &[&project, &self.machine, &cutoff, &owner, &status],
-            )
-            .await
-        }
-        .map_err(DomainError::internal)?;
+                        ),
+                        &[&project, &self.machine, &cutoff, &owner, &status],
+                    )
+                    .await
+                })
+                .await
+                .map_err(DomainError::internal)?
+        };
         Ok(rows
             .into_iter()
             .map(|row| Candidate {
@@ -418,9 +437,11 @@ pub(crate) async fn mcp(
             // Finish the guarded local operation even if the client drops the request.
             let ctx = ctx.clone();
             let caller = caller.clone();
-            tokio::spawn(async move { run_mcp(&ctx, &registry, &caller, &request).await })
-                .await
-                .map_err(DomainError::internal)?
+            tokio::spawn(FenceCapture::carry(async move {
+                run_mcp(&ctx, &registry, &caller, &request).await
+            }))
+            .await
+            .map_err(DomainError::internal)?
         }
         .await,
     )

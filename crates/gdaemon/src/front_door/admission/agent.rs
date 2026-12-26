@@ -443,11 +443,17 @@ impl AgentAuthority for HubAgentAuthority {
 }
 
 /// Class B liveness is the agent bearer's: Python's `_managed_capability_is_live` decides
-/// both (auth_service.py:302, 676). A hub that cannot be reached reads as not live, so the
-/// cookie is refused and never admitted.
+/// both (auth_service.py:302, 676). A failed query is an error here, as an unreachable hub
+/// is, where [`AgentAuthority::is_live`] reads it as not live.
 impl super::browser::CapabilityLiveness for HubAgentAuthority {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async move { AgentAuthority::is_live(self, claims).await.unwrap_or(false) })
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move {
+            let live = self.checked_liveness(claims, false).await;
+            live.map_err(|_| AuthorityUnavailable)
+        })
     }
 }
 

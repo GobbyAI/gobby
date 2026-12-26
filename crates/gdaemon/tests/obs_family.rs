@@ -16,6 +16,7 @@ use gobby_core::family::{
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::telemetry::Telemetry;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -275,8 +276,11 @@ async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
 struct Liveness(AtomicBool);
 
 impl CapabilityLiveness for Liveness {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { self.0.load(Ordering::SeqCst) })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(self.0.load(Ordering::SeqCst)) })
     }
 }
 

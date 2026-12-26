@@ -630,6 +630,12 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
             "../../assets/schema/migrations/513_interactive_principal_finite_expiry.sql"
         ),
     },
+    EmbeddedMigration {
+        version: 514,
+        filename: "514_cron_run_output_metadata.sql",
+        checksum: "f9f9a8a58bc0a3d3f2853326a6b52ebc64815aa1cb96385b6bd2c1046a7b5fee",
+        sql: include_str!("../../assets/schema/migrations/514_cron_run_output_metadata.sql"),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

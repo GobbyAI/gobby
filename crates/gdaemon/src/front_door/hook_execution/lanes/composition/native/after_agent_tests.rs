@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission};
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
@@ -166,6 +166,7 @@ impl Fixture {
         };
         let door = DoorHandlers {
             delivery: &AdmittedHookDelivery::in_process(),
+            completion: None,
             skipped_begin: &OnceLock::new(),
             lanes: &self.lanes,
             rows: &rows,
