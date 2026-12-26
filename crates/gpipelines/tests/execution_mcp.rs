@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_pipelines::executions::{ExecutionStatus, PipelineExecution, StepStatus};
-use gobby_pipelines::executor::{BoxFuture, PipelineLoader};
+use gobby_pipelines::executor::{BoxFuture, Executor, PipelineLoader};
 use gobby_pipelines::mcp::PipelineDefinitionTools;
 use gobby_pipelines::mcp::executions::{ExecutionToolPorts, MachineOwners, PipelineExecutionTools};
 use gobby_pipelines::resolve::{discover, resolve};
@@ -24,7 +24,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
 
 use executor_support::{
-    CALLER, CHILD, Delivery, Fixture, Log, MACHINE, ORIGIN, PROJECT, Runner, Sessions, USER, exit,
+    CALLER, CHILD, Delivery, Fixture, Log, MACHINE, ORIGIN, PROJECT, Runner, SYSTEM, Sessions,
+    USER, exit, renderer,
 };
 
 const SERVER: &str = "gobby-workflows";
@@ -126,6 +127,11 @@ impl Rig {
     }
 
     fn over(fx: Fixture, definitions: &[Value]) -> Self {
+        Self::deciding_for(PROJECT, fx, definitions)
+    }
+
+    /// A rig whose executor decides the approvals of `project`.
+    fn deciding_for(project: Uuid, fx: Fixture, definitions: &[Value]) -> Self {
         fx.sql(&format!(
             "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'other project')"
         ));
@@ -146,8 +152,9 @@ impl Rig {
         let delivery = Arc::new(Delivery {
             log: Arc::new(Log::default()),
         });
-        let executor = fx
-            .executor(runner, Arc::new(fx.manager()))
+        let approvals = Arc::new(fx.manager());
+        let store_of_runs = fx.store_for(Some(project));
+        let executor = Executor::new(store_of_runs, renderer(), approvals, runner, SYSTEM)
             .with_loader(loader.clone())
             .with_sessions(sessions.clone())
             .with_delivery(delivery.clone());
@@ -1244,6 +1251,39 @@ fn another_projects_session_answers_like_an_unknown_one() {
         assert_eq!(listed["executions"], json!([]));
         assert_eq!(listed["total"], 0);
         assert!(!listed.to_string().contains(&run.to_string()), "{listed}");
+    }
+}
+
+/// The tool refuses another project's token even when the executor could decide it.
+#[test]
+fn a_decision_needs_the_tokens_own_project() {
+    let Some(fx) = Fixture::new() else { return };
+    let rig = Rig::deciding_for(OTHER_PROJECT, fx, &[]);
+    for tool in ["approve_pipeline", "reject_pipeline"] {
+        let token = format!("synthetic-held-{tool}");
+        let run = rig
+            .fx
+            .seed_run(OTHER_PROJECT, "synthetic-held", None, &json!({}));
+        rig.fx.wait_at(run, "gate", &token);
+        let before = rig.rows(run);
+
+        let refused = rig.call(tool, json!({"token": token}));
+        assert_eq!(
+            refused,
+            json!({
+                "success": false,
+                "error": format!("Invalid or already used approval token: {token}"),
+            }),
+            "{tool}"
+        );
+        assert_eq!(rig.rows(run), before, "{tool}");
+
+        let owner = ToolContext {
+            project_id: Some(OTHER_PROJECT.to_string()),
+            ..operator()
+        };
+        rig.call_as(tool, owner, json!({"token": token}));
+        assert_ne!(rig.rows(run), before, "{tool}: the token was usable");
     }
 }
 
