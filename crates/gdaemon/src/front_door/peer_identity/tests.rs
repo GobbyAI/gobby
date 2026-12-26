@@ -37,6 +37,9 @@ fn tuple() -> AcceptedTuple {
 #[derive(Default)]
 struct Scripted {
     owners: Mutex<VecDeque<Option<Vec<u32>>>>,
+    /// How many socket-owner scans ran, and how long each one takes.
+    scans: AtomicUsize,
+    scan_time: Duration,
     starts: Mutex<HashMap<u32, VecDeque<Option<ProcessStart>>>>,
     infos: HashMap<u32, ProcessInfo>,
     uids: HashMap<u32, u32>,
@@ -86,6 +89,8 @@ impl ProcessTable for Scripted {
             tuple(),
             "the table is asked about the accepted tuple"
         );
+        self.scans.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.scan_time);
         self.owners.lock().unwrap().pop_front().flatten()
     }
 
@@ -829,4 +834,151 @@ fn zero_or_two_readable_owners_prove_nothing() {
     assert_eq!(scan_fact(&[(55, Holding::Clear)]), None);
     assert_eq!(scan_fact(&[HOLDER, SECOND_HOLDER]), None);
     assert!(scan_fact(&[HOLDER, (55, Holding::Clear)]).is_some());
+}
+
+// An inconclusive scan is repeated; an answer never is.
+
+/// The table that answers the resolver's socket-owner scans with `scans`, in order.
+fn scanned(scans: &[&[(u32, Holding)]]) -> Scripted {
+    let owners: Vec<_> = scans
+        .iter()
+        .map(|scan| complete_owners(scan.iter().copied(), OWN_EUID, effective_uid))
+        .collect();
+    let owners: Vec<_> = owners.iter().map(Option::as_deref).collect();
+    Scripted::default()
+        .owners(&owners)
+        .start(4242, &[Some(1_000)])
+        .start(4243, &[Some(2_000)])
+}
+
+/// A process of this user that could not be read completely, beside the holder.
+const CUT: &[(u32, Holding)] = &[HOLDER, (77, Holding::Incomplete)];
+const WHOLE: &[(u32, Holding)] = &[HOLDER, (77, Holding::Clear)];
+
+#[test]
+fn an_incomplete_scan_is_repeated_until_a_whole_one_proves_the_owner() {
+    for (label, scans) in [
+        ("first look", &[CUT, WHOLE, WHOLE][..]),
+        ("second look", &[WHOLE, CUT, WHOLE]),
+        ("both looks", &[CUT, WHOLE, CUT, WHOLE]),
+        ("first look, twice", &[CUT, CUT, WHOLE, WHOLE]),
+    ] {
+        let table = scanned(scans);
+        let peer = resolve(&table, tuple());
+        assert_eq!(
+            peer,
+            Some(VerifiedSocketPeer::new(
+                4242,
+                ProcessStart::from_unix_micros(1_000),
+                None
+            )),
+            "{label}"
+        );
+        assert_eq!(table.scans.load(Ordering::SeqCst), scans.len(), "{label}");
+    }
+}
+
+#[test]
+fn a_persistently_incomplete_scan_is_refused_after_two_repeats() {
+    for (label, scans, ran) in [
+        ("first look", &[CUT, CUT, CUT, WHOLE, WHOLE][..], 3),
+        ("second look", &[WHOLE, CUT, CUT, CUT, WHOLE], 4),
+        // The two looks share the repeats.
+        ("both looks", &[CUT, CUT, WHOLE, CUT, WHOLE], 4),
+    ] {
+        let table = scanned(scans);
+        assert_eq!(resolve(&table, tuple()), None, "{label}");
+        assert_eq!(table.scans.load(Ordering::SeqCst), ran, "{label}");
+    }
+}
+
+#[test]
+fn a_whole_scan_that_proves_no_owner_is_never_repeated() {
+    let nobody: &[(u32, Holding)] = &[(55, Holding::Clear)];
+    let two: &[(u32, Holding)] = &[HOLDER, SECOND_HOLDER];
+    let other: &[(u32, Holding)] = &[SECOND_HOLDER];
+    for (label, scans, ran) in [
+        ("no owner", &[nobody, WHOLE, WHOLE][..], 1),
+        ("two owners", &[two, WHOLE, WHOLE], 1),
+        ("no owner any more", &[WHOLE, nobody, WHOLE], 2),
+        ("a second owner", &[WHOLE, two, WHOLE], 2),
+        ("a changed owner", &[WHOLE, other, WHOLE], 2),
+        ("no owner after a repeat", &[CUT, nobody, WHOLE, WHOLE], 2),
+        ("two owners after a repeat", &[CUT, two, WHOLE, WHOLE], 2),
+        (
+            "a changed owner after a repeat",
+            &[WHOLE, CUT, other, WHOLE],
+            3,
+        ),
+    ] {
+        let table = scanned(scans);
+        assert_eq!(resolve(&table, tuple()), None, "{label}");
+        assert_eq!(table.scans.load(Ordering::SeqCst), ran, "{label}");
+    }
+}
+
+#[test]
+fn an_incomplete_scan_is_not_repeated_after_a_second() {
+    let mut table = scanned(&[CUT, WHOLE, WHOLE]);
+    table.scan_time = Duration::from_millis(1_100);
+    assert_eq!(resolve(&table, tuple()), None);
+    assert_eq!(table.scans.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What resolving over `table` logs.
+fn logged(table: &Scripted) -> String {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || resolve(table, tuple()));
+    let bytes = log.0.lock().unwrap().clone();
+    String::from_utf8(bytes).expect("the log is text")
+}
+
+#[test]
+fn a_refusal_logs_its_class_and_nothing_a_process_was_started_with() {
+    let nobody: &[(u32, Holding)] = &[(55, Holding::Clear)];
+    let two: &[(u32, Holding)] = &[HOLDER, SECOND_HOLDER];
+    let other: &[(u32, Holding)] = &[SECOND_HOLDER];
+    let no_start = || scanned(&[WHOLE, WHOLE]).start(4242, &[None]);
+    let restarted = || scanned(&[WHOLE, WHOLE]).start(4242, &[Some(1_000), Some(1_001)]);
+    for (class, table) in [
+        ("incomplete_scan", scanned(&[CUT, CUT, CUT])),
+        ("no_owner", scanned(&[nobody])),
+        ("several_owners", scanned(&[two])),
+        ("owner_changed", scanned(&[WHOLE, other])),
+        ("owner_changed", restarted()),
+        ("start_unread", no_start()),
+    ] {
+        let table = table
+            .process(4242, Some(41), "a-hook", &["a-hook", "synthetic-argument"])
+            .process(41, None, "a-shell", &["a-shell", "synthetic-argument"]);
+        let log = logged(&table);
+        assert_eq!(log.lines().count(), 1, "{class}: {log}");
+        assert!(
+            log.contains(&format!("class=\"{class}\"")),
+            "{class}: {log}"
+        );
+        for private in ["synthetic-argument", "a-hook", "a-shell"] {
+            assert!(!log.contains(private), "{class}: {log}");
+        }
+    }
+    assert_eq!(logged(&scanned(&[WHOLE, WHOLE])), "", "a proved owner");
 }
