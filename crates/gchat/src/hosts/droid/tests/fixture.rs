@@ -37,6 +37,7 @@ const WAIT: Duration = Duration::from_secs(30);
 pub(super) struct Fixture {
     runtime: ChatRuntime,
     hosts: Arc<ChatHosts>,
+    provider: Arc<Host>,
     ports: Arc<Ports>,
     output: Arc<Output>,
     observation: Arc<Observation>,
@@ -69,10 +70,10 @@ impl Fixture {
             reject_launch: AtomicBool::new(false),
             sandbox_policy: policy,
         });
-        let provider: Arc<dyn ProviderHost> = Arc::new(Host::fixture(program, prepare));
+        let provider = Arc::new(Host::fixture(program, prepare));
         let hosts = Arc::new(ChatHosts::with_providers(
             ports.clone(),
-            HashMap::from([("droid", provider)]),
+            HashMap::from([("droid", provider.clone() as Arc<dyn ProviderHost>)]),
         ));
         let observation = Arc::new(Observation::default());
         let mode_config = Arc::new(ModeConfig::default());
@@ -90,6 +91,7 @@ impl Fixture {
         Self {
             runtime,
             hosts,
+            provider,
             ports,
             output,
             observation,
@@ -260,10 +262,33 @@ impl Fixture {
     }
 
     pub(super) async fn stop(&self) {
+        self.stop_attempt()
+            .await
+            .expect("fixture child must be reaped");
+    }
+
+    pub(super) async fn stop_attempt(&self) -> Result<(), String> {
         tokio::time::timeout(WAIT, self.hosts.end(&target(), TurnEnd::Reset))
             .await
             .expect("fixture child stop must finish")
-            .expect("fixture child must be reaped");
+    }
+
+    pub(super) async fn fail_next_child_stop(&self) {
+        let session = self.provider.session(&target()).expect("Droid session");
+        session
+            .lock()
+            .await
+            .connection
+            .as_mut()
+            .expect("Droid child")
+            .fail_next_stop = true;
+    }
+
+    pub(super) async fn owns_child(&self) -> bool {
+        let Some(session) = self.provider.session(&target()) else {
+            return false;
+        };
+        session.lock().await.connection.is_some()
     }
 
     pub(super) async fn interrupt(&self) {

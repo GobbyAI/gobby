@@ -25,6 +25,34 @@ fn before_interrupt() -> String {
     )
 }
 
+#[tokio::test]
+async fn failed_child_stop_retains_ownership_until_the_retry_reaps_it() {
+    let script = format!(
+        "{}stdout {}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        text(),
+        idle()
+    );
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    assert_eq!(
+        fixture.turn("before-stop", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(completed(&fixture.frames(), "before-stop"), 1);
+    fixture.fail_next_child_stop().await;
+
+    assert!(fixture.stop_attempt().await.is_err());
+    let retained_after_failure = fixture.owns_child().await;
+    fixture.stop().await;
+    assert!(
+        retained_after_failure,
+        "Droid must keep the child until a stop succeeds"
+    );
+    assert!(!fixture.owns_child().await);
+    assert!(fixture.record(1).is_some());
+    assert!(fixture.record(2).is_none());
+}
+
 async fn interrupt_active_turn(fixture: &Fixture) {
     let turn = fixture.turn("interrupted", PROMPT);
     tokio::pin!(turn);

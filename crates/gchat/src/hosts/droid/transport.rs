@@ -54,6 +54,8 @@ pub(super) struct Connection {
     pub(super) active: bool,
     pub(super) writing: bool,
     pub(super) pending_permission: Option<Value>,
+    #[cfg(test)]
+    pub(super) fail_next_stop: bool,
 }
 
 impl Connector {
@@ -165,6 +167,8 @@ impl Connector {
             active: false,
             writing: false,
             pending_permission: None,
+            #[cfg(test)]
+            fail_next_stop: false,
         })
     }
 }
@@ -271,6 +275,10 @@ impl Connection {
     }
 
     pub(super) async fn shutdown(mut self) -> Result<(), TurnStreamError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_stop) {
+            return Err(TurnStreamError::Connection);
+        }
         if let Some(child) = self.child.as_mut() {
             child
                 .stop(StopLadder::immediate_force(REAP_LIMIT))

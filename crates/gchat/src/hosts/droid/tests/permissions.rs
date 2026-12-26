@@ -456,7 +456,10 @@ async fn next_in_bound_edit_refuses_when_the_mode_change_is_unsettled() {
     assert_eq!(in_flight_mode_change(true, "cancel").await, 1);
 }
 
-async fn permission_batch_across_mode_change(change_mode: bool, expected_reply: &str) {
+async fn permission_batch_across_mode_change(
+    change_mode: bool,
+    expected_reply: &str,
+) -> (Option<String>, usize) {
     const REPLY_OBSERVED: &str = "batch-permission-observed";
     let edit = tool(
         "edit-companion",
@@ -498,25 +501,32 @@ async fn permission_batch_across_mode_change(change_mode: bool, expected_reply: 
         DecisionOutcome::Quiet,
     );
     assert_eq!(turn.await, CallerTurnEnd::Finished);
-    assert_eq!(
-        std::fs::read_to_string(fixture.workspace().join(REPLY_OBSERVED))
-            .ok()
-            .as_deref(),
-        Some(expected_reply),
-        "fake child must receive the exact batch permission reply"
-    );
-    assert_eq!(completed(&fixture.frames(), "permission-batch-mode"), 1);
+    let observed = std::fs::read_to_string(fixture.workspace().join(REPLY_OBSERVED)).ok();
+    let completions = completed(&fixture.frames(), "permission-batch-mode");
     fixture.stop().await;
+    (observed, completions)
 }
 
 #[tokio::test]
 async fn batch_refuses_when_mode_tightens_during_a_prompted_tool() {
-    permission_batch_across_mode_change(true, "cancel").await;
+    let (observed, completions) = permission_batch_across_mode_change(true, "cancel").await;
+    assert_eq!(
+        observed.as_deref(),
+        Some("cancel"),
+        "exact fake-child wire reply"
+    );
+    assert_eq!(completions, 1);
 }
 
 #[tokio::test]
 async fn batch_allows_after_a_prompt_when_mode_stays_unchanged() {
-    permission_batch_across_mode_change(false, "proceed_once").await;
+    let (observed, completions) = permission_batch_across_mode_change(false, "proceed_once").await;
+    assert_eq!(
+        observed.as_deref(),
+        Some("proceed_once"),
+        "exact fake-child wire reply"
+    );
+    assert_eq!(completions, 1);
 }
 
 #[tokio::test]
