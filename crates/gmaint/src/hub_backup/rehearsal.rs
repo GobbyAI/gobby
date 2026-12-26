@@ -133,8 +133,16 @@ pub fn load_rehearsal_profile(
     profile.run_id = run;
     profile.check_services()?;
     profile.require_daemonless(probe)?;
+    let owner_label = profile.owner_uid.to_string();
     for (role, inner_port, mount) in ROLES {
-        profile.check_docker(role, inner_port, mount, options.require_running, probe)?;
+        profile.check_docker(
+            role,
+            inner_port,
+            mount,
+            &owner_label,
+            options.require_running,
+            probe,
+        )?;
     }
     if let Some(database_url) = options.database_url {
         profile.check_database_target(database_url, probe)?;
@@ -244,6 +252,7 @@ impl RehearsalProfile {
         role: &str,
         inner_port: u16,
         mount: &str,
+        owner_label: &str,
         require_running: bool,
         probe: &impl RehearsalProbe,
     ) -> io::Result<()> {
@@ -253,7 +262,7 @@ impl RehearsalProfile {
             record["Id"] == service.container_id && record["Name"] == format!("/{}", service.name),
             "rehearsal container identity changed",
         )?;
-        self.check_labels(&record["Config"]["Labels"], role)?;
+        self.check_labels(&record["Config"]["Labels"], role, owner_label)?;
         let config = &record["HostConfig"];
         let network = config["NetworkMode"].as_str().unwrap_or_default();
         require(
@@ -286,7 +295,7 @@ impl RehearsalProfile {
                         .is_some_and(|options| options.is_empty())),
             "rehearsal volume identity or options do not match",
         )?;
-        self.check_labels(&volume["Labels"], role)?;
+        self.check_labels(&volume["Labels"], role, owner_label)?;
         let users = probe.volume_users(&service.volume)?;
         require(
             !users.is_empty() && users.iter().all(|user| user == &service.container_id),
@@ -295,10 +304,10 @@ impl RehearsalProfile {
     }
 
     #[cfg(unix)]
-    fn check_labels(&self, labels: &Value, role: &str) -> io::Result<()> {
+    fn check_labels(&self, labels: &Value, role: &str, owner_label: &str) -> io::Result<()> {
         require(
             labels["ai.gobby.rehearsal.run_id"] == self.run_id
-                && labels["ai.gobby.rehearsal.owner_uid"] == self.owner_uid.to_string()
+                && labels["ai.gobby.rehearsal.owner_uid"] == owner_label
                 && labels["ai.gobby.rehearsal.service"] == role,
             "rehearsal Docker ownership labels do not match",
         )
