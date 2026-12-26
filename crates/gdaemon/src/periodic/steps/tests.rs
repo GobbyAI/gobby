@@ -16,7 +16,14 @@ const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/lo
 /// The steps, by group and name, that are registered and held back: each predicate refuses its
 /// own cut. `terminal-run-sessions` waits for a production host terminal. Whoever activates one
 /// removes it.
-const HELD_BACK: &[(&str, &str)] = &[("agent-monitor", "terminal-run-sessions")];
+const HELD_BACK: &[(&str, &str)] = &[
+    ("agent-monitor", "terminal-run-sessions"),
+    ("expired-isolation-cleanup", "expired-worktrees"),
+    ("expired-isolation-cleanup", "expired-clones"),
+    ("expired-isolation-cleanup", "remote-workspace-expiry"),
+    ("expired-isolation-cleanup", "missing-isolation-records"),
+    ("expired-isolation-cleanup", "isolation-registry-reconcile"),
+];
 
 fn slots(value: &Value) -> Vec<String> {
     value

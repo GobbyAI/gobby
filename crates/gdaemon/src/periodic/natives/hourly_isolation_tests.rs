@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use gobby_agents::effects::{
     CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, EffectFailure,
-    LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome,
-    WorkspaceMerge, WorkspaceRemove,
+    LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome,
+    RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -446,7 +446,10 @@ async fn two_iterations_replay_the_recorded_isolation_case() -> Result<()> {
     Ok(())
 }
 
-async fn removed_unproven_checkouts(kind: Kind, step: &str) -> Result<Vec<PathBuf>> {
+async fn unproven_checkout_results(
+    kind: Kind,
+    step: &str,
+) -> Result<(Vec<PathBuf>, Vec<(PathBuf, LocalRemoveOutcome)>)> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
     let safe = fixture.checkout(kind, "safe")?;
@@ -531,26 +534,72 @@ async fn removed_unproven_checkouts(kind: Kind, step: &str) -> Result<Vec<PathBu
         .cloned()
         .collect();
     assert_eq!(fixture.rows(kind).await?, keep);
-    Ok(removed)
+    let effects = fixture
+        .family
+        .extension::<Arc<dyn MachineEffects>>()
+        .context("fixture checkout effects")?;
+    let mode = match kind {
+        Kind::Worktree => WorkspaceMode::Worktree,
+        Kind::Clone => WorkspaceMode::Clone,
+    };
+    let mut refusals = Vec::new();
+    // Observe the expiry proof independently of the existing Git removal checks.
+    for checkout in [&dirty, &unmerged].into_iter().chain(&additional) {
+        let outcome = effects
+            .local_workspace_remove(LocalWorkspaceRemove {
+                project_id: fixture.project,
+                mode,
+                path: checkout.clone(),
+                branch_name: checkout
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned),
+                source_root: fixture.source.clone(),
+                base_branch: Some("main".into()),
+                force: false,
+                force_delete_branch: false,
+                merged_into: None,
+                surface: LocalRemovalSurface::HourlyExpiry,
+            })
+            .await;
+        refusals.push((checkout.clone(), outcome));
+    }
+    Ok((removed, refusals))
 }
 
 #[tokio::test]
 async fn expired_worktrees_keep_unproven_work_and_remove_the_safe_checkout() -> Result<()> {
-    let removed = removed_unproven_checkouts(Kind::Worktree, EXPIRED_WORKTREES).await?;
+    let (removed, refusals) = unproven_checkout_results(Kind::Worktree, EXPIRED_WORKTREES).await?;
     assert!(
         removed.is_empty(),
         "unproven worktrees were deleted: {removed:?}"
     );
+    for (path, outcome) in refusals {
+        assert!(
+            matches!(&outcome, LocalRemoveOutcome::Refused { error_code: Some(code), .. }
+                if code == "checkout_expiry_unproven"),
+            "{}: {outcome:?}",
+            path.display()
+        );
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn expired_clones_keep_unproven_work_and_remove_the_safe_checkout() -> Result<()> {
-    let removed = removed_unproven_checkouts(Kind::Clone, EXPIRED_CLONES).await?;
+    let (removed, refusals) = unproven_checkout_results(Kind::Clone, EXPIRED_CLONES).await?;
     assert!(
         removed.is_empty(),
         "unproven clones were deleted: {removed:?}"
     );
+    for (path, outcome) in refusals {
+        assert!(
+            matches!(&outcome, LocalRemoveOutcome::Refused { error_code: Some(code), .. }
+                if code == "checkout_expiry_unproven"),
+            "{}: {outcome:?}",
+            path.display()
+        );
+    }
     Ok(())
 }
 

@@ -188,6 +188,11 @@ impl Savepoint<'_> {
 }
 
 impl Transaction<'_> {
+    /// Recheck the captured lease after a row lock or another blocking operation.
+    pub async fn check_external_authority(&self, pool: &Pool) -> Result<(), TransactionError> {
+        pool.check_external_authority(&self.inner).await
+    }
+
     /// Run an isolated SQL attempt. An inner error means the attempt was
     /// rolled back and the caller may continue. An outer error aborts the batch.
     pub async fn with_savepoint<T, E, F>(

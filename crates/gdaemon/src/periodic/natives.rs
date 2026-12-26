@@ -3,6 +3,7 @@
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
+mod hourly_isolation;
 mod model_metadata;
 mod provider_capabilities;
 mod skills_retention;
@@ -644,6 +645,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .atomic_row()
     .cut(model_metadata::CUT, model_metadata::cut_active),
+    hourly_isolation::entry(
+        hourly_isolation::EXPIRED_WORKTREES,
+        hourly_isolation::worktrees,
+    ),
+    hourly_isolation::entry(hourly_isolation::EXPIRED_CLONES, hourly_isolation::clones),
+    hourly_isolation::entry(hourly_isolation::REMOTE_EXPIRY, hourly_isolation::remote),
+    hourly_isolation::entry(hourly_isolation::MISSING_RECORDS, hourly_isolation::missing),
+    hourly_isolation::entry(hourly_isolation::RECONCILE, hourly_isolation::reconcile),
     NativeEntry::existing(
         provider_capabilities::STEP,
         provider_capabilities::STEP,

@@ -82,6 +82,10 @@ pub enum LocalRemovalSurface {
     Http,
     /// The start-time recovery pass.
     Recovery,
+    /// Unattended expiry, which requires proof that all local work is merged.
+    HourlyExpiry,
+    /// Remove derived build targets for an already absent checkout.
+    MissingRegistry,
 }
 
 /// A removal of a checkout this machine owns.
@@ -391,9 +395,9 @@ pub trait MachineEffects: Send + Sync {
         request: LocalWorkspaceRemove,
     ) -> BoxFut<'_, LocalRemoveOutcome>;
 
-    /// Resolves configuration before the caller reserves a retained worktree.
+    /// Resolves configuration before the caller locks a checkout row for local removal.
     /// The prepared removal must not acquire a database connection.
-    fn prepare_retained_worktree_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
+    fn prepare_local_workspace_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
         Box::pin(async { None })
     }
 }

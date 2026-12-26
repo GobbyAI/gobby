@@ -29,6 +29,8 @@ use uuid::Uuid;
 
 #[path = "agent_effects/adoption.rs"]
 mod adoption;
+#[path = "agent_effects/expiry_safety.rs"]
+mod expiry_safety;
 
 #[path = "agent_effects/cargo_target.rs"]
 pub(crate) mod cargo_target;
@@ -144,7 +146,7 @@ impl MachineEffects for AgentEffects {
         }))
     }
 
-    fn prepare_retained_worktree_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
+    fn prepare_local_workspace_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
         let home = self.home.clone();
         let configuration_home = home.clone();
         let pool = Arc::clone(&self.pool);
@@ -254,6 +256,17 @@ fn remove_local(
     request: &LocalWorkspaceRemove,
     build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
+    if request.surface == LocalRemovalSurface::MissingRegistry {
+        return match request.path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cleanup_targets(home, request, build_root)
+            }
+            _ => refused(
+                "Checkout path is no longer absent",
+                "checkout_cleanup_changed",
+            ),
+        };
+    }
     if !RemovalLock::supported() {
         return refused(
             "Checkout removal requires a supported lock and file identity proof",
@@ -302,6 +315,14 @@ fn remove_local(
         }
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
+    if request.surface == LocalRemovalSurface::HourlyExpiry
+        && !expiry_safety::all_work_merged(request)
+    {
+        return refused(
+            "Cannot prove that all checkout work is saved and merged",
+            "checkout_expiry_unproven",
+        );
+    }
     let outcome = if request.mode == WorkspaceMode::Clone {
         remove_clone(request)
     } else {
@@ -310,6 +331,14 @@ fn remove_local(
     if !matches!(outcome, LocalRemoveOutcome::Removed) {
         return outcome;
     }
+    cleanup_targets(home, request, build_root)
+}
+
+fn cleanup_targets(
+    home: &Path,
+    request: &LocalWorkspaceRemove,
+    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+) -> LocalRemoveOutcome {
     let cleanup_error = match build_root(home) {
         Ok(build_root) => cargo_target::cleanup_checkout_cargo_target_dir(
             &build_root,
@@ -330,7 +359,7 @@ fn remove_local(
             true,
         );
     }
-    outcome
+    LocalRemoveOutcome::Removed
 }
 
 fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
@@ -603,9 +632,14 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             );
         }
     }
-    // The exact local branch was proved merged above; -D avoids using a stale upstream as a
-    // second, different merge target. This also handles explicitly forced branch deletion.
-    if !git_ok(source, &["branch", "-D", "--", branch]) {
+    // Interactive deletion uses its explicit merge proof or force option. Unattended
+    // expiry also honors Git's own branch deletion check.
+    let branch_delete = if request.surface == LocalRemovalSurface::HourlyExpiry {
+        "-d"
+    } else {
+        "-D"
+    };
+    if !git_ok(source, &["branch", branch_delete, "--", branch]) {
         return incomplete(
             "Git branch deletion failed",
             "worktree_removal_incomplete",
