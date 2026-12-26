@@ -39,7 +39,7 @@ mod tests {
     #[test]
     fn attaching_spawn_agent_does_not_install_a_workspace_occupancy_owner() {
         let mut extensions = Extensions::new();
-        Binding::install(&mut extensions);
+        Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
         assert!(extensions.get::<SpawnOccupancy>().is_none());
     }
 
@@ -48,7 +48,7 @@ mod tests {
         let mut extensions = Extensions::new();
         extensions.insert(SpawnOccupancy::default());
         let owner = extensions.get::<SpawnOccupancy>().unwrap();
-        Binding::install(&mut extensions);
+        Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
         assert!(Arc::ptr_eq(
             &owner,
             &extensions.get::<SpawnOccupancy>().unwrap()
@@ -57,13 +57,19 @@ mod tests {
 }
 
 #[derive(Clone)]
-pub(crate) struct Binding(watch::Sender<Option<Arc<SpawnHost>>>);
+pub(crate) struct Binding {
+    slot: watch::Sender<Option<Arc<SpawnHost>>>,
+    bootstrap_path: PathBuf,
+}
 
 impl Binding {
-    pub(crate) fn install(extensions: &mut Extensions) {
+    pub(crate) fn install(extensions: &mut Extensions, bootstrap_path: &Path) {
         let (binding, receiver) = watch::channel::<Option<Arc<SpawnHost>>>(None);
         extensions.insert(receiver);
-        extensions.insert(Self(binding));
+        extensions.insert(Self {
+            slot: binding,
+            bootstrap_path: bootstrap_path.to_owned(),
+        });
     }
 
     pub(crate) async fn start(
@@ -149,6 +155,7 @@ impl Binding {
                 machine,
                 home,
             ),
+            credential_roots: credential_authority_roots(home, &self.bootstrap_path),
             fence,
         };
         if let Ok(host) = SpawnHost::new(
@@ -162,14 +169,14 @@ impl Binding {
                 .as_deref()
                 .cloned();
             let occupancy = context.extension::<SpawnOccupancy>();
-            self.0.send_replace(Some(Arc::new(
+            self.slot.send_replace(Some(Arc::new(
                 host.with_completion(completion).with_occupancy(occupancy),
             )));
         }
     }
 
     pub(crate) async fn stop(&self) {
-        if let Some(host) = self.0.send_replace(None) {
+        if let Some(host) = self.slot.send_replace(None) {
             host.shutdown().await;
         }
     }
@@ -184,7 +191,25 @@ struct HostIo {
     launch: LaunchContext,
     terminals: Arc<RunTerminals>,
     credentials: ManagedCredentials,
+    credential_roots: Vec<String>,
     fence: WriteFence,
+}
+
+fn credential_authority_roots(_home: &Path, _bound_bootstrap: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+async fn compensate_spawn(
+    pool: &Pool,
+    credentials: &ManagedCredentials,
+    machine: Uuid,
+    run: Uuid,
+    clean_isolation: bool,
+) {
+    let _ = credentials.revoke(run, None, "native_spawn_failed").await;
+    if clean_isolation {
+        let _ = isolation::compensate(pool, machine, run).await;
+    }
 }
 
 impl SpawnIo for HostIo {
@@ -260,15 +285,17 @@ impl SpawnIo for HostIo {
     }
 
     fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, ()> {
-        Box::pin(async move {
-            let _ = self
-                .credentials
-                .revoke(run, None, "native_spawn_failed")
-                .await;
-            if clean_isolation {
-                let _ = isolation::compensate(&self.pool, self.machine, run).await;
-            }
-        })
+        Box::pin(compensate_spawn(
+            &self.pool,
+            &self.credentials,
+            self.machine,
+            run,
+            clean_isolation,
+        ))
+    }
+
+    fn credential_authority_roots(&self) -> &[String] {
+        &self.credential_roots
     }
 
     fn build_root<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<String>> {

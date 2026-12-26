@@ -72,6 +72,10 @@ pub trait SpawnIo: Send + Sync {
     fn compensate(&self, _: Uuid, _: bool) -> BoxFut<'_, ()> {
         Box::pin(async {})
     }
+
+    fn credential_authority_roots(&self) -> &[String] {
+        &[]
+    }
 }
 
 pub struct LaunchPlan {
@@ -350,7 +354,8 @@ impl SpawnHost {
                 },
             })
         };
-        let payload = dispatch::payload(&attempt, &selection, &args, grant.as_ref());
+        let mut payload = dispatch::payload(&attempt, &selection, &args, grant.as_ref());
+        payload.credential_authority_roots = self.io.credential_authority_roots().to_vec();
         let run = id.run_id;
         let terminal = id.terminal_id;
         let (response, receipt) = tokio::sync::oneshot::channel();
