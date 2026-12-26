@@ -426,6 +426,15 @@ impl RunControl {
         self.wait_for_run(id, finished).await
     }
 
+    /// Rejects a waiting approval under the same execution turn as approve and cancel.
+    pub(crate) async fn reject(&self, token: &str, rejected_by: &str) -> RunResult {
+        let Some(step) = self.store.get_step_by_approval_token(token).await? else {
+            return Err(token_refused(token));
+        };
+        let _turn = self.turn(step.execution_id).await;
+        self.executor.reject(token, Some(rejected_by)).await
+    }
+
     async fn wait_for_run(&self, id: Uuid, finished: oneshot::Receiver<RunResult>) -> RunResult {
         if let Ok(result) = finished.await {
             return result;

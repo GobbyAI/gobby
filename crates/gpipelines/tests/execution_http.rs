@@ -4,16 +4,19 @@ mod executor_support;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use chrono::DateTime;
-use executor_support::{Fixture, PROJECT};
-use gobby_core::admission::{Admission, Caller, Confinement};
+use executor_support::{CALLER, Delivery, Fixture, Log, PROJECT, Runner, Sessions, exit};
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
 use gobby_pipelines::executions::ExecutionStatus;
-use gobby_pipelines::http::PipelineDefinitions;
+use gobby_pipelines::executor::{BoxFuture, PipelineLoader};
+use gobby_pipelines::http::executions::PipelineExecutions;
+use gobby_pipelines::runs::{ChildRun, RunControl, RunHost, RunPorts};
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -25,17 +28,80 @@ const FOREIGN: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0099)
 
 struct Surface {
     fx: Fixture,
-    family: PipelineDefinitions,
+    family: PipelineExecutions,
     oracle: Value,
+}
+
+struct StoredLoader(PipelineStore);
+
+impl PipelineLoader for StoredLoader {
+    fn load_pipeline<'a>(
+        &'a self,
+        name: &'a str,
+        project: Uuid,
+    ) -> BoxFuture<'a, Result<Option<Value>, String>> {
+        Box::pin(async move {
+            self.0
+                .get_by_name(name, Some(project), false)
+                .await
+                .map(|row| row.map(|row| row.definition_json))
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+struct NoRunHost;
+
+impl RunHost for NoRunHost {
+    fn lineage(&self, id: Uuid) -> BoxFuture<'_, Result<Vec<Uuid>, String>> {
+        Box::pin(async move { Ok(vec![id]) })
+    }
+
+    fn session_machine(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Uuid>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn child_runs(&self, _: Uuid) -> BoxFuture<'_, Result<Vec<ChildRun>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+
+    fn kill(&self, _: Uuid) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("unexpected child agent".into()) })
+    }
 }
 
 impl Surface {
     fn new() -> Option<Self> {
         let fx = Fixture::new()?;
-        let family = PipelineDefinitions::new(
-            Arc::new(PipelineStore::from_shared_pool(fx.pool())),
-            Arc::new(|_, _| {}),
+        let loader = Arc::new(StoredLoader(PipelineStore::from_shared_pool(fx.pool())));
+        let runner = Runner::with(&[
+            (
+                "synthetic echo synthetic-label",
+                exit(0, "synthetic-label", ""),
+            ),
+            ("synthetic echo http-label", exit(0, "http-label", "")),
+            ("synthetic echo approved", exit(0, "approved", "")),
+        ]);
+        let sessions = Arc::new(Sessions::default());
+        let delivery = Arc::new(Delivery {
+            log: Arc::new(Log::default()),
+        });
+        let executor = fx
+            .executor(runner, Arc::new(fx.manager()))
+            .with_loader(loader.clone())
+            .with_sessions(sessions.clone())
+            .with_delivery(delivery.clone());
+        let control = RunControl::new(
+            fx.pool(),
+            RunPorts {
+                executor,
+                loader,
+                sessions,
+                delivery,
+                host: Arc::new(NoRunHost),
+            },
         );
+        let family = PipelineExecutions::new(fx.pool(), Arc::new(control));
         let oracle = serde_json::from_str(include_str!(
             "../../../tests/contracts/pipeline_execution/runtime.json"
         ))
@@ -265,6 +331,77 @@ fn execution_http_run_list_search_and_detail_replay_recorded_success() {
     }
     surface.assert_persisted(second, &case["http_database"]);
     assert_eq!(surface.fx.execution_count(), 2);
+}
+
+#[test]
+fn dropping_run_request_during_insert_still_dispatches_the_run() {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    let case = &surface.oracle["success"]["http_database"];
+    surface.seed_definition(&case["execution"]);
+    surface
+        .fx
+        .sql("BEGIN; LOCK TABLE pipeline_executions IN SHARE MODE");
+    let family = surface.family.clone();
+    let request = Request::post(format!("{ROOT}/run"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(operator())
+        .body(Body::from(
+            json!({"name": SUCCESS, "project_id": PROJECT,
+            "inputs": {"label": "http-label"}})
+            .to_string(),
+        ))
+        .unwrap();
+    let waiter = surface
+        .fx
+        .spawn(async move { family.answer(request).await });
+    let mut ticks = surface
+        .fx
+        .run(async { tokio::time::interval(Duration::from_millis(25)) });
+    let limit = Instant::now() + Duration::from_secs(8);
+    loop {
+        let blocked: bool = surface
+            .fx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+             AND relation = 'pipeline_executions'::regclass
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                &[],
+            )
+            .get(0);
+        if blocked {
+            break;
+        }
+        assert!(
+            !waiter.is_finished() && Instant::now() < limit,
+            "run must reach the held insert"
+        );
+        surface.fx.run(ticks.tick());
+    }
+    waiter.abort();
+    assert!(
+        surface
+            .fx
+            .run(waiter)
+            .expect_err("request dropped")
+            .is_cancelled()
+    );
+    surface.fx.sql("COMMIT");
+    let limit = Instant::now() + Duration::from_secs(8);
+    let id = loop {
+        if let Some(run) = surface.fx.executions().first()
+            && run.status == ExecutionStatus::Completed
+        {
+            break run.id;
+        }
+        assert!(
+            Instant::now() < limit,
+            "owned request must dispatch and complete the run"
+        );
+        surface.fx.run(ticks.tick());
+    };
+    surface.assert_persisted(id, case);
 }
 
 fn approval(surface: &Surface, decision: &str) -> (Uuid, String) {
@@ -506,6 +643,16 @@ fn execution_http_admission_confines_reads_and_denies_mutations() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["total"], 1);
     assert_eq!(list["executions"][0]["id"], local.to_string());
+    let agent = Admission::Admitted(Caller::Agent(AgentClaims {
+        kind: "session".into(),
+        session_id: CALLER.to_string(),
+        project_id: PROJECT.to_string(),
+        machine_id: "synthetic-machine".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    }));
 
     for (method, path, admission, expected) in [
         (
@@ -530,6 +677,12 @@ fn execution_http_admission_confines_reads_and_denies_mutations() {
             Method::GET,
             format!("/{local}"),
             Admission::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Method::GET,
+            format!("/{local}"),
+            agent,
             StatusCode::UNAUTHORIZED,
         ),
         (

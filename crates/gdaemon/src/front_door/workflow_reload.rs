@@ -13,6 +13,7 @@ use gobby_core::mcp::ToolCaller;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
+use gobby_pipelines::http::executions::{self, PipelineExecutions};
 use gobby_pipelines::http::{self as definitions, PipelineDefinitions};
 use serde_json::{Value, json};
 
@@ -21,14 +22,18 @@ use crate::serve::native_reload::{ReloadRequest, WorkflowReload};
 use super::FrontDoorState;
 
 const PATH: &str = "/api/admin/workflows/reload";
-const CLAIMS: [RouteClaim; 1] = [RouteClaim {
+const RELOAD: RouteClaim = RouteClaim {
     method: Some(Method::POST),
     path: PathMatch::Exact(PATH),
     gate: Gate::AfterRefusal,
     credential: Credential::AfterAuthenticate,
     peer: PeerRule::Any,
     kind: Kind::Any,
-}];
+};
+static CLAIMS: [RouteClaim; 7] = {
+    let [list, search, detail, run, approve, reject] = executions::execution_claims();
+    [RELOAD, list, search, detail, run, approve, reject]
+};
 
 pub(super) struct WorkflowReloadFamily;
 
@@ -54,6 +59,7 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
     fn claims(&self, parts: &Parts) -> bool {
         is_reload(&parts.method, parts.uri.path())
             || definitions::claims(&parts.method, parts.uri.path())
+            || executions::claims(&parts.method, parts.uri.path())
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
@@ -77,6 +83,10 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
                 Err(reload(state, request.into_parts().0).await)
             } else if definitions::claims(method, path) {
                 Err(serve_definition(State(state.clone()), request).await)
+            } else if executions::claims(method, path)
+                && let Some(service) = state.context.extension::<PipelineExecutions>()
+            {
+                Err(service.answer(request).await)
             } else {
                 Ok(request)
             }
@@ -86,7 +96,7 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
 
 impl BrowserScope for WorkflowReloadFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        definitions::object_scope(method, path)
+        definitions::object_scope(method, path).or_else(|| executions::object_scope(method, path))
     }
 }
 
