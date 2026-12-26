@@ -281,7 +281,7 @@ impl ConnectionFailure {
 
 impl SessionLaunch {
     pub(super) fn remember_session(&mut self, client: &AcpClient) {
-        if let Some(id) = client.session_id() {
+        if self.has_history && let Some(id) = client.session_id() {
             self.resume = Some(id.0.clone());
         }
     }
