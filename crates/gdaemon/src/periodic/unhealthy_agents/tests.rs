@@ -322,7 +322,7 @@ async fn without_worker_ops_the_pass_still_runs_and_stands() {
         recorder.store(true, Ordering::SeqCst);
         Ok(ended(&[RUN, OTHER_RUN]))
     };
-    let outcome = monitor_pass::<FakeWorker>(pass, None).await;
+    let outcome = monitor_pass::<FakeWorker>(pass, &leased_pool().0, None).await;
 
     assert!(ran.load(Ordering::SeqCst), "the pass runs");
     assert_eq!(
