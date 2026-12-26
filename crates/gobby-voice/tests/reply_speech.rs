@@ -518,8 +518,11 @@ async fn selected_local_speech_bounds_a_stalled_listener() {
         .unwrap();
     assert_eq!(chunk.pcm.as_ref(), FIRST_PCM);
 
-    let observed = advance_until_command(&fake.dir.path().join("cancel.frame")).await;
-    assert_eq!(observed, Some(cancel), "backpressure must trigger cancel");
+    for _ in 0..121 {
+        advance_clock(Duration::from_secs(1)).await;
+    }
+    let observed = wait_for_command(&fake.dir.path().join("cancel.frame")).await;
+    assert_eq!(observed, cancel, "backpressure must trigger cancel");
 
     expect_local_pcm(&*engine, "Next sentence.", SECOND_PCM).await;
     assert_eq!(
@@ -552,24 +555,25 @@ async fn advance_clock(duration: Duration) {
     resume();
 }
 
-async fn advance_until_command(path: &Path) -> Option<Command> {
-    let deadline = std::time::Instant::now() + TEST_BOUND;
-    while std::time::Instant::now() < deadline {
-        advance_clock(Duration::from_secs(1)).await;
-        sleep(Duration::from_millis(10)).await;
-        if let Ok(bytes) = std::fs::read(path)
-            && let Ok(Some(command)) = read_command(&mut bytes.as_slice()).await
-        {
-            return Some(command);
+async fn wait_for_command(path: &Path) -> Command {
+    timeout(TEST_BOUND, async {
+        loop {
+            if let Ok(bytes) = std::fs::read(path)
+                && let Ok(Some(command)) = read_command(&mut bytes.as_slice()).await
+            {
+                return command;
+            }
+            sleep(Duration::from_millis(10)).await;
         }
-    }
-    None
+    })
+    .await
+    .expect("backpressure must trigger cancel within the test bound")
 }
 
 #[tokio::test]
 async fn selected_local_speech_keeps_a_slow_active_listener() {
     let mut chunks = String::new();
-    for sample in 1..=7_u8 {
+    for sample in 1..=12_u8 {
         chunks.push_str(
             &send_frame(Event::Pcm {
                 id: 1,
@@ -589,7 +593,7 @@ async fn selected_local_speech_keeps_a_slow_active_listener() {
         .select("local", selection_settings())
         .expect("fixture paths select local speech");
     let mut stream = engine.synthesize("First sentence.").await.unwrap();
-    for sample in 1..=7_u8 {
+    for sample in 1..=12_u8 {
         let chunk = timeout(TEST_BOUND, stream.next())
             .await
             .expect("an active reader receives PCM within the test bound")
