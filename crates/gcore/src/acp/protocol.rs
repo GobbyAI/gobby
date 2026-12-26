@@ -28,7 +28,7 @@ const WARN_EXCERPT: usize = 200;
 /// (rulings §11). A value `Duration` cannot represent (NaN, infinity, or a finite
 /// value past its range) is unusable, like a nonpositive one, so precedence falls
 /// through to the next source.
-pub(crate) fn prompt_idle_timeout(explicit: Option<f64>, environment: Option<&OsStr>) -> Duration {
+pub fn prompt_idle_timeout(explicit: Option<f64>, environment: Option<&OsStr>) -> Duration {
     let usable = |seconds: f64| {
         (seconds > 0.0)
             .then(|| Duration::try_from_secs_f64(seconds).ok())

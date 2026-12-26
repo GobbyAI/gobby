@@ -25,6 +25,7 @@ pub mod protocol_text;
 #[cfg(feature = "acp-client")]
 pub mod acp;
 pub mod agent_build;
+pub mod agy_tools;
 pub mod ai_context;
 pub mod ai_types;
 pub mod casefold;
