@@ -268,6 +268,32 @@ fn runtime_teardown_during_reference_transaction(phase: &str) -> Result<()> {
                 .join()
         })
         .map_err(|_| anyhow::anyhow!("runtime teardown worker panicked at {phase}"))??;
+        assert!(process_alive(git_pid)? && process_alive(hook_pid)?);
+        assert_eq!(&world.tip()?, expected_tip, "{phase}");
+        assert!(world.receipts(&task).await?.is_empty());
+        restart(&world).await?;
+        let stale = old_pool
+            .fenced_transaction(None, async |_| Ok::<_, TransactionError>(()))
+            .await;
+        assert!(matches!(stale, Err(TransactionError::Stale(_))));
+
+        if phase == "prepared" {
+            let concurrent = world.land(&task, &sha).await?;
+            assert_eq!(concurrent["error"], "git_failed", "{concurrent}");
+            assert!(
+                concurrent["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("HEAD.lock")),
+                "{concurrent}"
+            );
+            assert_eq!(
+                world.tip()?,
+                world.base,
+                "the parked Git still owns the ref"
+            );
+            assert!(world.receipts(&task).await?.is_empty());
+        }
+
         barrier.release()?;
         tokio::time::timeout(Duration::from_secs(20), async {
             while process_alive(git_pid)? || process_alive(hook_pid)? {
@@ -279,27 +305,21 @@ fn runtime_teardown_during_reference_transaction(phase: &str) -> Result<()> {
         .context("Git and its reference hook must exit before retry")??;
         world.git(&["config", "--unset", "core.hooksPath"])?;
 
-        let tip = world.tip()?;
-        let ref_moved = tip == sha;
-        eprintln!("{phase}: the ref moved before retry: {ref_moved}");
-        assert!(ref_moved || (phase == "prepared" && tip == world.base));
+        assert_eq!(world.tip()?, sha, "{phase}: the first Git completed");
         assert!(world.receipts(&task).await?.is_empty());
-        restart(&world).await?;
-        let stale = old_pool
-            .fenced_transaction(None, async |_| Ok::<_, TransactionError>(()))
-            .await;
-        assert!(matches!(stale, Err(TransactionError::Stale(_))));
 
-        let retry_session = if ref_moved { OTHER } else { LANDER };
-        let later = world.land_as(retry_session, &task, &sha).await?;
+        let later = world.land_as(OTHER, &task, &sha).await?;
         assert_eq!(later["landed"], true, "{phase}: {later}");
-        if ref_moved {
-            assert_eq!(later["provenance"], "reflog", "{phase}: {later}");
-            assert_eq!(later["landed_by_session_id"], LANDER, "{phase}: {later}");
-        }
+        assert_eq!(later["provenance"], "reflog", "{phase}: {later}");
+        assert_eq!(later["landed_by_session_id"], LANDER, "{phase}: {later}");
         assert_eq!(world.tip()?, sha, "{phase}");
         let receipt = world.receipt(&task).await?;
-        let replay = world.land_as(retry_session, &task, &sha).await?;
+        assert_eq!(receipt.author, OTHER, "{phase}: receipt recorder");
+        assert_eq!(
+            receipt.body["facts"]["landed_by_session_id"], LANDER,
+            "{phase}: original lander"
+        );
+        let replay = world.land_as(OTHER, &task, &sha).await?;
         assert_eq!(replay["receipt_id"], json!(receipt.id), "{phase}: {replay}");
         assert_eq!(world.receipt(&task).await?.id, receipt.id);
         let reflog = world.git(&["reflog", "show", "--format=%H", "refs/heads/trunk"])?;

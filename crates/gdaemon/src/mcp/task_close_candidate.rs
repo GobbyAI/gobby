@@ -5,15 +5,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gobby_agents::messaging::mailbox::store_without_wake_fenced;
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::FramePublisher;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_tasks::close::envelope::ForeignClosePaths;
 use gobby_tasks::closure::ClosureEvaluator;
+use gobby_tasks::landing::{LandCandidateServices, LandedIndex, LandingMessages, MessageNotStored};
 use gobby_tasks::mcp::{
     CloseCandidateServices, Fragment, attestation_fragment, close_candidate_fragments,
-    commit_link_candidate_fragments,
+    commit_link_candidate_fragments, land_commit_candidate_fragments,
 };
 use gobby_workflows::engine::FactReads;
 use gobby_workflows::seams::admission::DefinitionAdmission;
@@ -96,22 +99,49 @@ pub fn fragments(
     fragments
 }
 
+/// Assemble the landing fragment with its local mailbox. The caller owns backend selection.
+pub fn landing_fragments(
+    pool: Arc<Pool>,
+    machine: Uuid,
+    git: Arc<DaemonGit>,
+    evaluator: Arc<dyn ClosureEvaluator>,
+    index: Arc<dyn LandedIndex>,
+    publisher: Option<Arc<dyn FramePublisher>>,
+) -> Vec<Fragment> {
+    let messages = Arc::new(LandingMailbox::new(Arc::clone(&pool)));
+    land_commit_candidate_fragments(
+        pool,
+        LandCandidateServices {
+            git,
+            machine,
+            evaluator,
+            index,
+            messages,
+            publisher,
+        },
+    )
+}
+
 /// Mailbox binding for the dormant landing candidate.
-pub struct LandingMailbox;
+pub struct LandingMailbox(Arc<Pool>);
 
 impl LandingMailbox {
-    pub fn new(_pool: Arc<Pool>) -> Self {
-        Self
+    pub fn new(pool: Arc<Pool>) -> Self {
+        Self(pool)
     }
 }
 
-impl gobby_tasks::landing::LandingMessages for LandingMailbox {
+impl LandingMessages for LandingMailbox {
     fn store<'a>(
         &'a self,
-        _from: Uuid,
-        _to: Uuid,
-        _content: &'a str,
-    ) -> BoxFut<'a, Result<(), gobby_tasks::landing::MessageNotStored>> {
-        Box::pin(async { Err(gobby_tasks::landing::MessageNotStored) })
+        from: Uuid,
+        to: Uuid,
+        content: &'a str,
+    ) -> BoxFut<'a, Result<(), MessageNotStored>> {
+        Box::pin(async move {
+            store_without_wake_fenced(&self.0, from, to, content)
+                .await
+                .map_err(|_| MessageNotStored)
+        })
     }
 }
