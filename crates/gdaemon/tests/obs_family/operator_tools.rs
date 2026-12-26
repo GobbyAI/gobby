@@ -27,7 +27,7 @@ impl PreDispatch for AllowOperatorReads {
     }
 }
 
-async fn replay(case_name: &str) -> Result<()> {
+async fn replay(case_name: &str) -> Result<(Value, Value)> {
     let case = Case::load(case_name.to_owned())?;
     let db = open_db().await?;
     if case.fixture["seed"].is_array() {
@@ -86,23 +86,7 @@ async fn replay(case_name: &str) -> Result<()> {
     let reply = observe(address, invocation).await;
     door_task.abort();
     relay_task.abort();
-    let reply = reply?;
-    let expected = &case.fixture["response"];
-    if invocation["transport"] == "rest" {
-        assert_eq!(&reply, expected, "{case_name}");
-    } else {
-        assert_eq!(reply["jsonrpc"], expected["jsonrpc"]);
-        assert_eq!(reply["id"], expected["id"]);
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
-        assert_eq!(reply["result"]["content"][0]["type"], "text");
-        let mut actual = reply["result"]["structuredContent"].clone();
-        for key in ["http_port", "websocket_port", "uptime_seconds"] {
-            assert!(actual[key].is_number(), "{key}: {actual}");
-            actual[key] = json!("@mask@");
-        }
-        assert_eq!(actual, expected["result"]["structuredContent"]);
-    }
-    Ok(())
+    Ok((reply?, case.fixture["response"].clone()))
 }
 
 async fn observe(address: SocketAddr, invocation: &Value) -> Result<Value> {
@@ -128,15 +112,30 @@ async fn observe(address: SocketAddr, invocation: &Value) -> Result<Value> {
 
 #[tokio::test]
 async fn hub_stats_operator_matches_the_recording() -> Result<()> {
-    replay("obs_hub_stats_operator").await
+    let (reply, expected) = replay("obs_hub_stats_operator").await?;
+    assert_eq!(reply, expected);
+    Ok(())
 }
 
 #[tokio::test]
 async fn hub_stats_unknown_argument_matches_the_recording() -> Result<()> {
-    replay("obs_hub_stats_unknown_argument").await
+    let (reply, expected) = replay("obs_hub_stats_unknown_argument").await?;
+    assert_eq!(reply, expected);
+    Ok(())
 }
 
 #[tokio::test]
 async fn mcp_status_operator_matches_the_recording() -> Result<()> {
-    replay("obs_mcp_status_operator").await
+    let (reply, expected) = replay("obs_mcp_status_operator").await?;
+    assert_eq!(reply["jsonrpc"], expected["jsonrpc"]);
+    assert_eq!(reply["id"], expected["id"]);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["content"][0]["type"], "text");
+    let mut actual = reply["result"]["structuredContent"].clone();
+    for key in ["http_port", "websocket_port", "uptime_seconds"] {
+        assert!(actual[key].is_number(), "{key}: {actual}");
+        actual[key] = json!("@mask@");
+    }
+    assert_eq!(actual, expected["result"]["structuredContent"]);
+    Ok(())
 }
