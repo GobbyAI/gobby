@@ -1995,7 +1995,7 @@ mod gate {
             0,
         ));
         let home = tempfile::tempdir()?;
-        let supervisor = supervisor_over(home.path(), None, RunnerMode::Rust, EXIT_AT_ONCE)
+        let mut supervisor = supervisor_over(home.path(), None, RunnerMode::Rust, EXIT_AT_ONCE)
             .without_child()
             .with_recovery(driver);
         let lines = LifecycleLog::new(tracing::Level::ERROR);
