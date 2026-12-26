@@ -128,7 +128,13 @@ ring = "0.17"
 gobby-ingress = { path = "../gingress", features = ["test-support"] }
 gobby-test-support = { path = "../gtest-support" }
 gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
+# Test support only: the bounded-scope park gate the claim-fence tests use.
 gobby-core = { path = "../gcore", features = ["activation-test-support", "bounded-scope-park"] }
+
+[[test]]
+name = "mcp_oauth"
+path = "tests/mcp_oauth.rs"
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
