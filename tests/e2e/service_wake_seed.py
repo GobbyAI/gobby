@@ -107,6 +107,14 @@ def live_wake(home: Path, session_id: str) -> dict[str, Any]:
     return {"live_wake_sent_at": None if row is None else row["sent_at"]}
 
 
+def clear_live_wake(home: Path, session_id: str) -> dict[str, Any]:
+    _database(home).execute(
+        "UPDATE session_variables SET variables = variables - %s::text WHERE session_id = %s",
+        (LIVE_WAKE_VARIABLE, session_id),
+    )
+    return live_wake(home, session_id)
+
+
 def message(home: Path, session_id: str) -> dict[str, Any]:
     from gobby.storage.inter_session_messages import InterSessionMessageManager
 
@@ -363,6 +371,7 @@ COMMANDS: dict[str, Callable[..., dict[str, Any]]] = {
     "session": session,
     "pane-session": pane_session,
     "live-wake": live_wake,
+    "clear-live-wake": clear_live_wake,
     "message": message,
     "message-state": message_state,
     "grok-briefing": grok_briefing,

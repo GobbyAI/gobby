@@ -20,7 +20,7 @@ const FRAME_WAIT: Duration = Duration::from_secs(30);
 const REGISTER: &str = "/api/sessions/register";
 const SESSION_EVENT: &str = "session_event";
 
-type Socket = WebSocketStream<TcpStream>;
+pub(super) type Socket = WebSocketStream<TcpStream>;
 
 /// Connects and reads the welcome. With no worker bound the public entry still answers 101 and
 /// then closes 1013, so only the welcome proves the bind.
@@ -46,7 +46,7 @@ async fn connect(daemon: &FullDaemon) -> Result<Socket, String> {
 }
 
 /// Connects to `/ws`, retrying while the worker's bind is in flight.
-async fn connect_once_bound(daemon: &FullDaemon) -> Result<Socket, String> {
+pub(super) async fn connect_once_bound(daemon: &FullDaemon) -> Result<Socket, String> {
     let deadline = Instant::now() + BIND_WAIT;
     loop {
         match connect(daemon).await {
@@ -59,18 +59,18 @@ async fn connect_once_bound(daemon: &FullDaemon) -> Result<Socket, String> {
 
 /// Reads until a frame whose `type` is `kind` and which `matches`. The error says how the socket
 /// ended, or that the frame never came.
-async fn frame(
+pub(super) async fn frame(
     socket: &mut Socket,
     kind: &str,
     matches: impl Fn(&Value) -> bool,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let found = timeout(FRAME_WAIT, async {
         loop {
             match socket.next().await {
                 Some(Ok(Message::Text(text))) => {
                     let value: Value = serde_json::from_str(&text).expect("a JSON frame");
                     if value["type"] == json!(kind) && matches(&value) {
-                        return Ok(());
+                        return Ok(value);
                     }
                 }
                 Some(Ok(Message::Close(close))) => {

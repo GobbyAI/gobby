@@ -292,13 +292,25 @@ def _dispatch_recorded(home: Path) -> Callable[[Any], Any]:
 def _terminal_wake_recorded(home: Path) -> Callable[[Any], Any]:
     def wrap(original: Any) -> Any:
         @functools.wraps(original)
-        async def recorded(dispatcher: Any, session_id: str, *args: Any, **kwargs: Any) -> Any:
-            result = await original(dispatcher, session_id, *args, **kwargs)
+        async def recorded(
+            dispatcher: Any, session_id: str, session: Any, terminal: Any, send: Any, **kwargs: Any
+        ) -> Any:
+            send_calls = 0
+
+            async def counted_send(*args: Any, **send_kwargs: Any) -> Any:
+                nonlocal send_calls
+                send_calls += 1
+                return await send(*args, **send_kwargs)
+
+            result = await original(
+                dispatcher, session_id, session, terminal, counted_send, **kwargs
+            )
             outcome = result if isinstance(result, dict) else {}
             record = {
                 "pid": os.getpid(),
                 "session_id": session_id,
                 "delivered": outcome.get("delivered"),
+                "send_calls": send_calls,
                 "ms": _now_ms(),
             }
             _append(home, TERMINAL_WAKES, record)
