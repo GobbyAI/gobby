@@ -139,8 +139,8 @@ pub(crate) async fn check_output_schema<S: 'static>(
     let ready = async {
         let db = pool.get().await?;
         db.prepare(
-            "UPDATE cron_runs SET output_bytes_seen = $1, output_truncated = $2,
-             output_raw_ref = $3 WHERE false",
+            "SELECT output_bytes_seen, output_truncated, output_raw_ref
+             FROM cron_runs WHERE false",
         )
         .await?;
         Ok::<_, anyhow::Error>(())
