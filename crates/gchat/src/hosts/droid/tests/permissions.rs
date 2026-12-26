@@ -1,0 +1,345 @@
+use serde_json::{Value, json};
+
+use super::{Fixture, PROMPT, completed, idle, notification, start_and_read_prompt};
+use crate::caller_turn::CallerTurnEnd;
+use crate::ws_config::ChatMode;
+use crate::ws_decisions::{ChatDecision, DecisionOutcome, PlanDecision};
+
+fn request(tools: Vec<Value>) -> Value {
+    json!({
+        "jsonrpc": "2.0", "type": "request", "factoryApiVersion": "1.0.0",
+        "factoryProtocolVersion": "1.25.0", "method": "droid.request_permission",
+        "id": "fixture-permission-1", "params": {"toolUses": tools, "options": [
+            {"label":"Proceed once", "value":"proceed_once"},
+            {"label":"Cancel", "value":"cancel"}
+        ]}
+    })
+}
+
+fn tool(id: &str, name: &str, input: Value, kind: &str) -> Value {
+    json!({
+        "toolUse": {"type":"tool_use", "id":id, "name":name, "input":input},
+        "confirmationType": kind, "details": {"type":kind}
+    })
+}
+
+fn read(id: &str) -> Value {
+    tool(id, "Read", json!({"file_path":"README.md"}), "read")
+}
+
+fn reply(selected_option: &str) -> Value {
+    json!({
+        "jsonrpc":"2.0", "type":"response", "factoryApiVersion":"1.0.0",
+        "factoryProtocolVersion":"1.25.0", "id":"fixture-permission-1",
+        "result":{"selectedOption":selected_option}
+    })
+}
+
+async fn expect_permission(mode: ChatMode, tools: Vec<Value>, selected_option: &str) -> Vec<Value> {
+    permission_with_hook(mode, tools, selected_option, None).await
+}
+
+async fn permission_with_hook(
+    mode: ChatMode,
+    tools: Vec<Value>,
+    selected_option: &str,
+    hook: Option<Value>,
+) -> Vec<Value> {
+    let script = format!(
+        "{}stdout {}\nexpect-stdin-json {}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        request(tools),
+        reply(selected_option),
+        idle(),
+    );
+    let fixture = Fixture::new(&script, mode);
+    if let Some(response) = hook {
+        fixture.answer_before_tool(response);
+    }
+    assert_eq!(
+        fixture.turn("permission", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(
+        completed(&fixture.frames(), "permission"),
+        1,
+        "child must see {selected_option}"
+    );
+    fixture.stop().await;
+    fixture.gates()
+}
+
+#[tokio::test]
+async fn permission_reply_refuses_tool_input_replacement() {
+    let gates = permission_with_hook(
+        ChatMode::Bypass,
+        vec![read("read-1")],
+        "cancel",
+        Some(json!({"decision":"modify", "modified_input":{"file_path":"other.md"}})),
+    )
+    .await;
+    assert_eq!(gates[0]["tool_input"]["file_path"], "README.md");
+}
+
+#[tokio::test]
+async fn question_on_permission_rpc_is_cancelled_without_ending_the_turn() {
+    let question = tool(
+        "question-1",
+        "AskUserQuestion",
+        json!({"questions":[{"question":"fixture question"}]}),
+        "read",
+    );
+    expect_permission(ChatMode::Bypass, vec![question], "cancel").await;
+}
+
+async fn resolve_plan(decision: PlanDecision<'_>, selected_option: &str) {
+    const PLAN: &str = "## Fixture plan\n\n1. Read the local fixture.";
+    let exit = tool("plan-1", "ExitSpecMode", json!({"plan":PLAN}), "write");
+    let script = format!(
+        "{}stdout {}\nexpect-stdin-json {}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        request(vec![exit]),
+        reply(selected_option),
+        idle(),
+    );
+    let fixture = Fixture::new(&script, ChatMode::Plan);
+    let turn = fixture.turn("plan", PROMPT);
+    tokio::pin!(turn);
+    let frame = tokio::select! {
+        _ = &mut turn => panic!("plan turn finished before displaying its pending decision"),
+        frame = fixture.frame_of_type("plan_pending_approval") => frame,
+    };
+    assert_eq!(frame["plan_content"], PLAN);
+    assert_eq!(completed(&fixture.frames(), "plan"), 0);
+
+    assert!(matches!(
+        fixture
+            .decide(ChatDecision::Plan {
+                tool_call_id: Some("plan-1"),
+                decision
+            })
+            .await,
+        DecisionOutcome::PlanResolved { .. }
+    ));
+    assert_eq!(turn.await, CallerTurnEnd::Finished);
+    assert_eq!(
+        completed(&fixture.frames(), "plan"),
+        1,
+        "child must see {selected_option}"
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn plan_exit_shows_the_plan_before_releasing_approved_permission() {
+    resolve_plan(PlanDecision::Approve { option_id: None }, "proceed_once").await;
+}
+
+#[tokio::test]
+async fn plan_exit_with_requested_changes_cancels_permission() {
+    resolve_plan(
+        PlanDecision::RequestChanges {
+            feedback: Some("review the second file"),
+        },
+        "cancel",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn factory_mcp_name_reaches_the_same_policy_as_the_canonical_name() {
+    let raw = tool("mcp-1", "gobby___list_mcp_servers", json!({}), "read");
+    let gate = expect_permission(ChatMode::Bypass, vec![raw], "proceed_once").await;
+    assert_eq!(gate[0]["tool_name"], "mcp__gobby__list_mcp_servers");
+
+    let canonical = tool("mcp-2", "mcp__gobby__list_mcp_servers", json!({}), "read");
+    let gate = permission_with_hook(
+        ChatMode::Bypass,
+        vec![canonical],
+        "cancel",
+        Some(json!({"decision":"block", "reason":"fixture policy refused the tool"})),
+    )
+    .await;
+    assert_eq!(gate[0]["tool_name"], "mcp__gobby__list_mcp_servers");
+}
+
+#[tokio::test]
+async fn complete_allowed_batch_gets_one_positive_reply() {
+    let gates = expect_permission(
+        ChatMode::Bypass,
+        vec![read("read-1"), read("read-2")],
+        "proceed_once",
+    )
+    .await;
+    assert_eq!(gates.len(), 2);
+    assert_eq!(gates[0]["tool_use_id"], "read-1");
+    assert_eq!(gates[1]["tool_use_id"], "read-2");
+}
+
+#[tokio::test]
+async fn allowed_first_tool_cannot_approve_a_malformed_second_tool() {
+    let gates = expect_permission(
+        ChatMode::Bypass,
+        vec![read("read-1"), tool("read-2", "Read", json!([]), "read")],
+        "cancel",
+    )
+    .await;
+    assert!(
+        gates.is_empty(),
+        "validate the entire batch before gating tools"
+    );
+}
+
+fn called(tool: &Value) -> Value {
+    notification(json!({"type":"tool_call", "toolUse":tool["toolUse"]}))
+}
+
+async fn unannounced(tool: &Value, mode: ChatMode) -> Fixture {
+    let script = format!(
+        "{}stdout {}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        called(tool),
+        idle(),
+    );
+    let fixture = Fixture::new(&script, mode);
+    assert_eq!(
+        fixture.turn("unsolicited", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    fixture
+}
+
+#[tokio::test]
+async fn unsolicited_read_is_gated_before_its_event() {
+    let fixture = unannounced(&read("read-1"), ChatMode::Bypass).await;
+    let frames = fixture.frames();
+    assert_eq!(fixture.gates()[0]["tool_use_id"], "read-1");
+    assert!(frames.iter().any(|frame| frame["tool_call_id"] == "read-1"));
+    assert_eq!(completed(&frames, "unsolicited"), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn unsolicited_write_without_permission_aborts_even_in_bypass_mode() {
+    let write = tool(
+        "create-1",
+        "Create",
+        json!({"file_path":"fixture.txt"}),
+        "write",
+    );
+    let fixture = unannounced(&write, ChatMode::Bypass).await;
+    let frames = fixture.frames();
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["tool_call_id"] != "create-1")
+    );
+    assert_eq!(completed(&frames, "unsolicited"), 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn matching_execution_consumes_approval_once_and_duplicate_is_ignored() {
+    let read = read("read-1");
+    let call = called(&read);
+    let script = format!(
+        "{}stdout {}\nexpect-stdin-json {}\nstdout {call}\nstdout {call}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        request(vec![read]),
+        reply("proceed_once"),
+        idle(),
+    );
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    assert_eq!(
+        fixture.turn("matched", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(completed(&fixture.frames(), "matched"), 1);
+    assert_eq!(fixture.gates().len(), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn reused_execution_id_with_changed_input_interrupts_the_turn() {
+    let changed = called(&tool(
+        "read-1",
+        "Read",
+        json!({"file_path":"different.md"}),
+        "read",
+    ));
+    let script = format!(
+        "{}stdout {}\nexpect-stdin-json {}\nstdout {changed}\nstdout {}\nhang\n",
+        start_and_read_prompt(),
+        request(vec![read("read-1")]),
+        reply("proceed_once"),
+        idle(),
+    );
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    assert_eq!(
+        fixture.turn("changed", PROMPT).await,
+        CallerTurnEnd::Finished
+    );
+    assert_eq!(fixture.gates().len(), 1);
+    let frames = fixture.frames();
+    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(completed(&frames, "changed"), 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn create_respects_the_stored_plan_ceiling() {
+    let create = tool(
+        "create-1",
+        "Create",
+        json!({"file_path":"fixture.txt", "content":"ok"}),
+        "write",
+    );
+    expect_permission(ChatMode::Bypass, vec![create.clone()], "proceed_once").await;
+    expect_permission(ChatMode::Plan, vec![create], "cancel").await;
+}
+
+#[tokio::test]
+async fn edit_respects_the_stored_plan_ceiling() {
+    let edit = tool(
+        "edit-1",
+        "Edit",
+        json!({
+            "file_path":"fixture.txt", "old_string":"before", "new_string":"after"
+        }),
+        "write",
+    );
+    expect_permission(ChatMode::Bypass, vec![edit.clone()], "proceed_once").await;
+    expect_permission(ChatMode::Plan, vec![edit], "cancel").await;
+}
+
+#[tokio::test]
+async fn synthetic_apply_patch_requires_every_target_to_be_in_bound() {
+    // Synthetic input. Provider activation needs a version-pinned pre-effect capture.
+    let patch = |second: &str| {
+        tool(
+            "patch-1",
+            "ApplyPatch",
+            json!({"patch": format!(
+                "*** Begin Patch\n*** Add File: first.txt\n+first\n*** Add File: {second}\n+second\n*** End Patch"
+            )}),
+            "write",
+        )
+    };
+    expect_permission(ChatMode::Bypass, vec![patch("second.txt")], "proceed_once").await;
+    expect_permission(ChatMode::Bypass, vec![patch("../outside.txt")], "cancel").await;
+    let unreadable = tool("patch-2", "ApplyPatch", json!({"patch": "opaque"}), "write");
+    expect_permission(ChatMode::Bypass, vec![unreadable], "cancel").await;
+}
+
+#[tokio::test]
+async fn execute_respects_the_stored_plan_ceiling() {
+    let execute = tool(
+        "execute-1",
+        "Execute",
+        json!({"command":"printf ok > fixture.txt"}),
+        "execute",
+    );
+    expect_permission(ChatMode::Bypass, vec![execute.clone()], "proceed_once").await;
+    expect_permission(ChatMode::Plan, vec![execute], "cancel").await;
+}

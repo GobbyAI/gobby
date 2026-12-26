@@ -1,0 +1,295 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gobby_core::admission::Caller;
+use gobby_core::child::fake::Record;
+use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
+use gobby_core::route_family::BoxFut;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+use super::super::Host;
+use super::observation::Observation;
+use crate::caller_turn::{CallerTurn, CallerTurnEnd};
+use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
+use crate::hosts::ports::{HostPorts, StoredChat};
+use crate::hosts::{ChatHosts, ProviderHost};
+use crate::ws_config::{ChatMode, LiveConfig};
+use crate::ws_decisions::{ChatDecision, DecisionHost, DecisionOutcome, DecisionRequest};
+use crate::ws_heartbeat::ChatRuntime;
+use crate::ws_turn::{TurnEnd, TurnHost, TurnIdentity, TurnRequest};
+
+const CONVERSATION: &str = "droid-fixture";
+const SESSION: &str = "22222222-0000-4000-8000-000000000002";
+const PROJECT: &str = "33333333-0000-4000-8000-000000000002";
+const WAIT: Duration = Duration::from_secs(5);
+
+pub(super) struct Fixture {
+    runtime: ChatRuntime,
+    hosts: Arc<ChatHosts>,
+    ports: Arc<Ports>,
+    output: Arc<Output>,
+    observation: Arc<Observation>,
+    dir: TempDir,
+}
+
+impl Fixture {
+    pub(super) fn new(script: &str, mode: ChatMode) -> Self {
+        let dir = tempfile::tempdir().expect("isolated provider directory");
+        let driver = std::env::var_os("GOBBY_TEST_FAKE_CHILD").expect("fake-child harness binary");
+        let program = dir.path().join(Path::new(&driver).file_name().unwrap());
+        std::fs::copy(driver, &program).expect("copy fixture executable");
+        std::fs::write(dir.path().join(".fake-child-script"), script)
+            .expect("write fixture script");
+
+        let ports = Arc::new(Ports {
+            cwd: dir.path().to_path_buf(),
+            mode,
+            reject_launch: AtomicBool::new(false),
+        });
+        let provider: Arc<dyn ProviderHost> = Arc::new(Host::fixture(program));
+        let hosts = Arc::new(ChatHosts::with_providers(
+            ports.clone(),
+            HashMap::from([("droid", provider)]),
+        ));
+        let observation = Arc::new(Observation::default());
+        let runtime = ChatRuntime::default()
+            .with_turn_host(hosts.clone())
+            .with_decision_host(hosts.clone())
+            .with_lifecycle(observation.clone());
+        let output = Arc::new(Output {
+            frames: Mutex::default(),
+            observation: observation.clone(),
+            refuse_answer: AtomicBool::new(false),
+            changed: Notify::new(),
+        });
+
+        Self {
+            runtime,
+            hosts,
+            ports,
+            output,
+            observation,
+            dir,
+        }
+    }
+
+    pub(super) fn reject_launch(&self, reject: bool) {
+        self.ports.reject_launch.store(reject, Ordering::Relaxed);
+    }
+
+    pub(super) fn refuse_answer(&self) {
+        self.output.refuse_answer.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn record(&self, launch: usize) -> Option<Record> {
+        Record::read(self.dir.path(), launch)
+    }
+
+    pub(super) fn frames(&self) -> Vec<Value> {
+        self.output.frames.lock().unwrap().clone()
+    }
+
+    pub(super) fn trace(&self) -> Vec<&'static str> {
+        self.observation.trace()
+    }
+
+    pub(super) fn gates(&self) -> Vec<Value> {
+        self.observation.gates()
+    }
+
+    pub(super) fn answer_before_tool(&self, response: Value) {
+        let Value::Object(response) = response else {
+            panic!("fixture before-tool response must be an object");
+        };
+        self.observation.answer_before_tool(response);
+    }
+
+    pub(super) async fn frame_of_type(&self, kind: &str) -> Value {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let notified = self.output.changed.notified();
+                if let Some(frame) = self
+                    .frames()
+                    .into_iter()
+                    .find(|frame| frame["type"] == kind)
+                {
+                    return frame;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("fixture event must arrive")
+    }
+
+    pub(super) async fn decide(&self, decision: ChatDecision<'_>) -> DecisionOutcome {
+        DecisionHost::resolve(
+            self.hosts.as_ref(),
+            &Caller::BreakGlass,
+            DecisionRequest {
+                connection_id: WsConnectionId::new(1),
+                project_id: PROJECT,
+                session_id: SESSION,
+                conversation_id: Some(CONVERSATION),
+                decision,
+            },
+        )
+        .await
+        .expect("fixture decision must be recognized")
+    }
+
+    pub(super) async fn turn(&self, request_id: &str, content: &str) -> CallerTurnEnd {
+        let turn = CallerTurn {
+            conversation_id: CONVERSATION.into(),
+            request_id: request_id.into(),
+            content: content.into(),
+            provider: Some("droid".into()),
+            model: None,
+            project_id: Some(PROJECT.into()),
+        };
+        tokio::time::timeout(
+            WAIT,
+            self.runtime
+                .run_caller_turn(&Caller::BreakGlass, turn, self.output.clone()),
+        )
+        .await
+        .expect("fixture turn must end")
+        .expect("fixture output is available")
+    }
+
+    pub(super) async fn stop(&self) {
+        tokio::time::timeout(WAIT, self.hosts.end(&target(), TurnEnd::Reset))
+            .await
+            .expect("fixture child stop must finish")
+            .expect("fixture child must be reaped");
+    }
+}
+
+fn target() -> TurnIdentity {
+    TurnIdentity {
+        conversation_id: CONVERSATION.into(),
+        session_id: SESSION.into(),
+        project_id: PROJECT.into(),
+    }
+}
+
+struct Ports {
+    cwd: PathBuf,
+    mode: ChatMode,
+    reject_launch: AtomicBool,
+}
+
+impl HostPorts for Ports {
+    fn read<'a>(
+        &'a self,
+        conversation: &'a str,
+        session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<StoredChat>, String>> {
+        Box::pin(async move {
+            Ok(
+                (conversation == CONVERSATION && session_hint.is_none_or(|hint| hint == SESSION))
+                    .then(|| StoredChat {
+                        target: target(),
+                        config: LiveConfig {
+                            provider: Some("droid".into()),
+                            mode: self.mode,
+                            ..LiveConfig::default()
+                        },
+                        model: Some("fixture-model".into()),
+                        project_root: Some(self.cwd.clone()),
+                        approved_tools: Vec::new(),
+                        ended: false,
+                    }),
+            )
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a TurnRequest,
+        row: &'a StoredChat,
+    ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
+        Box::pin(async move {
+            if self.reject_launch.load(Ordering::Relaxed) {
+                return Err("fixture launch unavailable".into());
+            }
+            Ok(ProviderLaunch {
+                cwd: self.cwd.clone(),
+                workspace_generation: row.config.workspace_generation,
+                model: row.model.clone(),
+                reasoning_effort: None,
+                permission_mode: row.config.mode,
+                sandbox: SandboxSnapshot {
+                    policy_hash: "fixture-policy".into(),
+                    policy: SandboxPolicy::Disabled,
+                },
+                daemon_port: 1,
+                websocket_port: 2,
+                provider_resume_id: None,
+                session_ref: None,
+                source_session_id: None,
+                history: LaunchHistory::None,
+                system_prompt_override: None,
+                agy_hook_proof: None,
+            })
+        })
+    }
+
+    fn activate<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn persist_approval<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn global_rules(&self) -> Option<Value> {
+        None
+    }
+
+    fn set_context_route(&self, _: &TurnIdentity, _: &str) {}
+
+    fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Output {
+    frames: Mutex<Vec<Value>>,
+    observation: Arc<Observation>,
+    refuse_answer: AtomicBool,
+    changed: Notify,
+}
+
+impl WsSender for Output {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async move {
+            if let WsFrame::Text(text) = frame {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["content"] == "fixture answer"
+                    && self.refuse_answer.load(Ordering::Relaxed)
+                {
+                    return Err(WsSendRefused);
+                }
+                self.observation.frame(&frame);
+                self.frames.lock().unwrap().push(frame);
+                self.changed.notify_one();
+            }
+            Ok(())
+        })
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
