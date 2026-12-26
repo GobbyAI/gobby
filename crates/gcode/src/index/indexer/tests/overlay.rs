@@ -69,6 +69,398 @@ fn index_parent_version(
     hash
 }
 
+const UNPINNED_FILE: &str = "src/lib.rs";
+const UNPINNED_SYMBOL: &str = "present_before_pin";
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn project_read_indexes_unchanged_paths_missing_from_pins() {
+    use crate::freshness::FreshnessStatus;
+
+    let marker_only = search_after_incomplete_pin_inventory(false);
+    let retired_pin = search_after_incomplete_pin_inventory(true);
+    assert_eq!(
+        (marker_only, retired_pin),
+        (
+            (FreshnessStatus::Checked, true),
+            (FreshnessStatus::Checked, true)
+        ),
+        "marker-only and partial pin inventories must both serve the unchanged symbol"
+    );
+}
+
+fn search_after_incomplete_pin_inventory(
+    retire_pin: bool,
+) -> (crate::freshness::FreshnessStatus, bool) {
+    use crate::freshness::{FreshnessScope, ensure_fresh};
+    use crate::search::fts::search_symbols_exact_first_visible;
+
+    with_incomplete_pin_inventory(retire_pin, |conn, ctx| {
+        let status =
+            ensure_fresh(ctx, FreshnessScope::ProjectRead).expect("refresh for symbol search");
+        let hits =
+            search_symbols_exact_first_visible(conn, UNPINNED_SYMBOL, ctx, None, None, &[], 10)
+                .expect("search the refreshed overlay");
+        let found = hits
+            .iter()
+            .any(|hit| hit.file_path == UNPINNED_FILE && hit.name == UNPINNED_SYMBOL);
+
+        let absent = search_symbols_exact_first_visible(
+            conn,
+            "xyzzy_no_such_symbol",
+            ctx,
+            None,
+            None,
+            &[],
+            10,
+        )
+        .expect("search a complete overlay for an unknown name");
+        assert!(absent.is_empty());
+        (status, found)
+    })
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn expired_cold_overlay_refresh_skips_candidate_preparation() {
+    with_incomplete_pin_inventory(false, |conn, ctx| {
+        let watermark = overlay_read_watermark(conn, ctx);
+        let outcome = crate::index::api::index_files_for_freshness(
+            incremental_request(&ctx.project_root),
+            ctx,
+            IndexOptions {
+                deadline: Some(std::time::Instant::now()),
+                overlay_stale_paths: &[UNPINNED_FILE.to_string()],
+                ..IndexOptions::default()
+            },
+        )
+        .expect("finish an expired overlay refresh");
+        assert_eq!(outcome.indexed_files, 0, "no file should be indexed");
+        assert!(
+            visibility::visible_tree(conn, ctx)
+                .expect("read overlay tree")
+                .is_empty()
+        );
+        assert_eq!(
+            outcome.scanned_files, 0,
+            "expired refresh must stop before routing candidates or reading snapshots"
+        );
+        assert_eq!(overlay_read_watermark(conn, ctx), watermark);
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn project_read_defers_large_cold_overlay_with_warning() {
+    use crate::freshness::{
+        FOREGROUND_STALE_BUDGET, FreshnessScope, FreshnessStatus, ensure_fresh,
+    };
+
+    with_incomplete_pin_inventory(false, |conn, ctx| {
+        let watermark = overlay_read_watermark(conn, ctx);
+        for file in 0..FOREGROUND_STALE_BUDGET {
+            write_file(
+                &ctx.project_root,
+                &format!("src/extra_{file}.rs"),
+                b"pub fn extra() {}\n",
+            );
+        }
+        let status = ensure_fresh(ctx, FreshnessScope::ProjectRead).expect("check cold overlay");
+        assert!(
+            matches!(status, FreshnessStatus::Deferred(behind) if behind > FOREGROUND_STALE_BUDGET),
+            "expected the cold overlay to defer instead of starting an oversized refresh, got {status:?}"
+        );
+        assert!(status.deferred_warning().is_some());
+        assert!(
+            visibility::visible_tree(conn, ctx)
+                .expect("read overlay tree")
+                .is_empty()
+        );
+        assert_eq!(overlay_read_watermark(conn, ctx), watermark);
+        assert!(run_ordinary_overlay_index(conn, ctx));
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn project_read_defers_scan_only_repair_in_large_warm_overlay() {
+    use crate::freshness::{
+        FOREGROUND_STALE_BUDGET, FreshnessScope, FreshnessStatus, ensure_fresh, stale_served_paths,
+    };
+
+    with_incomplete_pin_inventory(true, |conn, ctx| {
+        let mut request = incremental_request(&ctx.project_root);
+        for file in 0..FOREGROUND_STALE_BUDGET {
+            let path = format!("src/provider_{file}.rs");
+            write_file(&ctx.project_root, &path, b"pub fn provider() {}\n");
+            request.explicit_files.push(ctx.project_root.join(path));
+        }
+        let seeded = index_files(request, ctx, IndexOptions::default()).expect("index providers");
+        assert_eq!(seeded.indexed_files, FOREGROUND_STALE_BUDGET);
+        assert_eq!(
+            stale_served_paths(conn, ctx, None).expect("scan warm overlay"),
+            vec![UNPINNED_FILE.to_string()],
+            "the retired pin is the only stale path"
+        );
+        let watermark = overlay_read_watermark(conn, ctx);
+        let status = ensure_fresh(ctx, FreshnessScope::ProjectRead).expect("check warm overlay");
+        assert_eq!(status, FreshnessStatus::Deferred(1));
+        assert!(status.deferred_warning().is_some());
+        assert_eq!(overlay_read_watermark(conn, ctx), watermark);
+        assert_eq!(
+            stale_served_paths(conn, ctx, None).expect("rescan deferred overlay"),
+            vec![UNPINNED_FILE.to_string()],
+        );
+        assert!(run_ordinary_overlay_index(conn, ctx));
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn project_read_starts_a_large_unserved_primary_index() {
+    use crate::freshness::{
+        FOREGROUND_STALE_BUDGET, FreshnessScope, ensure_fresh, stale_served_paths,
+    };
+
+    with_incomplete_pin_inventory(false, |conn, ctx| {
+        let primary = ctx.rebased(
+            ctx.project_root.clone(),
+            ctx.project_id.clone(),
+            ProjectIndexScope::Single,
+        );
+        seed_primary_checkout(conn, &primary.project_id, &primary.project_root)
+            .expect("register an unserved primary checkout");
+        for file in 0..FOREGROUND_STALE_BUDGET {
+            write_file(
+                &primary.project_root,
+                &format!("src/primary_{file}.rs"),
+                b"pub fn primary() {}\n",
+            );
+        }
+        let stale = stale_served_paths(conn, &primary, None).expect("scan primary checkout");
+        assert!(stale.len() > FOREGROUND_STALE_BUDGET);
+        let status = ensure_fresh(&primary, FreshnessScope::ProjectRead).expect("check primary");
+        assert!(
+            !visibility::visible_tree(conn, &primary)
+                .expect("read primary tree")
+                .is_empty(),
+            "an unserved primary checkout starts its first build: {status:?}"
+        );
+    });
+}
+
+fn overlay_read_watermark(conn: &mut postgres::Client, ctx: &Context) -> Option<String> {
+    conn.query_opt(
+        "SELECT last_indexed_at::text FROM code_indexed_project_states
+         WHERE machine_id = $1 AND project_id = $2",
+        &[
+            &test_uuid_param(&ctx.machine_id),
+            &test_uuid_param(&ctx.project_id),
+        ],
+    )
+    .expect("read overlay watermark")
+    .and_then(|row| row.get(0))
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn ordinary_overlay_index_recovers_missing_pins() {
+    let marker_only = with_incomplete_pin_inventory(false, run_ordinary_overlay_index);
+    let retired_pin = with_incomplete_pin_inventory(true, run_ordinary_overlay_index);
+    assert_eq!((marker_only, retired_pin), (true, true));
+}
+
+fn run_ordinary_overlay_index(conn: &mut postgres::Client, ctx: &Context) -> bool {
+    use crate::search::fts::search_symbols_exact_first_visible;
+
+    crate::commands::index::run(
+        ctx,
+        &ctx.project_root,
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        None,
+        crate::output::Format::Json,
+    )
+    .expect("run ordinary whole-overlay index recovery");
+    search_symbols_exact_first_visible(conn, UNPINNED_SYMBOL, ctx, None, None, &[], 10)
+        .expect("search after ordinary index")
+        .iter()
+        .any(|hit| hit.file_path == UNPINNED_FILE && hit.name == UNPINNED_SYMBOL)
+}
+
+fn with_incomplete_pin_inventory<T>(
+    retire_pin: bool,
+    run: impl FnOnce(&mut postgres::Client, &Context) -> T,
+) -> T {
+    use crate::search::fts::search_symbols_exact_first_visible;
+
+    let (mut conn, database_url) = connect_summary_preservation_test_db();
+    let workspace = tempfile::tempdir().expect("create temporary workspace");
+    let root = workspace
+        .path()
+        .canonicalize()
+        .expect("canonical workspace");
+    let hooks = root.join("hooks");
+    let parent_root = root.join("parent");
+    let overlay_root = root.join("overlay");
+    std::fs::create_dir(&hooks).expect("create hooks directory");
+    std::fs::create_dir(&parent_root).expect("create parent directory");
+    let parent_id = unique_test_uuid("gcode-unpinned-read-root");
+    let overlay_id = unique_test_uuid("gcode-unpinned-read-overlay");
+    clean_overlay_projects(&database_url, &overlay_id, &parent_id).expect("pre-clean fixture");
+    let _cleanup = OverlayRowsCleanup {
+        database_url: database_url.clone(),
+        overlay: overlay_id.clone(),
+        parent: parent_id.clone(),
+    };
+    seed_primary_checkout(&mut conn, &parent_id, &parent_root).expect("seed parent checkout");
+    let symbol = UNPINNED_SYMBOL;
+    let rel = UNPINNED_FILE;
+    let hash = index_parent_version(
+        &mut conn,
+        &parent_id,
+        &parent_root,
+        rel,
+        b"pub fn present_before_pin() {}\n",
+        symbol,
+    );
+    let retained = "src/retained.rs";
+    let retained_hash = index_parent_version(
+        &mut conn,
+        &parent_id,
+        &parent_root,
+        retained,
+        b"pub fn retained_pin() {}\n",
+        "retained_pin",
+    );
+    write_file(&parent_root, ".gitignore", b".gobby/\n");
+    git(&parent_root, &hooks, &["init", "-q"]);
+    git(&parent_root, &hooks, &["add", "."]);
+    git(&parent_root, &hooks, &["commit", "-q", "-m", "seed"]);
+    git(
+        &parent_root,
+        &hooks,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            overlay_root.to_str().expect("UTF-8 overlay path"),
+        ],
+    );
+    let base = git_output(&overlay_root, &hooks, &["rev-parse", "HEAD"]);
+    write_isolation_marker(&overlay_root, &parent_root, &parent_id, &base);
+    let machine_id = gobby_core::machine::read_local_machine_id().expect("read machine id");
+    let mut ctx = machine_context(&database_url, &overlay_id, &overlay_root, &machine_id);
+    ctx.index_scope = ProjectIndexScope::Overlay {
+        overlay_project_id: overlay_id.clone(),
+        overlay_root: overlay_root.clone(),
+        parent_project_id: parent_id.clone(),
+        parent_root: parent_root.clone(),
+    };
+    let parent = machine_context(&database_url, &parent_id, &parent_root, &machine_id);
+    let parent_hits =
+        search_symbols_exact_first_visible(&mut conn, symbol, &parent, None, None, &[], 10)
+            .expect("find the symbol in the parent index");
+    assert!(parent_hits.iter().any(|hit| hit.name == symbol));
+    if retire_pin {
+        for (path, content_hash) in [(rel, hash), (retained, retained_hash)] {
+            let blob = git_output(
+                &parent_root,
+                &hooks,
+                &["rev-parse", &format!("HEAD:{path}")],
+            );
+            crate::index::api::file_state::set_selector_git_blob(
+                &mut conn,
+                &machine_id,
+                &parent_id,
+                path,
+                &content_hash,
+                Some(&blob),
+            )
+            .expect("set committed parent selector");
+        }
+        let pins = apply_pin(
+            &mut conn,
+            &machine_id,
+            &overlay_id,
+            Some(PinSource {
+                project_id: &parent_id,
+                root: &parent_root,
+                base_commit: &base,
+            }),
+        )
+        .expect("pin the overlay");
+        assert!(pins.pinned.iter().any(|path| path == rel));
+        assert!(pins.pinned.iter().any(|path| path == retained));
+        assert!(pins.gaps.iter().all(|path| path != rel));
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM code_overlay_pins
+                 WHERE machine_id = $1 AND overlay_project_id = $2 AND file_path = $3",
+                &[
+                    &test_uuid_param(&machine_id),
+                    &test_uuid_param(&overlay_id),
+                    &rel
+                ],
+            )
+            .expect("retire the missing pin without adding a gap"),
+            1
+        );
+        let retained_hits = search_symbols_exact_first_visible(
+            &mut conn,
+            "retained_pin",
+            &ctx,
+            None,
+            None,
+            &[],
+            10,
+        )
+        .expect("search the retained pin");
+        assert!(retained_hits.iter().any(|hit| hit.file_path == retained));
+    } else {
+        assert!(
+            visibility::visible_tree(&mut conn, &ctx)
+                .expect("initial overlay tree")
+                .is_empty()
+        );
+    }
+    let initial_hits =
+        search_symbols_exact_first_visible(&mut conn, symbol, &ctx, None, None, &[], 10)
+            .expect("search the overlay before refresh");
+    assert!(initial_hits.is_empty());
+
+    run(&mut conn, &ctx)
+}
+
 #[test]
 #[cfg_attr(
     not(gcode_postgres_tests),
