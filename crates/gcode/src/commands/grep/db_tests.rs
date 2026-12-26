@@ -704,6 +704,53 @@ fn prefilter_options(pattern: &str, fixed_strings: bool, ignore_case: bool) -> G
     ignore = "requires a PostgreSQL test database URL"
 )]
 #[serial_test::serial(serial_db)]
+fn literal_grep_prefilter_stops_after_the_first_matching_pinned_chunk() -> anyhow::Result<()> {
+    let mut fixture = crate::visibility::pin_fixture::PinFixture::new()?;
+    let parent = fixture.parent();
+    let parent_id = crate::db::id_param(&parent)?;
+    let path = "many_chunks.rs";
+    let hash = "same-pinned-version";
+    let literal = "synthetic_grep_probe";
+    fixture.version(&parent, path, hash, "fixture_symbol")?;
+    fixture.pin(&parent, path, hash)?;
+    for index in 1..128 {
+        insert_chunk_at(
+            &mut fixture.conn,
+            &parent_id,
+            path,
+            index,
+            index + 1,
+            literal,
+            hash,
+        );
+    }
+
+    let mut reader = crate::db::connect_readonly(&fixture.ctx.database_url)?;
+    reader.batch_execute("BEGIN READ ONLY")?;
+    let files = super::content_prefilter::literal_files(&mut reader, &fixture.ctx, literal)?;
+    let rows_read: i64 = reader
+        .query_one(
+            "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
+             WHERE schemaname = 'public' AND relname = 'code_content_chunks'",
+            &[],
+        )?
+        .get(0);
+    reader.batch_execute("ROLLBACK")?;
+
+    assert_eq!(files, [path]);
+    assert!(
+        (1..=8).contains(&rows_read),
+        "literal existence for one pinned file read {rows_read} chunk rows"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
 fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
     let database_url = crate::test_env::postgres_test_database_url("grep PostgreSQL tests");
     let mut conn = gobby_core::postgres::connect_readwrite(&database_url)
