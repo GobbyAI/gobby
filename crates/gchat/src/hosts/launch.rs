@@ -12,9 +12,11 @@ use crate::ws_turn::TurnIdentity;
 mod agy_digest;
 pub use agy_digest::{hook_environment_hash, hook_registration_hash, sandbox_policy_hash};
 
-#[cfg(test)]
+#[cfg(any(unix, test))]
 #[path = "launch/agy_probe.rs"]
 mod agy_probe;
+#[cfg(unix)]
+pub use agy_probe::{AGY_LAUNCH_NONCE_ENV, PreparedAgyProbe, ProbeError, issue_agy_hook_proof};
 
 pub struct ProviderLaunch {
     pub cwd: PathBuf,
@@ -51,7 +53,7 @@ pub enum LaunchHistory {
     Unreadable,
 }
 
-/// Single-use AGY launch authority. Only tests can issue it until the daemon issuer exists.
+/// Single-use AGY launch authority issued for one prepared provider launch.
 pub struct AgyHookProof {
     binding: AgyLaunchBinding,
 }
