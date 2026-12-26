@@ -388,6 +388,14 @@ async fn remove(
                 ))));
             }
             let remote = machine != local;
+            if remote
+                && matches!(kind, Kind::Worktree)
+                && crate::remote_stop::workspace_held_in(tx, id, machine)
+                    .await
+                    .map_err(|_| unavailable("remote workspace hold unavailable"))?
+            {
+                return Ok(Err(Outcome::Refused(refusal("remote_workspace_held"))));
+            }
             if let Some(cleanup) = cleanup
                 && (remote
                     || row.get::<_, Option<Uuid>>(8).is_some()

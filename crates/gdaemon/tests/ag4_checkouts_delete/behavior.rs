@@ -1046,6 +1046,114 @@ async fn remote_http_clone_delete_dispatches_to_owner() -> Result<()> {
     remote_http(Kind::Clone, "delete-node-clone-removed-deletes-the-row").await
 }
 
+#[tokio::test]
+async fn remote_http_worktree_delete_refuses_a_durable_stop_hold_before_dispatch() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(|marker| json!({ "remote_stop": marker }), true)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_worktree_delete_refuses_a_malformed_stop_marker() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(|_| json!({ "remote_stop": [] }), true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_http_worktree_delete_refuses_a_hold_in_string_metadata() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(
+        |marker| json!(json!({ "remote_stop": marker }).to_string()),
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_http_worktree_delete_allows_a_well_formed_foreign_run_marker() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(
+        |mut marker| {
+            marker["run_id"] = json!(Uuid::new_v4());
+            json!({ "remote_stop": marker })
+        },
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn remote_worktree_delete_with_stop_metadata(
+    metadata: impl FnOnce(Value) -> Value,
+    expected_hold: bool,
+) -> Result<()> {
+    let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let remote = Uuid::new_v4();
+    let recorded = materialize_remote(
+        &remote_case("delete-node-worktree-removed-deletes-the-row"),
+        &fixture,
+        remote,
+    )?;
+    let payload = &recorded["expect"]["frames"][0]["payload"];
+    fixture.relocate_to_remote(remote, payload).await?;
+
+    let run = Uuid::new_v4();
+    let terminal = Uuid::new_v4();
+    let metadata = metadata(json!({
+        "run_id": run,
+        "terminal_id": terminal,
+        "machine_id": remote,
+        "attempt_generation": 1,
+        "expected_host_epoch": "remote-hold-host",
+        "workspace_held": true,
+    }));
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                provider, prompt, status, worktree_id, resume_metadata_json)
+             VALUES ($1, $2, $3, $3, 'codex', 'fixture', 'error', $4, $5::text::jsonb)",
+            &[
+                &run,
+                &remote,
+                &fixture.session,
+                &fixture.id,
+                &metadata.to_string(),
+            ],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
+                session_id, agent_run_id, locator, locator_key, host_epoch)
+             VALUES ($1, 'native', 'gobby', 'exited', $2, $3, $4, $5, $6,
+                '{\"host_terminal_id\":\"held-slot\"}'::jsonb,
+                'native:remote-hold-host:held-slot', 'remote-hold-host')",
+            &[&terminal, &run.to_string(), &remote, &fixture.project, &fixture.session, &run],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_id = $1 WHERE id = $2",
+            &[&terminal, &run],
+        )
+        .await?;
+    drop(client);
+
+    let (status, body) = fixture.http_delete().await?;
+    if expected_hold {
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(fixture.row_status().await?, Some("active".into()));
+        assert!(fixture.checkout.exists());
+        assert!(effects.frames.lock().unwrap().is_empty());
+    } else {
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(fixture.row_status().await?, None);
+        assert_eq!(effects.frames.lock().unwrap().len(), 1);
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn local_delete_obeys_existing_node_removal_lock() -> Result<()> {
