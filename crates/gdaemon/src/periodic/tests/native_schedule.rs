@@ -82,7 +82,7 @@ async fn a_native_row_runs_on_the_registry_schedule() {
     let second = ProbeNative::new("record-queue", MS);
     let mut row = group("queue-row", vec![python(first.step), python(second.step)]);
     row.cadence.first_run = 5 * SECOND;
-    let registry = Arc::new(Registry::new(vec![row]));
+    let registry = registry_with_defaults(vec![row]);
     bind(&registry, &first);
     bind(&registry, &second);
     let authority = AuthorityFixture::new();
@@ -120,14 +120,14 @@ async fn run_error_case(
     };
     let same = ProbeNative::new("same-scope", MS);
     let separate = ProbeNative::new("other-scope", MS);
-    let registry = Arc::new(Registry::new(vec![group(
+    let registry = registry_with_defaults(vec![group(
         "errors",
         vec![
             native_in(failing.step, skip_scope, "shared"),
             native_in(same.step, false, "shared"),
             native_in(separate.step, false, "separate"),
         ],
-    )]));
+    )]);
     for probe in [&failing, &same, &separate] {
         bind(&registry, probe);
     }
@@ -186,14 +186,14 @@ async fn a_row_with_a_missing_owner_is_withheld_by_name() {
         let before = ProbeNative::new("before-owner-gap", MS);
         let missing = ProbeNative::new("owner-gap", MS);
         let after = ProbeNative::new("after-owner-gap", MS);
-        let registry = Arc::new(Registry::new(vec![group(
+        let registry = registry_with_defaults(vec![group(
             "needs-owner",
             vec![
                 python(before.step),
                 python(missing.step),
                 python(after.step),
             ],
-        )]));
+        )]);
         bind(&registry, &before);
         bind(&registry, &after);
         if worker_only {
@@ -256,10 +256,10 @@ async fn an_atomic_row_is_admitted_whole() {
     ] {
         let drain = ProbeNative::new("drain", MS);
         let prune = ProbeNative::new("prune", MS);
-        let registry = Arc::new(Registry::new(vec![group(
+        let registry = registry_with_defaults(vec![group(
             "drain-and-prune",
             vec![python(drain.step), python(prune.step)],
-        )]));
+        )]);
         for (present, probe) in owners.into_iter().zip([&drain, &prune]) {
             if present {
                 bind(&registry, probe);
@@ -280,12 +280,106 @@ async fn an_atomic_row_is_admitted_whole() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_missing_cohort_member_withholds_rows_linked_through_another_cohort() {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::family::lifecycle::ActivationEntry;
+    use gobby_core::route_family::RouteFamily;
+
+    use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
+
+    struct ProbeFamily;
+
+    impl RouteFamily<()> for ProbeFamily {
+        fn name(&self) -> &'static str {
+            "schedule-cohort-probe"
+        }
+
+        fn prefixes(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn router(&self) -> axum::Router<()> {
+            axum::Router::new()
+        }
+    }
+
+    for last_bound in [false, true] {
+        let [first, bridge_first, bridge_last, last] =
+            ["first", "bridge-first", "bridge-last", "last"].map(|step| ProbeNative::new(step, MS));
+        let registry = registry_with_defaults(vec![
+            group("first-row", vec![python(first.step)]),
+            group(
+                "bridge-row",
+                vec![python(bridge_first.step), python(bridge_last.step)],
+            ),
+            group("last-row", vec![python(last.step)]),
+        ]);
+        registry.install_owners(Arc::new(
+            OwnerSnapshot::resolve(
+                &[
+                    OwnerRow {
+                        keys: &[
+                            OwnerKey::PeriodicStep("first"),
+                            OwnerKey::PeriodicStep("bridge-first"),
+                        ],
+                        family: "schedule-cohort-probe",
+                        cut: |_| true,
+                    },
+                    OwnerRow {
+                        keys: &[
+                            OwnerKey::PeriodicStep("bridge-last"),
+                            OwnerKey::PeriodicStep("last"),
+                        ],
+                        family: "schedule-cohort-probe",
+                        cut: |_| true,
+                    },
+                ],
+                &[ActivationEntry {
+                    family: &ProbeFamily,
+                    backend: RouteBackend::Native,
+                }],
+                &FamilyContext::unconfigured(),
+            )
+            .expect("resolve both fixture cohorts"),
+        ));
+        for probe in [&first, &bridge_first, &bridge_last] {
+            bind(&registry, probe);
+        }
+        if last_bound {
+            bind(&registry, &last);
+        }
+
+        let authority = AuthorityFixture::new();
+        let handle = authority.driver(&registry);
+        assert!(authority.attach(&handle));
+        settle_for(SECOND).await;
+        assert_eq!(
+            [&first, &bridge_first, &bridge_last, &last].map(ProbeNative::run_count),
+            [usize::from(last_bound); 4],
+        );
+        for row in ["first-row", "bridge-row"] {
+            assert_eq!(
+                withheld(&registry, row).as_deref(),
+                (!last_bound).then_some("withheld:owner_binding_unproven"),
+                "{row}",
+            );
+        }
+        assert_eq!(
+            withheld(&registry, "last-row").as_deref(),
+            (!last_bound).then_some("withheld:no_native_owner:last"),
+        );
+        handle.drain().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_missing_recovery_slot_withholds_a_bound_row() {
     for slot_succeeded in [false, true] {
         let probe = ProbeNative::new("after-recovery", MS);
         let mut row = group("gated-row", vec![python(probe.step)]);
         row.slots = vec![RecoverySlot::HookInboxDrain];
-        let registry = Arc::new(Registry::new(vec![row]));
+        let registry = registry_with_defaults(vec![row]);
         bind(&registry, &probe);
         let authority = AuthorityFixture::new();
         let handle = authority.driver(&registry);
@@ -317,9 +411,13 @@ fn captured_epoch(values: impl IntoIterator<Item = (&'static str, Value)>) -> Co
     }
 }
 
-fn registry_with_epoch(row: GroupSpec, epoch: ConfigEpoch) -> Arc<Registry> {
+fn registry_with_defaults(rows: Vec<GroupSpec>) -> Arc<Registry> {
+    registry_with_epoch(rows, captured_epoch([]))
+}
+
+fn registry_with_epoch(rows: Vec<GroupSpec>, epoch: ConfigEpoch) -> Arc<Registry> {
     Arc::new(
-        Registry::new(vec![row]).with_attempt_capture(move || AttemptContext {
+        Registry::new(rows).with_attempt_capture(move || AttemptContext {
             epoch: epoch.clone(),
             utc_anchor: SystemTime::UNIX_EPOCH,
         }),
@@ -330,7 +428,7 @@ fn registry_with_epoch(row: GroupSpec, epoch: ConfigEpoch) -> Arc<Registry> {
 async fn an_idle_native_row_waits_for_its_configured_first_run() {
     let probe = ProbeNative::new("index-fixture", MS);
     let registry = registry_with_epoch(
-        group("code-index-maintenance", vec![python(probe.step)]),
+        vec![group("code-index-maintenance", vec![python(probe.step)])],
         captured_epoch([("code_index.maintenance_interval_seconds", Value::from(17))]),
     );
     bind(&registry, &probe);
@@ -350,7 +448,10 @@ async fn a_disabled_native_row_reports_not_built() {
     for enabled in [false, true] {
         let probe = ProbeNative::new("capability-fixture", MS);
         let registry = registry_with_epoch(
-            group("provider-capability-refresh", vec![python(probe.step)]),
+            vec![group(
+                "provider-capability-refresh",
+                vec![python(probe.step)],
+            )],
             captured_epoch([(
                 "provider_capabilities.refresh_enabled",
                 Value::Bool(enabled),
@@ -368,6 +469,26 @@ async fn a_disabled_native_row_reports_not_built() {
         assert_eq!(probe.run_count(), usize::from(enabled));
         handle.drain().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_configured_row_is_withheld_without_a_captured_epoch() {
+    let probe = ProbeNative::new("capability-fixture", MS);
+    let registry = Arc::new(Registry::new(vec![group(
+        "provider-capability-refresh",
+        vec![python(probe.step)],
+    )]));
+    bind(&registry, &probe);
+    let authority = AuthorityFixture::new();
+    let handle = authority.driver(&registry);
+    assert!(authority.attach(&handle));
+    settle_for(SECOND).await;
+    assert_eq!(probe.run_count(), 0);
+    assert_eq!(
+        withheld(&registry, "provider-capability-refresh").as_deref(),
+        Some("withheld:config_unavailable"),
+    );
+    handle.drain().await;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -393,7 +514,7 @@ async fn a_superseded_or_revoked_authority_starts_no_write() {
         let last = ProbeNative::new("last-write", MS);
         let mut row = group("writes", vec![python(first.step), python(last.step)]);
         row.cadence.first_run = 5 * SECOND;
-        let registry = Arc::new(Registry::new(vec![row]));
+        let registry = registry_with_defaults(vec![row]);
         bind(&registry, &first);
         bind(&registry, &last);
         let authority = AuthorityFixture::new();
