@@ -2408,10 +2408,11 @@ async fn refusal(pool: &Pool) -> Result<Option<StaleAuthority>> {
     }
 }
 
-/// Waits until the pool refuses as revoked. The bound is a hang guard.
+/// Waits until the pool refuses as revoked. A lost lease refuses with the same value, so its
+/// mark must be gone too. The bound is a hang guard.
 async fn wait_until_revoked(pool: &Pool) -> Result<()> {
     timeout(Duration::from_secs(30), async {
-        while refusal(pool).await? != Some(StaleAuthority::revoked()) {
+        while pool.authority_lost() || refusal(pool).await? != Some(StaleAuthority::revoked()) {
             sleep(Duration::from_millis(10)).await;
         }
         anyhow::Ok(())
@@ -2486,11 +2487,12 @@ async fn the_serve_pool_writes_only_inside_an_admitted_lifetime() -> Result<()> 
             .context("the lost lifetime's services were never stopped")?;
         assert_eq!(
             refusal(&pool).await?,
-            Some(StaleAuthority {
-                expected: Some(1),
-                found: Some(2)
-            }),
-            "a stopping service keeps the epoch it was admitted under"
+            Some(StaleAuthority::revoked()),
+            "a stopping service is refused by its lost lease, before any epoch is read"
+        );
+        assert!(
+            pool.authority_lost(),
+            "a stopping service keeps the lost authority it was admitted under"
         );
         resume.notify_one();
         wait_until_revoked(&pool).await?;
