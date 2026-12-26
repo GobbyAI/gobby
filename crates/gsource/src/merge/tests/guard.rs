@@ -191,6 +191,33 @@ fn attributes_that_hide_overlaps_or_convert_text_are_refused() -> Result<()> {
     Ok(())
 }
 
+/// 1,100 names of about 2,800 bytes: more than one process takes as arguments, by count and by
+/// size. Git tracks them without a file on disk.
+#[tokio::test]
+async fn long_names_are_checked_in_batches_that_fit_one_process() -> Result<()> {
+    let repo = plain()?;
+    let root = repo.path().canonicalize()?;
+    let blob = oid(&root, "HEAD:file.txt")?;
+    let folder = vec!["d".repeat(200); 14].join("/");
+    let entries: String = (0..1100)
+        .map(|n| format!("100644 {blob}\t{folder}/{n:04}\n"))
+        .collect();
+    let args = ["update-index", "--index-info"].map(OsString::from);
+    let indexed = run_git(&root, &args, Some(entries.as_bytes()), TIMEOUT)?;
+    assert_eq!(indexed.status, GitExit::Code(0));
+
+    let held = Repository::acquire(&root, TIMEOUT).await.expect("held");
+    assert_eq!(held.check_attrs(None).await, Ok(()));
+    // The last name is checked too.
+    fs::create_dir_all(root.join(".git/info"))?;
+    fs::write(root.join(".git/info/attributes"), "1099 filter=fixture\n")?;
+    assert_eq!(
+        held.check_attrs(None).await,
+        Err(GitVerificationError::ExecutionUnavailable)
+    );
+    Ok(())
+}
+
 /// Only Git's own blanks separate attributes and indent a comment.
 #[test]
 fn an_unusual_blank_or_file_name_hides_no_attribute() -> Result<()> {
@@ -461,6 +488,35 @@ async fn a_merge_that_turns_a_link_into_a_directory_is_refused() -> Result<()> {
 async fn a_merge_that_replaces_the_directory_above_a_link_is_refused() -> Result<()> {
     let above = replace_the_directory_above_a_link;
     assert_link_change_refused(no_change, above, "nested/inner-link").await
+}
+
+/// A prediction refuses the links a merge refuses, whichever side is checked out.
+#[tokio::test]
+async fn a_prediction_compares_the_links_of_both_branches() -> Result<()> {
+    let predict = async |ours: Change, theirs: Change| -> Result<_> {
+        let repo = linked(ours, theirs)?;
+        let root = repo.path().canonicalize()?;
+        let (main, topic) = (oid(&root, "main")?, oid(&root, "topic")?);
+        let held = Repository::acquire(&root, TIMEOUT).await.expect("held");
+        let mut seen = Vec::new();
+        for (a, b) in [(&main, &topic), (&topic, &main)] {
+            seen.push(held.merge_tree(a, b).await.map(|output| output.status));
+        }
+        Ok(seen)
+    };
+    let clean = || Ok(GitExit::Code(0));
+    let refused = |path: &str| Err(GitVerificationError::RefusedLink(path.to_owned()));
+    assert_eq!(predict(no_change, add_file).await?, [clean(), clean()]);
+    assert_eq!(
+        predict(no_change, add_link).await?,
+        [refused("added-link"), refused("added-link")]
+    );
+    // Only the merge base lacks this link.
+    assert_eq!(
+        predict(add_link, add_link).await?,
+        [refused("added-link"), refused("added-link")]
+    );
+    Ok(())
 }
 
 /// Both tips agree on the link here; only the merge base does not have it.

@@ -757,6 +757,54 @@ fn subset_and_cherry_pick_limit_effects_to_the_registered_checkout() -> Result<(
     Ok(())
 }
 
+/// The checkout, the picked commit and their merge base agree on the link. The commit's own
+/// parent, which Git compares it with, does not have it.
+#[test]
+fn a_cherry_pick_whose_parent_differs_in_a_link_is_refused() -> Result<()> {
+    let gateway = Gateway::open()?;
+    let root = &gateway.root;
+    let link = root.join("tracked-link");
+    let commit = |message: &str| -> Result<String> {
+        git(root, &["add", "--all"])?;
+        git(root, &["commit", "-m", message])?;
+        git(root, &["rev-parse", "HEAD"])
+    };
+    std::os::unix::fs::symlink("README.md", &link)?;
+    let head = commit("link")?;
+    git(root, &["switch", "-c", "synthetic-links"])?;
+    fs::remove_file(&link)?;
+    commit("without the link")?;
+    std::os::unix::fs::symlink("README.md", &link)?;
+    fs::write(root.join("picked.txt"), "picked\n")?;
+    let target = commit("with the link again")?;
+    fs::write(root.join("allowed.txt"), "allowed\n")?;
+    let allowed = commit("no link change")?;
+    git(root, &["switch", "trunk"])?;
+    let index = fs::read(root.join(".git/index"))?;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pick = |commit: &str| {
+        runtime.block_on(gateway.call(
+            "cherry_pick_into_worktree",
+            &json!({"worktree_id":WORKTREE,"commits":[commit]}),
+        ))
+    };
+    let refused = pick(&target);
+    assert_eq!(refused["success"], false, "{refused}");
+    assert!(refused.to_string().contains("tracked-link"), "{refused}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert!(!root.join("picked.txt").exists());
+    assert!(!root.join(".git/CHERRY_PICK_HEAD").exists());
+
+    let picked = pick(&allowed);
+    assert_eq!(picked["applied"], json!([allowed]), "{picked}");
+    assert!(root.join("allowed.txt").exists());
+    Ok(())
+}
+
 #[test]
 fn prediction_reports_conflicts_without_creating_repository_objects() -> Result<()> {
     let gateway = Gateway::open()?;
