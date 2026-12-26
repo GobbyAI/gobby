@@ -437,6 +437,7 @@ fn spawn_agent_does_not_redispatch_or_compensate_a_remote_launch_in_doubt() -> R
             let mut args = spawn_arguments();
             args["machine"] = json!(NODE);
             args["task_id"] = json!(TASK);
+            args["provider"] = json!("codex");
             let first = call(registry, PARENT, args.clone()).await?;
             let run = read_id(&first, "run_id");
             let terminal = read_id(&first, "terminal_id");
