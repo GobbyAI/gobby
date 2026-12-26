@@ -139,8 +139,8 @@ impl MachineEffects for AgentEffects {
     ) -> BoxFut<'_, LocalRemoveOutcome> {
         let home = self.home.clone();
         let pool = Arc::clone(&self.pool);
-        Box::pin(run_local_removal(home, request, move |home| {
-            cargo_target::build_root(home, &pool)
+        Box::pin(run_local_removal(home, request, pool, |home, pool| {
+            cargo_target::build_root(home, pool)
         }))
     }
 
@@ -149,13 +149,16 @@ impl MachineEffects for AgentEffects {
         let configuration_home = home.clone();
         let pool = Arc::clone(&self.pool);
         Box::pin(async move {
+            let configuration_pool = Arc::clone(&pool);
             let build_root = tokio::task::spawn_blocking(move || {
-                cargo_target::build_root(&configuration_home, &pool)
+                cargo_target::build_root(&configuration_home, &configuration_pool)
             })
             .await
             .unwrap_or_else(|error| Err(error.into()));
             let remove: PreparedLocalRemoval = Box::new(move |request| {
-                Box::pin(run_local_removal(home, request, move |_| build_root))
+                Box::pin(run_local_removal(home, request, pool, move |_, _| {
+                    build_root
+                }))
             });
             Some(remove)
         })
@@ -236,9 +239,10 @@ fn git_ok(root: &Path, args: &[&str]) -> bool {
 async fn run_local_removal(
     home: PathBuf,
     request: LocalWorkspaceRemove,
-    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf> + Send + 'static,
+    pool: Arc<Pool>,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf> + Send + 'static,
 ) -> LocalRemoveOutcome {
-    tokio::task::spawn_blocking(move || remove_local(&home, &request, build_root))
+    tokio::task::spawn_blocking(move || remove_local(&home, &request, &pool, build_root))
         .await
         .unwrap_or_else(|_| {
             incomplete(
@@ -252,7 +256,8 @@ async fn run_local_removal(
 fn remove_local(
     home: &Path,
     request: &LocalWorkspaceRemove,
-    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+    pool: &Pool,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
     if !RemovalLock::supported() {
         return refused(
@@ -302,7 +307,22 @@ fn remove_local(
         }
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
-    let outcome = if request.mode == WorkspaceMode::Clone {
+    let outcome = if request.surface == LocalRemovalSurface::Recovery {
+        let outcome = request.recovery.as_ref().and_then(|reservation| {
+            // This worker owns the host lock until Git and target cleanup both exit.
+            tokio::runtime::Handle::current()
+                .block_on(reservation.with_current_row(pool, || remove_worktree(request)))
+                .ok()
+                .flatten()
+        });
+        let Some(outcome) = outcome else {
+            return refused(
+                "Checkout recovery could not verify its reservation and authority",
+                "worktree_removal_incomplete",
+            );
+        };
+        outcome
+    } else if request.mode == WorkspaceMode::Clone {
         remove_clone(request)
     } else {
         remove_worktree(request)
@@ -310,7 +330,7 @@ fn remove_local(
     if !matches!(outcome, LocalRemoveOutcome::Removed) {
         return outcome;
     }
-    let cleanup_error = match build_root(home) {
+    let cleanup_error = match build_root(home, pool) {
         Ok(build_root) => cargo_target::cleanup_checkout_cargo_target_dir(
             &build_root,
             &request.path,

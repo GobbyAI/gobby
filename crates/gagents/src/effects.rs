@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::recovery::RecoveryReservation;
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
 
@@ -85,7 +86,7 @@ pub enum LocalRemovalSurface {
 }
 
 /// A removal of a checkout this machine owns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LocalWorkspaceRemove {
     /// The project the checkout belongs to.
     pub project_id: Uuid,
@@ -107,6 +108,8 @@ pub struct LocalWorkspaceRemove {
     pub merged_into: Option<String>,
     /// The surface the reply is shaped for.
     pub surface: LocalRemovalSurface,
+    /// The exact database reservation that startup recovery may remove.
+    pub recovery: Option<RecoveryReservation>,
 }
 
 /// The result of a local removal.

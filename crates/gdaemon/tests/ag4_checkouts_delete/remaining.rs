@@ -193,11 +193,12 @@ async fn another_request_answers_while_large_tree_removal_is_pending() -> Result
     let seen = tokio::select! {
         _ = &mut removal => false,
         seen = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(1));
             loop {
+                poll.tick().await;
                 if fixture.row_status().await? == Some("deleting".into()) {
                     return Ok::<_, anyhow::Error>(fixture.checkout.exists());
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }) => seen??,
     };
@@ -208,8 +209,7 @@ async fn another_request_answers_while_large_tree_removal_is_pending() -> Result
     let probe_args = json!({"worktree_id": Uuid::new_v4()});
     let probe = tokio::select! {
         _ = &mut removal => None,
-        result = fixture.mcp_delete(&probe_args) => Some(result),
-        _ = tokio::time::sleep(Duration::from_secs(5)) => None,
+        result = tokio::time::timeout(Duration::from_secs(5), fixture.mcp_delete(&probe_args)) => result.ok(),
     };
     assert!(
         probe.is_some(),
@@ -468,11 +468,12 @@ async fn recovery_is_scheduled_after_readiness_returns() -> Result<()> {
         "startup returns before recovery attempts a removal"
     );
     let recovery = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(25));
         loop {
+            poll.tick().await;
             if effects.removals.lock().expect("recovery calls").len() == 2 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await;
@@ -628,6 +629,74 @@ async fn startup_recovery_leaves_a_live_deletion_alone() -> Result<()> {
 }
 
 #[tokio::test]
+async fn startup_recovery_runs_its_snapshot_under_the_first_managed_lease() -> Result<()> {
+    use gobby_core::{
+        bootstrap::RouteBackend,
+        family::{
+            LeaseState,
+            lifecycle::{ActivationEntry, StopMode, activate_families},
+        },
+    };
+
+    static FAMILY: CheckoutsFamily = CheckoutsFamily::new();
+    let (lease, receiver) = tokio::sync::watch::channel(LeaseState::Standby);
+    let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(Arc::clone(&effects) as Arc<dyn MachineEffects>);
+    let context = FamilyContext::new(ContextParts {
+        publisher: fixture.context.publisher(),
+        backend: None,
+        lease: Some(receiver),
+        budget: None,
+        serve_pool: Some(Arc::clone(&fixture.pool)),
+        config,
+        home: fixture.context.home().to_path_buf(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    let (older, older_path) = add_recovery_row(&fixture).await?;
+    fixture.pool.revoke_fence();
+    <CheckoutsFamily as RouteFamily<()>>::start(&FAMILY, &context)
+        .await
+        .map_err(|error| anyhow::anyhow!("managed checkout start: {error:?}"))?;
+    let replacement: String = fixture
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "UPDATE worktrees SET updated_at=now() WHERE id=$1 RETURNING xmin::text",
+            &[&fixture.id],
+        )
+        .await?
+        .get(0);
+    bind_recovery_epoch(&fixture, 1).await?;
+    lease.send_replace(LeaseState::Active);
+    activate_families::<()>(
+        &[ActivationEntry {
+            family: &FAMILY,
+            backend: RouteBackend::Native,
+        }],
+        &context,
+        Duration::from_secs(5),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("managed checkout activation: {error:?}"))?;
+    wait_for_older_removal(&fixture, older).await?;
+    <CheckoutsFamily as RouteFamily<()>>::deactivate(&FAMILY, StopMode::Stop)
+        .await
+        .map_err(|error| anyhow::anyhow!("managed checkout deactivation: {error:?}"))?;
+    assert_eq!(deleting_version(&fixture).await?, Some(replacement));
+    let calls = effects.local_calls.lock().expect("recorded removals");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, older_path);
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovery_refuses_revoked_authority_before_removal() -> Result<()> {
     let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
     let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
@@ -707,6 +776,7 @@ async fn startup_recovery_keeps_the_captured_epoch() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("checkout family start: {error:?}"))?;
     bind_recovery_epoch(&fixture, 2).await?;
     tokio::time::timeout(Duration::from_secs(15), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(25));
         while !authority.refused()
             && effects
                 .local_calls
@@ -714,7 +784,7 @@ async fn startup_recovery_keeps_the_captured_epoch() -> Result<()> {
                 .expect("recorded removals")
                 .is_empty()
         {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            poll.tick().await;
         }
     })
     .await
@@ -733,15 +803,19 @@ async fn startup_recovery_keeps_the_captured_epoch() -> Result<()> {
 
 #[tokio::test]
 async fn recovery_preserves_replacement_during_removal() -> Result<()> {
-    check_recovery_settlement(false).await
+    let report = check_recovery_settlement(false).await?;
+    assert_eq!(report.failed, 1);
+    Ok(())
 }
 
 #[tokio::test]
 async fn recovery_refuses_rebound_authority_at_settlement() -> Result<()> {
-    check_recovery_settlement(true).await
+    let report = check_recovery_settlement(true).await?;
+    assert_eq!(report.failed, 1);
+    Ok(())
 }
 
-async fn check_recovery_settlement(rebind: bool) -> Result<()> {
+async fn check_recovery_settlement(rebind: bool) -> Result<gobby_agents::recovery::RecoveryReport> {
     let (fixture, effects) = paused_recovery_fixture().await?;
     bind_recovery_epoch(&fixture, 1).await?;
     let recovery = gobby_agents::recovery::recover_deleting(&fixture.context);
@@ -771,7 +845,6 @@ async fn check_recovery_settlement(rebind: bool) -> Result<()> {
     };
     effects.resume.notify_one();
     let report = tokio::time::timeout(Duration::from_secs(5), recovery).await?;
-    assert_eq!(report.failed, 1);
     assert_eq!(report.completed, 0);
     assert_eq!(deleting_version(&fixture).await?, Some(expected));
     let connection = fixture.pool.get().await?;
@@ -788,23 +861,27 @@ async fn check_recovery_settlement(rebind: bool) -> Result<()> {
         fixture.checkout.to_str().context("checkout")?
     );
     assert_eq!(refs.get::<_, i32>(2), 0);
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn recovery_rechecks_reservation_under_host_lock() -> Result<()> {
-    check_host_lock(false).await
+    let outcome = check_host_lock(false).await?;
+    assert!(matches!(outcome, LocalRemoveOutcome::Refused { .. }));
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn recovery_refuses_stale_authority_under_host_lock() -> Result<()> {
-    check_host_lock(true).await
+    let outcome = check_host_lock(true).await?;
+    assert!(matches!(outcome, LocalRemoveOutcome::Refused { .. }));
+    Ok(())
 }
 
 #[cfg(unix)]
-async fn check_host_lock(rebind: bool) -> Result<()> {
+async fn check_host_lock(rebind: bool) -> Result<LocalRemoveOutcome> {
     use gobby_daemon::{agent_effects::AgentEffects, nodes::agents::removal_lock::RemovalLock};
 
     let (fixture, effects) = paused_recovery_fixture().await?;
@@ -827,6 +904,7 @@ async fn check_host_lock(rebind: bool) -> Result<()> {
     let mut competing = request.clone();
     competing.surface = gobby_agents::effects::LocalRemovalSurface::Mcp;
     // The competing live request has no recovery reservation.
+    competing.recovery = None;
     let mut writer = fixture.pool.get().await?;
     let tx = writer.transaction().await?;
     let expected: String = if rebind {
@@ -873,11 +951,10 @@ async fn check_host_lock(rebind: bool) -> Result<()> {
     );
     tx.commit().await?;
     let outcome = tokio::time::timeout(Duration::from_secs(5), removal).await?;
-    assert!(matches!(outcome, LocalRemoveOutcome::Refused { .. }));
     assert!(fixture.checkout.exists());
     assert_eq!(deleting_version(&fixture).await?, Some(expected));
     assert!(RemovalLock::acquire(&fixture.checkout)?.is_some());
-    Ok(())
+    Ok(outcome)
 }
 
 #[tokio::test]
