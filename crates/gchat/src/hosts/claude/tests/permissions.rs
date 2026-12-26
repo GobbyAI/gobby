@@ -495,6 +495,62 @@ async fn an_approval_for_always_covers_the_same_tool_until_a_rule_blocks_it() {
     assert_eq!(asked, ["t1", "t3"]);
 }
 
+/// Turns that each call the same unknown built-in tool, as `t1`, `t2` and so on.
+fn unknown_tool_turns(turns: usize) -> Rig {
+    let turns: String = (1..=turns)
+        .map(|turn| format!("opening()\nrequest()\ncall('Novel', {{'a': 1}}, 't{turn}')\ndone()\n"))
+        .collect();
+    rig(ChatMode::Normal, &format!("{turns}idle()\n"))
+}
+
+#[tokio::test]
+async fn an_unknown_tool_approved_for_always_is_not_asked_again_in_normal_mode() {
+    let rig = unknown_tool_turns(2);
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", ToolDecision::ApproveAlways).await);
+    assert!(rig.finished("first").await);
+    rig.turn("second").await;
+    assert_eq!(rig.answers("permission"), vec![allowed(json!({"a": 1})); 2]);
+    assert_eq!(rig.prompts().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_tool_approved_for_always_still_asks_in_bypass_and_plan_mode() {
+    let rig = unknown_tool_turns(3);
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", ToolDecision::ApproveAlways).await);
+    assert!(rig.finished("first").await);
+    for (mode, request, id) in [
+        (ChatMode::Bypass, "second", "t2"),
+        (ChatMode::Plan, "third", "t3"),
+    ] {
+        rig.set_mode(mode);
+        rig.send("chat_message", request).await;
+        assert!(rig.decide_tool(id, ToolDecision::Reject).await, "{mode:?}");
+        assert!(rig.finished(request).await);
+    }
+    let answers: Vec<bool> = rig.answers("permission").iter().map(denied).collect();
+    assert_eq!(answers, [false, true, true]);
+}
+
+#[tokio::test]
+async fn an_unknown_tool_asks_when_the_mode_changes_while_the_rules_judge_it() {
+    let rig = unknown_tool_turns(2);
+    rig.send("chat_message", "first").await;
+    assert!(rig.decide_tool("t1", ToolDecision::ApproveAlways).await);
+    assert!(rig.finished("first").await);
+    let judged = rig.count(LifecycleEvent::BeforeTool);
+    rig.fake.state().hold_tools = true;
+    rig.send("chat_message", "second").await;
+    assert!(eventually(|| rig.count(LifecycleEvent::BeforeTool) > judged).await);
+    rig.set_mode(ChatMode::Bypass);
+    rig.fake.state().hold_tools = false;
+    rig.fake.release_tools.notify_one();
+    assert!(rig.decide_tool("t2", ToolDecision::Reject).await);
+    assert!(rig.finished("second").await);
+    assert!(denied(&rig.answers("permission")[1]));
+}
+
 #[tokio::test]
 async fn a_subagents_tool_is_shown_with_its_input_and_closed_after_the_decision() {
     let rig = one_turn(
@@ -666,6 +722,7 @@ async fn a_plan_the_chat_wrote_to_a_file_is_shown_and_can_be_approved() {
 
 #[tokio::test]
 async fn only_a_plan_file_the_chat_wrote_itself_is_read() {
+    let mut shown = Vec::new();
     for (case, body) in [
         (
             "written by another chat",
@@ -689,13 +746,46 @@ async fn only_a_plan_file_the_chat_wrote_itself_is_read() {
             ChatMode::Plan,
             &format!("{WROTE}{body}call('ExitPlanMode', {{}}, 'p1')"),
         );
-        rig.turn("first").await;
-        let answers = rig.answers("permission");
-        assert_eq!(answers.len(), 1, "{case}");
-        assert!(denied(&answers[0]), "{case}");
-        let asked = rig.count(LifecycleEvent::PlanPermissionRequest);
-        assert_eq!(asked, 0, "{case}");
+        rig.send("chat_message", "first").await;
+        let asked = || rig.count(LifecycleEvent::PlanPermissionRequest) > 0;
+        assert!(
+            eventually(|| asked() || rig.answers("permission").len() == 1).await,
+            "{case}"
+        );
+        if asked() {
+            shown.push(case);
+        } else {
+            assert!(denied(&rig.answers("permission")[0]), "{case}");
+        }
     }
+    assert!(shown.is_empty(), "{shown:?}");
+}
+
+#[tokio::test]
+async fn a_plan_file_changed_while_the_user_decides_is_shown_again() {
+    let rig = one_turn(
+        ChatMode::Plan,
+        &format!(
+            "{WROTE}wrote(PLAN, 'the plan')\ncall('ExitPlanMode', {{}}, 'p1')\n\
+             call('ExitPlanMode', {{}}, 'p2')"
+        ),
+    );
+    let shown = || {
+        let mut frames = rig.frames();
+        frames.retain(|frame| frame["type"] == "plan_pending_approval");
+        let plans = frames.iter().map(|frame| frame["plan_content"].clone());
+        plans.collect::<Vec<Value>>()
+    };
+    let approve = PlanDecision::Approve { option_id: None };
+    rig.send("chat_message", "first").await;
+    assert!(eventually(|| shown().len() == 1).await);
+    fs::write(rig.root.0.join(".gobby/plans/plan.md"), "another plan").unwrap();
+    assert!(rig.decide_plan("p1", approve).await);
+    assert!(rig.decide_plan("p2", approve).await);
+    assert!(rig.finished("first").await);
+    let answers: Vec<bool> = rig.answers("permission").iter().map(denied).collect();
+    assert_eq!(answers, [true, false]);
+    assert_eq!(shown(), ["the plan", "another plan"]);
 }
 
 #[tokio::test]
