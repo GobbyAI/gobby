@@ -91,13 +91,32 @@ pub fn start_run_database(guard: &HubGuard) -> Result<RunDatabase, DatabaseError
     start_run_database_as(guard, std::process::id(), &new_run_suffix())
 }
 
+/// Create an owned test-hub database from `template0` without installing extensions.
+pub fn start_extension_free_run_database(guard: &HubGuard) -> Result<RunDatabase, DatabaseError> {
+    let validated =
+        hub_guard::check_test_hub(Some(&guard.base), &|name| std::env::var(name).ok(), None)?;
+    if guard.mode != GuardMode::TestHub || validated.mode != GuardMode::TestHub {
+        return Err(HubGuardError {
+            rule: "ARG",
+            detail: "an extension-free database requires an owned test-hub database".into(),
+        }
+        .into());
+    }
+    start_run_database_from(
+        &validated,
+        std::process::id(),
+        &new_run_suffix(),
+        RunDatabaseSource::ExtensionFree,
+    )
+}
+
 /// `start_run_database` with an explicit pid and run suffix.
 pub fn start_run_database_as(
     guard: &HubGuard,
     pid: u32,
     run_suffix: &str,
 ) -> Result<RunDatabase, DatabaseError> {
-    start_run_database_from(guard, pid, run_suffix, None)
+    start_run_database_from(guard, pid, run_suffix, RunDatabaseSource::SearchExtension)
 }
 
 /// Clone the public-schema template for the checkout's schema identity on the test hub.
@@ -131,7 +150,7 @@ pub fn start_migrated_run_database(
             guard,
             std::process::id(),
             &new_run_suffix(),
-            Some(&template),
+            RunDatabaseSource::MigratedTemplate(&template),
         )?;
         let Some(pinned) = pinned else {
             return Ok(run);
@@ -286,11 +305,17 @@ async fn template_oid(client: &Client, name: &str) -> Result<Option<u32>, Databa
     Ok(row.map(|row| row.get(0)))
 }
 
+enum RunDatabaseSource<'a> {
+    SearchExtension,
+    ExtensionFree,
+    MigratedTemplate(&'a str),
+}
+
 fn start_run_database_from(
     guard: &HubGuard,
     pid: u32,
     run_suffix: &str,
-    template: Option<&str>,
+    source: RunDatabaseSource<'_>,
 ) -> Result<RunDatabase, DatabaseError> {
     if guard.mode == GuardMode::Rehearsal {
         return Ok(RunDatabase {
@@ -303,16 +328,24 @@ fn start_run_database_from(
     let name = hub_guard::harness_database_name(pid, run_suffix)?;
     let admin = hub_guard::maintenance_url(&guard.base);
     sweep_dead_pid(&admin)?;
-    if template.is_none() {
+    if matches!(source, RunDatabaseSource::SearchExtension) {
         // A raw run database is migrated by its caller; a template clone already was.
         ensure_migration_roles(&admin)?;
     }
     let url = hub_guard::derive_run_url(guard, &name, None)?;
     hub_guard::check_derived_url(&url, &name, None)?;
+    let template = match source {
+        RunDatabaseSource::SearchExtension => None,
+        RunDatabaseSource::ExtensionFree => Some("template0"),
+        RunDatabaseSource::MigratedTemplate(template) => Some(template),
+    };
     create_database_from(&admin, &name, template)?;
-    let setup = match template {
-        Some(template) => restore_template_acl(&admin, template, &name),
-        None => install_search_extension(&url),
+    let setup = match source {
+        RunDatabaseSource::SearchExtension => install_search_extension(&url),
+        RunDatabaseSource::ExtensionFree => Ok(()),
+        RunDatabaseSource::MigratedTemplate(template) => {
+            restore_template_acl(&admin, template, &name)
+        }
     };
     let run = RunDatabase {
         name: Some(name),
