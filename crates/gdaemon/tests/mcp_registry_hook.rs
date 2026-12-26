@@ -348,6 +348,14 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "regenerate_coverage_manifest",
             "delete_plan",
             "validate_plan",
+            "prepare_plan_review_round",
+            "get_plan_review_snapshot",
+            "bind_static_review_seats",
+            "expire_plan_review_evidence",
+            "verify_plan_unchanged",
+            "validate_plan_review_coverage",
+            "finalize_plan_review_evidence",
+            "checkpoint_plan_review_lesson_mint",
         ]
         .map(str::to_owned)
         .to_vec(),
