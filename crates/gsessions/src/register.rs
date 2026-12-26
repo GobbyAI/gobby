@@ -241,6 +241,19 @@ pub async fn register_web_chat_in(
     Ok(id)
 }
 
+/// [`register_session_in`], with `None` for an identity that another machine owns. Only that
+/// refusal is permanent; an unregistered machine or a storage failure can pass, and is an error.
+pub async fn register_local_session_in(
+    transaction: &Transaction<'_>,
+    registration: &Registration<'_>,
+) -> Result<Option<SessionRow>, DomainError> {
+    match register_in(transaction, registration, MissingTranscript::Keep).await {
+        Ok(registered) => Ok(Some(registered.row)),
+        Err(RegisterError::MachineOwnership { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Run a registration's whole transaction once more when its session row went while it waited
 /// for the variable lock. That lock is the last in the order, so only a new transaction can
 /// look for the identity again.

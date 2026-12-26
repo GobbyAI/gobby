@@ -93,6 +93,12 @@ impl NativeActions {
     }
 }
 
+/// Python's `is_terminal_session`: a CLI seat, not a comms, web-chat or system session.
+pub(super) fn is_terminal_session(source: &str, session_type: Option<&str>) -> bool {
+    session_type != Some("web_chat")
+        && !matches!(source, "comms" | "web-chat" | "web_chat" | "system")
+}
+
 /// The session `id` of this machine, with the fields the action controller reads.
 pub(super) async fn action_session(
     pool: &Pool,
@@ -103,7 +109,8 @@ pub(super) async fn action_session(
         .get()
         .await?
         .query_opt(
-            "SELECT seq_num, status, session_type FROM sessions WHERE id = $1 AND machine_id = $2",
+            "SELECT seq_num, status, session_type, source FROM sessions \
+             WHERE id = $1 AND machine_id = $2",
             &[&id, &machine_id],
         )
         .await?;
@@ -112,7 +119,7 @@ pub(super) async fn action_session(
             id,
             seq_num: row.try_get::<_, Option<i32>>("seq_num")?.map(i64::from),
             status: row.try_get("status")?,
-            terminal: row.try_get::<_, String>("session_type")? == "terminal",
+            terminal: is_terminal_session(row.try_get("source")?, row.try_get("session_type")?),
         })
     })
     .transpose()
