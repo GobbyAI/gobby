@@ -108,6 +108,13 @@ each tool, list and search pages, history clearing, and the value conversion of
 `pipeline_eval` as Python's type and text. A reply that Python raised is stored
 as `raised` with the exception's type.
 
+`routes` sends the same calls through MCP `call_tool`, both REST call routes and
+the WebSocket tool call. Each row keeps only the parts that tell a refusal, a
+tool's answer and a started run apart. The first three check the arguments
+against the listed schema and refuse a text for a number; the WebSocket route
+calls the registry directly, which converts it and checks nothing else. The
+other sections call the registry directly too.
+
 Replay with the protected test hub configured:
 
 ```sh

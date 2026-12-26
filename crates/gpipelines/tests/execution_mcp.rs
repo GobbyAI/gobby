@@ -768,6 +768,8 @@ fn two_approvals_at_once_take_effect_once() {
         .collect();
     let won = replies.iter().filter(|reply| reply["success"] == true);
     assert_eq!(won.count(), 1, "{replies:?}");
+    // The approved run continues in the background.
+    rig.finish(&run);
     assert_eq!(
         rig.fx.execution(id).unwrap().status,
         ExecutionStatus::Completed
@@ -1125,7 +1127,116 @@ fn text_values_are_coerced_as_python_does() {
     assert_eq!(rig.call("pipeline_eval", json!({"data": kept})), kept);
 }
 
-/// The recorder's exposed definitions, without the one whose name no native tool can have.
+/// Differs from Python by security review: PostgreSQL's own text never reaches the caller.
+#[test]
+fn a_malformed_execution_id_gets_a_fixed_text() {
+    let Some(rig) = Rig::new(&[]) else { return };
+    for (tool, text) in [
+        (
+            "get_pipeline_status",
+            "Failed to get status: invalid execution id",
+        ),
+        ("cancel_pipeline", "Invalid execution id"),
+        ("resume_pipeline", "Invalid execution id"),
+    ] {
+        let reply = rig.call(tool, json!({"execution_id": "synthetic-malformed"}));
+        assert_eq!(reply, json!({"success": false, "error": text}), "{tool}");
+    }
+}
+
+/// Python shows another project's session and its variables. Approved as a security difference:
+/// such a session answers like one that does not exist.
+#[test]
+fn another_projects_session_answers_like_an_unknown_one() {
+    let Some(rig) = Rig::new(&[]) else { return };
+    let foreign = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0031);
+    rig.fx.sql(&format!(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+         VALUES ('{foreign}', 'synthetic-foreign', '{MACHINE}', 'codex', '{OTHER_PROJECT}')"
+    ));
+    let run = rig
+        .fx
+        .seed_run(OTHER_PROJECT, "synthetic-foreign", None, &json!({}));
+    rig.fx.sql(&format!(
+        "UPDATE pipeline_executions SET session_id = '{foreign}' WHERE id = '{run}'"
+    ));
+
+    let own = rig.call("get_step_status", json!({"session_id": CALLER}));
+    assert_eq!(own["success"], true, "{own}");
+    let missing = Uuid::parse_str(MISSING).unwrap();
+    let [seen, unknown] = [foreign, missing].map(|session| {
+        let reply = rig.call("get_step_status", json!({"session_id": session}));
+        assert_eq!(reply["success"], false, "{reply}");
+        reply.to_string().replace(&session.to_string(), "<session>")
+    });
+    assert_eq!(seen, unknown);
+
+    for brief in [true, false] {
+        let listed = rig.call(
+            "list_pipeline_executions",
+            json!({"session_id": foreign, "brief": brief, "include_steps": true}),
+        );
+        assert_eq!(listed["success"], true, "{listed}");
+        assert_eq!(listed["executions"], json!([]));
+        assert_eq!(listed["total"], 0);
+        assert!(!listed.to_string().contains(&run.to_string()), "{listed}");
+    }
+}
+
+#[test]
+fn a_run_belongs_to_the_calling_session() {
+    let Some(rig) = Rig::new(&[success(), exposed("synthetic-owned")]) else {
+        return;
+    };
+    for (tool, arguments) in [
+        (
+            "run_pipeline",
+            json!({"name": "synthetic-runtime-success", "session_id": ORIGIN,
+                   "project_id": OTHER_PROJECT}),
+        ),
+        (
+            "pipeline:synthetic-owned",
+            json!({"session_id": ORIGIN, "project_id": OTHER_PROJECT}),
+        ),
+    ] {
+        let run = rig.call(tool, arguments);
+        let row = rig.execution(rig.finish(&run)).expect("run");
+        assert_eq!(row.session_id, Some(CALLER), "{tool}");
+        assert_eq!(row.project_id, PROJECT, "{tool}");
+    }
+}
+
+#[test]
+fn no_reply_contains_an_approval_token() {
+    let Some(rig) = Rig::new(&[gated()]) else {
+        return;
+    };
+    let run = rig.call(
+        "run_pipeline",
+        json!({"name": "synthetic-runtime-approval"}),
+    );
+    let id = rig.finish(&run);
+    let token = rig.token(id);
+    for (tool, arguments) in [
+        ("get_pipeline_status", json!({"execution_id": id})),
+        ("list_pipeline_executions", json!({})),
+        (
+            "list_pipeline_executions",
+            json!({"brief": false, "include_steps": true}),
+        ),
+        (
+            "search_pipeline_executions",
+            json!({"query": "synthetic-runtime-approval", "include_steps": true,
+                   "search_outputs": true}),
+        ),
+    ] {
+        let reply = rig.call(tool, arguments).to_string();
+        assert!(reply.contains(&id.to_string()), "{tool} shows the run");
+        assert!(!reply.contains(&token), "{tool} shows the token");
+    }
+}
+
+/// The recorder's exposed definitions.
 fn with_exposed() -> Option<Rig> {
     let mut inputs = exposed("synthetic-exposed-inputs");
     inputs["description"] = json!("Synthetic exposed pipeline");
@@ -1139,8 +1250,15 @@ fn with_exposed() -> Option<Rig> {
     });
     let mut hidden = exposed("synthetic-not-exposed");
     hidden["expose_as_tool"] = json!(false);
+    let mut change = exposed("synthetic-exposed-change");
+    change["inputs"] = json!({"before": {"type": "integer"}});
+    let mut untyped = exposed("synthetic-exposed-untyped");
+    untyped["inputs"] = json!({"odd": {"type": "synthetic"}, "count": {"type": "integer"}});
     let mut rig = Rig::new(&[
         inputs,
+        exposed("synthetic exposed/odd"),
+        change,
+        untyped,
         exposed("synthetic-exposed-plain"),
         exposed("synthetic-exposed-disable"),
         exposed("synthetic-exposed-rename"),
@@ -1153,25 +1271,25 @@ fn with_exposed() -> Option<Rig> {
     ] {
         seed(&rig.fx, &rig.definitions, project, enabled, &exposed(name));
     }
+    for (project, description) in [
+        (Some(PROJECT), "Synthetic project"),
+        (None, "Synthetic global"),
+    ] {
+        let mut twice = exposed("synthetic-exposed-twice");
+        twice["description"] = json!(description);
+        seed(&rig.fx, &rig.definitions, project, true, &twice);
+    }
     rig.start();
     Some(rig)
 }
 
-/// Recorded tool names a native registry can hold.
-fn usable(names: impl Iterator<Item = String>) -> Vec<String> {
-    names
-        .filter(|name| !name.contains(|c: char| c.is_whitespace() || c == '/'))
-        .collect()
-}
-
 fn names(value: &Value) -> Vec<String> {
-    usable(
-        value
-            .as_array()
-            .expect("recorded names")
-            .iter()
-            .map(|name| name.as_str().expect("name").to_owned()),
-    )
+    value
+        .as_array()
+        .expect("recorded names")
+        .iter()
+        .map(|name| name.as_str().expect("name").to_owned())
+        .collect()
 }
 
 #[test]
@@ -1179,18 +1297,13 @@ fn exposed_pipelines_are_listed_with_pythons_schemas() {
     let Some(rig) = with_exposed() else { return };
     let recorded = tools();
     let at_start = recorded["exposed"]["at_start"].as_array().unwrap();
-    let expected = usable(
-        at_start
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_owned()),
-    );
-    assert!(!expected.is_empty());
+    let expected: Vec<_> = at_start
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
     assert_eq!(rig.exposed(), expected);
     for tool in at_start {
         let name = tool["name"].as_str().unwrap();
-        if !expected.iter().any(|usable| usable == name) {
-            continue;
-        }
         let native = rig.registry.tool(SERVER, name).unwrap();
         assert_eq!(native.description(), tool["description"], "{name}");
         assert_eq!(*native.input_schema(), tool["inputSchema"], "{name}");
@@ -1207,6 +1320,7 @@ fn an_exposed_pipeline_runs_with_the_callers_context() {
         tool,
         json!({
             "needed": 7,
+            "untyped": "synthetic",
             "session_id": MISSING,
             "continuation_prompt": "Synthetic continuation",
             "unlisted": "synthetic",
@@ -1219,7 +1333,10 @@ fn an_exposed_pipeline_runs_with_the_callers_context() {
         Some("Synthetic continuation")
     );
     let inputs = row.inputs_json.expect("inputs");
-    assert_eq!(inputs, json!({"needed": 7, "unlisted": "synthetic"}));
+    assert_eq!(
+        inputs,
+        json!({"needed": 7, "untyped": "synthetic", "unlisted": "synthetic"})
+    );
     assert_eq!(row.project_id, PROJECT);
 
     for (case, context) in [
@@ -1238,7 +1355,7 @@ fn an_exposed_pipeline_runs_with_the_callers_context() {
             },
         ),
     ] {
-        let reply = rig.call_as(tool, context, json!({"needed": 7}));
+        let reply = rig.call_as(tool, context, json!({"needed": 7, "untyped": "synthetic"}));
         assert_recorded(case, &reply, &recorded[case]);
     }
     let foreign = rig.call("pipeline:synthetic-exposed-other", json!({}));
@@ -1258,7 +1375,11 @@ fn a_definition_changed_after_the_start_changes_the_call_and_not_the_list() {
            UPDATE pipeline_definitions SET name = 'synthetic-exposed-renamed',
              definition_json = jsonb_set(definition_json::jsonb, '{name}',
                '"synthetic-exposed-renamed"')
-             WHERE name = 'synthetic-exposed-rename'"#,
+             WHERE name = 'synthetic-exposed-rename';
+           UPDATE pipeline_definitions SET
+             definition_json = jsonb_set(definition_json::jsonb, '{inputs}',
+               '{"after": {"type": "integer"}}')
+             WHERE name = 'synthetic-exposed-change'"#,
     );
     assert_eq!(rig.exposed(), names(&recorded["after_changes"]));
     for (case, name) in [
@@ -1280,17 +1401,106 @@ fn a_definition_changed_after_the_start_changes_the_call_and_not_the_list() {
         );
     }
     assert_eq!(rig.count(), 0);
+
+    // The listed inputs stay those of the start, and the run takes the current definition.
+    let tool = "pipeline:synthetic-exposed-change";
+    let listed = rig.registry.tool(SERVER, tool).unwrap().input_schema();
+    assert_eq!(*listed, recorded["changed_schema"]["inputSchema"]);
+    let routes = &tools()["routes"];
+    assert_eq!(routes["changed_new_input"]["mcp"]["is_error"], true);
+    let refused = rig.try_call(tool, operator(), json!({"after": 7}));
+    assert!(
+        matches!(refused, Err(ToolError::InvalidArguments(_))),
+        "{refused:?}"
+    );
+    assert_eq!(rig.count(), 0);
+    let run = rig.call(tool, json!({"before": 7}));
+    assert_recorded("old input", &run, &recorded["changed_old_input"]);
+    let row = rig.execution(rig.finish(&run)).unwrap();
+    assert_eq!(row.status, ExecutionStatus::Completed);
+    assert_eq!(row.inputs_json, Some(json!({"before": 7})));
+
     rig.start();
     assert_eq!(rig.exposed(), names(&recorded["next_start"]));
 }
 
+/// Python's MCP and REST routes refuse a text for a number or a boolean; only its WebSocket route
+/// converts it. The gateway refuses with Python's text, and the registry refuses by itself.
 #[test]
-fn one_unusable_pipeline_does_not_hide_the_other_tools() {
-    let mut schema = exposed("synthetic-odd-schema");
-    schema["inputs"] = json!({"odd": {"type": "synthetic"}});
+fn a_text_argument_is_refused_and_not_converted() {
+    let Some(rig) = with_exposed() else { return };
+    let recorded = tools();
+    for case in ["text_integer", "text_boolean", "exposed_text_integer"] {
+        let row = &recorded["routes"][case];
+        assert_eq!(row["mcp"]["is_error"], true, "{case}");
+        for route in ["rest_call", "rest_path"] {
+            assert_eq!(row[route]["error_code"], "INVALID_ARGUMENTS", "{case}");
+        }
+        let tool = row["tool"].as_str().unwrap();
+        let reply = rig.try_call(tool, operator(), row["arguments"].clone());
+        assert!(
+            matches!(reply, Err(ToolError::InvalidArguments(_))),
+            "{case}: {reply:?}"
+        );
+    }
+    let row = &recorded["routes"]["integer"];
+    let page = rig.call(row["tool"].as_str().unwrap(), row["arguments"].clone());
+    assert_eq!(page["limit"], row["mcp"]["limit"]);
+    assert_eq!(rig.count(), 0);
+}
+
+#[test]
+fn a_name_with_a_space_and_a_slash_is_callable() {
+    let Some(rig) = with_exposed() else { return };
+    let recorded = &tools()["routes"]["odd_name"];
+    let tool = recorded["tool"].as_str().unwrap();
+    let run = rig.call(tool, json!({}));
+    assert_eq!(run["status"], recorded["mcp"]["status"], "{run}");
+    let row = rig.execution(rig.finish(&run)).unwrap();
+    assert_eq!(format!("{EXPOSED}{}", row.pipeline_name), tool);
+    // Only the exact name finds it.
+    for other in ["pipeline:synthetic", "pipeline:synthetic exposed", "odd"] {
+        let reply = rig.try_call(other, operator(), json!({}));
+        assert!(
+            matches!(reply, Err(ToolError::UnknownTool { .. })),
+            "{other}: {reply:?}"
+        );
+    }
+    assert_eq!(rig.count(), 1);
+}
+
+/// An input type that JSON Schema does not know is not enforced; the inputs beside it are.
+#[test]
+fn an_unknown_input_type_leaves_the_other_inputs_checked() {
+    let Some(rig) = with_exposed() else { return };
+    let recorded = &tools()["routes"];
+    let tool = recorded["unknown_type"]["tool"].as_str().unwrap();
+    for (case, named) in [
+        ("beside_unknown_type", "count"),
+        ("missing_beside_unknown_type", "count"),
+    ] {
+        assert_eq!(recorded[case]["mcp"]["is_error"], true, "{case}");
+        let reply = rig.try_call(tool, operator(), recorded[case]["arguments"].clone());
+        assert!(
+            matches!(&reply, Err(ToolError::InvalidArguments(text)) if text.contains(named)),
+            "{case}: {reply:?}"
+        );
+    }
+    assert_eq!(rig.count(), 0);
+    let row = &recorded["unknown_type"];
+    let run = rig.call(tool, row["arguments"].clone());
+    assert_eq!(run["status"], row["mcp"]["status"], "{run}");
+    let stored = rig.execution(rig.finish(&run)).unwrap().inputs_json;
+    assert_eq!(stored.as_ref(), Some(&row["arguments"]));
+}
+
+/// Such a name is left out by ruling, where Python lists it. Every other tool stays.
+#[test]
+fn a_pipeline_whose_name_no_tool_can_have_hides_no_other() {
+    let long = "synthetic-long-".repeat(400);
     let Some(rig) = Rig::new(&[
-        exposed("synthetic exposed/odd"),
-        schema,
+        exposed("synthetic\u{1b}control"),
+        exposed(&long),
         exposed("synthetic-usable"),
     ]) else {
         return;
