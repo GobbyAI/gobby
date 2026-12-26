@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::fs;
@@ -37,6 +37,8 @@ use crate::ws_turn::{TurnEnd, TurnHost, TurnIdentity, TurnOwner, TurnRequest};
 
 use super::super::Host;
 
+#[path = "relaunch.rs"]
+mod relaunch;
 #[path = "stream_failures.rs"]
 mod stream_failures;
 
@@ -176,10 +178,18 @@ impl Fixture {
     }
 
     fn hosts(&self, target: &TurnIdentity, launch: ProviderLaunch) -> Arc<dyn TurnHost> {
-        let ports = Arc::new(LaunchOnce {
+        self.hosts_with_launches(target, [launch])
+    }
+
+    fn hosts_with_launches(
+        &self,
+        target: &TurnIdentity,
+        launches: impl IntoIterator<Item = ProviderLaunch>,
+    ) -> Arc<ChatHosts> {
+        let ports = Arc::new(FixturePorts {
             target: target.clone(),
             cwd: self.cwd.clone(),
-            launch: Mutex::new(Some(launch)),
+            launches: Mutex::new(launches.into_iter().collect()),
         });
         let provider: Arc<dyn ProviderHost> = self.host.clone();
         Arc::new(ChatHosts::with_providers(
@@ -202,13 +212,13 @@ async fn record(directory: &std::path::Path, index: usize) -> Result<Record> {
     .context("the authorized AGY child did not record a process start")
 }
 
-struct LaunchOnce {
+struct FixturePorts {
     target: TurnIdentity,
     cwd: PathBuf,
-    launch: Mutex<Option<ProviderLaunch>>,
+    launches: Mutex<VecDeque<ProviderLaunch>>,
 }
 
-impl HostPorts for LaunchOnce {
+impl HostPorts for FixturePorts {
     fn read<'a>(
         &'a self,
         conversation_id: &'a str,
@@ -238,15 +248,20 @@ impl HostPorts for LaunchOnce {
     fn launch<'a>(
         &'a self,
         _provider: &'a str,
-        _request: &'a TurnRequest,
+        request: &'a TurnRequest,
         _row: &'a StoredChat,
     ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
         Box::pin(async move {
-            self.launch
+            let mut launch = self
+                .launches
                 .lock()
                 .unwrap()
-                .take()
-                .ok_or_else(|| "fixture launch already consumed".into())
+                .pop_front()
+                .ok_or_else(|| "fixture launches already consumed".to_owned())?;
+            if let Some(model) = &request.model {
+                launch.model = Some(model.clone());
+            }
+            Ok(launch)
         })
     }
 
