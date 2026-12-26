@@ -268,3 +268,63 @@ pub async fn prune_older_than(pool: &Pool, cutoff: DateTime<Utc>) -> Result<u64,
     .await
     .map_err(DomainError::internal)
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    async fn progress_rows_read(pool: &Pool) -> anyhow::Result<i64> {
+        let client = pool.get().await?;
+        client
+            .simple_query("SELECT pg_stat_force_next_flush()")
+            .await?;
+        Ok(client
+            .query_one(
+                "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables
+                 WHERE schemaname = 'public' AND relname = 'loop_progress'",
+                &[],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    #[test]
+    fn records_tool_calls_without_reading_old_history() -> anyhow::Result<()> {
+        use test_support::{SESSION, with_session};
+
+        with_session("active", async |pool| {
+            let now = Utc::now();
+            let tool_call = |at| classify_tool_call("Read", &json!({}), &json!("ok"), at);
+            let old = tool_call(now - TimeDelta::days(6));
+            let stored = record_event(&pool, SESSION, Some("old-call"), old).await?;
+            let client = pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO loop_progress (session_id, progress_type, details, recorded_at)
+                     SELECT $1, $2, json_build_object('call_id', 'old-' || n)::text, $3
+                     FROM generate_series(1, 8192) AS n",
+                    &[&SESSION, &stored.kind.as_str(), &stored.recorded_at],
+                )
+                .await?;
+            client.batch_execute("ANALYZE loop_progress").await?;
+            drop(client);
+
+            let before = progress_rows_read(&pool).await?;
+            record_event(&pool, SESSION, Some("new-call"), tool_call(now)).await?;
+            let rows_read = progress_rows_read(&pool).await? - before;
+            let replay = record_event(&pool, SESSION, Some("old-call"), tool_call(now)).await?;
+
+            assert_eq!(replay.recorded_at, stored.recorded_at);
+            assert!(
+                (0..=32).contains(&rows_read),
+                "recording a new call read {rows_read} loop_progress rows"
+            );
+            Ok(())
+        })
+    }
+}
