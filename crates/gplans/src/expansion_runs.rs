@@ -25,7 +25,7 @@ pub enum ExpansionStatus {
 }
 
 impl ExpansionStatus {
-    /// A committed, final outcome that can satisfy a pipeline wait.
+    /// A final run status.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
@@ -153,9 +153,16 @@ impl ExpansionRun {
         })
     }
 
-    /// Terminal completion payload for both the durable reader and the startup notifier.
+    /// Completion payload for a waiter, including a committed compile-only result.
     pub fn completion(&self) -> Option<Value> {
-        self.status.is_terminal().then(|| {
+        let compile_only = self.status == ExpansionStatus::Compiled
+            && self
+                .options
+                .as_ref()
+                .and_then(|options| options.get("auto_apply"))
+                .and_then(Value::as_bool)
+                == Some(false);
+        (self.status.is_terminal() || compile_only).then(|| {
             let mut result = json!({"status": self.status, "run": self.summarize()});
             if self.status == ExpansionStatus::Failed
                 && let Some(error) = &self.error
