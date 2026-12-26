@@ -58,7 +58,7 @@ fn matched_cancellation_clears_the_issued_reservation() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn a_late_cancellation_leaves_the_newer_reservation_and_nonce() -> anyhow::Result<()> {
+fn a_late_cancel_keeps_a_newer_reservation() -> anyhow::Result<()> {
     use gobby_core::pid_file::{
         ProbeState, cancel_issued_service_reservation, cancel_service_reservation,
         probe_daemon_lock, reserve_service_start,
@@ -75,6 +75,9 @@ fn a_late_cancellation_leaves_the_newer_reservation_and_nonce() -> anyhow::Resul
     assert_eq!(old.nonce_path, current.nonce_path);
 
     assert!(!cancel_issued_service_reservation(&pid_file, &old)?);
+    let mut wrong_path = current.clone();
+    wrong_path.nonce_path = dir.path().join("another-nonce-file");
+    assert!(!cancel_issued_service_reservation(&pid_file, &wrong_path)?);
     assert_eq!(probe_daemon_lock(&pid_file)?, ProbeState::LiveReservation);
     assert!(std::fs::read(&lock)? == lock_bytes, "lock record changed");
     assert!(

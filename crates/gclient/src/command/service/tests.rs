@@ -313,7 +313,7 @@ fn unit_paths_stay_in_the_test_home() -> io::Result<()> {
 }
 
 #[test]
-fn reservation_expires_at_the_fractional_boundary() -> serde_json::Result<()> {
+fn a_reservation_expires_exactly() -> serde_json::Result<()> {
     let payload = serde_json::from_str(r#"{"issued_at":1800000000.0000067,"boot_id":"fixture"}"#)?;
     assert!(reservation_is_live(
         Some(&payload),
