@@ -38,13 +38,11 @@ async fn run_in_held_directory(
     timeout: Duration,
     cap: Option<u64>,
 ) -> io::Result<Output> {
-    crate::held_directory::start_in(command.as_std_mut(), root.try_clone()?);
+    configure_git_in_held_directory(root, &mut command)?;
     let mut child = command
-        .env("PATH", search_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .spawn()?;
     // Signal the group before dropping the child that owns its unreaped leader.
     let mut group = Group(child.id().and_then(|id| id.try_into().ok()));
@@ -59,11 +57,26 @@ async fn run_in_held_directory(
             stderr,
         })
     };
-    let output = tokio::time::timeout(timeout, finished)
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??;
-    group.0 = None;
-    Ok(output)
+    let error = match tokio::time::timeout(timeout, finished).await {
+        Ok(Ok(output)) => {
+            group.0 = None;
+            return Ok(output);
+        }
+        Ok(Err(error)) => error,
+        Err(_) => io::ErrorKind::TimedOut.into(),
+    };
+    // The caller can release checkout authority as soon as this future completes.
+    drop(group);
+    child.wait().await?;
+    Err(error)
+}
+
+/// Anchor an interactive Git child to the held directory and use the runner's Git path.
+/// The caller owns the child's I/O, process settlement and any deadline.
+pub fn configure_git_in_held_directory(root: &OwnedFd, command: &mut Command) -> io::Result<()> {
+    crate::held_directory::start_in(command.as_std_mut(), root.try_clone()?);
+    command.env("PATH", search_path()).process_group(0);
+    Ok(())
 }
 
 struct Group(Option<libc::pid_t>);

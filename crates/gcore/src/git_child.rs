@@ -335,4 +335,6 @@ mod held;
 #[path = "git_child/tests.rs"]
 mod tests;
 #[cfg(unix)]
-pub use held::{run_git_in_held_directory, run_git_in_held_directory_capped};
+pub use held::{
+    configure_git_in_held_directory, run_git_in_held_directory, run_git_in_held_directory_capped,
+};
