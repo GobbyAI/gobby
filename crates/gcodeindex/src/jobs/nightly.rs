@@ -21,6 +21,8 @@ use command::{ScopedGcode, UNCONFIRMED_CHILD};
 
 mod command;
 
+pub const DEFAULT_REPORT_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Inventory and receipt storage for a nightly run.
 pub trait NightlyStore: Send + Sync {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError>;
@@ -48,6 +50,7 @@ pub struct NightlySettings {
     pub timeout: Duration,
     pub concurrency: usize,
     pub apply: bool,
+    /// Maximum bytes retained from a reconciliation JSON report.
     pub report_limit_bytes: usize,
     pub receipt_dir: PathBuf,
 }
@@ -245,6 +248,7 @@ impl Pass {
             root,
             environment,
             self.settings.timeout,
+            self.settings.report_limit_bytes,
             &self.cancel,
         );
         gcode.repair().map_err(|error| error.to_string())?;

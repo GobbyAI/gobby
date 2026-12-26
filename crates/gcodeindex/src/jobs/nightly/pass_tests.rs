@@ -130,7 +130,7 @@ fn settings(parent: &Path, apply: bool) -> NightlySettings {
         timeout: Duration::from_secs(10),
         concurrency: 1,
         apply,
-        report_limit_bytes: 64 * 1024 * 1024,
+        report_limit_bytes: DEFAULT_REPORT_LIMIT_BYTES,
         receipt_dir: parent.join("reconcile-receipts"),
     }
 }
