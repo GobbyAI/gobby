@@ -4,14 +4,14 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
-use gobby_comms::adapter::{AdapterError, ChannelAdapter, InboundMessage};
+use gobby_comms::adapter::{AdapterError, ChannelAdapter};
 use gobby_comms::attachment_send::operator::recorded_dm;
 use gobby_comms::attachments::tools::AttachmentTools;
 use gobby_comms::attachments::{
     BindingComms, BindingSession, ConversationBindings, TELEGRAM_AGENT_TARGETS,
 };
 use gobby_comms::inbound::{HubInboundSink, OperatorTarget, TranscribeError, Transcriber};
-use gobby_comms::inbound_access::{allowed_senders, evaluate_group_message};
+use gobby_comms::inbound_access::allowed_senders;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::polling::{InboundSink, SinkError};
 use gobby_comms::responder::ResponderBackend;
@@ -25,6 +25,8 @@ use gobby_comms::telegram_adapter::{
 use gobby_comms::telegram_fallback::{
     FallbackComms, FallbackSession, SessionEnded, fallback_telegram_targets,
 };
+use gobby_comms::telegram_press::{Press, sender_admitted};
+use gobby_comms::telegram_questions::QUESTION_ACTION;
 use gobby_core::admission::Caller;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -32,7 +34,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::mutate::StatusSink;
 use gobby_voice::stt::{SttEngine, TranscribeRequest, TranscriptionTask, whisper_engine};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 use tokio_postgres::Row;
@@ -496,48 +498,60 @@ impl OwnerAdmission {
             .and_then(Weak::upgrade)
             .is_some_and(|adapter| Arc::ptr_eq(&adapter, &selected.adapter))
     }
+
+    async fn admitted(&self, candidate: &CallbackCandidate) -> Result<bool, StoreError> {
+        let selected = self.store.select(candidate.channel_id);
+        let Some(selected) = selected.filter(|entry| self.owns(entry)) else {
+            return Ok(false);
+        };
+        let Some(row) = self.store.channel(candidate.channel_id).await? else {
+            return Ok(false);
+        };
+        if row.name != selected.config.name || !row.enabled || row.channel_type != "telegram" {
+            return Ok(false);
+        }
+        let Some(source_id) = candidate.source_id else {
+            return Ok(false);
+        };
+        let (sender, chat) = (&candidate.sender_id, &candidate.chat_id);
+        let in_topic = candidate.topic_id.is_some();
+        if candidate.action.as_deref() == Some("agent_target") {
+            return Ok(operator_scope(&row)
+                .is_some_and(|(_, operator)| *sender == operator && *chat == operator)
+                && !in_topic);
+        }
+        // A button of a stored message still follows its durable source.
+        let source = gobby_comms::store::get_message(&self.store.pool, source_id).await?;
+        let message = &candidate.message_id;
+        if !source.is_some_and(|source| source_matches(&source, row.id, chat, message)) {
+            return Ok(false);
+        }
+        if candidate.action.as_deref() == Some(QUESTION_ACTION) {
+            return Ok(sender_admitted(&row, sender, chat, in_topic));
+        }
+        let press = Press {
+            channel_id: row.id,
+            decision_id: source_id,
+            sender_id: sender.clone(),
+            chat_id: chat.clone(),
+            in_topic,
+        };
+        let allowed = press.allowed(&self.store.pool).await?;
+        if !allowed {
+            tracing::warn!(channel_id = %row.id, "a Telegram decision press was refused");
+        }
+        Ok(allowed)
+    }
 }
 
 impl CallbackAdmission for OwnerAdmission {
-    fn admit<'a>(&'a self, candidate: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>> {
+    fn admit<'a>(
+        &'a self,
+        candidate: &'a CallbackCandidate,
+    ) -> BoxFut<'a, Result<Option<CallbackGrant>, StoreError>> {
         Box::pin(async move {
-            let selected = self
-                .store
-                .select(candidate.channel_id)
-                .filter(|entry| self.owns(entry))?;
-            let row = self
-                .store
-                .channel(candidate.channel_id)
-                .await
-                .ok()
-                .flatten()?;
-            if row.name != selected.config.name || !row.enabled || row.channel_type != "telegram" {
-                return None;
-            }
-            if candidate.action.as_deref() == Some("agent_target") {
-                let (_, sender) = operator_scope(&row)?;
-                if candidate.sender_id != sender
-                    || candidate.chat_id != sender
-                    || candidate.topic_id.is_some()
-                    || candidate.source_id.is_none()
-                {
-                    return None;
-                }
-            } else {
-                if !decision_sender_allowed(&row, candidate) {
-                    return None;
-                }
-                // Decision callbacks still follow their durable source and action checks.
-                let source =
-                    gobby_comms::store::get_message(&self.store.pool, candidate.source_id?)
-                        .await
-                        .ok()
-                        .flatten()?;
-                if !source_matches(&source, row.id, &candidate.chat_id, &candidate.message_id) {
-                    return None;
-                }
-            }
-            Some(CallbackGrant(candidate.keyboard_generation))
+            let admitted = self.admitted(candidate).await?;
+            Ok(admitted.then_some(CallbackGrant(candidate.keyboard_generation)))
         })
     }
 
@@ -555,31 +569,6 @@ fn operator_scope(channel: &ChannelConfig) -> Option<(Uuid, String)> {
     let mut senders = allowed_senders(&channel.config_json).into_iter();
     let sender = senders.next()?;
     senders.next().is_none().then_some((project, sender))
-}
-
-fn decision_sender_allowed(channel: &ChannelConfig, candidate: &CallbackCandidate) -> bool {
-    if candidate.chat_id == candidate.sender_id && candidate.topic_id.is_none() {
-        let allowed = allowed_senders(&channel.config_json);
-        return allowed.contains(&candidate.sender_id) || allowed.contains("*");
-    }
-    if !candidate.chat_id.parse::<i64>().is_ok_and(|id| id < 0) {
-        return false;
-    }
-    let message = InboundMessage {
-        content: String::new(),
-        content_type: "callback".into(),
-        platform_message_id: None,
-        platform_thread_id: None,
-        platform_destination: candidate.chat_id.clone(),
-        sender: None,
-        attachments: Vec::new(),
-        metadata: Map::from_iter([
-            ("is_group".into(), json!(true)),
-            ("chat_id".into(), json!(candidate.chat_id)),
-            ("external_user_id".into(), json!(candidate.sender_id)),
-        ]),
-    };
-    evaluate_group_message(&channel.config_json, &message).authorized
 }
 
 fn source_matches(row: &CommsMessage, channel: Uuid, chat: &str, message: &str) -> bool {

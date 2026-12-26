@@ -134,6 +134,18 @@ pub async fn list_channels(
     rows.iter().map(channel).collect()
 }
 
+/// The channel `id` as `tx` sees it. With `hold`, nobody changes the row until `tx` ends.
+pub(crate) async fn channel_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    hold: bool,
+) -> Result<Option<ChannelConfig>, StoreError> {
+    let lock = if hold { " FOR SHARE" } else { "" };
+    let statement = format!("SELECT {CHANNEL_COLUMNS} FROM comms_channels WHERE id = $1{lock}");
+    let row = tx.query_opt(&statement, &[&id]).await?;
+    row.as_ref().map(channel).transpose()
+}
+
 fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
     let config: Value = row.try_get("config_json")?;
     Ok(ChannelConfig {

@@ -1279,7 +1279,10 @@ fn outbound(text: &str) -> OutboundMessage {
 struct BuilderAdmission;
 
 impl CallbackAdmission for BuilderAdmission {
-    fn admit<'a>(&'a self, _: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>> {
+    fn admit<'a>(
+        &'a self,
+        _: &'a CallbackCandidate,
+    ) -> BoxFut<'a, Result<Option<CallbackGrant>, StoreError>> {
         panic!("the owner must replace the builder's admission policy");
     }
 
