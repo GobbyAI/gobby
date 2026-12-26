@@ -24,6 +24,8 @@ use crate::ws_heartbeat::ChatRuntime;
 use crate::ws_reconnect::ReconnectPlan;
 use crate::ws_turn::TurnChunk;
 
+#[cfg(unix)]
+mod acp;
 mod interactions;
 mod lifecycle;
 #[path = "tests/provider_mode.rs"]

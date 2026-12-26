@@ -111,6 +111,7 @@ impl AcpClient {
             });
             let mut client = Self {
                 conn: Arc::new(conn),
+                scoped_cancel: None,
                 process,
                 sandbox_cleanup,
                 session_id: None,
@@ -394,6 +395,7 @@ impl AcpClient {
             }
         };
         let guard = self.conn.reader.clone().lock_owned().await;
+        self.scoped_cancel = None;
         let id = self.conn.next_id();
         *self.conn.active_prompt() = Some(session_id.0.clone());
         let request = json!({
@@ -422,13 +424,33 @@ impl AcpClient {
             request_id: id,
             session_id: session_id.0,
             pre_tool,
+            scoped_cancel: None,
+            pending_permission: None,
+            permission_closed: false,
+            read_ahead: VecDeque::new(),
             pending: VecDeque::new(),
             write: None,
         })
     }
 
+    /// Send a prompt with permission requests bound to its session.
+    pub async fn send_with_scoped_permissions(
+        &mut self,
+        input: PromptInput,
+        pre_tool: PreToolCallback,
+    ) -> Result<AcpPrompt, ClientError> {
+        let mut prompt = self.send(input, Some(pre_tool)).await?;
+        let (cancel, receive) = tokio::sync::watch::channel(false);
+        self.scoped_cancel = Some(cancel);
+        prompt.scoped_cancel = Some(receive);
+        Ok(prompt)
+    }
+
     /// Notify `session/cancel` for the active prompt's session, if any.
     pub async fn cancel(&mut self) -> Result<(), ClientError> {
+        if let Some(cancel) = &self.scoped_cancel {
+            cancel.send_replace(true);
+        }
         let active = self.conn.active_prompt().clone();
         let target = active.or_else(|| self.session_id.as_ref().map(|id| id.0.clone()));
         let Some(target) = target else {
@@ -444,8 +466,24 @@ impl AcpClient {
     /// Clean up the sandbox, release terminals, then run the EOF/terminate/kill
     /// ladder. Python `stop()` cleans up first (`acp_client.py:922-932`).
     pub async fn stop(&mut self) {
+        let _ = self.stop_inner(false).await;
+    }
+
+    /// Stop the provider and require confirmation that its process tree is gone.
+    pub async fn stop_checked(&mut self) -> Result<(), ClientError> {
+        self.stop_inner(true).await
+    }
+
+    async fn stop_inner(&mut self, checked: bool) -> Result<(), ClientError> {
         if self.stopped {
-            return;
+            return if checked {
+                self.confirm_shutdown().await
+            } else {
+                Ok(())
+            };
+        }
+        if let Some(cancel) = &self.scoped_cancel {
+            cancel.send_replace(true);
         }
         self.sandbox_cleanup.run();
         self.conn.terminals.release_all().await;
@@ -471,26 +509,47 @@ impl AcpClient {
                             let _ = process.wait().await;
                             true
                         }
-                        ShutdownStep::Terminate => {
-                            let _ = process
-                                .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
-                                .await;
-                            false
-                        }
-                        ShutdownStep::Kill => {
-                            let _ = process
-                                .stop(StopLadder::immediate_force(PROVIDER_GRACE))
-                                .await;
+                        ShutdownStep::Terminate | ShutdownStep::Kill => {
+                            let ladder = match step {
+                                ShutdownStep::Terminate => {
+                                    StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE)
+                                }
+                                _ => StopLadder::immediate_force(PROVIDER_GRACE),
+                            };
+                            if checked {
+                                process
+                                    .stop_checked(ladder)
+                                    .await
+                                    .map_err(std::io::Error::other)?;
+                            } else {
+                                let _ = process.stop(ladder).await;
+                            }
                             false
                         }
                     };
                 }
             }
         }
+        if checked {
+            self.confirm_shutdown().await?;
+        }
         conn.stderr.stop();
         conn.state().reset();
         *conn.active_prompt() = None;
         self.session_id = None;
         self.stopped = true;
+        Ok(())
+    }
+
+    async fn confirm_shutdown(&mut self) -> Result<(), ClientError> {
+        #[cfg(any(unix, windows))]
+        {
+            self.process
+                .stop_checked(StopLadder::immediate_force(PROVIDER_GRACE))
+                .await
+                .map_err(|error| std::io::Error::other(error).into())
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(ClientError::Unsupported("provider shutdown".to_owned()))
     }
 }

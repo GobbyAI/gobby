@@ -8,6 +8,7 @@ use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableMutation;
 use gobby_tasks::session_refs::{TASK_REFS_BY_SESSION, task_refs_from_rows};
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::activity_pulse::next_pulse_order;
@@ -442,26 +443,78 @@ pub async fn delete_session_in(
         .map_err(DomainError::internal)
 }
 
+/// The result of deleting a session for provider lifecycle cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDeleteOutcome {
+    Deleted,
+    Missing,
+    Referenced,
+}
+
+/// Delete a session while keeping a retained session available for expiry.
+/// A foreign key can block deletion after preflight. Its statement rolls back
+/// to a savepoint so the caller can expire the session in the same transaction.
+pub async fn delete_session_for_lifecycle_in(
+    transaction: &mut Transaction<'_>,
+    session_id: Uuid,
+    sink: StatusSink,
+) -> Result<SessionDeleteOutcome, DomainError> {
+    let Some(row) = session_row(transaction, session_id)
+        .await
+        .map_err(DomainError::internal)?
+    else {
+        return Ok(SessionDeleteOutcome::Missing);
+    };
+    if !blocking_references(transaction, session_id)
+        .await
+        .map_err(DomainError::internal)?
+        .is_empty()
+    {
+        return Ok(SessionDeleteOutcome::Referenced);
+    }
+
+    let deleted = transaction
+        .with_savepoint(async |savepoint| {
+            savepoint.execute(DELETE_SESSION_SQL, &[&session_id]).await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    match deleted {
+        Ok(0) => Ok(SessionDeleteOutcome::Missing),
+        Ok(_) => {
+            publish_session_deleted(transaction, &row, sink);
+            Ok(SessionDeleteOutcome::Deleted)
+        }
+        Err(TransactionError::Server(error))
+            if error.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) =>
+        {
+            Ok(SessionDeleteOutcome::Referenced)
+        }
+        Err(error) => Err(DomainError::internal(error)),
+    }
+}
+
 pub(crate) async fn delete_row_in(
     transaction: &Transaction<'_>,
     row: &SessionRow,
     sink: StatusSink,
 ) -> Result<bool, TransactionError> {
-    let session_id = row.id;
-    let deleted = transaction
-        .execute("DELETE FROM sessions WHERE id = $1", &[&session_id])
-        .await?;
+    let deleted = transaction.execute(DELETE_SESSION_SQL, &[&row.id]).await?;
     if deleted == 0 {
         return Ok(false);
     }
+    publish_session_deleted(transaction, row, sink);
+    Ok(true)
+}
+
+fn publish_session_deleted(transaction: &Transaction<'_>, row: &SessionRow, sink: StatusSink) {
     let effects = StatusEffects {
-        session_id,
+        session_id: row.id,
         project_id: row.project_id,
         event: "session_deleted",
         transition: Some(status_transition(row, "deleted", Utc::now())),
     };
     dispatch_after_commit(transaction, sink, effects);
-    Ok(true)
 }
 
 /// The next free sequence number of `project_id`, under its sequence lock.
