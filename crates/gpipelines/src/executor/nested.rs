@@ -2,6 +2,7 @@
 //!
 //! Mirrors `_execute_nested_pipeline` (`pipeline_executor_steps.py:264-345`).
 
+use gobby_core::mcp::LauncherScope;
 use serde_json::{Map, Value, json};
 
 use super::context::{python_str, python_type};

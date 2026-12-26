@@ -151,8 +151,9 @@ impl fmt::Debug for ToolCallFailure {
 ///
 /// **A daemon-owned call.** The host runs no tool rules and no after-tool workflow for it, never
 /// offloads its reply, and gives it no credential of the request that launched the run. The call
-/// runs under the scope of the user who launched the run, [`ToolCall::launcher`]. As the tool proxy does, the host fills a missing
-/// `session_id`, `project_id` or, for a tool that spawns an agent, `parent_session_id` argument.
+/// runs under the scope of the user who launched the run, [`ToolCall::launcher`]. As the tool
+/// proxy does, the host fills a missing `session_id`, `project_id` or, for a tool that spawns an
+/// agent, `parent_session_id` argument.
 ///
 /// **A refusal is a reply.** An argument or tool refusal that the proxy reports as an object is
 /// a [`ToolReply::Value`], unchanged: the step reads its `success`, `error` and `code` keys.

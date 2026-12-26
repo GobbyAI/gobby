@@ -189,6 +189,7 @@ struct Run<'a> {
     project_id: Uuid,
     session_id: Option<Uuid>,
     parent_session_id: Option<Uuid>,
+    #[expect(dead_code, reason = "nested runs and MCP calls do not carry it yet")]
     launcher: LauncherScope,
     depth: u32,
     stack: BTreeSet<String>,

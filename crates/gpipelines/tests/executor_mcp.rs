@@ -1319,7 +1319,8 @@ fn approve_raises_a_tool_failure_and_returns_a_host_failure() {
         let executor = fx
             .executor(Runner::new(), Arc::new(fx.manager()))
             .with_tool_host(host.clone());
-        let result = fx.run(executor.approve(token, Some("synthetic-reviewer"), gobby_core::mcp::LauncherScope::unbound()));
+        let scope = gobby_core::mcp::LauncherScope::unbound();
+        let result = fx.run(executor.approve(token, Some("synthetic-reviewer"), scope));
         let stored = fx.execution(run).expect("the approved run");
         (
             json!([
@@ -1350,6 +1351,7 @@ fn debug_output_never_contains_arguments_replies_or_failure_texts() {
         execution_id: CALLER,
         step_execution_id: Some(7),
         session_id: Some(CHILD),
+        launcher: gobby_core::mcp::LauncherScope::unbound(),
     };
     assert_eq!(
         format!("{call:?}"),

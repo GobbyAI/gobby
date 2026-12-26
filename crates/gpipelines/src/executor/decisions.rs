@@ -64,7 +64,7 @@ impl Executor {
         };
         let mut request = ExecuteRequest::new(pipeline, inputs, execution.project_id);
         request.execution_id = Some(execution.id);
-        let _ = launcher;
+        request.launcher = launcher;
         match self.execute(request).await {
             Ok(finished) => Ok(finished),
             Err(error @ (ExecError::StepFailed(_) | ExecError::StepRefusal(_))) => Err(error),
