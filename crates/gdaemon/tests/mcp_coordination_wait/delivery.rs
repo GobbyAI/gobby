@@ -213,13 +213,19 @@ fn shutdown_drains_a_committed_wake_without_starting_another() -> Result<()> {
             std::task::Poll::Ready(stop.as_mut().poll(cx).is_pending())
         })
         .await;
-        assert!(pending_shutdown, "shutdown must wait for the committed wake");
+        assert!(
+            pending_shutdown,
+            "shutdown must wait for the committed wake"
+        );
         dispatcher.resume.notify_one();
         tokio::time::timeout(LIMIT, stop).await??;
 
         assert_eq!(dispatcher.wakes.count(), 1);
         assert_eq!(stored(&pool, &first).await?, ("released".into(), true, 1));
-        assert_eq!(stored(&pool, &pending).await?, ("released".into(), false, 0));
+        assert_eq!(
+            stored(&pool, &pending).await?,
+            ("released".into(), false, 0)
+        );
         Ok(())
     })
 }
@@ -324,9 +330,7 @@ fn live_worker_delivers_deadline_and_status_once() -> Result<()> {
 #[test]
 fn dispatcher_failure_preserves_durable_receipt_and_keeps_consuming() -> Result<()> {
     let log = capture_log(verify_failed_dispatch)?;
-    assert!(
-        log.contains("Live wake failed after the coordination notice was persisted")
-    );
+    assert!(log.contains("Live wake failed after the coordination notice was persisted"));
     Ok(())
 }
 
