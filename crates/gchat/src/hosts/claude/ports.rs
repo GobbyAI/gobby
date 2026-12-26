@@ -21,10 +21,21 @@ pub struct ClaudeProcess {
     /// The one settings file the CLI loads. The host refuses it when it holds a hook or
     /// anything that allows a tool.
     pub settings: Option<PathBuf>,
+    /// The lists a sandbox in the settings file must hold.
+    pub sandbox_lists: Option<SandboxLists>,
     pub mcp_servers: Value,
     pub system_prompt: String,
     pub current_branch: Option<String>,
     pub worktree_path: Option<String>,
+}
+
+/// What Gobby resolved for the sandbox of one launch.
+#[derive(Clone)]
+pub struct SandboxLists {
+    pub deny_read: Vec<String>,
+    pub deny_write: Vec<String>,
+    pub allow_write: Vec<String>,
+    pub allowed_domains: Vec<String>,
 }
 
 /// The context queue as first read, and what is left of it after the latest answer.
@@ -48,12 +59,14 @@ pub trait ClaudePort: Send + Sync {
         source_session_id: Option<&'a str>,
     ) -> BoxFut<'a, LaunchHistory>;
 
-    /// Fit queued context and `parts` to one answer. Reads the stored queue only without
-    /// `staged`, and never writes it.
+    /// Fit queued context, then `owed`, then `parts` to one answer. Reads the stored queue
+    /// only without `staged`, and never writes it. An unpaged entry that is already queued is
+    /// not queued again.
     fn page<'a>(
         &'a self,
         target: &'a TurnIdentity,
         staged: Option<&'a StagedContext>,
+        owed: &'a [Value],
         parts: Vec<String>,
     ) -> BoxFut<'a, Result<(Option<String>, StagedContext), String>>;
 

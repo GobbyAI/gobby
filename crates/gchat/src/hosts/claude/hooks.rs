@@ -231,7 +231,8 @@ impl Chat {
         parts: Vec<String>,
     ) -> Result<Option<String>, ()> {
         let mut delivery = turn.delivery.lock().await;
-        let paged = self.port.page(&self.target, delivery.latest(), parts).await;
+        let staged = delivery.latest();
+        let paged = self.port.page(&self.target, staged, &[], parts).await;
         let Ok((context, staged)) = paged else {
             turn.failed.notify_one();
             return Err(());

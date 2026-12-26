@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::Host;
-use super::ports::{ClaudePort, ClaudeProcess, StagedContext};
+use super::ports::{ClaudePort, ClaudeProcess, SandboxLists, StagedContext};
 use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use crate::hosts::ports::{HostPorts, StoredChat};
 use crate::hosts::{ChatHosts, ProviderHost};
@@ -205,6 +205,8 @@ struct State {
     queue: Vec<Value>,
     /// Queued entries that fit one answer.
     limit: usize,
+    /// Parts are split at `|` and count towards the limit like queued entries.
+    pages_parts: bool,
     page_fails: bool,
     commits: Vec<StagedContext>,
     contexts: Vec<(LifecycleEvent, &'static str)>,
@@ -220,6 +222,7 @@ struct State {
     sandbox: Option<Value>,
     sandbox_prepare: Option<SandboxPrepare>,
     settings: Option<PathBuf>,
+    sandbox_lists: Option<SandboxLists>,
 }
 
 /// Every boundary around the host: stores, launch inputs and lifecycle rules.
@@ -329,9 +332,13 @@ impl ClaudePort for Fake {
     ) -> BoxFut<'a, Result<ClaudeProcess, String>> {
         Box::pin(async move {
             let path = std::env::var_os("PATH").expect("PATH");
-            let (sandbox_prepare, settings) = {
+            let (sandbox_prepare, settings, sandbox_lists) = {
                 let state = self.state();
-                (state.sandbox_prepare.clone(), state.settings.clone())
+                (
+                    state.sandbox_prepare.clone(),
+                    state.settings.clone(),
+                    state.sandbox_lists.clone(),
+                )
             };
             Ok(ClaudeProcess {
                 cli_path: self.root.join("claude"),
@@ -340,6 +347,7 @@ impl ClaudePort for Fake {
                 env_overrides: [("FIXTURE_OVERRIDE".into(), "1".into())].into(),
                 required_env: [("FIXTURE_REQUIRED".into(), "1".into())].into(),
                 settings,
+                sandbox_lists,
                 mcp_servers: json!({"gobby": {"command": "gobby", "args": []}}),
                 system_prompt: SYSTEM_PROMPT.into(),
                 current_branch: None,
@@ -361,7 +369,8 @@ impl ClaudePort for Fake {
         &'a self,
         _: &'a TurnIdentity,
         staged: Option<&'a StagedContext>,
-        parts: Vec<String>,
+        owed: &'a [Value],
+        mut parts: Vec<String>,
     ) -> BoxFut<'a, Result<(Option<String>, StagedContext), String>> {
         Box::pin(async move {
             let state = self.state();
@@ -372,6 +381,12 @@ impl ClaudePort for Fake {
                 stored: state.queue.clone(),
                 rest: state.queue.clone(),
             });
+            staged.rest.extend(owed.iter().cloned());
+            if state.pages_parts {
+                for part in std::mem::take(&mut parts) {
+                    staged.rest.extend(part.split('|').map(Value::from));
+                }
+            }
             let fitting = state.limit.min(staged.rest.len());
             let text: Vec<String> = staged
                 .rest
@@ -578,6 +593,7 @@ impl Rig {
                 history: VecDeque::new(),
                 queue: Vec::new(),
                 limit: 1,
+                pages_parts: false,
                 page_fails: false,
                 commits: Vec::new(),
                 contexts: Vec::new(),
@@ -590,6 +606,7 @@ impl Rig {
                 sandbox: None,
                 sandbox_prepare: None,
                 settings: None,
+                sandbox_lists: Some(rendered_lists()),
             }),
             release_tools: Notify::new(),
         });
@@ -1120,6 +1137,235 @@ async fn only_a_manual_compaction_takes_queued_context() {
     }
 }
 
+/// The fake CLI's side of a subagent's tool hook.
+fn subagent_hook(agent: &str, id: &str) -> String {
+    format!("answer(post_tool('{id}', agent_id='{agent}'))\n")
+}
+
+/// Answers longer than one page, one page being `limit` entries.
+fn paged(body: &str, event: LifecycleEvent, context: &'static str, limit: usize) -> Rig {
+    let rig = Rig::new(body);
+    {
+        let mut state = rig.fake.state();
+        state.pages_parts = true;
+        state.limit = limit;
+        state.contexts = vec![(event, context)];
+    }
+    rig
+}
+
+/// How often `entry` occurs in all the context the CLI received.
+fn received(rig: &Rig, entry: &str) -> usize {
+    ["UserPromptSubmit", "PostToolUse", "PreCompact"]
+        .iter()
+        .flat_map(|name| rig.contexts(name))
+        .map(|context| context.matches(entry).count())
+        .sum()
+}
+
+#[tokio::test]
+async fn a_long_answer_for_a_subagent_continues_with_that_subagent_alone() {
+    let first = [
+        subagent_hook("one", "s1"),
+        subagent_hook("two", "s2"),
+        subagent_hook("one", "s3"),
+        "tool('t1')\nanswer(post_tool('t1'))\n".into(),
+        subagent_hook("one", "s4"),
+        subagent_hook("two", "s5"),
+    ]
+    .concat();
+    let rig = paged(
+        &format!("opening()\nrequest()\n{first}request()\ndone()\nidle()\n"),
+        LifecycleEvent::AfterTool,
+        "page one|page two|page three",
+        1,
+    );
+    rig.turn("first").await;
+    // Each hook adds three pages of its own behind those that still wait.
+    assert_eq!(
+        rig.contexts("PostToolUse"),
+        [
+            "page one",
+            "page one",
+            "page two",
+            "page one",
+            "page three",
+            "page two"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_subagent_without_an_id_is_told_apart_by_its_transcript() {
+    let hook = |file: &str, id: &str| {
+        format!(
+            "answer(post_tool('{id}', \
+             transcript_path=os.path.join(ROOT, 'subagents', '{file}')))\n"
+        )
+    };
+    let hooks = [
+        hook("one.jsonl", "s1"),
+        hook("two.jsonl", "s2"),
+        hook("one.jsonl", "s3"),
+    ]
+    .concat();
+    let rig = paged(
+        &format!("opening()\nrequest()\n{hooks}request()\ndone()\nidle()\n"),
+        LifecycleEvent::AfterTool,
+        "page one|page two",
+        1,
+    );
+    rig.turn("first").await;
+    assert_eq!(
+        rig.contexts("PostToolUse"),
+        ["page one", "page one", "page two"]
+    );
+}
+
+#[tokio::test]
+async fn what_waits_for_a_subagent_ends_with_the_turn() {
+    let hook = subagent_hook("one", "s1");
+    let rig = paged(
+        &format!(
+            "opening()\nrequest()\n{hook}request()\ndone()\n\
+             opening()\nrequest()\n{hook}request()\ndone()\nidle()\n"
+        ),
+        LifecycleEvent::AfterTool,
+        "page one|page two",
+        1,
+    );
+    rig.turn("first").await;
+    rig.turn("second").await;
+    assert_eq!(rig.contexts("PostToolUse"), ["page one", "page one"]);
+    assert_eq!(received(&rig, "page two"), 0);
+}
+
+#[tokio::test]
+async fn a_long_automatic_compaction_continues_with_the_main_agent_once() {
+    // The first entry is the compaction's own text.
+    let rig = paged(
+        "opening()\nrequest()\nanswer(hook('PreCompact', trigger='auto'))\n\
+         tool('t1')\nanswer(post_tool('t1'))\nrequest()\ndone()\n\
+         while True:\n    turn()\n",
+        LifecycleEvent::PreCompact,
+        "page one|page two|page three|page four",
+        2,
+    );
+    rig.turn("first").await;
+    let answers = rig.contexts("PreCompact");
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].contains("page one") && !answers[0].contains("page two"));
+    let next = &rig.contexts("PostToolUse")[0];
+    assert!(
+        next.contains("page two") && next.contains("page three"),
+        "{next}"
+    );
+    rig.turn("second").await;
+    rig.turn("third").await;
+    for entry in ["page one", "page two", "page three", "page four"] {
+        assert_eq!(received(&rig, entry), 1, "{entry}");
+    }
+}
+
+#[tokio::test]
+async fn what_waits_after_a_compaction_is_sent_again_until_it_arrived() {
+    let rig = paged(
+        // No request follows the second prompt, so nothing proves that its answer arrived.
+        "opening()\nrequest()\nanswer(hook('PreCompact', trigger='auto'))\nrequest()\ndone()\n\
+         opening()\ndone()\nwhile True:\n    turn()\n",
+        LifecycleEvent::PreCompact,
+        "page one|page two",
+        2,
+    );
+    for request in ["first", "second", "third", "fourth"] {
+        rig.turn(request).await;
+    }
+    let sent: Vec<bool> = rig
+        .contexts("UserPromptSubmit")
+        .iter()
+        .map(|context| context.contains("page two"))
+        .collect();
+    assert_eq!(sent, [false, true, true, false]);
+}
+
+#[tokio::test]
+async fn what_waits_after_a_compaction_never_reaches_a_cleared_chat() {
+    let rig = paged(
+        "if START == 1:\n    opening()\n    request()\n    \
+         answer(hook('PreCompact', trigger='auto'))\n    request()\n    done()\n    idle()\n\
+         while True:\n    turn()\n",
+        LifecycleEvent::PreCompact,
+        "page one|page two",
+        2,
+    );
+    rig.turn("first").await;
+    let answers = rig.contexts("PreCompact");
+    assert_eq!(answers.len(), 1);
+    assert!(!answers[0].contains("page two"), "{answers:?}");
+    rig.send("clear_chat", "clear").await;
+    rig.turn("second").await;
+    assert_eq!(rig.logged("start").len(), 2);
+    assert_eq!(received(&rig, "page two"), 0);
+}
+
+#[tokio::test]
+async fn long_answers_outside_the_main_agent_leave_the_queue_alone() {
+    for (event, hook, name) in [
+        (
+            LifecycleEvent::AfterTool,
+            "post_tool('s1', agent_id='one')",
+            "PostToolUse",
+        ),
+        (
+            LifecycleEvent::PreCompact,
+            "hook('PreCompact', trigger='auto')",
+            "PreCompact",
+        ),
+    ] {
+        let rig = paged(
+            &format!(
+                "opening()\nrequest()\nuntil('settled')\nanswer({hook})\nuntil('go')\n\
+                 request()\ndone()\nidle()\n"
+            ),
+            event,
+            "page one|page two|page three",
+            1,
+        );
+        rig.queue(&["queued one", "queued two", "queued three"]);
+        rig.send("chat_message", "first").await;
+        assert!(eventually(|| rig.fake.state().commits.len() == 1).await);
+        let before = rig.fake.state().queue.clone();
+        rig.touch("settled");
+        assert!(eventually(|| rig.answers(name).len() == 1).await);
+        assert!(!rig.contexts(name)[0].contains("page two"), "{name}");
+        assert!(!rig.contexts(name)[0].contains("queued"), "{name}");
+        assert_eq!(rig.fake.state().queue, before, "{name}");
+        assert_eq!(rig.fake.state().commits.len(), 1, "{name}");
+        rig.touch("go");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_is_complete_and_waits_for_no_page() {
+    let reason = "fixture reason ".repeat(2_000);
+    let rig = Rig::new(
+        "opening()\nrequest()\nanswer(hook('PreToolUse', tool_name='Read', \
+         tool_input={'file_path': 'notes'}, tool_use_id='t1'))\ndone()\nidle()\n",
+    );
+    rig.fake.state().judgement = Some(json!({
+        "decision": "block", "reason": reason, "context": "long context ".repeat(2_000),
+    }));
+    rig.send("chat_message", "first").await;
+    assert!(eventually(|| rig.answers("UserPromptSubmit").len() == 1).await);
+    // A page that is needed now would end the turn.
+    rig.fake.state().page_fails = true;
+    assert!(eventually(|| rig.answers("PreToolUse").len() == 1).await);
+    let answer = &rig.answers("PreToolUse")[0]["hookSpecificOutput"];
+    assert_eq!(answer["permissionDecision"], "deny");
+    let sent = answer["permissionDecisionReason"].as_str().unwrap();
+    assert_eq!(sent.trim_end(), reason.trim_end());
+}
+
 #[tokio::test]
 async fn the_transcript_path_is_reported_once() {
     let rig = Rig::new(TURNS);
@@ -1216,6 +1462,108 @@ fn rendered_settings() -> Value {
     })
 }
 
+/// The lists `rendered_settings` was rendered from.
+fn rendered_lists() -> SandboxLists {
+    SandboxLists {
+        deny_read: vec!["/private".into()],
+        deny_write: vec!["/private".into()],
+        allow_write: vec!["/fixture".into()],
+        allowed_domains: vec!["localhost".into()],
+    }
+}
+
+impl Rig {
+    /// Run one turn with `settings` and say whether a process started.
+    async fn starts_with(&self, settings: &Value) -> bool {
+        let file = self.root.0.join("settings.json");
+        fs::write(&file, settings.to_string()).unwrap();
+        self.fake.state().settings = Some(file);
+        let last = self.turn("first").await;
+        let started = !self.logged("start").is_empty();
+        assert_eq!(last["type"] == "error", !started, "{settings}");
+        started
+    }
+}
+
+#[tokio::test]
+async fn sandbox_settings_must_hold_the_lists_that_gobby_resolved() {
+    for (list, entries) in [
+        ("/sandbox/filesystem/denyRead", json!(["/other"])),
+        ("/sandbox/filesystem/denyRead", json!([])),
+        ("/sandbox/filesystem/denyWrite", json!(["/other"])),
+        ("/sandbox/filesystem/denyWrite", json!([])),
+        (
+            "/sandbox/filesystem/allowWrite",
+            json!(["/fixture", "/other"]),
+        ),
+        ("/sandbox/filesystem/allowWrite", json!(["/"])),
+        (
+            "/sandbox/network/allowedDomains",
+            json!(["localhost", "example.com"]),
+        ),
+        ("/sandbox/network/allowedDomains", json!(["*"])),
+    ] {
+        let rig = Rig::new(TURNS);
+        let mut settings = rendered_settings();
+        *settings.pointer_mut(list).unwrap() = entries;
+        assert!(!rig.starts_with(&settings).await, "{settings}");
+    }
+    for list in ["denyRead", "denyWrite", "allowWrite"] {
+        let rig = Rig::new(TURNS);
+        let mut settings = rendered_settings();
+        let filesystem = settings.pointer_mut("/sandbox/filesystem").unwrap();
+        filesystem.as_object_mut().unwrap().remove(list);
+        assert!(!rig.starts_with(&settings).await, "{settings}");
+    }
+    let rig = Rig::new(TURNS);
+    rig.fake.state().sandbox_lists = None;
+    assert!(!rig.starts_with(&rendered_settings()).await);
+}
+
+#[tokio::test]
+async fn resolved_lists_that_protect_nothing_start_nothing() {
+    let changes: [fn(&mut SandboxLists); 3] = [
+        |lists| lists.deny_read.clear(),
+        |lists| lists.deny_write.clear(),
+        |lists| lists.allowed_domains = vec!["*".into()],
+    ];
+    for change in changes {
+        let rig = Rig::new(TURNS);
+        let mut lists = rendered_lists();
+        change(&mut lists);
+        let mut settings = rendered_settings();
+        settings["sandbox"]["filesystem"]["denyRead"] = json!(lists.deny_read);
+        settings["sandbox"]["filesystem"]["denyWrite"] = json!(lists.deny_write);
+        settings["sandbox"]["network"]["allowedDomains"] = json!(lists.allowed_domains);
+        rig.fake.state().sandbox_lists = Some(lists);
+        assert!(!rig.starts_with(&settings).await, "{settings}");
+    }
+}
+
+#[tokio::test]
+async fn sandbox_settings_that_gobby_renders_start_a_process() {
+    let rig = Rig::new(TURNS);
+    assert!(rig.starts_with(&rendered_settings()).await);
+
+    // A pattern, a path inside a readable root and a path that does not exist.
+    let rig = Rig::new(TURNS);
+    let lists = SandboxLists {
+        deny_read: vec!["/fixture/**/.env".into(), "/fixture/private".into()],
+        deny_write: vec!["/fixture/absent".into()],
+        allow_write: vec!["/fixture".into(), "/fixture/cache".into()],
+        allowed_domains: Vec::new(),
+    };
+    let mut settings = rendered_settings();
+    settings["sandbox"]["filesystem"] = json!({
+        "denyRead": lists.deny_read, "denyWrite": lists.deny_write,
+        "allowWrite": lists.allow_write,
+    });
+    settings["sandbox"]["network"]["allowLocalBinding"] = json!(false);
+    settings["sandbox"]["network"]["allowedDomains"] = json!([]);
+    rig.fake.state().sandbox_lists = Some(lists);
+    assert!(rig.starts_with(&settings).await);
+}
+
 #[tokio::test]
 async fn settings_with_anything_but_the_permitted_keys_start_nothing() {
     let hook = json!([{"hooks": [{"type": "command", "command": "true"}]}]);
@@ -1240,6 +1588,7 @@ async fn settings_with_anything_but_the_permitted_keys_start_nothing() {
         ("/sandbox/network", "allowLocalBinding", json!("true")),
         ("/sandbox/network", "allowedDomains", json!("localhost")),
         ("/sandbox/filesystem", "unknown", json!([])),
+        ("/sandbox/filesystem", "allowRead", json!(["/private"])),
         ("/sandbox/filesystem", "allowWrite", json!([1])),
         // A sandbox that is switched off is never a file's decision.
         ("", "sandbox", json!({"enabled": false})),
