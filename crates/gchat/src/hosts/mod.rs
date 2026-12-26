@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::turn_hooks::TurnPolicy;
 use crate::turn_output::{STREAM_UNAVAILABLE as UNAVAILABLE, TurnStreamError};
+use crate::ws_config::ChatMode;
 use crate::ws_turn::{
     TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
 };
@@ -33,6 +34,17 @@ pub enum StopOutcome {
 }
 
 pub trait ProviderHost: Send + Sync {
+    /// Render mode context while the chat state is locked. Implementations must
+    /// be pure and include supplied feedback whenever they return context.
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        interactions::managed_mode_context(mode, approved, feedback)
+    }
+
     /// A failed start must leave no provider process behind. A cancelled start
     /// may be partial, so the router calls stop on the provider it selected.
     fn start<'a>(

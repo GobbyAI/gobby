@@ -84,6 +84,7 @@ impl WsSender for Output {
 #[derive(Default)]
 struct Fake {
     normal_mode: AtomicBool,
+    provider_mode_context: AtomicBool,
     mode_gate_results: Mutex<Vec<provider_mode::ObservedGate>>,
     provider_mode_ready: Notify,
     resume_mode_probe: Notify,
@@ -279,6 +280,19 @@ impl HostPorts for Fake {
 struct Provider(&'static str, Arc<Fake>);
 
 impl ProviderHost for Provider {
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        if mode == ChatMode::Normal && self.1.provider_mode_context.load(Ordering::SeqCst) {
+            Some("Provider mode instructions".into())
+        } else {
+            super::interactions::managed_mode_context(mode, approved, feedback)
+        }
+    }
+
     fn start<'a>(
         &'a self,
         request: &'a TurnRequest,
@@ -322,8 +336,9 @@ impl ProviderHost for Provider {
         Box::pin(async move {
             self.1.record(&format!("stream {}", request.request_id));
             assert!(callbacks.hooks(&request.request_id).is_ok());
-            let plan_mode = self.1.plan_mode.load(Ordering::SeqCst);
-            if plan_mode {
+            let track_prompt = self.1.plan_mode.load(Ordering::SeqCst)
+                || self.1.provider_mode_context.load(Ordering::SeqCst);
+            if track_prompt {
                 self.1
                     .prompts
                     .lock()
@@ -376,7 +391,7 @@ impl ProviderHost for Provider {
             if self.1.stream_failed.load(Ordering::SeqCst) {
                 return Err(TurnStreamError::Internal);
             }
-            if plan_mode {
+            if track_prompt {
                 callbacks
                     .prompt_delivered(&request.request_id)
                     .await
