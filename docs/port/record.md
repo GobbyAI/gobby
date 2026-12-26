@@ -3720,6 +3720,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:PLANS -->
+- #27392 preserves the compiled expansion validator's legacy coverage of absolute and parent-component paths when the target is present in `affected_files`, including extra such entries alongside a covered relative target. Validation compares metadata and performs no file access or ownership grant. A non-string `affected_files` entry yields a task-scoped validation error in Rust; the Python validator raises while normalizing it.
 <!-- gport:end debt:PLANS -->
 
 ### AI-2: AI 2: embedding switch and the serving lease
