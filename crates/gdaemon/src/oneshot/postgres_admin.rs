@@ -78,7 +78,7 @@ mod tests {
     use std::path::Path;
 
     use gobby_core::postgres::connect_readwrite_without_grant;
-    use gobby_test_support::database::start_run_database;
+    use gobby_test_support::database::start_extension_free_run_database;
     use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
     use super::{AdminConnection, Failure, Operation, Options, dispatch, write_outcome};
@@ -134,7 +134,7 @@ mod tests {
     fn repair_holds_one_lock() -> anyhow::Result<()> {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
-        let database = start_run_database(&guard)?;
+        let database = start_extension_free_run_database(&guard)?;
         let mut connection = connect_readwrite_without_grant(database.url())
             .map_err(|_| io::Error::other("could not connect to the isolated repair fixture"))?;
         connection.batch_execute(
@@ -163,8 +163,15 @@ mod tests {
         )?;
         let home = tempfile::tempdir()?;
         let result = run_as_operator(home.path(), database.url(), Operation::RepairCodeIndex);
-        let report =
-            result.map_err(|_| io::Error::other("repair did not produce a status report"))?;
+        let observed = connection.query_one(
+            "SELECT count(*), count(DISTINCT index_oid), bool_and(owns_lock)
+             FROM repair_observation",
+            &[],
+        );
+        drop(connection);
+        database.teardown()?;
+        let observed = observed?;
+        let report = result.expect("repair must produce a status report");
         assert_eq!(report["healthy"], true);
         let indexes = report["indexes"]
             .as_array()
@@ -175,11 +182,6 @@ mod tests {
             .filter_map(|index| index["name"].as_str())
             .collect();
         assert_eq!(repaired, ["public.code_symbols_search_bm25"]);
-        let observed = connection.query_one(
-            "SELECT count(*), count(DISTINCT index_oid), bool_and(owns_lock)
-             FROM repair_observation",
-            &[],
-        )?;
         assert_eq!(observed.get::<_, i64>(0), 4, "two checks before and after");
         assert_eq!(
             observed.get::<_, i64>(1),
@@ -190,8 +192,6 @@ mod tests {
             observed.get::<_, bool>(2),
             "every check held the repair lock"
         );
-        drop(connection);
-        database.teardown()?;
         Ok(())
     }
 
