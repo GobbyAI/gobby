@@ -82,6 +82,7 @@ struct FakeHost {
     events: Mutex<Vec<Event>>,
     started: Notify,
     ended: Notify,
+    finish: Notify,
     live_model: Option<String>,
 }
 
@@ -142,6 +143,10 @@ impl TurnHost for FakeHost {
                 let _stream = BlockedStream(self, &request.request_id);
                 self.started.notify_one();
                 std::future::pending::<()>().await;
+            }
+            if request.content == "wait-to-finish" {
+                self.started.notify_one();
+                self.finish.notified().await;
             }
             output
                 .chunk(TurnChunk {
@@ -486,7 +491,7 @@ async fn dropping_the_caller_future_stops_its_turn() {
 async fn dropping_a_superseded_caller_future_leaves_its_successor_running() {
     let host = Arc::new(FakeHost::default());
     let runtime = runtime(&host);
-    let (connection, _) = web_connection();
+    let (connection, output) = web_connection();
     let caller = admitted();
     let mut old = Box::pin(runtime.run_caller_turn(
         &caller,
@@ -500,12 +505,15 @@ async fn dropping_a_superseded_caller_future_leaves_its_successor_running() {
     dispatch(
         &runtime,
         &connection,
-        json!({"type":"chat_message", "conversation_id":SHARED, "request_id":"new", "content":"block"}),
+        json!({"type":"chat_message", "conversation_id":SHARED, "request_id":"new", "content":"wait-to-finish"}),
     )
     .await;
     started(&host).await;
-    // The successor starts after the runtime joins the superseded turn.
+    tokio::time::timeout(WAIT, host.ended.notified())
+        .await
+        .expect("superseded caller ended");
     drop(old);
+    tokio::task::yield_now().await;
     assert_eq!(
         host.events(),
         [
@@ -515,19 +523,16 @@ async fn dropping_a_superseded_caller_future_leaves_its_successor_running() {
             Event::Prepared("new".into()),
         ]
     );
-    dispatch(
-        &runtime,
-        &connection,
-        json!({"type":"stop_chat", "conversation_id":SHARED}),
-    )
-    .await;
-    assert_eq!(
-        host.events(),
-        [
-            Event::Dropped("new".into()),
-            Event::Ended(target(SHARED), TurnEnd::Stop),
-        ]
-    );
+    host.finish.notify_one();
+    tokio::select! {
+        biased;
+        () = host.ended.notified() => panic!("successor was stopped: {:?}", host.events()),
+        () = output.wait_for_done() => {}
+    }
+    assert!(output.take().iter().any(|frame| {
+        frame["request_id"] == "new" && frame["done"] == true && frame["interrupted"] != true
+    }));
+    assert!(host.events().is_empty());
 }
 
 #[tokio::test]
