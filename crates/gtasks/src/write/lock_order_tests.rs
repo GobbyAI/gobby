@@ -628,11 +628,13 @@ fn claimed_cascade_and_final_close_use_one_task_row_order() -> Result<()> {
 #[test]
 fn claimed_cascade_catches_a_child_committed_during_row_admission() -> Result<()> {
     with_lock_fixture(async |mut client, pool| {
-        let gate = pending_child(&mut client, LATE_CHILD, 6).await?;
+        let child_ready = Notify::new();
         let (observe, mut retries) = mpsc::channel::<oneshot::Sender<()>>(1);
         let delete = cascade_root_as_holder()?;
         let evaluator = GatedEvaluator::new(0);
         let release = async {
+            let gate = pending_child(&mut client, LATE_CHILD, 6).await?;
+            child_ready.notify_one();
             release_child(gate).await?;
             let resume = retries.recv().await.context("cascade did not retry")?;
             // The first attempt must release every old row before reading the wider set.
@@ -651,7 +653,10 @@ fn claimed_cascade_catches_a_child_committed_during_row_admission() -> Result<()
         };
         let (deleted, released) = tokio::time::timeout(LIMIT, async {
             tokio::join!(
-                GRAPH_RETRY.scope(observe, delete_claimed(&pool, &delete, &evaluator)),
+                GRAPH_RETRY.scope(observe, async {
+                    child_ready.notified().await;
+                    delete_claimed(&pool, &delete, &evaluator).await
+                }),
                 release
             )
         })
@@ -742,11 +747,13 @@ fn reparent_retries_with_the_child_committed_during_row_admission() -> Result<()
 #[test]
 fn cascade_graph_retry_exhaustion_keeps_every_task() -> Result<()> {
     with_lock_fixture(async |mut client, pool| {
-        let first = pending_child(&mut client, LATE_CHILD, 6).await?;
+        let child_ready = Notify::new();
         let (observe, mut retries) = mpsc::channel::<oneshot::Sender<()>>(1);
         let delete = cascade_root_as_holder()?;
         let evaluator = GatedEvaluator::new(0);
         let arrivals = async {
+            let first = pending_child(&mut client, LATE_CHILD, 6).await?;
+            child_ready.notify_one();
             release_child(first).await?;
             for seq in [61, 62] {
                 let resume = retries
@@ -764,7 +771,10 @@ fn cascade_graph_retry_exhaustion_keeps_every_task() -> Result<()> {
         };
         let (deleted, arrivals) = tokio::time::timeout(LIMIT, async {
             tokio::join!(
-                GRAPH_RETRY.scope(observe, delete_claimed(&pool, &delete, &evaluator)),
+                GRAPH_RETRY.scope(observe, async {
+                    child_ready.notified().await;
+                    delete_claimed(&pool, &delete, &evaluator).await
+                }),
                 arrivals
             )
         })
@@ -787,11 +797,13 @@ fn cascade_graph_retry_exhaustion_keeps_every_task() -> Result<()> {
 
 fn cascade_rejects_changed_fence(revoke: bool) -> Result<()> {
     with_lock_fixture(async |mut client, pool| {
-        let gate = pending_child(&mut client, LATE_CHILD, 6).await?;
+        let child_ready = Notify::new();
         let (observe, mut retries) = mpsc::channel::<oneshot::Sender<()>>(1);
         let delete = cascade_root_as_holder()?;
         let evaluator = GatedEvaluator::new(0);
         let change = async {
+            let gate = pending_child(&mut client, LATE_CHILD, 6).await?;
+            child_ready.notify_one();
             release_child(gate).await?;
             let resume = retries.recv().await.context("cascade did not retry")?;
             let expected = if revoke {
@@ -815,7 +827,10 @@ fn cascade_rejects_changed_fence(revoke: bool) -> Result<()> {
         };
         let (deleted, expected) = tokio::time::timeout(LIMIT, async {
             tokio::join!(
-                GRAPH_RETRY.scope(observe, delete_claimed(&pool, &delete, &evaluator)),
+                GRAPH_RETRY.scope(observe, async {
+                    child_ready.notified().await;
+                    delete_claimed(&pool, &delete, &evaluator).await
+                }),
                 change
             )
         })

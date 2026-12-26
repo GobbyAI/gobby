@@ -2,6 +2,7 @@
 //! (src/gobby/storage/tasks/_creation.py:28-67,110-274).
 
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
+use uuid::Uuid;
 
 use super::annotations::set_source_files_in;
 use super::{WriteError, column};
