@@ -3,6 +3,7 @@ use std::time::SystemTime;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::periodic::AttemptContext;
 use gobby_core::recovery_step::{Reached, RecoverySlot};
+use gobby_core::write_fence::WriteFence;
 use tokio::sync::watch;
 use tokio::task::yield_now;
 
@@ -12,6 +13,7 @@ use crate::lifecycle::no_worker::NoWorkerAuthority;
 use crate::periodic::registry::WorkerStep;
 
 struct AuthorityFixture {
+    fence: WriteFence,
     lease: watch::Sender<LeaseState>,
     progress: watch::Sender<Reached>,
     stopping: watch::Sender<bool>,
@@ -20,6 +22,7 @@ struct AuthorityFixture {
 impl AuthorityFixture {
     fn new() -> Self {
         Self {
+            fence: WriteFence::new("periodic-schedule-fixture", 1),
             lease: watch::channel(LeaseState::Active).0,
             progress: watch::channel(Reached {
                 spawn: GENERATION,
@@ -33,10 +36,19 @@ impl AuthorityFixture {
         }
     }
 
+    fn driver(&self, registry: &Arc<Registry>) -> DriverHandle {
+        DriverHandle::spawn_fenced(
+            Arc::clone(registry),
+            AdmissionDeps { hub: true },
+            self.fence.clone(),
+        )
+    }
+
     fn attach(&self, handle: &DriverHandle) -> bool {
         handle.attach_native(
             NoWorkerAuthority::issue_for_periodic_test(
                 GENERATION,
+                self.fence.clone(),
                 self.lease.subscribe(),
                 self.progress.subscribe(),
                 self.stopping.subscribe(),
@@ -73,7 +85,8 @@ async fn a_native_row_runs_on_the_registry_schedule() {
     let registry = Arc::new(Registry::new(vec![row]));
     bind(&registry, &first);
     bind(&registry, &second);
-    let handle = driver(&registry);
+    let authority = AuthorityFixture::new();
+    let handle = authority.driver(&registry);
 
     // A previous worker generation proves requests are observable. Its valid schedule omits
     // the row. Attaching a native generation must not contact that worker again.
@@ -83,7 +96,6 @@ async fn a_native_row_runs_on_the_registry_schedule() {
     assert_eq!(worker.frames().len(), 1);
     assert_eq!(worker.frames()[0].op, "periodic.schedule");
 
-    let authority = AuthorityFixture::new();
     let origin = Instant::now();
     assert!(authority.attach(&handle));
     settle_for(5 * SECOND - MS).await;
@@ -119,8 +131,8 @@ async fn run_error_case(
     for probe in [&failing, &same, &separate] {
         bind(&registry, probe);
     }
-    let handle = driver(&registry);
     let authority = AuthorityFixture::new();
+    let handle = authority.driver(&registry);
     if let Some(worker) = worker {
         attach(&handle, GENERATION, worker);
     } else {
@@ -189,8 +201,8 @@ async fn a_row_with_a_missing_owner_is_withheld_by_name() {
                 .bind_worker_native(missing.step, Arc::new(WorkerOnly(missing.clone())))
                 .expect("bind the worker-only owner");
         }
-        let handle = driver(&registry);
         let authority = AuthorityFixture::new();
+        let handle = authority.driver(&registry);
         assert!(authority.attach(&handle));
         settle_for(SECOND).await;
         assert_eq!(registry.generation(), Some(GENERATION));
@@ -253,8 +265,8 @@ async fn an_atomic_row_is_admitted_whole() {
                 bind(&registry, probe);
             }
         }
-        let handle = driver(&registry);
         let authority = AuthorityFixture::new();
+        let handle = authority.driver(&registry);
         assert!(authority.attach(&handle));
         settle_for(SECOND).await;
         assert_eq!(withheld(&registry, "drain-and-prune").as_deref(), missing);
@@ -275,8 +287,8 @@ async fn a_missing_recovery_slot_withholds_a_bound_row() {
         row.slots = vec![RecoverySlot::HookInboxDrain];
         let registry = Arc::new(Registry::new(vec![row]));
         bind(&registry, &probe);
-        let handle = driver(&registry);
         let authority = AuthorityFixture::new();
+        let handle = authority.driver(&registry);
         if slot_succeeded {
             authority
                 .progress
@@ -322,8 +334,8 @@ async fn an_idle_native_row_waits_for_its_configured_first_run() {
         captured_epoch([("code_index.maintenance_interval_seconds", Value::from(17))]),
     );
     bind(&registry, &probe);
-    let handle = driver(&registry);
     let authority = AuthorityFixture::new();
+    let handle = authority.driver(&registry);
     let origin = Instant::now();
     assert!(authority.attach(&handle));
     settle_for(16 * SECOND).await;
@@ -345,8 +357,8 @@ async fn a_disabled_native_row_reports_not_built() {
             )]),
         );
         bind(&registry, &probe);
-        let handle = driver(&registry);
         let authority = AuthorityFixture::new();
+        let handle = authority.driver(&registry);
         assert!(authority.attach(&handle));
         settle_for(SECOND).await;
         assert_eq!(
@@ -363,6 +375,7 @@ enum AuthorityChange {
     Current,
     Superseded,
     Revoked,
+    Stopped,
 }
 
 #[tokio::test(start_paused = true)]
@@ -370,8 +383,10 @@ async fn a_superseded_or_revoked_authority_starts_no_write() {
     for (change, change_at, expected) in [
         (AuthorityChange::Superseded, SECOND, [0, 0]),
         (AuthorityChange::Revoked, SECOND, [0, 0]),
+        (AuthorityChange::Stopped, SECOND, [0, 0]),
         (AuthorityChange::Superseded, 6 * SECOND, [1, 0]),
         (AuthorityChange::Revoked, 6 * SECOND, [1, 0]),
+        (AuthorityChange::Stopped, 6 * SECOND, [1, 0]),
         (AuthorityChange::Current, 6 * SECOND, [1, 1]),
     ] {
         let first = ProbeNative::new("first-write", 2 * SECOND);
@@ -381,8 +396,8 @@ async fn a_superseded_or_revoked_authority_starts_no_write() {
         let registry = Arc::new(Registry::new(vec![row]));
         bind(&registry, &first);
         bind(&registry, &last);
-        let handle = driver(&registry);
         let authority = AuthorityFixture::new();
+        let handle = authority.driver(&registry);
         assert!(authority.attach(&handle));
         settle_for(change_at).await;
         assert_eq!(registry.generation(), Some(GENERATION));
@@ -393,6 +408,9 @@ async fn a_superseded_or_revoked_authority_starts_no_write() {
             }
             AuthorityChange::Revoked => {
                 authority.lease.send_replace(LeaseState::Lost);
+            }
+            AuthorityChange::Stopped => {
+                authority.stopping.send_replace(true);
             }
         }
         settle_for(5 * SECOND).await;

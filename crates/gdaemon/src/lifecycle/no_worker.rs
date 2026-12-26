@@ -71,18 +71,13 @@ impl NoWorkerAuthority {
     #[cfg(test)]
     pub(crate) fn issue_for_periodic_test(
         generation: u64,
+        fence: WriteFence,
         lease: watch::Receiver<LeaseState>,
         progress: watch::Receiver<Reached>,
         stopping: watch::Receiver<bool>,
     ) -> Self {
-        Self::issue(
-            generation,
-            WriteFence::new("periodic-schedule-fixture", 1),
-            lease,
-            progress,
-            stopping,
-        )
-        .expect("a current periodic test authority")
+        Self::issue(generation, fence, lease, progress, stopping)
+            .expect("a current periodic test authority")
     }
 
     pub(crate) fn generation(&self) -> u64 {
