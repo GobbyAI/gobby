@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use gobby_agents::runs::RunReadError;
 use gobby_core::postgres_pool::TransactionError;
@@ -211,15 +211,41 @@ async fn restart_rechecks_only_captured_runs_and_keeps_uncertain_evidence_fenced
 
 #[tokio::test]
 async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
-    check_parked_run_revocation(false).await
+    let observed = observe_parked_run_revocation(false).await?;
+    assert!(observed.could_login);
+    assert!(
+        !observed.can_login,
+        "the parked run's database role can still log in"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn restart_retries_failed_managed_revocation_for_an_already_parked_run() -> Result<()> {
-    check_parked_run_revocation(true).await
+    let observed = observe_parked_run_revocation(true).await?;
+    let (parked, login_still_live) = observed.failed_attempt.context("missing first pass")?;
+    assert!(observed.could_login);
+    assert_eq!(parked.status, "cancelled");
+    assert_eq!(parked.reason.as_deref(), Some("daemon_stop"));
+    assert!(parked.fenced());
+    assert!(
+        login_still_live,
+        "the fixture must prevent the first revoke"
+    );
+    assert!(
+        !observed.can_login,
+        "the parked run's database role can still log in"
+    );
+    Ok(())
 }
 
-async fn check_parked_run_revocation(fail_first: bool) -> Result<()> {
+struct ParkedRevocation {
+    could_login: bool,
+    can_login: bool,
+    failed_attempt: Option<(RunState, bool)>,
+}
+
+async fn observe_parked_run_revocation(fail_first: bool) -> Result<ParkedRevocation> {
     let rig = fenced_rig().await?;
     let (run, _) = terminal_run(&rig, "exited", false).await?;
     let client = rig.hub.pool.get().await?;
@@ -246,26 +272,29 @@ async fn check_parked_run_revocation(fail_first: bool) -> Result<()> {
         let before = can_login().await?;
         let mut failed_attempt = None;
         if fail_first {
+            let role = gobby_core::postgres_pool::quote_identifier(&role)?;
+            // An extra grant leaves a dependency that makes the issuer's DROP ROLE fail.
             client
-                .batch_execute(
-                    "ALTER TABLE gobby_agent_auth.principal_bindings
-                     ADD CONSTRAINT fixture_block_revoke CHECK (revoked_at IS NULL) NOT VALID",
-                )
+                .batch_execute(&format!(
+                    "CREATE TABLE fixture_revoke_dependency (id integer);
+                     GRANT SELECT ON fixture_revoke_dependency TO {role}"
+                ))
                 .await?;
             let _first_pass = reconcile_runs(&rig, None, &[]).await;
             let while_blocked =
                 async { Ok::<_, anyhow::Error>((run_state(&rig, run).await?, can_login().await?)) }
                     .await;
             client
-                .batch_execute(
-                    "ALTER TABLE gobby_agent_auth.principal_bindings
-                     DROP CONSTRAINT fixture_block_revoke",
-                )
+                .batch_execute("DROP TABLE fixture_revoke_dependency")
                 .await?;
             failed_attempt = Some(while_blocked?);
         }
         reconcile_runs(&rig, None, &[]).await?;
-        Ok::<_, anyhow::Error>((before, failed_attempt, can_login().await?))
+        Ok(ParkedRevocation {
+            could_login: before,
+            can_login: can_login().await?,
+            failed_attempt,
+        })
     }
     .await;
     // The isolated database is dropped by the fixture, but login roles are cluster-wide.
@@ -275,22 +304,7 @@ async fn check_parked_run_revocation(fail_first: bool) -> Result<()> {
             &[&run],
         )
         .await?;
-    let (before, failed_attempt, after) = outcome?;
-    assert!(
-        before,
-        "the fixture database role must start with login access"
-    );
-    if let Some((parked, login_still_live)) = failed_attempt {
-        assert_eq!(parked.status, "cancelled");
-        assert_eq!(parked.reason.as_deref(), Some("daemon_stop"));
-        assert!(parked.fenced());
-        assert!(
-            login_still_live,
-            "the fixture must prevent the first revoke"
-        );
-    }
-    assert!(!after, "the parked run's database role can still log in");
-    Ok(())
+    outcome
 }
 
 #[tokio::test]
