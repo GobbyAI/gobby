@@ -140,6 +140,10 @@ impl Repository {
         self.identity.root_path()
     }
 
+    pub(super) fn owns_repository_of(&self, other: &Self) -> bool {
+        self.identity.owns_common_directory_of(&other.identity)
+    }
+
     pub(super) fn current(&self) -> Result<(), Error> {
         if !self.identity.is_current() {
             return refused();
@@ -620,7 +624,7 @@ impl Repository {
         Ok(records.split_terminator('\0').map(str::to_owned).collect())
     }
 
-    pub(super) async fn idle(&self) -> Result<(), Error> {
+    pub(super) async fn no_operation(&self) -> Result<(), Error> {
         for marker in [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
@@ -634,6 +638,11 @@ impl Repository {
                 return refused();
             }
         }
+        Ok(())
+    }
+
+    pub(super) async fn idle(&self) -> Result<(), Error> {
+        self.no_operation().await?;
         if !self.status().await?.is_empty() {
             return refused();
         }
