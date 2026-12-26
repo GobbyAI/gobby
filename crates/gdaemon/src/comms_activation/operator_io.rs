@@ -14,6 +14,7 @@ use gobby_comms::inbound::{HubInboundSink, OperatorTarget, TranscribeError, Tran
 use gobby_comms::inbound_access::{allowed_senders, evaluate_group_message};
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::polling::{InboundSink, SinkError};
+use gobby_comms::responder::ResponderBackend;
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime};
 use gobby_comms::send::SendError;
 use gobby_comms::store::StoreError;
@@ -60,6 +61,8 @@ pub struct OperatorIoInputs {
     pub stt_engine: Option<Arc<dyn SttEngine>>,
     pub transcript_roots: Vec<PathBuf>,
     pub telegram_adapter: Option<Arc<TelegramAdapterBuilder>>,
+    /// The chat behind comms sessions. Without one, no press answers a decision.
+    pub chat_backend: Option<Arc<dyn ResponderBackend>>,
 }
 
 pub(super) struct NativeOperator {
