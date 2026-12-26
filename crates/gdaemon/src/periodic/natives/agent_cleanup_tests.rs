@@ -340,11 +340,14 @@ async fn agent_cleanup_stopped_prompt_sweep_leaves_stale_file() -> Result<()> {
             epoch: ConfigEpoch::unpublished(),
             utc_anchor: std::time::SystemTime::now() + Duration::from_secs(7200),
         };
+        let sweep = (step.construct)(&context)?;
         let (_stopping, stopped) = watch::channel(true);
-        (step.construct)(&context)?
-            .run_attempt(NativeStop(stopped), Some(&attempt))
-            .await;
+        sweep.run_attempt(NativeStop(stopped), Some(&attempt)).await;
         assert!(prompt.is_file());
+        let (_running, running) = watch::channel(false);
+        let outcome = sweep.run_attempt(NativeStop(running), Some(&attempt)).await;
+        assert!(outcome.ok, "{:?}", outcome.error);
+        assert!(!prompt.exists());
     } else {
         // Isolate the step's real temp-directory lookup in a child process.
         let root = tempfile::tempdir()?;
@@ -356,7 +359,8 @@ async fn agent_cleanup_stopped_prompt_sweep_leaves_stale_file() -> Result<()> {
             .env(CHILD, root.path())
             .status()?;
         assert!(status.success());
-        assert!(root.path().join("gobby-prompts/stale.txt").is_file());
+        assert!(root.path().join("gobby-prompts").is_dir());
+        assert!(!root.path().join("gobby-prompts/stale.txt").exists());
     }
     Ok(())
 }
