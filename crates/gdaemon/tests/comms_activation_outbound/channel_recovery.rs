@@ -87,6 +87,36 @@ async fn a_daemon_without_its_lease_connects_nothing_when_the_store_is_back() ->
     Ok(())
 }
 
+/// The next lease connects from the stored rows itself, so nothing of the last one may follow.
+#[tokio::test]
+async fn a_recovery_never_runs_under_a_later_lease() -> Result<()> {
+    let (rig, _) = disconnected("recovery-released", RETRY).await?;
+    take_lease(&rig.pool, 2).await?;
+    rig.platform.drain();
+    store_returns(&rig).await?;
+    tokio::time::sleep(5 * RETRY).await;
+    assert_eq!(rig.platform.drain(), []);
+    assert_eq!(rig.adapters(), []);
+    Ok(())
+}
+
+/// The restart shows a recovery that outlived the stop: it would connect the channel again.
+#[tokio::test]
+async fn a_runtime_that_stops_ends_a_waiting_recovery() -> Result<()> {
+    let retry = Duration::from_secs(1);
+    let (rig, channel) = disconnected("recovery-stopped", retry).await?;
+    rig.runtime.stop().await;
+    store_returns(&rig).await?;
+    rig.runtime.start().await?;
+    let expected = [(channel.name.clone(), channel.id)];
+    assert_eq!(rig.adapters(), expected);
+    rig.platform.drain();
+    tokio::time::sleep(retry * 2).await;
+    assert_eq!(rig.platform.drain(), []);
+    assert_eq!(rig.adapters(), expected);
+    Ok(())
+}
+
 /// A newer change that was applied leaves the older one's retry nothing to do.
 #[tokio::test]
 async fn a_newer_applied_change_ends_the_recovery_of_an_older_one() -> Result<()> {
@@ -109,6 +139,7 @@ async fn a_newer_applied_change_ends_the_recovery_of_an_older_one() -> Result<()
 #[tokio::test]
 async fn a_deleted_channel_disconnects_when_the_store_is_back() -> Result<()> {
     let rig = ChannelRig::retrying(RETRY).await?;
+    take_lease(&rig.pool, 1).await?;
     let channel = rig.active("recovery-deleted", "slack", json!({})).await?;
     let (entered, resume) = rig.platform.hold(&channel.name);
     let update = rig.put(&channel, json!({"config": {"note": "first"}}));

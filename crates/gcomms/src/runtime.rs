@@ -208,6 +208,8 @@ struct Inner {
     /// Serialize publication and retirement; connecting adapters do not hold this lock.
     transition: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    /// Counts the stops.
+    stops: watch::Sender<u64>,
 }
 
 /// A connected channel: its configuration at activation and its adapter.
@@ -354,6 +356,7 @@ impl ChannelRuntime {
                 polling,
                 transition: tokio::sync::Mutex::new(()),
                 state: Mutex::new(State::default()),
+                stops: watch::Sender::default(),
             }),
         }
     }
@@ -423,6 +426,11 @@ impl ChannelRuntime {
     /// The backoff of a failed activation, for its owner's own retries. None once stopped.
     pub fn retry_policy(&self) -> Option<RetryPolicy> {
         (!self.state().stopping).then_some(self.inner.policy)
+    }
+
+    /// Changes with every later stop, also when a start follows it at once.
+    pub fn stops(&self) -> watch::Receiver<u64> {
+        self.inner.stops.subscribe()
     }
 
     /// Connect the channel's adapter and publish it (Python's `activate_channel`). A failed
@@ -807,6 +815,7 @@ impl ChannelRuntime {
         let (retries, outcomes) = {
             let mut state = self.state();
             state.stopping = true;
+            self.inner.stops.send_modify(|stops| *stops += 1);
             state.selected.clear();
             state.connecting.clear();
             state.init_errors.clear();

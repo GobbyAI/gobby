@@ -13,18 +13,20 @@ use gobby_comms::channels::{
     AddedBy, ChannelCall, ChannelError, ChannelRef, ChannelUpdate, CommsChannels, NewChannel,
 };
 use gobby_comms::model::{ChannelConfig, python_isoformat};
-use gobby_comms::runtime::{ActiveChannels, ChannelRuntime};
+use gobby_comms::runtime::{ActiveChannels, ChannelRuntime, RetryPolicy};
 use gobby_comms::store::{CHANNEL_COLUMNS, StoreError, channel};
 use gobby_core::postgres_pool::{FenceCapture, LockTarget, Pool, Transaction, TransactionError};
+use gobby_core::write_fence::StaleAuthority;
 use gobby_runtime::secret_write::{self, SecretWriteError, normalize_secret_name};
 use gobby_runtime::secrets::SecretStore;
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::{oneshot, watch};
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::channel_credentials::{self as credentials, GivenSecret};
-use super::outbound::still_leased;
 use super::providers::{EMPTY, UNRESOLVED, credential_keys};
 
 /// The transaction lock key that every channel add and every channel update takes first.
@@ -65,8 +67,8 @@ struct Owner {
     /// The locks of the adapter changes that are under way.
     turns: Mutex<HashMap<Turn, Weak<tokio::sync::Mutex<()>>>>,
     /// The channels whose adapter does not follow the stored row yet, each with the one
-    /// recovery that may still apply it.
-    behind: Mutex<HashMap<Uuid, Uuid>>,
+    /// recovery that may still apply it. Dropping the sender ends that recovery.
+    behind: Mutex<HashMap<Uuid, oneshot::Sender<()>>>,
 }
 
 /// What an adapter change locks: its channel first, then one name at a time. Nothing that holds
@@ -509,60 +511,83 @@ impl Owner {
     }
 
     /// Applies the stored row of the channel. When the store fails, a recovery applies it later,
-    /// under the same lease.
+    /// under the lease that the change began with.
     async fn apply_stored(self: &Arc<Self>, channel: &ChannelConfig) -> Result<(), Change> {
+        let stops = self.parts.runtime.stops();
         let turn = self.turn(Turn::Channel(channel.id));
         let _held = turn.lock().await;
-        let applied = self.connect_stored(channel).await;
+        let applied = self.connect_stored(channel, &stops).await;
         self.behind().remove(&channel.id);
-        let pool = &self.parts.pool;
-        if applied.is_err() && still_leased(pool).is_ok() {
-            let recovery = Uuid::new_v4();
+        if applied.is_err()
+            && self.same_lease().is_ok()
+            && let Some(lease) = FenceCapture::current_for(&self.parts.pool)
+            && let Some(policy) = self.parts.runtime.retry_policy()
+        {
+            let (recovery, superseded) = oneshot::channel();
             self.behind().insert(channel.id, recovery);
-            let lease = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
-            let work = Arc::clone(self).recover(channel.clone(), recovery);
+            let work = Arc::clone(self).recover(channel.clone(), policy, stops, superseded);
             tokio::spawn(lease.scope(work));
         }
         applied
     }
 
     /// Applies the stored row with the runtime's backoff until that works, a newer change took
-    /// over, the lease is lost or the runtime stopped.
-    async fn recover(self: Arc<Self>, channel: ChannelConfig, recovery: Uuid) {
-        let mut delay = None;
-        while let Some(policy) = self.parts.runtime.retry_policy() {
-            let wait = delay.map_or(policy.base, |delay| policy.next_delay(delay));
-            delay = Some(wait);
-            tokio::time::sleep(wait).await;
+    /// over, the lease of the change ended or the runtime stopped.
+    async fn recover(
+        self: Arc<Self>,
+        channel: ChannelConfig,
+        policy: RetryPolicy,
+        mut stops: watch::Receiver<u64>,
+        mut superseded: oneshot::Receiver<()>,
+    ) {
+        let mut delay = policy.base;
+        loop {
             let turn = self.turn(Turn::Channel(channel.id));
-            let _held = turn.lock().await;
-            if self.behind().get(&channel.id) != Some(&recovery) {
-                return;
-            }
-            if still_leased(&self.parts.pool).is_err() {
+            let next = async {
+                tokio::time::sleep(delay).await;
+                turn.lock_owned().await
+            };
+            let _held = tokio::select! {
+                biased;
+                _ = stops.changed() => break,
+                _ = &mut superseded => return,
+                held = next => held,
+            };
+            if self.same_lease().is_err() {
                 break;
             }
-            match self.connect_stored(&channel).await {
+            match self.connect_stored(&channel, &stops).await {
                 Ok(()) => break,
                 Err(error) => {
                     tracing::warn!(%error, "a channel still cannot follow its stored row");
                 }
             }
+            delay = policy.next_delay(delay);
         }
         let mut behind = self.behind();
-        if behind.get(&channel.id) == Some(&recovery) {
+        // Closed means that a newer change took this entry away and may have put its own there.
+        if superseded.try_recv() == Err(TryRecvError::Empty) {
             behind.remove(&channel.id);
         }
     }
 
-    fn behind(&self) -> MutexGuard<'_, HashMap<Uuid, Uuid>> {
+    fn behind(&self) -> MutexGuard<'_, HashMap<Uuid, oneshot::Sender<()>>> {
         self.behind.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ends every adapter of the channel and connects the one its stored row now asks for. The
-    /// caller holds the channel's turn.
-    async fn connect_stored(&self, channel: &ChannelConfig) -> Result<(), Change> {
+    /// caller holds the channel's turn. A stop since `stops` was taken ended them all, and the
+    /// next start reads the rows itself, so nothing is left to do then.
+    async fn connect_stored(
+        &self,
+        channel: &ChannelConfig,
+        stops: &watch::Receiver<u64>,
+    ) -> Result<(), Change> {
+        let stopped = || stops.has_changed().unwrap_or(true);
         let mut wanted = self.wanted(channel.id).await?;
+        if stopped() {
+            return Ok(());
+        }
         let runtime = &self.parts.runtime;
         runtime.deactivate(&channel.name, Some(channel)).await;
         // The channel may have lost its name to another one by now. Whoever takes the name after
@@ -571,6 +596,9 @@ impl Owner {
             let named = self.turn(Turn::Name(before.name.clone()));
             let _named = named.lock().await;
             wanted = self.wanted(channel.id).await?;
+            if stopped() {
+                break;
+            }
             if let Some(current) = wanted.as_ref().filter(|now| now.name == before.name) {
                 runtime.activate_or_retry(current).await;
                 break;
@@ -580,13 +608,24 @@ impl Owner {
     }
 
     /// The stored channel when it is to have an adapter. The dropped chat type has no
-    /// credentials and stays inert.
+    /// credentials and stays inert. Fails when the lease ended before the row was read.
     async fn wanted(&self, id: Uuid) -> Result<Option<ChannelConfig>, Change> {
-        still_leased(&self.parts.pool)?;
         let stored = self.stored(Some(id)).await?.pop();
+        self.same_lease()?;
         let stored = stored.map(|stored| stored.channel);
         Ok(stored
             .filter(|stored| stored.enabled && !credential_keys(&stored.channel_type).is_empty()))
+    }
+
+    /// Whether the daemon still holds the very lease that this change began with, if it had one.
+    fn same_lease(&self) -> Result<(), StoreError> {
+        let pool = &self.parts.pool;
+        match FenceCapture::current_for(pool).filter(|lease| lease.is_armed_for(pool)) {
+            Some(lease) if !lease.same_authority(&pool.capture_fence()) => {
+                Err(TransactionError::Stale(StaleAuthority::revoked()).into())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn turn(&self, of: Turn) -> Arc<tokio::sync::Mutex<()>> {

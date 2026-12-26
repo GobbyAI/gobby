@@ -451,7 +451,7 @@ impl NativeSendParts {
 
 /// Refuses once the pool gave up the lease this task started under. The task's own capture
 /// outlives a revoke, and its transactions pass until the hub's epoch rises.
-pub(super) fn still_leased(pool: &Pool) -> Result<(), StoreError> {
+fn still_leased(pool: &Pool) -> Result<(), StoreError> {
     let started_leased =
         FenceCapture::current_for(pool).is_some_and(|lease| lease.is_armed_for(pool));
     if started_leased && !pool.capture_fence().is_armed_for(pool) {
