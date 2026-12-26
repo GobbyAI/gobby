@@ -179,7 +179,11 @@ impl Drop for Registration<'_> {
             .get(self.id)
             .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token))
         {
-            state.pending.remove(self.id);
+            if let Some(entry) = state.pending.remove(self.id)
+                && let Some(hooks) = state.current_hooks(&entry.turn)
+            {
+                hooks.notifications().remove_approval(&self.token);
+            }
         }
     }
 }
@@ -210,6 +214,14 @@ impl Session {
             {
                 return Err(ToolRefusal::Stopped);
             }
+            if let Some(hooks) = state.current_hooks(turn) {
+                let mut notifications = hooks.notifications();
+                match &kind {
+                    Kind::Tool(key) => notifications.pending_approval(id, key, Arc::clone(&token)),
+                    Kind::Plan(plan) => notifications.pending_plan(plan),
+                    Kind::Question(_) => {}
+                }
+            }
             state.pending.insert(
                 id.into(),
                 Pending {
@@ -236,6 +248,9 @@ impl Session {
                         return Err(ToolRefusal::Stopped);
                     }
                     if state.pending.get(id).is_some_and(|entry| Arc::ptr_eq(&entry.token, &registration.token)) {
+                        if let Some(hooks) = state.current_hooks(turn) {
+                            hooks.notifications().remove_approval(&registration.token);
+                        }
                         state.pending.remove(id);
                         return Ok(None);
                     }
@@ -263,6 +278,17 @@ impl Callbacks {
             Some(Reply::ApprovalUnconfirmed) => Err(ToolRefusal::ApprovalUnconfirmed),
             _ => Err(ToolRefusal::Stopped),
         }
+    }
+
+    /// Requests approval for a tool whose call event will be omitted by the host.
+    pub async fn approval_without_call(
+        &self,
+        turn: &str,
+        id: &str,
+        key: &str,
+        _arguments: serde_json::Map<String, Value>,
+    ) -> Result<(), ToolRefusal> {
+        self.approval(turn, id, key).await
     }
 
     pub async fn plan(
@@ -359,7 +385,10 @@ impl DecisionHost for ChatHosts {
                     return Ok(DecisionOutcome::NotPending);
                 }
                 let Some(Pending {
-                    kind, turn, reply, ..
+                    kind,
+                    turn,
+                    reply,
+                    token,
                 }) = state.pending.remove(id)
                 else {
                     return Ok(DecisionOutcome::NotPending);
@@ -390,7 +419,7 @@ impl DecisionHost for ChatHosts {
                             };
                             match result {
                                 Some(Ok(())) => {
-                                    if write.0.record_approval(&turn, &key) {
+                                    if write.0.record_approval(&turn, &token, &key) {
                                         let _ = reply.send(Reply::Allowed);
                                     }
                                 }
@@ -408,7 +437,12 @@ impl DecisionHost for ChatHosts {
                     }
                     ChatDecision::Tool { decision, .. } => {
                         if decision == ToolDecision::Approve {
+                            if let Some(hooks) = state.current_hooks(&turn) {
+                                hooks.notifications().allow(&token);
+                            }
                             let _ = reply.send(Reply::Allowed);
+                        } else if let Some(hooks) = state.current_hooks(&turn) {
+                            hooks.notifications().remove_approval(&token);
                         }
                         None
                     }
@@ -428,6 +462,9 @@ impl DecisionHost for ChatHosts {
                             }
                             PlanDecision::Approve { .. } | PlanDecision::SelectOption { .. } => {
                                 state.plan.approve(mode);
+                                if let Some(hooks) = state.current_hooks(&turn) {
+                                    hooks.plan_approved();
+                                }
                                 PlanOutcome::Approved
                             }
                         };

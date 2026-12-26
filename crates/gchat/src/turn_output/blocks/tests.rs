@@ -97,6 +97,15 @@ fn merges_only_adjacent_text_and_thinking_and_ignores_invalid_blocks() {
 }
 
 #[test]
+fn provider_call_status_cannot_create_an_approval_block() {
+    let mut blocks = AssistantBlocks::default();
+    let mut call = tool_call("id", "Read");
+    call.status = Some("pending_approval".into());
+    blocks.append_tool_call(&call);
+    assert_eq!(blocks.blocks()[0]["tool_calls"][0]["status"], "calling");
+}
+
+#[test]
 fn updates_one_tool_in_place_and_preserves_arguments_and_falsy_output() {
     let mut blocks = AssistantBlocks::default();
     let mut call = tool_call("id", "Read");

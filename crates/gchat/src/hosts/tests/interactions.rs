@@ -248,8 +248,253 @@ async fn live_bound_approval_reports_pending_id_before_decision() {
 
 pub(super) const APPROVAL_ORDER: &str = "approval-order";
 pub(super) const UNDECIDED_APPROVAL: &str = "undecided-approval";
+pub(super) const FLAGGED_APPROVAL: &str = "flagged-approval";
 
-async fn emit_tool_call(output: &mut TurnOutput<'_>, id: &str) -> Result<(), TurnStreamError> {
+pub(super) async fn drive_flagged_approval(
+    output: &mut TurnOutput<'_>,
+    callbacks: &Callbacks,
+) -> Result<(), TurnStreamError> {
+    use crate::turn_output::{ToolCallEvent, TurnEvent};
+
+    let arguments = serde_json::Map::from_iter([("file".into(), json!("fixture.txt"))]);
+    if callbacks
+        .approval_without_call(FLAGGED_APPROVAL, "subagent-call", "Write", arguments)
+        .await
+        .is_ok()
+    {
+        output
+            .event(TurnEvent::ToolCall(ToolCallEvent {
+                tool_call_id: "unrelated-call".into(),
+                tool_name: "Read".into(),
+                server_name: String::new(),
+                arguments: serde_json::Map::from_iter([("path".into(), json!("other.txt"))]),
+                status: None,
+                tool_kind: None,
+                locations: None,
+                content_blocks: None,
+                raw_output: None,
+            }))
+            .await
+            .map_err(|_| TurnStreamError::OutputClosed)?;
+    }
+    Ok(())
+}
+
+async fn start_flagged_approval(rig: &Rig) -> Vec<Value> {
+    rig.send("chat_message", FLAGGED_APPROVAL).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["status"] == "pending_approval")
+        .await
+        .expect("flagged approval is pending");
+    frames
+}
+
+#[tokio::test]
+async fn approval_without_call_replays_arguments_and_leaves_the_next_call_independent() {
+    let rig = Rig::new();
+    let mut frames = start_flagged_approval(&rig).await;
+    let live = frames
+        .iter()
+        .find(|frame| frame["status"] == "pending_approval")
+        .unwrap()
+        .clone();
+    let replay = Arc::new(Output::default());
+    let connection = WsConnection {
+        id: WsConnectionId::new(2),
+        caller: Caller::BreakGlass,
+        sender: replay.clone(),
+    };
+    rig.runtime.rebroadcast_pending(&connection).await.unwrap();
+    let reconnect = replay.0.lock().unwrap().clone();
+    assert_eq!(
+        rig.decide(&target(), tool("subagent-call", ToolDecision::Approve))
+            .await,
+        DecisionOutcome::Quiet
+    );
+    replay.0.lock().unwrap().clear();
+    rig.runtime.rebroadcast_pending(&connection).await.unwrap();
+    assert!(replay.0.lock().unwrap().is_empty());
+    let callbacks = rig.hosts.callbacks(&target()).unwrap();
+    let ordinary = callbacks.approval(FLAGGED_APPROVAL, "later-approval", "Read");
+    let refuse_stale = async {
+        rig.receive_frames(&mut frames, |frame| {
+            frame["tool_call_id"] == "later-approval"
+        })
+        .await
+        .expect("the later approval is pending");
+        let normal = frames
+            .iter()
+            .find(|frame| frame["tool_call_id"] == "later-approval")
+            .unwrap();
+        assert_eq!(normal["arguments"], json!({}));
+        let approved_before = rig.hosts.tool_policy(&target()).approved_tools;
+        rig.runtime
+            .handle(
+                &connection,
+                "tool_approval_response",
+                json!({"conversation_id": ID, "tool_call_id": "subagent-call", "decision": "approve_always"}),
+            )
+            .await
+            .unwrap();
+        assert!(replay.0.lock().unwrap().is_empty());
+        assert_eq!(
+            rig.hosts.tool_policy(&target()).approved_tools,
+            approved_before
+        );
+        assert!(
+            rig.fake
+                .calls()
+                .iter()
+                .all(|call| !call.starts_with("persist "))
+        );
+        let pending = rig.pending().await.unwrap();
+        assert_eq!(pending.interactions.len(), 1);
+        assert_eq!(pending.interactions[0]["interaction_id"], "later-approval");
+        assert_eq!(
+            rig.decide(&target(), tool("later-approval", ToolDecision::Reject))
+                .await,
+            DecisionOutcome::Quiet
+        );
+    };
+    let (answer, ()) = tokio::join!(ordinary, refuse_stale);
+    assert_eq!(answer, Err(ToolRefusal::Stopped));
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("approved turn finishes");
+    let closed: Vec<_> = frames
+        .iter()
+        .filter(|frame| {
+            frame["tool_call_id"] == "subagent-call" && frame["status"] != "pending_approval"
+        })
+        .collect();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["status"], "completed");
+    assert_eq!(closed[0]["tool_name"], "Write");
+    assert_eq!(live["request_id"], FLAGGED_APPROVAL);
+    assert_eq!(live["arguments"], json!({"file": "fixture.txt"}));
+    assert_eq!(reconnect.len(), 1);
+    assert_eq!(reconnect[0]["tool_call_id"], live["tool_call_id"]);
+    assert_eq!(reconnect[0]["arguments"], live["arguments"]);
+    let unrelated = frames
+        .iter()
+        .find(|frame| frame["tool_call_id"] == "unrelated-call")
+        .expect("next call keeps its id");
+    assert_eq!(unrelated["tool_name"], "Read");
+    assert_eq!(unrelated["arguments"], json!({"path": "other.txt"}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn approval_without_call_closes_once_when_refused_or_stopped() {
+    let mut closed = Vec::new();
+    for outcome in ["deny", "timeout", "stop", "persist-failed"] {
+        let rig = Rig::new();
+        let mut frames = start_flagged_approval(&rig).await;
+        match outcome {
+            "deny" => {
+                assert_eq!(
+                    rig.decide(&target(), tool("subagent-call", ToolDecision::Reject))
+                        .await,
+                    DecisionOutcome::Quiet
+                );
+            }
+            "timeout" => tokio::time::advance(APPROVAL_LIMIT).await,
+            "stop" => rig.send("stop_chat", FLAGGED_APPROVAL).await,
+            "persist-failed" => {
+                rig.fake.persist_failed.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    rig.decide(
+                        &target(),
+                        tool("subagent-call", ToolDecision::ApproveAlways)
+                    )
+                    .await,
+                    DecisionOutcome::Quiet
+                );
+            }
+            _ => unreachable!(),
+        }
+        if outcome != "stop" {
+            rig.fake.finish.notify_one();
+            rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+                .await
+                .expect("refused approval releases the waiter");
+        }
+        frames.extend(rig.frames());
+        let errors: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["tool_call_id"] == "subagent-call" && frame["status"] == "error")
+            .map(|frame| frame["tool_name"].clone())
+            .collect();
+        closed.push((outcome, errors));
+        assert!(rig.pending().await.is_none());
+    }
+    assert_eq!(
+        closed,
+        [
+            ("deny", vec![json!("Write")]),
+            ("timeout", vec![json!("Write")]),
+            ("stop", vec![json!("Write")]),
+            ("persist-failed", vec![json!("Write")]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn approval_without_call_closes_on_waiter_cancellation() {
+    let rig = Rig::new();
+    let callbacks = rig.start().await;
+    let mut frames = Vec::new();
+    {
+        let approval =
+            callbacks.approval_without_call(TURN, "cancelled", "Write", Default::default());
+        tokio::pin!(approval);
+        tokio::select! {
+            biased;
+            answer = &mut approval => panic!("approval returned before cancellation: {answer:?}"),
+            result = rig.receive_frames(&mut frames, |frame| frame["status"] == "pending_approval") => {
+                result.expect("the approval is registered");
+            }
+        }
+    }
+    assert!(rig.pending().await.is_none());
+    let closed = rig.frames();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["tool_call_id"], "cancelled");
+    assert_eq!(closed[0]["status"], "error");
+}
+
+#[tokio::test]
+async fn approval_without_call_closes_when_the_turn_ends() {
+    let rig = Rig::new();
+    let callbacks = rig.start().await;
+    let approval = callbacks.approval_without_call(TURN, "ended", "Write", Default::default());
+    let mut frames = Vec::new();
+    let finish = async {
+        rig.receive_frames(&mut frames, |frame| frame["status"] == "pending_approval")
+            .await
+            .expect("the approval is registered");
+        rig.fake.finish.notify_one();
+        rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+            .await
+            .expect("turn finishes while the detached approval waits");
+    };
+    let (answer, ()) = tokio::join!(approval, finish);
+    assert_eq!(answer, Err(ToolRefusal::Stopped));
+    assert!(rig.pending().await.is_none());
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["tool_call_id"] == "ended" && frame["status"] == "error")
+            .count(),
+        1
+    );
+}
+
+async fn emit_tool_call(
+    output: &mut TurnOutput<'_>,
+    id: &str,
+    status: Option<&str>,
+) -> Result<(), TurnStreamError> {
     use crate::turn_output::{ToolCallEvent, TurnEvent};
 
     output
@@ -258,7 +503,7 @@ async fn emit_tool_call(output: &mut TurnOutput<'_>, id: &str) -> Result<(), Tur
             tool_name: "Read".into(),
             server_name: String::new(),
             arguments: Default::default(),
-            status: None,
+            status: status.map(str::to_owned),
             tool_kind: None,
             locations: None,
             content_blocks: None,
@@ -279,7 +524,7 @@ pub(super) async fn drive_approval_order(
     first.map_err(|_| TurnStreamError::Internal)?;
     second.map_err(|_| TurnStreamError::Internal)?;
     for id in ["matching", "different-provider-id"] {
-        emit_tool_call(output, id).await?;
+        emit_tool_call(output, id, None).await?;
     }
     Ok(())
 }
@@ -290,7 +535,7 @@ pub(super) async fn drive_undecided_approval(
 ) -> Result<(), TurnStreamError> {
     let approval = callbacks.approval(UNDECIDED_APPROVAL, "still-pending", "Read");
     let foreign_call = async {
-        emit_tool_call(output, "foreign-provider-id").await?;
+        emit_tool_call(output, "foreign-provider-id", Some("pending_approval")).await?;
         output
             .chunk(TurnChunk {
                 content: "foreign call emitted".into(),
@@ -327,11 +572,23 @@ async fn foreign_provider_id_cannot_consume_an_undecided_approval() {
     rig.receive_frames(&mut frames, |frame| frame["done"] == true)
         .await
         .expect("the real approval decision released the waiter");
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["status"] == "calling" && frame["tool_call_id"] == "foreign-provider-id"
+            })
+            .count(),
+        1
+    );
     assert!(
         frames.iter().all(|frame| {
             frame["status"] != "calling" || frame["tool_call_id"] != "still-pending"
         })
     );
+    assert!(frames.iter().all(|frame| {
+        frame["status"] != "pending_approval" || frame["tool_call_id"] == "still-pending"
+    }));
 }
 
 #[tokio::test]

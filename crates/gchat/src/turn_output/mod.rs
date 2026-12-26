@@ -1,10 +1,13 @@
 //! Events sent by a provider within its active chat turn.
 
-#[cfg(test)]
-pub(crate) mod blocks;
+mod blocks;
 mod errors;
 mod events;
+mod notifications;
+mod output;
 
 pub(crate) use errors::STREAM_UNAVAILABLE;
 pub use errors::TurnStreamError;
 pub use events::{AvailableCommand, SessionUsage, ToolCallEvent, ToolResultEvent, TurnEvent};
+pub(crate) use notifications::TurnNotifications;
+pub use output::TurnOutput;
