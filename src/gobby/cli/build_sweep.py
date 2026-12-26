@@ -39,7 +39,11 @@ _ENDED = TERMINAL_SESSION_STATUSES | {"completed", "cancelled", "closed"}
 @click.option("--json", "as_json", is_flag=True, help="Emit findings as JSON.")
 @click.pass_context
 def build_sweep(ctx: click.Context, apply: bool, as_json: bool) -> None:
-    """Sweep orphaned cache trees and idle Cargo output in the current project's workspaces."""
+    """Sweep orphaned cache trees and idle Cargo output in this project's workspaces.
+
+    Workspace cleanup covers numbered session directories, including history.
+    The rotating current/ directory of a persistent agent is excluded.
+    """
     runtime = get_cli_runtime(ctx)
     try:
         root = configure_build_root(

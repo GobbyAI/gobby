@@ -509,6 +509,7 @@ def _workspace_inventory(fd: int) -> _WorkspaceInventory:
             return inventory
     except FileNotFoundError:
         inventory.problem = "missing Cargo cache tag"
+    counted_links: set[tuple[int, int]] = set()
 
     def scan(parent: int, prefix: tuple[str, ...]) -> None:
         names = set(os.listdir(parent))
@@ -532,7 +533,11 @@ def _workspace_inventory(fd: int) -> _WorkspaceInventory:
                 finally:
                     os.close(child)
             else:
-                inventory.size += info.st_size
+                inode = (info.st_dev, info.st_ino)
+                if inode not in counted_links:
+                    inventory.size += info.st_size
+                if info.st_nlink > 1:
+                    counted_links.add(inode)
                 if valid and name in _PROFILE_LOCKS:
                     inventory.locks.append(path)
 
@@ -595,35 +600,59 @@ def _remove_workspace_build(
     folder: Path, inventory: _WorkspaceInventory, confirm: Callable[[], None]
 ) -> None:
     """Unlink only inventoried entries, through pinned directory descriptors."""
-    parent = _open_dir_nofollow(Path(folder.anchor), folder.parent)
+    confirm()
+    anchor = Path(folder.anchor)
+    parent = _open_dir_nofollow(anchor, folder.parent)
     try:
         fd = os.open(folder.name, _DIR_FLAGS, dir_fd=parent)
         try:
             if _workspace_inventory(fd).entries != inventory.entries:
                 raise ValueError("Cargo output changed after the process check")
-            confirm()
+            unlinked: set[tuple[int, int]] = set()
 
-            def remove(directory: int, prefix: tuple[str, ...]) -> None:
+            def verify_root() -> None:
+                current_parent = _open_dir_nofollow(anchor, folder.parent)
+                try:
+                    if not os.path.samestat(os.fstat(parent), os.fstat(current_parent)):
+                        raise ValueError("Cargo output parent directory was replaced")
+                    _verify_workspace_directory(current_parent, folder.name, fd)
+                finally:
+                    os.close(current_parent)
+
+            def remove(owner: int, name: str, directory: int, prefix: tuple[str, ...]) -> None:
+                verify_root()
+                _verify_workspace_directory(owner, name, directory)
                 # Keep held locks and the identifying cache tag until their payload is gone.
                 markers = _PROFILE_LOCKS | {_CACHE_TAG}
                 for name in sorted(os.listdir(directory), key=markers.__contains__):
                     path = (*prefix, name)
                     info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                    if _entry_identity(info) != inventory.entries.get(path):
+                    expected = inventory.entries.get(path)
+                    actual = _entry_identity(info)
+                    inode = (info.st_dev, info.st_ino)
+                    # An earlier unlink of another name for this inode changed only its ctime.
+                    if (
+                        expected is None
+                        or actual[:-1] != expected[:-1]
+                        or (actual[-1] != expected[-1] and inode not in unlinked)
+                    ):
                         raise ValueError("Cargo output changed during removal")
                     if stat.S_ISDIR(info.st_mode):
                         child = os.open(name, _DIR_FLAGS, dir_fd=directory)
                         try:
                             if _entry_identity(os.fstat(child)) != _entry_identity(info):
                                 raise ValueError("Cargo output directory changed during removal")
-                            remove(child, path)
+                            remove(directory, name, child, path)
                             _remove_workspace_directory(directory, name, child)
                         finally:
                             os.close(child)
                     else:
                         os.unlink(name, dir_fd=directory)
+                        if info.st_nlink > 1:
+                            unlinked.add(inode)
 
-            remove(fd, ())
+            remove(parent, folder.name, fd, ())
+            verify_root()
             _remove_workspace_directory(parent, folder.name, fd)
         finally:
             os.close(fd)
@@ -631,11 +660,14 @@ def _remove_workspace_build(
         os.close(parent)
 
 
-def _remove_workspace_directory(parent: int, name: str, fd: int) -> None:
+def _verify_workspace_directory(parent: int, name: str, fd: int) -> None:
     info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    opened = os.fstat(fd)
-    if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+    if not os.path.samestat(info, os.fstat(fd)):
         raise ValueError("Cargo output directory was replaced")
+
+
+def _remove_workspace_directory(parent: int, name: str, fd: int) -> None:
+    _verify_workspace_directory(parent, name, fd)
     os.rmdir(name, dir_fd=parent)
 
 
