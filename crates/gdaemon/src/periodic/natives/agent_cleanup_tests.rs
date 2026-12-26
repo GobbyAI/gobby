@@ -130,9 +130,12 @@ async fn seed_mailbox(pool: &Pool, group: &str, attachments: &Path) -> Result<()
     let client = pool.get().await?;
     let corpus: Value = serde_json::from_str(CORPUS)?;
     for seed in corpus["groups"][group]["seed"].as_array().unwrap() {
+        let seed = seed.as_str().unwrap();
+        // The Python replay's watch view is unnecessary for direct mailbox reads.
+        if seed.starts_with("CREATE OR REPLACE VIEW periodic_case_mailbox AS ") {
+            continue;
+        }
         let sql = seed
-            .as_str()
-            .unwrap()
             .replace("%(session_id)s", &format!("'{LIVE}'"))
             .replace("%(target_session_id)s", &format!("'{EXPIRED}'"))
             .replace("%(machine_id)s", &format!("'{MACHINE}'"))
