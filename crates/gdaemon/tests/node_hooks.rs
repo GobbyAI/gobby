@@ -890,6 +890,7 @@ async fn ingress_forwarding_warning_omits_the_envelope_header() -> anyhow::Resul
     .await;
     drop(recording);
     assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    fs::remove_file(inbox)?;
     assert!(node.node.hook_ledger.marker(marker).await?.is_none());
     assert!(hub.requests().is_empty());
     hub.shutdown().await;
