@@ -80,6 +80,14 @@ pub(crate) fn normalize_grok_notification(raw: &Map<String, Value>) -> (String, 
             {
                 data["reported_tool_name"] = name.into();
             }
+            let success = match field(&update, "status").as_str() {
+                Some("completed") => Some(true),
+                Some("failed") => Some(false),
+                _ => None,
+            };
+            if let Some(success) = success {
+                data["success"] = success.into();
+            }
             ("tool_call".into(), with_tool_metadata(data, &update))
         }
         "tool_call_update" => match tool_update_result(&update) {

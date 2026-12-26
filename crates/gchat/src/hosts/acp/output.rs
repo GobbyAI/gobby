@@ -395,10 +395,28 @@ pub(super) async fn stream(
                 }
                 return Ok(completion(session_id, tools.shown.len(), &stats));
             }
-            AcpEvent::ToolCall(data) => {
+            AcpEvent::ToolCall(mut data) => {
+                let success = if tools.grok {
+                    data["success"].as_bool()
+                } else {
+                    match data["tool_status"].as_str() {
+                        Some("completed") => Some(true),
+                        Some("error") => Some(false),
+                        _ => None,
+                    }
+                };
+                if success.is_some() {
+                    data["tool_status"] = Value::Null;
+                }
                 tools
                     .observe(&data, false, request, output, &callbacks)
-                    .await?
+                    .await?;
+                if let Some(success) = success {
+                    data["success"] = success.into();
+                    tools
+                        .observe(&data, true, request, output, &callbacks)
+                        .await?;
+                }
             }
             AcpEvent::ToolResult(mut data) => {
                 let success = tool_result_success(&data);
