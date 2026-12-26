@@ -66,6 +66,11 @@ impl CheckoutIdentity {
         &self.root_path
     }
 
+    /// Persist the observed checkout and Git directories across an interrupted operation.
+    pub fn directory_ids(&self) -> [(u64, u64); 4] {
+        [self.root, self.marker, self.own, self.common].map(|id| (id.dev, id.ino))
+    }
+
     pub fn is_current(&self) -> bool {
         Self::at_path(&self.root_path).ok().as_ref() == Some(self)
     }
@@ -408,8 +413,9 @@ impl Checkout {
     }
 }
 
-/// Git with nothing inherited: no environment, and no system or global config.
-fn clean_git() -> Command {
+/// A Git process with ambient configuration, hooks, lazy fetching and replacement refs disabled.
+/// Callers must still validate repository-local configuration before acting on a live checkout.
+pub fn clean_git() -> Command {
     let mut command = Command::new("git");
     command
         .env_clear()

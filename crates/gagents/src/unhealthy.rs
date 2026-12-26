@@ -50,7 +50,7 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::capture::{
-    Held, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal,
+    EndBinding, Held, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal,
     TerminalIncarnation, end_bound_run, stop_recorded,
 };
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
@@ -371,7 +371,10 @@ impl UnhealthySweep {
             &stopped,
             None,
             Some(&admitted),
-            bound,
+            EndBinding::Sweep {
+                machine_id: sweep.machine_id,
+                terminal: bound,
+            },
         )
         .await?;
         Ok(if ended.ended_here {

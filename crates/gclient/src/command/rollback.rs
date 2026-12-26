@@ -663,7 +663,7 @@ fn python_str(value: &Value) -> String {
 }
 
 /// Python's `repr()` of a string, which Click puts in its error messages.
-fn python_repr(text: &str) -> String {
+pub(super) fn python_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {

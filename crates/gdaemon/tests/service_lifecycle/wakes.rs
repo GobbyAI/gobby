@@ -12,8 +12,8 @@ use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
 use super::{
-    Case, WAIT, admission_state, boots, checkout_python, gated, held, home_of, json_lines,
-    op_records, post, release, run_wake_seed, start, test_hub, wait_open, wait_until,
+    Case, SESSION_STEP, WAIT, admission_state, boots, checkout_python, gated, held, home_of,
+    json_lines, op_records, post, release, run_wake_seed, start, test_hub, wait_open, wait_until,
 };
 
 const INBOX: &str = "hooks/inbox";
@@ -542,7 +542,7 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     let daemon = start(Case {
         directives: json!({
             "drop_listener": true,
-            "hold": {"step": CLASSIFICATION, "boots": [2]},
+            "hold": {"step": SESSION_STEP, "boots": [2]},
         }),
         ..Case::default()
     });
@@ -583,8 +583,8 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     );
     std::fs::write(home.join(DROP_LISTENER), "").expect("ask the worker to end its listener");
     assert!(
-        wait_until(WAIT, || held(&home, 2, CLASSIFICATION).exists()),
-        "the replacement reached its held classification"
+        wait_until(WAIT, || held(&home, 2, SESSION_STEP).exists()),
+        "the replacement reached its held session reconciliation"
     );
     acknowledge(&home, &id, &receipt);
     let ack = inbox(&home).join(format!("{id}.json"));
@@ -592,7 +592,10 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     let still_gated = gated(&post(&daemon, "/api/service-lifecycle/probe", &json!({})));
     let fresh_id = envelope_id(now_ms());
     let refused = post_hook_for_session(&daemon, &fresh_id, &envelope, Some(&credential));
-    assert!(gated(&refused), "Pending refused the fresh unmarked hook");
+    assert!(
+        gated(&refused),
+        "the shut gate refused the fresh unmarked hook"
+    );
     let (_, refusal) = refused.expect("the gated hook answered");
     assert!(refusal[RECEIPT_FIELD].is_null());
     // A negative window: while the gate is shut neither the hook route's sweep nor the periodic
@@ -601,7 +604,12 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     std::thread::sleep(std::time::Duration::from_secs(5));
     let waiting = ack.exists();
     let unmarked = delivered_at(&daemon, message);
-    release(&home, 2, CLASSIFICATION);
+    release(&home, 2, SESSION_STEP);
+    assert_eq!(
+        state.as_deref(),
+        Some("sealed"),
+        "the held replacement was sealed when the acknowledgement was written"
+    );
     assert!(
         still_gated,
         "the replacement's gate is shut while held: {state:?}"
@@ -1005,6 +1013,7 @@ fn inbound_polling_waits_for_the_open_and_stores_one_message() {
         park: json!({"step": CLASSIFICATION, "action": "raise", "once": true}),
         seed_commands: vec![vec!["channel", CHANNEL_TYPE, CHANNEL]],
         hooks_backend: Some(RouteBackend::Proxy),
+        ..Case::default()
     });
     let home = home_of(&daemon);
     let stored = |daemon: &FullDaemon| {

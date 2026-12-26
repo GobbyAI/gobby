@@ -55,6 +55,7 @@ postgres = "0.19"
 gobby-ai = { path = "../gai" }
 gobby-codeindex = { path = "../gcodeindex" }
 gobby-ingress = { path = "../gingress" }
+gobby-maintenance = { path = "../gmaint" }
 gobby-memory = { path = "../gmemory" }
 gobby-obs = { path = "../gobs" }
 gobby-pipelines = { path = "../gpipelines" }
@@ -129,6 +130,10 @@ gobby-core = { path = "../gcore", features = ["bounded-scope-park"] }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "code_index_children"
+path = "tests/code_index_children.rs"
 
 [[test]]
 name = "transcript_check"

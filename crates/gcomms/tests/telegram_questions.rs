@@ -1047,6 +1047,35 @@ fn bound_question_claim(harness: &Harness, message: &CommsMessage) -> OperatorQu
     }
 }
 
+/// The whole text is pinned: it names no session, project or path.
+#[tokio::test]
+async fn offline_notice_says_the_message_is_kept_and_a_failed_send_is_not_retried() {
+    let harness = Harness::new();
+    let channel = telegram_channel();
+    let notice = OperatorQuestionFeedback::AgentOffline;
+    harness
+        .controller
+        .operator_feedback(&channel, "42", Some("9"), notice)
+        .await;
+    let sent = harness.comms.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].content,
+        "The agent for this chat is offline. Your message is kept and will be delivered when \
+         the agent resumes. Use /agent to choose another agent."
+    );
+    assert_eq!(sent[0].metadata_json["platform_destination"], "42");
+    assert_eq!(sent[0].metadata_json["thread_id"], "9");
+
+    harness.comms.state().send_failure = Some("Telegram unavailable".to_owned());
+    harness
+        .controller
+        .operator_feedback(&channel, "42", Some("9"), notice)
+        .await;
+    harness.comms.state().send_failure = None;
+    assert_eq!(harness.comms.sent().len(), 1);
+}
+
 #[tokio::test]
 async fn operator_question_feedback_stays_off_a_same_name_replacement() {
     let harness = Harness::new();

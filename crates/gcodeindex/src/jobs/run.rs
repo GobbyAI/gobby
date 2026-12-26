@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use gobby_core::child::CancelSignal;
 use gobby_core::periodic::{NativeOutcome, NativeStop};
 use tokio::sync::oneshot;
 
@@ -73,24 +74,73 @@ impl From<Interrupted> for JobError {
 }
 
 /// A run's deadline and stop flag, which the work checks between its steps.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JobCtx {
     deadline: Instant,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelSignal,
+    before_child: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for JobCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobCtx")
+            .field("deadline", &self.deadline)
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish()
+    }
+}
+
+// The blocking pass and its scoped file workers each own a fresh thread.
+// Projector and reindexer traits also serve standalone callers, so bind the
+// pass signal here without changing those callers' signatures.
+thread_local! {
+    static WORKER: std::cell::OnceCell<JobCtx> = const { std::cell::OnceCell::new() };
+}
+
+pub(super) fn worker_stop() -> CancelSignal {
+    WORKER.with(|worker| {
+        worker
+            .get()
+            .map(|ctx| ctx.cancel.clone())
+            .unwrap_or_default()
+    })
+}
+
+pub(super) fn admit_child() -> bool {
+    WORKER.with(|worker| {
+        worker.get().is_none_or(|ctx| {
+            ctx.checkpoint().is_ok() && ctx.before_child.as_ref().is_none_or(|check| check())
+        })
+    })
 }
 
 impl JobCtx {
+    pub(super) fn bind_worker(&self) {
+        WORKER.with(|worker| {
+            assert!(worker.set(self.clone()).is_ok(), "worker already bound");
+        });
+    }
+
+    pub(super) fn with_child_admission(
+        mut self,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.before_child = Some(Arc::new(check));
+        self
+    }
+
     /// A context whose deadline is `timeout` from now.
     pub fn new(timeout: Duration) -> Self {
         Self {
             deadline: deadline_after(timeout),
-            cancel: Arc::default(),
+            cancel: CancelSignal::new(),
+            before_child: None,
         }
     }
 
     /// `Err` once the run is stopped or its deadline has passed; a stop wins.
     pub fn checkpoint(&self) -> Result<(), Interrupted> {
-        if self.cancel.load(Ordering::Acquire) {
+        if self.cancel.is_cancelled() {
             return Err(Interrupted::Stopped);
         }
         if Instant::now() >= self.deadline {
@@ -104,7 +154,8 @@ impl JobCtx {
     pub fn step(&self, timeout: Duration) -> JobCtx {
         JobCtx {
             deadline: deadline_after(timeout).min(self.deadline),
-            cancel: Arc::clone(&self.cancel),
+            cancel: self.cancel.clone(),
+            before_child: self.before_child.clone(),
         }
     }
 
@@ -115,7 +166,7 @@ impl JobCtx {
 
     /// Ask the run to stop at its next checkpoint.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
+        self.cancel.cancel();
     }
 }
 
@@ -192,6 +243,21 @@ pub async fn run_blocking<T, F>(
     spec: &JobSpec,
     slot: &JobSlot,
     timeout: Duration,
+    stop: NativeStop,
+    work: F,
+) -> JobOutcome<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&JobCtx) -> Result<T, JobError> + Send + 'static,
+{
+    run_blocking_with(spec, slot, timeout, JobCtx::new(timeout), stop, work).await
+}
+
+pub(super) async fn run_blocking_with<T, F>(
+    spec: &JobSpec,
+    slot: &JobSlot,
+    timeout: Duration,
+    ctx: JobCtx,
     mut stop: NativeStop,
     work: F,
 ) -> JobOutcome<T>
@@ -202,29 +268,47 @@ where
     let Some(guard) = slot.try_begin() else {
         return JobOutcome::AlreadyRunning;
     };
-    let ctx = JobCtx::new(timeout);
     let work_ctx = ctx.clone();
     let (sender, mut receiver) = oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name(spec.name.to_string())
         .spawn(move || {
             let _guard = guard;
+            work_ctx.bind_worker();
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| work(&work_ctx)));
             let _ = sender.send(result);
         });
-    if let Err(error) = spawned {
-        return JobOutcome::Failed(format!("{} could not start its thread: {error}", spec.name));
+    let thread = match spawned {
+        Ok(thread) => thread,
+        Err(error) => {
+            return JobOutcome::Failed(format!(
+                "{} could not start its thread: {error}",
+                spec.name
+            ));
+        }
+    };
+    struct CancelOnDrop<'a>(&'a JobCtx);
+    impl Drop for CancelOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
     }
+    let _cancel = CancelOnDrop(&ctx);
     tokio::select! {
         biased;
-        joined = &mut receiver => match joined {
-            Ok(Ok(result)) => JobOutcome::from_result(result, timeout),
-            Ok(Err(_)) | Err(_) => JobOutcome::Panicked,
-        },
         () = stop.stopped() => {
             ctx.cancel();
+            let _ = receiver.await;
+            let _ = thread.join();
             JobOutcome::Stopped
         }
+        joined = &mut receiver => {
+            let _ = thread.join();
+            match joined {
+                Ok(Ok(result)) => JobOutcome::from_result(result, timeout),
+                Ok(Err(_)) | Err(_) => JobOutcome::Panicked,
+            }
+        },
         () = tokio::time::sleep_until(ctx.deadline.into()) => {
             ctx.cancel();
             JobOutcome::DeadlineExceeded(timeout)

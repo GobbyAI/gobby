@@ -219,6 +219,77 @@ async fn target_not_admitted_issues_nothing() -> Result<()> {
 }
 
 #[tokio::test]
+async fn revoked_pool_refuses_maintenance_mint_and_revoke() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- lose_maintenance_lease checks issue and revoke refusals plus the surviving binding rows.
+    lose_maintenance_lease(true).await
+}
+
+#[tokio::test]
+async fn superseded_issuer_cannot_use_the_successors_pool_binding() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- lose_maintenance_lease checks issue and revoke refusals plus the surviving binding rows.
+    lose_maintenance_lease(false).await
+}
+
+async fn lose_maintenance_lease(revoked: bool) -> Result<()> {
+    use super::common::EPOCH;
+    use gobby_core::write_fence::WriteFence;
+
+    hub_case(async |db| {
+        let seat = seat(db).await?;
+        let project = Uuid::new_v4();
+        indexed(db, project).await?;
+        ensure_capability_signing_key(seat.home.path())
+            .map_err(|_| anyhow!("the test signing key is created"))?;
+        let pool = pool(&db.url)?;
+        let token = deployment_token(seat.home.path());
+        pool.rebind_fence(WriteFence::new(&token, EPOCH));
+        let build = || MaintenanceGrantIssuer::new(
+            pool.clone(), seat.home.path().to_owned(), db.url.clone(), seat.machine, token.clone(),
+        );
+        let old = build();
+        let issued = old.open(&project.to_string(), DEADLINE).await?;
+        let execution = issued.execution_id();
+        let expiry = issued.expires_at();
+        if revoked {
+            pool.revoke_fence();
+        } else {
+            db.admin().execute(
+                &format!("UPDATE \"{}\".deployment_runtime SET fencing_epoch = $1 WHERE deployment_token = $2", db.schema),
+                &[&(EPOCH + 1), &token],
+            ).await?;
+            pool.rebind_fence(WriteFence::new(&token, EPOCH + 1));
+        }
+        let successor = if revoked {
+            None
+        } else {
+            let current = build();
+            let issued = current.open(&project.to_string(), DEADLINE).await?;
+            Some((current, issued))
+        };
+        let cleanup = old.revoke(issued).await;
+        let stale = old.open(&project.to_string(), DEADLINE).await;
+        let counts = project_bindings(db, project).await?;
+        let stored: i64 = db.admin().query_one(
+            &format!("SELECT floor(extract(epoch FROM expires_at))::bigint
+                      FROM \"{}\".principal_bindings WHERE managed_execution_id = $1", db.auth),
+            &[&execution],
+        ).await?.try_get(0)?;
+        assert!(stored >= expiry && expiry > unix_now(), "the surviving binding has a bounded expiry");
+        let expected = if revoked { 1 } else { 2 };
+        assert_eq!(counts, (expected, expected), "stale issue or revoke changed stored bindings");
+        assert!(cleanup.is_err(), "stale cleanup must report refusal");
+        assert!(stale.is_err(), "stale issuer minted a new grant");
+        if let Some((current, successor)) = successor {
+            let successor_id = successor.execution_id();
+            assert_ne!(successor_id, execution);
+            assert_eq!(bindings(db, successor_id).await?, [(1, false, false, false)]);
+            current.revoke(successor).await?;
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
 async fn revoke_ends_the_binding_and_its_authority() -> Result<()> {
     hub_case(async |db| {
         let seat = seat(db).await?;

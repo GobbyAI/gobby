@@ -1,6 +1,5 @@
 //! Targeted BM25 recovery: the port of `repair_bm25_indexes`
-//! (src/gobby/code_index/bm25_health.py:72-139). Dormant: nothing calls it until the
-//! code-index family's start hook and the repair verb are activated.
+//! (src/gobby/code_index/bm25_health.py:72-139).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -43,11 +42,30 @@ pub fn repair(
     database_url: &str,
     options: &RepairOptions<'_>,
 ) -> Result<Bm25Health, StaleAuthority> {
-    let mut conn = match gobby_core::postgres::connect_readwrite_without_grant(database_url) {
+    repair_while(database_url, options, &|| true)
+}
+
+/// Repair while the caller still owns the attempt. A running statement retains its
+/// database timeout and write fence, and cancellation prevents the next stage.
+pub fn repair_while(
+    database_url: &str,
+    options: &RepairOptions<'_>,
+    active: &dyn Fn() -> bool,
+) -> Result<Bm25Health, StaleAuthority> {
+    if !active() {
+        return Ok(cancelled());
+    }
+    let connection = match options.fence {
+        Some(fence) => {
+            gobby_core::postgres::connect_readwrite_for_hub(database_url, fence, "bm25-repair")
+        }
+        None => gobby_core::postgres::connect_readwrite_without_grant(database_url),
+    };
+    let mut conn = match connection {
         Ok(conn) => conn,
         Err(error) => return Ok(unavailable(&connect_error(&error))),
     };
-    match locked_repair(&mut conn, options) {
+    match locked_repair(&mut conn, options, active) {
         Ok(outcome) => outcome,
         Err(error) => Ok(unavailable(&postgres_errors::message(&error))),
     }
@@ -57,13 +75,20 @@ pub fn repair(
 fn locked_repair(
     conn: &mut Client,
     options: &RepairOptions<'_>,
+    active: &dyn Fn() -> bool,
 ) -> Result<Result<Bm25Health, StaleAuthority>, postgres::Error> {
+    if !active() {
+        return Ok(Ok(cancelled()));
+    }
     let timeout_ms = options.timeout.as_millis().max(1);
     conn.execute(
         "SELECT set_config('statement_timeout', $1, false)",
         &[&format!("{timeout_ms}ms")],
     )?;
-    if !acquire_lock(conn, options.timeout, options.lock_poll)? {
+    if !acquire_lock(conn, options.timeout, options.lock_poll, active)? {
+        if !active() {
+            return Ok(Ok(cancelled()));
+        }
         let status = verify_checked(conn)?;
         if status.healthy {
             return Ok(Ok(status));
@@ -73,7 +98,7 @@ fn locked_repair(
             &lock_timeout_error(options.timeout),
         )));
     }
-    let outcome = rebuild(conn, options.fence);
+    let outcome = rebuild(conn, options.fence, active);
     conn.execute(
         "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
         &[&REPAIR_LOCK_NAME],
@@ -85,7 +110,11 @@ fn locked_repair(
 fn rebuild(
     conn: &mut Client,
     fence: Option<&WriteFence>,
+    active: &dyn Fn() -> bool,
 ) -> Result<Result<Bm25Health, StaleAuthority>, postgres::Error> {
+    if !active() {
+        return Ok(Ok(cancelled()));
+    }
     let before = verify_checked(conn)?;
     let damaged = before
         .indexes
@@ -95,13 +124,19 @@ fn rebuild(
         .collect::<Vec<_>>();
     let mut rebuild_errors = BTreeMap::new();
     for name in &damaged {
-        match reindex(conn, name, fence) {
+        if !active() {
+            return Ok(Ok(cancelled()));
+        }
+        match reindex(conn, name, fence, active) {
             Ok(()) => {}
             Err(ReindexError::Stale(stale)) => return Ok(Err(stale)),
             Err(ReindexError::Failed(text)) => {
                 rebuild_errors.insert(name.clone(), text);
             }
         }
+    }
+    if !active() {
+        return Ok(Ok(cancelled()));
     }
     let after = verify_checked(conn)?;
     Ok(Ok(settle(after, &damaged, &rebuild_errors)))
@@ -112,9 +147,10 @@ fn acquire_lock(
     conn: &mut Client,
     timeout: Duration,
     poll: Duration,
+    active: &dyn Fn() -> bool,
 ) -> Result<bool, postgres::Error> {
     let deadline = Instant::now() + timeout;
-    loop {
+    while active() {
         let acquired: bool = conn
             .query_one(
                 "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
@@ -130,6 +166,11 @@ fn acquire_lock(
         }
         std::thread::sleep(poll.min(deadline - now));
     }
+    Ok(false)
+}
+
+fn cancelled() -> Bm25Health {
+    unavailable("BM25 repair cancelled")
 }
 
 /// `REINDEX INDEX` for one `schema.index` name, each part quoted as an identifier.
@@ -150,21 +191,24 @@ pub(super) fn reindex(
     conn: &mut Client,
     name: &str,
     fence: Option<&WriteFence>,
+    active: &dyn Fn() -> bool,
 ) -> Result<(), ReindexError> {
     let statement = reindex_statement(name);
     match fence {
         None => conn
             .batch_execute(&statement)
             .map_err(|error| ReindexError::Failed(postgres_errors::message(&error))),
-        Some(fence) => {
-            transaction(conn, fence, |tx| tx.batch_execute(&statement)).map_err(|error| match error
-            {
-                GuardedError::Stale(stale) => ReindexError::Stale(stale),
-                GuardedError::Server(error) => {
-                    ReindexError::Failed(postgres_errors::message(&error))
-                }
-            })
-        }
+        Some(fence) => transaction(conn, fence, |tx| {
+            if active() {
+                tx.batch_execute(&statement)
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|error| match error {
+            GuardedError::Stale(stale) => ReindexError::Stale(stale),
+            GuardedError::Server(error) => ReindexError::Failed(postgres_errors::message(&error)),
+        }),
     }
 }
 

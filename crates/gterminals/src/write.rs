@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::io::Write as _;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +33,11 @@ use uuid::Uuid;
 use crate::leases::Registry;
 use crate::repository::{self, Backend, RepositoryError, Terminal};
 use crate::write_api::Fence;
+pub use held::{AdmittedWrite, PromptIdentity, RowCheck};
+use held::{DeliveryMode, require_row};
 use wake_dispatch::dispatch_wake;
 
+mod held;
 pub mod verified_submit;
 mod wake_dispatch;
 
@@ -232,6 +235,23 @@ pub trait Runtime: Send + Sync {
         self.write(terminal, step)
     }
 
+    /// A write that types only while the pane still shows `prompt`. A runtime that cannot check
+    /// the prompt types nothing.
+    fn write_answer<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+        _step: &'a Step,
+        _prompt: &'a PromptIdentity,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async {
+            Err(WriteFailure {
+                stage: Stage::None,
+                code: "prompt_check_unsupported".into(),
+                detail: "this runtime cannot check the prompt before it types".into(),
+            })
+        })
+    }
+
     /// The native host's atomic multi-terminal write, when this runtime has one.
     fn batch(&self) -> Option<&dyn BatchRuntime> {
         None
@@ -392,78 +412,12 @@ impl Coordinator {
     /// One logical write. Clears its latch only on a delivered outcome or a
     /// refusal that proves no byte was emitted.
     pub async fn write(&self, request: WriteRequest) -> Result<Outcome, Refusal> {
-        if let Some(failure) = invalid_key(request.step.kind, &request.step.payload) {
-            return Err(Refusal::Write(failure));
-        }
-        let _held = self.acquire(request.terminal_id).await;
-        let terminal = self.require(request.terminal_id).await?;
-        let fingerprint = request
-            .idempotency_key
-            .as_ref()
-            .map(|_| payload_fingerprint(&request.step));
-        if let Some(fingerprint) = &fingerprint
-            && let Some(entry) = terminal.unresolved_writes.get(&request.action_key)
-        {
-            if entry.get("payload_fingerprint").and_then(Value::as_str) != Some(fingerprint) {
-                return Err(Refusal::IdempotencyConflict);
+        let held = self.acquire(request.terminal_id).await;
+        match self.admit(&held, request, None).await? {
+            ControlFlow::Continue(admitted) => {
+                self.deliver(&held, admitted, DeliveryMode::Ordinary).await
             }
-            return Ok(Outcome::Uncertain {
-                detail: "write outcome remains indeterminate".into(),
-            });
-        }
-        if let Some(blocked) = blocked_automatic(&terminal, &request.action_key, request.origin) {
-            return Ok(blocked);
-        }
-        self.revalidate(request.terminal_id, request.origin, request.lease)
-            .await?;
-        let runtime = self.runtime_for(&terminal)?;
-        // An operator write without an idempotency key has no latch reader: its
-        // replay guard is the lease registry's write sequence, and a daemon
-        // restart ends the attachment itself.
-        let latch = request.origin != Origin::Operator || request.idempotency_key.is_some();
-        if latch {
-            self.persist(
-                request.terminal_id,
-                &request.action_key,
-                request.origin,
-                fingerprint.as_deref(),
-            )
-            .await?;
-        }
-        if !request.fence.as_ref().is_none_or(Fence::holds) {
-            if latch {
-                self.clear(request.terminal_id, &request.action_key).await?;
-            }
-            return Err(Refusal::RetiredToken);
-        }
-        match runtime.write(&terminal, &request.step).await {
-            Ok(Delivery::Delivered) => {
-                if latch {
-                    self.clear(request.terminal_id, &request.action_key).await?;
-                }
-                // Quarantine can change while the runtime is delivering the write.
-                if request.origin == Origin::Operator
-                    && self
-                        .observe_operator_input(request.terminal_id)
-                        .await
-                        .is_err()
-                {
-                    // Delivery is already proven. A cleanup failure must not invite a retry.
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "terminal {}: quarantine release failed after operator delivery",
-                        request.terminal_id
-                    );
-                }
-                Ok(Outcome::Delivered)
-            }
-            Ok(Delivery::Uncertain { detail }) => Ok(Outcome::Uncertain { detail }),
-            Err(failure) => {
-                if latch && failure.stage == Stage::None {
-                    self.clear(request.terminal_id, &request.action_key).await?;
-                }
-                Err(Refusal::Write(failure))
-            }
+            ControlFlow::Break(outcome) => Ok(outcome),
         }
     }
 
@@ -502,7 +456,7 @@ impl Coordinator {
             self.revalidate(id, request.origin, request.lease)
                 .await
                 .map_err(preflight)?;
-            self.persist(id, key, request.origin, None)
+            self.persist(id, key, request.origin, None, None)
                 .await
                 .map_err(preflight)?;
         }
@@ -656,7 +610,7 @@ impl Coordinator {
                 .is_some();
             if !had_latch {
                 match self
-                    .persist(id, &request.wake_action_key, Origin::Automatic, None)
+                    .persist(id, &request.wake_action_key, Origin::Automatic, None, None)
                     .await
                 {
                     Ok(()) => {}
@@ -728,7 +682,8 @@ impl Coordinator {
         action_key: &str,
         origin: Origin,
     ) -> Result<(), Refusal> {
-        self.persist(terminal_id, action_key, origin, None).await
+        self.persist(terminal_id, action_key, origin, None, None)
+            .await
     }
 
     /// Quarantine: decline automatic writes under every other action key.
@@ -844,6 +799,7 @@ impl Coordinator {
         action_key: &str,
         origin: Origin,
         fingerprint: Option<&str>,
+        same: Option<RowCheck<'_>>,
     ) -> Result<(), Refusal> {
         if action_key.is_empty() || action_key.len() > ACTION_KEY_MAX_BYTES {
             return Err(Refusal::Capacity);
@@ -861,6 +817,7 @@ impl Coordinator {
                 let terminal = repository::get_for_update(tx, terminal_id)
                     .await?
                     .ok_or(Refusal::TerminalNotFound(terminal_id))?;
+                require_row(&terminal, same)?;
                 let mut writes = terminal
                     .unresolved_writes
                     .as_object()

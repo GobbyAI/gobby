@@ -139,7 +139,7 @@ impl HubReceiptPreparation {
             }
             Err(_) => {
                 tracing::warn!(
-                    envelope_id = request.envelope_id,
+                    envelope_id = crate::log_identifier(request.envelope_id),
                     "Failed to carry undelivered hook receipt forward"
                 );
                 None

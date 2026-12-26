@@ -1,0 +1,413 @@
+//! Shared host boundary for native chat providers.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use gobby_core::route_family::BoxFut;
+use gobby_sessions::approval_policy::global_approval_rules;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use uuid::Uuid;
+
+use crate::turn_hooks::TurnPolicy;
+use crate::ws_turn::{
+    TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
+};
+
+mod acp;
+mod agy;
+mod claude;
+mod codex;
+mod droid;
+pub mod interactions;
+pub mod ports;
+pub mod state;
+
+use ports::{HostPorts, StoredChat};
+use state::{Callbacks, STOP_LIMIT, Session};
+
+const UNAVAILABLE: &str = "Chat provider unavailable";
+
+pub enum StopOutcome {
+    Stopped,
+    AlreadyGone,
+}
+
+pub trait ProviderHost: Send + Sync {
+    /// A failed start must leave no provider process behind. A cancelled start
+    /// may be partial, so the router calls stop on the provider it selected.
+    fn start<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async { Err(UNAVAILABLE.into()) })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _request: &'a TurnRequest,
+        _output: &'a mut TurnOutput<'_>,
+        _callbacks: Callbacks,
+    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+        Box::pin(async { Err(UNAVAILABLE.into()) })
+    }
+
+    fn interrupt<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Err(UNAVAILABLE.into()) })
+    }
+
+    fn switch_model<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Err(UNAVAILABLE.into()) })
+    }
+
+    fn stop<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(async { Err(UNAVAILABLE.into()) })
+    }
+}
+
+pub struct ChatHosts {
+    ports: Arc<dyn HostPorts>,
+    providers: HashMap<&'static str, Arc<dyn ProviderHost>>,
+    registry: Arc<Registry>,
+}
+
+#[derive(Default)]
+struct Registry {
+    sessions: Mutex<HashMap<TurnIdentity, Arc<Session>>>,
+    gates: Mutex<HashMap<TurnIdentity, Weak<AsyncMutex<()>>>>,
+}
+
+impl Registry {
+    fn sessions(&self) -> MutexGuard<'_, HashMap<TurnIdentity, Arc<Session>>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn lock(&self, target: &TurnIdentity) -> OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+            gates.retain(|_, gate| gate.strong_count() > 0);
+            let slot = gates.entry(target.clone()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let gate = Arc::new(AsyncMutex::new(()));
+                *slot = Arc::downgrade(&gate);
+                gate
+            })
+        };
+        gate.lock_owned().await
+    }
+
+    async fn stop(&self, session: &Session) -> Result<(), String> {
+        session.revoke(true, None);
+        session.state().must_stop = true;
+        session.join_interrupt().await;
+        session.wait_for_writes().await;
+        tokio::time::timeout(STOP_LIMIT, session.provider.stop(&session.target))
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .map_err(|_| UNAVAILABLE)?;
+        self.sessions().remove(&session.target);
+        Ok(())
+    }
+
+    async fn end(
+        &self,
+        target: &TurnIdentity,
+        reason: TurnEnd,
+        turn: Option<Arc<()>>,
+    ) -> Result<(), String> {
+        let _gate = self.lock(target).await;
+        let session = self.sessions().get(target).cloned();
+        let Some(session) = session else {
+            return Ok(());
+        };
+        let ending = !matches!(reason, TurnEnd::Stop | TurnEnd::Superseded);
+        if !session.revoke(ending, turn.as_ref()) {
+            return Ok(());
+        }
+        session.join_interrupt().await;
+        if ending || session.state().must_stop {
+            self.stop(&session).await?;
+        }
+        Ok(())
+    }
+
+    async fn ready(&self, target: &TurnIdentity) -> Result<Option<Arc<Session>>, String> {
+        let session = self.sessions().get(target).cloned();
+        if let Some(current) = &session {
+            current.join_interrupt().await;
+            if current.state().must_stop {
+                self.stop(current).await?;
+                return Ok(None);
+            }
+        }
+        Ok(session)
+    }
+}
+
+// Keep the identity reserved until a partial start has been stopped.
+struct Starting {
+    registry: Arc<Registry>,
+    session: Arc<Session>,
+    gate: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            self.session.state().must_stop = true;
+            let registry = self.registry.clone();
+            let session = self.session.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _gate = gate;
+                    let _ = registry.stop(&session).await;
+                });
+            }
+        }
+    }
+}
+
+impl ChatHosts {
+    pub fn new(ports: Arc<dyn HostPorts>) -> Self {
+        Self::with_providers(
+            ports,
+            HashMap::from([
+                ("claude", Arc::new(claude::Host) as Arc<dyn ProviderHost>),
+                ("codex", Arc::new(codex::Host)),
+                ("grok", Arc::new(acp::Host)),
+                ("droid", Arc::new(droid::Host)),
+                ("agy", Arc::new(agy::Host)),
+            ]),
+        )
+    }
+
+    pub fn with_providers(
+        ports: Arc<dyn HostPorts>,
+        providers: HashMap<&'static str, Arc<dyn ProviderHost>>,
+    ) -> Self {
+        Self {
+            ports,
+            providers,
+            registry: Arc::new(Registry::default()),
+        }
+    }
+
+    fn session(&self, target: &TurnIdentity) -> Option<Arc<Session>> {
+        self.registry.sessions().get(target).cloned()
+    }
+
+    async fn read(
+        &self,
+        conversation: &str,
+        hint: Option<&str>,
+    ) -> Result<Option<StoredChat>, String> {
+        let row = self
+            .ports
+            .read(conversation, hint)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(row.filter(|row| {
+            row.target.conversation_id == conversation
+                && hint.is_none_or(|id| row.target.session_id == id)
+        }))
+    }
+
+    pub async fn switch_model(&self, target: &TurnIdentity, model: &str) -> Result<(), String> {
+        let _gate = self.registry.lock(target).await;
+        let session = self.registry.ready(target).await?.ok_or(UNAVAILABLE)?;
+        session
+            .provider
+            .switch_model(target, model)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        self.ports.set_context_route(target, model);
+        session.state().model = Some(model.into());
+        Ok(())
+    }
+
+    pub fn callbacks(&self, target: &TurnIdentity) -> Option<Callbacks> {
+        self.session(target).and_then(|session| session.callbacks())
+    }
+}
+
+impl TurnHost for ChatHosts {
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .read(conversation, session_hint)
+                .await?
+                .map(|row| row.target))
+        })
+    }
+
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            let target = &request.target;
+            let gate = self.registry.lock(target).await;
+            let current = self.registry.ready(target).await?;
+            let row = self
+                .read(&target.conversation_id, Some(&target.session_id))
+                .await?
+                .filter(|row| row.target == *target)
+                .ok_or(UNAVAILABLE)?;
+            let name = request
+                .provider
+                .as_deref()
+                .or_else(|| request.pending.as_ref()?.provider.as_deref())
+                .or_else(|| request.live_config.as_ref()?.provider.as_deref())
+                .or(row.config.provider.as_deref())
+                .ok_or(UNAVAILABLE)?;
+            let (&name, provider) = self.providers.get_key_value(name).ok_or(UNAVAILABLE)?;
+            if let Some(live) = current {
+                if !Arc::ptr_eq(&live.provider, provider) {
+                    return Err(UNAVAILABLE.into());
+                }
+                let mut state = live.state();
+                state.ended_row = row.ended;
+                let mut started = state.started.clone().ok_or(UNAVAILABLE)?;
+                if let Some(config) = &request.live_config {
+                    if config.mode != started.config.mode {
+                        state.plan.set_mode(config.mode);
+                    }
+                    started.config = config.clone();
+                    started.config.provider = Some(name.into());
+                }
+                started.message_id = request
+                    .message_id
+                    .clone()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                state.started = Some(started.clone());
+                return Ok(started);
+            }
+            let session = Arc::new(Session::new(
+                provider.clone(),
+                self.ports.clone(),
+                row,
+                Arc::downgrade(&self.registry),
+            ));
+            self.registry
+                .sessions()
+                .insert(target.clone(), session.clone());
+            let mut starting = Starting {
+                registry: self.registry.clone(),
+                session: session.clone(),
+                gate: Some(gate),
+            };
+            let result = provider.start(request).await;
+            let Ok(started) = result else {
+                self.registry.sessions().remove(target);
+                starting.gate.take();
+                return Err(UNAVAILABLE.into());
+            };
+            if started.config.provider.as_deref() != Some(name) {
+                let stopped = self.registry.stop(&session).await;
+                starting.gate.take();
+                stopped?;
+                return Err(UNAVAILABLE.into());
+            }
+            session.state().started = Some(started.clone());
+            starting.gate.take();
+            Ok(started)
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+        Box::pin(async move {
+            let gate = self.registry.lock(&request.target).await;
+            let session = self
+                .registry
+                .ready(&request.target)
+                .await?
+                .ok_or(UNAVAILABLE)?;
+            if session.state().ended_row {
+                self.ports
+                    .activate(&request.target)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                session.state().ended_row = false;
+            }
+            let (mut guard, context, callbacks) = session
+                .install(&request.request_id, output.hooks())
+                .map_err(|_| UNAVAILABLE)?;
+            drop(gate);
+            let mut adjusted;
+            let request = if let Some(context) = context {
+                adjusted = request.clone();
+                let prompt = adjusted.injected_context.get_or_insert_default();
+                if !prompt.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str(&context);
+                &adjusted
+            } else {
+                request
+            };
+            let result = session
+                .provider
+                .stream(request, output, callbacks)
+                .await
+                .map_err(|_| UNAVAILABLE.into());
+            guard.finished = true;
+            result
+        })
+    }
+
+    fn live_model(&self, target: &TurnIdentity) -> Option<String> {
+        self.session(target)
+            .and_then(|session| session.state().model.clone())
+    }
+
+    fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {
+        let Some(session) = self.session(target) else {
+            return TurnPolicy::default();
+        };
+        let global_rules = self
+            .ports
+            .global_rules()
+            .filter(serde_json::Value::is_array)
+            .map(|rules| global_approval_rules(Some(&rules)))
+            .unwrap_or_default();
+        let state = session.state();
+        if state.must_stop || state.ending || state.started.is_none() {
+            return TurnPolicy::default();
+        }
+        TurnPolicy {
+            global_rules,
+            project_root: state.root.clone(),
+            approved_tools: state.approved.clone(),
+        }
+    }
+
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        let registry = self.registry.clone();
+        // Capture the turn before the caller can drop this future or start another.
+        let turn = self
+            .session(target)
+            .and_then(|session| session.state().active_token());
+        let target = target.clone();
+        Box::pin(async move {
+            tokio::spawn(async move { registry.end(&target, reason, turn).await })
+                .await
+                .map_err(|_| UNAVAILABLE.to_owned())?
+        })
+    }
+}
+
+#[cfg(test)]
+use crate::ws_decisions::{DecisionHost, DecisionOutcome, DecisionRequest};
+#[cfg(test)]
+use crate::ws_reconnect::{ReconnectHost, ReconnectSnapshot};
+
+#[cfg(test)]
+mod tests;

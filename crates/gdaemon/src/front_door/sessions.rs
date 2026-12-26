@@ -19,6 +19,7 @@ use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
+#[cfg(unix)]
 use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
 use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::http::{ReadServices, read_router};
@@ -32,10 +33,12 @@ use gobby_tasks::session_refs::{
     ClaimedIsolation, IsolationKind, claimed_isolations, closed_task_count, latest_landed_tip,
 };
 use gobby_templates::{DefinitionUnread, enabled_definition};
+#[cfg(unix)]
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
+#[cfg(unix)]
 use tokio::time::Instant;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -43,7 +46,10 @@ use uuid::Uuid;
 use super::admission::local::{BreakGlassRequest, break_glass_admits};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
-use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
+#[cfg(unix)]
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
+#[cfg(unix)]
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::periodic::driver::Backoff;
 use crate::sessions_ports::{
@@ -160,8 +166,8 @@ pub fn status_worker(current: watch::Receiver<Option<ExchangeClient>>) -> Status
                     }
                     Err(error) => Err(error),
                 };
-                if let Err(error) = outcome {
-                    tracing::warn!(op, ?error, "a session transition was not delivered");
+                if outcome.is_err() {
+                    tracing::warn!(op, "a session transition was not delivered");
                 }
                 return;
             }
@@ -476,8 +482,13 @@ impl TaskRead for PoolTaskRead {
     }
 }
 
-struct WorkerComposer(WorkerOps);
+#[cfg(unix)]
+struct WorkerComposer {
+    worker: WorkerOps,
+    pool: Arc<Pool>,
+}
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WorkerComposerResult {
@@ -485,6 +496,7 @@ enum WorkerComposerResult {
     Refused { error_code: String, error: String },
 }
 
+#[cfg(unix)]
 impl ComposerRelease for WorkerComposer {
     fn release<'a>(
         &'a self,
@@ -492,9 +504,26 @@ impl ComposerRelease for WorkerComposer {
         caller_session_id: Option<&'a str>,
     ) -> BoxFut<'a, Result<String, DomainError>> {
         Box::pin(async move {
+            let bound = crate::terminal_tools::terminal_for_session(
+                &self.pool, session_id, None, "", None, false,
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "Terminal manager not available",
+                )
+            })?;
+            if bound.is_none() {
+                return Err(DomainError::new(
+                    DomainErrorClass::Missing,
+                    format!("Session {session_id} has no live terminal"),
+                )
+                .with_detail(json!({"error_code": "no_live_terminal"})));
+            }
             let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
             let reply = self
-                .0
+                .worker
                 .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
                 .await
                 .map_err(|_| {
@@ -520,6 +549,7 @@ impl ComposerRelease for WorkerComposer {
     }
 }
 
-pub(crate) fn composer_worker(worker: WorkerOps) -> ComposerReleasePort {
-    ComposerReleasePort(Arc::new(WorkerComposer(worker)))
+#[cfg(unix)]
+pub(crate) fn composer_worker(worker: WorkerOps, pool: Arc<Pool>) -> ComposerReleasePort {
+    ComposerReleasePort(Arc::new(WorkerComposer { worker, pool }))
 }

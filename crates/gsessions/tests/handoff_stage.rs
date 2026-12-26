@@ -5,12 +5,14 @@ mod support;
 use std::sync::Mutex;
 
 use anyhow::Result;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::handoff_stage::{
     HandoffStageHost, HandoffTerminal, WebChatHandoff, set_handoff,
 };
 use serde_json::{Value, json};
+use tracing::instrument::WithSubscriber as _;
 use uuid::Uuid;
 
 use support::{MACHINE, SESSION, with_fixture, with_session};
@@ -529,6 +531,52 @@ fn web_chat_owner_binding_is_cut_scoped() -> Result<()> {
             );
             assert_eq!(after["receipts"], 1);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn failed_web_chat_receipt_omits_postgres_detail() -> Result<()> {
+    const MARKER: &str = "synthetic-private-handoff-row-value";
+    with_fixture("active", async |pool, url| {
+        shape(&pool, "web_chat", "active", "codex").await?;
+        let url = url.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            connect_readwrite_without_grant(&url)?.batch_execute(&format!(
+                "CREATE FUNCTION refuse_fixture_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     RAISE EXCEPTION 'fixture receipt write failed' USING DETAIL = '{MARKER}';
+                 END;
+                 $$;
+                 CREATE TRIGGER refuse_fixture_receipt BEFORE INSERT ON session_handoff_deliveries
+                 FOR EACH ROW EXECUTE FUNCTION refuse_fixture_receipt();"
+            ))?;
+            Ok(())
+        })
+        .await??;
+
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Mutex::new(log.reopen()?))
+            .finish();
+        let host = Hosts {
+            web_queued: Some(false),
+            ..Hosts::default()
+        };
+        let answer = stage(&pool, Some(SESSION), payload(), &host)
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(answer["compacted"], true);
+        assert_eq!(answer["handoff_staged"], true);
+        assert_eq!(answer["handoff_delivered"], false);
+        assert_eq!(snapshot(&pool).await?["receipts"], 0);
+        let log = std::fs::read_to_string(log.path())?;
+        assert!(log.contains("compact delivery was not recorded"));
+        assert!(
+            !log.contains(MARKER),
+            "handoff warning included PostgreSQL DETAIL"
+        );
         Ok(())
     })
 }

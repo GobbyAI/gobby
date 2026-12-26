@@ -846,6 +846,47 @@ async fn oauth_failures_are_redacted() {
     assert!(smtp.finish().is_empty());
 }
 
+#[test]
+fn loopback_token_address_must_be_loopback() {
+    for address in ["192.0.2.1:443", "0.0.0.0:443", "[::]:443"] {
+        let (_, receiver) = watch::channel(ConfigEpoch::unpublished());
+        let refused =
+            EmailAdapter::for_loopback(receiver, address.parse().expect("fixture address"));
+        assert!(
+            matches!(refused, Err(AdapterError::Config(_))),
+            "{address} must be refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_token_url_is_refused_by_both_constructors() {
+    let smtp = FakeSmtp::serve([]);
+    let http = FakeHttp::serve(vec![token_reply("unexpected-token", None)]);
+    let config = oauth_channel(&smtp, &http);
+    let token = http
+        .root()
+        .trim_start_matches("http://")
+        .parse()
+        .expect("loopback token address");
+    let (_, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let loopback =
+        EmailAdapter::for_loopback(receiver, token).expect("a loopback token address is accepted");
+    for (name, email) in [("new", adapter(64)), ("for_loopback", loopback)] {
+        let error = email
+            .connect(&config, &Secrets::default())
+            .await
+            .expect_err("an http token URL must be refused");
+        assert_eq!(
+            error,
+            AdapterError::Config("invalid email OAuth token endpoint".into()),
+            "{name}"
+        );
+    }
+    assert!(http.finish().is_empty(), "the token server was reached");
+    assert!(smtp.finish().is_empty(), "the SMTP peer was reached");
+}
+
 #[tokio::test]
 async fn smtp_failure_is_redacted_and_never_replays_data() {
     let smtp = FakeSmtp::serve([

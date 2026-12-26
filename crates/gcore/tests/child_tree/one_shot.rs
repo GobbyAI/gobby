@@ -4,6 +4,7 @@
 //! Timing is asserted only as lower bounds.
 
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -14,8 +15,74 @@ use super::adapter::{
     StopLadder, run, run_blocking,
 };
 use super::fixture;
+use gobby_core::child::run_with_checked_stdin;
 
 pub(super) const READY_LIMIT: Duration = Duration::from_secs(15);
+
+fn large_input_spec(dir: &Path, script: &str) -> RunSpec<'static> {
+    let mut launch = spec(
+        ChildSpec::new("/bin/sh", dir).args(["-c", script]),
+        Capture::Uncapped,
+        Capture::Uncapped,
+        LeaderExit::AwaitEof,
+    );
+    launch.stdin = Some(vec![b'x'; 2 * 1024 * 1024]);
+    launch
+}
+
+#[tokio::test]
+async fn checked_stdin_reports_early_success_without_input_delivery() {
+    let dir = tempfile::tempdir().expect("private working directory");
+    let launch = large_input_spec(dir.path(), "printf ready");
+    let outcome =
+        run_with_checked_stdin(launch, Instant::now() + READY_LIMIT, CancelSignal::new()).await;
+    assert!(matches!(outcome, Err(ErrorKind::BrokenPipe)));
+}
+
+#[tokio::test]
+async fn checked_stdin_delivers_all_input_and_eof() {
+    let dir = tempfile::tempdir().expect("private working directory");
+    let launch = large_input_spec(dir.path(), "exec /bin/cat");
+    let outcome =
+        run_with_checked_stdin(launch, Instant::now() + READY_LIMIT, CancelSignal::new()).await;
+    assert!(
+        matches!(outcome, Ok(RunOutcome::Exited { code: 0, capture, .. })
+        if capture.stdout.len() == 2 * 1024 * 1024 && capture.stdout.iter().all(|&byte| byte == b'x'))
+    );
+}
+
+#[tokio::test]
+async fn checked_stdin_does_not_wait_for_a_descendant_holding_the_read_end() {
+    let dir = tempfile::tempdir().expect("private working directory");
+    let launch = large_input_spec(
+        dir.path(),
+        "exec 3<&0; /bin/sleep 30 <&3 >/dev/null 2>&1 & exit 0",
+    );
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(8),
+        run_with_checked_stdin(
+            launch,
+            Instant::now() + Duration::from_secs(2),
+            CancelSignal::new(),
+        ),
+    )
+    .await
+    .expect("the read end cannot delay the caller beyond its deadline and cleanup");
+    assert!(matches!(
+        outcome,
+        Err(ErrorKind::BrokenPipe) | Ok(RunOutcome::TimedOut { .. })
+    ));
+}
+
+#[tokio::test]
+async fn unchecked_stdin_preserves_the_child_exit() {
+    let dir = tempfile::tempdir().expect("private working directory");
+    let launch = large_input_spec(dir.path(), "printf ready");
+    let outcome = run(launch, Instant::now() + READY_LIMIT, CancelSignal::new()).await;
+    assert!(
+        matches!(outcome, RunOutcome::Exited { code: 0, capture, .. } if capture.stdout == b"ready")
+    );
+}
 pub(super) const GONE_LIMIT: Duration = Duration::from_secs(2);
 pub(super) const REAP_BUDGET: Duration = Duration::from_secs(1);
 const FAR: Duration = Duration::from_secs(60);

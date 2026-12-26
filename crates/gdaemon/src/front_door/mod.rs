@@ -5,6 +5,8 @@ pub mod admission;
 pub mod auth;
 pub mod browser_testing;
 pub mod challenge;
+#[cfg(unix)]
+mod checkout_reads;
 pub mod claims;
 pub mod compare;
 pub mod cors;
@@ -48,6 +50,7 @@ use proxy::ProxyClient;
 use routes::RouteTable;
 
 use crate::websocket::broker::BroadcastBroker;
+use crate::websocket::lifetime::changes_credentials;
 use crate::websocket::transport::NativeWs;
 
 /// Shared state for one listener: its backend target and the proxy client.
@@ -302,6 +305,23 @@ impl FrontDoor {
                         Err(response) => return *response,
                     };
                 }
+                // This startup flag records that the Projects family was selected Native.
+                #[cfg(unix)]
+                if node.serves_attachments
+                    && request.method() == axum::http::Method::GET
+                    && !ws::is_upgrade(request.headers())
+                    && let Some(operation) = gobby_projects::node_admission::checkout_read(path)
+                {
+                    if !decoded.round_trips() {
+                        return request_path::refused();
+                    }
+                    return checkout_reads::serve(
+                        node.clone(),
+                        operation,
+                        request_path::for_native(request),
+                    )
+                    .await;
+                }
                 return if ws::is_upgrade(request.headers()) {
                     node.relay.splice(request, *ws_listener).await
                 } else if node.serves_chat_history
@@ -360,13 +380,19 @@ impl FrontDoor {
         } else if preflight && !upgrade {
             claims::forward_preflight(backend_state, request).await
         } else {
+            let credentials = changes_credentials(request.method(), &request_path::of(&request));
             // The request keeps the serve pool's write fence as it stands now, so a lease
             // reacquired while it runs never lends it the new epoch.
             let served = serve_backend(backend_state, table, peer, request);
-            match backend_state.context.serve_pool() {
+            let response = match backend_state.context.serve_pool() {
                 Some(pool) => pool.capture_fence().scope(served).await,
                 None => served.await,
+            };
+            // Answered here or by Python, the change is made: open sockets prove theirs now.
+            if credentials && response.status().is_success() {
+                backend_state.native_ws.recheck_credentials();
             }
+            response
         };
         // CORS skips WebSocket upgrades, as Starlette's does.
         if !upgrade && response.extensions().get::<proxy::FromBackend>().is_none() {

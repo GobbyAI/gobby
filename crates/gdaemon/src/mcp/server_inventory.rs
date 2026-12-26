@@ -45,8 +45,8 @@ impl HookDiscovery for ServerInventory<'_> {
                 .pool
                 .get()
                 .await
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "MCP server inventory connection unavailable");
+                .inspect_err(|_| {
+                    tracing::warn!("MCP server inventory connection unavailable");
                 })
                 .ok()?;
             // The project row shadows its global equivalent, including disabled rows.
@@ -59,8 +59,8 @@ impl HookDiscovery for ServerInventory<'_> {
                     &[&project, &GLOBAL_PROJECT_ID],
                 )
                 .await
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "MCP server inventory read failed");
+                .inspect_err(|_| {
+                    tracing::warn!("MCP server inventory read failed");
                 })
                 .ok()?;
             // Python's compact listing (mcp_proxy/server_list.py): every row names its state, and
@@ -75,8 +75,8 @@ impl HookDiscovery for ServerInventory<'_> {
             for row in rows {
                 let name: &str = row
                     .try_get(0)
-                    .inspect_err(|error| {
-                        tracing::warn!(%error, "MCP server inventory row invalid");
+                    .inspect_err(|_| {
+                        tracing::warn!("MCP server inventory row invalid");
                     })
                     .ok()?;
                 if fnmatchcase(name, name_filter) {

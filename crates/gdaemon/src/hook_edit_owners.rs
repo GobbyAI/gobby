@@ -27,7 +27,7 @@ use crate::hook_handlers::shell_receipts::{lock_checkout, overlaps};
 use ledger::{CALLS, EDIT_KEYS};
 
 pub(crate) use claim::ClaimSpent;
-pub(crate) use ledger::edit_call_key;
+pub(crate) use ledger::{checkout_task, edit_call_key};
 
 mod claim;
 mod ledger;

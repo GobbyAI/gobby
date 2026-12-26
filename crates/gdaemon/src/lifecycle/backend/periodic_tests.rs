@@ -15,6 +15,8 @@ mod code_index_registration;
 mod cron_ownership;
 #[path = "periodic_tests/dream_retention.rs"]
 mod dream_retention;
+#[path = "periodic_tests/memory_background.rs"]
+mod memory_background;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]

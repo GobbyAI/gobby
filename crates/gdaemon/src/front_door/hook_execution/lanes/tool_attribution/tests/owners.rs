@@ -36,6 +36,8 @@ use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 mod claim_fence;
+#[cfg(unix)]
+mod formatter;
 
 const CALL: &str = "call-1";
 const PATCH: &str =

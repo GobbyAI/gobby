@@ -229,22 +229,11 @@ impl BackendSupervisor {
         let order = if let WorkerHandshake::Ready(_) = handshake {
             self.initialize_worker(&mut channel, session, progress)
                 .await?;
-            run_worker_start(
-                &mut channel,
-                session,
-                if self.recovery_driver().is_some() {
-                    self.service_order
-                } else {
-                    self.service_list()
-                },
-                self.lifespan_list(),
-                self.recovery_driver(),
-                &**progress,
-                // The marker found before this spawn is cleared once its listener is bound.
-                &|| at_spawn.clear_at_bind(),
-            )
+            // The marker found before this spawn is cleared once its listener is bound.
+            self.start_services(&mut channel, session, progress, &|| {
+                at_spawn.clear_at_bind()
+            })
             .await?
-            .order
         } else {
             None
         };
@@ -252,6 +241,32 @@ impl BackendSupervisor {
             return Err(WorkerStartError::from_fence("worker_start", fence));
         }
         Ok(order)
+    }
+
+    pub(crate) async fn start_services<C: WorkerChannel>(
+        &self,
+        channel: &mut C,
+        session: &mut WorkerSession,
+        progress: &StartupProgress,
+        on_bound: &(dyn Fn() + Sync),
+    ) -> Result<Option<OrderReport>, WorkerStartError> {
+        let driver = self.recovery_driver();
+        let list = if driver.is_some() {
+            self.service_order
+        } else {
+            self.service_list()
+        };
+        Ok(run_worker_start(
+            channel,
+            session,
+            list,
+            self.lifespan_list(),
+            driver,
+            progress,
+            on_bound,
+        )
+        .await?
+        .order)
     }
 
     pub(super) async fn supervise_handshake(

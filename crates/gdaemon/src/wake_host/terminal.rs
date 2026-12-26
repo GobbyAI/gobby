@@ -21,11 +21,13 @@ use gobby_terminals::write::verified_submit::{
     VerifiedWrite, VerifiedWriteGuard,
 };
 use gobby_terminals::write::{Coordinator, Refusal, Stage};
+use gobby_terminals::ws::TerminalHandle;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::{NativeAttentionHost, TARGET};
+use crate::run_terminal::RunHost;
 
 #[cfg(test)]
 #[path = "terminal/tests.rs"]
@@ -73,6 +75,10 @@ pub struct TerminalHandles {
     pub turn: Arc<dyn TurnProbe>,
     pub foreground: Arc<dyn PaneForeground>,
     pub attention: Arc<AttentionStore>,
+    /// The terminal host an attention answer reads its prompt from.
+    pub screen: Arc<dyn RunHost>,
+    /// The bound terminal lease, whose effects name a machine's owner.
+    pub lease: Arc<TerminalHandle>,
 }
 
 impl TerminalHandles {
@@ -136,7 +142,7 @@ pub(super) struct PaneIdentity {
 }
 
 impl PaneIdentity {
-    fn of(terminal: &Terminal) -> Self {
+    pub(super) fn of(terminal: &Terminal) -> Self {
         Self {
             id: terminal.id,
             machine_id: terminal.machine_id,
@@ -148,7 +154,7 @@ impl PaneIdentity {
     }
 
     /// `terminal` is this pane, live: no replacement attempt, process, host or locator.
-    fn is_live(&self, terminal: &Terminal) -> bool {
+    pub(super) fn is_live(&self, terminal: &Terminal) -> bool {
         terminal.state == State::Live
             && terminal.id == self.id
             && terminal.machine_id == self.machine_id

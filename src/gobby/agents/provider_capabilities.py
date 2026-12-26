@@ -51,6 +51,8 @@ PROVIDER_CAPABILITIES: dict[str, ProviderCapabilities] = {
         reasoning_flag="claude-effort",
         sandbox=True,
         sensitive_path_enforcement=False,
+        # ``agy --print`` exits at the end of its turn.
+        headless_spawn=True,
     ),
 }
 
@@ -85,7 +87,7 @@ def agent_run_is_headless(agent_run: object) -> bool:
     if not isinstance(provider, str):
         return False
     metadata = getattr(agent_run, "resume_metadata_json", None)
-    if provider == "grok" and isinstance(metadata, Mapping):
+    if provider in {"agy", "grok"} and isinstance(metadata, Mapping):
         if metadata.get("provider_cli_mode") == "terminal":
             return False
     return provider_capabilities(provider).headless_spawn

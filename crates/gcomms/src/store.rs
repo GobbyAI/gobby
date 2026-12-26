@@ -235,18 +235,19 @@ pub async fn upsert_inbound_identity(
     } else {
         None
     };
-    let client = pool.get().await?;
-    let row = client.query_one(
-        "INSERT INTO comms_identities (id, channel_id, external_user_id, external_username, session_id, metadata_json) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (channel_id, external_user_id) DO UPDATE SET \
-         external_username = COALESCE(EXCLUDED.external_username, comms_identities.external_username), \
-         session_id = CASE WHEN $7 THEN EXCLUDED.session_id ELSE comms_identities.session_id END, \
-         metadata_json = comms_identities.metadata_json || EXCLUDED.metadata_json, updated_at = now() \
-         RETURNING id",
-        &[&identity.id, &identity.channel_id, &identity.external_user_id, &identity.external_username, &session, &metadata, &link_session],
-    ).await?;
-    Ok(row.try_get("id")?)
+    pool.transaction(None, async |tx| {
+        let row = tx.query_one(
+            "INSERT INTO comms_identities (id, channel_id, external_user_id, external_username, session_id, metadata_json) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (channel_id, external_user_id) DO UPDATE SET \
+             external_username = COALESCE(EXCLUDED.external_username, comms_identities.external_username), \
+             session_id = CASE WHEN $7 THEN EXCLUDED.session_id ELSE comms_identities.session_id END, \
+             metadata_json = comms_identities.metadata_json || EXCLUDED.metadata_json, updated_at = now() \
+             RETURNING id",
+            &[&identity.id, &identity.channel_id, &identity.external_user_id, &identity.external_username, &session, &metadata, &link_session],
+        ).await?;
+        Ok(row.try_get("id")?)
+    }).await
 }
 
 /// Link the identity `identity_id` to `session_id`, or unlink it with `None`, as Python's
@@ -257,15 +258,16 @@ pub async fn set_identity_session(
     identity_id: &str,
     session_id: Option<Uuid>,
 ) -> Result<(), StoreError> {
-    let client = pool.get().await?;
-    client
-        .execute(
+    pool.transaction(None, async |tx| {
+        tx.execute(
             "UPDATE comms_identities SET session_id = $1, updated_at = now() \
              WHERE id = $2::text::uuid AND session_id IS DISTINCT FROM $1",
             &[&session_id, &identity_id],
         )
         .await?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Python's set statement (`storage/communications.py:139-151`): the server merges one
@@ -304,27 +306,27 @@ pub async fn set_telegram_agent_target(
     conversation_id: &str,
     session_id: Option<Uuid>,
 ) -> Result<(), StoreError> {
-    let client = pool.get().await?;
-    match session_id {
-        Some(session_id) => {
-            let session_id = session_id.to_string();
-            client
-                .execute(
+    pool.transaction(None, async |tx| {
+        match session_id {
+            Some(session_id) => {
+                let session_id = session_id.to_string();
+                tx.execute(
                     SET_TELEGRAM_AGENT_TARGET,
                     &[&channel_id, &conversation_id, &session_id],
                 )
                 .await?;
-        }
-        None => {
-            client
-                .execute(
+            }
+            None => {
+                tx.execute(
                     CLEAR_TELEGRAM_AGENT_TARGET,
                     &[&channel_id, &conversation_id],
                 )
                 .await?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Python's `list_messages` statement (`storage/communications.py:551-577`): each filter
@@ -405,9 +407,8 @@ pub async fn recover_operator_messages(
     pool: &Pool,
     channel_id: Uuid,
 ) -> Result<Vec<CommsMessage>, StoreError> {
-    let client = pool.get().await?;
-    client
-        .execute(
+    pool.transaction(None, async |tx| {
+        tx.execute(
             "UPDATE comms_messages AS msg
              SET session_id = mailbox.to_session,
                  metadata_json = msg.metadata_json - 'operator_pending'
@@ -418,18 +419,20 @@ pub async fn recover_operator_messages(
             &[&channel_id],
         )
         .await?;
-    let rows = client
-        .query(
-            &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM comms_messages
-                 WHERE channel_id = $1 AND direction = 'inbound'
-                   AND metadata_json @> '{{\"operator_pending\":true}}'::jsonb
-                 ORDER BY created_at, id"
-            ),
-            &[&channel_id],
-        )
-        .await?;
-    rows.iter().map(message).collect()
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM comms_messages
+                     WHERE channel_id = $1 AND direction = 'inbound'
+                       AND metadata_json @> '{{\"operator_pending\":true}}'::jsonb
+                     ORDER BY created_at, id"
+                ),
+                &[&channel_id],
+            )
+            .await?;
+        rows.iter().map(message).collect()
+    })
+    .await
 }
 
 /// Completes an operator row against its effective session.
@@ -438,16 +441,17 @@ pub async fn complete_operator_message(
     message_id: Uuid,
     session_id: Uuid,
 ) -> Result<(), StoreError> {
-    pool.get()
-        .await?
-        .execute(
+    pool.transaction(None, async |tx| {
+        tx.execute(
             "UPDATE comms_messages
              SET session_id = $2, metadata_json = metadata_json - 'operator_pending'
              WHERE id = $1",
             &[&message_id, &session_id],
         )
         .await?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Records the first question disposition of a pending inbound row.
@@ -457,19 +461,63 @@ pub async fn claim_operator_question(
 ) -> Result<bool, StoreError> {
     let (message_id, channel_id) = claim.row_ids();
     let marker = serde_json::to_value(claim).map_err(StoreError::QuestionClaim)?;
-    let written = pool
-        .get()
-        .await?
-        .execute(
-            "UPDATE comms_messages
-             SET metadata_json = jsonb_set(metadata_json, '{operator_question}', $3)
-             WHERE id = $1 AND channel_id = $2 AND direction = 'inbound'
-               AND metadata_json @> '{\"operator_pending\":true}'::jsonb
-               AND NOT metadata_json ? 'operator_question'",
-            &[&message_id, &channel_id, &marker],
+    pool.transaction(None, async |tx| {
+        let written = tx
+            .execute(
+                "UPDATE comms_messages
+                 SET metadata_json = jsonb_set(metadata_json, '{operator_question}', $3)
+                 WHERE id = $1 AND channel_id = $2 AND direction = 'inbound'
+                   AND metadata_json @> '{\"operator_pending\":true}'::jsonb
+                   AND NOT metadata_json ? 'operator_question'",
+                &[&message_id, &channel_id, &marker],
+            )
+            .await?;
+        Ok(written == 1)
+    })
+    .await
+}
+
+/// Marks the waiting row `message_id` with the offline notice of its conversation. `false`
+/// when the row no longer waits, or a waiting row of the conversation already has the mark.
+///
+/// The channel row serializes the claims: two of them may name different rows, which the
+/// update's own row locks would not order.
+pub async fn claim_offline_notice(
+    pool: &Pool,
+    channel_id: Uuid,
+    conversation_id: &str,
+    message_id: Uuid,
+) -> Result<bool, StoreError> {
+    pool.transaction(None, async |tx| {
+        tx.execute(
+            "SELECT 1 FROM comms_channels WHERE id = $1 FOR NO KEY UPDATE",
+            &[&channel_id],
         )
         .await?;
-    Ok(written == 1)
+        // The conversation of a row is `telegram_actions::conversation_key`.
+        let marked = tx
+            .execute(
+                "UPDATE comms_messages AS msg
+                 SET metadata_json = msg.metadata_json || '{\"offline_notice\":true}'::jsonb
+                 WHERE msg.id = $1 AND msg.channel_id = $2 AND msg.direction = 'inbound'
+                   AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb
+                   AND NOT msg.metadata_json ? 'offline_notice'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM comms_messages AS other
+                     WHERE other.channel_id = $2 AND other.direction = 'inbound'
+                       AND other.metadata_json @> '{\"operator_pending\":true}'::jsonb
+                       AND other.metadata_json ? 'offline_notice'
+                       AND COALESCE(
+                         NULLIF(other.metadata_json->>'conversation_id', ''),
+                         'dm:' || (other.metadata_json->>'chat_id')
+                       ) = $3
+                   )",
+                &[&message_id, &channel_id, &conversation_id],
+            )
+            .await?;
+        Ok(marked == 1)
+    })
+    .await
 }
 
 /// Python's `get_message_by_platform_id` statement with its optional filters written as

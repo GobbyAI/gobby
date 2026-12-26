@@ -124,8 +124,8 @@ impl HubAgentPrompts {
     ) -> String {
         self.help_text(project, session, prefix)
             .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(?project, %error, "Gobby help unavailable");
+            .unwrap_or_else(|_| {
+                tracing::warn!(?project, "Gobby help unavailable");
                 help_unavailable()
             })
     }
