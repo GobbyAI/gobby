@@ -5,9 +5,9 @@
 use std::path::Path;
 
 use gobby_core::host_usage::file_identity;
+use gobby_core::installed_set::promotion::generations::GenerationLock;
 use serde_json::Value;
 
-use super::gdaemon_exec::Gdaemon;
 use super::operator::OperatorOutput;
 use super::operator_dispatch::OperatorContext;
 use super::postgres_admin::{capture_native, failure, text, unknown_option, usage_error};
@@ -48,23 +48,33 @@ fn run_installed(
     refusal: impl FnOnce() -> Option<&'static str>,
     mut capture: impl FnMut(&Path, &[&str]) -> Result<OperatorOutput, CommandError>,
 ) -> OperatorOutput {
-    let mut candidate: Option<(Gdaemon, (u64, u64))> = None;
+    let mut candidate = None;
+    let mut replaced = false;
     run_with(arguments, refusal, |args| {
         let changed =
             || CommandError::connection("Error: gdaemon generation could not be confirmed");
+        if replaced {
+            return Err(changed());
+        }
         if candidate.is_none() {
             let daemon = context.gdaemon()?;
+            // Managed promotions take this lock. A daemon found on PATH may be read-only.
+            let lock = if daemon.path().parent() == Some(context.bin_dir.as_path()) {
+                Some(GenerationLock::acquire(&context.bin_dir).map_err(|_| changed())?)
+            } else {
+                None
+            };
             let identity = file_identity(daemon.path()).ok_or_else(changed)?;
-            candidate = Some((daemon, identity));
+            candidate = Some((daemon, identity, lock));
         }
-        let (daemon, identity) = candidate.as_ref().ok_or_else(changed)?;
+        let (daemon, identity, _lock) = candidate.as_ref().ok_or_else(changed)?;
         if file_identity(daemon.path()) != Some(*identity) {
             return Err(changed());
         }
         let output = capture(daemon.path(), args)?;
-        if args == ["schema", "version", "--json"]
-            && file_identity(daemon.path()) != Some(*identity)
-        {
+        replaced = file_identity(daemon.path()) != Some(*identity);
+        // Keep a successful apply result so a replacement reports an unconfirmed version.
+        if replaced && args == ["schema", "version", "--json"] {
             return Err(changed());
         }
         Ok(output)
@@ -130,7 +140,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use gobby_core::durable_file::try_exclusive_lock;
-    use gobby_core::installed_set::promotion::generations::GenerationLock;
 
     use super::*;
 
