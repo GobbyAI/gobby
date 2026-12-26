@@ -276,6 +276,8 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "apply_agent_definition".to_owned(),
             "send_attachment".to_owned(),
             "get_attachment".to_owned(),
+            "can_spawn_agent".to_owned(),
+            "evaluate_spawn".to_owned(),
             "spawn_agent".to_owned(),
         ],
     ));
@@ -526,7 +528,9 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         "apply_agent_definition",
         "send_attachment",
         "get_attachment",
-        "spawn_agent"
+        "can_spawn_agent",
+        "evaluate_spawn",
+        "spawn_agent",
     ]));
     let backends = BackendTable::compiled_default(&registry);
     for (name, read_only) in [

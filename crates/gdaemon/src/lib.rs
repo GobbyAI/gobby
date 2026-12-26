@@ -7,6 +7,7 @@ pub mod agent_effects;
 #[cfg(unix)]
 pub mod agent_prompt_sweep;
 pub mod agent_spawn;
+pub(crate) mod agent_spawn_facts;
 pub mod agent_spawn_preview;
 mod agent_tools;
 pub use agent_tools::install_assignment_notifier;
