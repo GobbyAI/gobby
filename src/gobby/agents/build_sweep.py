@@ -17,6 +17,8 @@ from enum import StrEnum
 from functools import partial
 from pathlib import Path
 
+import psutil
+
 from gobby.agents.cargo_target import checkout_component
 from gobby.agents.constants import agent_home_cache_root
 
@@ -50,6 +52,7 @@ class SweepFinding:
     detail: str = ""
     session: int | None = None
     age_seconds: int | None = None
+    profile_files: tuple[str, ...] = ()
 
 
 def sweep_build_root(
@@ -349,7 +352,6 @@ _RUSTC_INFO = ".rustc_info.json"
 _WORKSPACE_SESSION = re.compile(r"session-([1-9][0-9]*)")
 _TARGET_TRIPLE = re.compile(r"[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+){2,4}")
 _PROFILE_LOCKS = frozenset({".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"})
-_PROFILE_OUTPUT_DIRS = frozenset({".fingerprint", "build", "deps", "examples", "incremental"})
 _FOREIGN_WORKSPACE_ENTRIES = frozenset({".git", ".gobby-checkout", "gobby-test-srt-home"})
 
 
@@ -417,37 +419,58 @@ def _workspace_targets(project: Path) -> Iterator[tuple[int, Path]]:
                     os.close(fd)
 
 
-def _workspace_output_entry(
-    path: tuple[str, ...], info: os.stat_result, siblings: set[str]
-) -> bool:
-    """Recognize Cargo profile roots and their generated output sections."""
-    is_dir = stat.S_ISDIR(info.st_mode)
-    if path[-1] in _FOREIGN_WORKSPACE_ENTRIES or (not is_dir and not stat.S_ISREG(info.st_mode)):
-        return False
-    if _TARGET_TRIPLE.fullmatch(path[0]):
-        if len(path) == 1:
-            return is_dir
-        path = path[1:]
-    if len(path) == 1:
-        if is_dir:
-            return path[0] in (*_PROFILES, "tmp")
-        return path[0] in (_CACHE_TAG, _RUSTC_INFO)
-    if path[0] not in _PROFILES:
-        return False
-    name = path[-1]
-    if len(path) == 2:
-        if is_dir:
-            return name in _PROFILE_OUTPUT_DIRS
-        return (
-            (name in _PROFILE_LOCKS and info.st_size == 0)
-            or (name.endswith(".d") and (name[:-2] in siblings or f"{name[:-2]}.rlib" in siblings))
-            or (f"{name}.d" in siblings and _is_executable_file(info))
-            or (
-                name.endswith((".rlib", ".dylib", ".so", ".a"))
-                and f"{Path(name).stem}.d" in siblings
+def _workspace_mounts() -> tuple[Path, ...]:
+    partitions = psutil.disk_partitions(all=True)
+    if not partitions:
+        raise ValueError("Cargo target mount points could not be checked")
+    mounts = (Path(partition.mountpoint) for partition in partitions)
+    return tuple(mount for mount in mounts if mount != mount.parent)
+
+
+def _check_workspace_mounts(folder: Path, mounts: Iterable[Path]) -> None:
+    for mount in mounts:
+        if folder.is_relative_to(mount) or mount.is_relative_to(folder):
+            raise ValueError(f"Cargo target crosses a mount point: {mount}")
+
+
+def _check_workspace_git_index(folder: Path) -> None:
+    """Fail closed for tracked paths, selecting each enclosing repository by location."""
+    for ancestor in folder.parents:
+        try:
+            (ancestor / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "--no-pager",
+                    "--no-optional-locks",
+                    "-C",
+                    str(ancestor),
+                    "--git-dir=.git",
+                    "--work-tree=.",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "ls-files",
+                    "--cached",
+                    "-z",
+                    "--",
+                    f":(icase,literal){folder.relative_to(ancestor)}",
+                ],
+                env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+                capture_output=True,
+                timeout=10,
+                check=False,
             )
-        )
-    return path[1] in _PROFILE_OUTPUT_DIRS
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("Cargo target Git index could not be checked") from exc
+        if result.returncode or result.stderr:
+            raise ValueError("Cargo target Git index could not be checked")
+        if result.stdout:
+            raise ValueError("Git tracks files in the Cargo target")
 
 
 def _entry_identity(info: os.stat_result) -> tuple[int, ...]:
@@ -467,39 +490,77 @@ class _WorkspaceInventory:
     newest: float
     entries: dict[tuple[str, ...], tuple[int, ...]]
     locks: list[tuple[str, ...]]
+    profile_files: list[str]
     problem: str = ""
 
 
 def _workspace_inventory(fd: int) -> _WorkspaceInventory:
     root = os.fstat(fd)
-    inventory = _WorkspaceInventory(0, root.st_mtime, {(): _entry_identity(root)}, [])
+    inventory = _WorkspaceInventory(0, root.st_mtime, {(): _entry_identity(root)}, [], [])
     try:
         if _read_small_file(fd, _CACHE_TAG, len(_CACHE_SIGNATURE)) != _CACHE_SIGNATURE:
             inventory.problem = "unrecognized Cargo cache tag"
             return inventory
     except FileNotFoundError:
         inventory.problem = "missing Cargo cache tag"
+    if not inventory.problem:
+        try:
+            if not _read_small_file(fd, _RUSTC_INFO, 1):
+                inventory.problem = "empty Cargo rustc metadata"
+        except FileNotFoundError:
+            inventory.problem = "missing Cargo rustc metadata"
     counted_links: set[tuple[int, int]] = set()
+    profiles: set[tuple[str, ...]] = set()
 
-    def scan(parent: int, prefix: tuple[str, ...]) -> None:
+    def refuse_output(path: tuple[str, ...]) -> None:
+        if not inventory.problem:
+            inventory.problem = f"unrecognized Cargo output: {'/'.join(path)}"
+
+    def scan(parent: int, prefix: tuple[str, ...], profile: tuple[str, ...] = ()) -> None:
         names = set(os.listdir(parent))
+        triple_root = len(prefix) == 1 and bool(_TARGET_TRIPLE.fullmatch(prefix[0]))
+        if not profile and prefix:
+            could_be_profile = len(prefix) == 1 or (
+                len(prefix) == 2 and bool(_TARGET_TRIPLE.fullmatch(prefix[0]))
+            )
+            if could_be_profile and (prefix[-1] in _PROFILES or names & _PROFILE_LOCKS):
+                profile = prefix
+                profiles.add(profile)
+            elif not (triple_root or prefix == ("tmp",)):
+                refuse_output(prefix)
         for name in sorted(names):
             path = (*prefix, name)
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             inventory.entries[path] = _entry_identity(info)
             inventory.newest = max(inventory.newest, info.st_mtime)
             local = info.st_dev == root.st_dev
-            valid = local and _workspace_output_entry(path, info, names)
-            if not valid and not inventory.problem:
-                inventory.problem = f"unrecognized Cargo output: {'/'.join(path)}"
-            if stat.S_ISDIR(info.st_mode):
+            directory = stat.S_ISDIR(info.st_mode)
+            regular = stat.S_ISREG(info.st_mode)
+            link = stat.S_ISLNK(info.st_mode)
+            is_lock = bool(profile) and prefix == profile and name in _PROFILE_LOCKS
+            if not local or name.casefold() in _FOREIGN_WORKSPACE_ENTRIES:
+                refuse_output(path)
+            elif is_lock:
+                if regular and info.st_size == 0:
+                    inventory.locks.append(path)
+                else:
+                    refuse_output(path)
+            elif profile and (directory or regular or link):
+                if prefix == profile and not directory:
+                    inventory.profile_files.append("/".join(path))
+            elif not (
+                (directory or regular and name in (_CACHE_TAG, _RUSTC_INFO))
+                and (not prefix or triple_root)
+            ):
+                refuse_output(path)
+            if directory:
                 if not local:
                     continue
                 child = os.open(name, _DIR_FLAGS, dir_fd=parent)
                 try:
                     if _entry_identity(os.fstat(child)) != _entry_identity(info):
                         raise ValueError("Cargo output changed during discovery")
-                    scan(child, path)
+                    scan(child, path, profile)
                 finally:
                     os.close(child)
             else:
@@ -508,13 +569,8 @@ def _workspace_inventory(fd: int) -> _WorkspaceInventory:
                     inventory.size += info.st_size
                 if info.st_nlink > 1:
                     counted_links.add(inode)
-                if valid and name in _PROFILE_LOCKS:
-                    inventory.locks.append(path)
 
     scan(fd, ())
-    profiles = {
-        path for path in inventory.entries if path and path[-1] in _PROFILES and len(path) <= 2
-    }
     if not inventory.problem and (
         not profiles or not profiles <= {entry[:-1] for entry in inventory.locks}
     ):
@@ -571,13 +627,16 @@ def _remove_workspace_build(
 ) -> None:
     """Unlink only inventoried entries, through pinned directory descriptors."""
     confirm()
+    _check_workspace_mounts(folder, _workspace_mounts())
     anchor = Path(folder.anchor)
     parent = _open_dir_nofollow(anchor, folder.parent)
     try:
         fd = os.open(folder.name, _DIR_FLAGS, dir_fd=parent)
         try:
-            if _workspace_inventory(fd).entries != inventory.entries:
+            current = _workspace_inventory(fd)
+            if current.problem or current.entries != inventory.entries:
                 raise ValueError("Cargo output changed after the process check")
+            _check_workspace_git_index(folder)
             unlinked: set[tuple[int, int]] = set()
 
             def verify_root() -> None:
@@ -593,7 +652,7 @@ def _remove_workspace_build(
                 verify_root()
                 _verify_workspace_directory(owner, name, directory)
                 # Keep held locks and the identifying cache tag until their payload is gone.
-                markers = _PROFILE_LOCKS | {_CACHE_TAG}
+                markers = _PROFILE_LOCKS | {_CACHE_TAG, _RUSTC_INFO}
                 for name in sorted(os.listdir(directory), key=markers.__contains__):
                     path = (*prefix, name)
                     info = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -657,12 +716,20 @@ def sweep_workspace_builds(
 
     clock = time.time()
     findings = []
+    try:
+        mounts = _workspace_mounts()
+    except (OSError, ValueError, psutil.Error):
+        mounts = None
     # Close the discovery descriptors before checking whether anything is open.
     for session, folder in list(_workspace_targets(project)):
         size = 0
         age = None
         detail = ""
+        profile_files: tuple[str, ...] = ()
         try:
+            if mounts is None:
+                raise ValueError("Cargo target mount points could not be checked")
+            _check_workspace_mounts(folder, mounts)
             fd = _open_dir_nofollow(Path(project.anchor), folder)
             try:
                 inventory = _workspace_inventory(fd)
@@ -674,21 +741,19 @@ def sweep_workspace_builds(
                 raise ValueError(inventory.problem)
             if session not in sessions:
                 raise ValueError("no local session record")
+            _check_workspace_git_index(folder)
             if not sessions[session] and age < WORKSPACE_QUIET_SECONDS:
                 action = SweepAction.KEEP_RECENT
-            elif apply:
+            else:
                 with _lock_workspace_build(folder, inventory) as lock_fds:
                     if _workspace_folder_in_use(folder, lock_fds):
                         raise ValueError("folder is in use or open files could not be checked")
-
-                    _remove_workspace_build(folder, inventory, partial(confirm, session))
-                action = SweepAction.REMOVED
-            elif _workspace_folder_in_use(folder):
-                raise ValueError("folder is in use or open files could not be checked")
-            else:
-                action = SweepAction.WOULD_REMOVE
-        except (OSError, ValueError) as exc:
+                    if apply:
+                        _remove_workspace_build(folder, inventory, partial(confirm, session))
+                action = SweepAction.REMOVED if apply else SweepAction.WOULD_REMOVE
+                profile_files = tuple(inventory.profile_files)
+        except (OSError, ValueError, psutil.Error) as exc:
             action = SweepAction.REFUSED
             detail = str(exc)
-        findings.append(SweepFinding(folder, action, size, detail, session, age))
+        findings.append(SweepFinding(folder, action, size, detail, session, age, profile_files))
     return findings

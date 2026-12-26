@@ -42,6 +42,9 @@ def build_sweep(ctx: click.Context, apply: bool, as_json: bool) -> None:
     """Sweep orphaned cache trees and idle Cargo output in this project's workspaces.
 
     Workspace cleanup covers numbered session directories, including history.
+    Eligible Cargo targets are removed with all profile output, including
+    ordinary files and links. Links are unlinked without following them.
+    The report lists files directly under each eligible profile.
     The rotating current/ directory of a persistent agent is excluded.
     """
     runtime = get_cli_runtime(ctx)
@@ -75,6 +78,7 @@ def build_sweep(ctx: click.Context, apply: bool, as_json: bool) -> None:
                     if finding.session is not None
                     else {}
                 ),
+                **({"profile_files": finding.profile_files} if finding.profile_files else {}),
             }
             for finding in findings
         ]
@@ -86,6 +90,8 @@ def build_sweep(ctx: click.Context, apply: bool, as_json: bool) -> None:
             age = f"{finding.age_seconds}s" if finding.age_seconds is not None else "unknown"
             detail = f"  session #{finding.session} age {age}{detail}"
         click.echo(f"{finding.action.value:<13} {finding.size_bytes:>12} {finding.path}{detail}")
+        for profile_file in finding.profile_files:
+            click.echo(f"  profile file {json_dumps(profile_file)}")
 
 
 def _workspace_inputs(

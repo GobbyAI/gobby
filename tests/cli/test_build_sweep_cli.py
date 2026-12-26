@@ -262,7 +262,10 @@ def test_cargo_profiles_own_their_generated_output_directories(
     assert not target.exists(), result.output
 
 
-@pytest.mark.skipif(shutil.which("cargo") is None, reason="requires a local Cargo build")
+@pytest.mark.skipif(
+    shutil.which("cargo") is None or shutil.which("lsof") is None,
+    reason="requires a local Cargo build and open-file probe",
+)
 def test_apply_removes_real_cargo_profile_without_following_links(
     runtime: _FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -307,7 +310,6 @@ def test_apply_removes_real_cargo_profile_without_following_links(
     (generated.parent / "linked-file").symlink_to(outside_file)
     (generated.parent / "linked-directory").symlink_to(outside_dir, target_is_directory=True)
     _use_workspace(monkeypatch, project, {7: True})
-    monkeypatch.setattr(sweep, "_workspace_folder_in_use", lambda path, lock_fds=(): False)
 
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
@@ -414,7 +416,11 @@ def test_workspace_cargo_target_does_not_cross_mount_points(
     result = CliRunner().invoke(build_sweep_cli.build_sweep, ["--apply"])
 
     assert result.exit_code == 0, result.output
-    assert target.is_dir(), result.output
+    assert "Cargo target crosses a mount point" in result.output
+    assert (target / "CACHEDIR.TAG").read_text().startswith("Signature:")
+    assert (target / ".rustc_info.json").read_text() == "{}"
+    assert (target / "debug" / ".cargo-lock").read_bytes() == b""
+    assert (target / "debug" / "deps" / "example-0123456789abcdef.d").read_text() == "build data\n"
 
 
 def test_unavailable_process_probe_keeps_the_target(
