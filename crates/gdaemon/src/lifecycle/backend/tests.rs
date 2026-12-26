@@ -1919,7 +1919,9 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
 mod gate {
     const PRIVATE_RECOVERY_DETAIL: &str = "fixture-private-recovery-detail";
 
-    struct FatalRecovery;
+    struct FatalRecovery {
+        relaunch_could_clear: bool,
+    }
 
     impl gobby_core::recovery_step::NativeRecoveryStep for FatalRecovery {
         fn run<'a>(
@@ -1933,10 +1935,10 @@ mod gate {
                 gobby_core::family::lifecycle::HookError,
             >,
         > {
-            Box::pin(async {
+            Box::pin(async move {
                 Err(gobby_core::family::lifecycle::HookError::Fatal {
                     message: PRIVATE_RECOVERY_DETAIL.into(),
-                    relaunch_could_clear: false,
+                    relaunch_could_clear: self.relaunch_could_clear,
                 })
             })
         }
@@ -1944,6 +1946,30 @@ mod gate {
 
     #[tokio::test]
     async fn no_worker_fatal_recovery_omits_private_error_details() -> anyhow::Result<()> {
+        let (exit, lines) = capture_fatal_recovery(false).await?;
+        assert!(matches!(exit?, SupervisorExit::Refused));
+        assert!(lines.iter().any(|line| line.contains("fixture-recovery")));
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains(PRIVATE_RECOVERY_DETAIL)),
+            "a native recovery failure logged its internal message"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_worker_relaunchable_recovery_returns_a_safe_error() -> anyhow::Result<()> {
+        let (exit, _) = capture_fatal_recovery(true).await?;
+        let error = exit.expect_err("relaunchable recovery ends the supervisor");
+        assert!(error.to_string().contains("fixture-recovery"));
+        assert!(!format!("{error:#}").contains(PRIVATE_RECOVERY_DETAIL));
+        Ok(())
+    }
+
+    async fn capture_fatal_recovery(
+        relaunch_could_clear: bool,
+    ) -> anyhow::Result<(anyhow::Result<SupervisorExit>, Vec<String>)> {
         use crate::lifecycle::recovery::RECOVERY_ORDER;
         use gobby_core::recovery_step::{RecoveryRegistry, StepTiming};
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -1954,7 +1980,9 @@ mod gate {
                 "fixture-recovery",
                 RecoverySlot::HookInboxDrain,
                 StepTiming::EveryStart,
-                Arc::new(FatalRecovery),
+                Arc::new(FatalRecovery {
+                    relaunch_could_clear,
+                }),
             )
             .expect("register the refusing recovery step");
         let driver = Arc::new(RecoveryDriver::new(
@@ -1974,17 +2002,9 @@ mod gate {
         let subscriber = tracing_subscriber::Registry::default().with(lines.clone());
         let _guard = tracing::subscriber::set_default(subscriber);
         let (_stop, stopped) = watch::channel(false);
-        let exit = timeout(Duration::from_secs(5), supervisor.run(stopped)).await??;
-        assert!(matches!(exit, SupervisorExit::Refused));
-        let lines = lines.0.lock().expect("captured lifecycle logs");
-        assert!(lines.iter().any(|line| line.contains("fixture-recovery")));
-        assert!(
-            lines
-                .iter()
-                .all(|line| !line.contains(PRIVATE_RECOVERY_DETAIL)),
-            "a native recovery failure logged its internal message"
-        );
-        Ok(())
+        let exit = timeout(Duration::from_secs(5), supervisor.run(stopped)).await?;
+        let lines = lines.0.lock().expect("captured lifecycle logs").clone();
+        Ok((exit, lines))
     }
 
     struct RetryDrain {

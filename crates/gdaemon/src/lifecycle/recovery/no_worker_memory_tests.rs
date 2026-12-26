@@ -233,6 +233,101 @@ async fn barrier_retry_reruns_dream_reconciliation_after_its_failure() {
     assert_eq!(process.status(ORPHAN).await, "interrupted");
 }
 
+#[tokio::test]
+async fn no_worker_bound_cron_failure_omits_the_underlying_error() {
+    use super::super::tests::capturing;
+    use crate::cron_runtime::{CronBinding, CronLease, CronRuntime, CronSettings};
+    use crate::lifecycle::worker_handshake::RunnerMode;
+    use crate::periodic::AdmissionDeps;
+    use RecoverySlot::{
+        AgentRunReconciliation, CronScheduler, HookBarrierClassification, HookInboxDrain,
+    };
+    use gobby_cron::family::CRON;
+    use gobby_cron::scheduler::{RECONCILIATION_PENDING, SchedulerConfig};
+
+    let db = database().await;
+    let mut process = Process::prepare(&db).await;
+    let _lease = process.acquire(None).await;
+    process.rebind();
+    let fence = process.lease.write_fence().expect("held lease");
+    let entries = vec![ActivationEntry {
+        family: &CRON,
+        backend: RouteBackend::Native,
+    }];
+    let rows = [OwnerRow {
+        keys: CRON_OWNER_KEYS,
+        family: RouteFamily::<()>::name(&CRON),
+        cut: |_| true,
+    }];
+    let owners = OwnerSnapshot::resolve(&rows, &entries, &process.context)
+        .expect("select the native cron owner");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let native = [
+        HookInboxDrain,
+        HookBarrierClassification,
+        AgentRunReconciliation,
+    ]
+    .into_iter()
+    .map(|slot| probe_registration("fixture-prerequisite", slot, &calls))
+    .collect();
+    let driver = RecoveryDriver::new(
+        RECOVERY_ORDER,
+        native,
+        entries,
+        process.context.clone(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        0,
+    );
+    driver.install_owners(Arc::new(owners));
+    let binding = Arc::new(CronBinding::new(
+        Arc::clone(&process.pool),
+        || {
+            Ok(CronSettings {
+                scheduler: SchedulerConfig::default(),
+                running_timeout: Duration::from_secs(60),
+                check_interval_seconds: 1,
+                cleanup_after_days: 7,
+            })
+        },
+        |_, _, _| async { None },
+        |_| async {},
+    ));
+    let runtime = CronRuntime::prepare(
+        RunnerMode::Rust,
+        AdmissionDeps { hub: true },
+        true,
+        RouteBackend::Native,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )
+    .expect("prepare native cron");
+    let cron = CronLease::new(binding, runtime, false, &fence).expect("bind cron to the lease");
+    cron.stop(Duration::from_secs(1)).await;
+    let source = cron
+        .recover()
+        .await
+        .expect_err("the stopped lease refuses cron recovery");
+    assert_eq!(source.to_string(), RECONCILIATION_PENDING);
+    driver.set_cron_lease(Some(cron));
+
+    let (outcome, warnings) =
+        capturing(driver.run_native_round(&process.row, 1, Some(fence.epoch()), || true)).await;
+    let outcome = outcome.expect("run recovery").expect("finish recovery");
+    assert!(outcome.succeeded().contains(&AgentRunReconciliation));
+    assert_eq!(outcome.failed(), [CronScheduler]);
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains(CronScheduler.name()))
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|line| !line.contains(RECONCILIATION_PENDING))
+    );
+}
+
 struct CompletionProbe(AtomicUsize);
 
 impl RouteFamily<FrontDoorState> for CompletionProbe {
