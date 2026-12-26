@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header::DATE};
-use gobby_core::admission::{AgentClaims, ObjectScope};
+use gobby_core::admission::{AgentClaims, InternalCall, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
@@ -40,6 +40,11 @@ use crate::cron_fixture::TestDb;
 
 #[path = "obs_family/metrics_tools.rs"]
 mod metrics_tools;
+#[cfg(unix)]
+#[path = "obs_family/operator_tools.rs"]
+mod operator_tools;
+#[path = "obs_family/prometheus.rs"]
+mod prometheus;
 #[path = "obs_family/usage_ledger.rs"]
 mod usage_ledger;
 
@@ -299,6 +304,15 @@ struct ObsDoor {
 
 impl ObsDoor {
     async fn new(db: &TestDb) -> Result<Self> {
+        Self::with_metrics(db, true, true, None).await
+    }
+
+    async fn with_metrics(
+        db: &TestDb,
+        metrics_enabled: bool,
+        prometheus_enabled: bool,
+        python: Option<Arc<dyn InternalCall>>,
+    ) -> Result<Self> {
         let pool = Arc::new(Pool::build(
             db.url(),
             PoolSettings {
@@ -310,12 +324,22 @@ impl ObsDoor {
         // The recording daemon ran with test_mode set.
         let (config_publisher, config) = config_channel(ConfigEpoch {
             revision: 1,
-            active_values: Arc::new(serde_json::Map::from_iter([(
-                "test_mode".to_owned(),
-                json!(true),
-            )])),
+            active_values: Arc::new(serde_json::Map::from_iter([
+                ("test_mode".to_owned(), json!(true)),
+                (
+                    "telemetry.metrics_enabled".to_owned(),
+                    json!(metrics_enabled),
+                ),
+                (
+                    "telemetry.exporter.prometheus_enabled".to_owned(),
+                    json!(prometheus_enabled),
+                ),
+            ])),
         });
         let mut extensions = Extensions::new();
+        if let Some(python) = python {
+            extensions.insert(python);
+        }
         extensions.insert(gobby_obs::MetricsStarted(
             Instant::now() - Duration::from_secs(45),
         ));
@@ -687,6 +711,118 @@ async fn metric_trace_projections_match_python() -> Result<()> {
     for case in &cases {
         assert_case(&door, case).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn current_metrics_overlays_the_newest_python_snapshot_with_the_backend_down() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let door = ObsDoor::new(&db).await?;
+    let telemetry = Telemetry::global();
+    telemetry.inc_counter(
+        "obs_fixture_live_total",
+        &[("project", "private-observability-fixture")],
+        7,
+    );
+    let older = json!({
+        "counters": {"obs_fixture_old_total": {"value": 12, "labels": {}}},
+        "gauges": {},
+        "histograms": {},
+        "uptime_seconds": 120,
+    });
+    let newest = json!({
+        "counters": {
+            "obs_fixture_live_total": {"value": 90, "labels": {}},
+            "obs_fixture_python_total": {"value": 3, "labels": {}},
+        },
+        "gauges": {"obs_fixture_python_gauge": {"value": 9, "labels": {}}},
+        "histograms": {
+            "obs_fixture_python_seconds": {"count": 2, "sum": 1.5, "buckets": {}, "labels": {}},
+        },
+        "uptime_seconds": 10_000,
+    });
+    db.client
+        .execute(
+            "INSERT INTO metric_snapshots (timestamp, metrics_json) VALUES
+             (now() - interval '2 minutes', $1), (now() - interval '1 minute', $2)",
+            &[&older, &newest],
+        )
+        .await?;
+
+    let cookie = format!("gobby_session={TOKEN}");
+    let case = Case::load("obs_metrics_current_operator".to_owned())?;
+    let reply = door.get(&case_uri(&case)?, Some(&cookie)).await?;
+    case.assert_status(&reply);
+    let metrics = reply.json()?;
+    assert_eq!(
+        metrics["counters"]["obs_fixture_live_total"],
+        json!({"value": 7, "labels": {}})
+    );
+    assert_eq!(
+        metrics["counters"]["obs_fixture_python_total"],
+        newest["counters"]["obs_fixture_python_total"]
+    );
+    assert_eq!(
+        metrics["gauges"]["obs_fixture_python_gauge"],
+        newest["gauges"]["obs_fixture_python_gauge"]
+    );
+    assert_eq!(
+        metrics["histograms"]["obs_fixture_python_seconds"],
+        newest["histograms"]["obs_fixture_python_seconds"]
+    );
+    assert!(metrics["counters"].get("obs_fixture_old_total").is_none());
+    assert!(
+        metrics["uptime_seconds"]
+            .as_f64()
+            .is_some_and(|n| (0.0..10_000.0).contains(&n))
+    );
+    assert!(
+        !metrics
+            .to_string()
+            .contains("private-observability-fixture")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prometheus_retains_documented_native_dimensions_with_the_backend_down() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let door = ObsDoor::new(&db).await?;
+    let telemetry = Telemetry::global();
+    telemetry.inc_counter(
+        "automation_events_total",
+        &[
+            ("component", "cron"),
+            ("outcome", "fired"),
+            ("project", "private-observability-fixture"),
+        ],
+        7,
+    );
+
+    let cookie = format!("gobby_session={TOKEN}");
+    let case = Case::load("obs_admin_metrics_operator".to_owned())?;
+    let reply = door.get(&case_uri(&case)?, Some(&cookie)).await?;
+    case.assert_status(&reply);
+    assert_eq!(
+        reply.headers["content-type"],
+        "text/plain; version=1.0.0; charset=utf-8"
+    );
+    let body = std::str::from_utf8(&reply.bytes)?;
+    assert_eq!(
+        body.lines()
+            .filter(|line| *line == "# TYPE automation_events_total counter")
+            .count(),
+        1
+    );
+    let label_set = "automation_events_total{component=\"cron\",outcome=\"fired\"} ";
+    let value = body
+        .lines()
+        .find_map(|line| line.strip_prefix(label_set))
+        .ok_or_else(|| anyhow::anyhow!("missing cron fired series"))?;
+    assert_eq!(value.parse::<f64>()?, 7.0);
+    assert!(!body.contains("private-observability-fixture"));
     Ok(())
 }
 
