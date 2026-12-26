@@ -67,7 +67,15 @@ fn turn_row_refuses_non_chat_foreign_provider_and_ended_rows() -> Result<()> {
                 .await?;
             assert!(row.is_none(), "foreign or missing session row");
         }
-        for status in ["completed", "expired", "deleted"] {
+        for status in [
+            Some("completed"),
+            Some("expired"),
+            Some("deleted"),
+            Some("cancelled"),
+            Some("closed"),
+            None,
+            Some("unrecognized"),
+        ] {
             pool.transaction(None, async |tx| {
                 tx.execute(
                     "UPDATE sessions SET status = $2 WHERE id = $1",
@@ -82,7 +90,7 @@ fn turn_row_refuses_non_chat_foreign_provider_and_ended_rows() -> Result<()> {
                     lock_turn_row(tx, SESSION, PROJECT, "codex").await
                 })
                 .await?;
-            assert!(row.is_none(), "ended session with status {status}");
+            assert!(row.is_none(), "ineligible session with status {status:?}");
         }
         Ok(())
     })
@@ -155,6 +163,104 @@ async fn wait_for_advisory_waiter(observer: &tokio_postgres::Client) {
             return;
         }
     }
+}
+
+#[test]
+fn turn_row_holds_the_session_without_blocking_a_foreign_key_insert() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        as_chat(&pool).await?;
+        let (observer, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+        let connection = tokio::spawn(connection);
+        observer.batch_execute("SET lock_timeout = '2s'").await?;
+        let lock_sql = "SELECT id FROM sessions WHERE id = $1 FOR UPDATE NOWAIT";
+        pool.transaction(None, async |tx| {
+            let row = lock_turn_row(tx, SESSION, PROJECT, "codex").await?;
+            let conflicting_lock = observer.query_one(lock_sql, &[&SESSION]).await;
+            assert_eq!(
+                conflicting_lock.err().and_then(|error| error.code().cloned()),
+                Some(tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+                "the turn transaction must hold the session row lock"
+            );
+            assert!(row.is_some());
+            let inserted = observer
+                .execute(
+                    "INSERT INTO pending_interactions (id, session_id, kind, provider, payload_json) \
+                     VALUES ($1, $2, 'approval', 'codex', '{}'::jsonb)",
+                    &[&Uuid::new_v4(), &SESSION],
+                )
+                .await
+                .expect("the session row lock must admit foreign key checks");
+            assert_eq!(inserted, 1);
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+        assert_eq!(
+            observer
+                .query_one(lock_sql, &[&SESSION])
+                .await?
+                .get::<_, Uuid>(0),
+            SESSION
+        );
+        drop(observer);
+        connection.await??;
+        Ok(())
+    })
+}
+
+#[test]
+fn turn_row_rechecks_the_status_after_the_row_lock_wait() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        as_chat(&pool).await?;
+        let (mut observer, connection) =
+            tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+        let connection = tokio::spawn(connection);
+        let pool = Arc::new(pool);
+        for (status, allowed) in [("active", true), ("expired", false)] {
+            let blocker = observer.transaction().await?;
+            blocker
+                .execute(
+                    "UPDATE sessions SET status = $2 WHERE id = $1",
+                    &[&SESSION, &status],
+                )
+                .await?;
+            let worker = pool.clone();
+            let mut turn = tokio::spawn(async move {
+                worker
+                    .transaction(None, async |tx| {
+                        lock_turn_row(tx, SESSION, PROJECT, "codex").await
+                    })
+                    .await
+            });
+            let waited = tokio::time::timeout(LIMIT, async {
+                tokio::select! {
+                    _ = &mut turn => false,
+                    () = async {
+                        let mut tick = tokio::time::interval(Duration::from_millis(20));
+                        loop {
+                            tick.tick().await;
+                            let row = blocker.query_one(
+                                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() \
+                                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                                &[],
+                            ).await.expect("observe the row lock waiter");
+                            if row.get::<_, bool>(0) {
+                                break;
+                            }
+                        }
+                    } => true,
+                }
+            }).await.expect("turn must reach the row lock");
+            assert!(waited, "turn completed while the session row was locked");
+            blocker.commit().await?;
+            assert_eq!(
+                tokio::time::timeout(LIMIT, turn).await???.is_some(),
+                allowed
+            );
+        }
+        drop(observer);
+        connection.await??;
+        Ok(())
+    })
 }
 
 async fn as_chat(pool: &Pool) -> Result<()> {
