@@ -5293,6 +5293,14 @@ daemon owns that replay, including for mail committed by a run on another machin
 - `MCP gobby-agents:wait_for_coordination`
 - `MCP gobby-agents:wait_for_output`
 
+#### Coordination wait activation (#27431)
+
+- Stop the Python coordination wait delivery loop before starting the native worker.
+- Enable #27405's durable wake dispatcher and replay before startup. Share the dispatcher with #27433. Replay finishes the wake when the shutdown budget expires after its completion message commits.
+- On lease loss or replacement, the lease owner must signal the native worker to stop even with no mailbox or timer traffic. Prove bounded exit for the idle listener before activation.
+
+Native status waits preserve Python's ability to observe the status of an owner session in another project. Registering or cancelling a wait still uses the verified caller's own session.
+
 #### Debt not to port
 
 <!-- gport:kept debt:AG-WAIT -->

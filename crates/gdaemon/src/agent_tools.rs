@@ -23,6 +23,7 @@ mod assignment;
 mod attachment_facts;
 pub(crate) mod attachment_wakes;
 mod attachments;
+pub mod coordination_wait;
 pub(crate) mod daemon_notices;
 mod messaging;
 
@@ -31,6 +32,8 @@ pub(crate) use attachment_facts::MailboxFacts;
 
 const HUB_UNAVAILABLE: &str = "The Gobby PostgreSQL hub is unavailable";
 const ACTIVATION_FAILED: &str = "Agent definition activation failed";
+const SERVER: &str = "gobby-agents";
+const DESCRIPTION: &str = "Agent spawning - start, monitor, and manage subagents";
 
 pub(crate) fn family(
     pool: Arc<Pool>,
@@ -123,11 +126,7 @@ impl ToolFamily for AgentTools {
             self.wakes.clone(),
             self.broker.clone(),
         ));
-        ToolServer::new(
-            "gobby-agents",
-            "Agent spawning - start, monitor, and manage subagents",
-            tools,
-        )
+        ToolServer::new(SERVER, DESCRIPTION, tools)
     }
 }
 
