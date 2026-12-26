@@ -1537,6 +1537,31 @@ async fn the_transcript_path_is_reported_once() {
 // Launch
 
 #[tokio::test]
+async fn claude_default_registry_refuses_without_launching_the_fake() {
+    let rig = Rig::new(TURNS);
+    let hosts = ChatHosts::new(rig.fake.clone());
+    let request = TurnRequest {
+        target: target(),
+        request_id: "first".into(),
+        message_id: None,
+        provider: Some("claude".into()),
+        model: None,
+        content: "hello".into(),
+        content_blocks: Vec::new(),
+        pending: None,
+        live_config: None,
+        injected_context: None,
+    };
+
+    let result = hosts.prepare(&request).await;
+    assert_eq!(result.err().as_deref(), Some(crate::hosts::UNAVAILABLE));
+    assert!(rig.logged("pid").is_empty());
+
+    rig.turn("first").await;
+    assert_eq!(rig.logged("pid").len(), 1);
+}
+
+#[tokio::test]
 async fn a_start_loads_only_what_gobby_passes() {
     for (mode, expected) in [
         (ChatMode::Bypass, "default"),
