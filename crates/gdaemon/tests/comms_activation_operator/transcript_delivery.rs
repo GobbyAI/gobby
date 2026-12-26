@@ -259,7 +259,6 @@ async fn a_restarted_owner_never_sees_a_new_target_with_the_old_queue() -> Resul
     let project = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
     let operator = rig.activation.operator_io().context("native operator")?;
     let tools = binding_registry(operator)?;
-    let conversation = format!("dm:{CHAT}");
     let queued = seed_transcript_queue(&rig, channel.id, session).await?;
     let mut connection = rig.pool.get().await?;
     let locker = backend_pid(&connection).await?;
@@ -293,14 +292,51 @@ async fn a_restarted_owner_never_sees_a_new_target_with_the_old_queue() -> Resul
     );
 
     rig.activation.runtime().stop().await;
-    let restarted = restart_transcript_owner(&rig, &telegram)?;
-    let stored = store::channel_by_name(&rig.pool, &channel.name)
+    assert_restart_restores_retired_attachment(&rig, &telegram, &channel.name, session, queued)
+        .await
+}
+
+#[tokio::test]
+async fn committed_same_tuple_reattach_restores_no_old_transcript_queue() -> Result<()> {
+    let (rig, telegram, session) = rig_with_channel(false).await?;
+    let channel = store::channel_by_name(&rig.pool, "native-transcript")
+        .await?
+        .context("stored transcript channel")?;
+    rig.activation.runtime().stop().await;
+
+    // Only storage participates until the fresh owner is composed. There is no old
+    // in-memory holder to publish either durable target mutation.
+    let conversation = format!("dm:{CHAT}");
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session)).await?;
+    let queued = seed_transcript_queue(&rig, channel.id, session).await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, None).await?;
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"],
+        json!({})
+    );
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session)).await?;
+
+    assert_restart_restores_retired_attachment(&rig, &telegram, &channel.name, session, queued)
+        .await
+}
+
+async fn assert_restart_restores_retired_attachment(
+    rig: &Rig,
+    telegram: &TelegramLoopback,
+    channel_name: &str,
+    session: Uuid,
+    queued: [(Uuid, &str); 2],
+) -> Result<()> {
+    let restarted = restart_transcript_owner(rig, telegram)?;
+    let stored = store::channel_by_name(&rig.pool, channel_name)
         .await?
         .context("committed transcript channel")?;
+    let conversation = format!("dm:{CHAT}");
     assert_eq!(
         stored.config_json["telegram_agent_targets"][&conversation],
         json!(session)
     );
+    let project = serde_json::from_value(stored.config_json["operator_project_id"].clone())?;
     let operator = restarted
         .operator_io()
         .context("restarted native operator")?;
@@ -313,7 +349,7 @@ async fn a_restarted_owner_never_sees_a_new_target_with_the_old_queue() -> Resul
         .call(
             "gobby-communications",
             "list_conversation_attachments",
-            binding_context(&rig, project, session),
+            binding_context(rig, project, session),
             json!({}),
         )
         .await?;
@@ -322,8 +358,16 @@ async fn a_restarted_owner_never_sees_a_new_target_with_the_old_queue() -> Resul
         let row = store::get_message(&rig.pool, id)
             .await?
             .context("retired transcript row")?;
-        assert_eq!(row.status, "cancelled");
+        assert_eq!(
+            row.status, "cancelled",
+            "committed target retired the old queue"
+        );
     }
+    assert!(
+        gobby_comms::outbound::transcript::retryable(&rig.pool, session)
+            .await?
+            .is_empty()
+    );
     assert!(telegram.calls("sendMessage").is_empty());
     restarted.runtime().stop().await;
     Ok(())
