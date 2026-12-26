@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{
     AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
     PersonaDelivery, WorktreeSelector,
@@ -272,7 +273,7 @@ impl TurnHost for FakeHost {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             if request.content == "block" {
                 let _stream = BlockedStream(self, &request.request_id);
@@ -284,7 +285,7 @@ impl TurnHost for FakeHost {
                 output
                     .event(event)
                     .await
-                    .map_err(|_| "output closed".to_owned())?;
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
             }
             output
                 .chunk(TurnChunk {
@@ -292,7 +293,7 @@ impl TurnHost for FakeHost {
                     content_blocks: Vec::new(),
                 })
                 .await
-                .map_err(|_| "output closed".to_owned())?;
+                .map_err(|_| TurnStreamError::OutputClosed)?;
             if let Some(completion) = output_events::completion(&request.content, provider) {
                 return Ok(completion);
             }

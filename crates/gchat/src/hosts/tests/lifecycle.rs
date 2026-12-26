@@ -174,7 +174,9 @@ async fn stop_and_supersede_join_the_guard_interrupt_before_a_successor() {
 
 pub(super) const ORPHAN_CANCEL: &str = "orphan-cancel";
 
-pub(super) async fn emit_orphan_before_stop(output: &mut TurnOutput<'_>) -> Result<(), String> {
+pub(super) async fn emit_orphan_before_stop(
+    output: &mut TurnOutput<'_>,
+) -> Result<(), TurnStreamError> {
     use crate::turn_output::{ToolResultEvent, TurnEvent};
 
     output
@@ -188,14 +190,14 @@ pub(super) async fn emit_orphan_before_stop(output: &mut TurnOutput<'_>) -> Resu
             raw_output: None,
         }))
         .await
-        .map_err(|_| "output closed".to_owned())?;
+        .map_err(|_| TurnStreamError::OutputClosed)?;
     output
         .chunk(TurnChunk {
             content: "ready to stop".into(),
             content_blocks: Vec::new(),
         })
         .await
-        .map_err(|_| "output closed".to_owned())
+        .map_err(|_| TurnStreamError::OutputClosed)
 }
 
 #[tokio::test]

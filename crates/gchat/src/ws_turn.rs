@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::lifecycle::{LifecycleDecision, LifecycleEvent};
 use crate::speech::ChatSpeech;
 use crate::turn_hooks::{ContextQueue, TurnHooks, TurnPolicy, response_context};
+use crate::turn_output::{STREAM_UNAVAILABLE, TurnStreamError};
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, ChatState, LiveConversation, caller_permits};
 use crate::ws_lifecycle::{LifecycleCall, blocked_reason, live_provider};
@@ -109,7 +110,7 @@ pub trait TurnHost: Send + Sync {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>>;
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>>;
 
     fn end<'a>(
         &'a self,
@@ -822,7 +823,7 @@ async fn run_turn(
             }
             done
         }
-        Err(message) => error(sender, &request.request_id, &message).await,
+        Err(_) => error(sender, &request.request_id, STREAM_UNAVAILABLE).await,
     }
 }
 

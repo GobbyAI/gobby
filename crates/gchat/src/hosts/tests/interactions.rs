@@ -249,7 +249,7 @@ async fn live_bound_approval_reports_pending_id_before_decision() {
 pub(super) const APPROVAL_ORDER: &str = "approval-order";
 pub(super) const UNDECIDED_APPROVAL: &str = "undecided-approval";
 
-async fn emit_tool_call(output: &mut TurnOutput<'_>, id: &str) -> Result<(), String> {
+async fn emit_tool_call(output: &mut TurnOutput<'_>, id: &str) -> Result<(), TurnStreamError> {
     use crate::turn_output::{ToolCallEvent, TurnEvent};
 
     output
@@ -265,19 +265,19 @@ async fn emit_tool_call(output: &mut TurnOutput<'_>, id: &str) -> Result<(), Str
             raw_output: None,
         }))
         .await
-        .map_err(|_| "output closed".to_owned())
+        .map_err(|_| TurnStreamError::OutputClosed)
 }
 
 pub(super) async fn drive_approval_order(
     output: &mut TurnOutput<'_>,
     callbacks: &Callbacks,
-) -> Result<(), String> {
+) -> Result<(), TurnStreamError> {
     let (first, second) = tokio::join!(
         callbacks.approval(APPROVAL_ORDER, "oldest", "Read"),
         callbacks.approval(APPROVAL_ORDER, "matching", "Read"),
     );
-    first.map_err(|_| "first approval refused".to_owned())?;
-    second.map_err(|_| "second approval refused".to_owned())?;
+    first.map_err(|_| TurnStreamError::Internal)?;
+    second.map_err(|_| TurnStreamError::Internal)?;
     for id in ["matching", "different-provider-id"] {
         emit_tool_call(output, id).await?;
     }
@@ -287,7 +287,7 @@ pub(super) async fn drive_approval_order(
 pub(super) async fn drive_undecided_approval(
     output: &mut TurnOutput<'_>,
     callbacks: &Callbacks,
-) -> Result<(), String> {
+) -> Result<(), TurnStreamError> {
     let approval = callbacks.approval(UNDECIDED_APPROVAL, "still-pending", "Read");
     let foreign_call = async {
         emit_tool_call(output, "foreign-provider-id").await?;
@@ -297,11 +297,11 @@ pub(super) async fn drive_undecided_approval(
                 content_blocks: Vec::new(),
             })
             .await
-            .map_err(|_| "output closed".to_owned())
+            .map_err(|_| TurnStreamError::OutputClosed)
     };
     let (decision, sent) = tokio::join!(biased; approval, foreign_call);
     sent?;
-    decision.map_err(|_| "approval refused".to_owned())
+    decision.map_err(|_| TurnStreamError::Internal)
 }
 
 #[tokio::test]

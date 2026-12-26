@@ -284,7 +284,7 @@ impl ProviderHost for Provider {
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
         callbacks: Callbacks,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             self.1.record(&format!("stream {}", request.request_id));
             assert!(callbacks.hooks(&request.request_id).is_ok());
@@ -305,25 +305,25 @@ impl ProviderHost for Provider {
                         content_blocks: Vec::new(),
                     })
                     .await
-                    .map_err(|_| "output closed".to_owned())?;
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
                 callbacks
                     .plan(APPROVAL_SPLIT, "split-plan", interactions::plan())
                     .await
-                    .map_err(|_| "plan did not resolve".to_owned())?;
+                    .map_err(|_| TurnStreamError::Internal)?;
                 output
                     .chunk(TurnChunk {
                         content: String::new(),
                         content_blocks: vec![json!({"type": "text", "content": "after decision"})],
                     })
                     .await
-                    .map_err(|_| "output closed".to_owned())?;
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
                 output
                     .chunk(TurnChunk {
                         content: "continued after decision".into(),
                         content_blocks: Vec::new(),
                     })
                     .await
-                    .map_err(|_| "output closed".to_owned())?;
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
             }
             if let Some(probe) = provider_mode::Probe::from_request(&request.request_id) {
                 provider_mode::drive(probe, &self.1, output, &callbacks, &request.request_id)
@@ -340,13 +340,13 @@ impl ProviderHost for Provider {
             }
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
-                return Err(SECRET.into());
+                return Err(TurnStreamError::Internal);
             }
             if plan_mode {
                 callbacks
                     .prompt_delivered(&request.request_id)
                     .await
-                    .map_err(|_| "delivery failed".to_owned())?;
+                    .map_err(|_| TurnStreamError::Internal)?;
             }
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk".into(),

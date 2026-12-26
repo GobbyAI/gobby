@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::LiveConfig;
 use gobby_chat::ws_handoff::{
     FinishedHandoff, HandoffCompaction, HandoffCompactor, WebChatHandoffDispatcher,
@@ -263,7 +264,7 @@ impl TurnHost for ControlledTurn {
         &'a self,
         _request: &'a TurnRequest,
         _output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async {
             self.started.notify_one();
             self.release.notified().await;

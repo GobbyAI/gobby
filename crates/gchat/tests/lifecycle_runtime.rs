@@ -11,6 +11,7 @@ use gobby_chat::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
 use gobby_chat::ws_decisions::{
     ChatDecision, DecisionError, DecisionHost, DecisionOutcome, DecisionRequest,
@@ -225,7 +226,7 @@ impl TurnHost for Host {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             push(&self.log, Step::Streamed(request.request_id.clone()));
             if request.content == "block" {
@@ -238,7 +239,7 @@ impl TurnHost for Host {
                     content_blocks: Vec::new(),
                 })
                 .await
-                .map_err(|_| "output closed".to_owned())?;
+                .map_err(|_| TurnStreamError::OutputClosed)?;
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk-session".into(),
                 tool_calls_count: 0,

@@ -126,10 +126,10 @@ async fn sample_gate(
     callbacks: &Callbacks,
     request: &str,
     label: &str,
-) -> Result<(), String> {
+) -> Result<(), TurnStreamError> {
     let hooks = callbacks
         .hooks(request)
-        .map_err(|_| "callbacks closed".to_owned())?;
+        .map_err(|_| TurnStreamError::Internal)?;
     let answer = hooks
         .before_tool(ToolCall {
             name: "Bash".into(),
@@ -146,14 +146,18 @@ async fn sample_gate(
     Ok(())
 }
 
-async fn mode(output: &mut TurnOutput<'_>, id: &str, mode: Option<ChatMode>) -> Result<(), String> {
+async fn mode(
+    output: &mut TurnOutput<'_>,
+    id: &str,
+    mode: Option<ChatMode>,
+) -> Result<(), TurnStreamError> {
     output
         .event(TurnEvent::SessionMode {
             provider_current_mode_id: id.into(),
             mode,
         })
         .await
-        .map_err(|_| "output closed".into())
+        .map_err(|_| TurnStreamError::OutputClosed)
 }
 
 pub(super) async fn drive(
@@ -162,7 +166,7 @@ pub(super) async fn drive(
     output: &mut TurnOutput<'_>,
     callbacks: &Callbacks,
     request: &str,
-) -> Result<(), String> {
+) -> Result<(), TurnStreamError> {
     let sequence: &[(&str, Option<ChatMode>)] = match probe {
         Probe::Ceiling => &[
             ("yolo", Some(ChatMode::Bypass)),
@@ -195,7 +199,7 @@ pub(super) async fn drive(
                     content_blocks: Vec::new(),
                 })
                 .await
-                .map_err(|_| "output closed".to_owned());
+                .map_err(|_| TurnStreamError::OutputClosed);
         }
     };
     for &(id, mode_value) in sequence {
@@ -211,7 +215,7 @@ pub(super) async fn drive(
             callbacks
                 .plan(request, "mode-plan", interactions::plan())
                 .await
-                .map_err(|_| "plan did not resolve".to_owned())?;
+                .map_err(|_| TurnStreamError::Internal)?;
         }
         _ => return Ok(()),
     }
