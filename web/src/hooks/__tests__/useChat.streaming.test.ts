@@ -63,11 +63,12 @@ describe("useChat streaming and event handling", () => {
     );
     expect(assistantMsgs).toHaveLength(1);
     expect(assistantMsgs[0].content).toContain("Hello");
-    const debugCalls = context.consoleSpy.debug.mock.calls.filter(
+    const debugCalls: unknown[][] = context.consoleSpy.debug.mock.calls;
+    const streamLogs = debugCalls.filter(
       ([label, type]) =>
         label === "WebSocket message:" && type === "chat_stream",
     );
-    expect(debugCalls.map((args) => args.length)).toEqual([2]);
+    expect(streamLogs.map((args) => args.length)).toEqual([2]);
   });
 
   it.each([
@@ -80,7 +81,9 @@ describe("useChat streaming and event handling", () => {
     const ws = mockWs.instances[0];
     act(() => ws.simulateOpen());
     act(() => result.current.sendMessage("Hello"));
-    const { request_id } = JSON.parse(ws.send.mock.calls.at(-1)![0]);
+    const { request_id }: { request_id: string } = JSON.parse(
+      ws.send.mock.calls[ws.send.mock.calls.length - 1][0],
+    );
     const message_id = "chat-error-fixture-message";
     const errorDetail = "fixture-private-provider-error";
     const frame = {
@@ -117,7 +120,7 @@ describe("useChat streaming and event handling", () => {
       result.current.messages.find(({ id }) => id === message_id)?.content,
     ).toBe("Partial reply");
     expect(
-      context.consoleSpy.error.mock.calls.some((args) =>
+      context.consoleSpy.error.mock.calls.some((args: unknown[]) =>
         JSON.stringify(args).includes(errorDetail),
       ),
     ).toBe(false);
@@ -129,7 +132,9 @@ describe("useChat streaming and event handling", () => {
     const ws = mockWs.instances[0];
     act(() => ws.simulateOpen());
     act(() => result.current.sendMessage("Hello"));
-    const { request_id } = JSON.parse(ws.send.mock.calls.at(-1)![0]);
+    const { request_id }: { request_id: string } = JSON.parse(
+      ws.send.mock.calls[ws.send.mock.calls.length - 1][0],
+    );
     const stream = {
       type: "chat_stream",
       request_id,
@@ -172,7 +177,9 @@ describe("useChat streaming and event handling", () => {
     const ws = mockWs.instances[0];
     act(() => ws.simulateOpen());
     act(() => result.current.sendMessage("Hello"));
-    const { request_id } = JSON.parse(ws.send.mock.calls.at(-1)![0]);
+    const { request_id }: { request_id: string } = JSON.parse(
+      ws.send.mock.calls[ws.send.mock.calls.length - 1][0],
+    );
 
     act(() =>
       ws.simulateMessage({

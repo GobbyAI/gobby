@@ -946,7 +946,8 @@ describe("useChat message and conversation state", () => {
     });
 
     expect(modeChanged).toHaveBeenCalledWith("normal");
-    const continuationLogs = context.consoleSpy.debug.mock.calls.filter(
+    const debugCalls: unknown[][] = context.consoleSpy.debug.mock.calls;
+    const continuationLogs = debugCalls.filter(
       ([label]) => label === "Session continued:",
     );
     expect(continuationLogs.map((args) => args.length)).toEqual([1]);
