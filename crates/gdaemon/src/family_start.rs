@@ -118,6 +118,7 @@ async fn prepare_from(
     inputs: PrepareInputs,
     outcome: Option<PoolOutcome>,
 ) -> Result<ProcessFamilies, StartFailure> {
+    let metrics_started = gobby_obs::MetricsStarted(std::time::Instant::now());
     let pool = fold_outcome(outcome)?;
     let mut start_warnings = Vec::new();
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
@@ -165,6 +166,7 @@ async fn prepare_from(
         startup: inputs.startup,
         extensions: inputs.extensions,
     };
+    parts.extensions.insert(metrics_started);
     if let Some(hooks) = activation
         .iter()
         .find(|entry| entry.family.name() == HOOKS_FAMILY)

@@ -25,6 +25,9 @@ pub mod status;
 
 pub use admin::collect_current_metrics;
 
+/// Monotonic process start shared by live metrics reads and periodic snapshots.
+pub struct MetricsStarted(pub std::time::Instant);
+
 /// The observability family and the state its start hook takes from the context.
 pub struct ObsFamily {
     admin: OnceLock<admin::AdminState>,

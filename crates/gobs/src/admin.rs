@@ -140,7 +140,13 @@ pub(crate) async fn serve(state: Option<&AdminState>, request: Request<Body>) ->
         STATS => stats::serve(state.pool.as_deref(), reach, &pairs).await,
         TIMESERIES => tokens::timeseries(state.pool.as_deref(), reach, &pairs).await,
         USAGE => tokens::usage(state.pool.as_deref(), reach, &pairs).await,
-        CURRENT => metrics::current(state.started),
+        CURRENT => {
+            let started = state
+                .ctx
+                .extension::<crate::MetricsStarted>()
+                .map_or(state.started, |started| started.0);
+            metrics::current(started)
+        }
         SNAPSHOTS => metrics::snapshots(state.pool.as_deref(), &pairs).await,
         TRACES => traces::list(state.pool.as_deref(), reach, &pairs).await,
         UNMODELED => observations::unmodeled(state.pool.as_deref(), reach, &pairs).await,
