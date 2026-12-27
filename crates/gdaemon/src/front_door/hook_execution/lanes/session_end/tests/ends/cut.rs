@@ -1,7 +1,7 @@
 //! r11: what the next lifetime's inbox drain does with a queued session end that a stop cut. Each
 //! lifetime has its own door, stop control and drain over the one spool and database.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -566,6 +566,71 @@ async fn seed_queued_run(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     spool(fixture)
 }
 
+/// Seed the ordinary terminal metadata that preparation would backfill before the end lane.
+async fn seed_replay_context(fixture: &Fixture, queued: &Path) -> anyhow::Result<Value> {
+    let envelope: Value = serde_json::from_slice(&std::fs::read(queued)?)?;
+    let input = &envelope["input_data"];
+    let mut context = input["terminal_context"].clone();
+    context["cwd"] = input["cwd"].clone();
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+            &[&uuid(SESSION), &context],
+        )
+        .await?;
+    Ok(envelope)
+}
+
+async fn seed_completed_step(fixture: &Fixture) -> anyhow::Result<()> {
+    fixture
+        .sql(&format!(
+            "INSERT INTO agent_step_instances
+                 (id, session_id, agent_name, current_step, snapshot_json, variables)
+             VALUES (gen_random_uuid(), '{SESSION}', 'end-lane-fixture', 'finish',
+                  '{{\"steps\":[{{\"name\":\"finish\"}}]}}'::jsonb,
+                  '{{\"step_workflow_complete\":true}}'::jsonb)"
+        ))
+        .await
+}
+
+async fn seed_completed_step_with_other(fixture: &Fixture) -> anyhow::Result<()> {
+    seed_completed_step(fixture).await?;
+    fixture
+        .sql(&format!(
+            "INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
+             VALUES (gen_random_uuid(), '{OTHER}', 'end-lane-fixture', '{{}}'::jsonb)"
+        ))
+        .await
+}
+
+fn assert_only_spawn_lease_released(committed: &Value, settled: &Value) -> anyhow::Result<()> {
+    assert_eq!(committed["resume_metadata_json"], Value::Null);
+    let marker = json!({"spawn_lease_run_id": null});
+    assert_eq!(settled["resume_metadata_json"], marker);
+    let committed_at = chrono::DateTime::parse_from_rfc3339(
+        committed["updated_at"]
+            .as_str()
+            .context("committed run timestamp")?,
+    )?;
+    let settled_at = chrono::DateTime::parse_from_rfc3339(
+        settled["updated_at"]
+            .as_str()
+            .context("settled run timestamp")?,
+    )?;
+    assert!(settled_at > committed_at);
+    let mut expected = committed.clone();
+    expected["resume_metadata_json"] = marker;
+    expected["updated_at"] = settled["updated_at"].clone();
+    assert_eq!(
+        *settled, expected,
+        "only spawn-lease cleanup rewrites the run"
+    );
+    Ok(())
+}
+
 async fn cut_after_commit(fixture: &Fixture) -> anyhow::Result<(Value, (u64, u64))> {
     let first = dead_replay(fixture, Some(Hold::AfterCommit))?;
     let (pass, snapshot) = tokio::join!(first.pass(), async {
@@ -698,6 +763,7 @@ fn losing_the_daemon_lease_after_the_verdict_keeps_the_unwritten_end_queued() ->
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
         bind_replay_pane(&fixture).await?;
+        seed_replay_context(&fixture, &queued).await?;
         let prior = rows(&fixture).await?;
         let first = dead_replay(&fixture, Some(Hold::VerdictReady))?;
         let (pass, lost) = tokio::join!(first.pass(), async {
@@ -1056,14 +1122,14 @@ fn the_drain_finishes_an_end_even_if_its_spool_file_disappears() -> anyhow::Resu
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
         bind_replay_pane(&fixture).await?;
-        fixture.seed_steps().await?;
+        seed_completed_step_with_other(&fixture).await?;
         let (cut, _) = cut_after_commit(&fixture).await?;
         std::fs::remove_file(&queued)?;
 
         let next = Lifetime::new(&fixture, None)?;
         next.pass().await?;
         let settled = rows(&fixture).await?;
-        assert_eq!(settled["run"], cut["run"]);
+        assert_only_spawn_lease_released(&cut["run"], &settled["run"])?;
         assert_eq!(settled["run"]["status"], "success");
         assert_eq!(settled["task"]["labels"], json!(["retained"]));
         assert_eq!(settled["session"]["pending_session_end"], Value::Null);
@@ -1797,7 +1863,7 @@ fn concurrent_drains_do_not_finish_one_end_twice() -> anyhow::Result<()> {
         left?;
         right?;
         let settled = rows(&fixture).await?;
-        assert_eq!(settled["run"], cut["run"]);
+        assert_only_spawn_lease_released(&cut["run"], &settled["run"])?;
         assert_eq!(settled["task"]["labels"], json!(["retained"]));
         assert_eq!(settled["session"]["pending_session_end"], Value::Null);
         assert!(!queued.exists());
@@ -2028,7 +2094,7 @@ fn an_end_cut_after_commit_replays_the_owed_releases() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
         fixture.seed_pane().await?;
-        fixture.seed_steps().await?;
+        seed_completed_step_with_other(&fixture).await?;
         fixture
             .seed_variables(json!({EPIC: "/end-lane/epic"}))
             .await?;
@@ -2091,7 +2157,7 @@ fn an_end_cut_after_commit_replays_the_owed_releases() -> anyhow::Result<()> {
         assert!(!queued.exists());
         assert!(quarantined(&fixture)?.is_empty());
         let settled = rows(&fixture).await?;
-        assert_eq!(settled["run"], cut["run"], "the run is settled only once");
+        assert_only_spawn_lease_released(&cut["run"], &settled["run"])?;
         assert_eq!(settled["session"]["status"], "expired");
         assert_eq!(settled["session"]["pending_session_end"], Value::Null);
         assert_eq!(fixture.pane().await?, json!(["exited", SESSION]));

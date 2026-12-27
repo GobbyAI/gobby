@@ -24,6 +24,7 @@ fn a_permanently_invalid_end_archives_and_the_dead_terminal_sweep_settles_once()
             ))
             .await?;
         std::fs::create_dir_all(inbox(&fixture).join("quarantine"))?;
+        seed_replay_context(&fixture, &queued).await?;
         let active = rows(&fixture).await?;
         with_spawn_worker(&fixture, async |handles| {
             let drain = with_terminal_proof(&fixture, handles, Presence::Absent, ready(), None)?;
@@ -109,6 +110,7 @@ fn a_step_snapshot_read_error_keeps_the_end_queued() -> anyhow::Result<()> {
             ))
             .await?;
 
+        seed_replay_context(&fixture, &queued).await?;
         let active = rows(&fixture).await?;
         with_spawn_worker(&fixture, async |handles| {
             let drain = with_terminal_proof(&fixture, handles, Presence::Absent, ready(), None)?;
@@ -168,7 +170,7 @@ fn an_invalid_snapshot_does_not_replace_committed_cleanup_debt() -> anyhow::Resu
         let retry = Lifetime::new(&fixture, None)?;
         assert_eq!(retry.pass().await?, (1, 0));
         let settled = rows(&fixture).await?;
-        assert_eq!(settled["run"], committed["run"]);
+        assert_only_spawn_lease_released(&committed["run"], &settled["run"])?;
         assert_eq!(settled["session"]["pending_session_end"], Value::Null);
         assert_eq!(settled["task"]["labels"], json!(["retained"]));
         assert!(!queued.exists());
@@ -177,16 +179,4 @@ fn an_invalid_snapshot_does_not_replace_committed_cleanup_debt() -> anyhow::Resu
         assert_eq!(rows(&fixture).await?, settled);
         Ok(())
     })
-}
-
-async fn seed_completed_step(fixture: &Fixture) -> anyhow::Result<()> {
-    fixture
-        .sql(&format!(
-            "INSERT INTO agent_step_instances
-                 (id, session_id, agent_name, current_step, snapshot_json, variables)
-             VALUES (gen_random_uuid(), '{SESSION}', 'end-lane-fixture', 'finish',
-                  '{{\"steps\":[{{\"name\":\"finish\"}}]}}'::jsonb,
-                  '{{\"step_workflow_complete\":true}}'::jsonb)"
-        ))
-        .await
 }

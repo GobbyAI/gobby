@@ -1,6 +1,6 @@
 //! Managed replays through the shutdown admission barrier.
 
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use gobby_core::family::lifecycle::{Activation, HookError, StopFailure, StopMode};
@@ -168,24 +168,6 @@ impl Queued {
         let replay = lifetime.answer_spawn_checks(replay);
         replay.await
     }
-}
-
-/// Seed the ordinary terminal metadata that preparation would backfill before the end lane.
-async fn seed_replay_context(fixture: &Fixture, queued: &Path) -> Result<Value> {
-    let envelope: Value = serde_json::from_slice(&std::fs::read(queued)?)?;
-    let input = &envelope["input_data"];
-    let mut context = input["terminal_context"].clone();
-    context["cwd"] = input["cwd"].clone();
-    fixture
-        .pool
-        .get()
-        .await?
-        .execute(
-            "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
-            &[&uuid(SESSION), &context],
-        )
-        .await?;
-    Ok(envelope)
 }
 
 type Settled = (String, bool, i64, i64);
