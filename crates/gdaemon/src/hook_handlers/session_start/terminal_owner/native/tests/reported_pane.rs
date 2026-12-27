@@ -237,6 +237,96 @@ fn a_bound_pane_is_not_probed() -> anyhow::Result<()> {
     })
 }
 
+/// Row 13. A CLI sits in one pane. The transaction that binds the proven one also releases the
+/// session's other open pane, whose real owner is refused while this session holds it. A pane an
+/// agent run owns stays, and so does every pane without a proof.
+#[test]
+fn a_proven_pane_releases_the_sessions_other_open_pane() -> anyhow::Result<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum Via {
+        Hook,
+        UnprovenHook,
+        Start,
+    }
+    const OLDER: Uuid = Uuid::from_u128(7);
+    const RUN: Uuid = Uuid::from_u128(8);
+    let (bound, held) = (Some(SESSION), Some(SESSION));
+    with_binding(State::Pending, None, false, async |store, row, _| {
+        let shell = PaneCli::spawn()?;
+        run_in_pane(&store, &shell, 0.0).await?;
+        store
+            .pool
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "INSERT INTO agent_runs (id, machine_id, status)
+                 VALUES ('{RUN}', '{MACHINE}', 'pending');
+                 INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                        project_id, locator, locator_key, host_epoch)
+                 VALUES ('{OLDER}', 'native', 'gobby', 'live', 'older', '{MACHINE}',
+                         '{PROJECT}', '{{}}', 'older', 'fixture');"
+            ))
+            .await?;
+        let mut seen: Vec<(String, Option<Uuid>, Option<Uuid>)> = Vec::new();
+        let mut expected = Vec::new();
+        for (via, owner, proven_pane, older_pane) in [
+            (Via::Hook, None, bound, None),
+            (Via::Hook, Some(RUN), bound, held),
+            (Via::UnprovenHook, None, None, held),
+            (Via::Start, None, bound, None),
+            (Via::Start, Some(RUN), bound, held),
+        ] {
+            let case = format!("{via:?}, run-owned: {}", owner.is_some());
+            let cli = shell.proof()?;
+            let client = store.pool.get().await?;
+            client
+                .execute(
+                    "UPDATE terminals SET session_id = CASE WHEN id = $1 THEN $2::uuid END,
+                                          agent_run_id = CASE WHEN id = $1 THEN $3::uuid END",
+                    &[&OLDER, &SESSION, &owner],
+                )
+                .await?;
+            drop(client);
+            match via {
+                Via::Hook | Via::UnprovenHook => {
+                    set_context(&store, &Value::Object(unnamed(&cli))).await?;
+                    let incoming = reported(&cli);
+                    let peer = matches!(via, Via::Hook).then_some(cli);
+                    let probed = store
+                        .probe_pane(&patient(StagedProbe::new(|| {})), SESSION, TERMINAL, peer)
+                        .await?
+                        .expect("an unbound pane is probed");
+                    store
+                        .backfill_probed(SESSION, scope(), &incoming, probed)
+                        .await?;
+                }
+                Via::Start => {
+                    set_context(&store, &Value::Object(reported(&cli))).await?;
+                    store
+                        .bind_verified(&row, TERMINAL, &cli)
+                        .await
+                        .expect("a verified start");
+                }
+            }
+            let client = store.pool.get().await?;
+            let holders = client
+                .query_one(
+                    "SELECT (SELECT session_id FROM terminals WHERE id = $1),
+                            (SELECT session_id FROM terminals WHERE id = $2)",
+                    &[&TERMINAL, &OLDER],
+                )
+                .await?;
+            seen.push((case.clone(), holders.try_get(0)?, holders.try_get(1)?));
+            expected.push((case, proven_pane, older_pane));
+        }
+        assert_eq!(
+            seen, expected,
+            "case, holder of the proven, of the older pane"
+        );
+        Ok(())
+    })
+}
+
 /// Row 12. The proof counts only for the row and the shell it was made of. The unchanged cases
 /// show that each proof would otherwise act.
 #[test]
