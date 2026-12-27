@@ -211,6 +211,7 @@ async fn composer_guard_later_submit_clears_an_ack_without_an_event() -> Result<
             None,
             0.0,
         );
+        ledger.record_submit(TERMINAL, false);
         assert_eq!(ledger.read(TERMINAL), ComposerRead::Empty);
     }
     saver.save(true).await?;

@@ -370,42 +370,55 @@ async fn composer_guard_verified_write_settles_on_its_ordered_receipt() -> Resul
         composer_floor: Some(0),
         composer_gap: None,
     });
-    let enter = step(Kind::Key, "enter", false);
     let id = terminal.id.to_string();
-    let emit_event = async {
-        host.wait_for_request(|| !host.writes_to("verified").is_empty())
-            .await;
-        let writer_id = format!("fixture:{}", host.writes_to("verified")[0].connection);
-        ComposerLedger::observe_received_event(
-            &fixture.ledger,
-            EPOCH,
+    let text = "fixture draft";
+    let cases = [
+        (
             1,
-            HostEvent::ControlWrite {
-                terminal_id: &id,
-                connection_id: &writer_id,
+            step(Kind::Text, text, false),
+            ComposerRead::Held {
+                text: Some(text.into()),
+                unsubmitted: true,
             },
-            0.0,
-        )
-        .await;
-    };
-    let (result, ()) = tokio::join!(
-        writer.write_with_composer(&terminal, &enter, Some(Arc::clone(&fixture.ledger))),
-        emit_event
-    );
-    assert_eq!(result, Ok(Delivery::Delivered));
-    assert_eq!(*at_dispatch.lock().unwrap(), Some(GAP));
-    assert_eq!(
-        fixture.ledger.lock().await.read_for_delivery(&id),
-        ComposerRead::Empty
-    );
-    tokio::time::timeout(Duration::from_secs(8), async {
-        while fixture.read(&terminal)? != ComposerRead::Empty {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .expect("ordered receipt settlement persisted")?;
+        ),
+        (2, step(Kind::Key, "enter", false), ComposerRead::Empty),
+    ];
+    for (index, (seq, input, settled)) in cases.into_iter().enumerate() {
+        let emit_event = async {
+            host.wait_for_request(|| host.writes_to("verified").len() > index)
+                .await;
+            let writer_id = format!("fixture:{}", host.writes_to("verified")[index].connection);
+            ComposerLedger::observe_received_event(
+                &fixture.ledger,
+                EPOCH,
+                seq,
+                HostEvent::ControlWrite {
+                    terminal_id: &id,
+                    connection_id: &writer_id,
+                },
+                0.0,
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(
+            writer.write_with_composer(&terminal, &input, Some(Arc::clone(&fixture.ledger))),
+            emit_event
+        );
+        assert_eq!(result, Ok(Delivery::Delivered));
+        assert_eq!(at_dispatch.lock().unwrap().take(), Some(GAP));
+        assert_eq!(fixture.ledger.lock().await.read_for_delivery(&id), settled);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let saved = ComposerLedger::load(&fixture.path)?;
+                if saved.host_cursor() == Some((EPOCH, seq)) && saved.read(&id) == settled {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("ordered receipt settlement persisted")?;
+    }
     Ok(())
 }
 
