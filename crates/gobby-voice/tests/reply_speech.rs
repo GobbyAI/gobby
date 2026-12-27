@@ -127,11 +127,59 @@ async fn flush(speech: &mut EngineSpeech) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn recorded_tts(id: &str) -> serde_json::Value {
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/contracts/voice/cases.json")).unwrap();
+    let rows: Vec<_> = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["kind"] == "tts")
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["tts_order", "tts_error"]
+    );
+    rows.into_iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+        .clone()
+}
+
 #[tokio::test]
 async fn sentences_stream_to_the_sink_in_order() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+
+    let case = recorded_tts("tts_order");
+    let trace = case["trace"].as_array().unwrap();
+    assert_eq!(trace.len(), 4);
+    let sentences = case["synthesized"].as_array().unwrap();
+    let [first, second] = sentences.as_slice() else {
+        panic!("expected two recorded sentences");
+    };
+    let first = first.as_str().unwrap();
+    let second = second.as_str().unwrap();
+    let pcm: Vec<_> = trace
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            assert_eq!(pair[0]["phase"], "tts_audio");
+            assert_eq!(pair[1]["phase"], "binary");
+            let bytes = STANDARD
+                .decode(pair[1]["base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(pair[1]["size"], bytes.len());
+            assert_eq!(pair[1]["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+            bytes
+        })
+        .collect();
     let script = ready().await
-        + &spoken(1, "First sentence.", "one.frame", FIRST_PCM).await
-        + &spoken(2, "Second sentence.", "two.frame", SECOND_PCM).await
+        + &spoken(1, first, "one.frame", &pcm[0]).await
+        + &spoken(2, second, "two.frame", &pcm[1]).await
         + &shutdown().await;
     let fake = FakeEngine::new(&script);
     let engine = fake.start().await;
@@ -139,28 +187,25 @@ async fn sentences_stream_to_the_sink_in_order() {
     let mut speech = speech(&engine, &sink);
 
     // A finished sentence is spoken while the reply is still streaming.
-    speech.feed("First sentence. Sec").unwrap();
+    let rate = |index: usize| trace[index]["payload"]["sample_rate"].as_u64().unwrap() as u32;
+    let text = case["request"]["text"].as_str().unwrap();
+    let (prefix, suffix) = text.split_at(first.len() + 4);
+    speech.feed(prefix).unwrap();
     sink.wait_for(1).await;
-    assert_eq!(sink.heard(), [Heard::Audio(RATE, FIRST_PCM.to_vec())]);
+    assert_eq!(sink.heard(), [Heard::Audio(rate(0), pcm[0].clone())]);
 
-    speech.feed("ond sentence. ").unwrap();
+    speech.feed(suffix).unwrap();
     assert_eq!(flush(&mut speech).await, Ok(()));
     assert_eq!(
         sink.heard(),
         [
-            Heard::Audio(RATE, SECOND_PCM.to_vec()),
+            Heard::Audio(rate(2), pcm[1].clone()),
             Heard::Finish(SpeechOutcome::Finished),
         ]
     );
     drop(speech);
-    assert_eq!(
-        fake.command("one.frame").await,
-        Some(speak(1, "First sentence."))
-    );
-    assert_eq!(
-        fake.command("two.frame").await,
-        Some(speak(2, "Second sentence."))
-    );
+    assert_eq!(fake.command("one.frame").await, Some(speak(1, first)));
+    assert_eq!(fake.command("two.frame").await, Some(speak(2, second)));
     fake.join(engine).await;
 }
 
@@ -191,9 +236,15 @@ async fn inline_wrapper_tags_are_never_spoken() {
 
 #[tokio::test]
 async fn failure_skips_later_sentences_and_reports_once() {
-    // Python tts_error: only the first sentence reaches synthesis.
+    let case = recorded_tts("tts_error");
+    let sentences = case["synthesized"].as_array().unwrap();
+    let [first] = sentences.as_slice() else {
+        panic!("expected one recorded sentence before failure");
+    };
+    let first = first.as_str().unwrap();
+    assert_eq!(case["trace"][0]["phase"], "tts_status:error");
     let script = ready().await
-        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &read_frame(&speak(1, first), "one.frame").await
         + &send_frame(Event::Failed {
             id: 1,
             class: FailureClass::InvalidReference,
@@ -207,7 +258,7 @@ async fn failure_skips_later_sentences_and_reports_once() {
     let mut failed_reply = speech(&engine, &sink);
 
     failed_reply
-        .feed("First sentence. Second sentence. ")
+        .feed(case["request"]["text"].as_str().unwrap())
         .unwrap();
     let error = flush(&mut failed_reply).await.expect_err("speech failed");
     assert!(
@@ -230,10 +281,7 @@ async fn failure_skips_later_sentences_and_reports_once() {
     drop(next);
     fake.join(engine).await;
     fake.wait_reaped().await;
-    assert_eq!(
-        fake.command("one.frame").await,
-        Some(speak(1, "First sentence."))
-    );
+    assert_eq!(fake.command("one.frame").await, Some(speak(1, first)));
     assert_eq!(
         fake.command("two.frame").await,
         Some(speak(2, "Next sentence."))

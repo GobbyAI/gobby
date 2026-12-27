@@ -9,6 +9,10 @@ use super::{
     TranscriptionTask, decode_output, infer_pcm,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "accuracy_tests.rs"]
+mod accuracy;
+
 fn request(deadline: Instant) -> TranscribeRequest<'static> {
     TranscribeRequest {
         audio: &[],

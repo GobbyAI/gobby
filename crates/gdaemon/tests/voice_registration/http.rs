@@ -1,5 +1,8 @@
 //! Voice status and multipart HTTP parity through the native front door.
 
+#[path = "http/recorded.rs"]
+mod recorded;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

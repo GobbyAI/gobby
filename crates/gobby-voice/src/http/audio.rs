@@ -187,7 +187,7 @@ pub(super) async fn execute(
             Err(SttError::Unavailable) => fallback_deadline = Some(deadline),
             Err(SttError::Timeout) => return Err(AudioError::Timeout(task)),
             Err(SttError::Failed) => return Err(AudioError::Upstream(task)),
-            Err(SttError::InvalidAudio) => {
+            Err(SttError::InvalidAudio | SttError::TooShort) => {
                 return Err(AudioError::BadRequest(
                     "Audio is too short or invalid".into(),
                 ));
