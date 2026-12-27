@@ -987,7 +987,10 @@ fn every_mux_stdio_recording_is_admitted() {
         })
         .collect();
     recorded_names.sort_unstable();
-    assert!(!recorded_names.is_empty(), "mux stdio recordings are present");
+    assert!(
+        !recorded_names.is_empty(),
+        "mux stdio recordings are present"
+    );
 
     let mut admitted: Vec<_> = cases
         .iter()
@@ -999,6 +1002,48 @@ fn every_mux_stdio_recording_is_admitted() {
         admitted, recorded_names,
         "every mux stdio recording must replay"
     );
+}
+
+#[test]
+fn mux_stdio_refusal_adapts_only_the_exact_recorded_python_answer() {
+    let (raw, case) = v3_case("mux_stdio_add_mcp_server_unbound.json");
+    let recorded = raw["response"].clone();
+    let mut native = recorded.clone();
+    mcp_stdio::comparison_recording(&case, &mut native);
+
+    let full_text = recorded["result"]["structuredContent"]["error"]
+        .as_str()
+        .expect("recorded error text");
+    let (short_text, _) = full_text
+        .split_once(" A Codex TUI ")
+        .expect("the documented Python-only guidance");
+    assert_eq!(native["result"]["structuredContent"]["error"], short_text);
+    assert_eq!(
+        native["result"]["content"][0]["text"],
+        serde_json::to_string_pretty(&native["result"]["structuredContent"])
+            .expect("text encoding"),
+    );
+
+    let mut changed_word = recorded.clone();
+    changed_word["result"]["content"][0]["text"] = json!(
+        recorded["result"]["content"][0]["text"]
+            .as_str()
+            .expect("recorded text block")
+            .replacen("SessionStart", "SessionEnd", 1)
+    );
+    let mut changed_code = recorded.clone();
+    changed_code["result"]["structuredContent"]["error_code"] = json!("elsewhere");
+    let mut extra_field = recorded;
+    extra_field["result"]["structuredContent"]["extra"] = json!(true);
+    for changed in [changed_word, changed_code, extra_field] {
+        let mut compared = changed.clone();
+        mcp_stdio::comparison_recording(&case, &mut compared);
+        assert_eq!(
+            compared, changed,
+            "a different refusal is compared verbatim"
+        );
+        assert_ne!(compared, native, "a different refusal fails the comparison");
+    }
 }
 
 #[tokio::test]

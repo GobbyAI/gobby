@@ -1102,6 +1102,14 @@ impl GmcpStdio {
     /// naming the aliased project. Any other seed or credential is refused, and so is a case
     /// this driver's test does not own or has already replayed.
     pub fn replay(&self, case: &Value) -> Result<Value, String> {
+        self.replay_with(case, |_, call| call())
+    }
+
+    pub(crate) fn replay_with(
+        &self,
+        case: &Value,
+        observe_call: impl FnOnce(&GatewayHarness, &dyn Fn() -> Value) -> Value,
+    ) -> Result<Value, String> {
         let harness = &self.0;
         let name = case["name"].as_str().ok_or("a case names itself")?;
         REPLAYED.claim(&self.1, name)?;
@@ -1176,7 +1184,9 @@ impl GmcpStdio {
         let tool = invocation["tool"]
             .as_str()
             .ok_or_else(|| format!("{name}: no tool"))?;
-        Ok(self.call(tool, &invocation["arguments"], binding))
+        Ok(observe_call(harness, &|| {
+            self.call(tool, &invocation["arguments"], binding)
+        }))
     }
 }
 

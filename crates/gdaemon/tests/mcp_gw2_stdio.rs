@@ -136,16 +136,77 @@ fn replayed(gmcp: &GmcpStdio, names: &[&str]) -> Vec<(String, Value, Value)> {
     runtime().block_on(async {
         let mut replayed = Vec::new();
         for case in &cases {
-            let observed = observe(case, home.path(), &open_window(), &transports)
-                .await
-                .unwrap_or_else(|error| {
-                    panic!("{} is observed through gmcp: {error:?}", case.name)
-                });
+            let response = if matches!(
+                case.name.as_str(),
+                "mux_stdio_add_mcp_server"
+                    | "mux_stdio_remove_mcp_server"
+                    | "mux_stdio_import_mcp_server"
+            ) {
+                let gmcp = gmcp.clone();
+                let case_path = v3_manifest().with_file_name(format!("{}.json", case.name));
+                tokio::task::spawn_blocking(move || replay_bound_mutation(&gmcp, &case_path))
+                    .await
+                    .expect("bound mutation replay task")
+            } else {
+                observe(case, home.path(), &open_window(), &transports)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("{} is observed through gmcp: {error:?}", case.name)
+                    })
+                    .response
+            };
             let recorded = case.response.clone().expect("a stdio case has a recording");
-            replayed.push((case.name.clone(), observed.response, recorded));
+            replayed.push((case.name.clone(), response, recorded));
         }
         replayed
     })
+}
+
+fn replay_bound_mutation(gmcp: &GmcpStdio, case_path: &std::path::Path) -> Value {
+    let case = serde_json::from_slice(&std::fs::read(case_path).expect("bound mutation recording"))
+        .expect("bound mutation JSON");
+    gmcp.replay_with(&case, |harness, call| {
+        let mut database = postgres::Client::connect(harness.database_url(), postgres::NoTls)
+            .expect("isolated registry database");
+        let rows_before = registry_rows(&mut database);
+        let inventory_before = registry_inventory(harness);
+        let reply = call();
+        assert!(
+            registry_rows(&mut database) == rows_before,
+            "{} changes no stored server rows",
+            case["name"],
+        );
+        assert!(
+            registry_inventory(harness) == inventory_before,
+            "{} leaves the registry connection states unchanged",
+            case["name"],
+        );
+        reply
+    })
+    .expect("replay bound mutation through daemon admission")
+}
+
+fn registry_rows(database: &mut postgres::Client) -> Vec<Value> {
+    database
+        .query(
+            "SELECT to_jsonb(server) FROM mcp_servers server ORDER BY id",
+            &[],
+        )
+        .expect("read isolated server rows")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+fn registry_inventory(harness: &GatewayHarness) -> Value {
+    let (status, response) = harness.request(
+        "GET",
+        "/api/mcp/servers",
+        json!({"Authorization": format!("Bearer {}", harness.operator_key())}),
+        Value::Null,
+    );
+    assert_eq!(status, 200, "operator can observe registry inventory");
+    response
 }
 
 /// The recorded unbound reply with Python's shared app-server sentence omitted.
