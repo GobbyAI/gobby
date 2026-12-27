@@ -318,11 +318,11 @@ impl AdapterExecution for FromAgent {
     }
 }
 
-/// Whether a write to `hook_receipt_effects` waits for its table within `LIMIT`.
+/// Whether a write to `hook_receipt_effects` waits for its table within `DEFAULT_LIMIT`.
 fn a_receipt_write_waits(url: &str) -> Result<bool> {
     let mut client = connect_readwrite_without_grant(url)?;
     let started = Instant::now();
-    while started.elapsed() < LIMIT {
+    while started.elapsed() < DEFAULT_LIMIT {
         let waits: bool = client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM pg_locks
@@ -411,7 +411,8 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
         Arc::clone(&door),
         json!(*config().active_values),
     );
-    // The same door behind the default limits, for the call that nothing holds up.
+    // The same door behind the default limits, for the call that nothing holds up and the one that
+    // has to get as far as its receipt write.
     let unhurried = scripted_door(&home.path, Arc::clone(&door), json!({}));
     let peer: SocketAddr = PEER.parse()?;
     let body = http_delivery("claude", "pre-tool-use", hub_tool_call(&hub.project_dir));
@@ -465,13 +466,17 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
     let url = hub.database.url();
     let (waited, called) = thread::scope(|scope| {
         let waited = scope.spawn(|| a_receipt_write_waits(url));
-        let called = call("4f1a7d93-6eb5-4bc2-9354-7a9f1b6b8ca5");
+        let called = call_through(&unhurried, "4f1a7d93-6eb5-4bc2-9354-7a9f1b6b8ca5");
         (waited.join(), called)
     });
     let (ran, answer, took) = called?;
     held.release()?;
     let waited = waited.map_err(|_| anyhow!("the observer panicked"))??;
     ensure!(waited, "guard: no receipt write waited: {took:?}, {answer}");
+    ensure!(
+        took + SLACK > DEFAULT_LIMIT - DEFAULT_RESERVE,
+        "guard: the hook ended before its cutoff: {took:?}, {answer}"
+    );
     assert!(
         !ran,
         "the tool ran while its receipt write was held: {answer}"
