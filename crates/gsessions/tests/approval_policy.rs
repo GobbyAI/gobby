@@ -499,14 +499,17 @@ impl Workspace {
         ] {
             fs::create_dir_all(base.path().join(directory)).expect("create directory");
         }
-        let root = base.path().join("root");
-        for (target, link) in [
-            (base.path().join("outside"), "linked"),
-            (root.join("loop-b"), "loop-a"),
-            (root.join("loop-a"), "loop-b"),
-            (base.path().join("outside/new.md"), ".gobby/plans/out.md"),
-        ] {
-            std::os::unix::fs::symlink(target, root.join(link)).expect("create link");
+        #[cfg(unix)]
+        {
+            let root = base.path().join("root");
+            for (target, link) in [
+                (base.path().join("outside"), "linked"),
+                (root.join("loop-b"), "loop-a"),
+                (root.join("loop-a"), "loop-b"),
+                (base.path().join("outside/new.md"), ".gobby/plans/out.md"),
+            ] {
+                std::os::unix::fs::symlink(target, root.join(link)).expect("create link");
+            }
         }
         Self { base }
     }
@@ -532,7 +535,7 @@ impl Workspace {
 /// Path, and whether it lies outside the repository. Captured from Python, except the paths
 /// native cannot resolve, which it refuses. Python reads `loop-a/new.rs` and `~` paths as
 /// inside. A tool may trim its path, so native also refuses text that a trim would change.
-const WRITE_GUARDS: [(&str, bool); 27] = [
+const WRITE_GUARDS: &[(&str, bool)] = &[
     ("src/new.rs", false),
     ("{base}/root/src/new.rs", false),
     ("{base}/outside/new.rs", true),
@@ -540,7 +543,9 @@ const WRITE_GUARDS: [(&str, bool); 27] = [
     ("src/../../outside/new.rs", true),
     ("src/../src/new.rs", false),
     ("missing/../../outside/new.rs", true),
+    #[cfg(unix)]
     ("linked/new.rs", true),
+    #[cfg(unix)]
     ("loop-a/new.rs", true),
     ("~/new.rs", true),
     ("~other/new.rs", true),
@@ -555,6 +560,7 @@ const WRITE_GUARDS: [(&str, bool); 27] = [
     (".gobby/plans/new.txt", false),
     (".gobby/plans/coverage/x/y.json", false),
     (".gobby/plans/../new.md", false),
+    #[cfg(unix)]
     (".gobby/plans/out.md", true),
     ("{base}/temp/scratch.md", true),
     ("{base}/home/.claude/plans/new.md", true),
@@ -595,7 +601,7 @@ fn written_paths_match_python() {
 #[test]
 fn a_write_outside_the_repository_is_found() {
     let workspace = Workspace::new();
-    for (path, outside) in WRITE_GUARDS {
+    for &(path, outside) in WRITE_GUARDS {
         let path = workspace.fill(path);
         assert_eq!(
             workspace.outside("Write", &json!({"file_path": path})),
@@ -615,8 +621,11 @@ fn write_targets_are_resolved_or_unknown() {
         ("src/new.rs", Some("root/src/new.rs")),
         ("{base}/outside/new.rs", Some("outside/new.rs")),
         ("src/../../outside/new.rs", Some("outside/new.rs")),
+        #[cfg(unix)]
         ("linked/new.rs", Some("outside/new.rs")),
+        #[cfg(unix)]
         (".gobby/plans/out.md", Some("outside/new.md")),
+        #[cfg(unix)]
         ("loop-a/new.rs", None),
         ("~/new.rs", None),
         ("src/new.rs ", None),
@@ -733,9 +742,12 @@ fn the_write_guards_log_no_input_and_no_path() {
     let input = json!({"file_path": path, "content": "secret-content"});
     assert_eq!(workspace.outside("Write", &input), Some(path));
     assert!(workspace.targets("Write", &input).is_some());
-    let looped = json!({"file_path": "loop-a/secret-path.rs"});
-    assert!(workspace.outside("Write", &looped).is_some());
-    assert_eq!(workspace.targets("Write", &looped), None);
+    #[cfg(unix)]
+    {
+        let looped = json!({"file_path": "loop-a/secret-path.rs"});
+        assert!(workspace.outside("Write", &looped).is_some());
+        assert_eq!(workspace.targets("Write", &looped), None);
+    }
     assert!(is_write_mcp_call(object(
         &json!({"tool_name": "secret-content"})
     )));
