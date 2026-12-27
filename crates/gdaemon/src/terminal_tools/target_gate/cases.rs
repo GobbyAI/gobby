@@ -480,7 +480,7 @@ fn owner_api_key_wake_checks_ownership_before_recipient_policy() -> Result<()> {
 /// The whole native wake with no Python worker: admission, gate, ledger, route and coordinator
 /// are the real ones. The terminal host is a double, so no gterm process receives the text.
 #[test]
-fn workerless_wake_writes_the_check_messages_prompt_once() -> Result<()> {
+fn workerless_wake_writes_its_fixed_line_once() -> Result<()> {
     with_bound_terminal(|pool, context| async move {
         change(
             &pool,
@@ -531,7 +531,7 @@ fn workerless_wake_writes_the_check_messages_prompt_once() -> Result<()> {
             delivered.counts.writes,
             [Step {
                 kind: Kind::Text,
-                payload: "[Gobby] Check messages".into(),
+                payload: "continue: check your queued Gobby messages and proceed".into(),
                 submit: true,
             }]
         );
