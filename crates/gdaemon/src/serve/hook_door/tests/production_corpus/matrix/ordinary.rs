@@ -1,11 +1,5 @@
 use super::*;
 
-const STARTS: [&str; 4] = [
-    "claude-session-start-system-message",
-    "claude-session-start-cleared",
-    "claude-session-start-resumed",
-    "codex-session-start-compacted",
-];
 const PARENT_FIELDS: [&str; 3] = ["parent_pid", "parent_name", "parent_create_time"];
 
 fn recorded(id: &str) -> Result<Value> {
@@ -139,7 +133,7 @@ async fn seat_start(id: &str, pool: Arc<Pool>) -> Result<()> {
             .deliver_with_peer(&row, replay.hub, Some(peer))
             .await?;
         ensure!(
-            status == StatusCode::FORBIDDEN && body["code"] == "claimant_mismatch",
+            status == StatusCode::FORBIDDEN && body["code"] == "session_claimant_mismatch",
             "{id}: different CLI was not refused"
         );
         ensure!(
@@ -230,12 +224,23 @@ async fn seat_start(id: &str, pool: Arc<Pool>) -> Result<()> {
 }
 
 #[test]
-fn production_hook_corpus_intended_seat_start_fields() -> Result<()> {
-    for id in STARTS {
-        with_hook_database(async |pool| seat_start(id, pool).await)
-            .with_context(|| format!("{id}: seat start witness"))?;
-    }
-    Ok(())
+fn production_hook_corpus_intended_system_message() -> Result<()> {
+    with_hook_database(async |pool| seat_start("claude-session-start-system-message", pool).await)
+}
+
+#[test]
+fn production_hook_corpus_intended_cleared_session() -> Result<()> {
+    with_hook_database(async |pool| seat_start("claude-session-start-cleared", pool).await)
+}
+
+#[test]
+fn production_hook_corpus_intended_resumed_session() -> Result<()> {
+    with_hook_database(async |pool| seat_start("claude-session-start-resumed", pool).await)
+}
+
+#[test]
+fn production_hook_corpus_intended_compacted_session() -> Result<()> {
+    with_hook_database(async |pool| seat_start("codex-session-start-compacted", pool).await)
 }
 
 #[test]
@@ -331,8 +336,13 @@ async fn denied_tool(id: &str, pool: Arc<Pool>) -> Result<()> {
         event.event_type.as_str() == "before_tool",
         "{id}: event type"
     );
+    let mut expected_input = row["payload"]["tool_input"].clone();
+    if id == "claude-rule-block-short-circuits-handler" {
+        // Both adapters add the same Bash path alias before rule evaluation.
+        expected_input["file_path"] = json!("build");
+    }
     ensure!(
-        event.data.get("tool_input") == row["payload"].get("tool_input"),
+        event.data.get("tool_input") == Some(&expected_input),
         "{id}: observer tool input differs from recording"
     );
     provider_output(&row, body, None)?;
@@ -352,15 +362,68 @@ async fn denied_tool(id: &str, pool: Arc<Pool>) -> Result<()> {
 }
 
 #[test]
-fn production_hook_corpus_intended_tool_denials() -> Result<()> {
-    for id in [
-        "claude-blocking-webhook-denies-tool",
-        "claude-rule-block-short-circuits-handler",
-    ] {
-        with_hook_database(async |pool| denied_tool(id, pool).await)
-            .with_context(|| format!("{id}: denial witness"))?;
-    }
-    Ok(())
+fn production_hook_corpus_intended_webhook_denial() -> Result<()> {
+    with_hook_database(async |pool| denied_tool("claude-blocking-webhook-denies-tool", pool).await)
+}
+
+#[test]
+fn production_hook_corpus_intended_rule_denial() -> Result<()> {
+    with_hook_database(async |pool| {
+        denied_tool("claude-rule-block-short-circuits-handler", pool).await
+    })
+}
+
+#[test]
+fn production_hook_corpus_blocked_first_prompt_uses_identity() -> Result<()> {
+    with_hook_database(async |pool| {
+        let fixture = recorded("claude-rule-block-short-circuits-handler")?;
+        let mut prompt = fixture["setup"][1].clone();
+        prompt["rules"] = fixture["rules"].clone();
+        prompt["rules"][0]["event"] = json!("before_agent");
+        let external = prompt["payload"]["session_id"]
+            .as_str()
+            .context("external ID")?;
+        let (epoch, _) = webhook_epoch(None).await?;
+        let mut replay = RouteReplay::for_case(Arc::clone(&pool), &prompt, epoch).await?;
+        let session = Uuid::from_u128(401);
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                     seq_num, session_type) VALUES ($1, $2, $3, 'claude', $4, 'active', 1, 'terminal')",
+                &[&session, &external, &replay.hub, &PROJECT],
+            )
+            .await?;
+        let (first_status, first_body) = replay.deliver(&prompt, replay.hub).await?;
+        let first = replay.observation.take();
+        let (next_status, next_body) = replay.deliver(&prompt, replay.hub).await?;
+        let next = replay.observation.take();
+        shutdown(Some(replay.served)).await;
+        ensure!(
+            first_status == StatusCode::OK && next_status == StatusCode::OK,
+            "blocked prompts should return provider decisions"
+        );
+        ensure!(
+            first_body["decision"] == "block" && next_body == first_body,
+            "observer identity changed the provider decision or body"
+        );
+        for (observed, expected_first) in [(first, true), (next, false)] {
+            let [(event, response)] = observed.as_slice() else {
+                anyhow::bail!("expected one broadcast for each blocked prompt");
+            };
+            ensure!(
+                event.event_type.as_str() == "before_agent",
+                "prompt event type"
+            );
+            ensure!(
+                response.metadata.get("session_id") == Some(&json!(session))
+                    && response.metadata.get("_first_hook_for_session")
+                        == Some(&json!(expected_first)),
+                "prompt observer saw the wrong identity or first-use flag"
+            );
+        }
+        Ok(())
+    })
 }
 
 #[test]
