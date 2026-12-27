@@ -128,6 +128,7 @@ struct Fake {
     resume_mode_persist: Notify,
     refuse_next_start: AtomicBool,
     persisted_mode: Mutex<Option<ChatMode>>,
+    mode_writes: Mutex<Vec<(Caller, String, ChatMode)>>,
     launch_modes: Mutex<Vec<ChatMode>>,
     prompt_modes: Mutex<Vec<(String, ChatMode)>>,
     hold_switch: AtomicBool,

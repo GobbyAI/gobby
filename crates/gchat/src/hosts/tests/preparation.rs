@@ -492,15 +492,13 @@ async fn refused_mode_persist_never_prompts_under_the_previous_permissions() -> 
     rig.fake.refuse_mode_persist.store(true, Ordering::SeqCst);
     set_mode(&rig, ChatMode::Plan).await?;
     rig.fake.resume_read.notify_one();
-    tokio::time::timeout(WAIT, async {
-        while rig.runtime.pending_turn_target(ID).is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("the unsettled mode must refuse the held turn")?;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, is_preparation_error)
+        .await
+        .context("the unsettled mode must refuse the held turn")?;
+    wait_for_preparation_end(&rig).await?;
     assert_eq!(stream_calls(&rig), ["stream warm-mode"]);
-    let frames = rig.frames();
+    frames.extend(rig.frames());
     assert!(frames.iter().any(
         |frame| frame["type"] == "error" && frame["message"] == "fixture mode persist refused"
     ));
@@ -513,19 +511,20 @@ async fn refused_mode_persist_never_prompts_under_the_previous_permissions() -> 
 async fn preparation_refuses_the_turn_during_mode_persistence() -> Result<()> {
     let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
     rig.fake.hold_mode_persist.store(true, Ordering::SeqCst);
+    let mut frames = Vec::new();
     let drive_preparation = async {
         tokio::time::timeout(WAIT, rig.fake.mode_persisting.notified())
             .await
             .context("set_mode must enter persistence during preparation")?;
         rig.fake.resume_read.notify_one();
-        let mut frames = Vec::new();
         let result = rig.receive_frames(&mut frames, is_preparation_error).await;
         rig.fake.resume_mode_persist.notify_one();
-        result.context("the held turn must be refused while the mode is unsettled")?;
-        assert_one_preparation_error(&frames);
-        Ok::<_, anyhow::Error>(())
+        result.context("the held turn must be refused while the mode is unsettled")
     };
     tokio::try_join!(set_mode(&rig, ChatMode::Plan), drive_preparation)?;
+    wait_for_preparation_end(&rig).await?;
+    frames.extend(rig.frames());
+    assert_one_preparation_error(&frames);
     assert_eq!(stream_calls(&rig), ["stream warm-mode"]);
     assert_eq!(
         *rig.fake.persisted_mode.lock().unwrap(),
@@ -541,22 +540,141 @@ async fn failed_mode_relaunch_preserves_the_stored_mode_for_the_next_turn() -> R
     set_mode(&rig, ChatMode::Plan).await?;
     rig.fake.resume_read.notify_one();
     let mut frames = Vec::new();
-    rig.receive_frames(&mut frames, is_preparation_error)
-        .await
-        .context("a failed replacement in the new mode must refuse the held turn")?;
-    assert_one_preparation_error(&frames);
-    assert_eq!(stream_calls(&rig), ["stream warm-mode"]);
+    let held_turn_prompted = tokio::select! {
+        result = rig.receive_frames(&mut frames, is_preparation_error) => {
+            result.context("a failed replacement in the new mode must refuse the held turn")?;
+            false
+        }
+        () = rig.fake.started.notified() => true,
+    };
     assert_eq!(
         *rig.fake.launch_modes.lock().unwrap(),
         [ChatMode::Bypass, ChatMode::Plan]
     );
+    assert!(
+        !held_turn_prompted,
+        "the failed mode relaunch must never prompt"
+    );
+    assert_eq!(stream_calls(&rig), ["stream warm-mode"]);
     assert_eq!(
         *rig.fake.persisted_mode.lock().unwrap(),
         Some(ChatMode::Plan)
     );
     rig.send("chat_message", SECOND).await;
     assert_prompt_mode(&rig, SECOND, ChatMode::Plan).await?;
+    frames.extend(rig.frames());
+    assert_one_preparation_error(&frames);
     Ok(())
+}
+
+#[tokio::test]
+async fn mode_selected_before_the_first_message_is_persisted_before_launch() -> Result<()> {
+    let rig = Rig::new();
+    rig.fake
+        .record_preparation_modes
+        .store(true, Ordering::SeqCst);
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.send("chat_message", TURN).await;
+    assert_prompt_mode(&rig, TURN, ChatMode::Plan).await?;
+    assert_mode_saved_before_start(&rig, &rig.connection.caller)
+}
+
+#[tokio::test]
+async fn refused_first_mode_persistence_blocks_launch_and_retries() -> Result<()> {
+    let rig = Rig::new();
+    rig.fake
+        .record_preparation_modes
+        .store(true, Ordering::SeqCst);
+    rig.fake.refuse_mode_persist.store(true, Ordering::SeqCst);
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.send("chat_message", TURN).await;
+    let mut frames = Vec::new();
+    tokio::select! {
+        result = rig.receive_frames(&mut frames, is_preparation_error) => {
+            result.context("the refused initial mode save must close the turn")?;
+        }
+        () = rig.fake.started.notified() => anyhow::bail!("the refused initial mode save must prevent provider launch"),
+    }
+    wait_for_preparation_end(&rig).await?;
+    assert!(rig.fake.launch_modes.lock().unwrap().is_empty());
+    assert_eq!(*rig.fake.persisted_mode.lock().unwrap(), None);
+    rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+    rig.send("chat_message", SECOND).await;
+    assert_prompt_mode(&rig, SECOND, ChatMode::Plan).await?;
+    assert_mode_saved_before_start(&rig, &rig.connection.caller)?;
+    frames.extend(rig.frames());
+    assert_one_preparation_error(&frames);
+    Ok(())
+}
+
+#[tokio::test]
+async fn caller_mode_is_persisted_for_the_authorized_session_before_launch() -> Result<()> {
+    let rig = Rig::new();
+    rig.fake
+        .record_preparation_modes
+        .store(true, Ordering::SeqCst);
+    let caller = Caller::BrowserConfined(Confinement {
+        user_id: "fixture-user".into(),
+        project_id: PROJECT.into(),
+        session_id: Some(SESSION.into()),
+        run_id: None,
+        expires_at: i64::MAX,
+    });
+    rig.runtime
+        .configure_caller_conversation(&caller, ID, "plan", "default", PROJECT)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let call = rig.runtime.run_caller_turn(
+        &caller,
+        CallerTurn {
+            conversation_id: ID.into(),
+            request_id: TURN.into(),
+            content: "caller Plan prompt".into(),
+            project_id: Some(PROJECT.into()),
+            ..Default::default()
+        },
+        Arc::new(Output::default()),
+    );
+    let finish = async {
+        rig.fake.started.notified().await;
+        rig.fake.finish.notify_one();
+    };
+    let (call, ()) = tokio::time::timeout(WAIT, async { tokio::join!(call, finish) })
+        .await
+        .context("the authorized caller turn must complete")?;
+    assert!(matches!(call, Ok(CallerTurnEnd::Finished)));
+    assert_mode_saved_before_start(&rig, &caller)
+}
+
+fn assert_mode_saved_before_start(rig: &Rig, caller: &Caller) -> Result<()> {
+    assert_eq!(
+        *rig.fake.mode_writes.lock().unwrap(),
+        [(caller.clone(), SESSION.to_owned(), ChatMode::Plan)]
+    );
+    let calls = rig.fake.calls();
+    let persist = calls
+        .iter()
+        .position(|call| call == "persist mode")
+        .context("save Plan")?;
+    let start = calls
+        .iter()
+        .position(|call| call == "start claude")
+        .context("launch provider")?;
+    assert!(
+        persist < start,
+        "Plan must be saved before provider launch: {calls:?}"
+    );
+    Ok(())
+}
+
+async fn wait_for_preparation_end(rig: &Rig) -> Result<()> {
+    tokio::time::timeout(WAIT, async {
+        while rig.runtime.pending_turn_target(ID).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the pending preparation must finish")
 }
 
 fn is_preparation_error(frame: &Value) -> bool {

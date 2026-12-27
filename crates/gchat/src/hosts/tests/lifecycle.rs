@@ -493,7 +493,7 @@ impl crate::ws_config::ConfigHost for Fake {
 
     fn apply<'a>(
         &'a self,
-        _: &'a Caller,
+        caller: &'a Caller,
         effect: ConfigEffect<'a>,
     ) -> BoxFut<'a, Result<(), ConfigError>> {
         Box::pin(async move {
@@ -510,7 +510,7 @@ impl crate::ws_config::ConfigHost for Fake {
                     }
                 }
                 ConfigEffect::ReleasePlanAsRequestChanges { .. } => self.record("release plan"),
-                ConfigEffect::PersistModeVariables { mode, .. } => {
+                ConfigEffect::PersistModeVariables { session_id, mode } => {
                     self.record("persist mode");
                     if self.record_preparation_modes.load(Ordering::SeqCst) {
                         if self.hold_mode_persist.swap(false, Ordering::SeqCst) {
@@ -524,6 +524,11 @@ impl crate::ws_config::ConfigHost for Fake {
                             });
                         }
                         *self.persisted_mode.lock().unwrap() = Some(mode);
+                        self.mode_writes.lock().unwrap().push((
+                            caller.clone(),
+                            session_id.into(),
+                            mode,
+                        ));
                     }
                 }
                 ConfigEffect::StopConversation { .. } => {
