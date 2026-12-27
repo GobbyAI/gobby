@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gobby_agents::capture::{CapturedOutput, Held, RunTerminal, StopOutcome, TerminalIncarnation};
 use gobby_agents::effects::EffectFailure;
@@ -21,7 +22,9 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::super::super::end_services;
-use super::sweep::{Deliveries, hook_delivery, hook_door, project_dir, seed_dead_run};
+use super::sweep::{
+    Deliveries, hook_delivery, hook_door_with_extensions, project_dir, seed_dead_run,
+};
 use super::*;
 use crate::front_door::hook_execution::HookExecution;
 use crate::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides};
@@ -33,6 +36,7 @@ use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
 use crate::lifecycle::stop::control::StopControl;
 use crate::periodic::unhealthy_agents::SweepHost;
+use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
 
 mod waits;
@@ -52,6 +56,8 @@ enum Hold {
     Decision,
     /// Once the verdict has been computed, before the caller can use it.
     VerdictReady,
+    /// Before the planning-label query, until the lock observer is ready.
+    BeforePlanningLock,
     /// Between releasing the epic workspace and deleting session steps.
     BeforeStepCleanup,
     /// At the first effect after the end's transaction commits.
@@ -106,12 +112,19 @@ impl EndServices for HeldEnd {
                 self.reached.notify_one();
                 self.proceed.notified().await;
             }
-            if matches!(&step, SessionEndStep::ReleasePlanningLocks)
-                && self.hold == Some(Hold::RejectCleanup)
-            {
-                return Err(HandlerError::SeamUnavailable {
-                    message: "test planning release refused".into(),
-                });
+            if matches!(&step, SessionEndStep::ReleasePlanningLocks) {
+                match self.hold {
+                    Some(Hold::BeforePlanningLock) => {
+                        self.reached.notify_one();
+                        self.proceed.notified().await;
+                    }
+                    Some(Hold::RejectCleanup) => {
+                        return Err(HandlerError::SeamUnavailable {
+                            message: "test planning release refused".into(),
+                        });
+                    }
+                    _ => {}
+                }
             }
             self.services.apply(owner, step).await
         })
@@ -215,6 +228,16 @@ impl Lifetime {
         handles: LaneHandles,
         processor: Option<Arc<Processor>>,
     ) -> anyhow::Result<Self> {
+        Self::over_extensions(fixture, hold, handles, processor, Extensions::new())
+    }
+
+    fn over_extensions(
+        fixture: &Fixture,
+        hold: Option<Hold>,
+        handles: LaneHandles,
+        processor: Option<Arc<Processor>>,
+        extensions: Extensions,
+    ) -> anyhow::Result<Self> {
         let (pool, home) = (&fixture.pool, &fixture.homes.home);
         let stop = handles.stop.clone();
         let end = Arc::new(HeldEnd {
@@ -230,7 +253,13 @@ impl Lifetime {
             end: Arc::clone(&end),
             processor,
         });
-        let door = Arc::new(hook_door(fixture, handles, Some(overrides), &deliveries)?);
+        let door = Arc::new(hook_door_with_extensions(
+            fixture,
+            handles,
+            Some(overrides),
+            &deliveries,
+            extensions,
+        )?);
         let slot = ExecutionSlot::default();
         let _ = slot.set(Arc::downgrade(&door));
         let replay = InboxReplay::new(
@@ -327,15 +356,38 @@ async fn rows(fixture: &Fixture) -> anyhow::Result<Value> {
         .await
 }
 
-/// A pane whose visibility is controlled by the fixture.
-struct SweepPane(bool);
+#[derive(Clone, Copy)]
+enum Presence {
+    Absent,
+    Live,
+    LiveAfterFirstProbe,
+    Unknown,
+}
 
-impl RunTerminal for SweepPane {
+/// A pane whose visibility is controlled by the fixture.
+struct SweepPane<'a> {
+    presence: Presence,
+    probes: &'a AtomicUsize,
+}
+
+impl RunTerminal for SweepPane<'_> {
     fn present<'a>(
         &'a self,
-        _: Option<&'a TerminalIncarnation>,
+        bound: Option<&'a TerminalIncarnation>,
     ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
-        Box::pin(async { Ok(Held::Attempt(self.0)) })
+        Box::pin(async move {
+            assert_eq!(bound.map(|attempt| attempt.terminal_id), Some(uuid(PANE)));
+            let probe = self.probes.fetch_add(1, Ordering::SeqCst);
+            match self.presence {
+                Presence::Absent => Ok(Held::Attempt(false)),
+                Presence::Live => Ok(Held::Attempt(true)),
+                Presence::LiveAfterFirstProbe => Ok(Held::Attempt(probe > 0)),
+                Presence::Unknown => Err(EffectFailure {
+                    code: "presence_unproven".into(),
+                    stage: None,
+                }),
+            }
+        })
     }
 
     fn capture<'a>(
@@ -355,11 +407,19 @@ impl RunTerminal for SweepPane {
 }
 
 /// The daemon's own sweep ports with a fixture-controlled pane.
-struct SweepPanes(Arc<SweepHost>, bool);
+struct SweepPanes {
+    host: Option<Arc<SweepHost>>,
+    presence: Presence,
+    probes: AtomicUsize,
+}
 
 impl UnhealthyPorts for SweepPanes {
-    fn terminal(&self, _: Uuid, _: Uuid) -> Box<dyn RunTerminal + '_> {
-        Box::new(SweepPane(self.1))
+    fn terminal(&self, run: Uuid, terminal: Uuid) -> Box<dyn RunTerminal + '_> {
+        assert_eq!((run, terminal), (uuid(RUN), uuid(PANE)));
+        Box::new(SweepPane {
+            presence: self.presence,
+            probes: &self.probes,
+        })
     }
 
     fn dead_terminal(
@@ -367,7 +427,11 @@ impl UnhealthyPorts for SweepPanes {
         run_id: Uuid,
         unsettled: bool,
     ) -> BoxFut<'_, Result<DeadTerminal, RunReadError>> {
-        self.0.ports.dead_terminal(run_id, unsettled)
+        self.host
+            .as_ref()
+            .expect("inbox admission only probes presence")
+            .ports
+            .dead_terminal(run_id, unsettled)
     }
 }
 
@@ -382,18 +446,37 @@ async fn sweep_with_pane(
     present: bool,
     deliveries: Arc<Deliveries>,
 ) -> anyhow::Result<Vec<Uuid>> {
+    let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+    sweep_over(fixture, present, deliveries, handles).await
+}
+
+async fn sweep_over(
+    fixture: &Fixture,
+    present: bool,
+    deliveries: Arc<Deliveries>,
+    handles: LaneHandles,
+) -> anyhow::Result<Vec<Uuid>> {
     let mut extensions = Extensions::new();
-    extensions.insert(handles(Arc::clone(&fixture.pool), &fixture.homes));
+    extensions.insert(handles);
     extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries);
     unhealthy_ports::install(&mut extensions);
     let host = extensions.get::<SweepHost>().context("the sweep's host")?;
     let sessions = host.sessions.clone();
+    let panes = SweepPanes {
+        host: Some(host),
+        presence: if present {
+            Presence::Live
+        } else {
+            Presence::Absent
+        },
+        probes: AtomicUsize::new(0),
+    };
     let pass = UnhealthySweep::default()
         .pass(&Sweep {
             pool: &fixture.pool,
             sessions,
             machine_id: uuid(HUB),
-            ports: &SweepPanes(host, present),
+            ports: &panes,
             processes: &SystemProcesses,
             held_terminals: &[],
             checked_terminals: &[uuid(PANE)],
@@ -589,13 +672,31 @@ fn losing_the_daemon_lease_after_the_verdict_keeps_the_unwritten_end_queued() ->
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn end_waits_on_a_claimed_planning_task_before_locking_the_session() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_end_with_claim(&fixture).await?;
-        let first = Lifetime::new(&fixture, Some(Hold::AfterCommit))?;
-        let (pass, observed) =
-            tokio::join!(first.pass(), observe_end_lock_order(&fixture, &first, true));
+        let ((pass, observed), frames) = with_spawn_worker(&fixture, async |handles| {
+            let progress = Arc::new(StartupProgress::new());
+            progress.mark_recovery_ready();
+            let first = with_terminal_proof(
+                &fixture,
+                handles,
+                Presence::Absent,
+                progress,
+                Some(Hold::BeforePlanningLock),
+            )?;
+            Ok(tokio::join!(
+                first.pass(),
+                observe_end_lock_order(&fixture, &first, true)
+            ))
+        })
+        .await?;
+        assert!(
+            !frames.is_empty(),
+            "the run's spawn check reached the worker"
+        );
         observed?;
         assert_eq!(pass?, (1, 0));
         assert!(!queued.exists());
@@ -607,14 +708,33 @@ fn end_waits_on_a_claimed_planning_task_before_locking_the_session() -> anyhow::
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn end_waits_on_the_session_variable_key_before_locking_the_run() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_end_with_claim(&fixture).await?;
-        let first = Lifetime::new(&fixture, Some(Hold::VerdictReady))?;
-        let (pass, observed) = tokio::join!(
-            first.pass(),
-            observe_end_lock_order(&fixture, &first, false)
+        let ((pass, observed), frames) = with_spawn_worker(&fixture, async |handles| {
+            let progress = Arc::new(StartupProgress::new());
+            progress.mark_recovery_ready();
+            let first = with_terminal_proof(
+                &fixture,
+                handles,
+                Presence::Absent,
+                progress,
+                Some(Hold::VerdictReady),
+            )?;
+            Ok(tokio::join!(
+                first.pass(),
+                observe_end_lock_order(&fixture, &first, false)
+            ))
+        })
+        .await?;
+        assert_eq!(
+            frames,
+            [(
+                "terminal_spawns_in_doubt".into(),
+                json!({"terminal_ids": [PANE]})
+            )]
         );
         assert_eq!(
             observed?, "advisory",
@@ -629,6 +749,54 @@ fn end_waits_on_the_session_variable_key_before_locking_the_run() -> anyhow::Res
     })
 }
 
+#[cfg(unix)]
+async fn with_spawn_worker<T>(
+    fixture: &Fixture,
+    check: impl AsyncFnOnce(LaneHandles) -> anyhow::Result<T>,
+) -> anyhow::Result<(T, Vec<(String, Value)>)> {
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::{mpsc, watch};
+
+    use crate::lifecycle::worker_channel::{WorkerLink, read_frame};
+    use crate::lifecycle::worker_exchange::ExchangeDriver;
+    use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
+    use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker};
+    use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
+
+    let (link, mut peer) = WorkerLink::test_pair()?;
+    let worker = FakeWorker::answering((0..4).map(|_| Answer::Reply(json!([]))));
+    let (retire, _retires) = mpsc::unbounded_channel();
+    let session = WorkerSession::new(1).expect("the fixture worker generation is nonzero");
+    let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
+    let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
+    let mut handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+    handles.worker_ops = Arc::new(WorkerOps::new(watch::channel(Some(ops)).1));
+    let operation = check(handles);
+    tokio::pin!(operation);
+    let mut responder = worker.clone();
+    let result = loop {
+        tokio::select! {
+            result = &mut operation => break result?,
+            request = read_frame(&mut peer, 64 * 1024) => {
+                let request = request.map_err(|_| anyhow::anyhow!("read the spawn check request"))?;
+                let response = responder
+                    .exchange(&request, 64 * 1024)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("answer the spawn check request"))?;
+                let frames = worker.frames();
+                assert!(frames.len() <= 4, "unexpected repeated spawn checks: {frames:?}");
+                assert_eq!(
+                    frames.last(),
+                    Some(&("terminal_spawns_in_doubt".into(), json!({"terminal_ids": [PANE]})))
+                );
+                peer.write_u32(u32::try_from(response.len())?).await?;
+                peer.write_all(&response).await?;
+            }
+        }
+    };
+    Ok((result, worker.frames()))
+}
+
 async fn seed_end_with_claim(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     let queued = seed_queued_run(fixture).await?;
     fixture.seed_pane().await?;
@@ -640,6 +808,56 @@ async fn seed_end_with_claim(fixture: &Fixture) -> anyhow::Result<PathBuf> {
         ))
         .await?;
     Ok(queued)
+}
+
+#[cfg(unix)]
+#[test]
+fn an_end_waits_for_an_unavailable_terminal_spawn_check() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        let before = rows(&fixture).await?;
+        let progress = Arc::new(StartupProgress::new());
+        progress.mark_recovery_ready();
+        let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+        let drain = with_terminal_proof(
+            &fixture,
+            handles,
+            Presence::Absent,
+            Arc::clone(&progress),
+            None,
+        )?;
+        let pass = drain.pass().await?;
+        let after = rows(&fixture).await?;
+        assert_eq!(
+            (
+                pass,
+                queued.exists(),
+                &after["session"]["status"],
+                &after["run"],
+                &after["task"],
+                drain.deliveries.runs(),
+            ),
+            (
+                (0, 1),
+                true,
+                &before["session"]["status"],
+                &before["run"],
+                &before["task"],
+                Vec::<Uuid>::new(),
+            )
+        );
+        assert_eq!(drain.end.count("EnqueueAutoLink"), 0);
+        assert_eq!(drain.end.count("DispatchSummary"), 0);
+        let (_, frames) = with_spawn_worker(&fixture, async |handles| {
+            let drain = with_terminal_proof(&fixture, handles, Presence::Absent, progress, None)?;
+            assert_managed_end_settled(&fixture, &drain).await?;
+            assert!(!queued.exists());
+            Ok(())
+        })
+        .await?;
+        assert!(!frames.is_empty(), "the resumed check reached the worker");
+        Ok(())
+    })
 }
 
 async fn observe_end_lock_order(
@@ -1732,19 +1950,23 @@ fn an_end_cut_after_commit_replays_the_owed_releases() -> anyhow::Result<()> {
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn an_archived_end_leaves_the_dead_runs_settlement_to_the_sweep() -> anyhow::Result<()> {
     run(async |fixture| {
         let (drain, _) = archive_end_after_a_later_turn(&fixture).await?;
         let deliveries = Arc::new(Deliveries::default());
-        let ended = sweep_with_pane(&fixture, false, Arc::clone(&deliveries)).await?;
+        let (ended, frames) = with_spawn_worker(&fixture, async |handles| {
+            sweep_over(&fixture, false, Arc::clone(&deliveries), handles).await
+        })
+        .await?;
         let settled = rows(&fixture).await?;
         let notices = deliveries.runs();
         let auto_link = drain.end.count("EnqueueAutoLink");
         let summary = drain.end.count("DispatchSummary");
         eprintln!(
             "archive then sweep: ended={ended:?}, session={}, run={}, claim={}, labels={}, \
-             completion={notices:?}, auto_link={auto_link}, summary={summary}",
+             completion={notices:?}, auto_link={auto_link}, summary={summary}, spawn_checks={frames:?}",
             settled["session"]["status"],
             settled["run"]["status"],
             settled["task"]["claimed_by_session_id"],
@@ -1839,6 +2061,212 @@ async fn archive_end_after_a_later_turn(fixture: &Fixture) -> anyhow::Result<(Li
         "the archive writes no end state"
     );
     Ok((drain, active))
+}
+
+#[cfg(unix)]
+fn with_terminal_proof(
+    fixture: &Fixture,
+    handles: LaneHandles,
+    presence: Presence,
+    progress: Arc<StartupProgress>,
+    hold: Option<Hold>,
+) -> anyhow::Result<Lifetime> {
+    let mut extensions = Extensions::new();
+    extensions.insert_shared(progress);
+    extensions.insert(SweepHost {
+        ports: Arc::new(SweepPanes {
+            host: None,
+            presence,
+            probes: AtomicUsize::new(0),
+        }),
+        sessions: Arc::new(|_| {}),
+    });
+    Lifetime::over_extensions(fixture, hold, handles, None, extensions)
+}
+
+#[cfg(unix)]
+async fn assert_managed_end_settled(fixture: &Fixture, drain: &Lifetime) -> anyhow::Result<()> {
+    assert_eq!(drain.pass().await?, (1, 0));
+    let settled = rows(fixture).await?;
+    assert_eq!(settled["session"]["status"], "expired");
+    assert_eq!(settled["run"]["status"], "success");
+    assert_eq!(settled["task"]["claimed_by_session_id"], SESSION);
+    assert_eq!(settled["task"]["labels"], json!(["retained"]));
+    assert_eq!(drain.deliveries.runs(), [uuid(RUN)]);
+    assert_eq!(drain.pass().await?, (0, 0));
+    assert!(sweep(fixture).await?.is_empty());
+    assert_eq!(rows(fixture).await?, settled);
+    assert_eq!(drain.deliveries.runs(), [uuid(RUN)]);
+    for step in ["EnqueueAutoLink", "DispatchSummary"] {
+        assert_eq!(drain.end.count(step), 1, "{step}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_drain_settles_an_unmarked_end_for_a_proven_dead_terminal_once() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        with_spawn_worker(&fixture, async |handles| {
+            let progress = Arc::new(StartupProgress::new());
+            progress.mark_recovery_ready();
+            let drain = with_terminal_proof(&fixture, handles, Presence::Absent, progress, None)?;
+            assert_managed_end_settled(&fixture, &drain).await?;
+            assert!(!queued.exists());
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn the_drain_archives_an_unmarked_end_if_its_terminal_returns_during_admission()
+-> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        archive_without_settling(&fixture, &queued, Presence::LiveAfterFirstProbe).await
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn the_drain_archives_an_unmarked_end_for_a_live_terminal() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        archive_without_settling(&fixture, &queued, Presence::Live).await
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn the_drain_archives_an_unmarked_end_if_its_terminal_remains_unknown() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        archive_without_settling(&fixture, &queued, Presence::Unknown).await
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn the_drain_archives_an_unmarked_end_without_a_bound_terminal() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_queued_run(&fixture).await?;
+        archive_without_settling(&fixture, &queued, Presence::Unknown).await
+    })
+}
+
+#[cfg(unix)]
+async fn archive_without_settling(
+    fixture: &Fixture,
+    queued: &Path,
+    presence: Presence,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(inbox(fixture).join("quarantine"))?;
+    let before = rows(fixture).await?;
+    with_spawn_worker(fixture, async |handles| {
+        let progress = Arc::new(StartupProgress::new());
+        progress.mark_recovery_ready();
+        let drain = with_terminal_proof(fixture, handles, presence, progress, None)?;
+        drain.pass().await?;
+        let after = rows(fixture).await?;
+        assert_eq!(after["session"]["status"], "active");
+        assert_eq!(after["run"], before["run"]);
+        assert_eq!(after["task"], before["task"]);
+        assert!(drain.deliveries.runs().is_empty());
+        assert_eq!(drain.end.count("EnqueueAutoLink"), 0);
+        assert_eq!(drain.end.count("DispatchSummary"), 0);
+        assert!(!queued.exists());
+        assert_eq!(quarantined(fixture)?, [json!("superseded_hook")]);
+        assert_eq!(drain.pass().await?, (0, 0));
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unmarked_end_waits_for_terminal_recovery_and_run_resume() -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for (reason, metadata) in [
+        ("terminal recovery", Value::Null),
+        (
+            "reconciliation_pending",
+            json!({"reconciliation_pending": true}),
+        ),
+        (
+            "daemon_stop_resume_phase",
+            json!({"daemon_stop_resume_phase": "launch_requested"}),
+        ),
+    ] {
+        let result = run(async |fixture| {
+            let queued = seed_end_with_claim(&fixture).await?;
+            fixture
+                .pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE agent_runs SET resume_metadata_json = $2 WHERE id = $1",
+                    &[&uuid(RUN), &metadata],
+                )
+                .await?;
+            let before = rows(&fixture).await?;
+            with_spawn_worker(&fixture, async |handles| {
+                let progress = Arc::new(StartupProgress::new());
+                if metadata.is_null() {
+                    progress.mark_recovery_pending();
+                } else {
+                    progress.mark_recovery_ready();
+                }
+                let drain = with_terminal_proof(
+                    &fixture,
+                    handles,
+                    Presence::Absent,
+                    Arc::clone(&progress),
+                    None,
+                )?;
+                let pass = drain.pass().await?;
+                let after = rows(&fixture).await?;
+                anyhow::ensure!(
+                    pass == (0, 1) && queued.exists(),
+                    "expected retention, got {pass:?}"
+                );
+                anyhow::ensure!(
+                    after["session"]["status"] == "active",
+                    "the end expired the session"
+                );
+                anyhow::ensure!(after["run"] == before["run"], "the end changed the run");
+                anyhow::ensure!(after["task"] == before["task"], "the end changed the task");
+                anyhow::ensure!(
+                    drain.deliveries.runs().is_empty()
+                        && drain.end.count("EnqueueAutoLink") == 0
+                        && drain.end.count("DispatchSummary") == 0,
+                    "the end executed release effects"
+                );
+
+                progress.mark_recovery_ready();
+                fixture
+                    .sql(&format!(
+                        "UPDATE agent_runs SET resume_metadata_json = NULL WHERE id = '{RUN}'"
+                    ))
+                    .await?;
+                assert_managed_end_settled(&fixture, &drain).await?;
+                assert!(!queued.exists());
+                Ok(())
+            })
+            .await?;
+            Ok(())
+        })
+        .with_context(|| reason);
+        if let Err(error) = result {
+            failures.push(format!("{error:#}"));
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }
 
 /// An end cut before its status write leaves its session live, so the replay fence admits it.

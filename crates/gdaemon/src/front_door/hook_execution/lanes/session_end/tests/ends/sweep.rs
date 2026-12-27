@@ -72,6 +72,16 @@ pub(super) fn hook_door(
     overrides: Option<Arc<dyn LaneOverrides>>,
     deliveries: &Arc<Deliveries>,
 ) -> anyhow::Result<HookExecution> {
+    hook_door_with_extensions(fixture, handles, overrides, deliveries, Extensions::new())
+}
+
+pub(super) fn hook_door_with_extensions(
+    fixture: &Fixture,
+    handles: LaneHandles,
+    overrides: Option<Arc<dyn LaneOverrides>>,
+    deliveries: &Arc<Deliveries>,
+    mut extensions: Extensions,
+) -> anyhow::Result<HookExecution> {
     let project = project_dir(fixture);
     std::fs::create_dir_all(project.join(".gobby"))?;
     std::fs::write(
@@ -80,7 +90,6 @@ pub(super) fn hook_door(
     )?;
     let (config_publisher, config) = config_channel(handles.config.borrow().clone());
     let publisher = Arc::clone(&handles.publisher);
-    let mut extensions = Extensions::new();
     extensions.insert(RulePass {
         driver: Arc::new(AllowEnd),
         tools: handles.tools.clone(),
