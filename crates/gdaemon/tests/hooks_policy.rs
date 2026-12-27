@@ -1242,6 +1242,7 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
     );
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
 
+    let mut decisions = Vec::new();
     for (label, tool_name, mut args, refused) in [
         ("ordinary", "write_file", json!({"Path": "notes.rs"}), false),
         (
@@ -1313,6 +1314,12 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
             json!({"Target": "beta", "Replacement": "gamma"}),
             true,
         ),
+        (
+            "edit-protected-secondary-path",
+            "edit_file",
+            json!({"Path": "notes.rs", "Target": "beta", "Replacement": "gamma", "file_paths": ["Dockerfile"]}),
+            true,
+        ),
     ] {
         if tool_name != "edit_file" {
             args["Content"] = json!("fixture");
@@ -1329,24 +1336,19 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
             .envelope(&format!("{AGY_ENVELOPE}-{label}"));
         let outcome = run(&port, &delivery)?
             .map_err(|error| anyhow::anyhow!("{label} delivery failed: {error:?}"))?;
-        assert!(outcome.evaluated, "{label} reached the rule pass");
-        assert_eq!(
-            outcome.response.get("decision").and_then(Value::as_str) == Some("deny"),
-            refused,
-            "{label}: {:?}",
-            outcome.response
-        );
-        assert_eq!(
-            outcome
-                .response
-                .get("reason")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.contains(guard)),
-            refused,
-            "{label}: {:?}",
-            outcome.response,
-        );
+        let denied = outcome.response.get("decision").and_then(Value::as_str) == Some("deny");
+        let guard_fired = outcome
+            .response
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains(guard));
+        let matches = outcome.evaluated && denied == refused && guard_fired == refused;
+        decisions.push((label, matches, refused, outcome.evaluated, outcome.response));
     }
+    assert!(
+        decisions.iter().all(|(_, matches, ..)| *matches),
+        "(case, matched, expected denial, evaluated, response): {decisions:#?}"
+    );
     Ok(())
 }
 
