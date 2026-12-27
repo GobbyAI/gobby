@@ -1,4 +1,6 @@
 use super::*;
+use crate::turn_hooks::TurnHooks;
+use crate::turn_output::TurnNotifications;
 
 #[derive(Default)]
 struct Relaunch {
@@ -13,6 +15,7 @@ struct Relaunch {
 struct LaunchInput {
     row_model: Option<String>,
     row_mode: ChatMode,
+    row_root: Option<PathBuf>,
     request_model: Option<String>,
     request_mode: Option<ChatMode>,
 }
@@ -61,6 +64,7 @@ impl HostPorts for Relaunch {
             self.launches.lock().unwrap().push(LaunchInput {
                 row_model: row.model.clone(),
                 row_mode: row.config.mode,
+                row_root: row.project_root.clone(),
                 request_model: request.model.clone(),
                 request_mode: request.live_config.as_ref().map(|config| config.mode),
             });
@@ -172,6 +176,193 @@ async fn prepare(rig: &Rig, provider: &str) -> Arc<Session> {
     let request = request(provider);
     rig.hosts.prepare(&request).await.unwrap();
     rig.hosts.session(&request.target).unwrap()
+}
+
+async fn stream_prepared(
+    rig: &Rig,
+    request: &TurnRequest,
+    started: &TurnSession,
+) -> Result<TurnCompletion, TurnStreamError> {
+    let hooks = TurnHooks::new(
+        rig.runtime.shared_state(),
+        rig.hosts.clone(),
+        None,
+        request.target.clone(),
+        "agy".into(),
+        Default::default(),
+        TurnNotifications::new(rig.output.clone(), request, started.message_id.clone()),
+    );
+    let mut output = TurnOutput::new(rig.output.as_ref(), request, started, &hooks);
+    rig.fake.finish.notify_one();
+    tokio::time::timeout(WAIT, rig.hosts.stream(request, &mut output))
+        .await
+        .expect("the synthetic stream returns")
+}
+
+fn change_project(rig: &Rig) {
+    let mut moved = target();
+    moved.project_id = "33333333-0000-4000-8000-000000000002".into();
+    *rig.fake.row.lock().unwrap() = Some(moved);
+}
+
+#[tokio::test]
+async fn changed_identity_before_stream_stops_the_old_provider_before_any_turn_effect() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    rig.fake.ended.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+    let session = rig.hosts.session(&request.target).unwrap();
+    change_project(&rig);
+    let before = rig.fake.calls().len();
+
+    let refused = stream_prepared(&rig, &request, &started).await;
+
+    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
+    assert!(session.state().active_token().is_none());
+    assert_eq!(provider.launch_count(), 1);
+}
+
+#[tokio::test]
+async fn changed_identity_before_prepare_stops_the_old_provider_without_launching() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    let session = prepare(&rig, "agy").await;
+    change_project(&rig);
+    let before = rig.fake.calls().len();
+
+    let refused = rig.hosts.prepare(&request).await.err();
+
+    assert_eq!(refused.as_deref(), Some(UNAVAILABLE));
+    assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
+    assert!(session.state().active_token().is_none());
+    assert_eq!(provider.launch_count(), 1);
+}
+
+#[tokio::test]
+async fn missing_row_before_stream_stops_the_previous_provider() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    rig.fake.ended.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+    let session = rig.hosts.session(&request.target).unwrap();
+    rig.fake.missing.store(true, Ordering::SeqCst);
+    let before = rig.fake.calls().len();
+
+    let refused = stream_prepared(&rig, &request, &started).await;
+
+    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
+    assert!(session.state().active_token().is_none());
+    assert_eq!(provider.launch_count(), 1);
+}
+
+#[tokio::test]
+async fn unchanged_row_can_activate_and_stream_without_relaunching() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    rig.fake.ended.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+    let before = rig.fake.calls().len();
+
+    let streamed = stream_prepared(&rig, &request, &started).await;
+
+    assert!(streamed.is_ok());
+    assert!(rig.fake.calls()[before..].ends_with(&["activate".into(), "stream first".into()]));
+    assert_eq!(provider.launch_count(), 1);
+    assert_eq!(provider.calls_to("stop"), 0);
+}
+
+#[tokio::test]
+async fn failed_row_read_refuses_stream_and_prepare_without_stopping_the_provider() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    rig.fake.ended.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+    let session = rig.hosts.session(&request.target).unwrap();
+    rig.fake.read_failed.store(true, Ordering::SeqCst);
+    let before = rig.fake.calls().len();
+
+    let refused = stream_prepared(&rig, &request, &started).await;
+    let prepare_refusal = rig.hosts.prepare(&request).await.err();
+
+    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert_eq!(prepare_refusal.as_deref(), Some(UNAVAILABLE));
+    assert_eq!(&rig.fake.calls()[before..], &["read", "read"]);
+    assert!(session.state().active_token().is_none());
+    assert!(session.state().host_ready());
+    assert_eq!(provider.launch_count(), 1);
+}
+
+#[tokio::test]
+async fn unconfirmed_stop_after_identity_change_is_retried_before_prepare() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    rig.fake.ended.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+    let session = rig.hosts.session(&request.target).unwrap();
+    change_project(&rig);
+    rig.fake.stop_failed.store(true, Ordering::SeqCst);
+    let before = rig.fake.calls().len();
+
+    let refused = stream_prepared(&rig, &request, &started).await;
+    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
+    assert!(session.state().must_stop);
+    assert!(session.state().active_token().is_none());
+
+    rig.fake.stop_failed.store(false, Ordering::SeqCst);
+    let before_retry = rig.fake.calls().len();
+    assert_eq!(
+        rig.hosts.prepare(&request).await.err().as_deref(),
+        Some(UNAVAILABLE)
+    );
+    assert_eq!(&rig.fake.calls()[before_retry..], &["stop", "read"]);
+    assert_eq!(provider.launch_count(), 1);
+}
+
+#[tokio::test]
+async fn changed_workspace_before_stream_is_used_by_the_next_launch_and_tool_policy() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    let old_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    let new_root = old_root.join("tests").canonicalize().unwrap();
+    *rig.fake.root.lock().unwrap() = Some(old_root);
+    rig.fake.ended.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+    let session = rig.hosts.session(&request.target).unwrap();
+    *rig.fake.root.lock().unwrap() = Some(new_root.clone());
+    let before = rig.fake.calls().len();
+
+    let refused = stream_prepared(&rig, &request, &started).await;
+
+    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert_eq!(&rig.fake.calls()[before..], &["read"]);
+    assert!(session.state().active_token().is_none());
+
+    let start_after_move = rig.hosts.prepare(&request).await.unwrap();
+    assert_eq!(provider.launch_count(), 2);
+    let calls = rig.fake.calls();
+    assert!(
+        calls[before..]
+            .windows(3)
+            .any(|steps| steps == ["stop", "launch", "start agy"])
+    );
+    assert_eq!(
+        provider.launches.lock().unwrap()[1].row_root.as_ref(),
+        Some(&new_root)
+    );
+    assert_eq!(
+        rig.hosts.tool_policy(&request.target).project_root,
+        Some(new_root)
+    );
+    assert!(
+        stream_prepared(&rig, &request, &start_after_move)
+            .await
+            .is_ok()
+    );
 }
 
 async fn prepare_with_feedback(rig: &Rig) -> Arc<Session> {
