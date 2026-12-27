@@ -53,6 +53,7 @@ pub enum VerifiedWrite {
 pub enum ComposerKey {
     Enter,
     EraseLeft(usize),
+    Insert,
     KillLeft,
     KillRight,
     Backspace,
@@ -515,6 +516,7 @@ impl VerifiedSubmitLease<'_> {
                 (VerifiedWrite::Drain, Kind::Input, "\x7f".repeat(count))
             }
             ComposerKey::EraseLeft(_) => return Ok(None),
+            ComposerKey::Insert => (VerifiedWrite::Drain, Kind::Key, "insert".into()),
             ComposerKey::KillLeft => (VerifiedWrite::Drain, Kind::Key, "ctrl_u".into()),
             ComposerKey::KillRight => (VerifiedWrite::Drain, Kind::Key, "ctrl_k".into()),
             ComposerKey::Backspace => (VerifiedWrite::Drain, Kind::Key, "backspace".into()),

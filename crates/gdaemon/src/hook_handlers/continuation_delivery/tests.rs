@@ -218,6 +218,14 @@ impl ComposerAttempt for Attempt<'_> {
         Box::pin(async { Ok(self.host.script().composer.clone()) })
     }
 
+    fn wipe_initial<'a>(
+        &'a self,
+        prompt: &'a str,
+        observed: ComposerRead,
+    ) -> BoxFut<'a, Effect<bool>> {
+        self.drain(prompt, observed)
+    }
+
     fn drain<'a>(&'a self, _prompt: &'a str, observed: ComposerRead) -> BoxFut<'a, Effect<bool>> {
         Box::pin(async move {
             let mut script = self.host.script();
