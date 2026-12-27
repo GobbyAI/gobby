@@ -152,6 +152,12 @@ fn a_continued_command_has_the_facts_of_its_one_line_form() {
         assert!(expected.is_ok(), "{one_line}: {expected:?}");
         assert_eq!(facts(continued), expected, "{continued}");
     }
+    // Bash ends this quote at the first `'`, zsh at a later one, so nothing after it is certain.
+    let ambiguous = "f() ( echo a$$'b\\' \\\n 'c' ); f > out";
+    assert_eq!(
+        facts(ambiguous),
+        Err("Parse(UnclosedQuoteOrEscape)".to_owned())
+    );
 }
 
 /// Bash joins no line after a comment, inside single quotes, in a here-document with a quoted
