@@ -5,6 +5,8 @@
 mod captures;
 #[path = "common/hub.rs"]
 mod hub;
+#[path = "inbound_sink/offline_notice.rs"]
+mod offline_notice;
 #[path = "inbound_sink/question_drain.rs"]
 mod question_drain;
 #[path = "common/inbound_sink.rs"]
@@ -752,6 +754,37 @@ async fn operator_drain_stops_on_durable_pending_and_idle_resumes_in_order() {
     }));
 }
 
+/// The next target is the same session after its resume, or another agent the operator chose:
+/// the waiting messages go to whichever holds the conversation then.
+#[tokio::test]
+async fn operator_messages_wait_without_a_target_and_reach_the_next_one_once_in_order() {
+    let f = operator_fixture();
+    let target = Uuid::new_v4();
+    {
+        let mut state = f.state.lock().unwrap();
+        state.sessions.insert(target, session(target, "active"));
+        let channel = state.channel.id;
+        state.rows = vec![
+            pending_operator_row(channel, "second", 2),
+            pending_operator_row(channel, "first", 1),
+        ];
+    }
+    for _ in 0..3 {
+        f.sink.drain_operator_messages(CHANNEL).await.unwrap();
+    }
+    assert!(operator_calls(&f).is_empty());
+
+    f.state.lock().unwrap().operator_target = Some(target);
+    for _ in 0..2 {
+        f.sink.drain_operator_messages(CHANNEL).await.unwrap();
+    }
+
+    assert_eq!(
+        operator_calls(&f),
+        vec![("first".into(), target), ("second".into(), target)]
+    );
+}
+
 #[tokio::test]
 async fn operator_drain_skips_missing_target_and_prefers_live_reply_session() {
     let f = operator_fixture();
@@ -1176,6 +1209,85 @@ async fn store_operator_question_claim_is_conditional_and_internal() -> anyhow::
     let completed = store::get_message(&hub.pool, row.id).await?.unwrap();
     expected.as_object_mut().unwrap().remove("operator_pending");
     assert_eq!(completed.metadata_json, expected);
+    Ok(())
+}
+
+/// Two connections claim at once, each for a different waiting row of the conversation.
+#[tokio::test]
+async fn store_offline_notice_has_one_winner_and_changes_only_the_mark() -> anyhow::Result<()> {
+    let Some(hub) = hub::Fixture::open().await? else {
+        return Ok(());
+    };
+    let captures = hub.plant_captures().await?;
+    let channel_id: Uuid = serde_json::from_value(captures[0]["channel_id"].clone())?;
+    let first = pending_operator_row(channel_id, "first", 1);
+    let mut second = pending_operator_row(channel_id, "second", 2);
+    second.metadata_json["chat_id"] = json!(42);
+    // Neither a marked row of another chat nor a marked row that was delivered counts.
+    let mut other_chat = pending_operator_row(channel_id, "other-chat", 3);
+    other_chat.metadata_json["chat_id"] = json!("77");
+    other_chat.metadata_json["offline_notice"] = json!(true);
+    let mut delivered = pending_operator_row(channel_id, "delivered", 4);
+    delivered.metadata_json["operator_pending"] = json!(false);
+    delivered.metadata_json["offline_notice"] = json!(true);
+    for row in [&first, &second, &other_chat, &delivered] {
+        plant_operator_row(&hub, row).await?;
+    }
+    let claim = |channel_id, message_id| {
+        store::claim_offline_notice(&hub.pool, channel_id, "dm:42", message_id)
+    };
+    assert!(!claim(Uuid::new_v4(), first.id).await?);
+    assert!(!claim(channel_id, delivered.id).await?);
+
+    hub.client.batch_execute("BEGIN").await?;
+    hub.client
+        .execute(
+            "SELECT 1 FROM comms_channels WHERE id = $1 FOR UPDATE",
+            &[&channel_id],
+        )
+        .await?;
+    let both_wait_then_go = async {
+        loop {
+            hub.client
+                .execute("SELECT pg_stat_clear_snapshot()", &[])
+                .await?;
+            let waiting: i64 = hub
+                .client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND cardinality(pg_blocking_pids(pid)) > 0",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if waiting == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        hub.client.batch_execute("COMMIT").await?;
+        anyhow::Ok(())
+    };
+    let (first_won, second_won, released) = tokio::join!(
+        claim(channel_id, first.id),
+        claim(channel_id, second.id),
+        tokio::time::timeout(Duration::from_secs(5), both_wait_then_go)
+    );
+    released??;
+    let (first_won, second_won) = (first_won?, second_won?);
+    assert!(first_won ^ second_won, "{first_won} {second_won}");
+
+    for (row, won) in [(&first, first_won), (&second, second_won)] {
+        let mut expected = row.metadata_json.clone();
+        if won {
+            expected["offline_notice"] = json!(true);
+        }
+        let stored = store::get_message(&hub.pool, row.id).await?.unwrap();
+        assert_eq!(stored.metadata_json, expected);
+        assert_eq!(stored.content, row.content);
+        assert!(!claim(channel_id, row.id).await?);
+    }
     Ok(())
 }
 

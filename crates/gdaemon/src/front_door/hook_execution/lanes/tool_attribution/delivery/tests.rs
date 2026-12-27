@@ -78,6 +78,7 @@ fn binding() -> WakeBinding<'static> {
 
 fn delivery(scope: EpochScope, deadline: Instant) -> ToolDelivery<'static> {
     ToolDelivery {
+        edit_trigger: None,
         binding: Some(binding()),
         project: PROJECT,
         scope,
@@ -399,13 +400,13 @@ fn after_tool_shell_cutoff_uses_configured_reserve() {
     let delivery_deadline = now + Duration::from_secs(3);
     let cutoff = |reserve: f64| {
         let values = Map::from_iter([("hooks.blocking_call_reserve".into(), json!(reserve))]);
-        shell_settlement_cutoff(delivery_deadline, &values)
+        settlement_cutoff(delivery_deadline, &values)
     };
     assert_eq!(cutoff(0.25), delivery_deadline - Duration::from_millis(250));
     assert_eq!(cutoff(0.0), delivery_deadline);
     assert!(cutoff(4.0) <= Instant::now());
     assert_eq!(
-        shell_settlement_cutoff(delivery_deadline, &Map::new()),
+        settlement_cutoff(delivery_deadline, &Map::new()),
         delivery_deadline - Duration::from_secs(2),
     );
 }

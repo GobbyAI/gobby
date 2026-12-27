@@ -269,7 +269,14 @@ fn sync_pinned_graph_file(
     pin: &pinned::PinAttempt,
 ) -> anyhow::Result<GraphFileSyncOutcome> {
     let written = code_graph::with_code_graph(ctx, |graph| {
-        pinned::sync_graph_attempt(graph, conn, &ctx.project_id, file_path, pin)
+        pinned::sync_graph_attempt(
+            graph,
+            conn,
+            &ctx.project_id,
+            file_path,
+            pin,
+            ctx.index_lease.as_ref(),
+        )
     })?;
     Ok(match written {
         Some(write) => GraphFileSyncOutcome::Synced {
@@ -416,6 +423,7 @@ fn clear_project_graph_with_deadline(
         let hold = SnapshotHold::acquire(ctx, None)?;
         (hold, reset_graph_index(ctx)?)
     };
+    ctx.admit_index_effect()?;
     if matches!(
         code_graph::clear_project(ctx, &mut hold, deadlines.map(|deadlines| deadlines.work))?,
         BatchOutcome::Deferred(_)
@@ -460,13 +468,15 @@ pub(crate) fn reset_scheduled_graph_index(
 
 fn reset_graph_index(ctx: &Context) -> anyhow::Result<u64> {
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
-    let files_marked_pending = db::reset_graph_sync_for_project(&mut conn, &ctx.project_id)?;
-    // Only a session whose own binding claims this overlay may rewrite its pins. The orphan
-    // sweep's grant leaves pins alone and the daemon deletes them with the purged hub row.
-    if db::session_overlay_claim(&mut conn)? == Some(db::id_param(&ctx.project_id)?) {
-        db::reset_pin_graph_projection(&mut conn, &ctx.machine_id, &ctx.project_id)?;
-    }
-    Ok(files_marked_pending)
+    ctx.write_index(&mut conn, |conn| {
+        let files_marked_pending = db::reset_graph_sync_for_project(conn, &ctx.project_id)?;
+        // Only a session whose own binding claims this overlay may rewrite its pins. The orphan
+        // sweep's grant leaves pins alone and the daemon deletes them with the purged hub row.
+        if db::session_overlay_claim(conn)? == Some(db::id_param(&ctx.project_id)?) {
+            db::reset_pin_graph_projection(conn, &ctx.machine_id, &ctx.project_id)?;
+        }
+        Ok(files_marked_pending)
+    })
 }
 
 pub(crate) fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {

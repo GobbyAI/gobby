@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use gobby_comms::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
-    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
+    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, RateLimitSink,
+    SecretLookup,
 };
 use gobby_comms::discord::DiscordAdapter;
 use gobby_comms::email::EmailAdapter;
@@ -30,10 +31,11 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const SECRET: &str = "$secret:";
+pub(super) const SECRET: &str = "$secret:";
 const STORE_ONLY: &str = "communications credentials must be store references";
-const UNRESOLVED: &str = "a referenced communications credential did not resolve";
-const EMPTY: &str = "a referenced communications credential is empty";
+/// The two refusals of a missing credential. Channel answers name them `credentials`.
+pub const UNRESOLVED: &str = "a referenced communications credential did not resolve";
+pub const EMPTY: &str = "a referenced communications credential is empty";
 const NOT_A_GENERATION: &str = "adapter is not a provider generation";
 const RETIRED: &str = "channel generation retired";
 const UNBOUND: &str = "communications sink is not bound";
@@ -57,9 +59,11 @@ pub struct DiscordLoopback {
     pub gateway: SocketAddr,
 }
 
-/// Loopback origins for test fakes. A provider left `None` builds no adapter.
+/// Loopback origins for test fakes. A provider left `None` builds no adapter, except email,
+/// which then keeps its production token exchange.
 #[derive(Clone, Debug, Default)]
 pub struct LoopbackEndpoints {
+    pub email_token: Option<SocketAddr>,
     pub slack_api: Option<String>,
     pub slack_upload: Option<String>,
     pub teams: Option<TeamsLoopback>,
@@ -98,15 +102,15 @@ impl ProviderAdapters {
         }
     }
 
-    /// Adapters whose every fixed origin is a loopback fake, over default settings. Email
-    /// has no fixed origin: its hosts are the channel's own.
+    /// Adapters whose every fixed origin is a loopback fake, over default settings. Email's
+    /// hosts are the channel's own, except a token exchange sent to `email_token`.
     pub fn for_loopback(endpoints: LoopbackEndpoints) -> Result<Self, AdapterError> {
         let (_, config) = watch::channel(ConfigEpoch::unpublished());
         let adapters = Self {
             loopback: Some(endpoints),
             ..Self::new(config)
         };
-        for kind in ["slack", "teams", "sms", "discord"] {
+        for kind in ["slack", "teams", "sms", "discord", "email"] {
             adapters.provider(kind)?;
         }
         Ok(adapters)
@@ -122,7 +126,12 @@ impl ProviderAdapters {
 
     fn provider(&self, kind: &str) -> Result<Option<Provider>, AdapterError> {
         if kind == "email" {
-            let email = EmailAdapter::new(self.config.clone());
+            let config = self.config.clone();
+            let token = self.loopback.as_ref().and_then(|local| local.email_token);
+            let email = match token {
+                Some(token) => EmailAdapter::for_loopback(config, token)?,
+                None => EmailAdapter::new(config),
+            };
             return Ok(Some(Provider::Email(email)));
         }
         let Some(local) = &self.loopback else {
@@ -280,7 +289,7 @@ impl AdapterFactory for ProviderAdapters {
 }
 
 /// The credential settings of each type, resolved from the store only.
-fn credential_keys(channel_type: &str) -> &'static [&'static str] {
+pub(super) fn credential_keys(channel_type: &str) -> &'static [&'static str] {
     match channel_type {
         "slack" => &["bot_token", "signing_secret"],
         "teams" => &["app_id", "app_password"],
@@ -298,7 +307,7 @@ fn credential_keys(channel_type: &str) -> &'static [&'static str] {
 }
 
 /// Each `(setting, store name)` the channel references, `webhook_secret` included.
-fn references(channel: &ChannelConfig) -> Vec<(&'static str, &str)> {
+pub(super) fn references(channel: &ChannelConfig) -> Vec<(&'static str, &str)> {
     let mut names = Vec::new();
     let setting = |key: &str| channel.config_json.get(key).and_then(Value::as_str);
     for key in credential_keys(&channel.channel_type) {
@@ -450,6 +459,10 @@ impl Drop for Instance {
 }
 
 impl ChannelAdapter for Instance {
+    fn bind_rate_limit(&self, sink: RateLimitSink) {
+        self.inner().bind_rate_limit(sink);
+    }
+
     fn supports_webhooks(&self) -> bool {
         self.inner().supports_webhooks()
     }

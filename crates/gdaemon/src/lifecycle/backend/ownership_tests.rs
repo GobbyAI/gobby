@@ -172,6 +172,49 @@ async fn native_service_and_lifespan_leave_original_order_intact() -> anyhow::Re
     Ok(())
 }
 
+/// The production table's worker start requests with the AI family on `backend`.
+async fn ai_startup_trace(backend: RouteBackend) -> anyhow::Result<Value> {
+    let home = tempfile::tempdir()?;
+    let ctx = FamilyContext::unconfigured();
+    let entries = [ActivationEntry::<()> {
+        family: &gobby_ai::AI,
+        backend,
+    }];
+    let supervisor = rust_mode_supervisor(&home)
+        .with_native_families(&ctx, &entries)
+        .with_owner_table(OWNER_TABLE, &entries, &ctx)?;
+    startup_trace(&supervisor).await
+}
+
+#[tokio::test]
+async fn native_ai_retires_only_the_worker_endpoint_health_start() -> anyhow::Result<()> {
+    let mut expected: Vec<Value> = serde_json::from_str(TRACE)?;
+    let recorded = expected.len();
+    expected.retain(|request| request["body"]["op"] != "services.start.generation_endpoint_health");
+    assert_eq!(
+        expected.len() + 1,
+        recorded,
+        "the record starts endpoint health once"
+    );
+    for (index, request) in expected.iter_mut().enumerate() {
+        request["operation_id"] = json!(format!("{GENERATION}:{}", index + 1));
+    }
+    assert_eq!(
+        ai_startup_trace(RouteBackend::Native).await?,
+        json!(expected)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxy_and_compare_ai_keep_the_worker_endpoint_health_start() -> anyhow::Result<()> {
+    let expected: Value = serde_json::from_str(TRACE)?;
+    for backend in [RouteBackend::Proxy, RouteBackend::Compare] {
+        assert_eq!(ai_startup_trace(backend).await?, expected, "{backend:?}");
+    }
+    Ok(())
+}
+
 fn table_refused(table: &[OwnerRow]) -> bool {
     let home = tempfile::tempdir().expect("a temporary home");
     rust_mode_supervisor(&home)
@@ -596,6 +639,83 @@ fn forced_active() -> Vec<OwnerRow> {
         .collect()
 }
 
+#[test]
+fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow::Result<()> {
+    let cron: &'static dyn RouteFamily<()> = &gobby_cron::family::CRON;
+    let context = FamilyContext::unconfigured();
+    let table = forced_active();
+    let keys = [
+        OwnerKey::Recovery(RecoverySlot::CronScheduler),
+        OwnerKey::PeriodicStep("check-due-jobs"),
+        OwnerKey::PeriodicStep("run-history-cleanup"),
+    ];
+    for (backend, native) in [
+        (cron.default_backend(), false),
+        (RouteBackend::Proxy, false),
+        (RouteBackend::Compare, false),
+        (RouteBackend::Native, true),
+    ] {
+        let owners = OwnerSnapshot::resolve(
+            &table,
+            &[ActivationEntry {
+                family: cron,
+                backend,
+            }],
+            &context,
+        )?;
+        for key in keys {
+            assert_eq!(owners.native_owns(key), native, "{backend:?}: {key:?}");
+        }
+    }
+    let owners = OwnerSnapshot::resolve(
+        OWNER_TABLE,
+        &[ActivationEntry {
+            family: cron,
+            backend: RouteBackend::Native,
+        }],
+        &context,
+    )?;
+    for key in keys {
+        assert!(
+            owners.native_owns(key),
+            "Native must reserve {key:?} even when unbound"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cron_degrades_on_missing_pool_or_invalid_machine() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let activation = [ActivationEntry::<()> {
+        family: &gobby_cron::family::CRON,
+        backend: RouteBackend::Native,
+    }];
+    let machine = uuid::Uuid::new_v4().to_string();
+    for (id, reason) in [
+        (None, "native_cron_invalid_machine"),
+        (Some("invalid"), "native_cron_invalid_machine"),
+        (Some(machine.as_str()), "native_cron_missing_pool"),
+    ] {
+        let ctx = FamilyContext::unconfigured();
+        let supervisor = rust_mode_supervisor(&home).with_worker_owners(&ctx, &activation)?;
+        let supervisor =
+            crate::cron_runtime::bind_production(supervisor, &ctx, &activation, id, None);
+        assert!(ctx.degraded().contains("cron"));
+        assert!(ctx.degraded().contains(reason));
+        let owners = supervisor.owners.as_ref().expect("worker ownership");
+        for key in [
+            OwnerKey::Recovery(RecoverySlot::CronScheduler),
+            OwnerKey::PeriodicStep("check-due-jobs"),
+            OwnerKey::PeriodicStep("run-history-cleanup"),
+        ] {
+            assert!(owners.native_owns(key));
+        }
+    }
+    Ok(())
+}
+
 /// Row 11: one production row claims the whole cohort for the chat family, and the table
 /// validates.
 #[test]
@@ -653,4 +773,60 @@ fn start_web_chat_runtime_stays_worker_owned() {
     )
     .expect("the production table validates");
     assert!(!owners.native_owns(OwnerKey::Start(StartEntry::WebChatRuntime)));
+}
+
+// #26007 P3: the memory family's dormant claim on the interrupted dream run reconcile.
+
+const DREAM_RECONCILE: OwnerKey = OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile);
+
+fn memory_activation(backend: RouteBackend) -> [ActivationEntry<()>; 1] {
+    [ActivationEntry {
+        family: &gobby_memory::MEMORY,
+        backend,
+    }]
+}
+
+#[test]
+fn owner_table_claims_the_dream_reconcile_for_memory() {
+    let row = OWNER_TABLE
+        .iter()
+        .find(|row| row.keys.contains(&DREAM_RECONCILE))
+        .expect("the owner table claims the dream reconcile");
+    assert_eq!(row.keys, [DREAM_RECONCILE]);
+    assert_eq!(row.family, "memory");
+}
+
+/// The production cut is inactive, so even a Native selection leaves the worker's op in place.
+#[test]
+fn the_dream_reconcile_cut_is_inactive_for_every_backend() {
+    for backend in [
+        RouteBackend::Proxy,
+        RouteBackend::Compare,
+        RouteBackend::Native,
+    ] {
+        let owners = OwnerSnapshot::resolve(
+            OWNER_TABLE,
+            &memory_activation(backend),
+            &FamilyContext::unconfigured(),
+        )
+        .expect("the production table validates");
+        assert!(!owners.native_owns(DREAM_RECONCILE), "{backend:?}");
+    }
+}
+
+#[test]
+fn an_active_dream_reconcile_cut_moves_only_a_native_selection() {
+    for (backend, native) in [
+        (RouteBackend::Proxy, false),
+        (RouteBackend::Compare, false),
+        (RouteBackend::Native, true),
+    ] {
+        let owners = OwnerSnapshot::resolve(
+            &forced_active(),
+            &memory_activation(backend),
+            &FamilyContext::unconfigured(),
+        )
+        .expect("the production table validates");
+        assert_eq!(owners.native_owns(DREAM_RECONCILE), native, "{backend:?}");
+    }
 }

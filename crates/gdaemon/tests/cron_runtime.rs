@@ -34,6 +34,7 @@ fn roles_and_lease_gate_cron_ownership() {
     assert!(prepare(RunnerMode::Rust, false, true, RouteBackend::Native).is_none());
     assert!(prepare(RunnerMode::Rust, true, false, RouteBackend::Native).is_none());
     assert!(prepare(RunnerMode::Rust, true, true, RouteBackend::Proxy).is_none());
+    assert!(prepare(RunnerMode::Rust, true, true, RouteBackend::Compare).is_none());
     assert!(prepare(RunnerMode::Rust, true, true, RouteBackend::Native).is_some());
 }
 
@@ -112,11 +113,11 @@ async fn recovery_precedes_both_admission_paths() -> Result<()> {
         now,
     )
     .await?;
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let config = SchedulerConfig::default();
     assert_eq!(
         runtime
-            .manual(&mut db, fixture.project, id, &config, now)
+            .manual(&fixture.pool, fixture.project, id, &config, now)
             .await
             .unwrap_err()
             .message(),
@@ -124,20 +125,20 @@ async fn recovery_precedes_both_admission_paths() -> Result<()> {
     );
     assert_eq!(
         runtime
-            .tick(&mut db, &config, now)
+            .tick(&fixture.pool, &config, now)
             .await
             .unwrap_err()
             .message(),
         RECONCILIATION_PENDING
     );
-    runtime.recover(&mut db, now).await?;
+    runtime.recover(&fixture.pool, now).await?;
     let ManualAdmission::Admitted(manual) = runtime
-        .manual(&mut db, fixture.project, id, &config, now)
+        .manual(&fixture.pool, fixture.project, id, &config, now)
         .await?
     else {
         panic!("reconciled runtime must admit the manual run");
     };
-    let scheduled = runtime.tick(&mut db, &config, now).await?;
+    let scheduled = runtime.tick(&fixture.pool, &config, now).await?;
     assert_eq!(scheduled.len(), 1);
     assert_eq!(scheduled[0].run.cron_job_id, id.to_string());
     assert_ne!(scheduled[0].run.id, manual.run.id);
@@ -154,7 +155,7 @@ async fn cron_events_follow_committed_state() -> Result<()> {
         return Ok(());
     };
     let (mut runtime, machine, owner) = prepare_case(&fixture).await?;
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let db_for_event = fixture.connect().await?;
     let now = fixed_now();
     let id = Uuid::new_v4();
@@ -168,7 +169,7 @@ async fn cron_events_follow_committed_state() -> Result<()> {
         now,
     )
     .await?;
-    runtime.recover(&mut db, now).await?;
+    runtime.recover(&fixture.pool, now).await?;
     let run_id = Uuid::new_v4();
     db.execute(
         "INSERT INTO cron_runs (id, cron_job_id, machine_id, status, scheduler_owner, triggered_at)
@@ -180,7 +181,7 @@ async fn cron_events_follow_committed_state() -> Result<()> {
     assert!(
         runtime
             .finish(
-                &mut db,
+                &fixture.pool,
                 run_id,
                 RunOutcome::Completed,
                 now,
@@ -197,9 +198,15 @@ async fn cron_events_follow_committed_state() -> Result<()> {
     assert_eq!(event.await?, RunStatus::Completed);
     assert!(
         !runtime
-            .finish(&mut db, run_id, RunOutcome::Completed, now, |_| async {
-                panic!("duplicate finish published an event");
-            })
+            .finish(
+                &fixture.pool,
+                run_id,
+                RunOutcome::Completed,
+                now,
+                |_| async {
+                    panic!("duplicate finish published an event");
+                }
+            )
             .await?
     );
     Ok(())

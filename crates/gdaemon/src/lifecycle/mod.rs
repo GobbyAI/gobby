@@ -4,6 +4,7 @@ pub mod cron_guard;
 
 pub mod pid_file;
 
+pub(crate) mod no_worker;
 pub mod ownership;
 
 pub mod recovery;

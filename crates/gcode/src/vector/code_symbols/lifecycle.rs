@@ -90,9 +90,20 @@ impl CodeSymbolVectorLifecycle {
         file_path: &str,
         symbols: &[Symbol],
     ) -> Result<CodeSymbolVectorLifecycleOutput, VectorLifecycleError> {
+        self.sync_file_symbols_with_admission(file_path, symbols, || Ok(()))
+    }
+
+    pub(crate) fn sync_file_symbols_with_admission<E: From<VectorLifecycleError>>(
+        &mut self,
+        file_path: &str,
+        symbols: &[Symbol],
+        mut admit: impl FnMut() -> Result<(), E>,
+    ) -> Result<CodeSymbolVectorLifecycleOutput, E> {
         let prepared = self.preflight_file_embedding(symbols)?;
+        admit()?;
         let schema = self.ensure_collection()?;
         let points = self.points_for_symbols(symbols, prepared.as_deref(), schema.size)?;
+        admit()?;
         let vectors_upserted = self.upsert_points(points)?;
 
         Ok(self.output(
@@ -134,12 +145,23 @@ impl CodeSymbolVectorLifecycle {
         symbols: &[Symbol],
         on_done: &mut dyn FnMut(&Symbol, RebuiltSymbol),
     ) -> Result<CodeSymbolVectorLifecycleOutput, VectorLifecycleError> {
+        self.rebuild_symbols_with_admission(symbols, on_done, || Ok(()))
+    }
+
+    pub(crate) fn rebuild_symbols_with_admission<E: From<VectorLifecycleError>>(
+        &mut self,
+        symbols: &[Symbol],
+        on_done: &mut dyn FnMut(&Symbol, RebuiltSymbol),
+        mut admit: impl FnMut() -> Result<(), E>,
+    ) -> Result<CodeSymbolVectorLifecycleOutput, E> {
+        admit()?;
         let schema = self.ensure_collection()?;
         let mut vectors_upserted = 0;
         let mut skipped = 0;
         let mut oversize = Vec::new();
         let round_size = VECTOR_SYNC_BATCH_SIZE * self.embedding.max_concurrency().max(1);
         for round in symbols.chunks(round_size) {
+            admit()?;
             let mut batches: Vec<(Vec<&Symbol>, Vec<String>)> = Vec::new();
             let mut round_skipped = Vec::new();
             for batch in round.chunks(VECTOR_SYNC_BATCH_SIZE) {
@@ -184,6 +206,7 @@ impl CodeSymbolVectorLifecycle {
             for ((kept, _), vectors) in batches.iter().zip(results) {
                 points.extend(points_from_vectors(kept, vectors?, schema.size)?);
             }
+            admit()?;
             vectors_upserted += self.upsert_points(points)?;
             for (kept, _) in &batches {
                 kept.iter()
@@ -294,9 +317,13 @@ impl CodeSymbolVectorLifecycle {
         Ok(())
     }
 
-    fn upsert_points(&self, points: Vec<UpsertRequest>) -> Result<usize, VectorLifecycleError> {
+    fn upsert_points(&self, mut points: Vec<UpsertRequest>) -> Result<usize, VectorLifecycleError> {
         if points.is_empty() {
             return Ok(0);
+        }
+        let write_id = uuid::Uuid::new_v4().to_string();
+        for point in &mut points {
+            point.payload.insert("write_id".into(), json!(write_id));
         }
         let requested = points.len();
         let (_result, state) =

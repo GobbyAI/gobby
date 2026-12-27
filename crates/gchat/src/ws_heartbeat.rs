@@ -7,15 +7,18 @@ use chrono::{DateTime, Utc};
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{
     WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsDisconnectReason, WsHandlerError,
-    WsLifecyclePort, WsSchedule,
+    WsLifecyclePort, WsSchedule, WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
-use crate::ws_config::{ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim};
+use crate::turn_hooks::ContextQueue;
+use crate::ws_config::{
+    ChatMode, ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim,
+};
 use crate::ws_decisions::{DecisionHost, decision_claim};
 use crate::ws_observe::{ObserveRuntime, observe_claim};
-use crate::ws_turn::{ActiveTurn, TurnHost, turn_claim};
+use crate::ws_turn::{ActiveTurn, TurnHost, TurnIdentity, turn_claim};
 
 const HEARTBEAT: &str = "heartbeat";
 const CLAIMS: &[WsClaim] = &[
@@ -57,22 +60,72 @@ pub(crate) struct ChatState {
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
     pub(crate) unsettled_modes: HashSet<String>,
+    pub(crate) provider_modes: HashMap<String, ChatMode>,
     pub(crate) active_turns: HashMap<String, ActiveTurn>,
+    /// The tool context a live conversation owes its next prompt, for one whole identity.
+    pub(crate) tool_contexts: HashMap<String, (TurnIdentity, ContextQueue)>,
+}
+
+impl ChatState {
+    pub(crate) fn revoke_turn_delivery(&mut self, conversation_id: &str) {
+        for binding in self.connections.values_mut() {
+            if binding.conversation_id == conversation_id {
+                // Keep the socket bound while its next heartbeat reauthorizes turn output.
+                binding.delivery = None;
+            }
+        }
+    }
+
+    pub(crate) fn effective_mode(&self, conversation: &str, ceiling: ChatMode) -> ChatMode {
+        self.provider_modes
+            .get(conversation)
+            .copied()
+            .filter(|mode| mode.level() < ceiling.level())
+            .unwrap_or(ceiling)
+    }
 }
 
 pub(crate) struct ChatBinding {
     pub(crate) conversation_id: String,
     pub(crate) project_id: Option<String>,
+    pub(crate) delivery: Option<ChatDelivery>,
+}
+
+pub(crate) struct ChatDelivery {
+    pub(crate) session_id: String,
+    pub(crate) caller: Caller,
+    pub(crate) sender: Arc<dyn WsSender>,
+}
+
+impl ChatBinding {
+    pub(crate) fn for_connection(
+        conversation_id: String,
+        project_id: Option<String>,
+        session_id: Option<String>,
+        caller: &Caller,
+        sender: &Arc<dyn WsSender>,
+    ) -> Self {
+        Self {
+            conversation_id,
+            project_id,
+            delivery: session_id.map(|session_id| ChatDelivery {
+                session_id,
+                caller: caller.clone(),
+                sender: sender.clone(),
+            }),
+        }
+    }
 }
 
 /// Single owner of live conversations and per-connection chat bindings.
 #[derive(Default)]
 pub struct ChatRuntime {
-    state: Mutex<ChatState>,
+    state: Arc<Mutex<ChatState>>,
     pub(crate) config_host: Option<Arc<dyn ConfigHost>>,
     pub(crate) decision_host: Option<Arc<dyn DecisionHost>>,
     pub(crate) reconnect_host: Option<Arc<dyn crate::ws_reconnect::ReconnectHost>>,
     pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
+    pub(crate) turn_store: Option<crate::turn_storage::TurnStore>,
     pub(crate) speech: Option<Arc<dyn crate::speech::ChatSpeech>>,
     /// The hook pipeline's lifecycle port, evaluated at each web-chat lifecycle moment.
     pub(crate) lifecycle: Option<Arc<dyn crate::lifecycle::LifecyclePort>>,
@@ -82,6 +135,23 @@ pub struct ChatRuntime {
 impl ChatRuntime {
     pub(crate) fn state(&self) -> MutexGuard<'_, ChatState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state itself, for a turn that reads the live mode while it runs.
+    pub(crate) fn shared_state(&self) -> Arc<Mutex<ChatState>> {
+        Arc::clone(&self.state)
+    }
+
+    /// The shared state and ports needed by owned cleanup. Observation, decision,
+    /// reconnect and turn hosts are absent. The caller passes any turn host separately.
+    pub(crate) fn teardown_handle(&self) -> Self {
+        Self {
+            state: self.shared_state(),
+            lifecycle: self.lifecycle.clone(),
+            config_host: self.config_host.clone(),
+            speech: self.speech.clone(),
+            ..Self::default()
+        }
     }
 
     /// Store a newly opened conversation without replacing an existing binding.
@@ -125,14 +195,14 @@ impl ChatRuntime {
             return;
         }
         conversation.last_activity = Utc::now();
-        let project_id = conversation.project_id.clone();
-        state.connections.insert(
-            connection.id,
-            ChatBinding {
-                conversation_id: id.to_owned(),
-                project_id: Some(project_id),
-            },
+        let binding = ChatBinding::for_connection(
+            id.to_owned(),
+            Some(conversation.project_id.clone()),
+            Some(conversation.session_id.clone()),
+            &connection.caller,
+            &connection.sender,
         );
+        state.connections.insert(connection.id, binding);
     }
 }
 
@@ -207,8 +277,8 @@ impl WsLifecyclePort for ChatRuntime {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
-            self.disconnect_turns(connection.id).await;
             self.state().connections.remove(&connection.id);
+            self.disconnect_turns(connection.id).await;
             self.observation.disconnect(connection.id);
             Ok(())
         })

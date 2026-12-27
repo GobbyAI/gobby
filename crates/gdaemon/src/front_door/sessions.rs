@@ -4,18 +4,25 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::http::request::Parts;
 use gobby_agents::sessions_read::PoolAgentsRead;
-use gobby_chat::resume_read::{ChatResumeReader, ChatResumeSource, CurrentChatPolicy};
+use gobby_chat::resume_read::{
+    ChatResumeObservations, ChatResumeReader, ChatResumeSource, CurrentChatPolicy,
+};
 use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_core::config::exact_key_default;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::family::ConfigEpoch;
+use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
+#[cfg(unix)]
 use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
 use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
-use gobby_sessions::http::ReadServices;
+use gobby_sessions::http::{ReadServices, read_router};
 use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
@@ -26,9 +33,12 @@ use gobby_tasks::session_refs::{
     ClaimedIsolation, IsolationKind, claimed_isolations, closed_task_count, latest_landed_tip,
 };
 use gobby_templates::{DefinitionUnread, enabled_definition};
+#[cfg(unix)]
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
+#[cfg(unix)]
 use tokio::time::Instant;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -36,8 +46,15 @@ use uuid::Uuid;
 use super::admission::local::{BreakGlassRequest, break_glass_admits};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
-use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
-use crate::lifecycle::worker_ops::WorkerOps;
+#[cfg(unix)]
+use crate::lifecycle::worker_channel::WorkerLink;
+#[cfg(unix)]
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
+#[cfg(unix)]
+use crate::lifecycle::worker_handshake::WorkerChannel;
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::{QUEUE_FULL, WorkerOps};
 use crate::periodic::driver::Backoff;
 use crate::sessions_ports::{
     CheckoutCommitCountRead, PoolContextOverridesRead, PoolMemoryRead, PoolPipelinesRead,
@@ -153,8 +170,8 @@ pub fn status_worker(current: watch::Receiver<Option<ExchangeClient>>) -> Status
                     }
                     Err(error) => Err(error),
                 };
-                if let Err(error) = outcome {
-                    tracing::warn!(op, ?error, "a session transition was not delivered");
+                if outcome.is_err() {
+                    tracing::warn!(op, "a session transition was not delivered");
                 }
                 return;
             }
@@ -192,9 +209,61 @@ pub fn read_services_with_chat(
     )
 }
 
-/// The owners of the Sessions read routes over the serve pool, on `machine`. Dormant:
-/// nothing mounts the routes yet. One value serves every request, so the overrides
-/// reader keeps its last good read across them.
+/// Build the native Sessions read routes for the caller's shared WebChat runtime.
+/// Wave 2 owns installation in the front door. Until the ACP registry is available,
+/// preserve the reader's fallback for unavailable observations.
+pub fn native_read_mount(
+    pool: &Arc<Pool>,
+    machine: Uuid,
+    runtime: Arc<ChatRuntime>,
+    config: watch::Receiver<ConfigEpoch>,
+) -> Router {
+    let reads = read_services_with_chat(
+        pool,
+        machine,
+        runtime,
+        current_chat_policy(config),
+        Arc::new(|_| ChatResumeObservations::default()),
+    );
+    read_router(Arc::new(reads))
+}
+
+/// Use one active revision per read, including reloads after the mount was built.
+pub fn current_chat_policy(config: watch::Receiver<ConfigEpoch>) -> Arc<CurrentChatPolicy> {
+    Arc::new(move || {
+        let values = Arc::clone(&config.borrow().active_values);
+        // Match Python's versioned web_chat_sandbox_policy_hash payload and JSON bytes.
+        let mut policy = json!({"version": 2, "scope": "web_chat"});
+        for field in [
+            "enabled",
+            "backend",
+            "mode",
+            "allow_network",
+            "extra_read_paths",
+            "extra_write_paths",
+            "extra_deny_read_paths",
+            "extra_deny_write_paths",
+            "allowed_domains",
+            "denied_domains",
+            "allow_git_network",
+            "allow_package_registries",
+            "allow_unix_sockets",
+        ] {
+            let key = format!("web_chat_sandbox.{field}");
+            policy[field] = values
+                .get(&key)
+                .or_else(|| exact_key_default(&key))
+                .cloned()
+                .expect("each WebChat sandbox field has a registered default");
+        }
+        let bytes = dumps(&Json::from(&policy), CANONICAL)
+            .expect("the WebChat sandbox policy contains only strings, booleans and lists");
+        format!("{:x}", Sha256::digest(bytes.as_bytes())).into()
+    })
+}
+
+/// The owners of the Sessions read routes over the serve pool, on `machine`.
+/// One value serves every request, so the overrides reader keeps its last good read.
 pub fn read_services(
     pool: &Arc<Pool>,
     machine: Uuid,
@@ -417,8 +486,26 @@ impl TaskRead for PoolTaskRead {
     }
 }
 
-struct WorkerComposer(WorkerOps);
+/// The caller's answer is the same for every cause, so the log names it. The worker call has
+/// already logged a full queue.
+#[cfg(unix)]
+fn release_refused(class: &'static str) -> DomainError {
+    if class != QUEUE_FULL {
+        tracing::warn!(target: "gobby.daemon", class, "composer release refused");
+    }
+    DomainError::new(
+        DomainErrorClass::Unavailable,
+        "Terminal manager not available",
+    )
+}
 
+#[cfg(unix)]
+struct WorkerComposer<C = WorkerLink> {
+    worker: WorkerOps<C>,
+    pool: Arc<Pool>,
+}
+
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WorkerComposerResult {
@@ -426,41 +513,70 @@ enum WorkerComposerResult {
     Refused { error_code: String, error: String },
 }
 
-impl ComposerRelease for WorkerComposer {
+#[cfg(unix)]
+impl<C: WorkerChannel + Send + Sync + 'static> WorkerComposer<C> {
+    /// Asks the worker for the release, under the caller's lease.
+    async fn ask(
+        &self,
+        session_id: &str,
+        caller_session_id: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
+        let deadline = Instant::now() + INVOKE_DEADLINE;
+        // A full queue is waited out on this worker and under this lease.
+        let answer = match self.worker.under_lease(&self.pool).current() {
+            None => Err("no_worker_attached"),
+            Some(client) => client
+                .invoke_classed("release_composer", params, deadline)
+                .await
+                .map_err(|(_, class)| class),
+        };
+        let reply = answer.map_err(release_refused)?;
+        match serde_json::from_value(reply).map_err(DomainError::internal)? {
+            WorkerComposerResult::Released(terminal) => Ok(terminal),
+            WorkerComposerResult::Refused { error_code, error } => {
+                let class = match error_code.as_str() {
+                    "self_release" => DomainErrorClass::Forbidden,
+                    "no_live_terminal" => DomainErrorClass::Missing,
+                    "ledger_unavailable" => DomainErrorClass::Unavailable,
+                    _ => DomainErrorClass::Internal,
+                };
+                Err(DomainError::new(class, error).with_detail(json!({"error_code": error_code})))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<C: WorkerChannel + Send + Sync + 'static> ComposerRelease for WorkerComposer<C> {
     fn release<'a>(
         &'a self,
         session_id: &'a str,
         caller_session_id: Option<&'a str>,
     ) -> BoxFut<'a, Result<String, DomainError>> {
         Box::pin(async move {
-            let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
-            let reply = self
-                .0
-                .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
-                .await
-                .map_err(|_| {
-                    DomainError::new(
-                        DomainErrorClass::Unavailable,
-                        "Terminal manager not available",
-                    )
-                })?;
-            match serde_json::from_value(reply).map_err(DomainError::internal)? {
-                WorkerComposerResult::Released(terminal) => Ok(terminal),
-                WorkerComposerResult::Refused { error_code, error } => {
-                    let class = match error_code.as_str() {
-                        "self_release" => DomainErrorClass::Forbidden,
-                        "no_live_terminal" => DomainErrorClass::Missing,
-                        "ledger_unavailable" => DomainErrorClass::Unavailable,
-                        _ => DomainErrorClass::Internal,
-                    };
-                    Err(DomainError::new(class, error)
-                        .with_detail(json!({"error_code": error_code})))
-                }
+            let bound = crate::terminal_tools::terminal_for_session(
+                &self.pool, session_id, None, "", None, false,
+            )
+            .await
+            .map_err(|_| release_refused("terminal_lookup_failed"))?;
+            if bound.is_none() {
+                return Err(DomainError::new(
+                    DomainErrorClass::Missing,
+                    format!("Session {session_id} has no live terminal"),
+                )
+                .with_detail(json!({"error_code": "no_live_terminal"})));
             }
+            self.ask(session_id, caller_session_id).await
         })
     }
 }
 
-pub(crate) fn composer_worker(worker: WorkerOps) -> ComposerReleasePort {
-    ComposerReleasePort(Arc::new(WorkerComposer(worker)))
+#[cfg(unix)]
+pub(crate) fn composer_worker(worker: WorkerOps, pool: Arc<Pool>) -> ComposerReleasePort {
+    ComposerReleasePort(Arc::new(WorkerComposer { worker, pool }))
 }
+
+#[cfg(all(test, unix))]
+#[path = "sessions/lost_lease_tests.rs"]
+mod lost_lease_tests;

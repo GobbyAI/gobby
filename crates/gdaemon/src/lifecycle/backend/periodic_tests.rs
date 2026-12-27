@@ -15,6 +15,8 @@ mod code_index_registration;
 mod cron_ownership;
 #[path = "periodic_tests/dream_retention.rs"]
 mod dream_retention;
+#[path = "periodic_tests/memory_background.rs"]
+mod memory_background;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]
@@ -1829,6 +1831,9 @@ mod construct;
 #[path = "periodic_tests/prune_startup_marks.rs"]
 mod prune_startup_marks;
 
+#[path = "periodic_tests/run_lease.rs"]
+mod run_lease;
+
 // The daemon's own lease, read from the bootstrap file under its home.
 
 /// A worker port whose `periodic.schedule` builds every op group of `groups` with one Python
@@ -2369,6 +2374,36 @@ fn missing_cohort_member_keeps_all_python() {
             );
         }
     }
+}
+
+#[test]
+fn partial_model_metadata_cohort_leaves_all_slots_with_the_worker() {
+    let group = "model-metadata-refresh";
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == group)
+        .unwrap();
+    let registry = Registry::new(vec![row.clone()]);
+    let entries: Vec<_> = crate::periodic::natives::NATIVE_STEPS
+        .iter()
+        .copied()
+        .filter(|entry| entry.group == group && entry.step != "fetch-models")
+        .collect();
+    assert_eq!(entries.len(), 2, "stage the two non-writing slots only");
+    super::bind_natives(
+        &registry,
+        &entries,
+        &unused(),
+        &BTreeSet::from(["ai"]),
+        true,
+    );
+
+    assert!(registry.bound_natives().is_empty());
+    assert_eq!(registry.groups(), [row]);
+    assert_eq!(
+        registry.statuses().refused_bindings,
+        [format!("{group}:cohort_incomplete")],
+    );
 }
 
 #[test]
@@ -2938,7 +2973,7 @@ async fn skills_retention_replaces_one_worker_slot_only_on_database_owner() {
             );
         };
         assert!(row.hub_only);
-        assert_eq!(row.cadence.first_run, Duration::ZERO);
+        assert_eq!(row.cadence.first_run, Duration::from_secs(71));
         assert_eq!(row.cadence.next, Duration::from_secs(86_400));
         assert_eq!(
             registry
@@ -3987,3 +4022,6 @@ async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Re
     assert_eq!(worker.python_requests.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[path = "no_worker_tests.rs"]
+mod no_worker;

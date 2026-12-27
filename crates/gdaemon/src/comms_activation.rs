@@ -1,9 +1,14 @@
 //! Dormant daemon composition for the native communications owner.
 
 pub mod attachment_delivery;
+mod channel_credentials;
+pub mod channel_owner;
 mod inbound_store;
 pub mod ingress;
+mod native_actions;
+pub mod operator_directory;
 mod operator_io;
+pub mod outbound;
 pub mod providers;
 pub mod telegram;
 
@@ -11,8 +16,9 @@ pub use operator_io::{OperatorIo, OperatorIoInputs};
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use gobby_agents::messaging::WakeDispatcher;
 use gobby_comms::adapter::{AdapterCall, AdapterError, ChannelAdapter, SecretLookup};
 use gobby_comms::inbound::{HubInboundSink, InboundComms};
 use gobby_comms::model::ChannelConfig;
@@ -21,17 +27,21 @@ use gobby_comms::runtime::{
     ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime, Gate, RetryPolicy,
 };
 use gobby_comms::telegram_decisions::DecisionLocks;
+use gobby_comms::threads::{MAX_THREADS, ThreadMap};
 use gobby_comms::webhook_ingress::BASE_URL_KEY;
 use gobby_core::comms_mirror_read::CommsMirrorRead;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::secrets::SecretStore;
+use gobby_sessions::mutate::StatusSink;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use self::inbound_store::HubInboundStore;
+use self::inbound_store::{Answers, HubInboundStore};
+use self::native_actions::NativeActions;
 use self::operator_io::NativeOperator;
+use self::outbound::{NativeSend, NativeSendParts, NoEvents};
 
 /// The connect-time key that carries the trusted webhook base (as Telegram's does).
 const WEBHOOK_BASE_URL: &str = "webhook_base_url";
@@ -43,7 +53,14 @@ pub struct NativeCommsInputs {
     pub machine_id: Uuid,
     pub adapters: Arc<dyn AdapterFactory>,
     pub secrets: Arc<SecretStore>,
-    pub actions: Arc<dyn InboundComms>,
+    pub actions: CommsActions,
+}
+
+/// Who answers the calls the composed store does not answer itself.
+pub enum CommsActions {
+    /// The daemon, which delivers to session mailboxes and wakes their seats.
+    Native(Arc<dyn WakeDispatcher>),
+    Supplied(Arc<dyn InboundComms>),
 }
 
 /// The prepared sink has no worker lifecycle of its own.
@@ -73,6 +90,7 @@ impl PreparedComms {
 
 /// The daemon's composed native communications owner.
 pub struct CommsActivation {
+    sender: NativeSend,
     inbound: PreparedComms,
     runtime: Arc<ChannelRuntime>,
     store: Arc<HubInboundStore>,
@@ -147,7 +165,10 @@ impl CommsActivation {
             return Ok(None);
         }
         let view = Arc::new(RuntimeView::default());
-        let context = inputs.actions.decision_context().cloned();
+        let context = match &inputs.actions {
+            CommsActions::Supplied(actions) => actions.decision_context().cloned(),
+            CommsActions::Native(_) => None,
+        };
         if let (Some(context), Some(locks)) = (&context, &decision_locks)
             && !Arc::ptr_eq(&context.locks, locks)
         {
@@ -158,22 +179,52 @@ impl CommsActivation {
             .map(|context| Arc::clone(&context.locks))
             .or(decision_locks)
             .unwrap_or_default();
+        let threads = Arc::new(Mutex::new(ThreadMap::new(MAX_THREADS)));
+        let limiter = Arc::new(gobby_comms::rate_limiter::TokenBucketRateLimiter::default());
+        let sender = NativeSend::new(NativeSendParts {
+            pool: Arc::clone(&inputs.pool),
+            machine_id: inputs.machine_id,
+            channels: view.clone(),
+            config: config.clone(),
+            limiter: Arc::clone(&limiter),
+            threads: Arc::clone(&threads),
+            events: Arc::new(NoEvents),
+        });
         let telegram = Arc::new(telegram::TelegramComms::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
-            Arc::clone(&view),
+            view.clone(),
+            sender.clone(),
             chat,
             context,
             locks,
         ));
-        let (operator, transcriber) =
-            NativeOperator::new(&inputs, view.clone(), operator, files_home, &config);
+        let (operator, transcriber) = NativeOperator::new(
+            &inputs,
+            view.clone(),
+            sender.clone(),
+            operator,
+            files_home,
+            &config,
+        );
+        let answers = match inputs.actions {
+            CommsActions::Supplied(actions) => Answers::Supplied(actions),
+            CommsActions::Native(wakes) => Answers::native(NativeActions::new(
+                Arc::clone(&inputs.pool),
+                inputs.machine_id,
+                view.clone(),
+                Arc::clone(&telegram),
+                operator.clone(),
+                wakes,
+            )),
+        };
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
-            inputs.actions,
+            answers,
             Arc::clone(&telegram),
             operator.clone(),
+            threads,
         ));
         let adapter_config = config.clone();
         let inbound =
@@ -190,7 +241,7 @@ impl CommsActivation {
             DEFAULT_POLL_INTERVAL,
             policy,
         ));
-        let runtime = Arc::new(ChannelRuntime::new(
+        let runtime = Arc::new(ChannelRuntime::new_with_limiter(
             inputs.pool,
             Arc::new(StoreAdapterFactory {
                 adapters: inputs.adapters,
@@ -201,9 +252,11 @@ impl CommsActivation {
             Arc::new(PreparedSecrets::default()),
             policy,
             polling,
+            limiter,
         ));
         view.bind(&runtime)?;
         Ok(Some(Self {
+            sender,
             inbound,
             runtime,
             store,
@@ -265,6 +318,11 @@ impl CommsActivation {
         &self.runtime
     }
 
+    /// Returns the native sender composed with this channel runtime.
+    pub fn sender(&self) -> &NativeSend {
+        &self.sender
+    }
+
     /// The provider webhook router, unmounted: `providers` must be this activation's factory.
     pub fn webhook_router(
         &self,
@@ -286,6 +344,12 @@ impl CommsActivation {
         &self,
     ) -> Option<&dyn gobby_comms::telegram_decisions::DecisionPublisher> {
         Some(self.telegram.publisher())
+    }
+
+    /// Takes committed session status effects, to deliver what waits for a resumed session and
+    /// to reconcile the operator targets an ended one held. Call it on the daemon's runtime.
+    pub fn status_listener(&self) -> StatusSink {
+        self.operator.status_listener()
     }
 
     /// Last observed platform thread for this channel and session.

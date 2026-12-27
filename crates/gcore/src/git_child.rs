@@ -58,6 +58,35 @@ pub fn run_git_without_fetching(
     run_git_with_overlay(root, args, stdin, timeout, overlay)
 }
 
+/// Run a local removal command after the repository configuration has been admitted.
+pub fn run_git_for_local_removal(
+    root: &Path,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<GitOutput, GitChildError> {
+    let overlay = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", NULL_DEVICE),
+        ("GIT_ATTR_NOSYSTEM", "1"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+        ("GIT_NO_LAZY_FETCH", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ]
+    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+    .into_iter()
+    .collect();
+    let args = [
+        OsString::from("-c"),
+        OsString::from(format!("core.hooksPath={NULL_DEVICE}")),
+        OsString::from("-c"),
+        OsString::from(format!("core.attributesFile={NULL_DEVICE}")),
+    ]
+    .into_iter()
+    .chain(args.iter().cloned())
+    .collect::<Vec<_>>();
+    run_git_with_overlay(root, &args, None, timeout, overlay)
+}
+
 /// Run Git with a child-local C locale for callers parsing human-readable output.
 pub fn run_git_in_c_locale(
     root: &Path,
@@ -335,4 +364,6 @@ mod held;
 #[path = "git_child/tests.rs"]
 mod tests;
 #[cfg(unix)]
-pub use held::{run_git_in_held_directory, run_git_in_held_directory_capped};
+pub use held::{
+    configure_git_in_held_directory, run_git_in_held_directory, run_git_in_held_directory_capped,
+};

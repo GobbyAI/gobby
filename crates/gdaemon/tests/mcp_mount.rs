@@ -7,7 +7,8 @@
 //! `POST /api/mcp/tools/cancel`, after the refusal gate and authentication, on the backend
 //! door only. OPTIONS stays unclaimed, but a preflight asking about a claimed method is the
 //! front door's own CORS answer, which equals Python's recorded answer byte for byte. An
-//! upgrade on either path answers as it does without the mount, whatever its credential.
+//! upgrade on either path answers as it does without the mount, except that one on `/mcp`
+//! whose credential the front door refuses gets that refusal.
 //! The doors here hold no native runtime in their family context. On `/mcp` the native mount
 //! relays every admitted request whole, as the fallback does, and gives one answer of its
 //! own: the MCP SDK's 413 for a body above 4 MiB, only for an API key or a class A cookie,
@@ -684,6 +685,14 @@ fn login_refusal(code: &str) -> Answer {
     front_door_answer(401, Some("application/json"), &body)
 }
 
+/// [`login_refusal`] as an upgrade gets it: the front door adds no CORS headers to one.
+fn undecorated_login_refusal(code: &str) -> Answer {
+    Answer {
+        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+        ..login_refusal(code)
+    }
+}
+
 /// Python's answers to bearers the front door cannot parse, recorded from Python's own
 /// authentication with no front-door proof; the fixture names the capture command.
 const UNPARSABLE: &str = include_str!(concat!(
@@ -933,10 +942,10 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
 
 /// The Proxy mount answers every dormancy row exactly as a front door built without
 /// the gateway, and Python receives the same bytes. On the native mount the same rows relay
-/// identically, every upgrade included, except that a request with no credential, a bare
-/// `Bearer`, or a bearer that is neither an agent token nor an API key, on a claimed path
-/// that is not an upgrade gets the front door's own 401 with Python's code and never
-/// reaches Python. Where Python's answer to the bearer is recorded, the expected bytes are
+/// identically, except that a request with no credential, a bare `Bearer`, or a bearer that
+/// is neither an agent token nor an API key, on a claimed path gets the front door's own 401
+/// with Python's code and never reaches Python. An upgrade on `/mcp` gets it too, without
+/// the CORS headers; an upgrade on the cancel route relays. Where Python's answer to the bearer is recorded, the expected bytes are
 /// that recording. The native preflight is pinned by its own test.
 #[tokio::test]
 async fn the_proxy_mount_answers_every_dormancy_row_byte_identically_to_no_mount() {
@@ -1024,11 +1033,26 @@ async fn the_proxy_mount_answers_every_dormancy_row_byte_identically_to_no_mount
             Probe::new(Method::GET, "/mcp", &sse, Payload::Empty),
             None,
         ),
-        ("upgrade with no credential", keep, upgrade_probe(&[]), None),
+        (
+            "upgrade with no credential",
+            keep,
+            upgrade_probe(&[]),
+            Some(undecorated_login_refusal("missing_auth")),
+        ),
         (
             "upgrade with a malformed api key",
             keep,
             upgrade_probe(&[("authorization", "Bearer not-a-key")]),
+            Some(undecorated_login_refusal("invalid_token")),
+        ),
+        (
+            "cancel upgrade with no credential",
+            keep,
+            Probe {
+                method: Method::POST,
+                target: CANCEL.to_owned(),
+                ..upgrade_probe(&[])
+            },
             None,
         ),
         (

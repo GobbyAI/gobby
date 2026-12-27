@@ -18,7 +18,11 @@ setup = 'gclient-test-gterm'
 command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "acp-client,fake-child", "GOBBY_TEST_CHILD_FIXTURE=child_tree_fixture", "GOBBY_TEST_ACP_SUPERVISOR=acp_supervisor_fixture", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
 
 [[profile.default.scripts]]
-filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
+filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire) | test(child::unix::owned::tests::watchdog_))'
+setup = 'gcore-child-fixtures'
+
+[[profile.default.scripts]]
+filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::))'
 setup = 'gcore-child-fixtures'
 
 [scripts.setup.gai-fake-child]
@@ -27,6 +31,13 @@ command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py
 [[profile.default.scripts]]
 filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(claude_initialize) | binary(cli_isolation) | binary(codex_images) | binary(cli_reasoning))'
 setup = 'gai-fake-child'
+
+[scripts.setup.gchat-fake-child]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-chat", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-chat) & (test(hosts::agy::tests::) | test(hosts::droid::tests::))'
+setup = 'gchat-fake-child'
 
 # The isolation tests read a synthetic home (a fresh owner-only directory), a sentinel agent
 # token, a sentinel endpoint credential and a sentinel inherited provider credential from their
@@ -278,7 +289,7 @@ test-group = 'serial-db'
 command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", "--bin", "gterm"]
 
 [scripts.setup.gdaemon-test-prereqs]
-command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "rust_runner_serve_fixture"]
+command = ["cargo", "build", "-p", "gobby-daemon", "--features", "memory-recovery-fixture", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "rust_runner_serve_fixture"]
 
 [[profile.default.scripts]]
 filter = '''package(gobby-daemon) & binary(suite) & (

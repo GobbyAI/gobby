@@ -10,6 +10,10 @@ mod restart_handover;
 #[path = "tests/composer_feed.rs"]
 mod composer_feed;
 
+#[cfg(test)]
+#[path = "tests/lost_lease.rs"]
+mod lost_lease;
+
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
@@ -33,6 +37,7 @@ use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
+use gobby_terminals::control::ControlError;
 use gobby_terminals::leases::{Attachment, Backend, Registry, Requester, Viewer};
 use gobby_terminals::repository::Terminal;
 use gobby_terminals::write::verified_submit::{ComposerProbe, ComposerState as Screen};
@@ -42,7 +47,7 @@ use gobby_terminals::write::{
 use gobby_terminals::write_api::{Route, TokenSlot};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::unconstrained;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
@@ -52,6 +57,7 @@ use super::super::{
     NativeAttentionHost, NativeWebChatWake, SlotRoute, focus_observer, load_ledger,
 };
 use super::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
+use crate::run_terminal::{RunHost, RunHostControl};
 use crate::state::TerminalRouteSlot;
 
 #[path = "stored_pane.rs"]
@@ -100,6 +106,11 @@ enum Interrupt {
     Touch(Uuid),
 }
 
+struct PausedReceipt {
+    text_written: oneshot::Sender<()>,
+    settle: oneshot::Receiver<()>,
+}
+
 /// The test pane: the terminal runtime, its screen, the transcript turn and the foreground.
 struct Pane {
     pool: Arc<Pool>,
@@ -125,6 +136,7 @@ struct Pane {
     turn_held: Notify,
     turn_resumed: Notify,
     uncertain_paste: AtomicBool,
+    paused_receipt: StdMutex<Option<PausedReceipt>>,
     viewers: Mutex<HashMap<Uuid, (Attachment, Requester)>>,
 }
 
@@ -288,6 +300,19 @@ impl Runtime for Pane {
                         .observe_write(&id, Origin::Daemon, step, true, 0.0);
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
                     self.take_and_fire(&self.after_paste).await;
+                    let paused_receipt = self.paused_receipt.lock().unwrap().take();
+                    if let Some(PausedReceipt {
+                        text_written,
+                        settle,
+                    }) = paused_receipt
+                    {
+                        text_written.send(()).unwrap();
+                        settle.await.unwrap();
+                        self.ledger.lock().await.block(&id, BlockReason::Gap);
+                        return Ok(Delivery::Uncertain {
+                            detail: "fixture lost the acknowledgement".into(),
+                        });
+                    }
                     if self.uncertain_paste.load(Ordering::SeqCst) {
                         return Ok(Delivery::Uncertain {
                             detail: "fixture lost the acknowledgement".into(),
@@ -347,6 +372,16 @@ impl PaneForeground for Pane {
     }
 }
 
+impl RunHost for Pane {
+    fn open(&self) -> BoxFut<'_, Result<Box<dyn RunHostControl>, ControlError>> {
+        panic!("a wake opens no terminal host")
+    }
+
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+}
+
 /// A hub whose host writes through the test pane.
 struct Rig {
     hub: Hub,
@@ -403,6 +438,7 @@ impl Rig {
                 turn_held: Notify::new(),
                 turn_resumed: Notify::new(),
                 uncertain_paste: AtomicBool::new(false),
+                paused_receipt: StdMutex::default(),
                 viewers: Mutex::default(),
             });
             let runtime: Arc<dyn Runtime> = pane.clone();
@@ -425,6 +461,8 @@ impl Rig {
                 turn: pane.clone(),
                 foreground: pane.clone(),
                 attention,
+                screen: pane.clone(),
+                lease: Arc::default(),
             };
             if !publish {
                 built = Some((Arc::clone(&pane), events, None));
@@ -606,11 +644,183 @@ fn skipped(reason: &'static str) -> LiveWake {
     LiveWake::Deferred(Some(WakeMethod::Terminal), reason)
 }
 
+#[tokio::test]
+async fn wake_replay_preserves_the_live_dispatcher_refusals() -> Result<()> {
+    use crate::wake_host::replay::{Dispatch, WakeReplay, tests};
+
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    rig.publish()?;
+    let (draft, draft_terminal) = rig.seat(410).await?;
+    let (blocked, blocked_terminal) = rig.seat(412).await?;
+    let (focused, focused_terminal) = rig.seat(414).await?;
+    let (handoff, _) = rig.seat(416).await?;
+    rig.pane.fire(Interrupt::Draft(draft_terminal)).await;
+    rig.pane
+        .ledger
+        .lock()
+        .await
+        .block(&blocked_terminal.to_string(), BlockReason::Gap);
+    rig.pane.focus(focused_terminal, true).await;
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET status = 'awaiting_handoff' WHERE id = $1",
+            &[&handoff],
+        )
+        .await?;
+    let fence = tests::bind_fence(&rig.hub).await?;
+    for session in [draft, blocked, focused, handoff] {
+        tests::message(&rig.hub, session, Utc::now()).await?;
+    }
+    let published = rig.published.as_ref().context("published test terminal")?;
+    let host = Arc::clone(&published.host);
+    let dispatcher = Arc::clone(&published.dispatcher);
+    let answers = Arc::new(StdMutex::new(Vec::new()));
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let answers = Arc::clone(&answers);
+        move |session| -> gobby_core::route_family::BoxFut<'static, _> {
+            let (host, dispatcher, answers) = (
+                Arc::clone(&host),
+                Arc::clone(&dispatcher),
+                Arc::clone(&answers),
+            );
+            Box::pin(async move {
+                let answer = dispatcher
+                    .dispatch(
+                        host.as_ref(),
+                        &NativeWebChatWake,
+                        WakeRequest {
+                            session,
+                            prompt: WAKE_PROMPT,
+                            require_unread: true,
+                            bypass_debounce: false,
+                            expected_terminal: None,
+                        },
+                    )
+                    .await?;
+                answers.lock().unwrap().push((session, answer));
+                Ok(answer)
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&rig.hub.pool), LOCAL, dispatch);
+
+    replay.open(fence).await?;
+
+    let mut actual = answers.lock().unwrap().clone();
+    actual.sort_unstable_by_key(|(session, _)| *session);
+    assert_eq!(
+        actual,
+        [
+            (draft, skipped("composer_occupied")),
+            (blocked, skipped("composer_unconfirmed")),
+            (focused, skipped("pane_focused")),
+            (
+                handoff,
+                LiveWake::Deferred(None, "session_awaiting_handoff")
+            ),
+        ]
+    );
+    assert!(rig.pane.writes().is_empty());
+    let queued = rig
+        .hub
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM inter_session_messages
+         WHERE delivered_at IS NULL AND metadata_json ->> 'wake_requested' = 'true'",
+            &[],
+        )
+        .await?;
+    assert_eq!(queued.get::<_, i64>(0), 4);
+    Ok(())
+}
+
 fn wake_typed() -> Vec<(Kind, String)> {
     vec![
         (Kind::Text, WAKE_PROMPT.to_owned()),
         (Kind::Key, "enter".to_owned()),
     ]
+}
+
+#[tokio::test]
+async fn a_new_notice_takes_a_wake_after_a_deferral_or_read() -> Result<()> {
+    use gobby_agents::messaging::mailbox::{Message, WakeDispatcher};
+
+    use crate::wake_host::replay::{Dispatch, WakeReplay, tests};
+
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    rig.publish()?;
+    let (session, terminal) = rig.seat(418).await?;
+    rig.pane
+        .ledger
+        .lock()
+        .await
+        .block(&terminal.to_string(), BlockReason::Gap);
+    let fence = tests::bind_fence(&rig.hub).await?;
+    tests::message(&rig.hub, session, Utc::now()).await?;
+    let published = rig.published.as_ref().context("a published rig")?;
+    let request = |session| WakeRequest {
+        session,
+        prompt: WAKE_PROMPT,
+        require_unread: true,
+        bypass_debounce: false,
+        expected_terminal: None,
+    };
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let host = Arc::clone(&published.host);
+        let dispatcher = Arc::clone(&published.dispatcher);
+        move |recipient| -> gobby_core::route_family::BoxFut<'static, _> {
+            let host = Arc::clone(&host);
+            let dispatcher = Arc::clone(&dispatcher);
+            Box::pin(async move {
+                dispatcher
+                    .dispatch(host.as_ref(), &NativeWebChatWake, request(recipient))
+                    .await
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&rig.hub.pool), LOCAL, dispatch);
+    replay.open(fence).await?;
+    assert!(rig.pane.writes().is_empty());
+    assert!(rig.sent_at(session).await?.is_none());
+
+    rig.pane.ledger.lock().await.release(&terminal.to_string());
+    for _ in 0..2 {
+        let sent_at = Utc::now();
+        let notice = Message {
+            id: tests::message(&rig.hub, session, sent_at).await?,
+            from_session: session,
+            to_session: session,
+            content: "fixture".into(),
+            priority: "normal".into(),
+            message_type: "message".into(),
+            metadata: Some(json!({"wake_requested": true})),
+            sent_at,
+            delivered_at: None,
+        };
+        let outcomes = replay.dispatch(std::slice::from_ref(&notice)).await?;
+        assert_eq!(outcomes[0].message_id, notice.id);
+        assert!(outcomes[0].delivered, "{:?}", outcomes[0]);
+        let repeated = replay.dispatch(std::slice::from_ref(&notice)).await?;
+        assert!(!repeated[0].delivered);
+        rig.hub
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE inter_session_messages SET delivered_at = clock_timestamp()
+                 WHERE to_session = $1",
+                &[&session],
+            )
+            .await?;
+    }
+    assert!(rig.sent_at(session).await?.is_some());
+    assert_eq!(rig.pane.writes(), [wake_typed(), wake_typed()].concat());
+    Ok(())
 }
 
 fn held_wake() -> ComposerRead {
@@ -953,6 +1163,74 @@ async fn a_partial_write_is_indeterminate() -> Result<()> {
         .await?
         .get(0);
     assert_ne!(unresolved, json!({}), "the write latch is kept");
+    assert!(rig.sent_at(session).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wake_cannot_submit_or_repeat_text_after_an_uncertain_receipt_gap() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, terminal) = rig.seat(100).await?;
+    rig.pane.uncertain_paste.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.dispatch(session).await?,
+        LiveWake::Indeterminate(WakeMethod::Terminal)
+    );
+    assert_eq!(rig.ledger(terminal).await, held_wake());
+    rig.pane
+        .ledger
+        .lock()
+        .await
+        .block(&terminal.to_string(), BlockReason::Gap);
+    rig.pane.uncertain_paste.store(false, Ordering::SeqCst);
+    assert_eq!(
+        rig.dispatch(session).await?,
+        skipped("composer_unconfirmed")
+    );
+    assert_eq!(rig.pane.kinds(), [Kind::Text]);
+    assert!(rig.sent_at(session).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_wake_keeps_the_writer_until_an_uncertain_receipt_settles() -> Result<()> {
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    rig.publish()?;
+    let (session, terminal) = rig.seat(105).await?;
+    let (text_written, written) = oneshot::channel();
+    let (settle, wait_to_settle) = oneshot::channel();
+    *rig.pane.paused_receipt.lock().unwrap() = Some(PausedReceipt {
+        text_written,
+        settle: wait_to_settle,
+    });
+    let mut wake = Box::pin(rig.dispatch(session));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            written = written => written.expect("wake wrote the text"),
+            result = &mut wake => panic!("wake returned before receipt settlement: {result:?}"),
+        }
+    })
+    .await?;
+    drop(wake);
+
+    let published = rig.published.as_ref().context("a published rig")?;
+    let mut competing = pin!(published.coordinator.lock_verified_submit_shared(terminal));
+    assert!(
+        poll_fn(|cx| Poll::Ready(competing.as_mut().poll(cx).is_pending())).await,
+        "the cancelled wake must retain the terminal writer through receipt settlement"
+    );
+    settle.send(()).unwrap();
+    drop(tokio::time::timeout(Duration::from_secs(5), competing).await?);
+
+    assert_eq!(
+        rig.ledger(terminal).await,
+        ComposerRead::Blocked(BlockReason::Gap)
+    );
+    assert_eq!(
+        rig.dispatch(session).await?,
+        skipped("composer_unconfirmed")
+    );
+    assert_eq!(rig.pane.kinds(), [Kind::Text]);
     assert!(rig.sent_at(session).await?.is_none());
     Ok(())
 }
@@ -1443,19 +1721,22 @@ async fn a_release_skips_a_pane_replaced_by(replace: fn(Uuid) -> Interrupt) -> R
 /// T17, case 1: a new attempt of the terminal.
 #[tokio::test]
 async fn a_release_skips_a_new_attempt() -> Result<()> {
-    a_release_skips_a_pane_replaced_by(Interrupt::ReplacePane).await
+    a_release_skips_a_pane_replaced_by(Interrupt::ReplacePane).await?;
+    Ok(())
 }
 
 /// T17, case 2: a new process in the same attempt.
 #[tokio::test]
 async fn a_release_skips_a_new_process() -> Result<()> {
-    a_release_skips_a_pane_replaced_by(Interrupt::NewProcess).await
+    a_release_skips_a_pane_replaced_by(Interrupt::NewProcess).await?;
+    Ok(())
 }
 
 /// T17, case 3: a new host locator in the same attempt.
 #[tokio::test]
 async fn a_release_skips_a_new_locator() -> Result<()> {
-    a_release_skips_a_pane_replaced_by(Interrupt::MoveLocator).await
+    a_release_skips_a_pane_replaced_by(Interrupt::MoveLocator).await?;
+    Ok(())
 }
 
 /// T18, before the text: each write needs a fresh reading of no open turn. The turn reads
@@ -1498,25 +1779,29 @@ async fn a_turn_change_before_the_enter_withholds_it(turn: Option<bool>) -> Resu
 /// T18, case 1: a turn opens before the text.
 #[tokio::test]
 async fn an_opened_turn_refuses_the_text() -> Result<()> {
-    a_turn_change_before_the_text_refuses_it(Some(true)).await
+    a_turn_change_before_the_text_refuses_it(Some(true)).await?;
+    Ok(())
 }
 
 /// T18, case 2: the transcript turns unreadable before the text.
 #[tokio::test]
 async fn an_unreadable_turn_refuses_the_text() -> Result<()> {
-    a_turn_change_before_the_text_refuses_it(None).await
+    a_turn_change_before_the_text_refuses_it(None).await?;
+    Ok(())
 }
 
 /// T18, case 3: a turn opens between the text and its Enter.
 #[tokio::test]
 async fn an_opened_turn_withholds_the_enter() -> Result<()> {
-    a_turn_change_before_the_enter_withholds_it(Some(true)).await
+    a_turn_change_before_the_enter_withholds_it(Some(true)).await?;
+    Ok(())
 }
 
 /// T18, case 4: the transcript turns unreadable between the text and its Enter.
 #[tokio::test]
 async fn an_unreadable_turn_withholds_the_enter() -> Result<()> {
-    a_turn_change_before_the_enter_withholds_it(None).await
+    a_turn_change_before_the_enter_withholds_it(None).await?;
+    Ok(())
 }
 
 /// How long one stage of an overlap may take before the test names it as stalled.
@@ -1942,11 +2227,8 @@ async fn a_serve_built_host_writes_only_through_a_published_route() -> Result<()
 async fn focus_loss_on_the_published_registry_replays_the_held_wake() -> Result<()> {
     let rig = Rig::published(ComposerLedger::default()).await?;
     rig.publish()?;
-    let dispatcher = &rig
-        .published
-        .as_ref()
-        .context("a published rig")?
-        .dispatcher;
+    let published = rig.published.as_ref().context("a published rig")?;
+    let dispatcher = &published.dispatcher;
     let (session, terminal) = rig.seat(410).await?;
     let web = Requester {
         connection: Uuid::new_v4(),
@@ -1964,14 +2246,29 @@ async fn focus_loss_on_the_published_registry_replays_the_held_wake() -> Result<
         rig.dispatch_with(dispatcher, session, None).await?,
         skipped("pane_focused")
     );
+    let releases = Arc::new(AtomicUsize::new(0));
+    let production = focus_observer(
+        Arc::downgrade(&published.host),
+        Arc::clone(dispatcher),
+        Arc::new(NativeWebChatWake),
+    );
+    rig.pane.leases.set_focus_observer(Arc::new({
+        let releases = Arc::clone(&releases);
+        move |terminal| {
+            releases.fetch_add(1, Ordering::SeqCst);
+            production(terminal)
+        }
+    }));
     rig.pane.focus(terminal, false).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rig.pane.leases.focus_held(terminal).await);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
     assert!(
         rig.pane.writes().is_empty(),
         "the web viewer keeps the hold"
     );
 
     rig.pane.leases.set_focus(second, web, false).await?;
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
     written(&rig, 2).await?;
     assert_eq!(rig.pane.writes(), wake_typed());
     stamped(&rig, session).await

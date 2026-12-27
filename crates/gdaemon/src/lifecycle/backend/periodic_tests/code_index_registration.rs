@@ -129,7 +129,7 @@ fn edit_trigger_declares_its_own_hub_group_behind_the_cut() {
 const GENERATION: [&str; 2] = [code_index::SYNC_STEP, code_index::TRIGGER_STEP];
 
 /// A family context that holds everything the two generation steps' constructors read, over
-/// a pool that never connects.
+/// a pool that never connects and can be given a local write fence.
 fn served(home: &Path, fence: Option<&WriteFence>) -> FamilyContext {
     std::fs::write(
         home.join("machine_id"),
@@ -137,10 +137,9 @@ fn served(home: &Path, fence: Option<&WriteFence>) -> FamilyContext {
     )
     .expect("the machine id");
     let pool = crate::native_pools::build_serve(LEASE_DATABASE_URL).expect("an unconnected pool");
-    let pool = match fence {
-        Some(fence) => pool.with_fence(fence.clone()),
-        None => pool,
-    };
+    if let Some(fence) = fence {
+        pool.rebind_fence(fence.clone());
+    }
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
     extensions.insert(EditTrigger::new());
@@ -163,12 +162,14 @@ fn served(home: &Path, fence: Option<&WriteFence>) -> FamilyContext {
 fn production(mode: &str, routes: &BTreeMap<String, RouteBackend>) -> Arc<Registry> {
     let home = lease_home(mode);
     let config = BackendConfig::from_command_json(home.path(), None).expect("the default config");
-    let supervisor =
+    let fence = WriteFence::new("code-index-registration-fixture", 1);
+    let mut supervisor =
         BackendSupervisor::with_runner(None, claim(home.path()), config, RunnerMode::Rust)
             .with_native_families(
-                &served(home.path(), None),
+                &served(home.path(), Some(&fence)),
                 &activation_plan(FAMILIES, routes),
             );
+    supervisor.fence = Some(fence);
     supervisor.production_lease(false).0
 }
 

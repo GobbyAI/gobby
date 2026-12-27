@@ -29,12 +29,15 @@ use super::{
     compaction::{CompactionOwnership, CompactionReader, VerifiedPostCompact, claude_subagent},
     health::{HealthMonitor, ensure_daemon_ready},
     project::{ProjectReads, ProjectResolution, ProjectSource, pin_project, resolve_project},
-    receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest, prepare_delivery_receipt},
+    receipt::{
+        AgyTurnBudget, PreparedReceipt, ReceiptPreparation, ReceiptRequest,
+        prepare_delivery_receipt,
+    },
     response::complete_response,
     rules::{HookDiscovery, capture_first_turn_discovery, first_turn_listing},
 };
 use crate::{
-    adapters::agy::{FORCE_CONTINUE_BUDGET, execution_num_from_fields},
+    adapters::agy::{FORCE_CONTINUE_BUDGET, explicit_invocation_zero},
     seams::{GrokPendingContext, HandlerError, HookHandlers},
     sessions::{
         activation::{DeferredMaterialization, flush_deferred_session_materialization},
@@ -185,6 +188,13 @@ impl HookManager {
     pub fn with_receipt_preparation(mut self, owner: Arc<dyn ReceiptPreparation>) -> Self {
         self.receipt_preparation = Some(owner);
         self
+    }
+
+    /// A local session of `project` went on from the conversation `from` to `to` in a compact, so
+    /// what is held for the old one now waits under the new one.
+    pub fn carry_compaction(&self, from: &str, to: &str, project: Uuid) {
+        self.compaction
+            .carry(from, to, project, OffsetDateTime::now_utc());
     }
 
     /// Dispatch for a caller that prepares the delivery's one receipt itself. With no receipt
@@ -834,9 +844,20 @@ fn receipt_request<'a>(
         scope,
         session_id,
         envelope_id,
-        execution_num: requests_force_continue(event, response)
-            .then(|| execution_num_from_fields(&event.data))
-            .flatten(),
+        agy_turn_budget: if scope != EpochScope::Local || event.source != SessionSource::Agy {
+            None
+        } else if event.event_type == HookEventType::BeforeAgent
+            && event
+                .metadata
+                .get("_native_hook_type")
+                .and_then(Value::as_str)
+                == Some("PreInvocation")
+            && explicit_invocation_zero(&event.data)
+        {
+            Some(AgyTurnBudget::Start)
+        } else {
+            requests_force_continue(event, response).then_some(AgyTurnBudget::Continue)
+        },
         staged_effects,
         skip_empty_receipt: matches!(
             event.event_type,
@@ -847,7 +868,10 @@ fn receipt_request<'a>(
 
 fn requests_force_continue(event: &HookEvent, response: &HookResponse) -> bool {
     event.source == SessionSource::Agy
-        && event.event_type == HookEventType::AfterAgent
+        && matches!(
+            event.event_type,
+            HookEventType::AfterAgent | HookEventType::Stop
+        )
         && matches!(response.decision, HookDecision::Block | HookDecision::Deny)
 }
 

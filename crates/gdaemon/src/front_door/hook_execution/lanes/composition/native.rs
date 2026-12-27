@@ -9,8 +9,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use chrono::Utc;
+use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
-use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
@@ -33,6 +33,7 @@ use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
 use super::chain::{PinnedProject, UnboundHandlers};
 use super::refusal::refusal;
+use crate::codex_thread_seat::ThreadSeat;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
@@ -41,21 +42,21 @@ use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::composer::start_authority::LocalStartCaller;
 use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
-use crate::hook_handlers::composer::worker_compact::{CompactContinuation, StartRuntime};
+use crate::hook_handlers::composer::worker_compact::{
+    CatalogModels, CompactContinuation, StartRuntime,
+};
 use crate::hook_handlers::observation;
 use crate::hook_handlers::session_start::NativeSessionStart;
-use crate::hook_handlers::session_start::materialize::LifecycleRow;
 use crate::hook_handlers::session_start::materialize::native::NativeStartInputs;
 use crate::hook_handlers::session_start::response::context_variables::UserProfileReader;
-use crate::hook_handlers::session_start::response::native::{
-    NativeSessionStartResponse, SessionStartRuntime,
-};
-use crate::hook_handlers::session_start::response::reported_model::resolve_reported_model;
+use crate::hook_handlers::session_start::response::native::NativeSessionStartResponse;
 use crate::hook_handlers::session_start::response::startup_claim::ClaimOwner;
 use crate::hook_handlers::session_start::response::{StartEffect, StartupClaim};
 use crate::hook_handlers::stop;
 use crate::hook_handlers::worktree::native::Owner;
 use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
+
+mod session_end;
 
 const DEBUG_ECHO_KEY: &str = "workflow.debug_echo_context";
 
@@ -114,24 +115,6 @@ impl Lanes {
     }
 }
 
-/// A prompt's or model switch's reported model, resolved against the source's provider catalog on
-/// the hub. Neither schedules a compact continuation.
-struct CatalogModels<'a>(&'a Pool);
-
-impl SessionStartRuntime for CatalogModels<'_> {
-    fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
-        Box::pin(async { Err(unbound("the compact continuation")) })
-    }
-
-    fn resolve_model<'a>(
-        &'a self,
-        source: SessionSource,
-        model: &'a str,
-    ) -> BoxFut<'a, Option<String>> {
-        Box::pin(resolve_reported_model(self.0, source, model))
-    }
-}
-
 /// The user profile a session start seeds, read from the hub's files owner (profile.py:66-77).
 struct HubProfile<'a>(&'a Path);
 
@@ -187,6 +170,8 @@ pub(super) struct DoorHandlers<'a> {
     pub shutting_down: bool,
     /// The delivery's blocking deadline.
     pub deadline: Instant,
+    /// Serve's completion hand-off for an ended managed run.
+    pub completion: Option<&'a dyn CompletionDelivery>,
     pub rest: UnboundHandlers,
 }
 
@@ -299,6 +284,7 @@ impl DoorHandlers<'_> {
             (true, Some(peer)) => Some(LocalStartCaller {
                 peer,
                 claim: caller.claim,
+                seat: caller.seat.and_then(ThreadSeat::proven),
                 source,
                 external_id: &external_id,
                 resume: mode == "resume",
@@ -323,16 +309,18 @@ impl DoorHandlers<'_> {
                 owner_context: &owner_context,
                 caller: local_caller,
                 clear,
+                scan: &caller.scan,
             })
             .await?;
 
         let continuation = CompactContinuation {
+            pool: &handles.pool,
             worker: &*handles.worker_ops,
             deadline: self.deadline.into(),
         };
         let runtime = StartRuntime {
             continuation: &continuation,
-            resolve_model: &|_, _| None,
+            models: CatalogModels(&handles.pool),
         };
         let ledger = Ledger::new(handles.home.join("hooks/inbox"));
         let tdd_skill = tdd_skill_from_config(&handles.config.borrow().active_values);
@@ -552,7 +540,7 @@ impl HookHandlers for DoorHandlers<'_> {
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.rest.handle_session_end(event)
+        Box::pin(self.session_end(event))
     }
 
     fn handle_event<'a>(
@@ -583,6 +571,7 @@ impl HookHandlers for DoorHandlers<'_> {
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
                 BeforeTool | AfterTool => {
                     let delivery = ToolDelivery {
+                        edit_trigger: self.delivery.edit_trigger.as_ref(),
                         binding: self.row().map(wake_binding),
                         project: self.project,
                         scope: self.scope,

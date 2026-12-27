@@ -1,8 +1,14 @@
 //! The native steps bound before admission at each lease's start.
 
+mod agent_cleanup;
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
+mod hourly_isolation;
+mod memory_background;
+mod model_metadata;
+mod observability;
+mod pipeline_maintenance;
 mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;
@@ -15,12 +21,13 @@ use chrono::{TimeDelta, Utc};
 use gobby_chat::sweep::StaleUploads;
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 pub use gobby_core::periodic::NativeContext;
-use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::postgres_pool::Pool;
 
 #[cfg(not(windows))]
 use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+use crate::periodic::run_lease::RunLease;
 use crate::periodic::run_recovery;
 use gobby_codeindex::jobs::native as code_index;
 
@@ -238,42 +245,42 @@ fn definition_purge_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
 }
 
 fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
-    if context.fence.is_none() {
-        return Err(io::Error::other(
-            "Templates retention requires a lease fence",
-        ));
-    }
+    let fence = context
+        .fence
+        .ok_or_else(|| io::Error::other("Templates retention requires a lease fence"))?;
     let pool = context
         .family
         .and_then(|family| family.serve_pool())
         .ok_or_else(|| io::Error::other("Templates retention requires the shared serve pool"))?;
-    let capture = pool.capture_fence();
-    Ok(Arc::new(DefinitionPurge { pool, capture }))
+    let lease = RunLease::new(pool, fence).ok_or_else(|| {
+        io::Error::other("Templates retention pool does not match the lease fence")
+    })?;
+    Ok(Arc::new(DefinitionPurge(lease)))
 }
 
-struct DefinitionPurge {
-    pool: Arc<Pool>,
-    capture: FenceCapture,
-}
+struct DefinitionPurge(RunLease);
 
 impl NativeStep for DefinitionPurge {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
-        let pool = Arc::clone(&self.pool);
-        let capture = self.capture.clone();
-        Box::pin(async move {
-            capture
-                .scope(gobby_templates::retention::purge_expired(&pool, |kind, error| {
-                    let error = anyhow::Error::from(error);
-                    tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
-                }))
-                .await;
+        let lease = self.0.clone();
+        Box::pin(self.0.clone().run(async move {
+            let mut failures = Vec::new();
+            gobby_templates::retention::purge_expired(lease.pool(), |kind, error| {
+                let error = anyhow::Error::from(error);
+                tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
+                failures.push(format!("{kind}: {error}"));
+            })
+            .await;
+            let error = (!failures.is_empty()).then(|| {
+                format!("soft-deleted definition purge failed: {}", failures.join("; "))
+            });
             NativeOutcome {
-                ok: true,
-                error: None,
+                ok: error.is_none(),
+                error,
                 next_delay: None,
                 count: None,
             }
-        })
+        }))
     }
 }
 
@@ -387,33 +394,31 @@ fn compact_workflow_prune(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nat
         .family
         .and_then(|family| family.serve_pool())
         .ok_or_else(|| io::Error::other("Compact workflow prune requires the shared serve pool"))?;
-    let capture = pool.capture_fence_for(fence).ok_or_else(|| {
+    let lease = RunLease::new(pool, fence).ok_or_else(|| {
         io::Error::other("Compact workflow prune pool does not match the lease fence")
     })?;
-    Ok(Arc::new(CompactWorkflowPrune { pool, capture }))
+    Ok(Arc::new(CompactWorkflowPrune(lease)))
 }
 
-struct CompactWorkflowPrune {
-    pool: Arc<Pool>,
-    capture: FenceCapture,
-}
+struct CompactWorkflowPrune(RunLease);
 
 impl NativeStep for CompactWorkflowPrune {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
-        let pool = Arc::clone(&self.pool);
-        let capture = self.capture.clone();
-        Box::pin(async move {
-            let result = capture
-                .scope(
-                    gobby_pipelines::maintenance::prune_stale_compact_workflow_instances(
-                        &pool, None,
-                    ),
-                )
-                .await;
+        let lease = self.0.clone();
+        Box::pin(self.0.clone().run(async move {
+            let result = gobby_pipelines::maintenance::prune_stale_compact_workflow_instances(
+                lease.pool(),
+                None,
+            )
+            .await;
             let error = match result {
                 Ok(count) => {
                     if count > 0 {
-                        tracing::info!(count, "pruned stale compact workflow instances");
+                        tracing::info!(
+                            target: "gobby.workflows",
+                            count,
+                            "pruned stale compact workflow instances"
+                        );
                     }
                     None
                 }
@@ -425,13 +430,19 @@ impl NativeStep for CompactWorkflowPrune {
                 next_delay: None,
                 count: None,
             }
-        })
+        }))
     }
 }
 
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
+    observability::TOOL_CLEANUP,
+    observability::ARCHIVE,
+    observability::SPANS,
+    observability::OBSERVATIONS,
+    observability::SNAPSHOT,
+    observability::RESOURCES,
     NativeEntry::existing(
         agent_monitor::GROUP,
         unhealthy_agents::STEP,
@@ -528,6 +539,22 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .cohort(dream_retention::COHORT)
     .cut(dream_retention::CUT, dream_retention::cut_active),
     NativeEntry::existing(
+        memory_background::RECONCILE,
+        memory_background::RECONCILE,
+        Some(dream_retention::FAMILY),
+        true,
+        memory_background::reconcile,
+    )
+    .cut(dream_retention::CUT, dream_retention::cut_active),
+    NativeEntry::existing(
+        "session-kg",
+        memory_background::GRAPH_QUEUE,
+        Some(dream_retention::FAMILY),
+        true,
+        memory_background::graph_queue,
+    )
+    .cut(dream_retention::CUT, dream_retention::cut_active),
+    NativeEntry::existing(
         "session-expire",
         DEFINITION_PURGE,
         Some(gobby_templates::ROUTE_FAMILY),
@@ -618,6 +645,66 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
     NativeEntry::existing(
+        agent_cleanup::ZOMBIES,
+        agent_cleanup::ZOMBIES,
+        Some("agents"),
+        true,
+        agent_cleanup::zombies,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        agent_cleanup::MAILBOX_RETENTION,
+        Some("agents"),
+        true,
+        agent_cleanup::mailbox_retention,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    #[cfg(unix)]
+    NativeEntry::existing(
+        "session-expire",
+        agent_cleanup::PROMPTS,
+        Some("agents"),
+        false,
+        agent_cleanup::prompts,
+    )
+    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::FETCH,
+        Some("ai"),
+        true,
+        model_metadata::refresh,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::REPLACE,
+        Some("ai"),
+        true,
+        model_metadata::completion,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::AUDIT,
+        Some("ai"),
+        true,
+        model_metadata::completion,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    hourly_isolation::entry(
+        hourly_isolation::EXPIRED_WORKTREES,
+        hourly_isolation::worktrees,
+    ),
+    hourly_isolation::entry(hourly_isolation::EXPIRED_CLONES, hourly_isolation::clones),
+    hourly_isolation::entry(hourly_isolation::REMOTE_EXPIRY, hourly_isolation::remote),
+    hourly_isolation::entry(hourly_isolation::MISSING_RECORDS, hourly_isolation::missing),
+    hourly_isolation::entry(hourly_isolation::RECONCILE, hourly_isolation::reconcile),
+    NativeEntry::existing(
         provider_capabilities::STEP,
         provider_capabilities::STEP,
         Some("ai"),
@@ -636,6 +723,22 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         code_index::maintenance_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+    NativeEntry::existing(
+        pipeline_maintenance::APPROVAL_EXPIRY,
+        pipeline_maintenance::APPROVAL_EXPIRY,
+        Some("pipelines"),
+        true,
+        pipeline_maintenance::expiry_step,
+    )
+    .cut(PIPELINES_CUT, pipelines_cut_active),
+    NativeEntry::existing(
+        "system-automation",
+        pipeline_maintenance::PIPELINE_MAINTENANCE,
+        Some("pipelines"),
+        true,
+        pipeline_maintenance::heartbeat_step,
+    )
+    .cut(PIPELINES_CUT, pipelines_cut_active),
 ];
 
 /// Every native step whose group no row of the loop inventory holds: each entry declares its
@@ -701,6 +804,8 @@ fn code_index_group(group: &str, step: &str, hub_only: bool) -> GroupSpec {
 }
 
 #[cfg(test)]
+mod agent_cleanup_tests;
+#[cfg(test)]
 mod compact_workflow_prune_tests {
     use std::path::Path;
 
@@ -750,6 +855,9 @@ mod compact_workflow_prune_tests {
         assert!((entry.construct)(&context).is_err());
     }
 }
+
+#[cfg(test)]
+mod hourly_isolation_tests;
 
 #[cfg(test)]
 mod chat_attachment_cleanup_tests {
@@ -876,3 +984,6 @@ mod capability_refresh_tests {
         assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE1-CUT"));
     }
 }
+
+#[cfg(test)]
+mod pipeline_maintenance_tests;

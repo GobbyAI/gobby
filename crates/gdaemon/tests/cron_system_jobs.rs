@@ -267,7 +267,6 @@ async fn explicit_worker_bindings_keep_one_schedule_owner() -> Result<()> {
     let Some(fixture) = TestDb::open().await? else {
         return Ok(());
     };
-    let mut db = fixture.connect().await?;
     let groups = CronRuntime::groups(None);
     assert_eq!(
         groups
@@ -290,7 +289,7 @@ async fn explicit_worker_bindings_keep_one_schedule_owner() -> Result<()> {
     ];
     for (handler, endpoint) in cases {
         let job = Jobs::reconcile_system_definition(
-            &mut db,
+            &fixture.pool,
             definition(fixture.project, handler),
             fixed_now(),
         )
@@ -312,7 +311,6 @@ async fn system_job_policies_survive_restart() -> Result<()> {
     let Some(fixture) = TestDb::open().await? else {
         return Ok(());
     };
-    let mut db = fixture.connect().await?;
     let mut dream = definition(fixture.project, "memory.dream");
     dream
         .action_config
@@ -320,9 +318,9 @@ async fn system_job_policies_survive_restart() -> Result<()> {
     dream
         .action_config
         .insert("restart_protected".into(), json!(true));
-    let row = Jobs::reconcile_system_definition(&mut db, dream, fixed_now()).await?;
+    let row = Jobs::reconcile_system_definition(&fixture.pool, dream, fixed_now()).await?;
     let id = Uuid::parse_str(&row.id)?;
-    Jobs::park(&mut db, id, fixed_now()).await?;
+    Jobs::park(&fixture.pool, id, fixed_now()).await?;
     fixture
         .client
         .execute("UPDATE cron_jobs SET enabled = FALSE WHERE id = $1", &[&id])
@@ -334,9 +332,7 @@ async fn system_job_policies_survive_restart() -> Result<()> {
     refreshed
         .action_config
         .insert("restart_protected".into(), json!(true));
-    drop(db);
-    let mut successor = fixture.connect().await?;
-    let row = Jobs::reconcile_system_definition(&mut successor, refreshed, fixed_now()).await?;
+    let row = Jobs::reconcile_system_definition(&fixture.pool, refreshed, fixed_now()).await?;
     assert_eq!(row.id, id.to_string());
     assert!(row.next_run_at.is_none());
     assert!(!row.enabled);

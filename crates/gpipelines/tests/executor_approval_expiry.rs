@@ -10,6 +10,7 @@
 mod executor_support;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gobby_core::domain_error::DomainError;
 use gobby_pipelines::executions::{ExecutionStatus, StepExecution, StepStatus, StepUpdate};
@@ -312,6 +313,92 @@ fn expired_token_cannot_be_approved() {
     assert_eq!((fx.steps(run), fx.execution(run)), before);
 }
 
+#[test]
+fn overdue_unswept_token_cannot_resume_execution() {
+    let Some(fx) = Fixture::new() else { return };
+    let (run, _) = overdue(&fx, PROJECT, "gated", TOKEN, 60);
+    let before = (fx.steps(run), fx.execution(run));
+    let approved = fx.run(approve_step(&fx.store(), TOKEN, None));
+    assert_eq!(outcome_without(&approved, TOKEN), TOKEN_REFUSED);
+    assert_eq!((fx.steps(run), fx.execution(run)), before);
+}
+
+#[test]
+fn overdue_unswept_token_cannot_cancel_execution() {
+    let Some(fx) = Fixture::new() else { return };
+    let (run, _) = overdue(&fx, PROJECT, "gated", TOKEN, 60);
+    let before = (fx.steps(run), fx.execution(run));
+    let sessions = Sessions::with_live_child();
+    let rejected = fx.run(reject_step(
+        &fx.store(),
+        Some(sessions.as_ref()),
+        TOKEN,
+        None,
+    ));
+    assert_eq!(outcome_without(&rejected, TOKEN), TOKEN_REFUSED);
+    assert_eq!((fx.steps(run), fx.execution(run)), before);
+    assert!(sessions.active_lookups().is_empty());
+    assert!(sessions.closed().is_empty());
+}
+
+#[test]
+fn token_can_be_consumed_before_the_deadline() {
+    let Some(fx) = Fixture::new() else { return };
+    let (run, _) = overdue(&fx, PROJECT, "gated", TOKEN, 0);
+    let approved = fx.run(approve_step(&fx.store(), TOKEN, None));
+    assert_eq!(outcome_without(&approved, TOKEN), "ok:waiting_approval");
+    assert_eq!(only_step(&fx, run).status, StepStatus::Pending);
+    assert!(only_step(&fx, run).approval_token.is_none());
+}
+
+#[test]
+fn approval_deadline_is_checked_after_waiting_for_the_step_lock() {
+    let Some(fx) = Fixture::new() else { return };
+    let (run, step) = overdue(&fx, PROJECT, "gated", TOKEN, 5);
+    let before = (fx.steps(run), fx.execution(run));
+    fx.sql(&format!(
+        "BEGIN; SELECT id FROM step_executions WHERE id = {step} FOR UPDATE"
+    ));
+    let store = fx.store();
+    let decision = fx.spawn(async move { approve_step(&store, TOKEN, None).await });
+    let limit = Instant::now() + Duration::from_secs(8);
+    let mut observe = fx.run(async { tokio::time::interval(Duration::from_millis(25)) });
+    let mut blocked_before_deadline = false;
+    loop {
+        assert!(
+            Instant::now() < limit,
+            "observe the lock and database deadline"
+        );
+        fx.run(observe.tick());
+        let state = fx.query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+             ), started_at + approval_timeout_seconds * INTERVAL '1 second' <= clock_timestamp()
+             FROM step_executions WHERE id = $1",
+            &[&step],
+        );
+        let blocked: bool = state.get(0);
+        let expired: bool = state.get(1);
+        assert!(
+            !decision.is_finished(),
+            "decision completed while the step was locked"
+        );
+        blocked_before_deadline |= blocked && !expired;
+        if expired {
+            assert!(
+                blocked_before_deadline && blocked,
+                "observe the live decision wait past the deadline"
+            );
+            break;
+        }
+    }
+    fx.sql("COMMIT");
+    let approved = fx.run(decision).expect("approval command finished");
+    assert_eq!(outcome_without(&approved, TOKEN), TOKEN_REFUSED);
+    assert_eq!((fx.steps(run), fx.execution(run)), before);
+}
+
 /// Port rule, narrower than storage/pipelines.py:42-56: an external id and source can name a
 /// session of another owner, so a live session is closed only when the stored execution row
 /// names it. Another live session and a row without a session are looked up and left open, and
@@ -328,7 +415,12 @@ fn only_the_session_on_the_execution_row_is_closed() {
     for (case, live, unowned) in [("mismatch", foreign, false), ("null", LIVE_CHILD, true)] {
         for decision in ["reject", "expiry"] {
             let token = format!("synthetic-token-{case}-{decision}");
-            let (run, _) = overdue(&fx, PROJECT, "gated", &token, 60);
+            let (run, step) = overdue(&fx, PROJECT, "gated", &token, 60);
+            if decision == "reject" {
+                fx.sql(&format!(
+                    "UPDATE step_executions SET started_at = clock_timestamp() WHERE id = '{step}'"
+                ));
+            }
             if unowned {
                 fx.sql(&format!(
                     "UPDATE pipeline_executions SET session_id = NULL WHERE id = '{run}'"

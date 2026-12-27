@@ -15,7 +15,7 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use crate::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity,
-    SecretLookup,
+    RateLimitReporter, RateLimitSink, SecretLookup,
 };
 use crate::message_chunks::chunk_message;
 use crate::model::ChannelConfig;
@@ -51,6 +51,7 @@ impl Sender {
 pub struct SmsAdapter {
     loopback: Option<SocketAddr>,
     connection: Mutex<Option<Arc<Connection>>>,
+    rate_limit: RateLimitReporter,
 }
 
 impl SmsAdapter {
@@ -59,6 +60,7 @@ impl SmsAdapter {
         Self {
             loopback: None,
             connection: Mutex::new(None),
+            rate_limit: RateLimitReporter::default(),
         }
     }
 
@@ -137,6 +139,10 @@ impl Default for SmsAdapter {
 }
 
 impl ChannelAdapter for SmsAdapter {
+    fn bind_rate_limit(&self, sink: RateLimitSink) {
+        self.rate_limit.bind(sink);
+    }
+
     fn supports_webhooks(&self) -> bool {
         true
     }
@@ -187,7 +193,12 @@ impl ChannelAdapter for SmsAdapter {
             let mut last_sid = None;
             for chunk in chunk_message(&message.content, SMS_LIMIT) {
                 let sid = connection
-                    .post(&message.platform_destination, Some(&chunk), None)
+                    .post(
+                        &self.rate_limit,
+                        &message.platform_destination,
+                        Some(&chunk),
+                        None,
+                    )
                     .await?;
                 last_sid = match sid {
                     Value::String(sid) => Some(sid),
@@ -218,7 +229,12 @@ impl ChannelAdapter for SmsAdapter {
                 })?;
             let body = (!message.content.is_empty()).then_some(message.content.as_str());
             let sid = connection
-                .post(&message.platform_destination, body, Some(url))
+                .post(
+                    &self.rate_limit,
+                    &message.platform_destination,
+                    body,
+                    Some(url),
+                )
                 .await?;
             let sid = match sid {
                 Value::String(sid) => sid,
@@ -245,6 +261,7 @@ impl ChannelAdapter for SmsAdapter {
 impl Connection {
     async fn post(
         &self,
+        rate_limit: &RateLimitReporter,
         to: &str,
         body: Option<&str>,
         media_url: Option<&str>,
@@ -263,11 +280,16 @@ impl Connection {
         };
         let answer = self
             .http
-            .send(Method::POST, "Messages.json", &|_| {}, |request| {
-                request
-                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(payload.clone())
-            })
+            .send(
+                Method::POST,
+                "Messages.json",
+                &|wait| rate_limit.report(wait),
+                |request| {
+                    request
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(payload.clone())
+                },
+            )
             .await?;
         let mut value = answer.json(PLATFORM)?;
         value

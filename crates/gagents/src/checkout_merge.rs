@@ -1,12 +1,9 @@
-//! Dormant `merge_worktree` part A and `push_branch` (#26878).
-//!
-//! Part A is Python's `_merge_worktree_impl` up to the checkout mutation lock
-//! (`worktrees/_sync.py:151-375`): resolution, the refusals, and the reconciled answer for a
-//! merged row with its schema-identity cutover advisory. A call that passes every refusal and
-//! is not reconciled fails closed as unavailable until part B. `push_branch` is
-//! `_sync.py:889-949`; its remote and branch names are refused before Git runs, and the push
-//! may use only the file, ssh and https transports. Both tools stay unhandled on the MCP
-//! server until their containment pair lands, so only `crate::mcp::dispatch` reaches them.
+//! Dormant worktree landing and explicit push.
+
+#[cfg(unix)]
+mod authority;
+#[cfg(unix)]
+mod landing;
 
 use crate::{
     checkout_create::checkout_root,
@@ -18,14 +15,19 @@ use crate::{
     checkout_tools::NO_PROJECT,
     deletion::Kind,
 };
+#[cfg(unix)]
+use gobby_core::postgres_pool::FenceCapture;
+#[cfg(not(unix))]
+use gobby_core::postgres_pool::TransactionError;
 use gobby_core::{
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
-    git_child::{GitChildError, GitExit, run_git_with_protocols},
+    git_child::{GitChildError, GitExit},
     postgres_pool::Pool,
 };
+#[cfg(unix)]
+use gobby_source::checkout_guard::{ChangeError, GuardedCheckout, PushError};
 use serde_json::{Value, json};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,12 +35,12 @@ use uuid::Uuid;
 
 /// Python's timeout for every merge probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const SCHEMA_IDENTITY_PATH: &str = "src/gobby/storage/schema_expected_identity.json";
 const CUTOVER_COMMAND: &str = "uv run gobby cutover --path .";
-/// The transports a push may use, whatever the repository's `protocol.*.allow` says.
-const PUSH_PROTOCOLS: &str = "file:ssh:https";
 /// The one answer to a hostile push remote or branch; it never echoes the value.
+#[cfg(unix)]
 const PUSH_REFUSAL: &str = "Invalid push remote or branch name";
 
 pub(crate) async fn mcp(
@@ -53,29 +55,54 @@ pub(crate) async fn mcp(
         ("gobby-worktrees", "merge_worktree") => {
             Some(merge(context, project, caller, arguments).await)
         }
+        #[cfg(unix)]
         ("gobby-worktrees", "push_branch") => Some(push(context, project, caller, arguments).await),
         _ => None,
     }
 }
 
 /// The row behind `worktree_id`, already proven to sit on this machine.
+struct Located {
+    pool: Arc<Pool>,
+    local: Uuid,
+    checkout: Checkout,
+    #[cfg(unix)]
+    fence: FenceCapture,
+}
+
 async fn located(
     context: &FamilyContext,
     project: Uuid,
     caller: &Principal,
     arguments: &Value,
-) -> Result<Result<(Arc<Pool>, Uuid, Checkout), Value>, DomainError> {
+) -> Result<Result<Located, Value>, DomainError> {
     let Some(reference) = arguments["worktree_id"].as_str() else {
         return Ok(Err(failure("worktree_id must be a string")));
     };
     let pool = storage(context)?;
+    #[cfg(unix)]
+    let fence = match FenceCapture::current() {
+        Some(_) => FenceCapture::current_for(&pool).ok_or_else(|| {
+            DomainError::new(
+                DomainErrorClass::Forbidden,
+                "Checkout request authority belongs to another pool",
+            )
+        })?,
+        None => pool.capture_fence(),
+    };
     let Some(local) = local_machine(context) else {
         return Ok(Err(route_refusal("machine_not_found")));
     };
     Ok(
         locate(&pool, Kind::Worktree, project, caller, local, reference)
             .await?
-            .map(|checkout| (pool, local, checkout)),
+            .map(|checkout| Located {
+                pool,
+                local,
+                checkout,
+                #[cfg(unix)]
+                fence,
+            }),
     )
 }
 
@@ -152,13 +179,32 @@ fn worktree_path_for_branch(repo: &Path, branch: &str) -> Option<String> {
     None
 }
 
+async fn merge_state(
+    pool: &Pool,
+    id: Uuid,
+    version: &str,
+) -> Result<Option<(Option<String>, Option<Uuid>)>, DomainError> {
+    let row = pool
+        .get()
+        .await
+        .map_err(DomainError::internal)?
+        .query_opt(
+            "SELECT status, task_id FROM worktrees WHERE id=$1 AND xmin::text=$2",
+            &[&id, &version],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    Ok(row.map(|row| (row.get(0), row.get(1))))
+}
+
 async fn merge(
     context: &FamilyContext,
     project: Uuid,
     caller: &Principal,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let (pool, local, checkout) = refuse!(located(context, project, caller, arguments).await?);
+    let admitted = refuse!(located(context, project, caller, arguments).await?);
+    let (pool, local, checkout) = (&admitted.pool, admitted.local, &admitted.checkout);
     let id = checkout.id;
     let Some(branch) = checkout.branch.clone() else {
         return Ok(failure(format!(
@@ -184,31 +230,28 @@ async fn merge(
             "merge_worktree requires a local target branch, got remote ref '{target}'"
         )));
     }
-    let Some(repo) = checkout_root(&pool, local, project).await? else {
+    let Some(repo) = checkout_root(pool, local, project).await? else {
         return Ok(failure(NO_PROJECT));
     };
-    let (status, task) = {
-        let row = pool
-            .get()
-            .await
-            .map_err(DomainError::internal)?
-            .query_one("SELECT status, task_id FROM worktrees WHERE id=$1", &[&id])
-            .await
-            .map_err(DomainError::internal)?;
-        (
-            row.get::<_, Option<String>>(0),
-            row.get::<_, Option<Uuid>>(1),
-        )
+    let version = checkout.version.as_str();
+    let Some((status, task)) = merge_state(pool, id, version).await? else {
+        return Ok(failure("Worktree changed during merge reconciliation"));
     };
     let names = Names {
         repo,
-        worktree: checkout.path,
+        worktree: checkout.path.clone(),
         branch,
-        base: checkout.base,
+        base: checkout.base.clone(),
         source,
         target,
     };
     let merged = status.as_deref() == Some("merged");
+    #[cfg(unix)]
+    let authority_root = names.repo.clone();
+    #[cfg(unix)]
+    let authority = authority::WorktreeAuthority::new(&admitted, project, caller, &authority_root);
+    #[cfg(unix)]
+    let _mutation_lock = authority::lock_repository(&names.repo).await;
     let (names, probe) = run_blocking(move || {
         let probe = names.probe(merged);
         (names, probe)
@@ -216,7 +259,13 @@ async fn merge(
     .await?;
     let target_worktree = match probe? {
         Probe::Refused(refusal) => return Ok(refusal),
-        Probe::Unreconciled => {
+        #[cfg(unix)]
+        Probe::Unreconciled(target_worktree) => {
+            return landing::land(&names, target_worktree, &authority, task).await;
+        }
+        #[cfg(not(unix))]
+        Probe::Unreconciled(target_worktree) => {
+            drop(target_worktree);
             return Err(DomainError::new(
                 DomainErrorClass::Unavailable,
                 "Checkout tools are not active",
@@ -224,7 +273,7 @@ async fn merge(
         }
         Probe::Reconciled(target_worktree) => target_worktree,
     };
-    let cutover_required = names.cutover_required(&pool, task).await?;
+    let cutover_required = names.cutover_required(pool, task).await?;
     let merge_cwd = target_worktree
         .clone()
         .map_or_else(|| names.repo.clone(), PathBuf::from);
@@ -252,16 +301,24 @@ async fn merge(
         }
     };
     if mark {
-        pool.get()
-            .await
-            .map_err(DomainError::internal)?
-            .execute(
-                "UPDATE worktrees SET status='merged',merged_at=now(),cleanup_after=now(),updated_at=now() \
-                 WHERE id=$1 AND machine_id=$2 AND status IS DISTINCT FROM 'deleting'",
-                &[&id, &local],
-            )
+        #[cfg(unix)]
+        let changed = u64::from(authority.settle().await?);
+        #[cfg(not(unix))]
+        let changed = pool
+            .transaction(None, async |tx| -> Result<_, TransactionError> {
+                tx.execute(
+                    "UPDATE worktrees SET status='merged',merged_at=now(),cleanup_after=now(), \
+                 updated_at=now() WHERE id=$1 AND machine_id=$2 \
+                 AND status IS DISTINCT FROM 'deleting' AND xmin::text=$3",
+                    &[&id, &local, &version],
+                )
+                .await
+            })
             .await
             .map_err(DomainError::internal)?;
+        if changed == 0 {
+            return Ok(failure("Worktree changed during merge reconciliation"));
+        }
     }
     let mut answer = json!({
         "message": format!(
@@ -293,7 +350,7 @@ enum Probe {
     /// A refusal answer, with the resolved paths and names.
     Refused(Value),
     /// The call needs part B's merge.
-    Unreconciled,
+    Unreconciled(Option<String>),
     /// The row is merged and the target holds the source; the target's worktree, if any.
     Reconciled(Option<String>),
 }
@@ -353,7 +410,7 @@ impl Names {
             return Ok(self.missing(format!("Local source branch '{source}' not found")));
         }
         if !merged {
-            return Ok(Probe::Unreconciled);
+            return Ok(Probe::Unreconciled(target_worktree));
         }
         let merge_cwd = target_worktree
             .as_deref()
@@ -365,7 +422,7 @@ impl Names {
         Ok(if contained == Some(0) {
             Probe::Reconciled(target_worktree)
         } else {
-            Probe::Unreconciled
+            Probe::Unreconciled(target_worktree)
         })
     }
 
@@ -534,24 +591,30 @@ async fn task_fork(pool: &Pool, task: Uuid, landed: &str) -> Result<Option<Strin
 
 /// A push remote or branch Git would read as an option, a forced update, a refspec or a
 /// transport (named difference: Python passes the names to Git raw).
+#[cfg(unix)]
 fn hostile(name: &str) -> bool {
-    name.starts_with(['-', '+']) || name.contains(':') || name.chars().any(char::is_control)
+    name.is_empty()
+        || name.starts_with(['-', '+'])
+        || name.contains(':')
+        || name.chars().any(char::is_control)
 }
 
+#[cfg(unix)]
 async fn push(
     context: &FamilyContext,
     project: Uuid,
     caller: &Principal,
     arguments: &Value,
 ) -> Result<Value, DomainError> {
-    let (_, _, checkout) = refuse!(located(context, project, caller, arguments).await?);
+    let admitted = refuse!(located(context, project, caller, arguments).await?);
+    let checkout = &admitted.checkout;
     let id = checkout.id;
-    let Some(branch) = checkout.branch else {
+    let Some(branch) = checkout.branch.as_deref() else {
         return Ok(failure(format!(
             "Detached worktree '{id}' cannot be pushed"
         )));
     };
-    let source = refuse!(name_or(arguments, "branch", &branch));
+    let source = refuse!(name_or(arguments, "branch", branch));
     let remote = refuse!(text_argument(arguments, "remote", Some("origin"))).unwrap_or("origin");
     let target = refuse!(name_or(arguments, "target_branch", &source));
     let force_with_lease = refuse!(flag(arguments, "force_with_lease"));
@@ -561,19 +624,11 @@ async fn push(
     {
         return Ok(failure(PUSH_REFUSAL));
     }
-    let mut args: Vec<OsString> = vec!["push".into(), "--no-verify".into()];
-    if force_with_lease {
-        args.push("--force-with-lease".into());
-    }
-    args.push(remote.into());
-    args.push(format!("{source}:{target}").into());
-    let path = PathBuf::from(&checkout.path);
-    let pushed =
-        run_blocking(move || run_git_with_protocols(&path, &args, PUSH_TIMEOUT, PUSH_PROTOCOLS))
-            .await?
-            .map_err(probe_error)?;
-    let (stdout, stderr) = (text(&pushed.stdout), text(&pushed.stderr));
-    let ok = succeeded(&pushed);
+    let Some(root) = checkout_root(&admitted.pool, admitted.local, project).await? else {
+        return Ok(failure(NO_PROJECT));
+    };
+    let authority = authority::WorktreeAuthority::new(&admitted, project, caller, &root);
+    let _lock = authority::lock_repository(&root).await;
     let mut answer = json!({
         "worktree_id": id,
         "worktree_path": checkout.path,
@@ -581,12 +636,57 @@ async fn push(
         "remote": remote,
         "target_branch": target,
         "force_with_lease": force_with_lease,
-        "error": (!ok).then(|| stderr.trim().to_owned()),
-        "stdout": stdout,
-        "stderr": stderr,
+        "error": null,
+        "stdout": "",
+        "stderr": "",
     });
-    if !ok {
-        answer["success"] = json!(false);
+    let result = async {
+        let project = GuardedCheckout::open(&root, PUSH_TIMEOUT)
+            .await
+            .map_err(|e| PushError::Change(ChangeError::Refused(e)))?;
+        let worktree = GuardedCheckout::open(Path::new(&checkout.path), PUSH_TIMEOUT)
+            .await
+            .map_err(|e| PushError::Change(ChangeError::Refused(e)))?;
+        if !project.owns_repository_of(&worktree) {
+            return Err(PushError::Change(ChangeError::Refused(
+                gobby_source::merge::GitVerificationError::RefusedCheckout,
+            )));
+        }
+        let pushed = worktree
+            .push(&authority, remote, &source, &target, force_with_lease)
+            .await?;
+        project
+            .current()
+            .map_err(|_| PushError::Change(ChangeError::Unsettled))?;
+        Ok(pushed)
     }
+    .await;
+    let error = match result {
+        Ok(output) => {
+            let stderr = text(&output.stderr);
+            answer["stdout"] = json!(text(&output.stdout));
+            answer["stderr"] = json!(stderr);
+            if succeeded(&output) {
+                return Ok(answer);
+            }
+            stderr.trim().to_owned()
+        }
+        Err(PushError::MissingRemote) => {
+            let stderr = format!(
+                "fatal: '{remote}' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n"
+            );
+            answer["stderr"] = json!(stderr);
+            stderr.trim().to_owned()
+        }
+        Err(PushError::RefusedRemote) => "Push remote credentials or transport refused".into(),
+        Err(PushError::Change(ChangeError::Refused(error))) => landing::guard_error(error),
+        Err(PushError::Change(ChangeError::Denied(error))) => return Err(error),
+        Err(PushError::Change(ChangeError::Unsettled)) => {
+            answer["error_code"] = json!("push_unsettled");
+            "Push outcome is unsettled".into()
+        }
+    };
+    answer["success"] = json!(false);
+    answer["error"] = json!(error);
     Ok(answer)
 }

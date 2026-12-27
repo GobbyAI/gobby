@@ -380,7 +380,7 @@ impl RouteFamily<FrontDoorState> for WsNativeFamily {
             };
             Err(state
                 .native_ws
-                .accept_with_backend_state(request, entry, peer, state.backend_state)
+                .accept_from(state, request, entry, peer)
                 .await)
         })
     }

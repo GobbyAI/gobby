@@ -7,14 +7,17 @@ use std::{
 use gobby_core::{
     postgres_pool::{Pool, Transaction},
     session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in},
+    shell_credit::COMPLETED_AT,
 };
-use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::{hook_rows::HookMutationScope, variables::full_layered_variables};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
     BackgroundReceipt, ShellCheckout, ShellEdits, ShellWriteLedger,
-    checkout_calls::{lock_checkout, overlaps},
+    checkout_calls::{CheckoutTries, lock_checkout, overlaps},
+    credit,
+    formatter_proof::FormatterStart,
     job_tree::{self, JobProcesses, JobTree},
     registration::HOLD_REGISTRATION,
     terminal_pid,
@@ -22,10 +25,10 @@ use super::{
 
 pub(super) type Digests = BTreeMap<String, Option<String>>;
 
-const CALLS: &str = "worktree_shell_calls";
-const SNAPSHOTS: &str = "claimed_shell_snapshots";
+pub(super) const CALLS: &str = "worktree_shell_calls";
+pub(super) const SNAPSHOTS: &str = "claimed_shell_snapshots";
 const OVERLAPS: &str = "worktree_shell_overlaps";
-const HASHES: &str = "task_edited_checkout_hashes";
+pub(super) const HASHES: &str = "task_edited_checkout_hashes";
 const GIT_OPERATIONS: &str = "git_operation_ownership";
 
 pub(super) fn waiting_trees(variables: &Value) -> BTreeMap<String, JobTree> {
@@ -117,6 +120,12 @@ pub(super) fn stopped_calls(variables: &Value, stopped: &BTreeSet<String>) -> St
             .map(str::to_owned)
             .collect(),
     }
+}
+
+/// The checkout root and registration of the call's shell entry.
+pub(super) fn shell_entry(variables: &Value, call_id: &str) -> Option<(String, Option<String>)> {
+    let entry = variables.get(CALLS)?.get(call_id)?;
+    Some((entry["root"].as_str()?.to_owned(), registration(entry)))
 }
 
 pub(super) struct ScopedState {
@@ -230,6 +239,7 @@ impl Store<'_> {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn register(
         &self,
         root: &str,
@@ -237,9 +247,26 @@ impl Store<'_> {
         before: &Digests,
         binding: Binding,
         now: f64,
+        formatter: Option<FormatterStart>,
     ) -> anyhow::Result<()> {
-        self.pool
-            .transaction(None, async |txn| {
+        self.register_until(root, call_id, before, binding, now, formatter, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "one registration's whole input")]
+    pub(super) async fn register_until(
+        &self,
+        root: &str,
+        call_id: &str,
+        before: &Digests,
+        binding: Binding,
+        now: f64,
+        formatter: Option<FormatterStart>,
+        cutoff: Option<Instant>,
+    ) -> anyhow::Result<()> {
+        let tries = CheckoutTries::new(self.pool, cutoff);
+        loop {
+            let tried = tries.run(async |txn| {
                 lock_checkout(txn, self.scope, root).await?;
                 let peers = overlaps(txn, self.scope, self.session, root, now).await?;
                 let lock = SessionVariableTransfer::new(
@@ -251,27 +278,36 @@ impl Store<'_> {
                     return Ok(());
                 }
                 let overlapped = self.mark_peers_overlapped(txn, peers, root, now).await?;
+                let mut formatter = formatter.clone();
+                if let Some(proof) = &mut formatter {
+                    let variables = full_layered_variables(txn, self.session).await?;
+                    proof.retain_current(&variables, root, binding.started_at);
+                }
                 mutate_in(txn, self.session, &[CALLS], false, |variables| {
+                    let mut call = json!({
+                        "root": root,
+                        "started_at": now,
+                        "attributable": binding.attributable,
+                        "overlapped": overlapped,
+                        "dirty": before,
+                        "task_started_at": binding.started_at,
+                        "registration": Uuid::new_v4().to_string(),
+                    });
+                    if let Some(formatter) = formatter {
+                        call["formatter"] = json!(formatter);
+                    }
                     let calls = map_at(variables, CALLS);
-                    calls.retain(|_, call| current(call, now));
-                    calls.insert(
-                        call_id.into(),
-                        json!({
-                            "root": root,
-                            "started_at": now,
-                            "attributable": binding.attributable,
-                            "overlapped": overlapped,
-                            "dirty": before,
-                            "task_started_at": binding.started_at,
-                            "registration": Uuid::new_v4().to_string(),
-                        }),
-                    );
+                    calls.retain(|_, call| call.get(COMPLETED_AT).is_some() || current(call, now));
+                    calls.insert(call_id.into(), call);
                     ((), true)
                 })
                 .await?;
                 Ok(())
-            })
-            .await
+            });
+            if tried.await?.is_some() {
+                return Ok(());
+            }
+        }
     }
 
     #[cfg(test)]
@@ -350,107 +386,151 @@ impl Store<'_> {
         completion: Completion,
         rerun: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.transaction_until(event.cutoff, None, async |txn| {
-            lock_checkout(txn, self.scope, root).await?;
-            let peers = overlaps(txn, self.scope, self.session, root, event.now).await?;
-            let lock = SessionVariableTransfer::new(peers.keys().copied().chain([self.session]));
-            txn.acquire_lock(&lock).await?;
-            self.require_scope(txn).await?;
-            let registered = self.hold_registration(txn, root).await?;
-            if !registered && completion == Completion::Reported {
-                return Ok(());
-            }
-            // Keep the registered receipt in flight until the scan is complete.
-            let state = txn
-                .query_opt(
-                    "SELECT variables -> 'worktree_shell_calls' -> $2::text
-                 FROM session_variables WHERE session_id = $1",
-                    &[&self.session, &call_id],
-                )
-                .await?
-                .and_then(|row| row.get::<_, Option<Value>>(0));
-            let Some(call) = state.filter(|call| call["root"].as_str() == Some(root)) else {
-                return Ok(());
-            };
-            if rerun.is_some_and(|token| registration(&call).as_deref() != Some(token)) {
-                return Ok(());
-            }
-            // Pending/background calls can only be settled by a separate completion proof.
-            if completion == Completion::Reported
-                && (call["pending_receipt"].as_bool() == Some(true)
-                    || call["output_path"].is_string())
-            {
-                return Ok(());
-            }
-            let before: Option<Digests> = serde_json::from_value(call["dirty"].clone()).ok();
-            if before.is_none() && completion == Completion::Reported {
-                return Ok(());
-            }
-            // A stopped call never waits again: without a registered checkout and a readable
-            // first scan it settles with nothing attributed.
-            let after = after.filter(|_| registered && before.is_some());
-            let before = before.unwrap_or_default();
-            let peer_overlap = self
-                .mark_peers_overlapped(txn, peers, root, event.now)
-                .await?;
-            let overlap = peer_overlap || call["overlapped"].as_bool() == Some(true);
-            let checkout = self.checkout(root);
-            let settled = mutate_in(txn, self.session, &[CALLS, OVERLAPS], false, |variables| {
-                let settled = settle(
-                    &before,
-                    after,
-                    &overlap_paths(variables, root),
-                    overlap,
-                    call["attributable"].as_bool() == Some(true),
-                    &BTreeSet::new(),
+        let tries = CheckoutTries::new(self.pool, event.cutoff);
+        loop {
+            let tried = tries.run(async |txn| {
+                lock_checkout(txn, self.scope, root).await?;
+                let peers = overlaps(txn, self.scope, self.session, root, event.now).await?;
+                let lock =
+                    SessionVariableTransfer::new(peers.keys().copied().chain([self.session]));
+                txn.acquire_lock(&lock).await?;
+                self.require_scope(txn).await?;
+                let registered = self.hold_registration(txn, root).await?;
+                // A replay then finds the checkout gone and says that nothing is credited.
+                anyhow::ensure!(
+                    registered || completion != Completion::Reported,
+                    "the checkout left the project during the settlement"
                 );
-                let calls = map_at(variables, CALLS);
-                calls.remove(call_id);
-                if calls.is_empty() {
-                    variables.insert(CALLS.into(), Value::Null);
+                // Keep the registered receipt in flight until the scan is complete.
+                let state = txn
+                    .query_opt(
+                        "SELECT variables -> 'worktree_shell_calls' -> $2::text
+                 FROM session_variables WHERE session_id = $1",
+                        &[&self.session, &call_id],
+                    )
+                    .await?
+                    .and_then(|row| row.get::<_, Option<Value>>(0));
+                let Some(call) = state.filter(|call| call["root"].as_str() == Some(root)) else {
+                    return Ok(false);
+                };
+                if rerun.is_some_and(|token| registration(&call).as_deref() != Some(token)) {
+                    return Ok(false);
                 }
-                let overlaps = map_at(variables, OVERLAPS);
-                if settled.overlaps.is_empty() {
-                    overlaps.remove(root);
-                } else {
-                    overlaps.insert(root.into(), json!(settled.overlaps));
+                // Pending/background calls can only be settled by a separate completion proof.
+                if completion == Completion::Reported
+                    && (call["pending_receipt"].as_bool() == Some(true)
+                        || call["output_path"].is_string())
+                {
+                    return Ok(false);
                 }
-                if overlaps.is_empty() {
-                    variables.insert(OVERLAPS.into(), Value::Null);
-                }
-                (settled, true)
-            })
-            .await?;
-            if !settled.attributable_paths.is_empty() {
-                let held = ledger
-                    .held_paths(txn, checkout, &settled.attributable_paths)
+                let before: Option<Digests> = serde_json::from_value(call["dirty"].clone()).ok();
+                anyhow::ensure!(
+                    before.is_some() || completion != Completion::Reported,
+                    "the call's first scan is unreadable"
+                );
+                // A stopped call never waits again: without a registered checkout and a readable
+                // first scan it settles with nothing attributed.
+                let after = after.filter(|_| registered && before.is_some());
+                let before = before.unwrap_or_default();
+                let peer_overlap = self
+                    .mark_peers_overlapped(txn, peers, root, event.now)
                     .await?;
-                let paths: BTreeSet<_> = settled
-                    .attributable_paths
-                    .difference(&held)
-                    .cloned()
-                    .collect();
-                if !paths.is_empty() {
-                    ledger
-                        .record(
-                            txn,
-                            ShellEdits {
-                                checkout,
-                                paths: &paths,
-                                task_started_at: call["task_started_at"].as_f64(),
-                                edited_at: event.edited_at,
-                                claim: rerun.is_none(),
-                                cutoff: event.cutoff,
-                            },
-                        )
+                let overlap = peer_overlap || call["overlapped"].as_bool() == Some(true);
+                let checkout = self.checkout(root);
+                let formatter = if let Some(proof) = call.get("formatter") {
+                    let mut owned = serde_json::from_value::<FormatterStart>(proof.clone()).ok();
+                    if let (Some(owned), Some(started)) =
+                        (&mut owned, call["task_started_at"].as_f64())
+                    {
+                        let variables = full_layered_variables(txn, self.session).await?;
+                        owned.retain_current(&variables, root, started);
+                    } else {
+                        owned = None;
+                    }
+                    Some(owned)
+                } else {
+                    None
+                };
+                let scope = [CALLS, SNAPSHOTS, OVERLAPS];
+                let (settled, lost) = mutate_in(txn, self.session, &scope, false, |variables| {
+                    let mut settled = settle(
+                        &before,
+                        after,
+                        &overlap_paths(variables, root),
+                        overlap,
+                        call["attributable"].as_bool() == Some(true),
+                        &BTreeSet::new(),
+                    );
+                    if let Some(owned) = formatter {
+                        settled.attributable_paths.retain(|path| {
+                            completion == Completion::Reported
+                                && rerun.is_none()
+                                && !settled.overlaps.contains(path)
+                                && owned.as_ref().is_some_and(|proof| {
+                                    proof
+                                        .owned
+                                        .get(path)
+                                        .is_some_and(|digest| before.get(path) == Some(digest))
+                                })
+                        });
+                    }
+                    let attributable = &mut settled.attributable_paths;
+                    let lost = credit::drop_changed(attributable, root, &call)
+                        && !credit::leave_warning(variables, call_id);
+                    let calls = map_at(variables, CALLS);
+                    calls.remove(call_id);
+                    if calls.is_empty() {
+                        variables.insert(CALLS.into(), Value::Null);
+                    }
+                    let overlaps = map_at(variables, OVERLAPS);
+                    if settled.overlaps.is_empty() {
+                        overlaps.remove(root);
+                    } else {
+                        overlaps.insert(root.into(), json!(settled.overlaps));
+                    }
+                    if overlaps.is_empty() {
+                        variables.insert(OVERLAPS.into(), Value::Null);
+                    }
+                    ((settled, lost), true)
+                })
+                .await?;
+                if !settled.attributable_paths.is_empty() {
+                    let held = ledger
+                        .held_paths(txn, checkout, &settled.attributable_paths)
                         .await?;
+                    let paths: BTreeSet<_> = settled
+                        .attributable_paths
+                        .difference(&held)
+                        .cloned()
+                        .collect();
+                    if !paths.is_empty() {
+                        ledger
+                            .record(
+                                txn,
+                                ShellEdits {
+                                    checkout,
+                                    paths: &paths,
+                                    task_started_at: call["task_started_at"].as_f64(),
+                                    edited_at: event.edited_at,
+                                    claim: rerun.is_none(),
+                                    cutoff: event.cutoff,
+                                },
+                            )
+                            .await?;
+                    }
                 }
+                Ok(lost)
+            });
+            if let Some(lost) = tried.await? {
+                if lost {
+                    credit::log_uncredited(self.session, call_id, root);
+                }
+                return Ok(());
             }
-            Ok(())
-        })
-        .await
+        }
     }
 
+    /// Answers the checkout of a settled call that lost the credit of a file.
     pub(super) async fn adopt_snapshot(
         &self,
         call_id: &str,
@@ -458,7 +538,8 @@ impl Store<'_> {
         job_tree: Option<&JobTree>,
         completion: Completion,
         cutoff: Option<Instant>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<String>> {
+        let deferred = receipt.is_some_and(|receipt| receipt.output_path.is_some());
         self.transaction_until(cutoff, None, async |txn| {
             let claimed = self.claims(txn).await?;
             txn.acquire_lock(&SessionVariableMutation {
@@ -478,13 +559,15 @@ impl Store<'_> {
                 .as_ref()
                 .and_then(|entry| entry["checkout_root"].as_str())
             else {
-                return Ok(());
+                return Ok(None);
             };
             let registered = self.hold_registration(txn, root).await?;
-            if !registered && completion == Completion::Reported {
-                return Ok(());
+            let reported = completion == Completion::Reported;
+            if !registered && reported && deferred {
+                return Ok(None);
             }
-            mutate_in(
+            let completed_at = entry.as_ref().and_then(credit::completed_at);
+            let lost = mutate_in(
                 txn,
                 self.session,
                 &[SNAPSHOTS, HASHES, OVERLAPS],
@@ -496,7 +579,7 @@ impl Store<'_> {
                         .remove(call_id)
                         .and_then(|entry| entry.as_object().cloned())
                     else {
-                        return (Ok(()), false);
+                        return (Ok(false), false);
                     };
                     let mut owned: BTreeMap<String, OwnedPath> = snapshot
                         .remove("owned")
@@ -513,8 +596,13 @@ impl Store<'_> {
                             paths.insert(path.clone(), digest);
                         }
                     }
+                    if let Some(at) = completed_at {
+                        paths.retain(|path, _| credit::unchanged_since(root, path, at));
+                    }
+                    let lost = paths.len() < owned.len() && (registered || reported);
+                    let lost = !deferred && (lost || snapshot.contains_key(credit::LOST));
                     let adopted = adopt(&mut owned, &paths, &overlaps, &claimed);
-                    if receipt.is_some_and(|receipt| receipt.output_path.is_some()) {
+                    if deferred {
                         snapshot.insert("owned".into(), json!(owned));
                         snapshot.extend(receipt_fields(receipt, job_tree));
                         snapshots.insert(call_id.into(), Value::Object(snapshot));
@@ -532,16 +620,16 @@ impl Store<'_> {
                                 .map(|(path, digest)| (path, json!(digest))),
                         );
                     }
-                    (Ok(()), true)
+                    (Ok(lost), true)
                 },
             )
             .await??;
-            Ok(())
+            Ok(lost.then(|| root.to_owned()))
         })
         .await
     }
 
-    fn checkout<'a>(&self, root: &'a str) -> ShellCheckout<'a> {
+    pub(super) fn checkout<'a>(&self, root: &'a str) -> ShellCheckout<'a> {
         ShellCheckout {
             scope: self.scope,
             session: self.session,
@@ -560,7 +648,7 @@ impl Store<'_> {
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
 
-    async fn require_scope(&self, txn: &Transaction<'_>) -> anyhow::Result<()> {
+    pub(super) async fn require_scope(&self, txn: &Transaction<'_>) -> anyhow::Result<()> {
         // Status mutations lock session variables before taking the session row.
         anyhow::ensure!(
             self.lock_session_scope(txn, self.session).await?,
@@ -617,7 +705,7 @@ impl Store<'_> {
 pub(super) enum Completion {
     /// The call's own result, which does not end a background call.
     Reported,
-    /// The call's recorded job tree, stopped and empty.
+    /// The call's recorded job tree, stopped and empty, or its archived final result.
     JobsStopped,
 }
 
@@ -712,7 +800,10 @@ pub(super) fn checkout_fingerprint(_root: &Path, _path: &str) -> Option<Option<S
     None
 }
 
-fn map_at<'a>(variables: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+pub(super) fn map_at<'a>(
+    variables: &'a mut Map<String, Value>,
+    key: &str,
+) -> &'a mut Map<String, Value> {
     let value = variables.entry(key).or_insert(Value::Null);
     if !value.is_object() {
         *value = Value::Object(Map::new());
@@ -737,8 +828,10 @@ fn receipt_fields(
     ])
 }
 
+/// Whether the call may still run. A completed one only waits for the credit of its files.
 pub(super) fn current(call: &Value, now: f64) -> bool {
     call.is_object()
+        && call.get(COMPLETED_AT).is_none()
         && is_fresh(
             call["started_at"].as_f64().unwrap_or_default(),
             now,

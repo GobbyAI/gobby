@@ -2,6 +2,7 @@
 //! (src/gobby/storage/tasks/_creation.py:28-67,110-274).
 
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
+use uuid::Uuid;
 
 use super::annotations::set_source_files_in;
 use super::{WriteError, column};
@@ -58,6 +59,7 @@ pub(crate) struct Extras {
     pub additional_skills: Option<Vec<String>>,
     pub start_date: Option<String>,
     pub due_date: Option<String>,
+    pub assigned_agent: Option<String>,
 }
 
 /// A new task's validated enum fields.
@@ -130,12 +132,12 @@ pub(crate) async fn create_in(
                  priority, task_type, labels, review_status, category,
                  validation_criteria, review_fail_count, implementation_domain,
                  created_in_session_id, additional_skills, start_date, due_date,
-                 claimed_by_session_id, seq_num
+                 claimed_by_session_id, assigned_agent, seq_num
              )
              SELECT gen_random_uuid(), $1::text::uuid, $2, $3, $4::text::uuid,
                     $5::bigint, $6, $7, 'pending', $8, $9, 0, $10,
                     $11::text::uuid, $12::jsonb, $13::text::date, $14::text::date,
-                    $15::text::uuid,
+                    $15::text::uuid, $16,
                     COALESCE(MAX(seq_num), 0) + 1
              FROM tasks WHERE project_id = $1::text::uuid
              RETURNING id::text, seq_num",
@@ -155,6 +157,7 @@ pub(crate) async fn create_in(
                 &extras.start_date,
                 &extras.due_date,
                 &extras.claimed_by_session_id,
+                &extras.assigned_agent,
             ],
         )
         .await?;
@@ -167,6 +170,48 @@ pub(crate) async fn create_in(
     )
     .await?;
     Ok(Created { id, seq })
+}
+
+/// Replaces the fields an expansion gives a leaf; a field without a value becomes NULL. The caller
+/// holds the row lock.
+pub(super) async fn rewrite_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    task: &NewTask,
+    checked: &Checked,
+    extras: &Extras,
+) -> Result<(), WriteError> {
+    let labels = task
+        .labels
+        .as_ref()
+        .filter(|labels| !labels.is_empty())
+        .map(|labels| serde_json::json!(labels));
+    let skills = extras
+        .additional_skills
+        .as_ref()
+        .map(|skills| serde_json::json!(skills));
+    tx.execute(
+        "UPDATE tasks SET title = $2, description = $3, priority = $4::bigint, task_type = $5,
+                labels = $6, category = $7, validation_criteria = $8,
+                implementation_domain = $9, additional_skills = $10::jsonb,
+                assigned_agent = $11, updated_at = now()
+         WHERE id = $1::text::uuid",
+        &[
+            &task_id,
+            &task.title,
+            &task.description,
+            &task.priority,
+            &checked.task_type,
+            &labels,
+            &checked.category,
+            &task.validation_criteria,
+            &checked.domain,
+            &skills,
+            &extras.assigned_agent,
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// The files a create declares, stored as `hypothesis` (`_crud.py:231-234`). No other
@@ -205,6 +250,34 @@ pub(crate) async fn link_creator(
         );
     }
     Ok(())
+}
+
+/// Hold `tasks` until `tx` ends, each before any ancestor of it, as a reopen and a close lock
+/// them, and otherwise by id. The depth follows the parent links, because [`path_cache`] stops at
+/// a task without a sequence number. A task moved between the read and the lock may keep its
+/// older place. Returns the tasks that exist, in that order.
+pub(crate) async fn lock_existing(
+    tx: &Transaction<'_>,
+    tasks: &[String],
+) -> Result<Vec<Uuid>, WriteError> {
+    tx.query(
+        "SELECT t.id FROM tasks t WHERE t.id = ANY($1::text[]::uuid[])
+         ORDER BY (
+             WITH RECURSIVE up(parent, depth) AS (
+                 SELECT t.parent_task_id, 0
+                 UNION ALL
+                 SELECT p.parent_task_id, up.depth + 1
+                 FROM up JOIN tasks p ON p.id = up.parent WHERE up.depth < $2
+             )
+             SELECT MAX(depth) FROM up
+         ) DESC, t.id
+         FOR UPDATE OF t",
+        &[&tasks, &(MAX_DEPTH as i32)],
+    )
+    .await?
+    .iter()
+    .map(|row| column(row, 0))
+    .collect()
 }
 
 /// `_lock_open_parent` (`_creation.py:110-131`). A missing parent is left to the

@@ -1,5 +1,7 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
+pub(crate) mod bm25_startup;
+
 mod embedding_generation;
 pub(crate) use embedding_generation::ServingRegistration;
 pub use embedding_generation::{ServingConsumer, ServingSource};
@@ -59,6 +61,8 @@ pub use doors::{companion_addr, plaintext_allowed, serve_doors};
 #[cfg(all(test, unix))]
 use doors::{shutdown_signal, signal_stop};
 pub use entry::run;
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
+pub use entry::run_memory_recovery_fixture;
 #[cfg(unix)]
 pub use entry::{
     run_form, run_form_with_runner, run_form_with_runner_and_mount, run_template_fixture,
@@ -328,6 +332,8 @@ fn door_state(
 mod admin_ports;
 #[cfg(any(unix, windows))]
 mod ai;
+#[cfg(any(unix, windows))]
+mod code_index_edit;
 mod doors;
 pub(crate) mod drain;
 #[cfg(any(unix, windows))]

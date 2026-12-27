@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDateTime};
+use gobby_core::shell_credit::COMPLETED_AT;
 use gobby_sessions::execution_chain::{
     FUNCTIONS_EXEC_NAMES, WAIT_NAMES, WRITE_STDIN_NAMES, extract_direct_write_stdin_session_id,
     extract_functions_write_stdin_session_id, extract_wait_cell_id,
@@ -192,12 +193,18 @@ pub(super) fn release_roots(variables: &Map<String, Value>, id: &str) -> BTreeSe
 }
 
 fn fresh(call: &Value, now: f64) -> bool {
-    call.get("pending_receipt") == Some(&Value::Bool(true))
-        || call.get("output_path").is_some_and(Value::is_string)
-        || call
-            .get("started_at")
-            .and_then(Value::as_f64)
-            .is_some_and(|start| now - start < STALE_CALL_SECONDS)
+    !completed(call)
+        && (call.get("pending_receipt") == Some(&Value::Bool(true))
+            || call.get("output_path").is_some_and(Value::is_string)
+            || call
+                .get("started_at")
+                .and_then(Value::as_f64)
+                .is_some_and(|start| now - start < STALE_CALL_SECONDS))
+}
+
+/// The call is over, and its entry only waits for the credit of its files.
+fn completed(call: &Value) -> bool {
+    call.get(COMPLETED_AT).is_some()
 }
 
 pub(super) fn mark_overlaps(
@@ -231,7 +238,7 @@ pub(super) fn register_calls(
     now: f64,
 ) {
     let calls = object_at(variables, CALLS);
-    calls.retain(|_, call| fresh(call, now));
+    calls.retain(|_, call| completed(call) || fresh(call, now));
     for root in roots {
         let call = calls.entry(edit_call_key(id, root)).or_insert_with(|| {
             json!({
@@ -368,7 +375,7 @@ pub(super) fn tool_start(variables: &Map<String, Value>, event: &HookEvent) -> O
     .then_some(started)
 }
 
-pub(super) fn checkout_task<'a>(
+pub(crate) fn checkout_task<'a>(
     variables: &'a Map<String, Value>,
     root: &str,
     started: f64,

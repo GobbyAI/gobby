@@ -113,6 +113,31 @@ mod unix {
     }
 
     #[tokio::test]
+    async fn shell_does_not_inherit_daemon_credentials() -> Result<()> {
+        if std::env::var_os("CRON_ISOLATION_PROBE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "unix::shell_does_not_inherit_daemon_credentials"])
+                .env("CRON_ISOLATION_PROBE", "1")
+                .env("DATABASE_URL", "synthetic")
+                .env("GOBBY_API_KEY", "synthetic")
+                .env("GOBBY_DAEMON_TOKEN", "synthetic")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        assert_eq!(std::env::var("DATABASE_URL")?, "synthetic");
+        assert_eq!(std::env::var("GOBBY_API_KEY")?, "synthetic");
+        assert_eq!(std::env::var("GOBBY_DAEMON_TOKEN")?, "synthetic");
+        let (_root, files) = output_root()?;
+        let (_stop, go) = watch::channel(false);
+        let config = json!({"command": "/bin/sh", "args": ["-c",
+            "test -z \"${DATABASE_URL+x}${GOBBY_API_KEY+x}${GOBBY_DAEMON_TOKEN+x}\""]});
+        let result = run_shell(&config, &files, Uuid::new_v4(), go).await?;
+        assert_eq!(result.action.status, RunStatus::Completed);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shell_cancellation_reaps_owned_process() -> Result<()> {
         let (root, files) = output_root()?;
         let (stop, go) = watch::channel(false);

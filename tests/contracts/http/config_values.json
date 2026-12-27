@@ -646,6 +646,12 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_window_code_lifetime_seconds": 10.0,
+          "codex_window_failed_proofs": 3,
+          "codex_window_panes_at_once": 4,
+          "codex_window_screen_lines": 400,
+          "codex_window_search_seconds": 2.0,
+          "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
@@ -984,7 +990,9 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@mask@"
+          "socket_dir": "@mask@",
+          "wake_dispatch_timeout_ms": 4000,
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,
@@ -1834,6 +1842,12 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_window_code_lifetime_seconds": 10.0,
+          "codex_window_failed_proofs": 3,
+          "codex_window_panes_at_once": 4,
+          "codex_window_screen_lines": 400,
+          "codex_window_search_seconds": 2.0,
+          "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
@@ -2172,7 +2186,9 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@mask@"
+          "socket_dir": "@mask@",
+          "wake_dispatch_timeout_ms": 4000,
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,

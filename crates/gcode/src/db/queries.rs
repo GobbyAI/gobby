@@ -310,7 +310,8 @@ pub fn reset_graph_sync_for_project(
     conn: &mut impl GenericClient,
     project_id: &str,
 ) -> anyhow::Result<u64> {
-    Ok(reset_graph_sync_by_id(conn, id_param(project_id)?)?)
+    let project_id = id_param(project_id)?;
+    Ok(reset_graph_sync_by_id(conn, project_id)?)
 }
 
 pub(crate) fn reset_graph_sync_by_id(
@@ -361,11 +362,9 @@ pub fn reset_pin_graph_projection(
     machine_id: &str,
     overlay_project_id: &str,
 ) -> anyhow::Result<u64> {
-    Ok(reset_pin_graph_by_id(
-        conn,
-        id_param(machine_id)?,
-        id_param(overlay_project_id)?,
-    )?)
+    let machine_id = id_param(machine_id)?;
+    let overlay_project_id = id_param(overlay_project_id)?;
+    Ok(reset_pin_graph_by_id(conn, machine_id, overlay_project_id)?)
 }
 
 pub(crate) fn reset_pin_graph_by_id(
@@ -521,14 +520,8 @@ pub fn reset_vectors_sync_for_project(
     conn: &mut impl GenericClient,
     project_id: &str,
 ) -> anyhow::Result<u64> {
-    Ok(reset_vectors_sync_by_id(conn, id_param(project_id)?)?)
-}
-
-pub(crate) fn reset_vectors_sync_by_id(
-    conn: &mut impl GenericClient,
-    project_id: uuid::Uuid,
-) -> Result<u64, postgres::Error> {
-    conn.execute(
+    let project_id = id_param(project_id)?;
+    Ok(conn.execute(
         "UPDATE code_indexed_files cif
          SET vectors_synced = false, vector_sync_attempted_at = NULL
          FROM code_indexed_file_states cifs
@@ -537,7 +530,7 @@ pub(crate) fn reset_vectors_sync_by_id(
            AND cif.file_path = cifs.file_path
            AND cif.content_hash = cifs.content_hash",
         &[&project_id],
-    )
+    )?)
 }
 
 /// Active visible `(source_file, target_module)` pairs for this machine's

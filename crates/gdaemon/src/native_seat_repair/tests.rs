@@ -7,6 +7,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::process_identity::table::{EnvironmentMatch, TerminalFacts};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_terminals::native_seat::{ProbeError, SEAT_KEYS};
 use gobby_terminals::{
@@ -21,6 +22,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::*;
+
+#[path = "window_code_tests.rs"]
+mod window_linking;
 
 const SESSION: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
@@ -260,6 +264,15 @@ fn with_fixture(
     setup: &str,
     test: impl AsyncFnOnce(Fixture) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    with_pool_fixture(setup, |pool| pool, test)
+}
+
+/// `with_fixture` over the pool that `prepare` returns.
+fn with_pool_fixture(
+    setup: &str,
+    prepare: impl FnOnce(Pool) -> Pool,
+    test: impl AsyncFnOnce(Fixture) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
@@ -312,7 +325,7 @@ fn with_fixture(
                 },
             )?;
             test(Fixture {
-                pool: Arc::new(pool),
+                pool: Arc::new(prepare(pool)),
                 probe: seated_probe(),
             })
             .await
@@ -439,6 +452,41 @@ fn repair_binds_unique_candidate() -> anyhow::Result<()> {
         assert_eq!(context.get("keep"), Some(&json!(true)));
         Ok(())
     })
+}
+
+#[test]
+fn repair_loses_write_authority_after_foreground_proof_without_binding() -> anyhow::Result<()> {
+    for revoked in [false, true] {
+        with_fixture(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('fixture-repair', 1, 'fixture')",
+            async |fixture| {
+                fixture
+                    .pool
+                    .rebind_fence(WriteFence::new("fixture-repair", 1));
+                let session = fixture.session().await?;
+                let before = fixture.snapshot().await?;
+                let mut repair = fixture.repair();
+                repair.before_lock = Some(if revoked {
+                    let pool = Arc::clone(&fixture.pool);
+                    Box::new(move || {
+                        pool.revoke_fence();
+                        Box::pin(async {})
+                    })
+                } else {
+                    change_before_lock(
+                        &fixture.pool,
+                        "UPDATE deployment_runtime SET fencing_epoch = 2".to_owned(),
+                    )
+                });
+                let result = repair.outcome(&session).await;
+                assert!(result.is_err(), "revoked={revoked}: {result:?}");
+                assert_eq!(fixture.snapshot().await?, before, "revoked={revoked}");
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

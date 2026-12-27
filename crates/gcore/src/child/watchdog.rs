@@ -173,7 +173,7 @@ pub(super) enum LaunchReply {
         #[serde(default)]
         os: Option<i32>,
     },
-    /// The answer to a [`StopRequest`]: whether the tree was confirmed gone within the ladder.
+    /// The stop ladder's outcome, or later confirmation that the whole tree is gone.
     Stopped {
         confirmed: bool,
     },
@@ -195,10 +195,41 @@ pub(super) fn decode_request<U: serde::de::DeserializeOwned>(
 /// Why a request frame was not read.
 #[derive(Debug)]
 pub(super) enum FrameError {
-    /// The header names a body over [`FRAME_LIMIT`]; no body byte was read.
+    /// The header names a body over the applicable limit; no body byte was read.
     TooLarge,
     /// The channel failed; a refusal reports nothing, so the cause is not kept.
     Io,
+}
+
+#[cfg(any(windows, test))]
+pub(super) const STOP_PIPE_BUFFER_BYTES: u32 = 4096;
+
+/// A synchronous pipe can read a stop frame only when the whole frame is buffered.
+#[cfg(any(windows, test))]
+pub(super) fn stop_frame_ready(header: &[u8], available: u32) -> Result<bool, FrameError> {
+    let Ok(header) = <[u8; 8]>::try_from(header) else {
+        return Ok(false);
+    };
+    let body_length = u64::from_be_bytes(header);
+    let header_length = header.len() as u64;
+    if body_length > u64::from(STOP_PIPE_BUFFER_BYTES) - header_length {
+        return Err(FrameError::TooLarge);
+    }
+    Ok(u64::from(available) >= header_length + body_length)
+}
+
+#[cfg(test)]
+#[test]
+fn stop_frame_must_fit_in_the_pipe_and_be_fully_buffered() {
+    let body_limit = u64::from(STOP_PIPE_BUFFER_BYTES) - 8;
+    let header = body_limit.to_be_bytes();
+    assert!(stop_frame_ready(&header, STOP_PIPE_BUFFER_BYTES).unwrap());
+    assert!(!stop_frame_ready(&header, STOP_PIPE_BUFFER_BYTES - 1).unwrap());
+    assert!(!stop_frame_ready(&header[..7], 7).unwrap());
+    assert!(matches!(
+        stop_frame_ready(&(body_limit + 1).to_be_bytes(), 8),
+        Err(FrameError::TooLarge)
+    ));
 }
 
 /// Reads one request body. `Ok(None)` is an abrupt end of the channel before a whole frame. The

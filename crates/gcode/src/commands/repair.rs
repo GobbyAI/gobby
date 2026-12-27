@@ -119,6 +119,7 @@ pub(crate) fn run_json_report(ctx: &Context) -> anyhow::Result<serde_json::Value
 }
 
 fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
+    ctx.admit_index_effect()?;
     let current_version = env!("CARGO_PKG_VERSION");
     let machine_id = gobby_core::machine::read_local_machine_id()?;
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
@@ -149,13 +150,15 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
             && error.is::<crate::graph::code_graph::SnapshotHoldFailure>()
         {
             let restored = db::connect_readwrite(&ctx.database_url).and_then(|mut conn| {
-                api::restore_project_indexer_version(
-                    &mut conn,
-                    &machine_id,
-                    &ctx.project_id,
-                    current_version,
-                    previous_version.as_deref(),
-                )
+                ctx.write_index(&mut conn, |tx| {
+                    api::restore_project_indexer_version(
+                        tx,
+                        &machine_id,
+                        &ctx.project_id,
+                        current_version,
+                        previous_version.as_deref(),
+                    )
+                })
             });
             if let Err(restore_error) = restored {
                 log::error!(
@@ -164,7 +167,7 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
             }
         }
         let full_reindex = match result? {
-            RunIndexLockedOutput::Projections(payload) => payload,
+            RunIndexLockedOutput::Projections(payload) => *payload,
             RunIndexLockedOutput::IndexOnly(_) => {
                 anyhow::bail!("full reindex returned no projection report")
             }
@@ -183,10 +186,19 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         });
     }
 
-    let calls =
-        resolve_project_local_import_calls(&mut conn, &ctx.project_id, &ctx.machine_id, None)?;
-    let inheritance =
-        resolve_project_local_import_inheritance(&mut conn, &ctx.project_id, &ctx.machine_id)?;
+    let calls = resolve_project_local_import_calls(
+        &mut conn,
+        ctx.index_lease.as_ref(),
+        &ctx.project_id,
+        &ctx.machine_id,
+        None,
+    )?;
+    let inheritance = resolve_project_local_import_inheritance(
+        &mut conn,
+        ctx.index_lease.as_ref(),
+        &ctx.project_id,
+        &ctx.machine_id,
+    )?;
     let promotion_owners = promotion_owners(&calls, &inheritance);
     let hub_files = api::graph_synced_files(&mut conn, &machine_id, &ctx.project_id)?;
     let (drift, graph_files, mut graph_reconcile) = match read_project_file_hashes(ctx)? {
@@ -214,7 +226,11 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    api::mark_graph_unsynced(&mut conn, &machine_id, &ctx.project_id, &paths)?;
+    if !paths.is_empty() {
+        ctx.write_index(&mut conn, |tx| {
+            api::mark_graph_unsynced(tx, &machine_id, &ctx.project_id, &paths)
+        })?;
+    }
     // After the drift marking, so a store failure here cannot cost it.
     graph_reconcile.backstop = graph_files
         .map(|graph_files| backstop::run_backstop(ctx, &mut conn, &graph_files))

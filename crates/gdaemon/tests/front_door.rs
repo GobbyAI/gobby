@@ -284,6 +284,9 @@ async fn postgres_resolver_and_resolverless_door_fail_closed() {
     }
 }
 
+#[path = "front_door/key_lookup.rs"]
+mod key_lookup;
+
 impl KeyResolver for FailedResolver {
     fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
         Box::pin(async { anyhow::bail!("isolated resolver failure") })

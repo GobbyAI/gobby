@@ -2,7 +2,7 @@
 //! exemptions and allowlist matching, ported from `src/gobby/servers/tool_approvals.py`.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::analyzer::SHELL_TOOLS;
+use crate::http::resolve_path;
 
 /// `SAFE_MCP_PROXY_TOOLS` (tool_approvals.py:37-46).
 pub const SAFE_MCP_PROXY_TOOLS: &[&str] = &[
@@ -98,7 +99,7 @@ static BASH_WRITE_PATTERNS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// `canonicalize_shell_tool_name`: shell aliases become `Bash`.
-fn canonicalize_shell_tool_name(tool_name: &str) -> &str {
+pub fn canonicalize_shell_tool_name(tool_name: &str) -> &str {
     if SHELL_TOOLS.contains(&tool_name) {
         "Bash"
     } else {
@@ -319,4 +320,187 @@ pub fn is_tool_auto_allowed(
     session_rules.contains(&key)
         || matches_allowlist(&key, project_rules)
         || matches_allowlist(&key, global_rules)
+}
+
+/// `_WRITE_PATH_KEYS` (tool_approvals.py:111-117).
+const WRITE_PATH_KEYS: [&str; 5] = [
+    "file_path",
+    "path",
+    "notebook_path",
+    "target_file",
+    "target_path",
+];
+
+/// Whether this tool writes files named by its input.
+pub fn is_structured_write(tool_name: &str) -> bool {
+    matches!(tool_name, "Write" | "Edit" | "NotebookEdit")
+}
+
+/// A usable path: text that is not blank.
+fn path_text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|path| !strip(path).is_empty())
+}
+
+fn keyed_paths(input: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    WRITE_PATH_KEYS
+        .iter()
+        .filter_map(|key| input.get(*key).and_then(path_text))
+}
+
+fn items<'a>(input: &'a Map<String, Value>, key: &str) -> impl Iterator<Item = &'a Value> {
+    input
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// The new names a change gives its file, beside its path or inside its kind.
+fn move_paths(change: &Map<String, Value>) -> impl Iterator<Item = &Value> {
+    [
+        change.get("move_path"),
+        change.get("kind").and_then(|kind| kind.get("move_path")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|path| !path.is_null())
+}
+
+/// Every path a call writes, in order and without repeats (`extract_write_paths`,
+/// tool_approvals.py:413).
+pub fn extract_write_paths(tool_name: &str, input: &Map<String, Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    if is_structured_write(tool_name) {
+        paths.extend(keyed_paths(input));
+        paths.extend(items(input, "file_paths").filter_map(path_text));
+    }
+    for change in items(input, "changes").filter_map(Value::as_object) {
+        paths.extend(keyed_paths(change));
+    }
+    let mut seen = HashSet::new();
+    paths.retain(|path| seen.insert(*path));
+    paths.into_iter().map(str::to_owned).collect()
+}
+
+/// The paths the guards judge: the written paths and, unlike Python, the paths a change moves
+/// its file to.
+fn guarded_paths(tool_name: &str, input: &Map<String, Value>) -> Vec<String> {
+    let mut paths = extract_write_paths(tool_name, input);
+    paths.extend(
+        items(input, "changes")
+            .filter_map(Value::as_object)
+            .flat_map(move_paths)
+            .filter_map(path_text)
+            .map(str::to_owned),
+    );
+    paths
+}
+
+/// Whether a structured write names its targets in full: at least one, and no target field that
+/// the guards would have to skip.
+pub fn has_readable_write_targets(input: &Map<String, Value>) -> bool {
+    let keys_are_readable = |fields: &Map<String, Value>| {
+        WRITE_PATH_KEYS
+            .iter()
+            .filter_map(|key| fields.get(*key))
+            .all(|path| path_text(path).is_some())
+    };
+    let list_is_readable = input.get("file_paths").is_none_or(|paths| {
+        paths
+            .as_array()
+            .is_some_and(|paths| paths.iter().all(|path| path_text(path).is_some()))
+    });
+    let changes_are_readable = input.get("changes").is_none_or(|changes| {
+        changes.as_array().is_some_and(|changes| {
+            !changes.is_empty()
+                && changes.iter().all(|change| {
+                    change.as_object().is_some_and(|change| {
+                        keys_are_readable(change)
+                            && keyed_paths(change).next().is_some()
+                            && move_paths(change).all(|path| path_text(path).is_some())
+                    })
+                })
+        })
+    });
+    keys_are_readable(input)
+        && list_is_readable
+        && changes_are_readable
+        && (keyed_paths(input).next().is_some()
+            || items(input, "file_paths").next().is_some()
+            || items(input, "changes").next().is_some())
+}
+
+/// Where a write lands, with links followed. None when that is unknown, because it depends on the
+/// tool: whether it expands a leading `~`, and whether it trims its path. Every character that
+/// some language's trim removes counts, U+FEFF for JavaScript and U+001C for Python among them.
+/// Python judges such a path as written.
+fn resolve_target(path: &str, root: &Path) -> Option<PathBuf> {
+    let trimmed = |c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}';
+    if path.starts_with('~') || path.starts_with(trimmed) || path.ends_with(trimmed) {
+        return None;
+    }
+    resolve_path(&root.join(path))
+}
+
+/// Where every file of a structured write lands. None when one of them is unknown, or when the
+/// call names no file.
+pub fn resolved_write_targets(
+    tool_name: &str,
+    input: &Map<String, Value>,
+    root: &Path,
+) -> Option<Vec<PathBuf>> {
+    let root = resolve_path(root)?;
+    let targets = guarded_paths(tool_name, input)
+        .iter()
+        .map(|path| resolve_target(path, &root))
+        .collect::<Option<Vec<_>>>()?;
+    (is_structured_write(tool_name) && !targets.is_empty()).then_some(targets)
+}
+
+/// A write that a rule let through in plan mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedWrite {
+    /// Where every file of the write lands.
+    pub targets: Vec<PathBuf>,
+    /// The plan write check itself said yes, so the write can be the plan.
+    pub is_plan: bool,
+}
+
+/// The first written path outside the repository (`find_out_of_repo_write_path`,
+/// tool_approvals.py:485). A path that cannot be resolved counts as outside.
+pub fn find_out_of_repo_write_path(
+    tool_name: &str,
+    input: &Map<String, Value>,
+    root: &Path,
+) -> Option<String> {
+    let resolved_root = resolve_path(root);
+    guarded_paths(tool_name, input).into_iter().find(|path| {
+        let Some(root) = &resolved_root else {
+            return true;
+        };
+        !resolve_target(path, root).is_some_and(|target| target.starts_with(root))
+    })
+}
+
+/// Whether an MCP proxy call may write (`_is_write_mcp_call`, chat_session_permissions.py). A
+/// missing or unreadable tool name may.
+pub fn is_write_mcp_call(input: &Map<String, Value>) -> bool {
+    const READ_ONLY_PREFIXES: [&str; 8] = [
+        "get_",
+        "list_",
+        "search_",
+        "find_",
+        "read_",
+        "recall_",
+        "blast_",
+        "recommend_",
+    ];
+    !input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| {
+            READ_ONLY_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
 }

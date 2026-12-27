@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gobby_core::child::{
@@ -19,12 +20,77 @@ use super::generation::{
 };
 use crate::AiState;
 
+const TERMINATION_GRACE: Duration = Duration::from_secs(2);
+const REAP_GRACE: Duration = Duration::from_secs(2);
+pub(super) const CLEANUP_BUDGET: Duration = TERMINATION_GRACE.saturating_add(REAP_GRACE);
+const JSON_INSTRUCTION: &str = "Respond with a single valid JSON object. Do not include markdown.";
+
+/// Tracks whether preparation made it to the launch boundary before the model cutoff.
+pub(super) struct LaunchWindow {
+    cutoff: tokio::time::Instant,
+    started: AtomicBool,
+}
+
+impl LaunchWindow {
+    pub(super) fn new(cutoff: tokio::time::Instant) -> Self {
+        Self {
+            cutoff,
+            started: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn started(&self) -> bool {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    fn start(&self) -> bool {
+        if tokio::time::Instant::now() >= self.cutoff {
+            return false;
+        }
+        self.started.store(true, Ordering::Relaxed);
+        true
+    }
+}
+
+pub(super) fn json_request(request: &TextGenerationRequest) -> TextGenerationRequest {
+    let system_prompt = match request.system_prompt.as_deref() {
+        Some(system) if !system.is_empty() => format!("{system}\n\n{JSON_INSTRUCTION}"),
+        _ => JSON_INSTRUCTION.to_owned(),
+    };
+    TextGenerationRequest {
+        system_prompt: Some(system_prompt),
+        ..request.clone()
+    }
+}
+
+pub(super) fn json_text(text: String) -> String {
+    let trimmed = text.trim();
+    if trimmed.starts_with("```")
+        && let Some((_, rest)) = trimmed.split_once('\n')
+    {
+        let body = match rest.rsplit_once('\n') {
+            Some((body, closing)) if closing.trim() == "```" => body,
+            _ => rest,
+        }
+        .trim();
+        // Only objects may use a fence. Bare non-objects keep their typed outcome.
+        if body.starts_with('{') {
+            return body.to_owned();
+        }
+    }
+    if trimmed.len() == text.len() {
+        text
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 pub(super) async fn generate(
     state: &AiState,
     provider: &str,
     request: &TextGenerationRequest,
     selection: (Option<&str>, Option<&str>),
-    timeout_seconds: f64,
+    (timeout_seconds, window): (f64, Option<&LaunchWindow>),
     signal: watch::Receiver<bool>,
     endpoint: Option<Endpoint>,
 ) -> Result<TextResult, GenerationError> {
@@ -36,6 +102,7 @@ pub(super) async fn generate(
     let limit = budget(timeout_seconds)
         .and_then(|duration| Instant::now().checked_add(duration))
         .ok_or_else(|| GenerationError::Failed("Invalid CLI generation timeout".into()))?;
+    let limit = window.map_or(limit, |window| limit.min(window.cutoff.into_std()));
     if provider == "claude" {
         return retry(
             || async {
@@ -54,9 +121,9 @@ pub(super) async fn generate(
                     provider,
                     request,
                     selection,
-                    (timeout_seconds, limit),
+                    (timeout_seconds, limit, window),
                     signal.clone(),
-                    None,
+                    (None, workspace),
                 )
                 .await
             },
@@ -81,22 +148,25 @@ pub(super) async fn generate(
         provider,
         request,
         selection,
-        (timeout_seconds, limit),
+        (timeout_seconds, limit, window),
         signal,
-        endpoint,
+        (endpoint, workspace),
     )
     .await
     .map_err(AttemptFailure::into_error)
 }
 
-async fn generate_once(
+pub(super) async fn generate_once(
     state: &AiState,
     provider: &str,
     request: &TextGenerationRequest,
     selection: (Option<&str>, Option<&str>),
-    (timeout_seconds, limit): (f64, Instant),
+    (timeout_seconds, limit, window): (f64, Instant, Option<&LaunchWindow>),
     signal: watch::Receiver<bool>,
-    endpoint: Option<Endpoint>,
+    (endpoint, make_workspace): (
+        Option<Endpoint>,
+        impl FnOnce() -> Result<tempfile::TempDir, GenerationError> + Send + 'static,
+    ),
 ) -> Result<TextResult, AttemptFailure> {
     let prepared_images = if provider == "codex"
         && let Some(images) = request.images.as_deref()
@@ -105,9 +175,13 @@ async fn generate_once(
     } else {
         Vec::new()
     };
+    let file_prompt = (provider == "grok").then(|| adapters::compose_prompt(request, true));
     // On a cancel the detached task keeps the workspace it made and removes it as it ends.
     let making = tokio::task::spawn_blocking(move || {
-        let cwd = workspace()?;
+        let cwd = make_workspace()?;
+        if let Some(prompt) = file_prompt {
+            adapters::grok::write_prompt(cwd.path(), &prompt)?;
+        }
         let paths = adapters::codex_images::materialize(&prepared_images, cwd.path())?;
         Ok::<_, GenerationError>((cwd, paths))
     });
@@ -143,10 +217,7 @@ async fn generate_once(
             signal.clone(),
         )
         .await??
-        .stop(child::StopLadder::graceful(
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_secs(2),
-        ));
+        .stop(child::StopLadder::graceful(TERMINATION_GRACE, REAP_GRACE));
         let spec = RunSpec {
             child: prepared,
             stdin,
@@ -154,16 +225,19 @@ async fn generate_once(
             stderr: Capture::Uncapped,
             leader_exit: LeaderExit::AwaitEof,
         };
-        // A cancel that arrived during preparation launches no child.
-        if *signal.borrow() {
+        // Preparation may complete in the same poll that reaches the cutoff.
+        if *signal.borrow() || window.is_some_and(|window| !window.start()) {
             return Err(cancellation_error().into());
         }
         let cancel = CancelSignal::new();
         let run_cancel = cancel.clone();
         let call = async move {
             match stage {
-                Some(stage) => child::run_staged(spec, stage, limit, run_cancel).await,
-                None => child::run(spec, limit, run_cancel).await,
+                Some(stage) => Ok(child::run_staged(spec, stage, limit, run_cancel).await),
+                None if matches!(provider, "agy" | "droid") => {
+                    child::run_with_checked_stdin(spec, limit, run_cancel).await
+                }
+                None => Ok(child::run(spec, limit, run_cancel).await),
             }
         };
         tokio::pin!(call);
@@ -175,6 +249,9 @@ async fn generate_once(
                 return Err(cancellation_error().into());
             }
         };
+        let outcome = outcome.map_err(|kind| {
+            GenerationError::Failed(format!("Could not deliver the CLI prompt ({kind:?})"))
+        })?;
         match outcome {
             RunOutcome::Exited {
                 code: 0, capture, ..
@@ -248,12 +325,15 @@ async fn generate_once(
         }
     }
     .await;
-    // Removing the workspace tree is file work too. TempDir's drop already ignores removal
-    // errors, and a join error (a panic or runtime shutdown) leaves only the tree behind, so the
-    // generation result stands either way. A cancel, set before or during the removal, detaches
-    // it rather than awaiting it; the detached task keeps owning the tree.
+    // Keep filesystem removal off the async worker. The blocking task owns the directory even
+    // when the caller drops the future. A daemon crash can leave this private directory behind.
     let removal = tokio::task::spawn_blocking(move || drop(cwd));
-    let _ = unless_cancelled(removal, signal).await;
+    if provider == "grok" {
+        // Once a prompt file has been published, complete its cleanup before returning.
+        let _ = removal.await;
+    } else {
+        let _ = unless_cancelled(removal, signal).await;
+    }
     result
 }
 

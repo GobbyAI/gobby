@@ -106,6 +106,7 @@ class NativeWakeBatchRequest:
     wake_action_key: str
     operations: tuple[NativeBatchOperation, ...]
     on_submit_dispatch: Callable[[], None] | None = None
+    on_write_dispatch: Callable[[], None] | None = None
 
 
 class StaleTerminalLeaseError(RuntimeError):
@@ -527,6 +528,12 @@ class WriteCoordinator:
                             by_id[result.result_id] = result
                     return [by_id[target.result_id] for target in prepared]
 
+                # The exchange is committed here. Signal its owner before
+                # scheduling the child so a caller cannot cancel in that gap.
+                for target in prepared:
+                    callback = request_by_result[target.result_id].on_write_dispatch
+                    if callback is not None:
+                        callback()
                 in_flight = asyncio.create_task(dispatch_phases())
                 try:
                     batch_results = await in_flight
@@ -808,19 +815,50 @@ class WriteCoordinator:
             # KeyError subclass propagate would leave the latch persisted and
             # suppress every later automatic write to this terminal.
             raise RuntimeUnavailableError(terminal.backend) from exc
-        receipt = self._record_dispatch(request)
+        receipt: WriteReceipt | None = None
+        split_submit = (
+            isinstance(runtime, NativeTerminalRuntime) and request.kind == "text" and request.submit
+        )
+
+        def record_dispatch() -> None:
+            nonlocal receipt
+            receipt = self._record_dispatch(
+                replace(request, submit=False) if split_submit else request
+            )
+
+        def record_submit() -> None:
+            nonlocal receipt
+            receipt = self._record_dispatch(
+                replace(request, kind="key", payload="enter", submit=False)
+            )
+
+        def confirm_dispatch() -> None:
+            self.composer_ledger.confirm_write(receipt)
+
+        # A native write can still be refused while waiting for the host lock.
+        # Keep the receipt at the actual dispatch boundary in that case.
+        options: dict[str, Callable[[], None]] = {}
+        if isinstance(runtime, NativeTerminalRuntime):
+            options["on_dispatch"] = record_dispatch
+            if split_submit:
+                options["on_paste_delivered"] = confirm_dispatch
+                options["on_submit"] = record_submit
+        else:
+            record_dispatch()
         try:
             if request.kind == "text":
-                outcome = await runtime.write_text(terminal, request.payload, request.submit)
+                outcome = await runtime.write_text(
+                    terminal, request.payload, request.submit, **options
+                )
             elif request.kind == "key":
                 if not is_named_key(request.payload):
                     raise TerminalWriteError(stage="none")
-                outcome = await runtime.write_key(terminal, request.payload)
+                outcome = await runtime.write_key(terminal, request.payload, **options)
             elif request.kind == "input":
                 data = request.payload.encode("utf-8")
-                outcome = await runtime.write_input(terminal, data)
+                outcome = await runtime.write_input(terminal, data, **options)
             else:
-                outcome = await runtime.write_paste(terminal, request.payload)
+                outcome = await runtime.write_paste(terminal, request.payload, **options)
         except HostCommandError as exc:
             # A typed host refusal is a write outcome, and the host reports the
             # stage it reached. Left unconverted it matches no caller's
@@ -831,7 +869,7 @@ class WriteCoordinator:
                 raise TerminalWriteError(stage="partial") from exc
             raise TerminalWriteError(stage="none") from exc
         if isinstance(outcome, Delivered):
-            self.composer_ledger.confirm_write(receipt)
+            confirm_dispatch()
         return outcome
 
 

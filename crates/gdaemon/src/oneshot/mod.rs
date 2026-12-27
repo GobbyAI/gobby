@@ -1,0 +1,122 @@
+//! One-shot subcommands that the operator verbs start.
+//!
+//! `gclient` holds no datastore connection, so work that needs the hub or a hub secret runs
+//! here. The help hides these names because operators use the `gobby` verbs, but a person or an
+//! agent can start any of them directly. Each one that changes something therefore asks for its
+//! caller's admission itself, after its arguments parse and before it opens the hub or docker.
+//!
+//! Each subcommand owns one module with its `Options` and
+//! `pub fn run(options: Options, caller: Caller) -> i32`, which returns the exit code. A module
+//! prints its own errors, as fixed texts: the text of a pool, driver or PostgreSQL error can
+//! hold the hub's address or row values.
+
+pub mod datastores;
+pub mod handoff_guard;
+pub mod hub_backup;
+pub mod managed_services;
+pub mod pack;
+pub mod postgres_admin;
+pub mod postgres_backup;
+pub mod start_proof;
+pub mod status_read;
+
+use clap::Subcommand;
+use gobby_core::local_token::AGENT_API_TOKEN_ENV;
+
+use crate::logging;
+
+/// What `main` learned about its caller before it removed the inherited identity.
+///
+/// The agent API token is one of the markers of a spawned seat, and the only one that `main`
+/// removes. The others are still in the environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+    agent_token_present: bool,
+}
+
+impl Caller {
+    /// Reads whether the environment holds an agent token. Call it before the token is removed.
+    /// The value itself is not kept.
+    pub fn capture() -> Self {
+        Self::with_agent_token(
+            std::env::var_os(AGENT_API_TOKEN_ENV)
+                .is_some_and(|token| !token.to_string_lossy().trim().is_empty()),
+        )
+    }
+
+    /// A caller whose token was, or was not, present.
+    pub const fn with_agent_token(agent_token_present: bool) -> Self {
+        Self {
+            agent_token_present,
+        }
+    }
+
+    pub const fn agent_token_present(self) -> bool {
+        self.agent_token_present
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Oneshot {
+    /// Report whether a pending handoff blocks a daemon stop.
+    #[command(hide = true)]
+    HandoffGuard(handoff_guard::Options),
+    /// Prove that a daemon start would succeed.
+    #[command(hide = true)]
+    StartProof(start_proof::Options),
+    /// Print the hub's status rows.
+    #[command(hide = true)]
+    StatusRead(status_read::Options),
+    /// Repair indexes, and list or revoke scoped roles.
+    #[command(hide = true)]
+    PostgresAdmin(postgres_admin::Options),
+    /// Start, stop, install or report the managed datastore services.
+    #[command(hide = true)]
+    ManagedServices(managed_services::Options),
+    /// Back up or restore the hub database.
+    #[command(hide = true)]
+    PostgresBackup(postgres_backup::Options),
+    /// Expose the datastores, or rotate a datastore password.
+    #[command(hide = true)]
+    Datastores(datastores::Options),
+    /// Back up every hub datastore, or restore one backup.
+    #[command(hide = true)]
+    HubBackup(hub_backup::Options),
+    /// Write an archive of this installation.
+    #[command(hide = true)]
+    Pack(pack::Options),
+    /// Restore an archive of an installation.
+    #[command(hide = true)]
+    Unpack(pack::UnpackOptions),
+}
+
+impl Oneshot {
+    /// Runs the subcommand and returns its exit code.
+    pub fn run(self, caller: Caller) -> i32 {
+        match self {
+            Self::HandoffGuard(options) => handoff_guard::run(options, caller),
+            Self::StartProof(options) => start_proof::run(options, caller),
+            Self::StatusRead(options) => status_read::run(options, caller),
+            Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
+            Self::ManagedServices(options) => managed_services::run(options, caller),
+            Self::PostgresBackup(options) => postgres_backup::run(options, caller),
+            Self::Datastores(options) => datastores::run(options, caller),
+            Self::HubBackup(options) => hub_backup::run(options, caller),
+            Self::Pack(options) => pack::run(options, caller),
+            Self::Unpack(options) => pack::run_unpack(options, caller),
+        }
+    }
+}
+
+/// The answer of a subcommand whose code has not landed.
+fn not_ported(name: &str, caller: Caller) -> i32 {
+    let token = if caller.agent_token_present() {
+        "present"
+    } else {
+        "absent"
+    };
+    logging::raw_stderr(&format!(
+        "gdaemon {name} is not ported yet (agent token {token})"
+    ));
+    1
+}

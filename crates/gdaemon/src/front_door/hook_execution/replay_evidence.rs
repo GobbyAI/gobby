@@ -1,12 +1,18 @@
 //! Delivery facts supplied by the admitted door, independent of the translated event.
 
+use std::sync::Arc;
+
 use gobby_agents::turn::KeylessBeginReplay;
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::admission::VerifiedSocketPeer;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::{
     adapters::{agy::start_clears_help_deferral, parse_enqueued_at},
     envelope::EnvelopeKey,
-    pipeline::{DispatchError, receipt::ReceiptRequest},
+    pipeline::{
+        DispatchError,
+        receipt::{AgyTurnBudget, ReceiptRequest},
+    },
     sessions::cli_claim::ProvenCli,
 };
 use gobby_sessions::hook_rows::HookMutationScope;
@@ -17,8 +23,10 @@ use gobby_workflows::{
 use serde_json::json;
 use uuid::Uuid;
 
+use super::lanes::ClearScan;
 use super::session_claim::ProvenClaim;
 use super::steps::Translator;
+use crate::codex_thread_seat::ThreadSeat;
 
 /// The kernel-verified socket peer of a delivery, and the CLI its claim proved to own the
 /// session it names. Neither is ever read from the payload.
@@ -28,14 +36,25 @@ pub(in crate::front_door::hook_execution) struct DeliveryCaller {
     pub claim: Option<ProvenCli>,
     /// The claim brought the session back.
     pub revived: bool,
+    /// What the claim decided about the TUI of a thread on a shared Codex host.
+    pub seat: Option<ThreadSeat>,
+    /// The process capture that decision may rest on.
+    pub scan: ClearScan,
 }
 
 impl DeliveryCaller {
-    pub(super) fn new(peer: Option<VerifiedSocketPeer>, proven: Option<&ProvenClaim>) -> Self {
+    pub(super) fn new(
+        peer: Option<VerifiedSocketPeer>,
+        proven: Option<&ProvenClaim>,
+        seat: Option<ThreadSeat>,
+        scan: ClearScan,
+    ) -> Self {
         Self {
             peer,
             claim: proven.and_then(ProvenClaim::owner),
             revived: proven.is_some_and(ProvenClaim::revived),
+            seat,
+            scan,
         }
     }
 }
@@ -47,6 +66,7 @@ pub(in crate::front_door::hook_execution) struct AdmittedHookDelivery {
     caller: DeliveryCaller,
     receipt_id: Option<String>,
     pub(super) mutation_scope: Option<(Uuid, HookMutationScope)>,
+    pub(super) edit_trigger: Option<Arc<EditTrigger>>,
 }
 
 impl AdmittedHookDelivery {
@@ -57,9 +77,10 @@ impl AdmittedHookDelivery {
             spool_key: None,
             detached_replay: false,
             replay: KeylessBeginReplay { enqueued_at: None },
-            caller: DeliveryCaller::new(None, None),
+            caller: DeliveryCaller::default(),
             receipt_id: None,
             mutation_scope: None,
+            edit_trigger: None,
         }
     }
 
@@ -78,6 +99,7 @@ impl AdmittedHookDelivery {
             caller: adapter.caller.clone(),
             receipt_id: None,
             mutation_scope: None,
+            edit_trigger: None,
         };
         // Receipts address the live decision when present, while replay consumers always
         // receive the canonical spool key. No receipt ID was projected for a non-object body.
@@ -165,7 +187,7 @@ pub(super) fn carry_paired_start(
 pub(super) fn receipt_request<'a>(
     scope: EpochScope,
     ids: Option<(&'a str, &'a str)>,
-    execution_num: Option<i64>,
+    agy_turn_budget: Option<AgyTurnBudget>,
     staged_effects: &'a StagedEffects,
     tool_decision: bool,
     skipped_begin: bool,
@@ -178,7 +200,7 @@ pub(super) fn receipt_request<'a>(
         scope,
         session_id,
         envelope_id,
-        execution_num,
+        agy_turn_budget,
         staged_effects,
         skip_empty_receipt: tool_decision,
     })

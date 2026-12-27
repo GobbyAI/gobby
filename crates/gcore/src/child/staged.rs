@@ -1,7 +1,5 @@
 //! Optional staged input for a one-shot child with a live stdout pipe.
 
-use std::fs::File;
-use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +10,7 @@ use super::platform::OneShot;
 use super::run::{exited_outcome, finished};
 use super::{CancelSignal, Captured, ChildError, Cleanup, LeaderExit, RunOutcome, RunSpec};
 
+mod feed;
 mod tap;
 pub(super) use tap::LineTap;
 
@@ -43,8 +42,10 @@ pub async fn run_staged(
     deadline: Instant,
     cancel: CancelSignal,
 ) -> RunOutcome {
-    run_shared(spec, Some(stage), deadline, cancel).await
+    run_shared(spec, Some(stage), deadline, cancel, None).await
 }
+
+type InputCompletion = oneshot::Sender<Result<(), std::io::ErrorKind>>;
 
 enum Stopped {
     TimedOut,
@@ -57,6 +58,7 @@ pub(super) async fn run_shared(
     stage: Option<StagedInput>,
     deadline: Instant,
     cancel: CancelSignal,
+    input_completion: Option<InputCompletion>,
 ) -> RunOutcome {
     if cancel.is_cancelled() {
         return RunOutcome::Cancelled {
@@ -86,8 +88,18 @@ pub(super) async fn run_shared(
         stdout,
         stderr,
     } = streams;
-    if let (Some(bytes), Some(input)) = (spec.stdin, stdin) {
-        Streams::feed(input, bytes, rest);
+    match (spec.stdin, stdin) {
+        (Some(bytes), Some(input)) => Streams::feed(input, bytes, rest, input_completion),
+        (bytes, _) => {
+            if let Some(completion) = input_completion {
+                let result = if bytes.is_none() {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::BrokenPipe)
+                };
+                let _ = completion.send(result);
+            }
+        }
     }
     let stdout = Retained::start(stdout, spec.stdout, tap);
     let stderr = Retained::start(stderr, spec.stderr, None);
@@ -152,22 +164,6 @@ async fn stage_event(wait: &mut Option<StageWait>) -> Result<(), StageCause> {
 struct StageRest {
     bytes: Vec<u8>,
     release: oneshot::Receiver<()>,
-}
-
-impl Streams {
-    /// Write the first chunk and optionally wait for release before writing the rest.
-    fn feed(mut input: File, bytes: Vec<u8>, rest: Option<StageRest>) {
-        let _ = std::thread::Builder::new()
-            .name("child-stdin".into())
-            .spawn(move || {
-                if input.write_all(&bytes).is_ok()
-                    && let Some(rest) = rest
-                    && rest.release.blocking_recv().is_ok()
-                {
-                    let _ = input.write_all(&rest.bytes);
-                }
-            });
-    }
 }
 
 fn arm(

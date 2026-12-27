@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:814aa17ca4de37c4827a31d2c2579e57aabf961a"
+    "head:6d75834c9ce677f799673c66e82977ccf321dce1"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -3163,6 +3163,66 @@
           "default": 16777216,
           "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
         },
+        "hooks.codex_window_code_lifetime_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10.0,
+          "description": "Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it."
+        },
+        "hooks.codex_window_failed_proofs": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 3,
+          "description": "Failed links in a row after which a Codex thread gets no window code until it starts again. Python does not read it."
+        },
+        "hooks.codex_window_panes_at_once": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 4,
+          "description": "Panes read at once while the daemon looks for a Codex window code. Python does not read it."
+        },
+        "hooks.codex_window_screen_lines": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 400,
+          "description": "Lines read from the end of each pane while the daemon looks for a Codex window code. Python does not read it."
+        },
+        "hooks.codex_window_search_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2.0,
+          "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it."
+        },
+        "hooks.compact_ghost_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it."
+        },
         "hooks.grok_pending_message_selection": {
           "type": "integer",
           "namespace": "hooks",
@@ -5405,6 +5465,26 @@
           "machineExport": false,
           "default": "~/.gobby",
           "description": "Directory for gterm sockets, pidfile, and control token."
+        },
+        "terminal_host.wake_dispatch_timeout_ms": {
+          "type": "integer",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4000,
+          "description": "Maximum milliseconds the mailbox waits for wake dispatch, including preparation. A write already in flight keeps ownership until acknowledgement settles."
+        },
+        "terminal_host.write_ack_timeout_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 6.0,
+          "description": "Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay."
         },
         "terminals.attach_history_lines": {
           "type": "integer",

@@ -9,7 +9,7 @@ use gobby_terminals::repository::State as TerminalRowState;
 use gobby_workflows::event::TurnDisposition;
 
 use crate::node_commands::{
-    CancelPayload, CancelSignal, ReplyResult, ReportAgent, ReportBody, ReportExit, StoppedResult,
+    CancelPayload, CancelSignal, ReplyResult, ReportAgent, ReportBody, ReportExit, StopExactStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,16 +227,24 @@ pub fn select_absent_settlement(
     }
 }
 
-/// Whether a fence reply proves the spawn stopped: a typed `stopped` true, or the
-/// node's `not_found` because it runs nothing for the run. Anything else proves nothing.
+/// Whether a typed fence reply confirms the spawn stopped.
 pub fn fence_proves_stop(reply: Result<&ReplyResult, &EffectFailure>) -> bool {
-    match reply {
-        Ok(result) => matches!(
-            result,
-            ReplyResult::Stopped(StoppedResult { stopped: true })
-        ),
-        Err(failure) => failure.code == "not_found",
+    fence_stop_epoch(reply).is_some()
+}
+
+pub(super) fn fence_stop_epoch<'a>(
+    reply: Result<&'a ReplyResult, &EffectFailure>,
+) -> Option<&'a str> {
+    let Ok(ReplyResult::StopExact(proof)) = reply else {
+        return None;
+    };
+    if proof.status != StopExactStatus::Stopped {
+        return None;
     }
+    proof
+        .observed_host_epoch
+        .as_deref()
+        .filter(|epoch| !epoch.is_empty())
 }
 
 /// The cleanup reason for a settled row's run: only a present nonterminal run with

@@ -1,6 +1,6 @@
 [package]
 name = "gobby-client"
-version = "0.1.174"
+version = "0.1.176"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -31,7 +31,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 crossterm = "0.29"
 dark-light = { version = "3", default-features = false, features = ["tokio"] }
 futures-util = "0.3"
-gobby-core = { path = "../gcore", version = "0.10.0" }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process"] }
 gobby-terminal = { path = "../gterminal", version = "0.1.0", default-features = false }
 libc = "0.2"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
@@ -50,6 +50,7 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+gobby-core = { path = "../gcore", features = ["activation-test-support"] }
 sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"

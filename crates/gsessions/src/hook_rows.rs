@@ -2,10 +2,12 @@
 
 mod activity;
 mod compact_recovery;
+mod ghost_locks;
 mod launch_binding;
 mod preparation_reads;
 mod registration;
 pub mod resume;
+pub mod run_hook;
 pub mod start_refresh;
 mod terminal_backfill;
 mod transcript;
@@ -25,7 +27,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
-use gobby_core::session_variables::mutate_in;
+use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
 use serde_json::{Map, Value, json};
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
@@ -42,7 +44,7 @@ use crate::refs::{SessionReference, resolve_session_ref};
 use crate::register::{revive_terminal, revive_terminal_row};
 use crate::store::{RowLock, SELECT_SESSIONS, SessionSelector, session_row, session_rows};
 use crate::usage_ledger::{write_context_usage, write_session_usage};
-use terminal_backfill::{terminal_backfill, terminal_fields};
+use terminal_backfill::terminal_backfill;
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CACHE_LIMIT: usize = 4096;
@@ -168,7 +170,9 @@ pub struct HookRows<'a> {
     status: &'a StatusSink,
     terminal: Option<&'a dyn TerminalBinding>,
     local_machine: Uuid,
+    ghost_wait: Duration,
     mappings: Mutex<HashMap<MappingKey, (Uuid, Instant)>>,
+    run: run_hook::RunGuard,
 }
 
 type Row = Result<Option<SessionRow>, DomainError>;
@@ -192,7 +196,9 @@ impl<'a> HookRows<'a> {
             status,
             terminal,
             local_machine,
+            ghost_wait: ghost_locks::DEFAULT_WAIT,
             mappings: Mutex::default(),
+            run: run_hook::RunGuard::default(),
         }
     }
 
@@ -443,42 +449,58 @@ impl<'a> HookRows<'a> {
         }
         self.pool
             .transaction(None, async |tx| -> Result<_, StatusMutationError> {
-                let current = locked_row(tx, session_id).await?;
-                if let Some(status) = patch.status {
-                    validate_transition(
-                        current.as_ref().and_then(|row| row.status.as_deref()),
-                        status,
-                    )?;
+                // A status can bring an ended session back, which takes this lock first.
+                if patch.status.is_some() {
+                    tx.acquire_lock(&SessionVariableMutation { session_id })
+                        .await?;
                 }
+                let current = locked_row(tx, session_id).await?;
                 let Some(current) = current else {
+                    if let Some(status) = patch.status {
+                        validate_transition(None, status)?;
+                    }
                     return Ok(None);
                 };
-                let now = Utc::now();
-                tx.execute(
-                    "UPDATE sessions SET external_id = COALESCE($2, external_id),
+                Ok(self.update_in(tx, &current, patch).await?)
+            })
+            .await
+            .map_err(|error| error.0)
+    }
+
+    /// Update a session row read while holding its row lock in `tx`.
+    pub async fn update_in(
+        &self,
+        tx: &Transaction<'_>,
+        current: &SessionRow,
+        patch: HookSessionPatch<'_>,
+    ) -> Row {
+        if let Some(status) = patch.status {
+            validate_transition(current.status.as_deref(), status)?;
+        }
+        let now = Utc::now();
+        tx.execute(
+            "UPDATE sessions SET external_id = COALESCE($2, external_id),
                     transcript_path = CASE WHEN $3 THEN $4 ELSE transcript_path END,
                     status = COALESCE($5, status), model = COALESCE($6, model),
                     reasoning_effort = CASE WHEN $7 THEN $8 ELSE reasoning_effort END,
                     updated_at = $9 WHERE id = $1",
-                    &[
-                        &session_id,
-                        &patch.external_id,
-                        &patch.transcript_path.is_some(),
-                        &patch.transcript_path.flatten(),
-                        &patch.status,
-                        &patch.model,
-                        &patch.reasoning_effort.is_some(),
-                        &patch.reasoning_effort.flatten(),
-                        &now,
-                    ],
-                )
-                .await?;
-                Ok(self
-                    .updated_status_row(tx, &current, patch.status, now)
-                    .await?)
-            })
+            &[
+                &current.id,
+                &patch.external_id,
+                &patch.transcript_path.is_some(),
+                &patch.transcript_path.flatten(),
+                &patch.status,
+                &patch.model,
+                &patch.reasoning_effort.is_some(),
+                &patch.reasoning_effort.flatten(),
+                &now,
+            ],
+        )
+        .await
+        .map_err(|error| StatusMutationError::from(error).0)?;
+        self.updated_status_row(tx, current, patch.status, now)
             .await
-            .map_err(|error| error.0)
+            .map_err(|error| StatusMutationError::from(error).0)
     }
 
     pub async fn update_status(&self, session_id: Uuid, status: &str) -> Row {
@@ -713,30 +735,6 @@ impl<'a> HookRows<'a> {
         .map(|row| row.or(Some(current)))
     }
 
-    pub async fn settle_terminal_context(
-        &self,
-        session_id: Uuid,
-        context: &Map<String, Value>,
-        marker_key: &str,
-        pending: &str,
-    ) -> Row {
-        self.change_row(
-            session_id,
-            "UPDATE sessions SET terminal_context = COALESCE(terminal_context, '{}'::jsonb) || $2,
-                updated_at = $3 WHERE id = $1 AND terminal_context ->> $4::text = $5
-                AND terminal_context ->> 'parent_pid' IS NULL",
-            &[
-                &session_id,
-                &Value::Object(terminal_fields(context)),
-                &Utc::now(),
-                &marker_key,
-                &pending,
-            ],
-            RowEffect::NotifyOnWrite,
-        )
-        .await
-    }
-
     pub async fn clear_gobby_terminal_id(&self, session_id: Uuid) -> Row {
         self.change_row(session_id,
             "UPDATE sessions SET terminal_context = terminal_context - 'gobby_terminal_id', updated_at = $2
@@ -839,13 +837,14 @@ impl<'a> HookRows<'a> {
         clause: &str,
         parameters: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<SessionRow>, DomainError> {
-        self.pool
-            .transaction(None, async |tx| {
-                tx.query_as(&format!("{SELECT_SESSIONS} {clause}"), parameters)
-                    .await
-            })
-            .await
-            .map_err(DomainError::internal)
+        let query = format!("{SELECT_SESSIONS} {clause}");
+        let rows = self
+            .pool
+            .transaction(None, async |tx| tx.query_as(&query, parameters).await)
+            .await;
+        let mut rows: Vec<SessionRow> = rows.map_err(DomainError::internal)?;
+        rows.retain(|row| self.run.shows(row));
+        Ok(rows)
     }
 
     async fn updated_status_row(
@@ -940,7 +939,9 @@ impl<'a> HookRows<'a> {
 /// Whether a usage write changed its row. A failed one is logged and does not stop the hook.
 fn written(session_id: Uuid, write: Result<u64, TransactionError>) -> bool {
     write
-        .inspect_err(|error| tracing::error!(%session_id, %error, "Failed to update session usage"))
+        .inspect_err(|error| {
+            tracing::error!(%session_id, error_class = error.log_class(), "Failed to update session usage");
+        })
         .is_ok_and(|changed| changed > 0)
 }
 
@@ -969,7 +970,7 @@ fn status_succeeded(session_id: Uuid, status: &str, result: Row) -> bool {
             false
         }
         Err(error) => {
-            tracing::error!(%session_id, status, %error, "Failed to update session status");
+            tracing::error!(%session_id, status, error_class = error.class().as_str(), "Failed to update session status");
             false
         }
     }

@@ -7,6 +7,9 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
 use super::*;
 
+mod obligation;
+mod retained_row;
+
 const MACHINE: &str = "a2455878-b6d4-459a-a62f-46bde6b94965";
 const DEPLOYMENT: &str = "0123456789abcdef";
 
@@ -389,33 +392,19 @@ fn scheduled_prune_preserves_selectors_and_cleanup_ledger_on_stale_lease() {
 }
 
 #[test]
-fn scheduled_prune_stops_after_vector_count_and_retries() {
-    assert_eq!(
-        check_vector_interruption(false),
-        ["count", "count", "delete"]
-    );
+fn scheduled_prune_stops_after_vector_scan_and_retries() {
+    assert_eq!(check_vector_interruption(false), ["scan", "scan", "delete"]);
 }
 
 #[test]
-fn scheduled_prune_rejects_lease_rotation_after_vector_count_and_retries() {
-    assert_eq!(
-        check_vector_interruption(true),
-        ["count", "count", "delete"]
-    );
+fn scheduled_prune_rejects_lease_rotation_after_vector_scan_and_retries() {
+    assert_eq!(check_vector_interruption(true), ["scan", "scan", "delete"]);
 }
 
-fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
+/// An unregistered project whose checkout is gone, with one synced file and one projected pin.
+fn seed_orphan(conn: &mut Client, root: &Path) -> Uuid {
+    use crate::projection::sync::tests::serial_db::seed_projected_vectors;
 
-    use crate::projection::sync::tests::serial_db::respond;
-    use crate::vector::code_symbols::tests::{accept_with_timeout, read_http_request};
-
-    let run = run_database();
-    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
-    let root = tempfile::tempdir().expect("fixture checkout");
-    seed_checkout(&mut conn, root.path());
-    seed_lease(&mut conn);
     let orphan = Uuid::new_v4();
     let machine = db::id_param(MACHINE).expect("hub machine");
     conn.execute(
@@ -425,10 +414,131 @@ fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
         &[
             &orphan,
             &machine,
-            &root.path().join("missing").to_str().expect("missing root"),
+            &root.join("missing").to_str().expect("missing root"),
         ],
     )
     .expect("unregistered project with a missing checkout");
+    seed_projected_vectors(conn, machine, orphan);
+    orphan
+}
+
+/// Leaves the project's files waiting for a first vector sync.
+fn never_tried(conn: &mut Client, project: Uuid) {
+    let changed = conn
+        .execute(
+            "UPDATE code_indexed_files
+             SET vectors_synced = false, vector_sync_attempted_at = NULL
+             WHERE project_id = $1",
+            &[&project],
+        )
+        .expect("files waiting for a vector sync");
+    assert_eq!(changed, 1);
+}
+
+fn seed_failed_vector_cleanup(conn: &mut Client, project: Uuid) {
+    conn.execute(
+        "INSERT INTO code_index_projection_cleanup_pending
+            (project_id, store, attempts, last_error)
+         VALUES ($1, 'vector', 1, 'prune reconciliation failed')",
+        &[&project],
+    )
+    .expect("failed vector cleanup");
+}
+
+/// `(selector kept, graph cleanup pending, vector cleanup pending)`
+fn cleanup_state(conn: &mut Client, project: Uuid) -> (bool, bool, bool) {
+    let row = conn
+        .query_one(
+            "SELECT
+                EXISTS (SELECT FROM code_indexed_project_states WHERE project_id = $1),
+                EXISTS (SELECT FROM code_index_projection_cleanup_pending
+                        WHERE project_id = $1 AND store = 'graph'),
+                EXISTS (SELECT FROM code_index_projection_cleanup_pending
+                        WHERE project_id = $1 AND store = 'vector')",
+            &[&project],
+        )
+        .expect("read the cleanup state");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+/// Runs one scheduled pass against a vector service that holds one point of `project` until a
+/// delete arrives. Returns the outcome and the request line of every call the service received.
+fn prune_with_vector_service(
+    database_url: &str,
+    project: Uuid,
+) -> (GlobalPruneOutcome, Vec<String>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::projection::sync::tests::serial_db::respond;
+    use crate::vector::code_symbols::tests::{accept_with_timeout, read_http_request};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback vector service");
+    listener.set_nonblocking(true).expect("bounded accepts");
+    let mut hub = hub();
+    hub.qdrant = Some(QdrantConfig {
+        url: Some(format!(
+            "http://{}",
+            listener.local_addr().expect("service address")
+        )),
+        api_key: None,
+    });
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let service = scope.spawn(|| {
+            let mut lines = Vec::new();
+            let mut points = json!([retained_row::point(project, Uuid::new_v4(), "old")]);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+                let Ok(mut stream) = accept_with_timeout(&listener, Duration::from_millis(100))
+                else {
+                    continue;
+                };
+                let request = read_http_request(&mut stream);
+                let line = request.lines().next().expect("request line").to_owned();
+                let response = if line.contains("/points/delete") {
+                    points = json!([]);
+                    json!({"status": "ok"})
+                } else if line.starts_with("GET ") {
+                    json!({"result": {"config": {"params": {"vectors": {"size": 3, "distance": "Cosine"}}}}})
+                } else {
+                    let count = points.as_array().map_or(0, Vec::len);
+                    json!({"result": {"count": count, "points": points, "next_page_offset": null}})
+                };
+                lines.push(line);
+                respond(&mut stream, response);
+            }
+            lines
+        });
+        let outcome = prune_scheduled(
+            database_url,
+            &hub,
+            2,
+            &WriteFence::new(DEPLOYMENT, 2),
+            || false,
+        );
+        done.store(true, Ordering::Release);
+        let lines = service.join().expect("vector service");
+        (outcome.expect("prune").expect("prune ran"), lines)
+    })
+}
+
+fn sent_delete(requests: &[String]) -> bool {
+    requests.iter().any(|line| line.contains("/points/delete"))
+}
+
+fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::projection::sync::tests::serial_db::{projected_vectors, respond};
+    use crate::vector::code_symbols::tests::{accept_with_timeout, read_http_request};
+
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    let orphan = seed_orphan(&mut conn, root.path());
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback vector service");
     listener.set_nonblocking(true).expect("bounded accepts");
     let mut hub = hub();
@@ -439,7 +549,7 @@ fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
         )),
         api_key: None,
     });
-    let counted = AtomicBool::new(false);
+    let scanned = AtomicBool::new(false);
     let deleted = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -453,15 +563,24 @@ fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
                 };
                 let request = read_http_request(&mut stream);
                 assert!(request.contains(&orphan.to_string()));
-                if request.contains("/points/count ") {
-                    requests.push("count");
-                    if !counted.swap(true, Ordering::AcqRel) && revoke {
+                let count = request.contains("/points/count ");
+                if count || request.contains("/points/scroll ") {
+                    requests.push(if count { "count" } else { "scan" });
+                    if !scanned.swap(true, Ordering::AcqRel) && revoke {
                         lease.execute(
                             "UPDATE deployment_runtime SET fencing_epoch = 3 WHERE deployment_token = $1",
                             &[&DEPLOYMENT],
-                        ).expect("rotate the epoch while the count is in flight");
+                        ).expect("rotate the epoch while the read is in flight");
                     }
-                    respond(&mut stream, json!({"result": {"count": 1}}));
+                    let result = if count {
+                        json!({"count": 1})
+                    } else {
+                        json!({
+                            "points": [retained_row::point(orphan, Uuid::new_v4(), "old")],
+                            "next_page_offset": null,
+                        })
+                    };
+                    respond(&mut stream, json!({"result": result}));
                 } else {
                     assert!(request.contains("/points/delete?wait=true "));
                     requests.push("delete");
@@ -472,7 +591,7 @@ fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
             requests
         });
         let first = prune_scheduled(run.url(), &hub, 2, &WriteFence::new(DEPLOYMENT, 2), || {
-            !revoke && counted.load(Ordering::Acquire)
+            !revoke && scanned.load(Ordering::Acquire)
         });
         let premature_delete = deleted.load(Ordering::Acquire);
         let retained: bool = conn
@@ -482,6 +601,7 @@ fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
             )
             .expect("read interrupted selector")
             .get(0);
+        let vectors = projected_vectors(&mut conn, orphan);
         let epoch = if revoke { 3 } else { 2 };
         let retry = prune_scheduled(
             run.url(),
@@ -494,6 +614,11 @@ fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
         let requests = service.join().expect("vector service");
         assert!(!premature_delete, "interrupted pass sent a vector delete");
         assert!(retained);
+        assert_eq!(
+            vectors,
+            (true, true, false),
+            "(file synced, pin projected, pin attempt cleared): no delete was sent"
+        );
         if revoke {
             assert!(matches!(
                 first
@@ -518,6 +643,351 @@ fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
     })
 }
 
+/// The store may have applied the delete, so the file and the pin must stop claiming points
+/// while the project stays due for a retry. Python answers a pending vector row with a delete of
+/// every point, so the prune must not leave one. Each later pass knows only what the database
+/// holds: without a store it must keep the cleanup due, and with one it must delete again.
+#[test]
+fn scheduled_prune_with_a_lost_delete_reply_stays_due_until_a_delete_succeeds() {
+    use crate::projection::sync::tests::serial_db::{lost_delete_service, projected_vectors};
+
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    let orphan = seed_orphan(&mut conn, root.path());
+    let (url, service) =
+        lost_delete_service(json!([retained_row::point(orphan, Uuid::new_v4(), "old")]));
+    let mut hub = hub();
+    hub.qdrant = Some(QdrantConfig {
+        url: Some(url),
+        api_key: None,
+    });
+
+    let outcome = prune_scheduled(run.url(), &hub, 2, &WriteFence::new(DEPLOYMENT, 2), || {
+        false
+    });
+    let deleted = service.join().expect("vector service");
+    let state = cleanup_state(&mut conn, orphan);
+
+    assert!(deleted, "the prune must reach its vector delete");
+    let outcome = outcome.expect("prune").expect("prune ran");
+    assert!(!outcome.completed.contains(&orphan.to_string()));
+    assert_eq!(
+        state,
+        (true, false, false),
+        "(selector kept, graph cleanup pending, vector cleanup pending)"
+    );
+    assert_eq!(
+        projected_vectors(&mut conn, orphan),
+        (false, false, true),
+        "(file synced, pin projected, pin attempt cleared)"
+    );
+
+    let storeless = prune_scheduled(
+        run.url(),
+        &PruneHub {
+            qdrant: None,
+            ..hub
+        },
+        2,
+        &WriteFence::new(DEPLOYMENT, 2),
+        || false,
+    )
+    .expect("prune without a store")
+    .expect("prune ran");
+    assert!(!storeless.completed.contains(&orphan.to_string()));
+    assert_eq!(
+        cleanup_state(&mut conn, orphan),
+        (true, false, false),
+        "a pass without a store must keep the cleanup due"
+    );
+
+    let (outcome, requests) = prune_with_vector_service(run.url(), orphan);
+    assert!(
+        sent_delete(&requests),
+        "the retry must delete: {requests:?}"
+    );
+    assert!(outcome.completed.contains(&orphan.to_string()));
+    assert_eq!(cleanup_state(&mut conn, orphan), (false, false, false));
+}
+
+/// The sync worker skips a project whose checkout is gone, so its pending file never settles.
+#[test]
+fn scheduled_prune_cleans_a_missing_checkout_with_a_file_never_synced() {
+    check_missing_checkout_cleanup(false);
+}
+
+/// Starts from the state a failed delete must leave, so the retry is checked on its own.
+#[test]
+fn scheduled_prune_retries_a_missing_checkout_after_a_failed_delete() {
+    check_missing_checkout_cleanup(true);
+}
+
+fn check_missing_checkout_cleanup(failed_before: bool) {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    let orphan = seed_orphan(&mut conn, root.path());
+    never_tried(&mut conn, orphan);
+    if failed_before {
+        conn.execute(
+            "UPDATE code_overlay_pins SET vector_projected = false, vector_attempted_at = NULL
+             WHERE overlay_project_id = $1",
+            &[&orphan],
+        )
+        .expect("reset pin");
+        seed_failed_vector_cleanup(&mut conn, orphan);
+    }
+
+    let (outcome, requests) = prune_with_vector_service(run.url(), orphan);
+
+    assert_eq!(
+        cleanup_state(&mut conn, orphan),
+        (false, false, false),
+        "(selector kept, graph cleanup pending, vector cleanup pending)"
+    );
+    assert!(sent_delete(&requests), "{requests:?}");
+    assert!(outcome.completed.contains(&orphan.to_string()));
+}
+
+/// The reset flags no longer show that points may remain, so the cleanup row must.
+#[test]
+fn scheduled_prune_without_a_vector_store_keeps_an_unfinished_cleanup() {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    let orphan = seed_orphan(&mut conn, root.path());
+    never_tried(&mut conn, orphan);
+    seed_failed_vector_cleanup(&mut conn, orphan);
+
+    let outcome = prune_scheduled(
+        run.url(),
+        &hub(),
+        2,
+        &WriteFence::new(DEPLOYMENT, 2),
+        || false,
+    )
+    .expect("prune")
+    .expect("prune ran");
+
+    assert_eq!(cleanup_state(&mut conn, orphan), (true, false, true));
+    assert!(!outcome.completed.contains(&orphan.to_string()));
+}
+
+/// A pinned sync writes this overlay's points without touching its own files, so a projected
+/// pin alone must keep the cleanup due while no vector store is configured.
+#[test]
+fn scheduled_prune_without_a_vector_store_keeps_the_points_of_a_projected_pin_due() {
+    check_storeless_cleanup(
+        "NULL",
+        "vector_projected = true, vector_attempted_at = NULL",
+    );
+}
+
+/// The attempt is stamped before its upsert, so an unfinished one may have left points.
+#[test]
+fn scheduled_prune_without_a_vector_store_keeps_the_points_of_an_attempted_pin_due() {
+    check_storeless_cleanup(
+        "NULL",
+        "vector_projected = false, vector_attempted_at = now()",
+    );
+}
+
+/// An owned file's attempt is stamped before its upsert too.
+#[test]
+fn scheduled_prune_without_a_vector_store_keeps_the_points_of_an_attempted_file_due() {
+    check_storeless_cleanup(
+        "now()",
+        "vector_projected = false, vector_attempted_at = NULL",
+    );
+}
+
+/// The first pass has no vector store and must keep the cleanup due. The second has one and
+/// must delete the points. `file_attempt` and `pin` are the SQL for the only evidence of points.
+fn check_storeless_cleanup(file_attempt: &str, pin: &str) {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    let orphan = seed_orphan(&mut conn, root.path());
+    conn.execute(
+        &format!(
+            "UPDATE code_indexed_files
+             SET vectors_synced = false, vector_sync_attempted_at = {file_attempt}
+             WHERE project_id = $1"
+        ),
+        &[&orphan],
+    )
+    .expect("file state");
+    let pins = conn
+        .execute(
+            &format!("UPDATE code_overlay_pins SET {pin} WHERE overlay_project_id = $1"),
+            &[&orphan],
+        )
+        .expect("pin state");
+    assert_eq!(pins, 1);
+
+    let outcome = prune_scheduled(
+        run.url(),
+        &hub(),
+        2,
+        &WriteFence::new(DEPLOYMENT, 2),
+        || false,
+    )
+    .expect("prune")
+    .expect("prune ran");
+    assert_eq!(
+        cleanup_state(&mut conn, orphan),
+        (true, false, false),
+        "(selector kept, graph cleanup pending, vector cleanup pending)"
+    );
+    assert!(!outcome.completed.contains(&orphan.to_string()));
+
+    let (outcome, requests) = prune_with_vector_service(run.url(), orphan);
+    assert!(sent_delete(&requests), "{requests:?}");
+    assert_eq!(cleanup_state(&mut conn, orphan), (false, false, false));
+    assert!(outcome.completed.contains(&orphan.to_string()));
+}
+
+/// Another machine still selects the project, so only this machine's selector may go.
+#[test]
+fn scheduled_prune_of_a_missing_checkout_keeps_points_a_foreign_selector_needs() {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    let orphan = seed_orphan(&mut conn, root.path());
+    never_tried(&mut conn, orphan);
+    let foreign = Uuid::new_v4();
+    conn.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id)
+         SELECT $1, 'prune-foreign', owner_user_id FROM machines WHERE id = $2::text::uuid",
+        &[&foreign, &MACHINE],
+    )
+    .expect("foreign machine");
+    conn.execute(
+        "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+         VALUES ($1, $2, '/foreign/checkout')",
+        &[&foreign, &orphan],
+    )
+    .expect("foreign selector");
+
+    let (_, requests) = prune_with_vector_service(run.url(), orphan);
+
+    assert!(requests.is_empty(), "shared points: {requests:?}");
+    let selectors: Vec<Uuid> = conn
+        .query(
+            "SELECT machine_id FROM code_indexed_project_states WHERE project_id = $1",
+            &[&orphan],
+        )
+        .expect("remaining selectors")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(selectors, [foreign]);
+    let files: i64 = conn
+        .query_one(
+            "SELECT count(*) FROM code_indexed_files WHERE project_id = $1",
+            &[&orphan],
+        )
+        .expect("shared content")
+        .get(0);
+    assert_eq!(files, 1);
+}
+
+/// A registered project that is deleted, or whose checkout is gone, enters full cleanup even
+/// with a pending file. No graph store is configured, so the cleanup must fail, record the
+/// graph as pending and keep the selector.
+#[test]
+fn scheduled_prune_starts_full_cleanup_of_registered_projects_with_a_pending_file() {
+    use crate::projection::sync::tests::serial_db::seed_projected_vectors;
+
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let machine = db::id_param(MACHINE).expect("hub machine");
+    let deleted_root = tempfile::tempdir().expect("surviving checkout");
+    let missing_root = tempfile::tempdir().expect("second fixture checkout");
+    let deleted = seed_checkout(&mut conn, deleted_root.path());
+    let deleted = db::id_param(&deleted).expect("deleted project");
+    let missing = seed_project(&mut conn, missing_root.path());
+    let missing = db::id_param(&missing).expect("project without a checkout");
+    seed_lease(&mut conn);
+    conn.execute(
+        "UPDATE projects SET deleted_at = now() WHERE id = $1",
+        &[&deleted],
+    )
+    .expect("soft-delete the project");
+    let gone = missing_root.path().join("missing");
+    conn.execute(
+        "UPDATE code_indexed_project_states SET root_path = $1 WHERE project_id = $2",
+        &[&gone.to_str().expect("missing root"), &missing],
+    )
+    .expect("missing registered root");
+    for project in [deleted, missing] {
+        seed_projected_vectors(&mut conn, machine, project);
+        never_tried(&mut conn, project);
+    }
+
+    let (outcome, requests) = prune_with_vector_service(run.url(), deleted);
+
+    let states = [deleted, missing].map(|project| cleanup_state(&mut conn, project));
+    assert_eq!(
+        states,
+        [(true, true, false); 2],
+        "(selector kept, graph cleanup pending, vector cleanup pending)"
+    );
+    assert_eq!(outcome.failed.len(), 2);
+    assert!(outcome.completed.is_empty());
+    assert!(requests.is_empty(), "graph cleanup failed: {requests:?}");
+}
+
+/// A live checkout still gets its sync, so the prune waits for it.
+#[test]
+fn scheduled_prune_of_a_live_checkout_waits_for_its_pending_vector_sync() {
+    use crate::projection::sync::tests::serial_db::seed_projected_vectors;
+
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let machine = db::id_param(MACHINE).expect("hub machine");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    let live = seed_checkout(&mut conn, root.path());
+    let live = db::id_param(&live).expect("live project");
+    seed_lease(&mut conn);
+    seed_projected_vectors(&mut conn, machine, live);
+    never_tried(&mut conn, live);
+    conn.execute(
+        "INSERT INTO code_indexed_files
+            (id, project_id, file_path, language, content_hash, indexed_at, last_referenced_at)
+         VALUES (gen_random_uuid(), $1, 'src/old.rs', 'rust', 'old',
+                 now() - interval '3 days', now() - interval '3 days')",
+        &[&live],
+    )
+    .expect("a version past retention");
+
+    let (outcome, requests) = prune_with_vector_service(run.url(), live);
+
+    assert!(requests.is_empty(), "deferred prune: {requests:?}");
+    assert_eq!(outcome.completed, [live.to_string()]);
+    assert_eq!(cleanup_state(&mut conn, live), (true, false, false));
+    let old: bool = conn
+        .query_one(
+            "SELECT EXISTS (SELECT FROM code_indexed_files
+                            WHERE project_id = $1 AND content_hash = 'old')",
+            &[&live],
+        )
+        .expect("deferred content")
+        .get(0);
+    assert!(old, "a deferred prune must not remove content");
+}
+
 #[test]
 fn scheduled_graph_reset_checks_the_lease_inside_the_write() {
     let run = run_database();
@@ -527,7 +997,7 @@ fn scheduled_graph_reset_checks_the_lease_inside_the_write() {
     seed_prunable_versions(&mut conn, root.path(), other.path());
     seed_lease(&mut conn);
     let machine = db::id_param(MACHINE).expect("hub machine");
-    let project = snapshot_projects(&mut conn, machine)
+    let project = snapshot_projects(&mut conn, machine, true)
         .expect("indexed projects")
         .remove(0);
     let ctx = hub().context(run.url(), &project);

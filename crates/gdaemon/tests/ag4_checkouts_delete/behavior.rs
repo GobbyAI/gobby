@@ -64,7 +64,7 @@ pub(super) struct Fixture {
     pub source: PathBuf,
     pub checkout: PathBuf,
     _home: TempDir,
-    _database: RunDatabase,
+    pub(super) _database: RunDatabase,
     pub kind: Kind,
 }
 
@@ -177,7 +177,11 @@ impl Fixture {
                     &[&task, &project],
                 )?;
                 db.execute(
-                    "INSERT INTO task_artifacts(task_id, worktree_id, worktree_path) VALUES ($1, $2, $3) ON CONFLICT (task_id) DO UPDATE SET worktree_id = EXCLUDED.worktree_id, worktree_path = EXCLUDED.worktree_path",
+                    "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, target_branch)
+                     VALUES ($1, $2, $3, 'main')
+                     ON CONFLICT (task_id) DO UPDATE
+                     SET worktree_id=EXCLUDED.worktree_id, worktree_path=EXCLUDED.worktree_path,
+                         target_branch=EXCLUDED.target_branch",
                     &[&task, &id, &checkout_text],
                 )?;
                 db.execute(
@@ -314,6 +318,20 @@ impl Fixture {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn stale_lease_refuses_delete_reservation() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let before = fixture.row_status().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    rotate(&owner).await?;
+    let (status, reply) = fixture.http_delete().await?;
+    assert_eq!(fixture.row_status().await?, before, "{reply}");
+    assert!(fixture.checkout.exists());
+    assert!(status >= 400, "{reply}");
+    Ok(())
 }
 
 async fn assert_http_delete(kind: Kind, shard: &str) -> Result<()> {
@@ -474,6 +492,79 @@ async fn recorded_http_clone_deletes_row_and_local_tree() -> Result<()> {
     assert_http_delete(Kind::Clone, CLONE_HTTP).await
 }
 
+#[tokio::test]
+async fn clone_delete_clears_its_artifact_base_and_preserves_the_worktree_base() -> Result<()> {
+    let fixture = Fixture::open(Kind::Clone).await?;
+    let clone_path = fixture.checkout.to_str().context("clone path")?;
+    let retained_path = fixture.checkout.with_file_name("retained-worktree");
+    let retained_path = retained_path.to_str().context("retained worktree path")?;
+    let retained_worktree = Uuid::new_v4();
+    let retained_task = Uuid::new_v4();
+    let base = "0123456789abcdef0123456789abcdef01234567";
+    let connection = fixture.pool.get().await?;
+    connection
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, validation_criteria)
+             VALUES ($1, $3, 'deleted checkout', 'fixture'), ($2, $3, 'retained checkout', 'fixture')",
+            &[&fixture.task, &retained_task, &fixture.project],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
+             VALUES ($1, $2, $3, 'retained-worktree', $4)",
+            &[
+                &retained_worktree,
+                &fixture.project,
+                &fixture.machine,
+                &retained_path,
+            ],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO task_artifacts (task_id, clone_id, clone_path, base_commit_sha, target_branch)
+             VALUES ($1, $2, $3, $4, 'main')",
+            &[&fixture.task, &fixture.id, &clone_path, &base],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, base_commit_sha)
+             VALUES ($1, $2, $3, $4)",
+            &[&retained_task, &retained_worktree, &retained_path, &base],
+        )
+        .await?;
+    drop(connection);
+
+    let (status, body) = fixture.http_delete().await?;
+
+    assert_eq!(status, 200, "{body}");
+    fixture.assert_deleted().await?;
+    let connection = fixture.pool.get().await?;
+    let deleted = connection
+        .query_one(
+            "SELECT clone_id, clone_path, base_commit_sha, target_branch
+             FROM task_artifacts WHERE task_id=$1",
+            &[&fixture.task],
+        )
+        .await?;
+    assert_eq!(deleted.get::<_, Option<Uuid>>(0), None);
+    assert_eq!(deleted.get::<_, Option<String>>(1), None);
+    assert_eq!(deleted.get::<_, Option<String>>(2), None);
+    assert_eq!(deleted.get::<_, String>(3), "main");
+    let retained = connection
+        .query_one(
+            "SELECT worktree_id, worktree_path, base_commit_sha FROM task_artifacts WHERE task_id=$1",
+            &[&retained_task],
+        )
+        .await?;
+    assert_eq!(retained.get::<_, Uuid>(0), retained_worktree);
+    assert_eq!(retained.get::<_, String>(1), retained_path);
+    assert_eq!(retained.get::<_, String>(2), base);
+    Ok(())
+}
+
 const WORKTREE_MCP: &str = include_str!(
     "../../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-worktrees-delete-worktree.json"
 );
@@ -508,12 +599,15 @@ impl Fixture {
         let connection = self.pool.get().await?;
         let task = connection
             .query_one(
-                "SELECT worktree_id, worktree_path FROM task_artifacts WHERE task_id = $1",
+                "SELECT worktree_id, worktree_path, base_commit_sha, target_branch
+                 FROM task_artifacts WHERE task_id=$1",
                 &[&self.task],
             )
             .await?;
         assert_eq!(task.get::<_, Option<Uuid>>(0), None);
         assert_eq!(task.get::<_, Option<String>>(1), None);
+        assert_eq!(task.get::<_, Option<String>>(2), None);
+        assert_eq!(task.get::<_, String>(3), "main");
         let session = connection
             .query_one(
                 "SELECT workspace_path, workspace_generation FROM sessions WHERE id = $1",
@@ -1030,6 +1124,114 @@ async fn remote_http_worktree_delete_dispatches_to_owner() -> Result<()> {
 #[tokio::test]
 async fn remote_http_clone_delete_dispatches_to_owner() -> Result<()> {
     remote_http(Kind::Clone, "delete-node-clone-removed-deletes-the-row").await
+}
+
+#[tokio::test]
+async fn remote_http_worktree_delete_refuses_a_durable_stop_hold_before_dispatch() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(|marker| json!({ "remote_stop": marker }), true)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_worktree_delete_refuses_a_malformed_stop_marker() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(|_| json!({ "remote_stop": [] }), true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_http_worktree_delete_refuses_a_hold_in_string_metadata() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(
+        |marker| json!(json!({ "remote_stop": marker }).to_string()),
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_http_worktree_delete_allows_a_well_formed_foreign_run_marker() -> Result<()> {
+    remote_worktree_delete_with_stop_metadata(
+        |mut marker| {
+            marker["run_id"] = json!(Uuid::new_v4());
+            json!({ "remote_stop": marker })
+        },
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn remote_worktree_delete_with_stop_metadata(
+    metadata: impl FnOnce(Value) -> Value,
+    expected_hold: bool,
+) -> Result<()> {
+    let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let remote = Uuid::new_v4();
+    let recorded = materialize_remote(
+        &remote_case("delete-node-worktree-removed-deletes-the-row"),
+        &fixture,
+        remote,
+    )?;
+    let payload = &recorded["expect"]["frames"][0]["payload"];
+    fixture.relocate_to_remote(remote, payload).await?;
+
+    let run = Uuid::new_v4();
+    let terminal = Uuid::new_v4();
+    let metadata = metadata(json!({
+        "run_id": run,
+        "terminal_id": terminal,
+        "machine_id": remote,
+        "attempt_generation": 1,
+        "expected_host_epoch": "remote-hold-host",
+        "workspace_held": true,
+    }));
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                provider, prompt, status, worktree_id, resume_metadata_json)
+             VALUES ($1, $2, $3, $3, 'codex', 'fixture', 'error', $4, $5::text::jsonb)",
+            &[
+                &run,
+                &remote,
+                &fixture.session,
+                &fixture.id,
+                &metadata.to_string(),
+            ],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
+                session_id, agent_run_id, locator, locator_key, host_epoch)
+             VALUES ($1, 'native', 'gobby', 'exited', $2, $3, $4, $5, $6,
+                '{\"host_terminal_id\":\"held-slot\"}'::jsonb,
+                'native:remote-hold-host:held-slot', 'remote-hold-host')",
+            &[&terminal, &run.to_string(), &remote, &fixture.project, &fixture.session, &run],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_id = $1 WHERE id = $2",
+            &[&terminal, &run],
+        )
+        .await?;
+    drop(client);
+
+    let (status, body) = fixture.http_delete().await?;
+    if expected_hold {
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(fixture.row_status().await?, Some("active".into()));
+        assert!(fixture.checkout.exists());
+        assert!(effects.frames.lock().unwrap().is_empty());
+    } else {
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(fixture.row_status().await?, None);
+        assert_eq!(effects.frames.lock().unwrap().len(), 1);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

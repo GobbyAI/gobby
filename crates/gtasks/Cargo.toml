@@ -129,8 +129,16 @@ name = "landing_freeze_tool"
 path = "tests/landing_freeze_tool.rs"
 
 [[test]]
+name = "land_commit_tool"
+path = "tests/land_commit_tool.rs"
+
+[[test]]
 name = "plan_file_route"
 path = "tests/plan_file_route.rs"
+
+[[test]]
+name = "expansion_output"
+path = "tests/expansion_output.rs"
 
 [[test]]
 name = "plan_file_platform"

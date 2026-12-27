@@ -1,110 +1,88 @@
 use postgres::{Client, Transaction};
 use uuid::Uuid;
 
-use super::PruneGuard;
+use super::vectors::{self, Protectors, Registry, Target};
+use super::{ProjectResult, PruneGuard};
 use crate::commands::graph::clear_prune_graph;
 use crate::config::Context;
-use crate::db;
-use crate::vector::code_symbols::clear_project_points;
 
-pub(super) fn registered(
-    conn: &mut Client,
-    machine: Uuid,
-    project: Uuid,
-    ctx: &Context,
-    deleted: bool,
-    guard: &mut PruneGuard<'_>,
-) -> anyhow::Result<()> {
-    if deleted || !has_foreign_selector(conn, machine, project)? {
-        clear_projections(conn, project, ctx, true, guard)?;
-    }
-    guard.write(conn, |tx| {
-        delete_selectors(tx, (!deleted).then_some(machine), project)
-    })
-}
+mod operator;
 
-pub(super) fn unregistered(
+pub(super) use operator::project as operator_project;
+
+/// Removes a project that this machine cannot sync any more. The project row stays: it leads
+/// the orphan sweep to points that a delayed write adds later.
+pub(super) fn project(
     conn: &mut Client,
-    machine: Uuid,
-    project: Uuid,
+    target: &Target<'_>,
     ctx: &Context,
     guard: &mut PruneGuard<'_>,
-) -> anyhow::Result<()> {
-    // A different machine's selector or an overlay source pin protects the shared content.
-    let preserve = has_foreign_selector(conn, machine, project)?
-        || conn
-            .query_one(
-                "SELECT EXISTS (SELECT FROM code_overlay_pins WHERE source_project_id = $1)",
-                &[&project],
-            )?
-            .try_get(0)?;
-    if !preserve {
-        clear_projections(conn, project, ctx, false, guard)?;
+) -> anyhow::Result<ProjectResult> {
+    let protectors = vectors::protectors(conn, target)?;
+    if protectors.registry_changed {
+        return Ok(ProjectResult::Skipped("registry_changed"));
     }
-    guard.write(conn, |tx| {
-        delete_selectors(tx, Some(machine), project)?;
-        if !preserve {
-            tx.execute(
-                "DELETE FROM code_indexed_projects p WHERE id = $1
-             AND NOT EXISTS (SELECT FROM projects r WHERE r.id = p.id)
-             AND NOT EXISTS (SELECT FROM code_indexed_project_states s WHERE s.project_id = p.id)
-             AND NOT EXISTS (SELECT FROM code_overlay_pins s WHERE s.source_project_id = p.id)",
-                &[&project],
-            )?;
-        }
-        Ok(())
-    })
-}
-
-fn has_foreign_selector(conn: &mut Client, machine: Uuid, project: Uuid) -> anyhow::Result<bool> {
-    Ok(conn
+    // Overlays read a pinned source's points. A registered source keeps its selector, so the
+    // cleanup stays due until the pin goes.
+    if protectors.source_pin && !retire_protected_selector(target, &protectors) {
+        return Ok(ProjectResult::Skipped("source_pinned"));
+    }
+    if protectors.source_pin || protectors.foreign_selector {
+        let settled = guard.write(conn, |tx| {
+            // Without its protector the project needs the full cleanup, which the selector leads to.
+            let protectors = vectors::protectors(tx, target)?;
+            if !retire_protected_selector(target, &protectors) {
+                return Ok(false);
+            }
+            delete_selectors(tx, target)?;
+            Ok(vectors::obligations(tx, target.project)?.is_empty())
+        })?;
+        return Ok(if settled {
+            ProjectResult::Completed("reconciled")
+        } else {
+            ProjectResult::Skipped("deferred_protected")
+        });
+    }
+    let has_graph: bool = conn
         .query_one(
-            "SELECT EXISTS (SELECT FROM code_indexed_project_states
-         WHERE project_id = $1 AND machine_id <> $2)",
-            &[&project, &machine],
+            "SELECT EXISTS (SELECT FROM code_indexed_files WHERE project_id = $1 AND graph_synced)",
+            &[&target.project],
         )?
-        .try_get(0)?)
-}
-
-fn clear_projections(
-    conn: &mut Client,
-    project: Uuid,
-    ctx: &Context,
-    registered: bool,
-    guard: &mut PruneGuard<'_>,
-) -> anyhow::Result<()> {
-    let row = conn.query_one(
-        "SELECT coalesce(bool_or(graph_synced), false), coalesce(bool_or(vectors_synced), false)
-         FROM code_indexed_files WHERE project_id = $1",
-        &[&project],
-    )?;
-    let has_graph: bool = row.try_get(0)?;
-    let has_vectors: bool = row.try_get(1)?;
-    if registered || has_graph || ctx.falkordb.is_some() {
+        .try_get(0)?;
+    if target.registry != Registry::Unregistered || has_graph || ctx.falkordb.is_some() {
         let result = clear_prune_graph(ctx, conn, guard).map(|_| ());
-        record_cleanup(conn, project, "graph", result, guard)?;
+        record_graph_cleanup(conn, target.project, result, guard)?;
     }
-    let vector_result = match &ctx.qdrant {
-        Some(config) => {
-            guard.before_remote(conn)?;
-            clear_project_points(config, &ctx.project_id, || guard.before_remote(conn)).and_then(
-                |_| {
-                    guard
-                        .write(conn, |tx| db::reset_vectors_sync_by_id(tx, project))
-                        .map(|_| ())
-                },
-            )
+    if let Some(config) = &ctx.qdrant {
+        return vectors::clear(conn, target, config, guard);
+    }
+    anyhow::ensure!(
+        !vectors::may_hold_points(conn, target.project)?,
+        "vector projection store unavailable"
+    );
+    let settled = guard.write(conn, |tx| {
+        if vectors::protectors(tx, target)?.any() || vectors::may_hold_points(tx, target.project)? {
+            return Ok(false);
         }
-        None if has_vectors => Err(anyhow::anyhow!("vector projection store unavailable")),
-        None => return Ok(()),
-    };
-    record_cleanup(conn, project, "vector", vector_result, guard)
+        delete_selectors(tx, target)?;
+        Ok(true)
+    })?;
+    Ok(if settled {
+        ProjectResult::Completed("reconciled")
+    } else {
+        ProjectResult::Skipped("deferred_unsettled")
+    })
 }
 
-fn record_cleanup(
+fn retire_protected_selector(target: &Target<'_>, protectors: &Protectors) -> bool {
+    !protectors.registry_changed
+        && (protectors.foreign_selector
+            || (protectors.source_pin && target.registry == Registry::Unregistered))
+}
+
+fn record_graph_cleanup(
     conn: &mut Client,
     project: Uuid,
-    store: &str,
     result: anyhow::Result<()>,
     guard: &mut PruneGuard<'_>,
 ) -> anyhow::Result<()> {
@@ -116,16 +94,16 @@ fn record_cleanup(
             tx.execute(
             "INSERT INTO code_index_projection_cleanup_pending
                 (project_id, store, attempts, last_error)
-             VALUES ($1, $2, 1, 'prune reconciliation failed')
+             VALUES ($1, 'graph', 1, 'prune reconciliation failed')
              ON CONFLICT (project_id, store) DO UPDATE
              SET attempts = code_index_projection_cleanup_pending.attempts + 1,
                  last_error = excluded.last_error, updated_at = now()",
-            &[&project, &store],
+            &[&project],
             )?;
         } else {
             tx.execute(
-            "DELETE FROM code_index_projection_cleanup_pending WHERE project_id = $1 AND store = $2",
-            &[&project, &store],
+            "DELETE FROM code_index_projection_cleanup_pending WHERE project_id = $1 AND store = 'graph'",
+            &[&project],
             )?;
         }
         Ok(())
@@ -133,19 +111,22 @@ fn record_cleanup(
     result
 }
 
-fn delete_selectors(
+/// Deletes this machine's selectors, or every machine's when the project is deleted. An
+/// obligation stays: only a confirmed vector cleanup removes it.
+pub(super) fn delete_selectors(
     tx: &mut Transaction<'_>,
-    machine: Option<Uuid>,
-    project: Uuid,
+    target: &Target<'_>,
 ) -> Result<(), postgres::Error> {
+    let machine = (target.registry != Registry::Deleted).then_some(target.machine);
     for statement in [
         "DELETE FROM code_overlay_pins WHERE overlay_project_id = $1 AND ($2::uuid IS NULL OR machine_id = $2)",
         "DELETE FROM code_overlay_pin_gaps WHERE overlay_project_id = $1 AND ($2::uuid IS NULL OR machine_id = $2)",
-        "DELETE FROM code_index_prune_dirty_projects WHERE project_id = $1 AND ($2::uuid IS NULL OR machine_id = $2)",
+        "DELETE FROM code_index_prune_dirty_projects WHERE project_id = $1 AND ($2::uuid IS NULL OR machine_id = $2)
+             AND NOT starts_with(reason, 'vector_delete_unconfirmed:')",
         "DELETE FROM code_communities WHERE project_id = $1 AND ($2::uuid IS NULL OR machine_id = $2)",
         "DELETE FROM code_indexed_project_states WHERE project_id = $1 AND ($2::uuid IS NULL OR machine_id = $2)",
     ] {
-        tx.execute(statement, &[&project, &machine])?;
+        tx.execute(statement, &[&target.project, &machine])?;
     }
     Ok(())
 }

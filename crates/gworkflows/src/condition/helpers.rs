@@ -14,7 +14,6 @@ pub mod message_delivery;
 pub(crate) mod monolith_guard;
 pub(crate) mod navigation;
 pub mod paths;
-pub mod posix_glob;
 pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
@@ -29,6 +28,7 @@ pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
 pub(crate) mod validation_wrapper;
 
+pub use gobby_core::posix_glob;
 pub use tasks::{call_task_helper, is_task_helper};
 
 #[cfg(test)]
@@ -418,6 +418,20 @@ pub fn is_path_helper(name: &str) -> bool {
     )
 }
 
+pub(crate) const PLAN_WRITE_CHECK: &str = "plan_write_paths_allowed";
+pub(crate) const WRITE_PATHS_WITHIN: &str = "write_paths_within";
+
+pub(crate) use paths::plan_write::PlanWriteCheck;
+
+/// `plan_write_paths_allowed` with the targets it resolved.
+pub(crate) fn check_plan_write<B: NodeCheckoutBackend>(
+    reads: &mut CheckoutReads<'_, B>,
+    host: &PathHost,
+    args: &Args,
+) -> Result<PlanWriteCheck, HelperError> {
+    paths::plan_write::check(reads, host, args)
+}
+
 /// The path helpers (`PATH_CONDITION_HELPERS`) bound so far, reading through the delivery's
 /// checkout. `None` for any other name.
 pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
@@ -437,7 +451,9 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
     };
     Some(match name {
         "is_current_plan_artifact" => paths::plan_write::current_artifact(host, args),
-        "plan_write_paths_allowed" => paths::plan_write::allowed(reads, host, args),
+        PLAN_WRITE_CHECK => {
+            check_plan_write(reads, host, args).map(|check| Value::Bool(check.allowed))
+        }
         "credential_file_access" => bind(args, &event_tool).and_then(|[event, tool]| {
             credential_file::credential_file_access(reads, host, &event, &tool).map(Value::Bool)
         }),

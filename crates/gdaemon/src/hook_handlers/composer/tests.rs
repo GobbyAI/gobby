@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::{
     hook_ledger::{EpochScope, Ledger},
     postgres_pool::Pool,
+    write_fence::WriteFence,
 };
 use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
 use gobby_sessions::hook_rows::{HookContextUsage, HookMutationScope};
@@ -23,7 +24,9 @@ use tokio::{
 use uuid::Uuid;
 
 use super::provider_recovery::{RecoveryJobs, WakeBinding, recovery_admitted};
-use super::worker_compact::{CompactContinuation, PostCompactTerminal, StartRuntime};
+use super::worker_compact::{
+    CatalogModels, CompactContinuation, PostCompactTerminal, StartRuntime,
+};
 use crate::hook_handlers::{
     compaction::{
         CompactionEffect, CompactionPorts, CompactionSession, CompactionSessions, CompactionTarget,
@@ -36,7 +39,7 @@ use crate::hook_handlers::{
             StartEffect,
             context_variables::{UserProfileReader, prepare_context_loss},
             handle_session_start,
-            native::NativeSessionStartResponse,
+            native::{NativeSessionStartResponse, SessionStartRuntime},
             startup_claim::ClaimOwner,
         },
     },
@@ -45,7 +48,10 @@ use crate::hook_handlers::{
 };
 use crate::lifecycle::worker_ops::{
     WorkerOps,
-    tests::{Answer, rig},
+    tests::{
+        Answer, Loss, behind_a_full_queue, call_around_loss, call_behind_a_full_queue, call_ops,
+        fill_queue, leased_pool, rig, settle,
+    },
 };
 
 const SESSION: Uuid = Uuid::from_u128(26581);
@@ -130,12 +136,13 @@ fn confirmed_session_start_worker_failure_completes_without_fallback() -> anyhow
         let (_sender, attached) = watch::channel(Some(rig.ops.clone()));
         let worker = WorkerOps::new(attached);
         let continuation = CompactContinuation {
+            pool: &pool,
             worker: &worker,
             deadline: Instant::now() + Duration::from_secs(3),
         };
         let runtime = StartRuntime {
             continuation: &continuation,
-            resolve_model: &|_, _| None,
+            models: CatalogModels(&pool),
         };
         let directory = tempfile::tempdir()?;
         let ledger = Ledger::new(directory.path().join("inbox"));
@@ -186,23 +193,25 @@ fn confirmed_session_start_worker_failure_completes_without_fallback() -> anyhow
     })
 }
 
+fn grok_session() -> CompactionSession {
+    CompactionSession {
+        id: SESSION,
+        machine_id: Some(MACHINE),
+        project_id: Some(PROJECT),
+        source: "grok".into(),
+        external_id: EXTERNAL.into(),
+        model: None,
+        context_window: None,
+        terminal_context: None,
+    }
+}
+
 struct GrokSessions<'a>(&'a Pool);
 
 impl CompactionSessions for GrokSessions<'_> {
     fn load(&self, target: CompactionTarget) -> CompactionEffect<'_, Option<CompactionSession>> {
         assert_eq!(target.id, SESSION);
-        Box::pin(async {
-            Ok(Some(CompactionSession {
-                id: SESSION,
-                machine_id: Some(MACHINE),
-                project_id: Some(PROJECT),
-                source: "grok".into(),
-                external_id: EXTERNAL.into(),
-                model: None,
-                context_window: None,
-                terminal_context: None,
-            }))
-        })
+        Box::pin(async { Ok(Some(grok_session())) })
     }
 
     fn set_awaiting_handoff(&self, _: CompactionTarget) -> CompactionEffect<'_, bool> {
@@ -322,6 +331,7 @@ fn grok_post_compact_worker_failure_completes_without_fallback() -> anyhow::Resu
         let (_sender, attached) = watch::channel(Some(rig.ops.clone()));
         let worker = WorkerOps::new(attached);
         let continuation = CompactContinuation {
+            pool: &pool,
             worker: &worker,
             deadline: Instant::now() + Duration::from_secs(3),
         };
@@ -446,4 +456,139 @@ fn delayed_provider_recovery_refuses_superseded_failure() -> anyhow::Result<()> 
         assert!(recovery_admitted(&pool, ADMITTED, current).await?);
         Ok(())
     })
+}
+
+fn started() -> LifecycleRow {
+    LifecycleRow {
+        identity: row(SessionSource::Droid),
+        parent_id: None,
+        agent_run_id: None,
+        transcript_path: None,
+        terminal_context: None,
+        admission: RowAdmission::Live,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_compact_continuation_sends_no_frame_after_the_lease_is_lost() {
+    let started = started();
+    for loss in [None].into_iter().chain(Loss::ALL.map(Some)) {
+        let rig = rig([
+            Answer::Held(Value::Null),
+            Answer::Reply(json!({"scheduled": true})),
+        ]);
+        let (pool, fence) = leased_pool();
+        let worker = WorkerOps::new(watch::channel(Some(rig.ops.clone())).1);
+        let continuation = CompactContinuation {
+            pool: &pool,
+            worker: &worker,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let runtime = StartRuntime {
+            continuation: &continuation,
+            models: CatalogModels(&pool),
+        };
+
+        let call = runtime.schedule_compact_continuation(&started);
+        let (scheduled, sent) = call_around_loss(&rig, (&pool, &fence), loss, call).await;
+
+        assert_eq!(scheduled.is_ok(), loss.is_none(), "{loss:?}");
+        assert_eq!(
+            sent.len(),
+            usize::from(loss.is_none()),
+            "{loss:?}: {sent:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_compact_continuation_waits_for_a_place_and_sends_one_frame() {
+    let started = started();
+    let target = CompactionTarget {
+        id: SESSION,
+        scope: SCOPE,
+    };
+    let session = grok_session();
+    let witness = TerminalWitness::default();
+    for post_compact in [false, true] {
+        let rig = rig(behind_a_full_queue([Answer::Reply(
+            json!({"scheduled": true}),
+        )]));
+        let (pool, _fence) = leased_pool();
+        let worker = WorkerOps::new(watch::channel(Some(rig.ops.clone())).1);
+        let continuation = CompactContinuation {
+            pool: &pool,
+            worker: &worker,
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        let runtime = StartRuntime {
+            continuation: &continuation,
+            models: CatalogModels(&pool),
+        };
+        let terminal = PostCompactTerminal {
+            continuation: &continuation,
+            terminal: &witness,
+        };
+
+        let call = async {
+            if post_compact {
+                terminal.continue_handoff(target, &session).await
+            } else {
+                runtime.schedule_compact_continuation(&started).await
+            }
+        };
+        let (scheduled, sent) = call_behind_a_full_queue(&rig, || {}, call).await;
+
+        assert!(scheduled.is_ok(), "post-compact {post_compact}");
+        let source = if post_compact {
+            SessionSource::Grok
+        } else {
+            SessionSource::Droid
+        };
+        let (op, params) = frame(source);
+        assert_eq!(sent, [op], "post-compact {post_compact}");
+        let last = rig.worker.frames().pop();
+        assert_eq!(last.map(|(_, sent)| sent), Some(params));
+    }
+}
+
+/// `None` keeps the queue full. The other cases end the wait although a place comes free.
+#[tokio::test(start_paused = true)]
+async fn a_compact_continuation_that_gets_no_place_in_time_or_authority_sends_no_frame() {
+    let started = started();
+    for end in [None, Some("lost"), Some("replaced"), Some("stop")] {
+        let rig = rig(behind_a_full_queue([]));
+        let (pool, fence) = leased_pool();
+        let worker = WorkerOps::new(watch::channel(Some(rig.ops.clone())).1);
+        let continuation = CompactContinuation {
+            pool: &pool,
+            worker: &worker,
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        let runtime = StartRuntime {
+            continuation: &continuation,
+            models: CatalogModels(&pool),
+        };
+        let call = runtime.schedule_compact_continuation(&started);
+
+        let (scheduled, sent) = if let Some(end) = end {
+            let then = || match end {
+                "lost" => fence.mark_lost(),
+                "replaced" => pool.rebind_fence(WriteFence::new("compactreplacement", 2)),
+                _ => rig.stop.set(),
+            };
+            call_behind_a_full_queue(&rig, then, call).await
+        } else {
+            fill_queue(&rig).await;
+            let start = Instant::now();
+            let answer = call.await;
+            assert_eq!(start.elapsed(), Duration::from_secs(5));
+            rig.worker.release();
+            settle().await;
+            (answer, call_ops(&rig))
+        };
+
+        assert!(scheduled.is_err(), "{end:?}");
+        assert_eq!(sent, Vec::<String>::new(), "{end:?}");
+    }
 }
