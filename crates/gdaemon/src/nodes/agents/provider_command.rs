@@ -126,7 +126,7 @@ fn managed_claude_pins(gobby_home: &Path, launch_env: &BTreeMap<String, String>)
         let value = launch_env
             .get(key)
             .filter(|value| !value.is_empty())
-            .with_context(|| format!("Claude launch is missing {key} or its value is empty"))?;
+            .with_context(|| format!("Claude launch is missing {key}"))?;
         env.insert(key.into(), json!(value));
     }
     for key in [
