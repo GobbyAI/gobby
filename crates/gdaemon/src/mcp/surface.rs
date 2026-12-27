@@ -68,7 +68,7 @@ const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
 
 /// The header a wrapper call carries its terminal context in (Python's
 /// `TERMINAL_CONTEXT_HEADER`, session_context.py:30).
-const TERMINAL_CONTEXT_HEADER: &str = "x-gobby-terminal-context";
+pub(super) const TERMINAL_CONTEXT_HEADER: &str = "x-gobby-terminal-context";
 
 /// The MCP SDK's request body cap.
 pub const BODY_CAP: usize = 4 * 1024 * 1024;
@@ -337,7 +337,7 @@ fn cancelled(registry: &Registry, scope: &Scope, body: &[u8]) -> Response<Body> 
 /// renders the HTTPException raised at request_context.py:49-58. `terminal_context_seen`
 /// is whether the request carries the terminal context header (request_context.py:77-78,
 /// :159).
-fn session_required(headers: &HeaderMap) -> Response<Body> {
+pub(super) fn session_required(headers: &HeaderMap) -> Response<Body> {
     let seen = headers.contains_key(TERMINAL_CONTEXT_HEADER);
     json_answer(
         StatusCode::CONFLICT,

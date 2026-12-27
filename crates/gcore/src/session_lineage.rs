@@ -2,7 +2,12 @@
 
 use uuid::Uuid;
 
-use crate::postgres_pool::{Pool, RowError, TransactionError};
+use crate::postgres_pool::{Pool, RowError, Transaction, TransactionError};
+use crate::session_variables::SessionVariableTransfer;
+
+const LIVE_RUN: &str = "run.status IN ('pending', 'running')";
+const LIVE_CHILD_SCOPE: &str = "child.agent_run_id = run.id AND child.project_id = $2
+    AND ($3::uuid IS NULL OR (run.machine_id = $3 AND child.machine_id = $3))";
 
 /// Return the session a run-bound capability now speaks for.
 ///
@@ -34,18 +39,15 @@ pub async fn live_run_child(
     project_id: Uuid,
     machine: Option<Uuid>,
 ) -> Result<Option<Uuid>, TransactionError> {
+    let query = format!(
+        "SELECT run.child_session_id FROM agent_runs run
+         JOIN sessions child ON child.id = run.child_session_id
+         WHERE run.id = $1 AND {LIVE_RUN} AND {LIVE_CHILD_SCOPE}"
+    );
     let row = pool
         .transaction(None, async |tx| {
-            tx.query_opt(
-                "SELECT run.child_session_id FROM agent_runs run
-                 JOIN sessions child ON child.id = run.child_session_id
-                 WHERE run.id = $1 AND run.status IN ('pending', 'running')
-                   AND child.agent_run_id = run.id AND child.project_id = $2
-                   AND ($3::uuid IS NULL
-                        OR (run.machine_id = $3 AND child.machine_id = $3))",
-                &[&run_id, &project_id, &machine],
-            )
-            .await
+            tx.query_opt(&query, &[&run_id, &project_id, &machine])
+                .await
         })
         .await?;
     match row {
@@ -54,4 +56,70 @@ pub async fn live_run_child(
         )),
         None => Ok(None),
     }
+}
+
+/// Verify the session a run-bound capability may write variables for in this transaction.
+/// A mutual child takes precedence. Without one, only the credential session's own backlink
+/// authorizes a write. A foreign binding or an ended run cannot authorize either session.
+/// The caller must use the returned ID before committing the same fenced transaction.
+pub async fn verified_run_session_for_variable_write(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    session_id: Uuid,
+    project_id: Uuid,
+    machine_id: Uuid,
+) -> Result<Option<Uuid>, TransactionError> {
+    // Read the pointer to determine which variable locks to take. Its value is verified
+    // again under row locks. Clear takes these advisory locks before locking session rows.
+    let Some(run) = tx
+        .query_opt(
+            "SELECT child_session_id FROM agent_runs WHERE id = $1",
+            &[&run_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let child_id: Option<Uuid> = run.try_get(0).map_err(RowError::from)?;
+    tx.acquire_lock(&SessionVariableTransfer::new(
+        std::iter::once(session_id).chain(child_id),
+    ))
+    .await?;
+
+    // Keep both sides of the binding stable through the write. If a concurrent writer owns a
+    // conflicting row lock, propagate the database error apart from any identity refusal.
+    let query = format!(
+        "WITH locked_run AS MATERIALIZED (
+             SELECT run.id, run.child_session_id, run.machine_id FROM agent_runs run
+             WHERE run.id = $1 AND {LIVE_RUN} AND run.machine_id = $3
+               AND run.child_session_id IS NOT DISTINCT FROM $5
+             FOR SHARE NOWAIT
+         ), locked_sessions AS MATERIALIZED (
+             SELECT id, agent_run_id, project_id, machine_id FROM sessions
+             WHERE id = $4 OR id = $5
+             FOR SHARE NOWAIT
+         )
+         SELECT CASE WHEN {LIVE_CHILD_SCOPE} THEN child.id END AS live_child,
+                COALESCE(signed.agent_run_id = run.id, FALSE) AS own_backlink
+         FROM locked_run run
+         JOIN locked_sessions signed ON signed.id = $4
+         LEFT JOIN locked_sessions child ON child.id = run.child_session_id
+         WHERE signed.project_id = $2 AND signed.machine_id = $3
+           AND (signed.agent_run_id IS NULL OR signed.agent_run_id = run.id)
+           AND (run.child_session_id IS NULL
+                OR (child.project_id = $2 AND child.machine_id = $3
+                    AND (child.agent_run_id IS NULL OR child.agent_run_id = run.id)))"
+    );
+    let Some(binding) = tx
+        .query_opt(
+            &query,
+            &[&run_id, &project_id, &machine_id, &session_id, &child_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let live_child: Option<Uuid> = binding.try_get("live_child").map_err(RowError::from)?;
+    let own_backlink: bool = binding.try_get("own_backlink").map_err(RowError::from)?;
+    Ok(live_child.or(own_backlink.then_some(session_id)))
 }
