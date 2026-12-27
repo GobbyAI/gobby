@@ -350,6 +350,8 @@ mod mcp_gateway;
 mod mem2_dispatch_gateway;
 mod memory_cutover;
 mod memory_dream;
+#[cfg(unix)]
+mod memory_native;
 
 #[cfg(unix)]
 mod config_patch_authorization;
