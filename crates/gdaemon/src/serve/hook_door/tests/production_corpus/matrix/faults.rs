@@ -264,7 +264,7 @@ fn production_hook_corpus_deferred_start_survives_link_read_outage() {
         ensure!(status == StatusCode::OK, "prompt setup did not materialize");
         replay.observation.take();
         let session = active_session_id(&pool, &replay, &row).await?;
-        let task = Uuid::new_v4().to_string();
+        let task = Uuid::new_v4();
         let client = pool.get().await?;
         client.execute(
             "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'Synthetic claim', 1)",
