@@ -79,12 +79,13 @@ pub const OPERATOR_RECORDS: [&str; 3] = [
 /// refuses them, so a user's rule effect, step handler, inline success variable or registry
 /// variable that sets one is refused where Python accepts it. The runtime's own writers write
 /// them directly.
-pub const RESERVED: [&str; 50] = [
+pub const RESERVED: [&str; 51] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
     "_block_reasons_shown",
     "_handoff_turn_end_pending",
+    crate::chat_rows::WEB_CHAT_CLEARED,
     SRT_RUN_SOCKET_ROOT,
     "consecutive_tool_blocks",
     "contested_terminal_expiry",
