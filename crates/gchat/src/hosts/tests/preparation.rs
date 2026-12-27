@@ -188,6 +188,9 @@ async fn delete_cancels_a_blocked_switch_preparation() -> Result<()> {
 #[tokio::test]
 async fn same_socket_dispatch_reaches_mode_and_stop_during_preparation() -> Result<()> {
     let rig = Rig::new();
+    rig.fake
+        .record_preparation_modes
+        .store(true, Ordering::SeqCst);
     rig.fake.hold_start.store(true, Ordering::SeqCst);
     // The socket dispatches these OnLoop frames serially.
     let dispatch = async {
@@ -197,7 +200,7 @@ async fn same_socket_dispatch_reaches_mode_and_stop_during_preparation() -> Resu
             &rig,
             &rig.connection,
             "set_mode",
-            json!({"type": "set_mode", "conversation_id": ID, "mode": "normal"}),
+            json!({"type": "set_mode", "conversation_id": ID, "mode": "plan"}),
         )
         .await?;
         rig.send("stop_chat", "stop").await;
@@ -213,15 +216,32 @@ async fn same_socket_dispatch_reaches_mode_and_stop_during_preparation() -> Resu
             .pending_configuration(ID)
             .and_then(|config| config.mode)
             .as_deref(),
-        Some("normal"),
+        Some("plan"),
     );
     assert_interrupted(&rig.frames());
 
     rig.fake.hold_start.store(false, Ordering::SeqCst);
     rig.send("chat_message", SECOND).await;
-    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    assert_prompt_mode(&rig, SECOND, ChatMode::Plan).await?;
     assert_eq!(stream_calls(&rig), [format!("stream {SECOND}")]);
-    rig.fake.finish.notify_one();
+    assert_eq!(
+        *rig.fake.mode_writes.lock().unwrap(),
+        [(
+            rig.connection.caller.clone(),
+            SESSION.to_owned(),
+            ChatMode::Plan
+        )]
+    );
+    let calls = rig.fake.calls();
+    let save = calls
+        .iter()
+        .position(|call| call == "persist mode")
+        .context("the successor must save the retained Plan mode")?;
+    let start = calls
+        .iter()
+        .rposition(|call| call == "start claude")
+        .context("the successor must launch")?;
+    assert!(save < start, "save Plan before launching the successor");
     Ok(())
 }
 

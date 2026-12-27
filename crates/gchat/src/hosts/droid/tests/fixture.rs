@@ -297,7 +297,10 @@ impl Fixture {
 
     #[cfg(unix)]
     pub(super) async fn settle_cancelled_turn(&self) {
-        self.runtime.interrupt(&target()).await;
+        self.runtime
+            .interrupt(&target())
+            .await
+            .expect("interrupt turn");
     }
 
     pub(super) fn fail_child_stops(&self, count: usize) {

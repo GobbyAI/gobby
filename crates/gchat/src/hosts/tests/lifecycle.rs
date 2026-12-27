@@ -176,7 +176,10 @@ async fn disconnect_and_configuration_cancel_interrupt_once_and_revoke_hooks() {
             rig.runtime.disconnect_turns(rig.connection.id).await;
         } else {
             let live = rig.runtime.conversation(ID).unwrap();
-            rig.runtime.cancel_configured_turn(ID, &live).await;
+            rig.runtime
+                .cancel_configured_turn(ID, &live)
+                .await
+                .expect("cancel configured turn");
         }
         tokio::time::timeout(WAIT, rig.fake.interrupted.notified())
             .await

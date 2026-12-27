@@ -446,10 +446,8 @@ impl ChatRuntime {
 
         let change = match request {
             Request::Mode(mode) => {
-                if preparing.is_none()
-                    && let Some((live, config)) = &live
-                {
-                    self.change_live_mode(caller, id, live, config, mode)
+                if let Some((live, config)) = &live {
+                    self.change_live_mode(caller, id, live, config, mode, preparing.is_some())
                         .await?;
                 } else {
                     pending.mode = Some(mode.as_str().into());
@@ -543,7 +541,10 @@ impl ChatRuntime {
             let id = conversation;
             let result = async {
                 if let Some(target) = &preparing {
-                    runtime.interrupt_preparation(target).await;
+                    runtime
+                        .interrupt_preparation(target)
+                        .await
+                        .map_err(ConfigError::invalid)?;
                 }
                 if let Some((live, _)) = &live {
                     let host = runtime.config_host()?;
@@ -554,7 +555,10 @@ impl ChatRuntime {
                         },
                     )
                     .await?;
-                    runtime.cancel_configured_turn(&id, live).await;
+                    runtime
+                        .cancel_configured_turn(&id, live)
+                        .await
+                        .map_err(ConfigError::invalid)?;
                     host.apply(
                         &caller,
                         ConfigEffect::StopConversation {
@@ -647,24 +651,27 @@ impl ChatRuntime {
         live: &LiveConversation,
         config: &LiveConfig,
         mode: ChatMode,
+        preparing: bool,
     ) -> Result<(), ConfigError> {
         if config.mode == mode && !self.state().unsettled_modes.contains(id) {
             self.state().provider_modes.remove(id);
             return Ok(());
         }
-        let host = self.config_host()?;
         // An error or cancellation can occur after the provider applies the change.
         // Keep reconciling requests, including requests for the old mode, until
         // provider permissions and stored variables have both been updated.
         self.state().unsettled_modes.insert(id.into());
-        host.apply(
-            caller,
-            ConfigEffect::SyncLiveMode {
-                conversation_id: id,
-                mode,
-            },
-        )
-        .await?;
+        let host = self.config_host()?;
+        if !preparing {
+            host.apply(
+                caller,
+                ConfigEffect::SyncLiveMode {
+                    conversation_id: id,
+                    mode,
+                },
+            )
+            .await?;
+        }
         if mode != ChatMode::Plan {
             host.apply(
                 caller,
@@ -674,14 +681,8 @@ impl ChatRuntime {
             )
             .await?;
         }
-        host.apply(
-            caller,
-            ConfigEffect::PersistModeVariables {
-                session_id: &live.session_id,
-                mode,
-            },
-        )
-        .await?;
+        self.persist_turn_mode(caller, &live.session_id, mode)
+            .await?;
         let mut state = self.state();
         if let Some((_, config)) = state.conversations.get_mut(id) {
             config.mode = mode;
@@ -689,6 +690,20 @@ impl ChatRuntime {
         state.provider_modes.remove(id);
         state.unsettled_modes.remove(id);
         Ok(())
+    }
+
+    pub(crate) async fn persist_turn_mode(
+        &self,
+        caller: &Caller,
+        session_id: &str,
+        mode: ChatMode,
+    ) -> Result<(), ConfigError> {
+        self.config_host()?
+            .apply(
+                caller,
+                ConfigEffect::PersistModeVariables { session_id, mode },
+            )
+            .await
     }
 
     async fn validate_agent(

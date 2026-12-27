@@ -8,7 +8,9 @@ use gobby_core::family::websocket::{WsHandlerError, WsSender};
 
 use crate::ws_config::{ChatMode, ConfigTarget};
 use crate::ws_heartbeat::{ChatRuntime, caller_permits};
-use crate::ws_turn::{PROVIDERS, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error};
+use crate::ws_turn::{
+    PROVIDERS, TurnDelivery, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error,
+};
 
 const UNAVAILABLE: &str = "Chat target is unavailable";
 
@@ -93,7 +95,14 @@ impl ChatRuntime {
             injected_context: None,
         };
         let finished = self
-            .admit_preparation(&host, request, Arc::clone(&sink), None, None, lock)
+            .admit_preparation(
+                &host,
+                request,
+                TurnDelivery::new(sink, None),
+                caller,
+                None,
+                lock,
+            )
             .await;
         drop(guard);
         // Dropping `finished` with this future makes the turn's own task stop it.
@@ -232,7 +241,7 @@ impl ChatRuntime {
         // A caller reset stops the runtime without SessionEnd, as Python's
         // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
-        self.interrupt(target).await;
+        self.interrupt(target).await?;
         host.end(target, TurnEnd::Reset).await?;
         let mut state = self.state();
         state.conversations.remove(conversation_id);

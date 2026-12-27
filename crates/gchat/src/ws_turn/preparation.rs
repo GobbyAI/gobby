@@ -1,4 +1,6 @@
 use super::*;
+use crate::ws_config::ChatMode;
+use gobby_core::admission::Caller;
 use tokio::sync::Mutex;
 
 pub(crate) struct PendingTurn {
@@ -6,7 +8,8 @@ pub(crate) struct PendingTurn {
     pub(super) target: TurnIdentity,
     token: Arc<()>,
     cancellation: watch::Sender<Option<Cancellation>>,
-    finished: watch::Receiver<()>,
+    finished: watch::Receiver<Option<Result<(), String>>>,
+    host: Arc<dyn TurnHost>,
 }
 
 pub(super) struct Prepared {
@@ -16,15 +19,16 @@ pub(super) struct Prepared {
     pub(super) previous_model: Option<String>,
     pub(super) selected: bool,
     pub(super) switch_failed: bool,
+    pub(super) saved_mode: Option<ChatMode>,
 }
 
-pub(super) struct TurnDelivery {
+pub(crate) struct TurnDelivery {
     pub(super) sender: Arc<dyn WsSender>,
     pub(super) connection: Option<WsConnection>,
 }
 
 impl TurnDelivery {
-    pub(super) fn new(sender: Arc<dyn WsSender>, connection: Option<&WsConnection>) -> Self {
+    pub(crate) fn new(sender: Arc<dyn WsSender>, connection: Option<&WsConnection>) -> Self {
         Self {
             sender,
             connection: connection.map(|socket| WsConnection {
@@ -80,6 +84,7 @@ pub(super) async fn prepare(
         previous_model,
         selected,
         switch_failed,
+        saved_mode: None,
     })
 }
 
@@ -89,28 +94,27 @@ impl ChatRuntime {
         &self,
         host: &Arc<dyn TurnHost>,
         mut request: TurnRequest,
-        sender: Arc<dyn WsSender>,
-        connection: Option<&WsConnection>,
+        delivery: TurnDelivery,
+        caller: &Caller,
         effort: Option<&str>,
         lock: Arc<Mutex<()>>,
     ) -> oneshot::Receiver<Result<(), WsHandlerError>> {
-        let owner = connection.map_or(TurnOwner::Caller, |socket| TurnOwner::Connection(socket.id));
+        let owner = delivery.owner();
         let (mut ended, receiver) = oneshot::channel();
         let target = &request.target;
-        self.cancel_pending_preparation(target, Cancellation::Interrupted)
-            .await;
         if let Err(message) = self.supersede_running(host.as_ref(), target, owner).await {
-            let result = preparation_error(sender.as_ref(), &request, owner, &message).await;
+            let result =
+                preparation_error(delivery.sender.as_ref(), &request, owner, &message).await;
             let _ = ended.send(result);
             return receiver;
         }
         let launched = self.is_launch(target);
         let host = host.clone();
         let effort = effort.map(str::to_owned);
-        let delivery = TurnDelivery::new(sender, connection);
+        let caller = caller.clone();
         let reopen = self.preparation_handle();
         let (cancellation, mut interrupted) = watch::channel(None);
-        let (completion, finished) = watch::channel(());
+        let (completion, finished) = watch::channel(None);
         let token = Arc::new(());
         self.state().pending_turns.insert(
             target.conversation_id.clone(),
@@ -120,15 +124,67 @@ impl ChatRuntime {
                 token: token.clone(),
                 cancellation,
                 finished,
+                host: host.clone(),
             },
         );
         tokio::spawn(async move {
-            let _completion = completion;
             let target = request.target.clone();
             let selection = host.preparation_selection(&target);
             let abandoned = owner == TurnOwner::Caller;
             let mut host_started = false;
+            let id = &target.conversation_id;
+            let mut mode_unsettled = false;
+            let mut cleanup_failure = None;
             loop {
+                let mut saved_mode = None;
+                if reopen().is_some_and(|runtime| runtime.state().unsettled_modes.contains(id)) {
+                    mode_unsettled = true;
+                    break;
+                }
+                if request.live_config.is_none()
+                    && request
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.mode.is_some())
+                {
+                    let _guard = tokio::select! {
+                        biased;
+                        _ = interrupted.changed() => break,
+                        () = ended.closed(), if abandoned => break,
+                        guard = lock.clone().lock_owned() => guard,
+                    };
+                    let Some(runtime) = reopen() else {
+                        break;
+                    };
+                    if interrupted.borrow().is_some()
+                        || (abandoned && ended.is_closed())
+                        || !runtime.is_pending_generation(&target, &token)
+                        || !runtime.pending_project_matches(id, Some(&target.project_id))
+                    {
+                        break;
+                    }
+                    request.pending = runtime.pending_configuration(id);
+                    let mode = request
+                        .pending
+                        .as_ref()
+                        .and_then(|pending| pending.mode.as_deref().and_then(ChatMode::parse));
+                    if let Some(mode) = mode {
+                        let saved = runtime
+                            .persist_turn_mode(&caller, &target.session_id, mode)
+                            .await;
+                        if interrupted.borrow().is_some() || (abandoned && ended.is_closed()) {
+                            break;
+                        }
+                        if saved.is_err() {
+                            let result = chat_preparation_error(&delivery, &request).await;
+                            runtime.remove_pending_generation(&target, &token);
+                            completion.send_replace(Some(Ok(())));
+                            let _ = ended.send(result);
+                            return;
+                        }
+                    }
+                    saved_mode = mode;
+                }
                 let prepared = tokio::select! {
                     biased;
                     _ = interrupted.changed() => None,
@@ -141,6 +197,10 @@ impl ChatRuntime {
                 host_started |= prepared
                     .as_ref()
                     .is_ok_and(|prepared| prepared.host_started);
+                if reopen().is_some_and(|runtime| runtime.state().unsettled_modes.contains(id)) {
+                    mode_unsettled = true;
+                    break;
+                }
                 let guard = tokio::select! {
                     biased;
                     _ = interrupted.changed() => break,
@@ -150,7 +210,6 @@ impl ChatRuntime {
                 let Some(runtime) = reopen() else {
                     break;
                 };
-                let id = &target.conversation_id;
                 if interrupted.borrow().is_some()
                     || (abandoned && ended.is_closed())
                     || !runtime.is_pending_generation(&target, &token)
@@ -158,11 +217,19 @@ impl ChatRuntime {
                 {
                     break;
                 }
+                if runtime.state().unsettled_modes.contains(id) {
+                    mode_unsettled = true;
+                    break;
+                }
                 let pending = runtime.pending_configuration(id);
-                if prepared.is_ok() && pending != request.pending {
+                let live_config = runtime.live_configuration(id);
+                if prepared.is_ok()
+                    && (pending != request.pending || live_config != request.live_config)
+                {
                     // A mode change can be admitted while loading. Start again with that
                     // configuration before exposing a prompt to the previous permissions.
                     request.pending = pending;
+                    request.live_config = live_config;
                     drop(guard);
                     drop(runtime);
                     match host
@@ -170,26 +237,16 @@ impl ChatRuntime {
                         .await
                     {
                         Ok(()) => continue,
-                        Err(_) if interrupted.borrow().is_some() => break,
                         Err(message) => {
-                            if let Some(runtime) = reopen() {
-                                runtime.remove_pending_generation(&target, &token);
-                            }
-                            let result = preparation_error(
-                                delivery.sender.as_ref(),
-                                &request,
-                                owner,
-                                &message,
-                            )
-                            .await;
-                            let _ = ended.send(result);
-                            return;
+                            cleanup_failure = Some(message);
+                            break;
                         }
                     }
                 }
                 let mut ended = Some(ended);
                 let outcome = match prepared {
-                    Ok(prepared) => {
+                    Ok(mut prepared) => {
+                        prepared.saved_mode = saved_mode;
                         runtime
                             .launch_selected_turn(
                                 &host,
@@ -203,7 +260,6 @@ impl ChatRuntime {
                     }
                     Err(message) => Err(message),
                 };
-                runtime.remove_pending_generation(&target, &token);
                 if let Err(message) = outcome {
                     let result =
                         preparation_error(delivery.sender.as_ref(), &request, owner, &message)
@@ -212,36 +268,57 @@ impl ChatRuntime {
                         let _ = ended.send(result);
                     }
                 }
+                runtime.remove_pending_generation(&target, &token);
+                completion.send_replace(Some(Ok(())));
                 return;
             }
-            let configuration_changed = reopen().is_some_and(|runtime| {
-                runtime.pending_configuration(&target.conversation_id) != request.pending
-            });
-            if host
-                .cancel_preparation(
-                    &target,
-                    selection.as_ref(),
-                    configuration_changed || host_started,
-                )
-                .await
-                .is_err()
-            {
-                tracing::warn!("Chat preparation cleanup failed");
-            }
-            let frame = json!({
-                "type": "chat_stream", "request_id": request.request_id,
-                "conversation_id": target.conversation_id,
-                "message_id": request.message_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
-                "content": "", "done": true, "interrupted": true,
-            });
-            if owner == TurnOwner::Caller {
-                let _ = timeout(LIFECYCLE_DEADLINE, send(delivery.sender.as_ref(), frame)).await;
+            let configuration_changed = mode_unsettled
+                || reopen().is_some_and(|runtime| {
+                    runtime.pending_configuration(id) != request.pending
+                        || runtime.live_configuration(id) != request.live_config
+                });
+            let cleanup = match cleanup_failure {
+                Some(message) => Err(message),
+                None => {
+                    host.cancel_preparation(
+                        &target,
+                        selection.as_ref(),
+                        configuration_changed || host_started,
+                    )
+                    .await
+                }
+            };
+            let preparation_failure = if mode_unsettled {
+                Some("Chat mode is unsettled")
+            } else if interrupted.borrow().is_none() && !(abandoned && ended.is_closed()) {
+                cleanup.as_ref().err().map(String::as_str)
             } else {
-                enqueue_direct(delivery.sender.as_ref(), frame);
+                None
+            };
+            if let Some(message) = preparation_failure {
+                let result =
+                    preparation_error(delivery.sender.as_ref(), &request, owner, message).await;
+                let _ = ended.send(result);
+            } else {
+                let frame = json!({
+                    "type": "chat_stream", "request_id": request.request_id,
+                    "conversation_id": target.conversation_id,
+                    "message_id": request.message_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    "content": "", "done": true, "interrupted": true,
+                });
+                if owner == TurnOwner::Caller {
+                    let _ =
+                        timeout(LIFECYCLE_DEADLINE, send(delivery.sender.as_ref(), frame)).await;
+                } else {
+                    enqueue_direct(delivery.sender.as_ref(), frame);
+                }
             }
-            if let Some(runtime) = reopen() {
+            if cleanup.is_ok()
+                && let Some(runtime) = reopen()
+            {
                 runtime.remove_pending_generation(&target, &token);
             }
+            completion.send_replace(Some(cleanup));
         });
         receiver
     }
@@ -313,21 +390,42 @@ impl ChatRuntime {
         &self,
         target: &TurnIdentity,
         reason: Cancellation,
-    ) -> bool {
-        let mut finished = {
+    ) -> Result<bool, String> {
+        let (mut finished, host, token, retry) = {
             let state = self.state();
             let Some(turn) = state
                 .pending_turns
                 .get(&target.conversation_id)
                 .filter(|turn| turn.target == *target)
             else {
-                return false;
+                return Ok(false);
+            };
+            let retry = match turn.finished.borrow().as_ref() {
+                Some(Ok(())) => return Ok(true),
+                Some(Err(_)) => true,
+                None => turn.finished.has_changed().is_err(),
             };
             signal_cancellation(&turn.cancellation, reason);
-            turn.finished.clone()
+            (
+                turn.finished.clone(),
+                turn.host.clone(),
+                turn.token.clone(),
+                retry,
+            )
         };
-        let _ = finished.changed().await;
-        true
+        if retry {
+            host.end(target, TurnEnd::Stop).await?;
+            self.remove_pending_generation(target, &token);
+            return Ok(true);
+        }
+        finished
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| "Chat preparation cleanup could not be confirmed".to_owned())?
+            .as_ref()
+            .expect("wait_for returned the cleanup result")
+            .clone()?;
+        Ok(true)
     }
 }
 
@@ -340,7 +438,26 @@ async fn preparation_error(
     if owner == TurnOwner::Caller {
         return error(sender, &request.request_id, message).await;
     }
-    let frame = chat_error_frame(
+    enqueue_direct(sender, preparation_error_frame(request));
+    Ok(())
+}
+
+async fn chat_preparation_error(
+    delivery: &TurnDelivery,
+    request: &TurnRequest,
+) -> Result<(), WsHandlerError> {
+    let frame = preparation_error_frame(request);
+    if delivery.connection.is_none() {
+        return timeout(LIFECYCLE_DEADLINE, send(delivery.sender.as_ref(), frame))
+            .await
+            .map_err(|_| WsHandlerError)?;
+    }
+    enqueue_direct(delivery.sender.as_ref(), frame);
+    Ok(())
+}
+
+fn preparation_error_frame(request: &TurnRequest) -> Value {
+    chat_error_frame(
         request,
         &request
             .message_id
@@ -348,7 +465,5 @@ async fn preparation_error(
             .unwrap_or_else(|| Uuid::new_v4().to_string()),
         "INTERNAL_ERROR",
         "Failed to start chat session. Please try again.",
-    );
-    enqueue_direct(sender, frame);
-    Ok(())
+    )
 }

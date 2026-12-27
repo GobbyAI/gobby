@@ -542,7 +542,13 @@ async fn cancellation_interrupts_the_accepted_turn_once() {
         result = &mut turn => panic!("turn ended before cancellation: {result:?}"),
         ready = accepted => ready.expect("provider must accept the prompt"),
     }
-    assert!(fixture.runtime.interrupt(&target()).await);
+    assert!(
+        fixture
+            .runtime
+            .interrupt(&target())
+            .await
+            .expect("interrupt turn")
+    );
     assert_eq!(
         tokio::time::timeout(LIMIT, turn).await.unwrap(),
         CallerTurnEnd::Interrupted,

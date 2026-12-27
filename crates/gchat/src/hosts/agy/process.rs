@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
+use super::super::connect_task::{ConnectCancel, ConnectTask};
 use super::super::state::STOP_LIMIT;
 use super::launch::{Prepared, SandboxCleanup};
 use crate::turn_output::TurnStreamError;
@@ -161,14 +163,41 @@ fn connection<E>(_error: E) -> TurnStreamError {
 pub(super) struct Slot {
     process: Arc<Mutex<Option<Process>>>,
     cancel: watch::Sender<bool>,
+    launch_cancel: ConnectCancel,
+    launch: Mutex<ConnectTask<Option<Process>>>,
 }
 
 impl Slot {
-    pub(super) fn new(process: Process) -> Self {
+    pub(super) fn launch<F>(spawn: impl FnOnce(ConnectCancel) -> F) -> Self
+    where
+        F: Future<Output = Option<Process>> + Send + 'static,
+    {
+        let launch_cancel = ConnectCancel::new();
+        let mut launch = ConnectTask::default();
+        launch.spawn(spawn(launch_cancel.clone()));
         Self {
-            process: Arc::new(Mutex::new(Some(process))),
+            process: Arc::new(Mutex::new(None)),
             cancel: watch::Sender::new(false),
+            launch_cancel,
+            launch: Mutex::new(launch),
         }
+    }
+
+    async fn join_launch(&self, process: &mut Option<Process>) -> Result<(), TurnStreamError> {
+        if let Some(connected) = self.launch.lock().await.join().await.map_err(connection)? {
+            *process = connected;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish_launch(&self) -> Result<bool, TurnStreamError> {
+        let mut process = self.process.lock().await;
+        self.join_launch(&mut process).await?;
+        Ok(!self.launch_cancelled() && process.as_ref().is_some_and(Process::has_prompt_pipes))
+    }
+
+    pub(super) fn launch_cancelled(&self) -> bool {
+        self.launch_cancel.is_cancelled()
     }
 
     pub(super) fn needs_launch(&self) -> bool {
@@ -196,8 +225,10 @@ impl Slot {
     }
 
     pub(super) async fn stop(&self) -> Result<(), TurnStreamError> {
+        self.launch_cancel.cancel();
         self.cancel.send_replace(true);
         let mut process = self.process.lock().await;
+        self.join_launch(&mut process).await?;
         stop_process(&mut process).await
     }
 
