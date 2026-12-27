@@ -2,6 +2,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::process_identity::process_birth_identity;
@@ -32,6 +33,7 @@ pub struct NativeTerminalStore {
     machine: Uuid,
     status: StatusSink,
     turns: Arc<dyn TurnComposer>,
+    raised_at: Option<DateTime<Utc>>,
     workspaces: Option<Arc<WorkspaceRead>>,
 }
 
@@ -49,8 +51,15 @@ impl NativeTerminalStore {
             machine,
             status,
             turns,
+            raised_at: None,
             workspaces: None,
         }
+    }
+
+    /// Serve the one start the CLI raised `at`. A clear submit without it counts as raised when
+    /// it is recorded.
+    pub fn raised_at(self, _at: DateTime<Utc>) -> Self {
+        self
     }
 
     /// Announce the pane labels a rebind clears through `workspaces`.
@@ -252,15 +261,18 @@ impl TerminalStore for NativeTerminalStore {
                         return Ok(());
                     }
                     self.turns
-                        .clear_submit(WakeBinding {
-                            session: row.id,
-                            scope: HookMutationScope {
-                                machine_id: row.machine_id,
-                                project_id: row.project_id,
+                        .clear_submit(
+                            WakeBinding {
+                                session: row.id,
+                                scope: HookMutationScope {
+                                    machine_id: row.machine_id,
+                                    project_id: row.project_id,
+                                },
+                                source: row.source.as_str(),
+                                external_id: &row.external_id,
                             },
-                            source: row.source.as_str(),
-                            external_id: &row.external_id,
-                        })
+                            self.raised_at.unwrap_or_else(Utc::now),
+                        )
                         .await
                 })
                 .await

@@ -85,7 +85,8 @@ pub trait CompactionSessions: Sync {
 
 /// Operations delegate to the terminal owner for the authenticated target.
 pub trait CompactionTerminal: Sync {
-    fn record_submit(&self, target: CompactionTarget) -> CompactionEffect<'_>;
+    /// Records the submit of a compaction the provider raised `at`.
+    fn record_submit(&self, target: CompactionTarget, at: DateTime<Utc>) -> CompactionEffect<'_>;
     fn watch_codex_compact(&self, target: CompactionTarget) -> CompactionEffect<'_>;
     fn notify_compact_boundary<'a>(
         &'a self,
@@ -129,7 +130,9 @@ pub async fn pre_compact_with_proof(
     let trigger = event.data.get("trigger").and_then(Value::as_str);
     if matches!(trigger, Some("manual" | "user" | "compact")) {
         if let Some(terminal) = ports.terminal {
-            terminal.record_submit(target).await?;
+            terminal
+                .record_submit(target, super::event_time(event))
+                .await?;
         }
         if let Some(sessions) = ports.sessions {
             if !ports.shutting_down {

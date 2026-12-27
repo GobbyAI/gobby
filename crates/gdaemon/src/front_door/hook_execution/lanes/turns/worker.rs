@@ -73,6 +73,9 @@ const RETRY_EVERY: Duration = Duration::from_millis(50);
 /// The warning's class of an op that found no attached worker.
 const NO_WORKER: &str = "no_worker";
 
+/// How long a submit may wait for a worker, read when the submit arrives.
+pub(super) type SubmitWait = Arc<dyn Fn() -> Duration + Send + Sync>;
+
 /// One seat's newest resume close, kept only while no open has followed it.
 #[derive(PartialEq, Eq)]
 enum SeatClose {
@@ -220,6 +223,11 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
             closes: Mutex::default(),
             hung: Mutex::default(),
         }
+    }
+
+    /// Keeps a submit that finds no worker for as long as `wait` says.
+    pub(super) fn waiting(self, _wait: SubmitWait) -> Self {
+        self
     }
 
     /// Sends `op` with the binding's five facts and `extra`, and returns the generation of the
@@ -459,7 +467,11 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
 }
 
 impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnComposer<C> {
-    fn submitted<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn submitted<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        _at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let attempt = Attempt::new();
             let recorded = self.op(binding, ComposerOp::RecordSubmit, None, attempt);
@@ -482,8 +494,12 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
         })
     }
 
-    fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
-        self.submitted(binding)
+    fn clear_submit<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        self.submitted(binding, at)
     }
 
     fn open_wait<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {

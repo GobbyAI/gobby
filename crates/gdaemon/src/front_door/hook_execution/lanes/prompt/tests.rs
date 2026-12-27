@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -152,6 +152,7 @@ fn event(source: SessionSource, data: Value) -> Result<HookEvent> {
 #[derive(Default)]
 struct Recorder {
     calls: Mutex<Vec<(&'static str, Uuid)>>,
+    submitted_at: Mutex<Vec<DateTime<Utc>>>,
     fail: bool,
 }
 
@@ -187,7 +188,14 @@ impl Recorder {
 }
 
 impl TurnComposer for Recorder {
-    fn submitted<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn submitted<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, Result<()>> {
+        if let Ok(mut times) = self.submitted_at.lock() {
+            times.push(at);
+        }
         self.done("submitted", binding)
     }
 
@@ -199,7 +207,11 @@ impl TurnComposer for Recorder {
         self.done("queued_submitted", binding)
     }
 
-    fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn clear_submit<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, Result<()>> {
         self.done("clear_submit", binding)
     }
 
@@ -439,6 +451,12 @@ fn the_composer_submit_goes_to_the_turn_composer_port() -> Result<()> {
     let event = event(SessionSource::Claude, json!({"prompt": "work"}))?;
     run(effects(&fixture, &ports).composer_submitted(binding(HUB, "claude")?, &event))??;
     assert_eq!(ports.calls(), vec![("submitted", uuid(SESSION)?)]);
+    let raised_at = DateTime::from_timestamp(STARTED, 0).context("the event's time")?;
+    assert_eq!(
+        *ports.submitted_at.lock().expect("submit times"),
+        [raised_at],
+        "the record carries the time of the hook, not of its delivery"
+    );
 
     let failing = Recorder::failing();
     let result =

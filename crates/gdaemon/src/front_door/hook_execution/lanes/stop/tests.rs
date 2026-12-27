@@ -92,7 +92,11 @@ fn unexpected<'a, T>() -> BoxFut<'a, anyhow::Result<T>> {
 }
 
 impl TurnComposer for Recorder {
-    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn submitted<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         unexpected()
     }
 
@@ -108,7 +112,11 @@ impl TurnComposer for Recorder {
         Box::pin(async { Ok(()) })
     }
 
-    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn clear_submit<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         unexpected()
     }
 

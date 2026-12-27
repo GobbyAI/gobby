@@ -153,7 +153,7 @@ fn done<'a>() -> BoxFut<'a, Result<()>> {
 }
 
 impl TurnComposer for Turns {
-    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn submitted<'a>(&'a self, _: WakeBinding<'a>, _: DateTime<Utc>) -> BoxFut<'a, Result<()>> {
         done()
     }
 
@@ -165,7 +165,7 @@ impl TurnComposer for Turns {
         done()
     }
 
-    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>, _: DateTime<Utc>) -> BoxFut<'a, Result<()>> {
         done()
     }
 

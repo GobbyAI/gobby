@@ -853,11 +853,10 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         event.data.remove("attention_metadata");
 
         let turns = lanes.turns();
-        turns.submitted(binding).await?;
-        turns
-            .queued_submitted(binding, chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
-            .await?;
-        turns.clear_submit(binding).await?;
+        let at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        turns.submitted(binding, at).await?;
+        turns.queued_submitted(binding, at).await?;
+        turns.clear_submit(binding, at).await?;
         turns.open_wait(binding).await?;
         turns.close_wait(binding, WaitResolution::Resumed).await?;
         turns.hold(binding, BlockReason::ProviderLimit).await?;

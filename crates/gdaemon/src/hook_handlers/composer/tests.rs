@@ -257,7 +257,7 @@ impl CompactionSessions for GrokSessions<'_> {
 struct TerminalWitness(AtomicUsize);
 
 impl CompactionTerminal for TerminalWitness {
-    fn record_submit(&self, _: CompactionTarget) -> CompactionEffect<'_> {
+    fn record_submit(&self, _: CompactionTarget, _: DateTime<Utc>) -> CompactionEffect<'_> {
         panic!("post-compact cannot submit terminal input")
     }
 

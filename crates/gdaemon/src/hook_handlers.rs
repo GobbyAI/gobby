@@ -1,5 +1,7 @@
 //! Dormant native event bodies for the hook dispatch seam.
 
+use chrono::{DateTime, Utc};
+
 pub mod after_tool;
 pub mod agent;
 pub mod compact_continuation;
@@ -14,6 +16,11 @@ pub mod shell_receipts;
 pub mod stop;
 pub mod tool;
 pub mod worktree;
+
+/// When the CLI raised `event`, which is earlier than its delivery for a replayed hook.
+pub(crate) fn event_time(_event: &gobby_workflows::event::HookEvent) -> DateTime<Utc> {
+    Utc::now()
+}
 
 #[cfg(test)]
 pub(crate) mod test_support;

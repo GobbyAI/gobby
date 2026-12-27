@@ -169,7 +169,11 @@ impl CompactionSummaries for ReplayHost<'_> {
 }
 
 impl CompactionTerminal for ReplayHost<'_> {
-    fn record_submit(&self, _: CompactionTarget) -> CompactionEffect<'_> {
+    fn record_submit(
+        &self,
+        _: CompactionTarget,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> CompactionEffect<'_> {
         Box::pin(async { Ok(()) })
     }
     fn watch_codex_compact(&self, _: CompactionTarget) -> CompactionEffect<'_> {
