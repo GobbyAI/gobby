@@ -26,6 +26,8 @@ use crate::lifecycle::worker_handshake::{
 
 use super::{CronBinding, CronLease, CronRuntime, CronSettings};
 
+mod native_pipelines;
+
 #[test]
 fn workspace_backup_dispatch_requires_native_system_binding() -> Result<()> {
     let pool = Arc::new(gobby_core::postgres_pool::Pool::build(
