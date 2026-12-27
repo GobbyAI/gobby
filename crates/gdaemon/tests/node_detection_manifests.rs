@@ -30,6 +30,14 @@ const ETAG_V2: &str = "\"01f1113634435991a203c30710b590c7b2f644196fffc655437b555
 #[tokio::test]
 async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Result<()> {
     channel_database(async |db| {
+        db.admin
+            .batch_execute(&format!(
+                "CREATE TABLE {schema}.detection_manifests (provider_id text PRIMARY KEY, content text NOT NULL); \
+                 GRANT SELECT ON {schema}.detection_manifests TO gobby_daemon_runtime; \
+                 INSERT INTO {schema}.detection_manifests VALUES ('fixture', 'manifest content')",
+                schema = db.schema,
+            ))
+            .await?;
         let pool = db.pool()?;
         let home = tempfile::tempdir()?;
         std::fs::write(home.path().join("machine_id"), HUB)?;
@@ -92,7 +100,10 @@ async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Re
         let mut admitted = admitted.into_iter();
         let manifests = admitted.next().expect("detection manifest response");
         assert!(manifests.headers().contains_key(ETAG));
-        assert!(json_body(manifests).await?["manifests"].is_array());
+        assert_eq!(
+            json_body(manifests).await?,
+            json!({"manifests": [{"provider_id": "fixture", "content": "manifest content"}]})
+        );
         for response in admitted {
             assert_eq!(json_body(response).await?["detail"], "invalid_body");
         }
@@ -104,8 +115,17 @@ async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Re
             );
         }
 
-        for (machine_header, detail) in [(None, "unsupported_version"), (Some(HUB), "invalid_body")]
-        {
+        let verified_machine = db.machine.to_string();
+        let version = gobby_daemon::node_commands::CONTRACT_VERSION;
+        let checkout = json!({"v": version, "project_id": "not-a-uuid", "root_path": "/fixture"});
+        let mut checkout_with_machine = checkout.clone();
+        checkout_with_machine["machine_id"] = json!(verified_machine);
+        for (machine_header, payload, status, detail) in [
+            (None, &checkout, StatusCode::NOT_FOUND, "project_not_found"),
+            (Some(HUB), &checkout, StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"),
+            (Some(verified_machine.as_str()), &checkout, StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"),
+            (None, &checkout_with_machine, StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"),
+        ] {
             let mut request = Request::builder()
                 .method("POST")
                 .uri("/api/nodes/checkouts")
@@ -115,9 +135,9 @@ async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Re
                 request = request.header("x-gobby-machine-id", machine_header);
             }
             let response = native_door
-                .handle(request.body(Body::from(r#"{"v":0}"#))?, peer, false)
+                .handle(request.body(Body::from(payload.to_string()))?, peer, false)
                 .await;
-            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(response.status(), status);
             assert_eq!(json_body(response).await?["detail"], detail);
         }
         Ok(())
