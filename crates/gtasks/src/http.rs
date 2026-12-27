@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use axum::routing::{delete, get, post};
 use gobby_core::admission::{self, Admission, Caller, Refusal, py_strip, query_pairs, scoped_get};
 use gobby_core::family::FramePublisher;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PooledClient};
 use gobby_core::project::{find_project_root, read_project_id};
 use gobby_core::session_ref::py_isdigit;
 use serde_json::{Value, json};
@@ -183,7 +183,7 @@ fn internal(error: impl Display) -> Failure {
     Failure::Internal
 }
 
-async fn connect(pool: &Reads) -> Result<deadpool_postgres::Client, Failure> {
+async fn connect(pool: &Reads) -> Result<PooledClient, Failure> {
     let pool = pool.as_ref().ok_or(Failure::Unavailable)?;
     pool.get().await.map_err(|error| {
         tracing::warn!(target: "gobby.tasks", "no hub connection for a task read: {error}");

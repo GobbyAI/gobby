@@ -319,7 +319,7 @@ async fn mint_owned(pool: &Pool, principal: &Principal, label: &str) -> anyhow::
 /// A statement that fails, or a row with no owner, which `Machine.from_row` refuses
 /// (`src/gobby/storage/machines.py:79-81`).
 pub(super) async fn machine_owner(
-    client: &deadpool_postgres::Client,
+    client: &deadpool_postgres::ClientWrapper,
     machine_id: &str,
 ) -> anyhow::Result<Option<String>> {
     let row = client

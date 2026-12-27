@@ -8,7 +8,7 @@ use std::process::Command;
 use anyhow::Context as _;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::postgres_pool::{PoolSettings, PooledClient};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
@@ -360,7 +360,7 @@ fn pending(previous: Value) -> Value {
 
 /// Locks the session's row, which every change of its Git operation entries locks first, also one
 /// that then stores nothing.
-async fn hold_entries(pool: &Pool) -> anyhow::Result<deadpool_postgres::Client> {
+async fn hold_entries(pool: &Pool) -> anyhow::Result<PooledClient> {
     let holder = pool.get().await?;
     holder
         .batch_execute(&format!(

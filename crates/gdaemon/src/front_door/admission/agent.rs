@@ -22,7 +22,7 @@ use gobby_core::capability_signing_key::read_capability_signing_key;
 use gobby_core::capability_token::{
     SESSION_TOKEN_KIND, TokenClaims, TokenRefusal, classify_agent_token, verify_expired_agent_token,
 };
-use gobby_core::postgres_pool::{Pool, quote_identifier};
+use gobby_core::postgres_pool::{Pool, PooledClient, quote_identifier};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::auth_schema_for;
 use gobby_core::session_ref;
@@ -321,7 +321,7 @@ impl HubAgentAuthority {
     }
 
     /// A pooled connection, or `AuthorityUnavailable` when none can be had.
-    async fn client(&self) -> Result<deadpool_postgres::Client, AuthorityUnavailable> {
+    async fn client(&self) -> Result<PooledClient, AuthorityUnavailable> {
         self.pool.get().await.map_err(|error| {
             tracing::warn!(error = %error, "agent authority pool unavailable");
             AuthorityUnavailable

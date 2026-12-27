@@ -248,7 +248,7 @@ impl ActiveDaemonLease {
     /// The dedicated lease control plane uses bootstrap credentials, matching
     /// Python's lease connection. RESET ROLE never touches a recyclable session.
     pub(crate) async fn connect(&self, name: &str) -> Result<ClientWrapper> {
-        let client = deadpool_postgres::Object::take(self.pool.get().await?);
+        let client = self.pool.get().await?.detach();
         timeout(OPERATION_TIMEOUT, async {
             // A disconnected backend waiting on a table lock may not observe
             // socket EOF until its statement completes. Bound work server-side
