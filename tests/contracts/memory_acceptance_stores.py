@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from gobby.ai.embedding_switch import managed_embedding_projection
+from gobby.config.runtime import ConfigRuntime
+from gobby.config.runtime_active_state import ActiveStatePublisher
+from gobby.deployment import deployment_token
+from gobby.storage.config_repository import ConfigRepository
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.secrets import SecretStore
 from tests.contracts.corpus_v3 import load_manifest
 from tests.contracts.llm_edge import LlmEdge
 from tests.contracts.pilot_replay import group_startup, select_plan
@@ -71,7 +78,7 @@ def clean_stores(stores: RunStores, before: tuple[set[str], set[str]]) -> None:
         remove_graph(stores)
 
 
-def serve_group(group: str, home: Path, project: Path, machine_id: str) -> None:
+def isolated_fixture_url(home: Path, project: Path) -> str:
     check_test_hub(os.environ["DATABASE_URL"], os.environ)
     url = os.environ["MEMORY_REPLAY_DATABASE_URL"]
     dbname = unquote(urlsplit(url).path.lstrip("/"))
@@ -79,8 +86,45 @@ def serve_group(group: str, home: Path, project: Path, machine_id: str) -> None:
         raise RuntimeError("Memory acceptance requires its Rust harness database")
     check_derived_url(url, dbname)
     home, project = home.resolve(), project.resolve()
-    if home.parent != project.parent or not home.parent.name.startswith("gobby-full-daemon-"):
+    gateway = home.parent == project.parent and home.parent.name.startswith("gobby-full-daemon-")
+    workerless = project == home / "files" and (home / ".memory-no-worker-fixture").is_file()
+    if not gateway and not workerless:
         raise RuntimeError("Memory acceptance requires a disposable home and checkout")
+    return url
+
+
+def publish_active_config(database: PostgresHubDatabase, home: Path) -> int:
+    secrets = SecretStore(database, gobby_home=home)
+    secrets.ensure_ready()
+    repository = ConfigRepository(database, secret_store=secrets)
+    repository.reconcile_registry()
+
+    async def activate() -> int:
+        runtime = ConfigRuntime(
+            repository,
+            managed_resolver=managed_embedding_projection,
+            active_state_publisher=ActiveStatePublisher(database, secrets, deployment_token(home)),
+        )
+        try:
+            snapshot = await runtime.start()
+            return snapshot.revision
+        finally:
+            await runtime.close()
+
+    return asyncio.run(activate())
+
+
+def publish_fixture_config(home: Path, project: Path) -> None:
+    database = PostgresHubDatabase(isolated_fixture_url(home, project))
+    try:
+        revision = publish_active_config(database, home)
+    finally:
+        database.close()
+    print(f"ACTIVE {revision}", flush=True)
+
+
+def serve_group(group: str, home: Path, project: Path, machine_id: str) -> None:
+    url = isolated_fixture_url(home, project)
     startup = group_startup(group, "memory", load_manifest(CORPUS))
     if startup is None:
         raise RuntimeError("Memory recorder group lacks startup")
@@ -116,6 +160,8 @@ def serve_group(group: str, home: Path, project: Path, machine_id: str) -> None:
                 apply_engine_startup(
                     entry, database=database, home=home, project_root=project, machine_id=machine_id
                 )
+                if (home / ".memory-no-worker-fixture").is_file():
+                    publish_active_config(database, home)
             finally:
                 database.close()
             print("READY", flush=True)
@@ -136,6 +182,9 @@ if __name__ == "__main__":
         elif mode == "serve":
             group, home, project, machine_id = args
             serve_group(group, Path(home), Path(project), machine_id)
+        elif mode == "publish":
+            home, project = args
+            publish_fixture_config(Path(home), Path(project))
         else:
             raise ValueError("unknown Memory recorder action")
     except Exception as error:

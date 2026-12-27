@@ -647,7 +647,7 @@ enum ReplayScope<'a> {
     Matrix(Option<&'a str>),
     Isolated(&'a str),
     DreamWithoutDefinition,
-    RecorderGroup(&'a [String]),
+    RecorderGroup(&'a [String], Option<&'a str>),
     SyntheticProbes,
 }
 
@@ -680,7 +680,7 @@ impl ReplayScope<'_> {
                     .chain(http_admission_cases()?.into_values())
                     .collect())
             }
-            Self::RecorderGroup(names) => Ok(Self::Matrix(None)
+            Self::RecorderGroup(names, caller) => Ok(Self::Matrix(caller)
                 .cases()?
                 .into_iter()
                 .filter(|case| {
@@ -817,7 +817,7 @@ fn replay_recorded_cases(
                 .context("recorded memory case must have a name")
         })
         .collect::<Result<_>>()?;
-    let corpus_names: Vec<_> = if let ReplayScope::RecorderGroup(names) = scope {
+    let corpus_names: Vec<_> = if let ReplayScope::RecorderGroup(names, _) = scope {
         ensure!(
             names.len() == case_names.len(),
             "incomplete Memory recorder group"
@@ -882,13 +882,13 @@ fn replay_recorded_cases(
         .arg(target.project)
         .arg(target.pid.to_string())
         .args(paths);
-    if let ReplayScope::Matrix(Some(caller)) = scope {
+    if let ReplayScope::Matrix(Some(caller)) | ReplayScope::RecorderGroup(_, Some(caller)) = scope {
         client.env("MEMORY_REPLAY_MCP_CALLER", caller);
     }
     if matches!(scope, ReplayScope::DreamWithoutDefinition) {
         client.env("MEMORY_REPLAY_MISSING_DEFINITION", "1");
     }
-    if matches!(scope, ReplayScope::RecorderGroup(_)) {
+    if matches!(scope, ReplayScope::RecorderGroup(..)) {
         client.env("MEMORY_REPLAY_RECORDER_STORES", "1");
     }
     let output = client
@@ -1251,9 +1251,12 @@ struct NoWorker {
 }
 
 impl NoWorker {
-    fn start(database_url: &str, hub: bool, dependencies: &MemoryDependencies) -> Result<Self> {
+    fn start(
+        database_url: &str,
+        hub: bool,
+        configure: impl FnOnce(&FixtureRoot) -> Result<()>,
+    ) -> Result<Self> {
         let root = FixtureRoot::new(database_url);
-        dependencies.configure(database_url, root.path())?;
         let bootstrap_path = root.bootstrap_path();
         let mut bootstrap: Value = serde_json::from_slice(&fs::read(&bootstrap_path)?)?;
         bootstrap["hub"] = json!(hub);
@@ -1263,6 +1266,8 @@ impl NoWorker {
         fs::write(bootstrap_path, serde_json::to_vec(&bootstrap)?)?;
         fs::write(root.path().join("machine_id"), SEED_MACHINE_ID)?;
         fs::write(root.path().join(".memory-no-worker-fixture"), [])?;
+        configure(&root)?;
+        verify_active_memory_config(database_url, root.path())?;
 
         let mut command = fixture_command(&std::env::current_exe()?, root.path());
         assert_fixture_isolation(&root, &command);
@@ -1381,6 +1386,56 @@ fn seed_startup(database_url: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn publish_memory_config(database_url: &str, home: &Path, project: &Path) -> Result<()> {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new(checkout_python(&repo))
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home)
+        .env("GOBBY_HOME", home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("DATABASE_URL", std::env::var("DATABASE_URL")?)
+        .env("MEMORY_REPLAY_DATABASE_URL", database_url)
+        .args(["-m", "tests.contracts.memory_acceptance_stores", "publish"])
+        .arg(home)
+        .arg(project)
+        .stderr(Stdio::null())
+        .output()
+        .context("publish isolated Memory configuration")?;
+    let receipt = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success()
+            && receipt
+                .trim()
+                .strip_prefix("ACTIVE ")
+                .and_then(|revision| revision.parse::<u64>().ok())
+                .is_some(),
+        "Memory configuration publication failed: {}",
+        RecorderStores::failure_line(&receipt),
+    );
+    Ok(())
+}
+
+pub(super) fn verify_active_memory_config(database_url: &str, home: &Path) -> Result<()> {
+    let token = gobby_core::grant::deployment_token(home);
+    let mut connection = connect_readwrite_without_grant(database_url)?;
+    let row = connection
+        .query_opt(
+            "SELECT revision, state::text FROM config_active_state WHERE deployment_token = $1",
+            &[&token],
+        )?
+        .context("isolated Memory configuration was not published")?;
+    let revision: i64 = row.get(0);
+    let document: gobby_runtime::config::StateDocument = serde_json::from_str(row.get(1))
+        .map_err(|_| anyhow::anyhow!("the published Memory configuration is unreadable"))?;
+    ensure!(
+        document.active_values.contains_key("databases.qdrant.url"),
+        "the published configuration lacks the isolated Memory vector store"
+    );
+    eprintln!("Active Memory configuration revision {revision} verified");
+    Ok(())
+}
+
 fn seed_inline_memory_rule(database_url: &str) -> Result<()> {
     let mut db = connect_readwrite_without_grant(database_url)?;
     let rule = json!({
@@ -1488,20 +1543,14 @@ fn reject_rest_transport_identity(serve: &NoWorker, database_url: &str) -> Resul
 
 fn replay_without_worker(
     database_url: &str,
-    hub: bool,
+    serve: NoWorker,
     scope: ReplayScope<'_>,
 ) -> Result<Vec<Value>> {
-    seed_startup(database_url)?;
-    if matches!(scope, ReplayScope::Matrix(None)) {
-        seed_inline_memory_rule(database_url)?;
-    }
-    let dependencies = MemoryDependencies::start()?;
-    let serve = NoWorker::start(database_url, hub, &dependencies)?;
     let key = read_hub_database_bootstrap_file(&serve.root.bootstrap_path())?
         .and_then(|bootstrap| bootstrap.api_key)
         .context("the isolated daemon must publish an operator API key")?;
     let home = serve.recorder_home()?;
-    let inline = if matches!(scope, ReplayScope::Matrix(None)) {
+    let inline = if matches!(scope, ReplayScope::SyntheticProbes) {
         reject_rest_transport_identity(&serve, database_url)?;
         Some(write_inline_memory_case(&home)?)
     } else {
@@ -1522,27 +1571,39 @@ fn replay_without_worker(
     );
     serve.assert_backend_off();
     serve.stop()?;
-    let failures = result?;
-    if matches!(scope, ReplayScope::Isolated(INVALIDATE)) {
-        let vectors = dependencies.vectors.lock().expect("collection state");
-        assert!(
-            failures.is_empty(),
-            "Native invalidate receipts: {failures:?}\nQdrant requests: {vectors:?}"
-        );
-        assert!(
-            matches!(
-                vectors.point_deletes.as_slice(),
-                [(path, true)] if path == "/collections/memories/points/delete"
-            ) && vectors.deletes.is_empty(),
-            "Native invalidate must clear all points in the memories collection and preserve it: {vectors:?}"
-        );
-    }
-    Ok(failures)
+    result
 }
 
 fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
-    let database = ready_database().context("Memory replay requires the isolated test database")?;
-    let failures = replay_without_worker(database.url(), hub, scope)?;
+    let failures = if let ReplayScope::Matrix(caller) = scope {
+        replay_workerless_groups(hub, caller)?
+    } else {
+        let database =
+            ready_database().context("Memory replay requires the isolated test database")?;
+        let database_url = database.url();
+        seed_startup(database_url)?;
+        let dependencies = MemoryDependencies::start()?;
+        let serve = NoWorker::start(database_url, hub, |root| {
+            dependencies.configure(database_url, root.path())?;
+            publish_memory_config(database_url, root.path(), &root.files_home())
+        })?;
+        let failures = replay_without_worker(database_url, serve, scope)?;
+        if matches!(scope, ReplayScope::Isolated(INVALIDATE)) {
+            let vectors = dependencies.vectors.lock().expect("collection state");
+            assert!(
+                failures.is_empty(),
+                "Native invalidate receipts: {failures:?}\nQdrant requests: {vectors:?}"
+            );
+            assert!(
+                matches!(
+                    vectors.point_deletes.as_slice(),
+                    [(path, true)] if path == "/collections/memories/points/delete"
+                ) && vectors.deletes.is_empty(),
+                "Native invalidate must clear all points in the memories collection and preserve it: {vectors:?}"
+            );
+        }
+        failures
+    };
     let mut counts = BTreeMap::new();
     for receipt in &failures {
         let outcome = receipt["outcome"]
@@ -1555,6 +1616,39 @@ fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
         "Native memory outcomes: {counts:?}\nReceipts: {failures:?}"
     );
     Ok(())
+}
+
+fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value>> {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let python = checkout_python(&repo);
+    let mut failures = Vec::new();
+    for (group, names) in recorder_groups(ReplayScope::Matrix(caller))? {
+        let database =
+            ready_database().context("Memory replay requires the isolated test database")?;
+        let database_url = database.url();
+        seed_startup(database_url)?;
+        let scope = if names.is_empty() {
+            seed_inline_memory_rule(database_url)?;
+            ReplayScope::SyntheticProbes
+        } else {
+            ReplayScope::RecorderGroup(&names, caller)
+        };
+        let mut stores = None;
+        let serve = NoWorker::start(database_url, hub, |root| {
+            stores = Some(RecorderStores::start(
+                &python,
+                &repo,
+                database_url,
+                root.path(),
+                &root.files_home(),
+                &group,
+            )?);
+            Ok(())
+        });
+        let result = serve.and_then(|serve| replay_without_worker(database_url, serve, scope));
+        failures.extend(finish_recorder_group(&group, stores, result)?);
+    }
+    Ok(failures)
 }
 
 #[test]
@@ -1670,10 +1764,9 @@ fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn proxy_recorded_memory_rows() -> Result<()> {
+fn recorder_groups(scope: ReplayScope<'_>) -> Result<Vec<(String, Vec<String>)>> {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let cases = ReplayScope::Matrix(None).cases()?;
+    let cases = scope.cases()?;
     let plan = Command::new(checkout_python(&repo))
         .current_dir(&repo)
         .args(["-m", "tests.contracts.memory_acceptance_stores", "plan"])
@@ -1692,7 +1785,15 @@ fn proxy_recorded_memory_rows() -> Result<()> {
     );
     // Synthetic caller probes seed foreign rows. Give them a separate database from
     // recorded rows whose results include whole-store counts and effects.
-    groups.push(("memory".into(), Vec::new()));
+    if matches!(scope, ReplayScope::Matrix(None)) {
+        groups.push(("memory".into(), Vec::new()));
+    }
+    Ok(groups)
+}
+
+#[test]
+fn proxy_recorded_memory_rows() -> Result<()> {
+    let groups = recorder_groups(ReplayScope::Matrix(None))?;
     let mut failures = Vec::new();
     for (group, names) in &groups {
         let stores = Arc::new(Mutex::new(None));
@@ -1702,7 +1803,7 @@ fn proxy_recorded_memory_rows() -> Result<()> {
             HarnessOptions {
                 native_mount: true,
                 configure: Some(Box::new(move |context| {
-                    let fixture = RecorderStores::start(context, &group_name)
+                    let fixture = RecorderStores::start_gateway(context, &group_name)
                         .map_err(|error| error.to_string())?;
                     *configured.lock().expect("Memory recorder stores") = Some(fixture);
                     Ok(())
@@ -1726,34 +1827,36 @@ fn proxy_recorded_memory_rows() -> Result<()> {
                 if names.is_empty() {
                     ReplayScope::SyntheticProbes
                 } else {
-                    ReplayScope::RecorderGroup(names)
+                    ReplayScope::RecorderGroup(names, None)
                 },
                 None,
             );
             gateway.teardown();
             result
         });
-        let cleanup = stores
-            .lock()
-            .expect("Memory recorder stores")
-            .take()
-            .map(RecorderStores::finish)
-            .transpose();
-        match (result, cleanup) {
-            (Ok(receipts), Ok(_)) => failures.extend(receipts),
-            (Ok(receipts), Err(cleanup)) => anyhow::bail!(
-                "clean Memory recorder group {group}: {cleanup:#}\nReplay receipts: {receipts:?}"
-            ),
-            (Err(run), Ok(_)) => {
-                return Err(run).context(format!("run Memory recorder group {group}"));
-            }
-            (Err(run), Err(cleanup)) => anyhow::bail!(
-                "run Memory recorder group {group}: {run:#}\nCleanup failure: {cleanup:#}"
-            ),
-        }
+        let stores = stores.lock().expect("Memory recorder stores").take();
+        failures.extend(finish_recorder_group(group, stores, result)?);
     }
     assert!(failures.is_empty(), "Proxy memory receipts: {failures:?}");
     Ok(())
+}
+
+fn finish_recorder_group(
+    group: &str,
+    stores: Option<RecorderStores>,
+    result: Result<Vec<Value>>,
+) -> Result<Vec<Value>> {
+    let cleanup = stores.map(RecorderStores::finish).transpose();
+    match (result, cleanup) {
+        (Ok(receipts), Ok(_)) => Ok(receipts),
+        (Ok(receipts), Err(cleanup)) => anyhow::bail!(
+            "clean Memory recorder group {group}: {cleanup:#}\nReplay receipts: {receipts:?}"
+        ),
+        (Err(run), Ok(_)) => Err(run).context(format!("run Memory recorder group {group}")),
+        (Err(run), Err(cleanup)) => anyhow::bail!(
+            "run Memory recorder group {group}: {run:#}\nCleanup failure: {cleanup:#}"
+        ),
+    }
 }
 
 struct RecorderStores {
@@ -1762,24 +1865,42 @@ struct RecorderStores {
 }
 
 impl RecorderStores {
-    fn start(context: &SeedContext<'_>, group: &str) -> Result<Self> {
-        let mut command = Command::new(context.python);
+    fn start_gateway(context: &SeedContext<'_>, group: &str) -> Result<Self> {
+        Self::start(
+            context.python,
+            context.repo_root,
+            context.database_url,
+            context.home,
+            context.project_dir,
+            group,
+        )
+    }
+
+    fn start(
+        python: &Path,
+        repo: &Path,
+        database_url: &str,
+        home: &Path,
+        project: &Path,
+        group: &str,
+    ) -> Result<Self> {
+        let mut command = Command::new(python);
         command
-            .current_dir(context.repo_root)
+            .current_dir(repo)
             .env_clear()
-            .env("HOME", context.home)
-            .env("GOBBY_HOME", context.home)
+            .env("HOME", home)
+            .env("GOBBY_HOME", home)
             .env("GOBBY_TEST_PROTECT", "1")
             .env("DATABASE_URL", std::env::var("DATABASE_URL")?)
-            .env("MEMORY_REPLAY_DATABASE_URL", context.database_url)
+            .env("MEMORY_REPLAY_DATABASE_URL", database_url)
             .args([
                 "-m",
                 "tests.contracts.memory_acceptance_stores",
                 "serve",
                 group,
             ])
-            .arg(context.home)
-            .arg(context.project_dir)
+            .arg(home)
+            .arg(project)
             .arg(SEED_MACHINE_ID)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

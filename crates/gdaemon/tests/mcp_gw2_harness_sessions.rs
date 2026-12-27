@@ -158,7 +158,9 @@ fn each_caller_and_method_in_an_open_session() {
 fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow::Result<()> {
     use anyhow::Context as _;
 
-    use crate::memory_native::MemoryDependencies;
+    use crate::memory_native::{
+        MemoryDependencies, publish_memory_config, verify_active_memory_config,
+    };
 
     let dependencies = Arc::new(MemoryDependencies::start()?);
     let settings = Arc::clone(&dependencies);
@@ -167,6 +169,13 @@ fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow:
             configure: Some(Box::new(move |context| {
                 settings
                     .configure(context.database_url, context.home)
+                    .and_then(|()| {
+                        publish_memory_config(
+                            context.database_url,
+                            context.home,
+                            context.project_dir,
+                        )
+                    })
                     .map_err(|error| error.to_string())
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
@@ -175,6 +184,8 @@ fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow:
         },
         &["gobby-memory:list_memories", "gobby-memory:create_memory"],
     );
+    let (_, _, home, _, _) = harness.replay_target();
+    verify_active_memory_config(harness.database_url(), &home)?;
     seed_other_user(&harness);
     let foreign = plant_key(&harness, OTHER_USER, OTHER_MACHINE);
     let session = harness.mcp_session();
