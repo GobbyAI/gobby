@@ -1327,6 +1327,84 @@ async fn hold_fresh_lock(database_url: &str) -> anyhow::Result<(HeldLock, i64)> 
 const BLOCK_ON_KEY: &str = "SELECT pg_advisory_xact_lock($1)";
 const REUSE_BOUND: Duration = Duration::from_secs(2);
 
+/// Run `count` plain reads that wait for the held `key`, one after the other, each ended at a
+/// cutoff of its own.
+async fn cut_reads(pool: &Pool, key: i64, count: usize) -> anyhow::Result<()> {
+    for _ in 0..count {
+        let cutoff = tokio::time::Instant::now() + Duration::from_millis(500);
+        let capture = pool
+            .capture_fence()
+            .with_cutoff(cutoff, Duration::from_secs(1));
+        capture
+            .scope(async {
+                let client = pool.get().await.context("guard: no connection was left")?;
+                let read = FenceCapture::cut(client.execute(BLOCK_ON_KEY, &[&key])).await;
+                anyhow::ensure!(read.is_err(), "guard: the read was not held");
+                anyhow::Ok(())
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Several reads cut under one held lock leave no backend waiting for it: the server ends each
+/// statement while the lock is still held, and the pool stays whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cut_reads_leave_no_waiting_backend() -> anyhow::Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let name = unique_application_name();
+    let pool = Pool::build(&database_url, settings(&name, 2, Duration::from_secs(5)))?;
+    let (held, key) = hold_fresh_lock(&database_url).await?;
+    cut_reads(&pool, key, 5).await?;
+    wait_until(
+        &held.client,
+        "the cut statements to end",
+        "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity \
+         WHERE application_name = $1 AND wait_event_type = 'Lock')",
+        &[&name],
+    )
+    .await?;
+    wait_for_size(&pool, 0).await?;
+    assert_eq!(pool.failed_cancels(), 0);
+    let (first, second) = (pool.get().await?, pool.get().await?);
+    first.batch_execute("SELECT 1").await?;
+    second.batch_execute("SELECT 1").await?;
+    drop(held);
+    Ok(())
+}
+
+/// A cut the server does not confirm in time is counted. Its backend waits on until the lock is
+/// free, so there is one for each such cut at most, and none after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfirmed_cuts_are_counted_and_end_with_the_lock() -> anyhow::Result<()> {
+    const CUTS: usize = 3;
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let name = unique_application_name();
+    let pool = Pool::build(&database_url, settings(&name, 2, Duration::from_secs(5)))?;
+    // Shorter than the setting allows, so that no cancel gets through.
+    pool.recycle_timeout_ms.store(0, Ordering::Relaxed);
+    let (held, key) = hold_fresh_lock(&database_url).await?;
+    cut_reads(&pool, key, CUTS).await?;
+    wait_for_size(&pool, 0).await?;
+    assert_eq!(pool.failed_cancels(), CUTS as u64);
+    let left = server_connections(&held.client, &name).await?;
+    assert!(left <= CUTS as i64, "{left} backends for {CUTS} cuts");
+    held.client
+        .execute("SELECT pg_advisory_unlock($1)", &[&key])
+        .await?;
+    wait_until(
+        &held.client,
+        "the backends to go",
+        "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1)",
+        &[&name],
+    )
+    .await
+}
+
 /// Start `form` on a two-slot pool, let it block on a held lock, cancel it there, and prove
 /// the pool then hands out two live connections, neither of them the cancelled backend.
 async fn dropped_unsettled_discards<F, Fut>(form: &str, start: F) -> anyhow::Result<()>

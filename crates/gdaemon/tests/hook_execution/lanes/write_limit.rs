@@ -2,7 +2,7 @@
 //! lock another session holds never keeps a hook and its connection waiting without end. Work
 //! outside a hook, and a hook that is slow without waiting on the database, are not cut.
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -183,8 +183,10 @@ fn a_hook_on_a_held_session_row_ends_and_returns_its_connection() -> Result<()> 
     let door = door(&claimed, allow);
     let held = Held::new(&claimed, SESSION_ROW)?;
     block_on(async {
+        // The deadline the ingress derives from the limit.
+        let start = tool_start(&claimed, CALL).deadline(Instant::now() + LIMIT);
         // Either answer ends the hook; the row is about the wait.
-        let _answer = ended(&door, &tool_start(&claimed, CALL)).await?;
+        let _answer = ended(&door, &start).await?;
         pool_is_whole(&claimed).await
     })?;
     held.release()?;

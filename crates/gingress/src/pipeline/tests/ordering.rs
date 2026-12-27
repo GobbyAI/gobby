@@ -2,7 +2,12 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gobby_core::{hook_ledger::EpochScope, project::GLOBAL_PROJECT_ID, route_family::BoxFut};
+use gobby_core::{
+    hook_ledger::EpochScope,
+    postgres_pool::{Pool, PoolSettings},
+    project::GLOBAL_PROJECT_ID,
+    route_family::BoxFut,
+};
 use gobby_workflows::{
     engine::{
         driver::{
@@ -792,6 +797,99 @@ fn rule_block_short_circuits() {
     assert_eq!(response, script.rule_response);
     assert_eq!(script.exported.lock().unwrap().len(), 2);
     script.finished();
+}
+
+/// Observers whose enrichment never ends.
+struct StuckEnrichment;
+
+impl ResponseObservers for StuckEnrichment {
+    fn enrich<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _response: &'a mut HookResponse,
+        _workflow_context: &'a [ContextPart],
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn broadcast<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// An enrichment the hook's cutoff ends leaves a denial as the rule gave it.
+#[test]
+fn a_cut_enrichment_leaves_a_denial() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        Process,
+        Webhook,
+    ]);
+    script.rule_response = HookResponse {
+        decision: HookDecision::Block,
+        reason: Some("fixture refusal".into()),
+        ..Default::default()
+    };
+    let ports = DispatchPorts {
+        observers: &StuckEnrichment,
+        ..script.ports()
+    };
+    // Never connects: only its capture is used.
+    let pool = Pool::build(
+        "postgresql://fixture@127.0.0.1:1/fixture_test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-ingress-cut-enrichment-test".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )
+    .unwrap();
+    let mut delivery = event(HookEventType::BeforeTool);
+    let mut release = Release;
+    let response = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cutoff = Instant::now() + Duration::from_millis(200);
+            let capture = pool
+                .capture_fence()
+                .with_cutoff(cutoff.into(), Duration::from_secs(1));
+            let manager = HookManager::default();
+            let answer = capture.scope(manager.dispatch(
+                &ports,
+                AdmittedDelivery {
+                    event: &mut delivery,
+                    receipt_delivery_id: None,
+                    scope: EpochScope::Local,
+                    caller: Some(HookCallerScope::Operator),
+                    received_at: OffsetDateTime::UNIX_EPOCH,
+                    deadline: script.deadline,
+                    admission: &mut release,
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(10), answer).await
+        })
+        .expect("the enrichment was not cut")
+        .unwrap();
+    assert_eq!(response, script.rule_response);
 }
 
 fn first_turn_inventory(

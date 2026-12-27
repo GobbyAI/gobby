@@ -75,13 +75,24 @@ async fn act(pool: &Pool, step: Step) -> (Done, Duration) {
     (done, started.elapsed())
 }
 
-/// Whether each step of one hook was stored, and how long it took.
-type Took = Vec<(bool, Duration)>;
+/// Whether a step was stored, how long it took, and how long its delivery had run before the
+/// first step. The delivery's own transactions in that time count against the same budget.
+type Ran = (bool, Duration, Duration);
+/// The steps of one hook.
+type Took = Vec<Ran>;
 
 struct Script {
     pool: Arc<Pool>,
     steps: &'static [Step],
+    delivered: OnceLock<Instant>,
     hooks: Mutex<Vec<Took>>,
+}
+
+impl Script {
+    /// Marks the start of the delivery, right before the door gets it.
+    fn deliver(&self) {
+        self.delivered.get_or_init(Instant::now);
+    }
 }
 
 impl RuleDriver for Script {
@@ -90,10 +101,11 @@ impl RuleDriver for Script {
         _: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
+            let before = self.delivered.get().map_or(Duration::MAX, Instant::elapsed);
             let mut took = Took::new();
             for step in self.steps {
                 let (done, elapsed) = act(&self.pool, *step).await;
-                took.push((done.is_ok(), elapsed));
+                took.push((done.is_ok(), elapsed, before));
             }
             if let Ok(mut hooks) = self.hooks.lock() {
                 hooks.push(took);
@@ -116,6 +128,7 @@ fn scripted(
     let script = Arc::new(Script {
         pool: Arc::clone(&hub.pool),
         steps,
+        delivered: OnceLock::new(),
         hooks: Mutex::default(),
     });
     let mut parts = Parts::with(&script);
@@ -147,19 +160,33 @@ fn while_held(steps: &'static [Step], reserve: Duration) -> Result<Took> {
     let (door, script) = scripted(&claimed.hub, steps, reserve);
     let held = Held::new(&claimed, AUDIT)?;
     // Either answer ends the hook; these rows are about its steps.
-    let _answer = block_on(ended(&door, &tool_result(&claimed)))?;
+    let result = tool_result(&claimed);
+    script.deliver();
+    let _answer = block_on(ended(&door, &result))?;
     held.release()?;
     hooks(&script)?.pop().context("the hook's steps")
 }
 
-/// A held step that ended at `limit`, with no more than [`SLACK`] between them.
-fn ended_at(step: (bool, Duration), limit: Duration) {
-    let (stored, took) = step;
+/// A held step that ended once `limit`, less what its delivery had used before the first step,
+/// was over, with no more than [`SLACK`] between them.
+fn ended_at((stored, took, before): Ran, limit: Duration) {
+    /// More than this before the first step leaves too little of the budget to measure.
+    const MOST: Duration = Duration::from_millis(1500);
+    println!("held for {took:?} of {limit:?}, {before:?} after the delivery began");
     assert!(!stored, "guard: the write was not held");
     assert!(
-        took + SLACK > limit && took < limit + SLACK,
-        "ended after {took:?} with {limit:?} left"
+        before <= MOST,
+        "guard: the first step came after {before:?}"
     );
+    assert!(
+        took + before + SLACK > limit && took < limit + SLACK,
+        "ended after {took:?} with {limit:?} left, {before:?} after the delivery began"
+    );
+}
+
+/// A held step that ended at the minimum every step keeps, whatever came before it.
+fn ended_at_the_minimum((stored, took, _): Ran) {
+    ended_at((stored, took, Duration::ZERO), RESERVE);
 }
 
 /// RED: the second held write waits for a whole limit of its own.
@@ -167,7 +194,7 @@ fn ended_at(step: (bool, Duration), limit: Duration) {
 fn a_held_step_after_a_used_up_budget_ends_at_the_minimum() -> Result<()> {
     let took = while_held(&[Step::Held, Step::Held], RESERVE)?;
     ended_at(took[0], LIMIT);
-    ended_at(took[1], RESERVE);
+    ended_at_the_minimum(took[1]);
     Ok(())
 }
 
@@ -210,7 +237,7 @@ fn time_outside_a_transaction_costs_nothing() -> Result<()> {
 #[test]
 fn a_tighter_deadline_wins_after_a_used_up_budget() -> Result<()> {
     let took = while_held(&[Step::Held, Step::Tight], RESERVE)?;
-    let (stored, tight) = took[1];
+    let (stored, tight, _) = took[1];
     ensure!(!stored, "guard: the write was not held");
     assert!(tight < RESERVE, "the minimum won: {tight:?}");
     Ok(())
@@ -222,7 +249,7 @@ fn a_tighter_deadline_wins_after_a_used_up_budget() -> Result<()> {
 fn without_a_reserve_a_used_up_budget_refuses_before_a_connection() -> Result<()> {
     let took = while_held(&[Step::Held, Step::FreeWithoutConnection], Duration::ZERO)?;
     ended_at(took[0], LIMIT);
-    let (stored, refused) = took[1];
+    let (stored, refused, _) = took[1];
     assert!(!stored, "the used-up budget still wrote");
     assert!(refused < SLACK, "it waited for a connection: {refused:?}");
     Ok(())
@@ -242,6 +269,7 @@ fn two_deliveries_of_one_session_do_not_share_a_budget() -> Result<()> {
         result("call-second", "n-1766200000111-second"),
     );
     let held = Held::new(&claimed, AUDIT)?;
+    script.deliver();
     block_on(async {
         let (first, second) = tokio::join!(ended(&door, &first), ended(&door, &second));
         // Either answer ends a hook; the row is about their steps.
@@ -253,7 +281,7 @@ fn two_deliveries_of_one_session_do_not_share_a_budget() -> Result<()> {
     ensure!(hooks.len() == 2, "guard: both hooks ran their steps");
     for took in hooks {
         ended_at(took[0], LIMIT);
-        ended_at(took[1], RESERVE);
+        ended_at_the_minimum(took[1]);
     }
     Ok(())
 }
@@ -279,6 +307,7 @@ fn a_turn_still_ends_after_a_used_up_budget() -> Result<()> {
             !holds(&claimed.hub.pool, STATUS_IDLE).await?,
             "guard: the turn is still open"
         );
+        script.deliver();
         ended(&door, &stop)
             .await?
             .map_err(|error| anyhow!("the stop was refused: {error:?}"))?;
@@ -303,6 +332,7 @@ fn a_scheduled_recovery_keeps_its_own_limit() -> Result<()> {
     let (door, script) = scripted(&claimed.hub, &[Step::Held], RESERVE);
     let audit = Held::new(&claimed, AUDIT)?;
     let took = block_on(async {
+        script.deliver();
         ended(&door, &failure)
             .await?
             .map_err(|error| anyhow!("guard: the failed stop was refused: {error:?}"))?;
@@ -334,6 +364,7 @@ fn a_live_session_end_keeps_its_own_limit() -> Result<()> {
     let (door, script) = scripted(&hub, &[Step::Held], RESERVE);
     let (audit, session) = (Held::on(&hub, AUDIT)?, Held::end_status(&hub)?);
     let started = Instant::now();
+    script.deliver();
     let answer = block_on(ended(&door, &end(&hub, "exit")))?;
     let took = started.elapsed();
     session.release()?;

@@ -7,7 +7,10 @@ use gobby_core::admission::AgentClaims;
 use gobby_ingress::encodes_denial;
 use gobby_workflows::engine::driver::PassProject;
 
-use super::super::super::{NODE_PROJECT, claims, deny, uuid};
+use super::super::super::{
+    DENY_REASON, DROID_SESSION, NODE_PROJECT, Receipts, bound, claims, deny, prepared, uuid,
+    with_receipts,
+};
 use super::super::compaction::door::installed_pass;
 use super::super::tool::{edit, git};
 use super::super::tool_attribution::{
@@ -23,6 +26,7 @@ const BEFORE_TOOL: (&str, &str) = ("pre-tool-use", "PreToolUse");
 const PERMISSION: (&str, &str) = ("permission-request", "PermissionRequest");
 const REFUSED: [(&str, bool); 2] = [("PreToolUse", false), ("PermissionRequest", false)];
 
+const VARIABLES: &str = "LOCK TABLE session_variables IN ACCESS EXCLUSIVE MODE";
 const VARIABLE_WRITES: &str = "LOCK TABLE session_variables IN SHARE MODE";
 const NO_VARIABLES: &str = "ALTER TABLE session_variables RENAME TO session_variables_gone";
 /// Matches the stored variables of a session with an edit reservation.
@@ -143,8 +147,60 @@ fn a_held_session_row_read_refuses() -> Result<()> {
 /// RED: the same for a later read, the session's variables.
 #[test]
 fn a_held_variable_load_refuses() -> Result<()> {
-    let ran = runs_while_held("LOCK TABLE session_variables IN ACCESS EXCLUSIVE MODE")?;
+    let ran = runs_while_held(VARIABLES)?;
     assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// A lock held across two calls refuses the second one in time too: what the first one left
+/// behind does not use up the second one's limit.
+#[test]
+fn a_lock_held_across_two_calls_refuses_both() -> Result<()> {
+    for hook in [BEFORE_TOOL, PERMISSION] {
+        let claimed = Claimed::new("claude")?;
+        let door = installed(&claimed.hub)?;
+        let held = Held::new(&claimed, VARIABLES)?;
+        let ran = block_on(async {
+            let first = lets_run(&door, &read(&claimed, hook)).await;
+            let second = lets_run(&door, &read(&claimed, hook)).await;
+            Ok((first, second))
+        })?;
+        held.release()?;
+        assert_eq!(ran, (false, false), "{}", hook.1);
+    }
+    Ok(())
+}
+
+/// A Droid or Grok denial stands while the context queue it would also carry cannot be read. It
+/// goes out in time and without that context, and no receipt says the context was delivered.
+#[test]
+fn a_denial_stands_while_its_context_queue_is_held() -> Result<()> {
+    for (source, hook_type, session) in [
+        ("droid", "PreToolUse", DROID_SESSION),
+        ("grok", "pre_tool_use", SESSION),
+    ] {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(session, EXTERNAL, HUB, source, PROJECT)?;
+        let receipts = Receipts::new(prepared);
+        let door = binding(
+            &hub,
+            Parts {
+                config: config(),
+                ..with_receipts(&Recorder::new(deny), &receipts)
+            },
+        );
+        let held = Held::on(&hub, VARIABLES)?;
+        let delivery =
+            bound(source, hook_type, session, &hub.project_dir).deadline(Instant::now() + LIMIT);
+        let answer = block_on(async { Ok(answered(&door, &delivery).await) })?;
+        held.release()?;
+        assert!(!runs(answer.as_ref()), "the {source} tool ran: {answer:?}");
+        let Some(Ok(outcome)) = &answer else {
+            anyhow::bail!("the {source} denial was lost: {answer:?}");
+        };
+        let text = json!(outcome.response).to_string();
+        assert!(text.contains(DENY_REASON), "{source}: {text}");
+    }
     Ok(())
 }
 
