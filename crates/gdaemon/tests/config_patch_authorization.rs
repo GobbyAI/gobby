@@ -591,7 +591,11 @@ fn break_glass_keeps_endpoint_address_write_authority() {
     assert_eq!(status, 200, "break-glass endpoint write: {body}");
     let (after_revision, values) = stored_config(&daemon);
     assert_eq!(after_revision, revision + 1);
-    assert_eq!(values[ENDPOINT_ADDRESS]["value"], FIXTURE_ADDRESS);
+    let stored = values[ENDPOINT_ADDRESS]["value"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<String>(stored).unwrap(),
+        FIXTURE_ADDRESS
+    );
 }
 
 fn exercise_endpoint_patch_authority(method: &str, path: &str) -> Value {
