@@ -34,7 +34,7 @@ fn server() -> ServerRow {
 
 #[test]
 fn registry_mutations_select_warm_or_disconnect() {
-    let previous = server();
+    let mut previous = server();
     let mut current = server();
     assert_eq!(
         effect(None, Some(&current)),
@@ -58,15 +58,23 @@ fn registry_mutations_select_warm_or_disconnect() {
     assert_eq!(effect(None, Some(&current)), LifecycleEffect::None);
 
     current.enabled = true;
-    current.description = Some("Template description".into());
     current.template_id = Some(Uuid::from_u128(4177));
+    assert_eq!(
+        effect(Some(&previous), Some(&current)),
+        LifecycleEffect::Disconnect(previous.id),
+        "changing the template disconnects the previous runtime"
+    );
+
+    previous.template_id = current.template_id;
+    current.description = Some("Template description".into());
     assert_eq!(
         effect(None, Some(&current)),
         LifecycleEffect::Warm { describe: false }
     );
     assert_eq!(
         effect(Some(&previous), Some(&current)),
-        LifecycleEffect::None
+        LifecycleEffect::None,
+        "changing only the description keeps the connection"
     );
     current.env = Some(json!({"TOKEN": "$secret:replacement"}));
     assert_eq!(
