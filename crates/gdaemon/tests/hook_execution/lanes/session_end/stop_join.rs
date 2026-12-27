@@ -76,7 +76,8 @@ fn step_snapshot() -> Result<Value> {
 fn managed(hub: Hub) -> Result<Hub> {
     let snapshot = step_snapshot()?;
     hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
-    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+    let mut connection = connect_readwrite_without_grant(hub.database.url())?;
+    connection.batch_execute(&format!(
         "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
                                  prompt, status)
          VALUES ('{RUN}', '{HUB}', '{SUCCESSOR}', '{SESSION}', 'claude', 'Synthetic run', 'running');
@@ -97,6 +98,13 @@ fn managed(hub: Hub) -> Result<Hub> {
          INSERT INTO task_dispatch_mutex (task_id, lease_until, lease_holder, run_id, action_kind)
          VALUES ('{TASK}', now() + interval '1 hour', 'fixture-holder', '{RUN}', 'spawn');"
     ))?;
+    let input = managed_end(&hub).admitted().envelope.input_data;
+    let mut context = input["terminal_context"].clone();
+    context["cwd"] = input["cwd"].clone();
+    connection.execute(
+        "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+        &[&uuid::Uuid::parse_str(SESSION)?, &context],
+    )?;
     Ok(hub)
 }
 

@@ -1,6 +1,6 @@
 //! Managed replays through the shutdown admission barrier.
 
-use std::sync::atomic::AtomicBool;
+use std::{path::Path, sync::atomic::AtomicBool};
 
 use anyhow::Result;
 use gobby_core::family::lifecycle::{Activation, HookError, StopFailure, StopMode};
@@ -147,7 +147,7 @@ impl Queued {
         Ok(Arc::new(Self {
             ledger: Ledger::new(inbox(fixture)),
             ingress: Door::default(),
-            envelope: serde_json::from_slice(&std::fs::read(queued)?)?,
+            envelope: seed_replay_context(fixture, &queued).await?,
         }))
     }
 
@@ -168,6 +168,24 @@ impl Queued {
         let replay = lifetime.answer_spawn_checks(replay);
         replay.await
     }
+}
+
+/// Seed the ordinary terminal metadata that preparation would backfill before the end lane.
+async fn seed_replay_context(fixture: &Fixture, queued: &Path) -> Result<Value> {
+    let envelope: Value = serde_json::from_slice(&std::fs::read(queued)?)?;
+    let input = &envelope["input_data"];
+    let mut context = input["terminal_context"].clone();
+    context["cwd"] = input["cwd"].clone();
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+            &[&uuid(SESSION), &context],
+        )
+        .await?;
+    Ok(envelope)
 }
 
 type Settled = (String, bool, i64, i64);
@@ -366,6 +384,7 @@ fn an_end_cut_without_a_committed_stop_writes_nothing_more_and_the_door_runs_it_
 fn a_managed_end_without_terminal_recovery_proof_stays_queued() -> Result<()> {
     run(async |fixture| {
         let queued = seed_end_with_claim(&fixture).await?;
+        seed_replay_context(&fixture, &queued).await?;
         let before = super::rows(&fixture).await?;
         let lifetime = Lifetime::new(&fixture, None)?;
         assert_eq!(lifetime.pass().await?, (0, 1));
