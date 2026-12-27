@@ -828,3 +828,121 @@ fn land_with_members(owner: CheckoutExpiryOwner) -> Result<usize> {
     })?;
     Ok(marked)
 }
+
+#[test]
+fn landing_checks_the_recorded_worktree_base_and_artifact_identity() -> Result<()> {
+    with_expiry_owner(CheckoutExpiryOwner::Native, async |mut world| {
+        world.fresh().await?;
+        // Provide the nullable catalog field on the isolated database for tests-first runs.
+        world
+            .client
+            .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")
+            .await?;
+        let base = world.candidate("creation-base", &[("docs/base.md", "base\n")], &world.base)?;
+        let member = world.candidate("member", &[("docs/member.md", "member\n")], &base)?;
+        let tip = world.candidate("train", &[("docs/train.md", "train\n")], &member)?;
+        let train = world.task(&[&tip]).await?;
+        world.git(&["branch", "-f", "creation-base", &member])?;
+
+        let mut rows = Vec::new();
+        for (name, stored_base, artifact_base, expected) in [
+            ("registry-only", Some(base.as_str()), None, "merged"),
+            (
+                "equal-artifact",
+                Some(base.as_str()),
+                Some(base.as_str()),
+                "merged",
+            ),
+            (
+                "different-base",
+                Some(base.as_str()),
+                Some(world.base.as_str()),
+                "active",
+            ),
+            ("artifact-only", None, Some(base.as_str()), "merged"),
+            (
+                "different-path",
+                Some(base.as_str()),
+                Some(base.as_str()),
+                "active",
+            ),
+            (
+                "different-id",
+                Some(base.as_str()),
+                Some(base.as_str()),
+                "active",
+            ),
+            ("no-base", None, None, "active"),
+            ("malformed-base", Some("creation-base"), None, "active"),
+            (
+                "missing-object",
+                Some("1111111111111111111111111111111111111111"),
+                None,
+                "active",
+            ),
+        ] {
+            let tree = world.temp.0.join(name);
+            let path = tree.to_str().context("UTF-8 checkout path")?;
+            world.git(&["worktree", "add", "-q", "-b", name, path, &member])?;
+            let task = Uuid::parse_str(&world.task(&[&member]).await?.id)?;
+            let id = Uuid::new_v4();
+            world
+                .client
+                .execute(
+                    "INSERT INTO worktrees
+                        (id, project_id, machine_id, task_id, branch_name, worktree_path,
+                         base_branch, status, base_commit_sha)
+                     VALUES ($1, $2::text::uuid, $3::text::uuid, $4, $5, $6,
+                             'creation-base', 'active', $7)",
+                    &[&id, &PROJECT, &MACHINE, &task, &name, &path, &stored_base],
+                )
+                .await?;
+            if let Some(artifact_base) = artifact_base {
+                let artifact_id = if name == "different-id" {
+                    Uuid::new_v4()
+                } else {
+                    id
+                };
+                let artifact_path = if name == "different-path" {
+                    world.temp.0.join("different-artifact-path")
+                } else {
+                    tree
+                };
+                let artifact_path = artifact_path.to_str().context("UTF-8 artifact path")?;
+                world
+                    .client
+                    .execute(
+                        "INSERT INTO task_artifacts
+                            (task_id, worktree_id, worktree_path, base_commit_sha)
+                         VALUES ($1, $2, $3, $4)",
+                        &[&task, &artifact_id, &artifact_path, &artifact_base],
+                    )
+                    .await?;
+            }
+            rows.push((id, name, expected));
+        }
+
+        let answer = world.land(&train, &tip).await?;
+        assert_eq!(answer["landed"], true, "{answer}");
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (id, name, status) in rows {
+            let row = world
+                .client
+                .query_one(
+                    "SELECT status, cleanup_target_branch FROM worktrees WHERE id=$1",
+                    &[&id],
+                )
+                .await?;
+            actual.push((
+                name,
+                row.get::<_, String>(0),
+                row.get::<_, Option<String>>(1),
+            ));
+            let target = (status == "merged").then(|| "trunk".to_owned());
+            expected.push((name, status.to_owned(), target));
+        }
+        assert_eq!(actual, expected);
+        Ok(())
+    })
+}

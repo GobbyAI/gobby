@@ -363,7 +363,13 @@ async fn worktree_adoption_persists_inspected_metadata_on_removal_refusal() -> R
     let ids = fixture.records().await?;
     assert_eq!(ids.len(), 1);
     let conn = fixture.pool.get().await?;
-    let row = conn.query_one("SELECT project_id,machine_id,branch_name,base_branch,status FROM worktrees WHERE id=$1", &[&ids[0]]).await?;
+    let row = conn
+        .query_one(
+            "SELECT project_id, machine_id, branch_name, base_branch, status,
+                    to_jsonb(w)->>'base_commit_sha' FROM worktrees w WHERE id=$1",
+            &[&ids[0]],
+        )
+        .await?;
     assert_eq!(row.get::<_, Uuid>(0), fixture.project);
     assert_eq!(row.get::<_, Uuid>(1), fixture.machine);
     assert_eq!(
@@ -372,6 +378,7 @@ async fn worktree_adoption_persists_inspected_metadata_on_removal_refusal() -> R
     );
     assert_eq!(row.get::<_, Option<String>>(3).as_deref(), Some("main"));
     assert_eq!(row.get::<_, String>(4), "active");
+    assert_eq!(row.get::<_, Option<String>>(5), None);
     assert_eq!(effects.removed.lock().unwrap().len(), 1);
     Ok(())
 }

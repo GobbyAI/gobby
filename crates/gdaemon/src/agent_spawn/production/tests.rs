@@ -1,8 +1,11 @@
 use super::*;
 
-use crate::node_commands::WorkspaceMode;
+use crate::node_commands::{
+    DroidMode, Sandbox, SandboxBackend, SandboxMode, SpawnMode, SpawnMonitor, SpawnWorkspace,
+    WorkspaceMode,
+};
 use crate::nodes::agents::{state::WorkspaceRecord, workspace};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -15,6 +18,138 @@ use std::process::Command;
 use std::time::SystemTime;
 
 const DEPLOYMENT: &str = "9800000000000001";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_spawn_records_the_fork_after_the_base_moves() -> Result<()> {
+    let database = tokio::task::spawn_blocking(test_database).await??;
+    let result = exercise_spawn_base(database.url()).await;
+    tokio::task::spawn_blocking(move || database.teardown()).await??;
+    result
+}
+
+async fn exercise_spawn_base(url: &str) -> Result<()> {
+    let pool = test_pool(url)?;
+    let home = tempfile::tempdir()?;
+    let source = tempfile::tempdir()?;
+    let cwd = source.path().canonicalize()?;
+    spawn_git(&cwd, &["init", "--initial-branch=main"])?;
+    spawn_git(&cwd, &["config", "user.name", "Fixture"])?;
+    spawn_git(&cwd, &["config", "user.email", "fixture@example.test"])?;
+    spawn_git(&cwd, &["commit", "--allow-empty", "-m", "fork"])?;
+    let fork = spawn_git(&cwd, &["rev-parse", "HEAD"])?;
+    spawn_git(&cwd, &["branch", "advance-base", &fork])?;
+    spawn_git(&cwd, &["commit", "--allow-empty", "-m", "advanced base"])?;
+    let advanced = spawn_git(&cwd, &["rev-parse", "HEAD"])?;
+    let hook = cwd.join(".git/hooks/post-checkout");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\nexec git update-ref refs/heads/advance-base {advanced}\n"),
+    )?;
+    // An absolute hooks directory applies from the linked checkout as well.
+    let hooks = hook
+        .parent()
+        .and_then(Path::to_str)
+        .context("fixture hooks path")?;
+    spawn_git(&cwd, &["config", "core.hooksPath", hooks])?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+
+    let (machine, project, user, run, child) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let client = pool.get().await?;
+    seed_pending_run(&client, machine, project, user, run, child).await?;
+    client
+        .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")
+        .await?;
+    let cwd = cwd.to_str().context("fixture checkout path")?;
+    let payload = SpawnPayload {
+        project_name: "Synthetic".to_owned(),
+        run_id: run.to_string(),
+        session_id: child.to_string(),
+        parent_session_id: None,
+        project_id: project.to_string(),
+        terminal_id: String::new(),
+        agent_depth: 1,
+        max_agent_depth: 5,
+        workflow_name: None,
+        provider: "claude".to_owned(),
+        model: None,
+        prompt: "Synthetic".to_owned(),
+        provider_args: Vec::new(),
+        reasoning_effort: None,
+        sandbox: Sandbox {
+            enabled: false,
+            backend: SandboxBackend::ProviderNative,
+            mode: SandboxMode::Restrictive,
+            allow_network: false,
+            extra_read_paths: Vec::new(),
+            extra_write_paths: Vec::new(),
+            extra_deny_read_paths: Vec::new(),
+            extra_deny_write_paths: Vec::new(),
+            allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
+            allow_git_network: false,
+            allow_package_registries: false,
+            allow_unix_sockets: Vec::new(),
+        },
+        timeout_seconds: 60,
+        source_root: cwd.to_owned(),
+        build_root: String::new(),
+        credential_authority_roots: Vec::new(),
+        workspace: SpawnWorkspace {
+            mode: SpawnMode::Worktree,
+            path: None,
+            branch_name: Some("seat".to_owned()),
+            base_branch: Some("advance-base".to_owned()),
+        },
+        agent_name: None,
+        api_base: None,
+        api_token: None,
+        codex_oss_provider: None,
+        resume_session_id: None,
+        execution_mode: None,
+        code_index_preflight: None,
+        task_id: None,
+        extra_env: Default::default(),
+        codex_config_overrides: Vec::new(),
+        droid_mode: DroidMode::Exec,
+        prewarm_pre_commit_store: false,
+        monitor: SpawnMonitor {
+            auto_enter_agent_terminals: false,
+            auto_enter_agent_interval_seconds: 1,
+            auto_enter_approval_prompts: false,
+            init_timeout_seconds: 1,
+        },
+    };
+    let (checkout, _) = isolation::prepare(&pool, home.path(), machine, &payload, cwd).await?;
+
+    assert_eq!(
+        spawn_git(Path::new(cwd), &["rev-parse", "advance-base"])?,
+        advanced
+    );
+    assert_eq!(spawn_git(&checkout, &["rev-parse", "HEAD"])?, fork);
+    let row = client
+        .query_one("SELECT base_commit_sha FROM worktrees WHERE id=$1", &[&run])
+        .await?;
+    assert_eq!(
+        row.get::<_, Option<String>>(0).as_deref(),
+        Some(fork.as_str())
+    );
+    Ok(())
+}
+
+fn spawn_git(repo: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git").args(args).current_dir(repo).output()?;
+    ensure!(
+        output.status.success(),
+        "fixture Git command failed: {args:?}"
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
 
 #[test]
 fn attaching_spawn_agent_does_not_install_a_workspace_occupancy_owner() {
@@ -214,24 +349,7 @@ async fn seed_worktree(
     worktree: &WorkspaceRecord,
 ) -> Result<()> {
     let client = pool.get().await?;
-    let parent = Uuid::new_v4();
-    client
-        .batch_execute(&format!(
-            "INSERT INTO users (id, email, name, password_hash)
-                VALUES ('{user}', 'isolation@example.test', 'Synthetic', 'unused');
-             INSERT INTO machines (id, owner_user_id) VALUES ('{machine}', '{user}');
-             INSERT INTO projects (id, name) VALUES ('{project}', 'spawn-isolation-fixture');
-             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
-                VALUES ('{child}', 'fixture-seat', '{machine}', 'claude', '{project}', 1, 'active'),
-                       ('{parent}', 'fixture-parent', '{machine}', 'claude', '{project}', 2, 'active');
-             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
-                                    provider, prompt, status)
-                VALUES ('{run}', '{machine}', '{parent}', '{child}', 'claude', 'Synthetic', 'pending');
-             UPDATE sessions SET agent_run_id = '{run}' WHERE id = '{child}';
-             INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
-                VALUES ('{DEPLOYMENT}', 1, 'synthetic');"
-        ))
-        .await?;
+    seed_pending_run(&client, machine, project, user, run, child).await?;
     client
         .execute(
             "INSERT INTO worktrees (id, machine_id, project_id, branch_name, base_branch,
@@ -253,6 +371,35 @@ async fn seed_worktree(
             "UPDATE agent_runs SET worktree_id = $1, resume_metadata_json = $2 WHERE id = $1",
             &[&run, &json!({"owned_isolation": worktree})],
         )
+        .await?;
+    Ok(())
+}
+
+async fn seed_pending_run(
+    client: &tokio_postgres::Client,
+    machine: Uuid,
+    project: Uuid,
+    user: Uuid,
+    run: Uuid,
+    child: Uuid,
+) -> Result<()> {
+    let parent = Uuid::new_v4();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash)
+                VALUES ('{user}', 'isolation@example.test', 'Synthetic', 'unused');
+             INSERT INTO machines (id, owner_user_id) VALUES ('{machine}', '{user}');
+             INSERT INTO projects (id, name) VALUES ('{project}', 'spawn-isolation-fixture');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                VALUES ('{child}', 'fixture-seat', '{machine}', 'claude', '{project}', 1, 'active'),
+                       ('{parent}', 'fixture-parent', '{machine}', 'claude', '{project}', 2, 'active');
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                    provider, prompt, status)
+                VALUES ('{run}', '{machine}', '{parent}', '{child}', 'claude', 'Synthetic', 'pending');
+             UPDATE sessions SET agent_run_id = '{run}' WHERE id = '{child}';
+             INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                VALUES ('{DEPLOYMENT}', 1, 'synthetic');"
+        ))
         .await?;
     Ok(())
 }

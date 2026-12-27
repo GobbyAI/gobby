@@ -21,6 +21,47 @@ fn source_metadata(fixture: &Fixture) -> PathBuf {
     fixture.repo.join(".gobby/project.json")
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_create_records_the_new_branch_base_without_exposing_it_in_mcp() -> Result<()> {
+    let fixture = open().await?;
+    let client = fixture.pool.get().await?;
+    client
+        .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")
+        .await?;
+    git(&fixture.repo, &["branch", "existing-seat", CALLER_TIP])?;
+
+    let created = fixture.create(&json!({"branch_name": "seat"})).await;
+    let attached = fixture
+        .create(&json!({"branch_name": "existing-seat", "create_branch": false}))
+        .await;
+    for answer in [&created, &attached] {
+        assert!(answer["result"]["worktree_id"].is_string(), "{answer}");
+        assert!(
+            answer["result"].get("base_commit_sha").is_none(),
+            "{answer}"
+        );
+    }
+    let rows = client
+        .query(
+            "SELECT branch_name, base_commit_sha FROM worktrees
+             WHERE branch_name IN ('existing-seat', 'seat') ORDER BY branch_name",
+            &[],
+        )
+        .await?;
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, Option<String>>(1)))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("existing-seat".to_owned(), None),
+            ("seat".to_owned(), Some(CALLER_TIP.to_owned())),
+        ]
+    );
+    Ok(())
+}
+
 /// The marker names the source checkout, its project and the exact fork commit, and the
 /// untracked project metadata is copied byte for byte, owner-only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

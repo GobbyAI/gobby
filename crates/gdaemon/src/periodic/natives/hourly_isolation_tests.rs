@@ -747,6 +747,16 @@ async fn reconciliation_adopts_managed_checkouts_once_without_touching_files() -
     let existing_id = fixture
         .register_expired(Kind::Worktree, "existing", &existing)
         .await?;
+    let existing_base = "1111111111111111111111111111111111111111";
+    let conn = fixture.pool.get().await?;
+    conn.batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")
+        .await?;
+    conn.execute(
+        "UPDATE worktrees SET base_commit_sha=$2 WHERE id=$1",
+        &[&existing_id, &existing_base],
+    )
+    .await?;
+    drop(conn);
     let files = [&existing, &adopted_worktree, &adopted_clone, &outside];
     let original = files
         .iter()
@@ -771,23 +781,26 @@ async fn reconciliation_adopts_managed_checkouts_once_without_touching_files() -
         )
         .await?
         .get(0);
-    let registered_worktree_path: String = conn
+    let registered = conn
         .query_one(
-            "SELECT worktree_path FROM worktrees WHERE project_id = $1 AND id <> $2",
+            "SELECT worktree_path, base_commit_sha FROM worktrees WHERE project_id = $1 AND id <> $2",
             &[&fixture.project, &existing_id],
         )
-        .await?
-        .get(0);
-    let existing_status: String = conn
+        .await?;
+    let existing = conn
         .query_one(
-            "SELECT status FROM worktrees WHERE id = $1",
+            "SELECT status, base_commit_sha FROM worktrees WHERE id = $1",
             &[&existing_id],
         )
-        .await?
-        .get(0);
+        .await?;
     assert_eq!(registered_clone_path, path(&adopted_clone)?);
-    assert_eq!(registered_worktree_path, path(&adopted_worktree)?);
-    assert_eq!(existing_status, "merged");
+    assert_eq!(registered.get::<_, String>(0), path(&adopted_worktree)?);
+    assert_eq!(registered.get::<_, Option<String>>(1), None);
+    assert_eq!(existing.get::<_, String>(0), "merged");
+    assert_eq!(
+        existing.get::<_, Option<String>>(1).as_deref(),
+        Some(existing_base)
+    );
     for (checkout, before) in files.into_iter().zip(original) {
         assert_eq!(fs::read(checkout.join("tracked.txt"))?, before);
     }

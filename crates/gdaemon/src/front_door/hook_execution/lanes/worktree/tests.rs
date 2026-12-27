@@ -640,10 +640,17 @@ fn replace_swaps_the_expected_row_for_python_create_fields() -> anyhow::Result<(
         mode: BranchMode::Create,
     };
     let existing = record(CLAIMED_ROW, &root.join("c"), "feat/c");
-    connect_readwrite_without_grant(database.url())?.execute(
+    let mut setup = connect_readwrite_without_grant(database.url())?;
+    setup.batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")?;
+    setup.execute(
+        "UPDATE worktrees SET base_commit_sha=$2 WHERE id=$1",
+        &[&CLAIMED_ROW, &base.commit],
+    )?;
+    setup.execute(
         "UPDATE sessions SET workspace_path = $1 WHERE id = $2",
         &[&root.join("c").display().to_string(), &CLAIMANT],
     )?;
+    drop(setup);
     let id = on_runtime(async {
         let registry = hub_registry(&database, &root).expect("a registry");
         Registry::replace(&registry, OWNER, Some(&existing), &request)
@@ -658,7 +665,7 @@ fn replace_swaps_the_expected_row_for_python_create_fields() -> anyhow::Result<(
     );
     let row = client.query_one(
         "SELECT project_id, machine_id, task_id, branch_name, worktree_path, base_branch,
-                agent_session_id, status, workspace_role, last_activity_at IS NOT NULL
+                agent_session_id, status, workspace_role, last_activity_at IS NOT NULL, base_commit_sha
          FROM worktrees WHERE id = $1",
         &[&id],
     )?;
@@ -672,6 +679,7 @@ fn replace_swaps_the_expected_row_for_python_create_fields() -> anyhow::Result<(
     assert_eq!(row.get::<_, String>(7), "active");
     assert_eq!(row.get::<_, String>(8), "task");
     assert!(row.get::<_, bool>(9));
+    assert_eq!(row.get::<_, Option<String>>(10), None);
     let bound = client.query_one(
         "SELECT workspace_path, workspace_generation FROM sessions WHERE id = $1",
         &[&CLAIMANT],
