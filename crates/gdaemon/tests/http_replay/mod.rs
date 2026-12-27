@@ -974,6 +974,33 @@ async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
     );
 }
 
+#[test]
+fn every_mux_stdio_recording_is_admitted() {
+    let manifest = v3_manifest();
+    let cases = proxied_cases(&manifest);
+    let mut recorded_names: Vec<_> = std::fs::read_dir(manifest.parent().expect("v3 directory"))
+        .expect("read v3 recordings")
+        .map(|entry| entry.expect("v3 recording entry").file_name())
+        .filter_map(|name| {
+            let name = name.to_str()?.strip_suffix(".json")?;
+            name.starts_with("mux_stdio_").then(|| name.to_owned())
+        })
+        .collect();
+    recorded_names.sort_unstable();
+    assert!(!recorded_names.is_empty(), "mux stdio recordings are present");
+
+    let mut admitted: Vec<_> = cases
+        .iter()
+        .filter(|case| case.name.starts_with("mux_stdio_") && mcp_stdio::admits(case))
+        .map(|case| case.name.as_str())
+        .collect();
+    admitted.sort_unstable();
+    assert_eq!(
+        admitted, recorded_names,
+        "every mux stdio recording must replay"
+    );
+}
+
 #[tokio::test]
 async fn v3_cases_proxy_self_replay() {
     let cases = proxied_cases(&v3_manifest());
