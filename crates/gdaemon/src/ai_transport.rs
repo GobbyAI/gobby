@@ -52,7 +52,7 @@ pub enum PeerScope {
 }
 
 /// One granted origin: scheme, host and port, with the peer scope it resolves within.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Destination {
     origin: Origin,
     peers: PeerScope,
