@@ -616,7 +616,7 @@ impl VerifiedSubmitLease<'_> {
         let id = self.terminal_id;
         let terminal = coordinator.require(id).await?;
         let action = composer_key_action(&request.action_key);
-        if terminal.unresolved_writes.contains_key(&action) {
+        if terminal.unresolved_writes.get(&action).is_some() {
             return Ok(false);
         }
         let target = coordinator.verified_submit_target(&terminal);

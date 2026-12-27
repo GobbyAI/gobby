@@ -1269,11 +1269,9 @@ fn run_native_held_by(
             let terminal = pool
                 .read_snapshot(async |tx| repository::get(tx, NATIVE_ID).await)
                 .await?;
-            assert!(
-                terminal
-                    .expect("fixture terminal")
-                    .unresolved_writes
-                    .is_empty()
+            assert_eq!(
+                terminal.expect("fixture terminal").unresolved_writes,
+                json!({})
             );
             *script.refuse_at.lock().unwrap() = None;
             script.writes.lock().unwrap().clear();
