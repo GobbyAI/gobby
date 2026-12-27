@@ -5934,6 +5934,18 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 1.0,
+      "description": "Seconds between native composer ledger save attempts.",
+      "key": "terminal_host.composer_ledger_save_interval_seconds",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": true,
