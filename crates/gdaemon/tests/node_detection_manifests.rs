@@ -31,6 +31,8 @@ const ETAG_V2: &str = "\"01f1113634435991a203c30710b590c7b2f644196fffc655437b555
 async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Result<()> {
     channel_database(async |db| {
         let pool = db.pool()?;
+        let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join("machine_id"), HUB)?;
         let mut state = FrontDoorState::new(
             refused_addr().await,
             BackendState::Down,
@@ -39,7 +41,8 @@ async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Re
                 Some(Arc::new(PostgresKeyResolver::new(Arc::clone(&pool)))),
                 Default::default(),
             )?),
-        );
+        )
+        .with_credential_home(home.path().to_owned());
         state.native = NativeRoutes::Hub(Arc::new(HubNodes {
             db: pool,
             registry: Default::default(),
