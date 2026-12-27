@@ -166,8 +166,8 @@ fn two_held_writes_of_one_session_end_within_one_limit() -> Result<()> {
     let took = block_on(async {
         let started = Instant::now();
         let (first, second) = tokio::join!(ended(&door, &first), ended(&door, &second));
-        first?;
-        second?;
+        // Either answer ends a hook; the row is about the wait.
+        let _answers = (first?, second?);
         Ok(started.elapsed())
     })?;
     held.release()?;
