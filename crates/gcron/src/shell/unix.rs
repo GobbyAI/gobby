@@ -340,17 +340,28 @@ impl Read for PipeInput {
             *remaining -= count;
             return Ok(count);
         }
-        // The snapshot is exhausted. One nonblocking probe distinguishes EOF
-        // from a surviving writer. Keep any byte it raced in, then stop.
-        match read(fd, &mut buffer[..1]) {
-            Ok(0) => Ok(0),
-            Ok(count) => {
-                self.drain = PipeDrain::Incomplete;
-                Ok(count)
-            }
-            Err(Errno::EAGAIN) => Err(pipe_still_open()),
-            Err(error) => Err(error.into()),
+        // Keep one byte raced in after the snapshot, then stop.
+        let count = self.runtime.block_on(read_stopped_pipe_tail(
+            &mut self.reader,
+            &mut buffer[..1],
+            Instant::now(),
+        ))?;
+        if count != 0 {
+            self.drain = PipeDrain::Incomplete;
         }
+        Ok(count)
+    }
+}
+
+async fn read_stopped_pipe_tail(
+    reader: &mut Receiver,
+    byte: &mut [u8],
+    _deadline: Instant,
+) -> io::Result<usize> {
+    match read(reader.as_raw_fd(), byte) {
+        Ok(count) => Ok(count),
+        Err(Errno::EAGAIN) => Err(pipe_still_open()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -493,6 +504,76 @@ mod tests {
         assert_eq!(buffered, expected);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(writer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_empty_pipe_accepts_eof_after_the_first_read_would_block() -> io::Result<()> {
+        let (reader, writer) = io::pipe()?;
+        let mut reader = Receiver::from_owned_fd(reader.into())?;
+        let mut byte = [0];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let read = read_stopped_pipe_tail(&mut reader, &mut byte, deadline);
+        tokio::pin!(read);
+
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
+        assert!(
+            first_poll.is_pending(),
+            "the empty pipe still has a writer: {first_poll:?}"
+        );
+        drop(writer);
+        assert_eq!(
+            read.await?,
+            0,
+            "the same pipe reaches EOF before the deadline"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_empty_pipe_with_an_open_writer_at_deadline_is_incomplete() -> io::Result<()> {
+        let (reader, _writer) = io::pipe()?;
+        let mut reader = Receiver::from_owned_fd(reader.into())?;
+        let mut byte = [0];
+        let budget = Duration::from_millis(50);
+        let read = read_stopped_pipe_tail(&mut reader, &mut byte, Instant::now() + budget);
+        tokio::pin!(read);
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
+        assert!(
+            first_poll.is_pending(),
+            "the deadline is still in the future: {first_poll:?}"
+        );
+        tokio::time::advance(budget).await;
+        let error = read.await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(error.to_string(), "cron pipe outlived process teardown");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_pipe_keeps_only_one_byte_written_after_the_snapshot() -> io::Result<()> {
+        let (reader, mut writer) = io::pipe()?;
+        let reader = Receiver::from_owned_fd(reader.into())?;
+        let (_stop, stop) = watch::channel(true);
+        let runtime = Handle::current();
+        let (buffered, result) = tokio::task::spawn_blocking(move || {
+            let mut input = PipeInput {
+                reader,
+                runtime,
+                stop,
+                drain: PipeDrain::Buffered(0),
+            };
+            writer.write_all(b"late bytes")?;
+            let mut buffered = Vec::new();
+            let result = input.read_to_end(&mut buffered);
+            Ok::<_, io::Error>((buffered, result))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        assert_eq!(buffered, b"l");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         Ok(())
     }
 }
