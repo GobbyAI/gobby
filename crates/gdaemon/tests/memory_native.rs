@@ -27,7 +27,9 @@ use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
 use gobby_daemon::state::NodeServices;
+use gobby_runtime::config_write::{ConfigWrite, commit};
 use gobby_runtime::secrets::SecretStore;
+use gobby_runtime::validation::candidate::{ConfigPatch, SecretUpdate};
 use gobby_test_support::falkor_store::{isolated_falkor, unique_graph_name};
 use gobby_test_support::full_daemon::checkout_python;
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
@@ -764,21 +766,16 @@ impl MemoryDependencies {
                 acquire_timeout: Duration::from_secs(5),
             },
         )?);
-        let secrets = SecretStore::new(pool, home.to_owned());
+        let secrets = SecretStore::new(Arc::clone(&pool), home.to_owned());
         let password = self
             .graph_config
             .password
             .as_deref()
             .context("isolated graph password")?;
-        self.runtime.block_on(secrets.set_in(
-            "memory_acceptance_graph",
-            password,
-            "integration",
-            None,
-            None,
-        ))?;
         let mut db = connect_readwrite_without_grant(database_url)?;
-        let mut config = db.transaction()?;
+        let revision = db
+            .query_one("SELECT revision FROM config_state WHERE id = true", &[])?
+            .get(0);
         let values = json!({
             "databases.falkordb.host": self.graph_config.host,
             "databases.falkordb.port": self.graph_config.port,
@@ -801,23 +798,32 @@ impl MemoryDependencies {
             "memory_backup.enabled": true,
             "memory_backup.backup_path": home.join("memory-exports"),
         });
-        for (key, value) in values.as_object().expect("fixture settings object") {
-            let encoded = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned);
-            config.execute(
-                "INSERT INTO config_store (key, value) VALUES ($1, $2)
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                &[key, &encoded],
-            )?;
-        }
-        config.execute(
-            "INSERT INTO config_store (key, value, is_secret)
-             VALUES ('databases.falkordb.password', '$secret:memory_acceptance_graph', true)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, is_secret = true",
-            &[],
-        )?;
-        config.commit()?;
+        let patch = ConfigPatch {
+            values: serde_json::from_value::<BTreeMap<String, Value>>(values)?
+                .into_iter()
+                .collect(),
+            unset: BTreeSet::new(),
+            secrets: vec![(
+                "databases.falkordb.password".to_owned(),
+                SecretUpdate {
+                    plaintext: password.to_owned(),
+                    name: Some("memory_acceptance_graph".to_owned()),
+                    category: "integration".to_owned(),
+                    description: None,
+                },
+            )],
+        };
+        self.runtime.block_on(commit(
+            &pool,
+            &secrets,
+            &ConfigWrite {
+                patch: &patch,
+                expected_revision: revision,
+                source: "fixture",
+                allow_internal: true,
+                namespace: None,
+            },
+        ))?;
         Ok(())
     }
 }
