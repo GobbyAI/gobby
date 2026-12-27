@@ -9589,6 +9589,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
   outside the project. Verify that the native write guard refuses a write through
   it and that plan-mode admission also refuses the write. The hosted Windows
   x64 and ARM64 compile results are a separate requirement.
+- **Plan recovery after chat reset or a live configuration switch (#27479, #27227 criterion 24).** A successful caller reset after an unsettled mode queues Plan for the original conversation, project and session. A freshly admitted caller saves it before the next provider starts. When the conversation resolves to another project or session, or has no resolution, the pending Plan blocks messages, caller configuration, clear and delete until an authorized browser mode choice or a daemon restart. A successful live browser configuration switch also queues Plan when it clears an unsettled mode.
+  **Activation condition:** Before registering the native chat host, allow clear and delete after re-resolution for a caller authorized for both the original and resolved targets. Add a test covering that behavior.
 <!-- gport:end found:CHAT-2 -->
 
 ### VOICE

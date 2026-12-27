@@ -475,6 +475,8 @@ async fn reset_refuses_pending_interactions_and_reloads_stored_keys() {
     tokio::time::timeout(WAIT, rig.fake.started.notified())
         .await
         .unwrap();
+    assert!(rig.pending().await.is_none());
+    assert!(callbacks.hooks(TURN).is_err());
     assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
 }
 
@@ -491,9 +493,15 @@ impl crate::ws_config::ConfigHost for Fake {
         &'a self,
         _: &'a Caller,
         _: Option<&'a str>,
-        _: WorktreeSelector<'a>,
+        selector: WorktreeSelector<'a>,
     ) -> BoxFut<'a, Result<ConfigWorktree, ConfigError>> {
-        panic!("unexpected worktree lookup")
+        assert!(matches!(selector, WorktreeSelector::Id("fixture-worktree")));
+        Box::pin(async {
+            Ok(ConfigWorktree {
+                path: "fixture-worktree".into(),
+                branch: Some("fixture-branch".into()),
+            })
+        })
     }
 
     fn validate_agent<'a>(
@@ -501,9 +509,10 @@ impl crate::ws_config::ConfigHost for Fake {
         _: &'a Caller,
         _: Option<&'a str>,
         _: Option<&'a str>,
-        _: &'a str,
+        name: &'a str,
     ) -> BoxFut<'a, Result<(), ConfigError>> {
-        panic!("unexpected agent lookup")
+        assert_eq!(name, "fixture-agent");
+        Box::pin(async { Ok(()) })
     }
 
     fn apply<'a>(

@@ -228,10 +228,11 @@ impl HostPorts for Fake {
                 return Ok(None);
             }
             let target = if conversation == ID {
-                if hint.is_some_and(|id| id != SESSION) {
+                let row = self.row.lock().unwrap().clone().unwrap_or_else(target);
+                if hint.is_some_and(|id| id != SESSION && id != row.session_id) {
                     return Ok(None);
                 }
-                self.row.lock().unwrap().clone().unwrap_or_else(target)
+                row
             } else {
                 let Some(row) = self.extra_row.lock().unwrap().clone() else {
                     return Ok(None);

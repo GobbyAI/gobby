@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, LiveConversation, caller_permits};
+use crate::ws_turn::TurnIdentity;
 
 pub(crate) const fn config_claim(message_type: &'static str) -> WsClaim {
     WsClaim {
@@ -68,6 +69,7 @@ pub struct PendingChatConfig {
     pub project_id: Option<String>,
     pub worktree_path: Option<String>,
     session_id: Option<String>,
+    pub(crate) reset_plan_target: Option<TurnIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -432,12 +434,15 @@ impl ChatRuntime {
         let preparing = self.pending_turn_target(id);
         let caller = &connection.caller;
         let old_project = live.as_ref().map(|(live, _)| live.project_id.as_str());
-        let project = old_project
+        let reset_target = pending.reset_plan_target.as_ref();
+        let project = reset_target
+            .map(|target| target.project_id.as_str())
+            .or(old_project)
             .or(preparing.as_ref().map(|turn| turn.project_id.as_str()))
             .or(pending.project_id.as_deref());
-        let session = live
-            .as_ref()
-            .map(|(live, _)| live.session_id.as_str())
+        let session = reset_target
+            .map(|target| target.session_id.as_str())
+            .or_else(|| live.as_ref().map(|(live, _)| live.session_id.as_str()))
             .or(preparing.as_ref().map(|turn| turn.session_id.as_str()))
             .or(pending.session_id.as_deref());
         if !caller_permits(caller, project, session) {
@@ -451,6 +456,7 @@ impl ChatRuntime {
                         .await?;
                 } else {
                     pending.mode = Some(mode.as_str().into());
+                    pending.reset_plan_target = None;
                     self.state()
                         .pending_configuration
                         .insert(id.into(), pending);
@@ -484,7 +490,9 @@ impl ChatRuntime {
                 )
             }
             Switch::Project(next) => {
-                if !caller_permits(caller, Some(next), session) {
+                if !caller_permits(caller, Some(next), session)
+                    || reset_target.is_some_and(|target| target.project_id != next)
+                {
                     return Err(ConfigError::denied());
                 }
                 if old_project == Some(next) {
@@ -600,7 +608,9 @@ impl ChatRuntime {
                     state.conversations.remove(&id);
                     state.provider_modes.remove(&id);
                     state.tool_contexts.remove(&id);
-                    state.unsettled_modes.remove(&id);
+                    if state.unsettled_modes.remove(&id) {
+                        pending.mode = Some(ChatMode::Plan.as_str().into());
+                    }
                 }
                 if project_changed {
                     state
