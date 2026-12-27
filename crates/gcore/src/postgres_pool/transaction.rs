@@ -733,14 +733,9 @@ impl Pool {
             self.note_refused();
             return Err(TransactionError::from(StaleAuthority::revoked()).into());
         }
-        // Armed from its checkout, as every guarded transaction is.
-        let mut checkout = Checkout {
-            object: None,
-            armed: true,
-        };
-        let object = checkout
-            .object
-            .insert(self.get().await.map_err(TransactionError::from)?);
+        let mut object = self.get().await.map_err(TransactionError::from)?;
+        // From its checkout, as every guarded transaction is armed.
+        object.unsettled = true;
         let transaction = Transaction {
             inner: object
                 .build_transaction()
@@ -775,7 +770,7 @@ impl Pool {
                 #[cfg(test)]
                 self.pause_at_rollback_gate().await;
                 if inner.rollback().await.is_ok() {
-                    checkout.armed = false;
+                    object.unsettled = false;
                 }
                 return Err(error);
             }
@@ -786,12 +781,12 @@ impl Pool {
                 .and_then(DbError::parsed_severity)
                 .map(|severity| severity.to_string());
             if is_definite_commit_rejection(error.code(), severity.as_deref()) {
-                checkout.armed = false;
+                object.unsettled = false;
                 return Err(TransactionError::Server(error).into());
             }
             return Err(TransactionError::IndeterminateCommit(error).into());
         }
-        checkout.armed = false;
+        object.unsettled = false;
         Ok(value)
     }
 
@@ -858,10 +853,10 @@ impl Pool {
                 armed: true,
             };
             let checked_out = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, self.get())
+                Some(deadline) => tokio::time::timeout_at(deadline, self.checkout())
                     .await
                     .map_err(|_| TransactionError::DeadlinePassed)?,
-                None => self.get().await,
+                None => self.checkout().await,
             };
             let object = checkout
                 .object

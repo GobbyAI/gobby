@@ -6,6 +6,7 @@
 //! verification is discarded. `Pool::get` owns the only deadline, because
 //! deadpool's own timeouts do not enclose its hooks.
 
+mod checkout;
 mod config;
 mod fence;
 mod listen;
@@ -14,6 +15,7 @@ mod row;
 mod session;
 mod transaction;
 
+pub use checkout::PooledClient;
 pub use fence::{FenceCapture, LimitedTurn};
 pub use listen::{ListenError, NotificationListener};
 pub use refusal::statement_refusal;
@@ -223,13 +225,8 @@ impl Pool {
     pub(crate) async fn cancel_project_fence_query(&self, token: tokio_postgres::CancelToken) {
         // A CancelRequest is a separate protocol connection, with the same TLS
         // policy as the original connection. The server deadline is the fallback.
-        let _ = tokio::time::timeout(self.acquire_timeout, async {
-            match &self.tls {
-                Some(tls) => token.cancel_query(tls.clone()).await,
-                None => token.cancel_query(tokio_postgres::NoTls).await,
-            }
-        })
-        .await;
+        let cancel = checkout::cancel(token, self.tls.as_ref());
+        let _ = tokio::time::timeout(self.acquire_timeout, cancel).await;
     }
 
     /// Reserve fence capacity before a connection checkout.
@@ -253,10 +250,9 @@ impl Pool {
         .map_err(|_| PoolError::AcquireTimeout)?
     }
 
-    /// Check out a verified connection within `acquire_timeout`. Expiry, or
-    /// dropping this future, releases any slot a stalled hook held and closes
-    /// that connection.
-    pub async fn get(&self) -> Result<deadpool_postgres::Client, PoolError> {
+    /// The checkout behind [`Pool::get`], for an owner that ends its wait and
+    /// settles the connection itself.
+    async fn checkout(&self) -> Result<deadpool_postgres::Client, PoolError> {
         let checkout = tokio::time::timeout(self.acquire_timeout, self.inner.get()).await;
         match checkout.map_err(|_| PoolError::AcquireTimeout)? {
             Ok(client) => Ok(client),

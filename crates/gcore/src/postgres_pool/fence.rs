@@ -102,8 +102,10 @@ impl FenceCapture {
 
     /// Runs `work` with this capture in force: the captured pool's transactions inside it use
     /// the captured binding, not the pool's current one.
-    pub async fn scope<F: Future>(self, work: F) -> F::Output {
-        CAPTURED.scope(self, work).await
+    pub fn scope<F: Future>(self, work: F) -> impl Future<Output = F::Output> {
+        // Boxed here and in the wrappers below: a hook's future is large, and each wrapper
+        // that holds it inline puts one more copy on the stack.
+        CAPTURED.scope(self, Box::pin(work))
     }
 
     /// The capture in force on this task, for work it hands to a spawned task.
@@ -207,13 +209,16 @@ impl FenceCapture {
 
     /// `read`, ended at the cutoff in force on this task, if any. Past it, `read` never starts.
     /// This is for reads outside a transaction, which end at no limit of their own.
-    pub async fn cut<F: Future>(read: F) -> Result<F::Output, TransactionError> {
-        match Self::cutoff() {
-            None => Ok(read.await),
-            Some(cutoff) if Instant::now() >= cutoff => Err(TransactionError::DeadlinePassed),
-            Some(cutoff) => tokio::time::timeout_at(cutoff, read)
-                .await
-                .map_err(|_| TransactionError::DeadlinePassed),
+    pub fn cut<F: Future>(read: F) -> impl Future<Output = Result<F::Output, TransactionError>> {
+        let read = Box::pin(read);
+        async move {
+            match Self::cutoff() {
+                None => Ok(read.await),
+                Some(cutoff) if Instant::now() >= cutoff => Err(TransactionError::DeadlinePassed),
+                Some(cutoff) => tokio::time::timeout_at(cutoff, read)
+                    .await
+                    .map_err(|_| TransactionError::DeadlinePassed),
+            }
         }
     }
 
@@ -306,8 +311,8 @@ impl LimitedTurn {
 
     /// Runs `work` as part of this turn: a transaction inside it ends with the turn and is not
     /// counted again.
-    pub async fn scope<F: Future>(&self, work: F) -> F::Output {
-        TURN.scope(self.deadline, work).await
+    pub fn scope<F: Future>(&self, work: F) -> impl Future<Output = F::Output> {
+        TURN.scope(self.deadline, Box::pin(work))
     }
 }
 
@@ -322,8 +327,11 @@ impl Drop for LimitedTurn {
 }
 
 /// Runs a transaction's body as part of the turn that ends at `limit`.
-pub(super) async fn in_turn<F: Future>(limit: Option<Instant>, body: F) -> F::Output {
-    TURN.scope(limit, body).await
+pub(super) fn in_turn<F: Future>(
+    limit: Option<Instant>,
+    body: F,
+) -> impl Future<Output = F::Output> {
+    TURN.scope(limit, Box::pin(body))
 }
 
 impl Pool {
