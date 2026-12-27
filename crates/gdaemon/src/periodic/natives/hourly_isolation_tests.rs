@@ -824,6 +824,127 @@ async fn lost_lease_keeps_checkouts_and_a_current_lease_can_remove_them() -> Res
 }
 
 #[tokio::test]
+async fn hourly_expiry_keeps_legacy_worktree_with_unknown_target() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "legacy-unknown")?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "legacy-unknown", &checkout)
+        .await?;
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(checkout.is_dir());
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hourly_expiry_keeps_a_worktree_with_a_live_process_in_its_descendant() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "busy-due")?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "busy-due", &checkout)
+        .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET cleanup_target_branch='main' WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+    let descendant = checkout.join("process-cwd");
+    std::fs::create_dir(&descendant)?;
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(&descendant)
+        .kill_on_drop(true)
+        .spawn()?;
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(
+        child.try_wait()?.is_none(),
+        "the process must still be alive"
+    );
+    assert!(descendant.is_dir());
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hourly_expiry_keeps_a_python_reactivated_worktree_with_a_stale_target() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "reactivated")?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "reactivated", &checkout)
+        .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET cleanup_target_branch='main' WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+    let python = tokio::process::Command::new("uv")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .env("GOBBY_HOME", &fixture.home)
+        .env("DATABASE_URL", fixture.database.url())
+        .args([
+            "run",
+            "--no-sync",
+            "--offline",
+            "python",
+            "-c",
+            r"
+import os
+import sys
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.worktrees import LocalWorktreeManager
+
+db = PostgresHubDatabase(os.environ['DATABASE_URL'], runtime_role='gobby_daemon_runtime')
+try:
+    db.open()
+    row = LocalWorktreeManager(db).update(sys.argv[1], status='active')
+    assert row is not None and row.status == 'active'
+finally:
+    db.close()
+",
+        ])
+        .arg(id.to_string())
+        .output()
+        .await?;
+    assert!(
+        python.status.success(),
+        "Python reactivation {}",
+        python.status
+    );
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(checkout.is_dir());
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    let row = fixture
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT status, cleanup_target_branch FROM worktrees WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+    assert_eq!(row.get::<_, String>(0), "active");
+    assert_eq!(row.get::<_, String>(1), "main");
+    Ok(())
+}
+
+#[tokio::test]
 async fn expiry_pages_past_fifty_refused_worktrees() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
