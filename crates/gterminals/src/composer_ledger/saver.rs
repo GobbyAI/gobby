@@ -105,7 +105,7 @@ impl ComposerSaver {
         deadline: Instant,
     ) -> io::Result<WriteGuard> {
         let terminal_ids: Vec<_> = targets.iter().map(|(id, _, _)| id.clone()).collect();
-        let result = match time::timeout_at(deadline, async {
+        let result: io::Result<WriteGuard> = match time::timeout_at(deadline, async {
             let guard = self.ledger.lock().await.guards.begin(targets);
             self.save(true).await?;
             Ok(guard)
