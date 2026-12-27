@@ -235,7 +235,14 @@ async fn apply(
         secrets: Vec::new(),
     };
     if source != "user"
-        && let Some(key) = patch.keys().find(|key| key.ends_with(".api_base"))
+        && let Some(key) = patch.keys().find(|key| {
+            key.ends_with(".api_base")
+                || matches!(
+                    key.as_str(),
+                    "voice.tts_crane_url" | "communications.webhook_base_url"
+                )
+                || (key.starts_with("skills.hubs.") && key.ends_with(".base_url"))
+        })
     {
         return failure(
             DomainErrorClass::Forbidden,
