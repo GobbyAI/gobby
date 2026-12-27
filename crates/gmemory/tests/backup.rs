@@ -114,14 +114,10 @@ async fn check_served_backup_config(epoch: ConfigEpoch, usable: bool) -> [Value;
     let db = database(false).await;
     seed_project(&db).await;
     let pool = pool(db.url());
-    let home = tempfile::tempdir().unwrap();
-    let checkout = tempfile::tempdir().unwrap();
-    let source = checkout.path().join(".gobby/memories.jsonl");
-    let target = home
-        .path()
-        .join("backups")
-        .join(PROJECT)
-        .join("memories.jsonl");
+    let home = BackupFile::new();
+    let checkout = BackupFile::new();
+    let source = checkout.0.join(".gobby/memories.jsonl");
+    let target = home.0.join("backups").join(PROJECT).join("memories.jsonl");
     let incoming_id = uuid::Uuid::new_v4().to_string();
     let source_contents = format!("{}\n", incoming(&incoming_id, "isolated restore source"));
     fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -149,7 +145,7 @@ async fn check_served_backup_config(epoch: ConfigEpoch, usable: bool) -> [Value;
         .execute(
             "INSERT INTO project_checkouts (project_id, machine_id, root_path)
          VALUES ($1::text::uuid, $2::text::uuid, $3)",
-            &[&PROJECT, &machine, &checkout.path().to_str().unwrap()],
+            &[&PROJECT, &machine, &checkout.0.to_str().unwrap()],
         )
         .await
         .unwrap();
@@ -163,12 +159,7 @@ async fn check_served_backup_config(epoch: ConfigEpoch, usable: bool) -> [Value;
         .unwrap();
     drop(client);
 
-    let context = context_at_home(
-        Arc::clone(&pool),
-        epoch,
-        Extensions::new(),
-        home.path().to_owned(),
-    );
+    let context = context_at_home(Arc::clone(&pool), epoch, Extensions::new(), home.0.clone());
     let family = MemoryFamily::serve_records(false);
     RouteFamily::<()>::start(&family, &context).await.unwrap();
     let caller = ToolContext {
