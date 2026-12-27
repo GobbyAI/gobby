@@ -146,6 +146,9 @@ pub(super) async fn graph_operation<T: Send + 'static>(
     config: GraphRead,
     operation: impl FnOnce(&mut GraphClient) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    if config.config.password.is_none() {
+        return Err(UNAVAILABLE);
+    }
     switch_graph_operation((config.config, config.name), operation).await
 }
 

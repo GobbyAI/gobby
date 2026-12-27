@@ -29,6 +29,7 @@ use uuid::Uuid;
 use self::{jobs::Jobs, qdrant::Vectors, reindex::Reindex};
 use super::clustering;
 use crate::{
+    config::SearchSettings,
     dream::DreamStoredVectors,
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
@@ -341,20 +342,30 @@ impl Maintenance {
         orphans::ensure_authority(self.store.pool())
             .await
             .map_err(StoreError::from)?;
-        let graph_run = if self.store.settings().graph_store().is_some()
-            && self.has_graph_memories(project).await?
-        {
-            self.prepare_graph().await?
-        } else {
-            None
+        let epoch = self.context.config_epoch();
+        let graph = match SearchSettings::from_epoch(epoch.clone()).graph_store() {
+            Some(graph) => graph.resolve(&self.context).await.map(Some),
+            None => Ok(None),
+        };
+        let graph_run = match &graph {
+            Ok(Some(graph)) if self.has_graph_memories(project).await? => Some(
+                self.prepare_graph_run(graph.clone(), epoch.active_values)
+                    .await?,
+            ),
+            _ => None,
         };
         let reservation = self.jobs.reserve(project);
         let mut report = json!({"rebuild_status": "started"});
-        let (cleared, _) = self
-            .clear_graph_exclusive(project, GraphClearMode::BestEffort)
-            .await?;
-        if !cleared.is_null() {
-            report["graph_cleared"] = cleared;
+        match graph {
+            Ok(Some(graph)) => match self
+                .clear_graph_exclusive(graph, project, GraphClearMode::BestEffort)
+                .await?
+            {
+                (Some(cleared), _) => report["graph_cleared"] = cleared,
+                (None, _) => report["graph_error"] = json!("Graph clear failed"),
+            },
+            Ok(None) => {}
+            Err(_) => report["graph_error"] = json!("Graph clear failed"),
         }
         match Vectors::capture(&self.store) {
             Ok(Some(vectors)) => match vectors.clear(&self.store, project).await {
@@ -590,6 +601,9 @@ impl Maintenance {
                 .get("min_samples")
                 .or_else(|| values.get("memory.cluster_min_samples")),
         );
+        let Ok(graph) = graph.resolve(&self.context).await else {
+            return json!({"success": false, "error": "Entity reclustering failed"});
+        };
         let result = match settings {
             Ok(settings) => {
                 clustering::recluster(self.store.shared_pool(), graph, project, settings).await
@@ -653,9 +667,12 @@ mod fence_tests {
             .check(
                 "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
                 async || {
-                    let _ = service
-                        .clear_graph(Some(PROJECT), &mut json!({}), GraphClearMode::BestEffort)
-                        .await;
+                    let graph = service.store.settings().graph_store().unwrap();
+                    let (cleared, _) = service
+                        .clear_graph(graph, Some(PROJECT), GraphClearMode::BestEffort)
+                        .await
+                        .unwrap();
+                    assert!(cleared.is_none());
                 },
             )
             .await;

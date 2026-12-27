@@ -3,11 +3,21 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// FalkorDB connection configuration.
 ///
 /// Graph name selection is consumer-owned.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FalkorConfig {
     pub host: String,
     pub port: u16,
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for FalkorConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FalkorConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Qdrant connection configuration.

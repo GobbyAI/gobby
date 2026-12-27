@@ -16,7 +16,7 @@ mod fence_tests;
 
 use super::{GraphClearMode, Maintenance, jobs::Reservation, orphans};
 use crate::{
-    config::GraphRead,
+    config::{GraphRead, SearchSettings},
     graph::{
         code_linker::{find_links, write_links},
         densify::{Cooccurrence, memory_pairs},
@@ -204,6 +204,9 @@ impl Maintenance {
                 .unwrap_or(false)
         });
         let settings = cooccurrence_settings(&values, weighted);
+        let Ok(graph) = graph.resolve(&self.context).await else {
+            return json!({"success": false, "error": "Knowledge graph densify failed"});
+        };
         let guard = Arc::clone(&self.graph_exclusion).lock_owned().await;
         let result = writer::graph_operation(graph, move |client| {
             let _guard = guard;
@@ -221,16 +224,15 @@ impl Maintenance {
 
     pub(super) async fn clear_graph_exclusive(
         self: &Arc<Self>,
+        config: GraphRead,
         project: Option<Uuid>,
         mode: GraphClearMode,
-    ) -> Result<(Value, u64)> {
+    ) -> Result<(Option<Value>, u64)> {
         let guard = Arc::clone(&self.graph_exclusion).lock_owned().await;
         let service = Arc::clone(self);
         tokio::spawn(FenceCapture::carry(async move {
             let _guard = guard;
-            let mut report = json!({});
-            let pending = service.clear_graph(project, &mut report, mode).await?;
-            Ok((report["graph_cleared"].take(), pending))
+            service.clear_graph(config, project, mode).await
         }))
         .await
         .map_err(|_| StoreError::Projection("Knowledge graph clear task failed"))?
@@ -240,6 +242,7 @@ impl Maintenance {
         let Some(graph) = self.store.settings().graph_store() else {
             return Ok(0);
         };
+        let graph = graph.resolve(&self.context).await?;
         let guard = Arc::clone(&self.graph_exclusion).lock_owned().await;
         let service = Arc::clone(self);
         tokio::spawn(FenceCapture::carry(async move {
@@ -294,18 +297,29 @@ impl Maintenance {
     }
 
     pub(super) async fn prepare_graph(&self) -> std::result::Result<Option<GraphRun>, PromptError> {
-        let Some(config) = self.store.settings().graph_store() else {
+        let epoch = self.context.config_epoch();
+        let Some(config) = SearchSettings::from_epoch(epoch.clone()).graph_store() else {
             return Ok(None);
         };
-        let values = self.context.config_epoch().active_values;
+        let config = config.resolve(&self.context).await?;
+        self.prepare_graph_run(config, epoch.active_values)
+            .await
+            .map(Some)
+    }
+
+    pub(super) async fn prepare_graph_run(
+        &self,
+        config: GraphRead,
+        values: Arc<Map<String, Value>>,
+    ) -> std::result::Result<GraphRun, PromptError> {
         let prompts = GraphPrompts::load(&self.store).await?;
         let generation = Extractor::new(&self.store, &values, prompts);
-        Ok(Some(GraphRun {
+        Ok(GraphRun {
             config,
             generation,
             values,
             selection: Selection::Capped,
-        }))
+        })
     }
 
     pub(super) async fn run_graph(

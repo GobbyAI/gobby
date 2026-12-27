@@ -191,7 +191,10 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         }
     }
     let graph = match store.settings().graph_store() {
-        Some(graph) => repair_graph(store, ctx, graph).await,
+        Some(graph) => match graph.resolve(ctx).await {
+            Ok(graph) => repair_graph(store, ctx, graph).await,
+            Err(error) => Err(error),
+        },
         None => Ok((0, 0)),
     };
     let (memories, entities) = *graph.as_ref().unwrap_or(&(0, 0));
