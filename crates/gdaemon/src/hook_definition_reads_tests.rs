@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use super::hook_definition_reads;
 use anyhow::Result;
+use gobby_core::capabilities::holds_capability;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -214,6 +215,48 @@ async fn session_definition_reads_the_enabled_row_of_the_sessions_project() -> R
     }
     for ((session, expected), answer) in cases.into_iter().zip(answers) {
         assert_eq!(answer, Ok(expected), "session {session}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_definition_resolves_activation_permission() -> Result<()> {
+    let (_database, pool) = definitions_database().await?;
+    pool.get()
+        .await?
+        .batch_execute(
+            r#"UPDATE agent_definitions
+               SET definition_json = jsonb_set(definition_json, '{capabilities}',
+                   CASE WHEN project_id IS NULL THEN '["*"]'::jsonb
+                        ELSE '["activate_daemon"]'::jsonb END)
+               WHERE name = 'fixture-lead';
+               INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+               SELECT gen_random_uuid(), NULL, name,
+                      jsonb_set(definition_json, '{capabilities}', '["activate_daemon"]'), true
+               FROM agent_definitions WHERE name = 'fixture-off' AND project_id IS NOT NULL;"#,
+        )
+        .await?;
+    let mut reads = (hook_definition_reads(pool))();
+    for (session, expected) in [
+        (311, Some("activate_daemon")),
+        (312, Some("*")),
+        (313, None), // The disabled project definition shadows the enabled global one.
+        (314, None), // The selected definition body is invalid.
+    ] {
+        let session = Uuid::from_u128(session).to_string();
+        let definition = reads.session_definition(&session).await.unwrap();
+        assert_eq!(
+            definition.as_ref().map(|row| row.capabilities.as_slice()),
+            expected
+                .map(|capability| vec![capability.to_owned()])
+                .as_deref(),
+            "session {session}"
+        );
+        assert_eq!(
+            definition.is_some_and(|row| holds_capability(&row.capabilities, "activate_daemon")),
+            expected.is_some(),
+            "session {session}"
+        );
     }
     Ok(())
 }
