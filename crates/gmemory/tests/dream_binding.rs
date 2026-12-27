@@ -180,6 +180,14 @@ impl Fixture {
         let bodies = self.model.bodies.lock().expect("model bodies");
         bodies.iter().map(|body| body["model"].clone()).collect()
     }
+
+    fn request(&self) -> DreamPlannerRequest {
+        let mut request = request();
+        request.settings = DreamServiceConfig::from_epoch(&self.context.config_epoch())
+            .sweep
+            .planner;
+        request
+    }
 }
 
 fn epoch(revision: i64, values: Value) -> ConfigEpoch {
@@ -202,6 +210,7 @@ fn request() -> DreamPlannerRequest {
             "properties": {"actions": {"type": "array"}},
         }),
         profile: "memory.dream",
+        settings: Default::default(),
         max_tokens: Some(321),
         deadline: Duration::from_secs(1),
     }
@@ -214,7 +223,7 @@ async fn planner_sends_the_prompt_and_token_limit_to_the_configured_candidate() 
         json!({"memory.dream.candidates": [SECOND]}),
         vec![plan.clone()],
     );
-    assert_eq!(fixture.planner.generate(request()).await, Ok(plan));
+    assert_eq!(fixture.planner.generate(fixture.request()).await, Ok(plan));
     let bodies = fixture.model.bodies.lock().expect("model bodies");
     let [body] = bodies.as_slice() else {
         panic!("one model call, got {}", bodies.len());
@@ -234,26 +243,29 @@ async fn planner_sends_the_prompt_and_token_limit_to_the_configured_candidate() 
 async fn planner_uses_the_configured_profile_and_defaults_to_the_mid_tier() {
     let plan = json!({"actions": []});
     let unset = Fixture::new(json!({}), vec![plan.clone()]);
-    assert_eq!(unset.planner.generate(request()).await, Ok(plan.clone()));
+    assert_eq!(
+        unset.planner.generate(unset.request()).await,
+        Ok(plan.clone())
+    );
     assert_eq!(unset.models(), ["first-model"]);
 
     let low = Fixture::new(
         json!({"memory.dream.profile": "feature_low"}),
         vec![plan.clone()],
     );
-    assert_eq!(low.planner.generate(request()).await, Ok(plan));
+    assert_eq!(low.planner.generate(low.request()).await, Ok(plan));
     assert_eq!(low.models(), ["second-model"]);
 }
 
 #[tokio::test]
-async fn planner_reads_candidates_from_the_live_settings() {
+async fn new_planner_requests_use_candidates_from_the_current_settings() {
     let plan = json!({"actions": []});
     let fixture = Fixture::new(
         json!({"memory.dream.candidates": [FIRST]}),
         vec![plan.clone(), plan.clone()],
     );
     assert_eq!(
-        fixture.planner.generate(request()).await,
+        fixture.planner.generate(fixture.request()).await,
         Ok(plan.clone()),
         "before the change"
     );
@@ -263,7 +275,7 @@ async fn planner_reads_candidates_from_the_live_settings() {
         .reload(|| async move { Ok::<_, Infallible>(changed) })
         .await;
     assert!(published, "the new candidates are published");
-    assert_eq!(fixture.planner.generate(request()).await, Ok(plan));
+    assert_eq!(fixture.planner.generate(fixture.request()).await, Ok(plan));
     assert_eq!(fixture.models(), ["first-model", "second-model"]);
 }
 
@@ -380,15 +392,18 @@ async fn planner_tries_the_next_candidate_after_a_reply_outside_the_schema() {
         json!({"memory.dream.candidates": [FIRST, SECOND]}),
         vec![json!({"actions": "none"}), plan.clone()],
     );
-    assert_eq!(fixture.planner.generate(request()).await, Ok(plan));
+    assert_eq!(fixture.planner.generate(fixture.request()).await, Ok(plan));
     assert_eq!(fixture.models(), ["first-model", "second-model"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn planner_stops_at_the_request_deadline() {
     let fixture = Fixture::new(json!({"memory.dream.candidates": [FIRST]}), Vec::new());
-    let outcome =
-        tokio::time::timeout(Duration::from_secs(2), fixture.planner.generate(request())).await;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.planner.generate(fixture.request()),
+    )
+    .await;
     let error = outcome
         .expect("the request deadline beats the test watchdog")
         .expect_err("the model never answers");
@@ -412,12 +427,12 @@ async fn planner_fails_cleanly_when_no_candidate_is_available() {
         json!({"memory.dream.candidates": ["endpoint:not-configured/none"]}),
         vec![json!({"actions": []})],
     );
-    let outcome = fixture.planner.generate(request()).await;
+    let outcome = fixture.planner.generate(fixture.request()).await;
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(fixture.models().is_empty(), "no model is called");
 }
 
-/// Every setting the two config types carry, read back under its settings key.
+/// Sweep policy settings, read back under their settings keys.
 fn mapped(config: &DreamServiceConfig) -> Value {
     let sweep = &config.sweep;
     let limit = sweep.max_runtime.map(|limit| limit.as_secs());

@@ -24,6 +24,7 @@ use super::{
 use crate::graph::{GraphQueue, dream_vectors};
 
 pub(crate) const UNAVAILABLE: &str = "memory dream coordinator is unavailable";
+const ADMITTED_PLANNER: &str = "_admitted_planner";
 
 pub(crate) type DreamBinding = Arc<OnceLock<Arc<dyn DreamService>>>;
 
@@ -129,7 +130,10 @@ fn active_payload(active: ActiveRun) -> Value {
     })
 }
 
-pub(crate) fn status_payload(run: DreamRun) -> Value {
+pub(crate) fn status_payload(mut run: DreamRun) -> Value {
+    if let Some(options) = run.options.as_object_mut() {
+        options.remove(ADMITTED_PLANNER);
+    }
     let error = match (run.status.as_str(), run.error) {
         ("failed", Some(error)) if error == "invalid dream prompt" => {
             Some(format!("{error}: {}", DreamSweepConfig::DEFAULT_PROMPT_KEY))
@@ -381,6 +385,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             return Err(DreamServiceError::InvalidAggregateScope);
         }
         let mut options = json!(request);
+        options[ADMITTED_PLANNER] = json!(config.sweep.planner);
         if request.project_id.is_some() {
             options["include_global"] = json!(
                 request
@@ -466,6 +471,10 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         request.dry_run = run.dry_run;
         let service = self.settings();
         let mut config = service.sweep.clone();
+        // Rows created before admission saved planner settings use the current defaults.
+        if let Some(planner) = run.options.get(ADMITTED_PLANNER) {
+            config.planner = serde_json::from_value(planner.clone())?;
+        }
         let vectors = self.vectors(&config);
         let mut sweep = DreamSweep::new(&self.store, &self.planner);
         if let Some(context) = &self.context {

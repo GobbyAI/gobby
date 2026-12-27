@@ -30,16 +30,10 @@ impl DreamPlanner for ServiceDreamPlanner {
             .with_draft(Draft::Draft7)
             .compile(&request.schema)
             .map_err(|error| format!("the dream plan schema is invalid: {error}"))?;
-        let epoch = self.context.config_epoch();
-        let settings = Settings(&epoch.active_values);
         let generation = TextGenerationRequest {
             prompt: request.prompt,
-            profile: Some(settings.text("profile").unwrap_or("feature_mid").to_owned()),
-            candidates: settings
-                .get("candidates")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+            profile: Some(request.settings.profile),
+            candidates: request.settings.candidates,
             max_tokens: request.max_tokens.map(u64::from),
             caller: Some(request.profile.to_owned()),
             total_timeout_seconds: Some(request.deadline.as_secs_f64()),
@@ -121,6 +115,12 @@ impl DreamServiceConfig {
             settings.flag("reconcile_after_revert", config.reconcile_after_revert);
 
         let sweep = &mut config.sweep;
+        if let Some(profile) = settings.text("profile") {
+            sweep.planner.profile = profile.to_owned();
+        }
+        if let Some(candidates) = settings.get("candidates").and_then(Value::as_array) {
+            sweep.planner.candidates.clone_from(candidates);
+        }
         if let Some(hours) = settings
             .get("redream_after_hours")
             .and_then(Value::as_u64)

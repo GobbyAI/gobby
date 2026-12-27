@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -20,11 +21,28 @@ use crate::{
 
 const DEADLINE: Duration = Duration::from_secs(1200);
 
+/// Model routing selected when a dream run is admitted.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DreamPlannerSettings {
+    pub profile: String,
+    pub candidates: Vec<Value>,
+}
+
+impl Default for DreamPlannerSettings {
+    fn default() -> Self {
+        Self {
+            profile: "feature_mid".into(),
+            candidates: Vec::new(),
+        }
+    }
+}
+
 /// Input to the dream planning model. The activation owner binds the model.
 pub struct DreamPlannerRequest {
     pub prompt: String,
     pub schema: Value,
     pub profile: &'static str,
+    pub settings: DreamPlannerSettings,
     pub max_tokens: Option<u32>,
     pub deadline: Duration,
 }
@@ -202,6 +220,7 @@ async fn call_page<P: DreamPlanner>(
         prompt,
         schema: schema(),
         profile: "memory.dream",
+        settings: config.planner.clone(),
         max_tokens: config.max_tokens,
         deadline: DEADLINE,
     };

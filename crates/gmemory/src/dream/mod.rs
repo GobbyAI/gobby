@@ -29,7 +29,7 @@ pub use orchestrator::{
     DreamSweepResult, DreamSweepState,
 };
 pub use plan::{DreamAction, PlannedAction};
-pub use planner::{DreamPlanner, DreamPlannerRequest};
+pub use planner::{DreamPlanner, DreamPlannerRequest, DreamPlannerSettings};
 pub use purge::DreamHiddenAction;
 pub use related::{DreamStoredVectors, DreamVectorHits, DreamVectors, related_keyword_fixture};
 pub(crate) use related::{RelatedFailure, older as related_older};
