@@ -12,6 +12,7 @@ use crate::front_door::hook_execution::lanes::replay_observation::{
     BroadcastProbe, fault_hits, tool_progress,
 };
 
+mod ordinary;
 mod verdicts;
 use verdicts::{Verdict, check_verdicts, expected_verdicts};
 
@@ -587,20 +588,6 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
                 &body,
                 &mut differences,
             );
-            if matches!(
-                row["id"].as_str(),
-                Some("claude-session-start-system-message" | "claude-session-start-cleared")
-            ) {
-                let recorded =
-                    &expected["native_output"]["hookSpecificOutput"]["additionalContext"];
-                let native = &body["hookSpecificOutput"]["additionalContext"];
-                if recorded != native {
-                    println!(
-                        "{} | recorded additionalContext {recorded} | native additionalContext {native}",
-                        row["id"]
-                    );
-                }
-            }
         }
     } else if expected["raised"] == "CollaboratorFailure" {
         differences.push(format!(
@@ -651,17 +638,10 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
             differences.clear();
         }
         evidence = format!(
-            " | HTTP {status} | native output {body} | event and response {}",
-            captured.first().map_or_else(
-                || "absent".to_owned(),
-                |(event, response)| {
-                    format!(
-                        "{} {}",
-                        event.event_type.as_str(),
-                        response_fields(response.clone())
-                    )
-                }
-            )
+            " | HTTP {status} | observed event {}",
+            captured
+                .first()
+                .map_or("absent", |(event, _)| event.event_type.as_str())
         );
     }
     let difference_text = differences.join(", ");

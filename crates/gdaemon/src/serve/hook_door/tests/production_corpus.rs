@@ -236,6 +236,16 @@ impl RouteReplay {
     }
 
     async fn deliver(&mut self, row: &Value, machine: Uuid) -> Result<(StatusCode, Value)> {
+        let peer = (machine == self.hub).then(|| self.peer.clone());
+        self.deliver_with_peer(row, machine, peer).await
+    }
+
+    async fn deliver_with_peer(
+        &mut self,
+        row: &Value,
+        machine: Uuid,
+        peer: Option<PendingSocketPeer>,
+    ) -> Result<(StatusCode, Value)> {
         let source = row["source"].as_str().context("route source")?;
         let hook = row["hook_type"].as_str().context("route hook type")?;
         let payload = expand_payload(
@@ -262,8 +272,8 @@ impl RouteReplay {
                 machine_id: machine.to_string(),
                 key_id: "synthetic-key".into(),
             }));
-        if machine == self.hub {
-            request.extensions_mut().insert(self.peer.clone());
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(peer);
         }
         let response = self.router.call(request).await?;
         let (parts, body) = response.into_parts();
