@@ -24,6 +24,7 @@ const CONTINUED: &str = "f() ( echo a$$'..\\..'\\\n ); f > out";
 
 const PARSE_REASON: &str = "Gobby cannot read this shell command, so the call was blocked. \
      Use a simpler form or split it into separate commands.";
+#[cfg(unix)]
 const READ_REASON: &str = "Gobby could not read the checkout of this shell command, so the call \
      was blocked. Trying again may help.";
 
@@ -39,6 +40,7 @@ fn parse_denial() -> Result<DriverOutcome, DriverError> {
     denies(PARSE_REASON)
 }
 
+#[cfg(unix)]
 fn read_denial() -> Result<DriverOutcome, DriverError> {
     denies(READ_REASON)
 }
@@ -266,6 +268,7 @@ fn a_continued_command_reaches_the_rules_on_every_provider() -> Result<()> {
 }
 
 /// The directory is a link to itself, so its checkout cannot be read; then the link is repaired.
+#[cfg(unix)]
 #[test]
 fn a_command_whose_checkout_read_fails_is_denied_until_it_reads() -> Result<()> {
     for provider in PROVIDERS {
