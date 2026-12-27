@@ -158,7 +158,6 @@ fn each_caller_and_method_in_an_open_session() {
 fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow::Result<()> {
     use anyhow::Context as _;
 
-    use crate::common::gw2_harness::seed_project;
     use crate::memory_native::MemoryDependencies;
 
     let dependencies = Arc::new(MemoryDependencies::start()?);
@@ -166,7 +165,6 @@ fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow:
     let harness = GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
-                seed_project(context, SEED_PROJECT_ID, "memory-gateway-owner")?;
                 settings
                     .configure(context.database_url, context.home)
                     .map_err(|error| error.to_string())

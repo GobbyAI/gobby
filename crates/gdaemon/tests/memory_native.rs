@@ -760,7 +760,7 @@ impl MemoryDependencies {
             database_url,
             PoolSettings {
                 max_size: 2,
-                application_name: "memory-acceptance-fixture".into(),
+                application_name: "gobby-gdaemon-memory-acceptance-fixture".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )?);
