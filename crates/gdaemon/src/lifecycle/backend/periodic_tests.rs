@@ -816,6 +816,33 @@ async fn rust_mode_builds_the_lease_registry_and_sends_the_periodic_schedule() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stored_queue_size_reaches_the_attached_worker() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    assert_eq!(supervisor.queue_capacity().store(Some("6")), Ok(()));
+    let mut exchange = supervisor.exchange_watch();
+    let size = supervise(&mut supervisor, async {
+        let attached = tokio::time::timeout(ADMIT_WAIT, exchange.wait_for(Option::is_some))
+            .await
+            .expect("a worker attaches")
+            .expect("the supervisor runs");
+        attached
+            .as_ref()
+            .map(|client| client.queue_capacity_for_test())
+    })
+    .await;
+    assert_eq!(size, Some(6));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ready_arm_creates_an_exchange_driver_and_attaches_it() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
     let probe = LeaseProbe::new(free_groups());

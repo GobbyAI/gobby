@@ -751,7 +751,7 @@ impl ExchangeDriver {
         session: WorkerSession,
         retire: mpsc::UnboundedSender<Retire>,
     ) -> (Self, ExchangeClient<C>) {
-        Self::spawn_fenced(channel, session, retire, StopFlag::new())
+        Self::spawn_fenced(channel, session, retire, StopFlag::new(), QUEUE_DEPTH)
     }
 
     /// As [`ExchangeDriver::spawn`], over `fence`: once `fence` is set, the task writes no
@@ -761,6 +761,7 @@ impl ExchangeDriver {
         session: WorkerSession,
         retire: mpsc::UnboundedSender<Retire>,
         fence: StopFlag,
+        _capacity: usize,
     ) -> (Self, ExchangeClient<C>) {
         let generation = session.generation();
         let state: SharedState = Arc::new(Mutex::new(ExchangeState::Open));

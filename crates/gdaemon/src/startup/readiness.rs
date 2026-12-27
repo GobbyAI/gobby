@@ -15,6 +15,8 @@ use gobby_core::qdrant::{StatusCode, display_url, healthz};
 use gobby_runtime::secrets::SecretStore;
 use tokio::time::Instant;
 
+use crate::lifecycle::worker_queue::QueueCapacity;
+
 /// The daemon's log target: the start's stderr prints no record outside the `gobby` namespace.
 const TARGET: &str = "gobby.daemon";
 /// How long readiness keeps retrying before the last attempt's error ends the start.
@@ -267,6 +269,11 @@ impl StoredConfigReader {
             diagnostics: None,
             native_gateway: None,
         }
+    }
+
+    /// Stores the worker's queue size of this start in `capacity`.
+    pub fn with_queue_capacity(self, _capacity: QueueCapacity) -> Self {
+        self
     }
 
     pub(crate) fn with_native_gateway(

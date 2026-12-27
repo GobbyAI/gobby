@@ -20,7 +20,11 @@ use super::*;
 
 impl<C> ExchangeClient<C> {
     pub(crate) fn queued_for_test(&self) -> usize {
-        QUEUE_DEPTH - self.queue.capacity()
+        self.queue.max_capacity() - self.queue.capacity()
+    }
+
+    pub(crate) fn queue_capacity_for_test(&self) -> usize {
+        self.queue.max_capacity()
     }
 }
 
@@ -497,6 +501,34 @@ async fn sole_owner_runs_one_exchange_at_a_time_in_session_order() {
         1,
         "the link never carries two exchanges"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_of_a_set_size_fills_at_exactly_that_size_and_then_refuses() {
+    for capacity in [1, 6] {
+        let worker = FakeWorker::new(GENERATION);
+        worker.delay(PROBE_OP, 10 * SECOND);
+        let (retire, _retires) = mpsc::unbounded_channel();
+        let session = WorkerSession::new(GENERATION).expect("the generation is nonzero");
+        let (_driver, client) = ExchangeDriver::spawn_fenced(
+            worker.clone(),
+            session,
+            retire,
+            StopFlag::new(),
+            capacity,
+        );
+        let _first = spawn_reply(accept(&client, invoke(PROBE_OP), "the first invoke"));
+        assert!(began(&worker, 1).await, "the first invoke is in flight");
+        let mut waiting = Vec::new();
+        let refusal = loop {
+            match client.try_request(invoke(PROBE_OP)) {
+                Ok(reply) => waiting.push(reply),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!((waiting.len(), refusal), (capacity, ExchangeError::Busy));
+        assert_eq!(worker.frames().len(), 1, "a refused request sends no frame");
+    }
 }
 
 #[tokio::test(start_paused = true)]
