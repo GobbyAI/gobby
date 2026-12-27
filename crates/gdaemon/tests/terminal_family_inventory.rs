@@ -59,10 +59,16 @@ pub(super) fn publish_inventory_state(backend: SocketAddr, key: &str) -> FrontDo
         Arc::new(InventoryEffects {
             owner: Some(OWNER),
             detail: terminal.clone(),
-            pages: Mutex::new(VecDeque::from([InventoryPage {
-                rows: vec![terminal],
-                has_more: false,
-            }])),
+            pages: Mutex::new(VecDeque::from([
+                InventoryPage {
+                    rows: vec![terminal.clone()],
+                    has_more: false,
+                },
+                InventoryPage {
+                    rows: vec![terminal],
+                    has_more: false,
+                },
+            ])),
             queries: Mutex::default(),
         }),
         backend,
