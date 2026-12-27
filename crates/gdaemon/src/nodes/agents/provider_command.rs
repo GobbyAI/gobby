@@ -1,7 +1,7 @@
 //! Provider argv for a node launch: the port of `build_cli_command` and the per-provider
 //! additions of the Python `prepare_*_spawn` plans.
 use super::sandbox::runtime::SandboxLaunch;
-use crate::node_commands::{DroidMode, SpawnPayload};
+use crate::node_commands::{DroidMode, PromptTransport, SpawnPayload};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, path::Path};
@@ -60,8 +60,9 @@ fn claude_argv(
         argv.push("--strict-mcp-config".into());
     }
     // The preflighted sandbox arguments outrank caller arguments.
-    let (settings, passthrough) = managed_claude_settings(
+    let (settings, passthrough) = claude_settings(
         [&payload.provider_args, &sandbox_launch.provider_args],
+        payload.prompt_transport,
         gobby_home,
         env,
     )?;
@@ -71,15 +72,15 @@ fn claude_argv(
     Ok(argv)
 }
 
-/// Folds every `--settings` pair of `arg_lists` (rising precedence, inline JSON objects only)
-/// into one payload, then applies the managed keys on top: a node launch always runs inside
-/// SRT, so Claude's own sandbox stays off, and every managed launch disables idle compaction.
-/// Returns the compact payload and the remaining arguments in their original order.
-fn managed_claude_settings(
+/// Folds inline settings in argument order. Legacy launches fold split pairs only.
+/// PrivateV1 launches also fold equals-form settings and apply the managed pins last.
+fn claude_settings(
     arg_lists: [&[String]; 2],
+    transport: Option<PromptTransport>,
     gobby_home: &Path,
     launch_env: &BTreeMap<String, String>,
 ) -> Result<(String, Vec<String>)> {
+    let managed = matches!(transport, Some(PromptTransport::PrivateV1));
     let mut settings = Value::Object(Map::new());
     let mut passthrough = Vec::new();
     for args in arg_lists {
@@ -87,7 +88,7 @@ fn managed_claude_settings(
         while let Some(arg) = args.next() {
             let raw = if arg == "--settings" {
                 args.next().context("Claude --settings has no value")?
-            } else if let Some(raw) = arg.strip_prefix("--settings=") {
+            } else if let Some(raw) = arg.strip_prefix("--settings=").filter(|_| managed) {
                 raw
             } else {
                 passthrough.push(arg.clone());
@@ -101,13 +102,20 @@ fn managed_claude_settings(
             merge_settings(&mut settings, payload);
         }
     }
-    if let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) {
-        env.remove("GOBBY_AGENT_API_TOKEN");
-    }
     merge_settings(
         &mut settings,
         json!({"sandbox": {"enabled": false}, "idleCompaction": false}),
     );
+    if managed {
+        if let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) {
+            env.remove("GOBBY_AGENT_API_TOKEN");
+        }
+        merge_settings(&mut settings, managed_claude_pins(gobby_home, launch_env)?);
+    }
+    Ok((serde_json::to_string(&settings)?, passthrough))
+}
+
+fn managed_claude_pins(gobby_home: &Path, launch_env: &BTreeMap<String, String>) -> Result<Value> {
     let mut env = Map::new();
     for key in [
         "GOBBY_IS_SPAWNED_AGENT",
@@ -117,7 +125,8 @@ fn managed_claude_settings(
     ] {
         let value = launch_env
             .get(key)
-            .with_context(|| format!("Claude launch is missing {key}"))?;
+            .filter(|value| !value.is_empty())
+            .with_context(|| format!("Claude launch is missing {key} or its value is empty"))?;
         env.insert(key.into(), json!(value));
     }
     for key in [
@@ -145,9 +154,7 @@ fn managed_claude_settings(
     ] {
         env.insert(key.into(), json!(value));
     }
-    let managed = json!({"disableAllHooks": false, "env": env});
-    merge_settings(&mut settings, managed);
-    Ok((serde_json::to_string(&settings)?, passthrough))
+    Ok(json!({"disableAllHooks": false, "env": env}))
 }
 
 /// Overlays `overlay` onto `base`, merging nested objects key by key.
