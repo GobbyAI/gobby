@@ -88,6 +88,10 @@ if derived.netloc != base.netloc or not dbname.startswith(
     (f"gobby_harness_{os.getppid()}_", f"gobby_test_{os.getppid()}_")
 ):
     raise RuntimeError("Memory replay requires a disposable database on the isolated hub")
+# Keep the recorder's standard bootstrap path inside this fixture's run root.
+recorder_home = home.parent / pilot_policy.HOME_NAME
+recorder_home.mkdir()
+(recorder_home / "bootstrap.yaml").symlink_to(home / "bootstrap.yaml")
 run = RunDatabase(dbname, database_url, base_url)
 daemon = RecorderDaemon(url, int(ws_port), home, Path(project), int(pid))
 operator = {"Authorization": "Bearer " + os.environ["MEMORY_REPLAY_OPERATOR_KEY"]}
