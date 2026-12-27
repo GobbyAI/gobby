@@ -665,6 +665,15 @@ impl BroadcastBroker {
         let _ = self.subscribe(id, events);
     }
 
+    /// Replaces the specified server subscriptions of a live connection.
+    pub fn replace_server_subscriptions(
+        &self,
+        _id: ConnectionId,
+        _previous: &[String],
+        _next: Vec<String>,
+    ) {
+    }
+
     pub(super) fn add_bound_subscriptions(&self, registration: &Registration, events: Vec<String>) {
         if let Some(entry) = owned(&mut self.entries(), registration) {
             entry.state.add_server_subscriptions(events);

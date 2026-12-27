@@ -121,6 +121,8 @@ pub struct ContinuedSession {
     pub mode: Option<ChatMode>,
     pub resumed: bool,
     pub resume_notice: Option<String>,
+    /// Private carryover for the destination's next provider turn.
+    pub injected_context: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

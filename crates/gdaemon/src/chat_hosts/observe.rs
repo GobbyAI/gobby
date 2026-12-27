@@ -1,5 +1,6 @@
 //! Daemon host for the dormant session observation and continuation claims.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gobby_chat::resume_read::CurrentChatPolicy;
@@ -11,24 +12,56 @@ use gobby_core::admission::Caller;
 use gobby_core::family::websocket::WsConnectionId;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::model::SessionRow;
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::websocket::broker::BroadcastBroker;
 
 pub struct NativeObserve {
     _pool: Arc<Pool>,
     _machine_id: Uuid,
     _policy: Arc<CurrentChatPolicy>,
+    _home: PathBuf,
+    _terminal: Arc<dyn ObserveTerminal>,
+    _broker: BroadcastBroker,
+}
+
+/// Terminal effects owned by the daemon's terminal and messaging services.
+pub trait ObserveTerminal: Send + Sync {
+    fn release<'a>(&'a self, source: &'a SessionRow) -> BoxFut<'a, Result<bool, ObserveError>>;
+
+    fn deliver<'a>(
+        &'a self,
+        caller: &'a Caller,
+        target: &'a SessionRow,
+        message: CliMessage<'a>,
+    ) -> BoxFut<'a, Result<CliReceipt, ObserveError>>;
 }
 
 impl NativeObserve {
-    pub fn new(pool: Arc<Pool>, machine_id: Uuid, policy: Arc<CurrentChatPolicy>) -> Self {
+    pub fn new(
+        pool: Arc<Pool>,
+        machine_id: Uuid,
+        policy: Arc<CurrentChatPolicy>,
+        home: PathBuf,
+        terminal: Arc<dyn ObserveTerminal>,
+        broker: BroadcastBroker,
+    ) -> Self {
         Self {
             _pool: pool,
             _machine_id: machine_id,
             _policy: policy,
+            _home: home,
+            _terminal: terminal,
+            _broker: broker,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "observe/tests.rs"]
+mod tests;
 
 fn unavailable() -> ObserveError {
     ObserveError {
