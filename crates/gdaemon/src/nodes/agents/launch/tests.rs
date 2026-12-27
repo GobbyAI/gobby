@@ -200,7 +200,12 @@ const FOREIGN_PARENT: &str = "different-daemon-parent-fixture";
 
 fn fixture_with_ambient_env() -> Result<DroidPlanFixture> {
     let mut fixture = DroidPlanFixture::new(None)?;
+    let scratch = fixture.gobby_home.parent().context("fixture root")?;
     fixture.context.ambient.extend([
+        (
+            "TMPDIR".into(),
+            scratch.to_str().context("fixture root")?.into(),
+        ),
         ("GOBBY_SESSION_ID".into(), FOREIGN_SESSION.into()),
         ("GOBBY_PARENT_SESSION_ID".into(), FOREIGN_PARENT.into()),
         ("GOBBY_AGENT_RUN_ID".into(), "foreign-run-fixture".into()),
@@ -252,6 +257,15 @@ fn sandboxed_spawn_keeps_the_payload_identity() -> Result<()> {
         assert_eq!(env.get(key).map(String::as_str), Some(expected), "{key}");
     }
     assert!(env.values().all(|value| !value.contains(FOREIGN_SESSION)));
+    let cache = fixture
+        .gobby_home
+        .join("run/sandbox")
+        .join(&fixture.payload.run_id)
+        .join("cache/uv-cache-dir");
+    assert_eq!(
+        env.get("UV_CACHE_DIR").map(Path::new),
+        Some(cache.as_path())
+    );
     Ok(())
 }
 
@@ -259,6 +273,10 @@ fn sandboxed_spawn_keeps_the_payload_identity() -> Result<()> {
 fn sandboxed_spawn_drops_daemon_only_env_and_preserves_allowed_values() -> Result<()> {
     let mut fixture = fixture_with_ambient_env()?;
     fixture.payload.parent_session_id = None;
+    fixture
+        .context
+        .ambient
+        .insert("OCR_NO_UPDATE".into(), "1".into());
     let env = prepared_sandbox_env(&fixture)?;
     for key in [
         "SYNTHETIC_DAEMON_ONLY",
@@ -270,21 +288,83 @@ fn sandboxed_spawn_drops_daemon_only_env_and_preserves_allowed_values() -> Resul
     }
     assert_eq!(env.get("TERM").map(String::as_str), Some("xterm-256color"));
     assert_eq!(env.get("OCR_NO_UPDATE").map(String::as_str), Some("1"));
+    let run_root = fixture
+        .gobby_home
+        .join("run/sandbox")
+        .join(&fixture.payload.run_id);
+    for (key, relative) in [
+        ("TMPDIR", "tmp"),
+        ("UV_CACHE_DIR", "cache/uv-cache-dir"),
+        ("GOBBY_SRT_TMPDIR", "tmp"),
+    ] {
+        assert_eq!(
+            env.get(key).map(Path::new),
+            Some(run_root.join(relative).as_path()),
+            "{key}"
+        );
+    }
+    fixture
+        .context
+        .ambient
+        .retain(|key, _| matches!(key.as_str(), "HOME" | "PATH" | "TERM" | "TMPDIR"));
+    let clean_env = prepared_sandbox_env(&fixture)?;
+    let changed_names: std::collections::BTreeSet<_> = env
+        .keys()
+        .chain(clean_env.keys())
+        .filter(|key| env.get(*key) != clean_env.get(*key))
+        .collect();
+    assert!(
+        changed_names.is_empty(),
+        "environment differs: {changed_names:?}"
+    );
     Ok(())
 }
 
 #[test]
 fn sandbox_preflight_gets_the_filtered_environment() -> Result<()> {
     let fixture = fixture_with_ambient_env()?;
+    assert!(
+        ["CARGO_MANIFEST_DIR", "NEXTEST", "GOBBY_TEST_PROTECT"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some()),
+        "the test runner must supply an inherited-environment witness"
+    );
     fs::write(
         &fixture.context.installation.node,
         concat!(
             "#!/bin/sh\n",
             "[ -z \"${SYNTHETIC_DAEMON_ONLY+x}\" ] || exit 91\n",
+            "[ -z \"${CARGO_MANIFEST_DIR+x}${NEXTEST+x}${GOBBY_TEST_PROTECT+x}\" ] || exit 93\n",
             "[ \"${TERM-}\" = xterm-256color ] || exit 92\n",
         ),
     )?;
     prepared_sandbox_env(&fixture)?;
+    Ok(())
+}
+
+#[test]
+fn sandbox_protects_daemon_hook_config_without_exporting_its_location() -> Result<()> {
+    let mut fixture = fixture_with_ambient_env()?;
+    let hooks = fixture.workspace.join("operator-hooks");
+    fs::create_dir(&hooks)?;
+    let protected = hooks.join("hooks.json");
+    fs::write(&protected, "{}")?;
+    fixture.context.ambient.insert(
+        "GOBBY_HOOKS_DIR".into(),
+        hooks.to_str().context("fixture hooks directory")?.into(),
+    );
+    let env = prepared_sandbox_env(&fixture)?;
+    let settings = fixture.settings_path().with_file_name("settings.json");
+    let policy: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    let denied = policy["filesystem"]["denyWrite"]
+        .as_array()
+        .context("SRT write deny list")?;
+    assert!(
+        denied
+            .iter()
+            .any(|entry| entry.as_str().map(Path::new) == Some(protected.as_path()))
+    );
+    assert!(!env.contains_key("GOBBY_HOOKS_DIR"));
     Ok(())
 }
 
