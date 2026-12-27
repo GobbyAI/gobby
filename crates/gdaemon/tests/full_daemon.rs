@@ -474,6 +474,8 @@ fn failed_start_stops_a_worker_recorded_before_gdaemon_died() {
 /// all three.
 #[test]
 fn owner_death_tears_down_the_daemon_groups() {
+    use std::os::unix::process::CommandExt;
+
     // test-quality: allow SLEEP_IN_TEST -- a poll interval inside a deadline loop that waits for other processes to exit
     let Some(_) = test_hub() else {
         return;
@@ -493,6 +495,13 @@ fn owner_death_tears_down_the_daemon_groups() {
         // Exit without teardown or Drop: the owner's death is what the watchdog must survive.
         std::process::exit(0);
     }
+    let mut unrelated = Stray(
+        Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .expect("spawn a process in a separate group"),
+    );
     let output = Command::new(std::env::current_exe().expect("this test binary"))
         .arg("owner_death_tears_down_the_daemon_groups")
         .arg("--nocapture")
@@ -520,10 +529,18 @@ fn owner_death_tears_down_the_daemon_groups() {
         .map(PathBuf::from)
         .expect("the owner reports its run root");
     let deadline = Instant::now() + Duration::from_secs(15);
-    while [daemon, worker, host].iter().any(|&pid| pid_alive(pid)) && Instant::now() < deadline {
+    let groups_live = || {
+        process_rows()
+            .into_iter()
+            .any(|(pid, _, group, _)| [daemon, worker].contains(&group) && pid_alive(pid))
+    };
+    while ([daemon, worker, host].iter().any(|&pid| pid_alive(pid)) || groups_live())
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(100));
     }
     let survivors = processes_in_run(&root, &[daemon, worker, host]);
+    let watchdog_log = fs::read_to_string(root.join("watchdog.stderr")).unwrap_or_default();
     // The run root is left by the owner's death, so the test removes it once the check has run.
     let _ = fs::remove_dir_all(&root);
     for (name, pid) in [
@@ -531,11 +548,26 @@ fn owner_death_tears_down_the_daemon_groups() {
         ("worker", worker),
         ("gterm host", host),
     ] {
-        assert!(!pid_alive(pid), "the {name} (pid {pid}) outlived its owner");
+        assert!(
+            !pid_alive(pid),
+            "the {name} (pid {pid}) outlived its owner: {watchdog_log}"
+        );
     }
     assert!(
         survivors.is_empty(),
         "processes of the run outlived its owner: {survivors:?}"
+    );
+    assert!(
+        !groups_live(),
+        "the daemon and worker groups must both exit"
+    );
+    assert!(
+        unrelated
+            .0
+            .try_wait()
+            .expect("inspect the unrelated process")
+            .is_none(),
+        "the watchdog must leave the unrelated group alive"
     );
 }
 
