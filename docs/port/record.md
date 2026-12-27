@@ -5356,6 +5356,22 @@ receipt that a transient failed offer retries the same committed message and pro
 wake. Ordinary deferrals leave the intent for the recipient's next eligible replay. The recipient's
 daemon owns that replay, including for mail committed by a run on another machine.
 
+#### Restart reconciliation activation (#27434)
+
+Each periodic tick scans one page of up to 500 rows before classifying the inbox. The cursor
+advances to the last row scanned, even when that page has no eligible runs. A query that
+returns zero rows wraps immediately. An unsettled barrier or an exclusion can defer a run
+until the next wrap. A new lease starts from the first page. Reconciliation only changes
+captured runs after a settled barrier.
+
+Before activation, exercise task-backed runs with their own, foreign, heartbeat and missing
+dispatch leases. Verify parking removes a run's own lease and records that it held the lease,
+live recovery renews or restores the appropriate lease, and foreign ownership stays fenced.
+Verify the native terminalization step for closed-task runs also revokes their credentials.
+Prove progress after an individual run's database error and immediate refusal after lease
+loss. Refuse malformed barrier exclusion IDs and keep provisional resumes fenced until native
+relaunch is available.
+
 #### Owned rows
 
 - `MCP gobby-agents:cancel_coordination_wait`
