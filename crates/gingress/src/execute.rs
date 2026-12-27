@@ -220,14 +220,14 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     let timeout = adapter_timeout(context);
     let deadline = Instant::now() + timeout;
     // A tool decision leaves the queue while its refusal still reaches the client, which runs the
-    // tool on an adapter timeout in a session nobody spawned.
+    // tool on an adapter timeout in a session nobody spawned. A reserve as long as the timeout
+    // leaves no time to decide, so it is refused at once.
     let decides = is_tool_decision(&source, &hook_type);
     let queued_until = if decides {
         let config = RuleConfig::from_values(&context.config_epoch().active_values);
         deadline
             .checked_sub(config.blocking_call_reserve)
-            .filter(|cutoff| *cutoff > Instant::now())
-            .unwrap_or(deadline)
+            .unwrap_or_else(Instant::now)
     } else {
         deadline
     };

@@ -2519,10 +2519,11 @@ async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
     let home = Home::new(Some(HUB_MACHINE_ID));
     let stall = || Step::Stall(Duration::from_secs(5));
     let adapter = ScriptedAdapter::new([stall(), stall()]);
+    // No reserve: the default is longer than this timeout and would refuse the decision at once.
     let door = scripted_door(
         &home.path,
         Arc::clone(&adapter),
-        json!({"hooks.adapter_timeout": 0.2}),
+        json!({"hooks.adapter_timeout": 0.2, "hooks.blocking_call_reserve": 0.0}),
     );
     let peer: SocketAddr = PEER.parse().expect("the peer address");
     // Well under the 5 s stall: an answer past it waited on the worker.

@@ -103,6 +103,27 @@ async fn the_door_admits_through_the_contexts_session_admission() {
 async fn a_tool_decision_queued_behind_a_held_hook_is_refused_in_time() {
     const LIMIT: Duration = Duration::from_secs(3);
     const RESERVE: Duration = Duration::from_secs(1);
+    refused_behind_a_held_hook(LIMIT, RESERVE, LIMIT - RESERVE, LIMIT).await;
+}
+
+/// A reserve as long as the timeout, or longer, leaves no time to decide: the refusal comes at
+/// once. RED: the decision waits for the whole timeout.
+#[tokio::test]
+async fn a_queued_tool_decision_without_time_to_decide_is_refused_at_once() {
+    const LIMIT: Duration = Duration::from_secs(3);
+    for reserve in [LIMIT, LIMIT * 2] {
+        refused_behind_a_held_hook(LIMIT, reserve, Duration::ZERO, LIMIT / 2).await;
+    }
+}
+
+/// Both tool decisions, sent while their session's slot is held, are refused without running the
+/// adapter, `earliest` or later and before `latest`.
+async fn refused_behind_a_held_hook(
+    limit: Duration,
+    reserve: Duration,
+    earliest: Duration,
+    latest: Duration,
+) {
     let retry = corpus_rows("retry_classes");
     let home = Home::new(Some(HUB_MACHINE_ID));
     let adapter = ScriptedAdapter::new([]);
@@ -113,11 +134,11 @@ async fn a_tool_decision_queued_behind_a_held_hook_is_refused_in_time() {
     let values = Map::from_iter([
         (
             "hooks.adapter_timeout".to_owned(),
-            json!(LIMIT.as_secs_f64()),
+            json!(limit.as_secs_f64()),
         ),
         (
             "hooks.blocking_call_reserve".to_owned(),
-            json!(RESERVE.as_secs_f64()),
+            json!(reserve.as_secs_f64()),
         ),
     ]);
     let door = door_with(
@@ -153,8 +174,8 @@ async fn a_tool_decision_queued_behind_a_held_hook_is_refused_in_time() {
             "{hook}"
         );
         assert!(
-            took >= LIMIT - RESERVE && took < LIMIT,
-            "{hook} was answered after {took:?}"
+            took >= earliest && took < latest,
+            "{hook} was answered after {took:?}, reserve {reserve:?}"
         );
     }
     drop(held);
