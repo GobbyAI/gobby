@@ -10,8 +10,8 @@
 //! composer ops. A call that carries its caller's lease ([`WorkerOps::under_lease`]) is refused
 //! at the same two points once that lease was lost.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -70,6 +70,8 @@ pub(crate) enum ComposerOp {
     Block,
 }
 
+pub(crate) const HANDOFF_DELIVERY_OP: &str = "handoff_delivery";
+
 impl ComposerOp {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -90,6 +92,7 @@ pub struct WorkerOpClient<C = WorkerLink> {
     generation: u64,
     /// The caller's lease, for calls that must not begin once it was lost.
     lease: Option<FenceCapture>,
+    handoffs: Arc<Mutex<Vec<Arc<HandoffRequest>>>>,
 }
 
 impl<C> Clone for WorkerOpClient<C> {
@@ -100,6 +103,7 @@ impl<C> Clone for WorkerOpClient<C> {
             retire: self.retire.clone(),
             generation: self.generation,
             lease: self.lease.clone(),
+            handoffs: Arc::clone(&self.handoffs),
         }
     }
 }
@@ -119,6 +123,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             retire,
             generation,
             lease: None,
+            handoffs: Arc::default(),
         }
     }
 
@@ -180,6 +185,17 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             .await
     }
 
+    /// Delivers a handoff using the composer exchange bound. Identical pending requests
+    /// are refused without writing a second frame.
+    pub(crate) async fn invoke_handoff_delivery(
+        &self,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        self.call(HANDOFF_DELIVERY_OP, params, deadline, Admission::Composer)
+            .await
+    }
+
     /// Invokes `op` for a caller whose credential is not yet proven, answering by `deadline`.
     ///
     /// An op outside [`UNADMITTED_OPS`] is refused [`OpError::Inadmissible`] with no frame.
@@ -237,9 +253,18 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 .read_only_request(op, params, dispatch)
                 .ok_or(OpError::Inadmissible)?
         } else {
+            let handoff = if admission == Admission::Composer && op == HANDOFF_DELIVERY_OP {
+                Some(
+                    self.claim_handoff(&params, &dispatch.phase)
+                        .ok_or(OpError::Unwritten)?,
+                )
+            } else {
+                None
+            };
             let sent_op = op.to_owned();
             let sequence = lend(move |channel: &mut C, session| -> LendFuture<'_> {
                 Box::pin(async move {
+                    let _handoff = handoff;
                     dispatch.begin()?;
                     perform_recovery_invoke(channel, session, &sent_op, params).await
                 })
@@ -284,6 +309,47 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             }),
             Err(_) => Err(OpError::Channel),
         }
+    }
+
+    fn claim_handoff(&self, params: &Value, phase: &Phase) -> Option<InFlightHandoff> {
+        let mut pending = self.handoffs.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending
+            .iter()
+            .any(|request| !request.phase.is_abandoned() && request.params == *params)
+        {
+            return None;
+        }
+        let request = Arc::new(HandoffRequest {
+            params: params.clone(),
+            phase: phase.clone(),
+        });
+        pending.push(Arc::clone(&request));
+        Some(InFlightHandoff {
+            pending: Arc::clone(&self.handoffs),
+            request,
+        })
+    }
+}
+
+struct HandoffRequest {
+    params: Value,
+    phase: Phase,
+}
+
+/// The exchange sequence owns the claim through the reply or its cancellation. The
+/// caller timing out does not release a written claim, and a replacement generation has
+/// its own set.
+struct InFlightHandoff {
+    pending: Arc<Mutex<Vec<Arc<HandoffRequest>>>>,
+    request: Arc<HandoffRequest>,
+}
+
+impl Drop for InFlightHandoff {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|request| !Arc::ptr_eq(request, &self.request));
     }
 }
 
@@ -366,6 +432,10 @@ const ABANDONED: u8 = 2;
 struct Phase(Arc<AtomicU8>);
 
 impl Phase {
+    fn is_abandoned(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == ABANDONED
+    }
+
     /// Marks the call begun; false when its caller already gave up.
     fn begin(&self) -> bool {
         self.0
