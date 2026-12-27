@@ -243,6 +243,18 @@ impl<'a> AgyAdapter<'a> {
             event
                 .metadata
                 .insert("original_tool_name".into(), name.clone());
+            // Path readers that use file_paths directly need the same complete target set.
+            if matches!(name.as_str(), Some("read_file" | "write_file"))
+                && let Some(paths) = event
+                    .data
+                    .get("canonical_file_paths")
+                    .filter(|paths| paths.as_array().is_some_and(|paths| paths.len() > 1))
+                    .cloned()
+                && let Some(Value::Object(args)) = event.data.get_mut("tool_input")
+                && args.get("Path").is_some_and(Value::is_string)
+            {
+                args.insert("file_paths".into(), paths);
+            }
         }
         // Python's tool_input is the toolCall's own args dict, so normalization writes
         // show in both places.
@@ -490,49 +502,52 @@ pub fn merge_start(start: HookResponse, original: HookResponse) -> HookResponse 
     merged
 }
 
-/// agy_contract.py:55-70: `execution_num`, else `executionNum`; the first key present wins,
-/// null included. An integer is used; a boolean or a float is none; a string counts when,
-/// trimmed and without its leading minus signs, it is all ASCII digits. A value Python would
-/// parse but i64 cannot hold, or would fail to parse at all, is none.
-pub fn execution_num(input: &Value) -> Option<i64> {
-    execution_num_from_fields(input.as_object()?)
+/// Only an explicit JSON integer zero marks a new AGY user turn for budgeting.
+pub fn explicit_invocation_zero(input: &Map<String, Value>) -> bool {
+    input
+        .get("invocation_num")
+        .or_else(|| input.get("invocationNum"))
+        .and_then(Value::as_i64)
+        == Some(0)
 }
 
-pub(crate) fn execution_num_from_fields(input: &Map<String, Value>) -> Option<i64> {
-    match input
-        .get("execution_num")
-        .or_else(|| input.get("executionNum"))?
-    {
-        Value::Number(number) => number.as_i64(),
-        Value::String(text) => {
-            let text = text.trim();
-            let digits = text.trim_start_matches('-');
-            (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-                .then(|| text.parse().ok())
-                .flatten()
-        }
-        _ => None,
-    }
-}
-
-/// Continuation markers one AGY execution may emit (Python `AGY_FORCE_CONTINUE_LIMIT`).
+/// Continuation markers one AGY user turn may emit.
 pub const FORCE_CONTINUE_LIMIT: u32 = 10;
 
 /// Internal typed-dispatch metadata. Null means a budget was required but unconfirmed.
 pub(crate) const FORCE_CONTINUE_BUDGET: &str = "_gobby_force_continue_budget";
 
-/// Remove a force-continue marker unless the caller confirms a durable budget slot.
+/// Remove a force-continue marker unless the caller confirms a durable budget slot. A fresh
+/// answer whose count is unknown (`None`) keeps a refused Stop, as Python does. A replayed
+/// answer goes through [`strip_force_continue`] instead.
 pub fn strip_unbudgeted_force_continue(
     mut response: Map<String, Value>,
     confirmed_count: Option<u32>,
 ) -> Map<String, Value> {
-    if confirmed_count.is_some_and(|count| (1..=FORCE_CONTINUE_LIMIT).contains(&count)) {
-        return response;
+    match confirmed_count {
+        Some(1..=FORCE_CONTINUE_LIMIT) => response,
+        Some(_) => strip_force_continue(response),
+        None => {
+            strip_marker(&mut response);
+            response
+        }
     }
+}
+
+/// Remove every continuation: the marker, and a refused Stop's decision and reason.
+pub fn strip_force_continue(mut response: Map<String, Value>) -> Map<String, Value> {
+    strip_marker(&mut response);
+    if response.get("decision").and_then(Value::as_str) == Some("continue") {
+        response.remove("decision");
+        response.remove("reason");
+    }
+    response
+}
+
+fn strip_marker(response: &mut Map<String, Value>) {
     if response.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue") {
         response.remove("terminationBehavior");
     }
-    response
 }
 
 #[cfg(test)]
@@ -568,6 +583,25 @@ mod force_continue_tests {
         expected.remove("terminationBehavior");
         for count in [None, Some(0), Some(11)] {
             assert_eq!(strip_unbudgeted_force_continue(response(), count), expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_stop_ends_only_at_a_confirmed_limit() {
+        let refused = || {
+            Map::from_iter([
+                ("decision".into(), json!("continue")),
+                ("reason".into(), json!("Review incomplete.")),
+            ])
+        };
+        for count in [None, Some(1), Some(10)] {
+            assert_eq!(strip_unbudgeted_force_continue(refused(), count), refused());
+        }
+        for count in [Some(0), Some(11)] {
+            assert_eq!(
+                strip_unbudgeted_force_continue(refused(), count),
+                Map::new()
+            );
         }
     }
 

@@ -26,6 +26,7 @@ use gobby_core::family::{
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, Credential, Gate, PathMatch, RouteClaim, RouteFamily};
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -693,6 +694,20 @@ fn source_request(method: Method, target: &str, body: &'static str) -> Result<Re
         .body(Body::from(body))?)
 }
 
+async fn arm_checkout_fence(pool: &Pool) -> Result<()> {
+    let token = "source-checkout-fixture";
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) \
+             VALUES ($1, 1, 'fixture')",
+            &[&token],
+        )
+        .await?;
+    pool.rebind_fence(WriteFence::new(token, 1));
+    Ok(())
+}
+
 #[test]
 fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Result<()> {
     with_checkout_database(|pool| async move {
@@ -720,7 +735,8 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
         let before = git(&["status", "--porcelain=v2", "--branch"])?;
         seed_project(&pool, PROJECT, "src-case", false).await?;
         seed_checkout(&pool, LOCAL_MACHINE, PROJECT).await?;
-        let root = repo.path().to_string_lossy();
+        let canonical_root = repo.path().canonicalize()?;
+        let root = canonical_root.to_string_lossy();
         pool.get()
             .await?
             .execute(
@@ -728,8 +744,9 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
                 &[&root.as_ref(), &PROJECT],
             )
             .await?;
+        arm_checkout_fence(&pool).await?;
         let (addr, mut rx) = stub_backend().await?;
-        let family = started_family(pool).await?;
+        let family = started_family(Arc::clone(&pool)).await?;
         let state = source_state(addr, OWNER)?;
         assert!(family.claim_enabled(&state));
         let door = native_door(family, state);
@@ -834,21 +851,172 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
             "browser_authority_refused",
         )
         .await?;
+        assert_eq!(git(&["status", "--porcelain=v2", "--branch"])?, before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let hook = repo.path().join(".git/hooks/post-checkout");
+            // This inert hook would make a switch return failure if Git ran it.
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n")?;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+        }
         let request = source_request(
             Method::POST,
             &format!("{CHECKOUT}?project_id={PROJECT}"),
             r#"{"branch_name":"topic/fixture"}"#,
         )?;
         let response = door.handle(request, PEER, false).await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
-        assert_eq!(body["error_code"], "git_execution_unavailable");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "success": true,
+                "current_branch": "topic/fixture",
+                "repo_path": &*root,
+            })
+        );
         assert!(
             rx.try_recv().is_err(),
             "checkout must not fall through to a worker"
         );
-        assert_eq!(git(&["status", "--porcelain=v2", "--branch"])?, before);
+        assert_eq!(git(&["branch", "--show-current"])?, b"topic/fixture\n");
+        assert!(git(&["status", "--porcelain=v2"])?.is_empty());
+
+        let untracked = repo.path().join("untracked.txt");
+        std::fs::write(&untracked, "local draft\n")?;
+        let switched = git(&["status", "--porcelain=v2", "--branch"])?;
+        let refs = git(&["show-ref", "--heads"])?;
+        pool.revoke_fence();
+        let request = source_request(
+            Method::POST,
+            &format!("{CHECKOUT}?project_id={PROJECT}"),
+            r#"{"branch_name":"main"}"#,
+        )?;
+        let response = door.handle(request, PEER, false).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            rx.try_recv().is_err(),
+            "revoked checkout reached the worker"
+        );
+        assert_eq!(git(&["status", "--porcelain=v2", "--branch"])?, switched);
+        assert_eq!(git(&["show-ref", "--heads"])?, refs);
+        assert_eq!(std::fs::read_to_string(untracked)?, "local draft\n");
+        Ok(())
+    })
+}
+
+#[test]
+fn native_checkout_replays_python_refusals_without_changing_git_state() -> Result<()> {
+    with_checkout_database(|pool| async move {
+        let repo = tempfile::tempdir()?;
+        let git = |args: &[&str]| -> Result<std::process::Output> {
+            Ok(std::process::Command::new("git")
+                .current_dir(repo.path())
+                .env("LC_ALL", "C")
+                .args(args)
+                .output()?)
+        };
+        let checked = |args: &[&str]| -> Result<Vec<u8>> {
+            let output = git(args)?;
+            anyhow::ensure!(output.status.success(), "fixture git setup failed");
+            Ok(output.stdout)
+        };
+        let commit = [
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "-m",
+            "fixture",
+        ];
+        let tracked = repo.path().join("tracked.txt");
+        checked(&["init", "-b", "main"])?;
+        std::fs::write(&tracked, "main\n")?;
+        checked(&["add", "tracked.txt"])?;
+        checked(&commit)?;
+        checked(&["switch", "-c", "topic"])?;
+        std::fs::write(&tracked, "topic\n")?;
+        checked(&["add", "tracked.txt"])?;
+        checked(&commit)?;
+        checked(&["switch", "main"])?;
+        checked(&["remote", "add", "origin", "."])?;
+        checked(&["update-ref", "refs/remotes/origin/remote-only", "HEAD"])?;
+        std::fs::write(&tracked, "local edits\n")?;
+        let before = checked(&["status", "--porcelain=v2", "--branch"])?;
+        let refs = checked(&["show-ref", "--heads"])?;
+
+        // Python returns Git's stripped stderr for a failed switch.
+        let dirty = git(&["switch", "topic"])?;
+        assert!(!dirty.status.success());
+        let dirty_detail = std::str::from_utf8(&dirty.stderr)?.trim();
+        assert!(dirty_detail.contains("would be overwritten by checkout"));
+
+        seed_project(&pool, PROJECT, "src-checkout", false).await?;
+        seed_checkout(&pool, LOCAL_MACHINE, PROJECT).await?;
+        let canonical_root = repo.path().canonicalize()?;
+        let root = canonical_root.to_string_lossy();
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE project_checkouts SET root_path = $1 WHERE project_id = $2::text::uuid",
+                &[&root.as_ref(), &PROJECT],
+            )
+            .await?;
+        arm_checkout_fence(&pool).await?;
+        let (addr, mut rx) = stub_backend().await?;
+        let door = native_door(started_family(pool).await?, source_state(addr, OWNER)?);
+        let target = format!("{CHECKOUT}?project_id={PROJECT}");
+        for (payload, status, detail) in [
+            (
+                r#"{"branch_name":"missing"}"#,
+                StatusCode::NOT_FOUND,
+                "Local branch not found: missing",
+            ),
+            (
+                r#"{"branch_name":"remote-only"}"#,
+                StatusCode::NOT_FOUND,
+                "Local branch not found: remote-only",
+            ),
+            (
+                r#"{"branch_name":"bad..ref"}"#,
+                StatusCode::BAD_REQUEST,
+                "Invalid git ref for branch_name: 'bad..ref'",
+            ),
+            (
+                r#"{"branch_name":"-topic"}"#,
+                StatusCode::BAD_REQUEST,
+                "Invalid git ref for branch_name: '-topic'",
+            ),
+            (
+                r#"{"branch_name":"topic"}"#,
+                StatusCode::CONFLICT,
+                dirty_detail,
+            ),
+        ] {
+            let request = source_request(Method::POST, &target, payload)?;
+            let response = door.handle(request, PEER, false).await;
+            assert_eq!(response.status(), status, "{payload}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(body, serde_json::json!({"detail": detail}), "{payload}");
+            assert_eq!(checked(&["status", "--porcelain=v2", "--branch"])?, before);
+            assert_eq!(checked(&["show-ref", "--heads"])?, refs);
+            assert_eq!(std::fs::read_to_string(&tracked)?, "local edits\n");
+        }
+        let target_lock = repo.path().join(".git/refs/heads/topic.lock");
+        std::fs::write(&target_lock, "existing lock\n")?;
+        let request = source_request(Method::POST, &target, r#"{"branch_name":"topic"}"#)?;
+        let response = door.handle(request, PEER, false).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(checked(&["status", "--porcelain=v2", "--branch"])?, before);
+        assert_eq!(checked(&["show-ref", "--heads"])?, refs);
+        assert_eq!(std::fs::read_to_string(&tracked)?, "local edits\n");
+        assert_eq!(std::fs::read_to_string(target_lock)?, "existing lock\n");
+        assert!(rx.try_recv().is_err(), "checkout reached the worker");
         Ok(())
     })
 }

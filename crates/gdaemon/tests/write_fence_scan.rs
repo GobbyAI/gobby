@@ -51,7 +51,23 @@ const SKIPPED_PATHS: [&str; 3] = [
 ];
 
 /// Functions the scan reports and does not refuse, each with the reason why it only reads.
-const ALLOWED: [(&str, &str); 3] = [
+const ALLOWED: [(&str, &str); 7] = [
+    (
+        "gagents/src/recovery.rs::with_current_row",
+        "read only: locks the current deleting row and checks authority without DML",
+    ),
+    (
+        "gdaemon/src/agent_spawn.rs::holds_lease",
+        "read only: checks whether the captured deployment lease still holds",
+    ),
+    (
+        "gdaemon/src/agent_spawn/isolation.rs::check_removal_authority",
+        "read only: checks removal authority and rolls back before filesystem removal",
+    ),
+    (
+        "gdaemon/src/mcp/external.rs::prepare",
+        "read only: checks the captured authority and rolls back",
+    ),
     (
         "gmemory/src/dream/related.rs::keyword",
         "read only: one SELECT under local settings",
@@ -220,12 +236,13 @@ fn dml_constants(patterns: &Patterns, path: &Path, lines: &[&str]) -> BTreeSet<S
 /// whose statements run under the fence. A raw client's argument-less `.transaction()` stays,
 /// since it opens an unguarded transaction.
 fn outside_guarded(body: &str) -> String {
-    const CALLS: [&str; 5] = [
+    const CALLS: [&str; 6] = [
         ".transaction(",
         ".transaction_with_local(",
         ".fenced_transaction(",
         ".fenced_transaction_on(",
         ".fenced_transaction_until(",
+        ".fenced_transaction_bounded(",
     ];
     let mut kept = String::new();
     let mut rest = body;

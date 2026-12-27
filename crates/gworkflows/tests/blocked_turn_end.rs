@@ -46,7 +46,7 @@ async fn final_stop_block_sets_marker() {
 }
 
 #[tokio::test]
-async fn final_after_agent_block_sets_marker() {
+async fn after_agent_block_leaves_turn_end_marker_unset() {
     let lifecycle = subject(Arc::new(ScriptedObservers::default()));
     let result = run_case(
         &lifecycle,
@@ -57,7 +57,7 @@ async fn final_after_agent_block_sets_marker() {
     .await
     .expect("evaluate AfterAgent");
     assert_eq!(result.response.decision, HookDecision::Block);
-    assert_eq!(result.eager_changes.get(MARKER), Some(&json!(true)));
+    assert!(!result.eager_changes.contains_key(MARKER));
 }
 
 #[tokio::test]
@@ -119,16 +119,17 @@ async fn next_turn_after_final_block_keeps_recovery_state() {
 async fn non_turn_end_leaves_prior_marker_alone() {
     let lifecycle = subject(Arc::new(ScriptedObservers::default()));
     let state = Map::from_iter([(MARKER.into(), json!(true))]);
-    let mut pass = ScriptedPass::default();
-    let result = run_case(
-        &lifecycle,
-        &hook(HookEventType::SessionStart),
-        &state,
-        &mut pass,
-    )
-    .await
-    .expect("evaluate session start");
-    assert_eq!(result.response.decision, HookDecision::Allow);
-    assert_eq!(pass.reads[0].variables.get(MARKER), Some(&json!(true)));
-    assert!(!result.eager_changes.contains_key(MARKER));
+    for event_type in [HookEventType::SessionStart, HookEventType::AfterAgent] {
+        let mut pass = ScriptedPass::default();
+        let result = run_case(&lifecycle, &hook(event_type), &state, &mut pass)
+            .await
+            .expect("evaluate non-turn-end event");
+        assert_eq!(
+            result.response.decision,
+            HookDecision::Allow,
+            "{event_type:?}"
+        );
+        assert_eq!(pass.reads[0].variables.get(MARKER), Some(&json!(true)));
+        assert!(!result.eager_changes.contains_key(MARKER));
+    }
 }

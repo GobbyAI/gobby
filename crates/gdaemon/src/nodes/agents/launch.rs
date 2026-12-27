@@ -211,7 +211,7 @@ async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchF
 /// The blocking half of a launch: the agy gate, trust, the prompt file, the chokepoint, and the
 /// provider's argv and env.
 #[cfg(unix)]
-fn prepare(
+pub(crate) fn prepare(
     gobby_home: &Path,
     context: &LaunchContext,
     run_id: &str,

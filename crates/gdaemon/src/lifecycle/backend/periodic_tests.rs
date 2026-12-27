@@ -15,6 +15,8 @@ mod code_index_registration;
 mod cron_ownership;
 #[path = "periodic_tests/dream_retention.rs"]
 mod dream_retention;
+#[path = "periodic_tests/memory_background.rs"]
+mod memory_background;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]
@@ -2971,7 +2973,7 @@ async fn skills_retention_replaces_one_worker_slot_only_on_database_owner() {
             );
         };
         assert!(row.hub_only);
-        assert_eq!(row.cadence.first_run, Duration::ZERO);
+        assert_eq!(row.cadence.first_run, Duration::from_secs(71));
         assert_eq!(row.cadence.next, Duration::from_secs(86_400));
         assert_eq!(
             registry
@@ -4020,3 +4022,6 @@ async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Re
     assert_eq!(worker.python_requests.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[path = "no_worker_tests.rs"]
+mod no_worker;

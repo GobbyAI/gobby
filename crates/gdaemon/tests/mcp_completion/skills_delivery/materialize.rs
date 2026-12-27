@@ -217,6 +217,7 @@ fn session_context() -> ToolContext {
     ToolContext {
         session_id: Some(SESSION.into()),
         project_id: Some(PROJECT.into()),
+        caller_machine: None,
         principal: None,
         caller: Some(ToolCaller::Session {
             session_id: SESSION.into(),

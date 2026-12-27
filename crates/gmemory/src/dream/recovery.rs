@@ -1,7 +1,9 @@
 //! The startup step that interrupts the dream runs a dead daemon left active.
 //!
-//! A run lives in the daemon process, so it survives a worker respawn: the step runs once per
-//! process, and only before that process admits a run.
+//! A run lives in the daemon process and survives a same-lease worker respawn. A new lease
+//! runs this step before admitting dreams and drains any jobs left by the previous lease.
+
+use std::sync::{Arc, OnceLock, Weak};
 
 use gobby_core::{
     family::{FamilyContext, lifecycle::HookError},
@@ -9,12 +11,13 @@ use gobby_core::{
     route_family::BoxFut,
 };
 
-use super::DreamStore;
+use super::{DreamStore, service::DreamService};
 
 /// The recovery slot this reconcile serves.
 pub(crate) const SLOT: RecoverySlot = RecoverySlot::MemoryDreamReconcile;
 
-pub(crate) struct Reconcile;
+// A bound service can hold the family context that owns this recovery step.
+pub(crate) struct Reconcile(pub(crate) Weak<OnceLock<Arc<dyn DreamService>>>);
 
 impl NativeRecoveryStep for Reconcile {
     fn run<'a>(
@@ -28,10 +31,16 @@ impl NativeRecoveryStep for Reconcile {
                 message: "memory dream reconcile failed".to_owned(),
             };
             let pool = ctx.serve_pool().ok_or_else(failed)?;
-            DreamStore::new(pool)
-                .reconcile_orphaned_runs()
-                .await
-                .map_err(|_| failed())?;
+            let store = DreamStore::new(pool);
+            let binding = self.0.upgrade();
+            if let Some(dream) = binding.as_deref().and_then(OnceLock::get) {
+                dream.recover(store).await.map_err(|_| failed())?;
+            } else {
+                store
+                    .reconcile_orphaned_runs()
+                    .await
+                    .map_err(|_| failed())?;
+            }
             Ok(StepOutput::Done)
         })
     }

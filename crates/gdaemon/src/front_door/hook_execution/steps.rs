@@ -237,8 +237,8 @@ impl Translator {
     /// observations again), and whether its context went with it. A denial whose
     /// context cannot be carried is rendered again without it, so the tool stays blocked; so
     /// is an AGY forced continuation, which is its denied turn end. Any other answer keeps
-    /// the error. A Grok or Droid answer pages through `carrier`'s session queue, read only
-    /// when a receipt can carry its remainder (degradation.py:168-221), and each paging is
+    /// the error. An adapter with a context channel reads `carrier`'s session queue only when a
+    /// receipt can carry its remainder (degradation.py:168-221), and each paging is
     /// counted under that queue's channel (degradation.py:201-213).
     pub(super) async fn render_decision(
         self: &Arc<Self>,
@@ -321,7 +321,7 @@ impl Translator {
         self.with_adapter(move |native, _, _| native.to_native(answer, None, &mut |_| Ok(())))
     }
 
-    /// The channel and variable of a Grok or Droid hook's carried queue and its rows: the queue
+    /// The channel and variable of the hook's carried queue and its rows: the queue
     /// is absent without a carrier or when it cannot be read (degradation.py:168-221), so
     /// context that needs a second page keeps today's typed error.
     async fn carried_queue(
@@ -330,11 +330,14 @@ impl Translator {
     ) -> Option<(&'static str, Cow<'static, str>, Option<Vec<ContextPiece>>)> {
         let hook_type = self.envelope.hook_type.as_str();
         let channel = match self.kind {
-            AdapterKind::Grok => provider_capabilities(&self.envelope.source)?
+            AdapterKind::ClaudeCode
+            | AdapterKind::CodexHooks
+            | AdapterKind::Agy
+            | AdapterKind::Grok => provider_capabilities(&self.envelope.source)?
                 .context_channel_for(hook_type)
                 .as_str(),
             AdapterKind::Droid => DroidAdapter::context_channel(hook_type)?,
-            _ => return None,
+            AdapterKind::Git => return None,
         };
         let variable = carried_context_variable(channel)?;
         let read = match carrier {
@@ -347,7 +350,7 @@ impl Translator {
         let pending = carried_context(
             read,
             |read| read.map(Option::unwrap_or_default),
-            |error| tracing::warn!("the carried context queue could not be read: {error}"),
+            |_| tracing::warn!("the carried context queue could not be read"),
         );
         Some((channel, variable, pending))
     }
@@ -574,19 +577,12 @@ impl Native for DroidStep<'_, '_> {
         let event = DroidAdapter::new(self.scope, &UnboundHelp)
             .with_degradation_recorder(self.record)
             .translate_event(delivery, &mut reads, transcript.as_mut())?;
-        // droid.py:131-138, key names only.
         if let Some(event) = &event
             && event.event_type == HookEventType::SessionStart
             && event.session_id.is_empty()
         {
-            let mut keys: Vec<_> = delivery
-                .input_data
-                .as_object()
-                .into_iter()
-                .flat_map(Map::keys)
-                .collect();
-            keys.sort();
-            tracing::warn!(input_data_keys = ?keys, "Droid SessionStart missing session id");
+            let input_key_count = delivery.input_data.as_object().map_or(0, Map::len);
+            tracing::warn!(input_key_count, "Droid SessionStart missing session id");
         }
         Ok(event)
     }
@@ -653,6 +649,7 @@ impl Native for AgyStep<'_, '_> {
 /// Whether a rendered AGY answer forces another turn.
 pub(super) fn forces_continue(rendered: &Map<String, Value>) -> bool {
     rendered.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
+        || rendered.get("decision").and_then(Value::as_str) == Some("continue")
 }
 
 /// Help routing until HOOK-2 supplies the installed policy: every prompt stays as sent.

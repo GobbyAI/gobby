@@ -112,9 +112,9 @@ impl Leases {
     /// is logged at warn and counted; the caller's answer does not change.
     pub async fn record(&self, session_id: &str, server: &str, tool: &str) {
         let entry = format!("{server}:{tool}");
-        if let Err(error) = self.store.append(session_id, &entry).await {
+        if self.store.append(session_id, &entry).await.is_err() {
             self.unrecorded.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!("schema lease {entry} not recorded for session {session_id}: {error}");
+            tracing::warn!(%session_id, "MCP schema lease was not recorded");
         }
     }
 

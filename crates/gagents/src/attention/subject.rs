@@ -6,14 +6,15 @@ use super::{
     AttentionEpisodeResult, AttentionState, AttentionStore, EpisodeMutation, lock_attention_row,
 };
 
+/// The session or run an attention entry id names.
 #[derive(Clone, Copy)]
-pub(crate) enum AttentionSubject {
+pub enum AttentionSubject {
     Session(Uuid),
     Run(Uuid),
 }
 
 impl AttentionSubject {
-    pub(crate) fn parse(entry_id: &str) -> Option<Self> {
+    pub fn parse(entry_id: &str) -> Option<Self> {
         let (kind, raw_id) = entry_id.split_once(':')?;
         let id = Uuid::parse_str(raw_id).ok()?;
         if raw_id != id.to_string() {

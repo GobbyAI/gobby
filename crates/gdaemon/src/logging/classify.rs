@@ -1,5 +1,16 @@
 //! Which surface a record's target belongs to, as Python's logger namespaces decide it.
 
+use tracing::{Level, Metadata};
+
+// Rust target roots reviewed for native WARN/ERROR routing.
+pub(super) const NATIVE_WARNING_ROOTS: &[&str] = &[
+    "gdaemon",
+    "gobby_daemon",
+    "gobby_ingress",
+    "gobby_sessions",
+    "gobby_tasks",
+];
+
 /// A routed surface. Each primary surface has one file; `Errors` aggregates WARNING and
 /// above; `Parser` writes one file per CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +71,17 @@ pub fn surface_for_target(target: &str) -> Option<Surface> {
         .find(|(namespace, _)| in_namespace(target, namespace))
         .map_or(Surface::Daemon, |(_, surface)| *surface);
     Some(surface)
+}
+
+pub(super) fn surface_for_metadata(metadata: &Metadata<'_>) -> Option<Surface> {
+    let target = metadata.target();
+    surface_for_target(target).or_else(|| {
+        let root = target.split_once("::").map_or(target, |(root, _)| root);
+        (metadata.is_event()
+            && matches!(*metadata.level(), Level::WARN | Level::ERROR)
+            && NATIVE_WARNING_ROOTS.contains(&root))
+        .then_some(Surface::Daemon)
+    })
 }
 
 /// The CLI name of a parser target, when it is a plain file name (`[a-z0-9_-]+`).

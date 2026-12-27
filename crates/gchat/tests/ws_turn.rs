@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{
     AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
     PersonaDelivery, WorktreeSelector,
@@ -22,21 +23,26 @@ const DELETED_SESSION: &str = "22222222-0000-4000-8000-000000000002";
 const SESSION_REF: &str = "fixture-project#1";
 const MESSAGE_ID: &str = "fixture-message";
 
+#[path = "ws_turn/output_events.rs"]
+mod output_events;
+#[path = "ws_turn/recipients.rs"]
+mod recipients;
+#[path = "ws_turn/terminal_events.rs"]
+mod terminal_events;
+
 #[derive(Default)]
 struct Output(Mutex<Vec<Value>>, Notify);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                self.0
-                    .lock()
-                    .expect("replies")
-                    .push(serde_json::from_str(&text).expect("JSON reply"));
-                self.1.notify_one();
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            self.0
+                .lock()
+                .expect("replies")
+                .push(serde_json::from_str(&text).expect("JSON reply"));
+            self.1.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -194,6 +200,7 @@ struct FakeHost {
     events: Mutex<Vec<Event>>,
     started: Notify,
     resume_configuration: Notify,
+    resume_recipients: Notify,
 }
 
 struct BlockedStream<'a>(&'a FakeHost, &'a str);
@@ -218,42 +225,53 @@ fn fixture_provider(request: &TurnRequest) -> &str {
 }
 
 impl TurnHost for FakeHost {
-    fn resolve(&self, conversation: &str, session_hint: Option<&str>) -> Option<TurnIdentity> {
-        let session_id = match conversation {
-            "chat-ws-idle" => return None,
-            "chat-ws-deleted" if session_hint == Some(DELETED_SESSION) => DELETED_SESSION,
-            "chat-ws-deleted" => return None,
-            _ => SESSION,
-        };
-        Some(TurnIdentity {
-            conversation_id: conversation.into(),
-            project_id: PROJECT.into(),
-            session_id: session_id.into(),
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move {
+            let session_id = match conversation {
+                "chat-ws-idle" => return Ok(None),
+                "chat-ws-deleted" if session_hint == Some(DELETED_SESSION) => DELETED_SESSION,
+                "chat-ws-deleted" => return Ok(None),
+                _ => SESSION,
+            };
+            Ok(Some(TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: PROJECT.into(),
+                session_id: session_id.into(),
+            }))
         })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        self.events
-            .lock()
-            .expect("events")
-            .push(Event::Prepared(request.request_id.clone()));
-        let provider = fixture_provider(request);
-        Ok(TurnSession {
-            config: LiveConfig {
-                mode: ChatMode::Plan,
-                provider: Some(provider.into()),
-                agent_name: Some("default".into()),
-                ..LiveConfig::default()
-            },
-            message_id: request
-                .message_id
-                .clone()
-                .unwrap_or_else(|| MESSAGE_ID.into()),
-            session_ref: SESSION_REF.into(),
-            current_branch: Some("main".into()),
-            worktree_path: Some(".".into()),
-            plan_auto_switch: provider == "claude",
-            available_commands: (provider == "grok").then(Vec::new),
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            self.events
+                .lock()
+                .expect("events")
+                .push(Event::Prepared(request.request_id.clone()));
+            if request.content == "startup failure" {
+                return Err("private fixture startup detail".into());
+            }
+            let provider = fixture_provider(request);
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode: ChatMode::Plan,
+                    provider: Some(provider.into()),
+                    agent_name: Some("default".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: request
+                    .message_id
+                    .clone()
+                    .unwrap_or_else(|| MESSAGE_ID.into()),
+                session_ref: SESSION_REF.into(),
+                current_branch: Some("main".into()),
+                worktree_path: Some(".".into()),
+                plan_auto_switch: provider == "claude",
+                available_commands: (provider == "grok").then(Vec::new),
+            })
         })
     }
 
@@ -261,46 +279,70 @@ impl TurnHost for FakeHost {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
+            if request.content == recipients::STAGED_STREAM {
+                return recipients::staged_stream(self, output).await;
+            }
             if request.content == "block" {
                 let _stream = BlockedStream(self, &request.request_id);
                 self.started.notify_one();
                 std::future::pending::<()>().await;
             }
             let provider = fixture_provider(request);
+            for event in output_events::script(&request.content, provider) {
+                output
+                    .event(event)
+                    .await
+                    .map_err(|_| TurnStreamError::OutputClosed)?;
+            }
             output
                 .chunk(TurnChunk {
                     content: format!("hello from the fake {provider} agent"),
                     content_blocks: Vec::new(),
                 })
                 .await
-                .map_err(|_| "output closed".to_owned())?;
-            let sdk_session_id = match provider {
-                "codex" => "thread-1",
-                "grok" => "session-1",
+                .map_err(|_| TurnStreamError::OutputClosed)?;
+            if let Some(error) = terminal_events::stream_failure(&request.content) {
+                return Err(error);
+            }
+            if let Some(completion) = output_events::completion(&request.content, provider) {
+                return Ok(completion);
+            }
+            let sdk_session_id = match (request.content.as_str(), provider) {
+                ("no sdk session", _) => "",
+                (_, "codex") => "thread-1",
+                (_, "grok") => "session-1",
                 _ => "chat-ws-claude-session",
             };
             Ok(TurnCompletion {
                 sdk_session_id: sdk_session_id.into(),
                 tool_calls_count: 0,
-                usage: (provider == "claude").then_some(TurnUsage {
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    total_input_tokens: 0,
+                usage: (provider == "claude" && !sdk_session_id.is_empty()).then_some(TurnUsage {
+                    cache_creation_input_tokens: Some(0),
+                    cache_read_input_tokens: Some(0),
+                    input_tokens: Some(0),
+                    output_tokens: Some(0),
+                    total_input_tokens: Some(0),
                 }),
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
 
-    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String> {
-        self.events
-            .lock()
-            .expect("events")
-            .push(Event::Ended(target.clone(), reason));
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.events
+                .lock()
+                .expect("events")
+                .push(Event::Ended(target.clone(), reason));
+            Ok(())
+        })
     }
 }
 
@@ -322,6 +364,26 @@ fn scoped_connection(project: &str, session: Option<&str>) -> (WsConnection, Arc
 
 fn turn(request: &str, content: &str) -> Value {
     json!({"type":"chat_message", "conversation_id":"shared", "request_id":request, "content":content})
+}
+
+#[tokio::test]
+async fn turn_completion_omits_unknown_sdk_session_and_usage() {
+    let runtime = ChatRuntime::default().with_turn_host(Arc::new(FakeHost::default()));
+    let (connection, output) = scoped_connection(PROJECT, Some(SESSION));
+    dispatch(&runtime, &connection, turn("unknown-sdk", "no sdk session")).await;
+    output.wait_for_done().await;
+
+    let frames = output.take();
+    let completions: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["done"] == true)
+        .collect();
+    assert_eq!(completions.len(), 1);
+    let done = completions[0];
+    assert_eq!(done["request_id"], "unknown-sdk");
+    assert_eq!(done["tool_calls_count"], 0);
+    assert!(done.get("usage").is_none());
+    assert!(done.get("sdk_session_id").is_none(), "{done}");
 }
 
 fn target(conversation: &str, session: &str) -> TurnIdentity {
@@ -365,7 +427,7 @@ async fn turn_uses_resolved_scope_and_updates_binding() {
 }
 
 #[tokio::test]
-async fn stop_drops_the_active_stream_before_lifecycle_without_a_success_frame() {
+async fn stop_drops_the_active_stream_and_sends_one_interrupted_done() {
     let host = Arc::new(FakeHost::default());
     let runtime = ChatRuntime::default().with_turn_host(host.clone());
     let (connection, output) = scoped_connection(PROJECT, Some(SESSION));
@@ -377,6 +439,19 @@ async fn stop_drops_the_active_stream_before_lifecycle_without_a_success_frame()
     assert_eq!(
         preceding.last().expect("session frame")["type"],
         "session_info"
+    );
+    dispatch(
+        &runtime,
+        &connection,
+        json!({"type":"stop_chat", "conversation_id":"shared"}),
+    )
+    .await;
+    assert_eq!(
+        output.take(),
+        [json!({
+            "type": "chat_stream", "request_id": "old", "conversation_id": "shared",
+            "message_id": MESSAGE_ID, "content": "", "done": true, "interrupted": true,
+        })]
     );
     dispatch(
         &runtime,
@@ -622,7 +697,13 @@ async fn queued_implicit_stop_leaves_successor_on_another_socket() {
         ]
     );
     dispatch(&runtime, &second, json!({"type":"stop_chat"})).await;
-    assert!(output.take().is_empty());
+    assert_eq!(
+        output.take(),
+        [json!({
+            "type": "chat_stream", "request_id": "after-switch", "conversation_id": "shared",
+            "message_id": MESSAGE_ID, "content": "", "done": true, "interrupted": true,
+        })]
+    );
     assert!(host.events.lock().expect("events").ends_with(&[
         Event::Dropped("after-switch".into()),
         Event::Ended(target("shared", SESSION), TurnEnd::Stop),

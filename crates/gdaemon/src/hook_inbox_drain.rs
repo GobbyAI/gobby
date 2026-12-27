@@ -18,6 +18,7 @@
 mod acks;
 mod barrier;
 mod classification;
+pub(crate) use classification::{HookRecoveryPool, HookRecoveryPoolBinding};
 pub(crate) mod periodic;
 mod registration;
 mod replay_binding;

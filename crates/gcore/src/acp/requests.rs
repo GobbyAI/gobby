@@ -5,12 +5,12 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
-use super::content::{field, py_str, truthy};
+use super::content::{field, normalize_acp_tool_name, py_str, truthy};
 use super::diagnostics::REDACTED;
 use super::filesystem::{FsError, Root, read_text_file, write_text_file};
 use super::protocol::Connection;
 use super::session::SessionState;
-use super::{AcpEvent, PreToolCallback, PreToolDecision, PreToolRequest};
+use super::{AcpEvent, PermissionRequest, PreToolCallback, PreToolDecision, PreToolRequest};
 
 const DEFAULT_DENIAL: &str = "Blocked by Gobby before_tool policy";
 const CALLBACK_FAILED: &str = "Gobby pre-tool callback failed";
@@ -33,6 +33,7 @@ async fn gate(
         tool_name: tool_name.into(),
         tool_input: tool_input.clone(),
         tool_use_id,
+        permission: None,
     };
     match callback(request).await {
         Ok(Some(PreToolDecision::Allow { private_payload })) => Gate::Allow(private_payload),
@@ -419,23 +420,110 @@ async fn terminal_create(
     conn.writer.result(id, &result).await;
 }
 
-fn select_permission_option(options: &Value) -> Option<String> {
-    let mut by_kind: Vec<(&str, &str)> = Vec::new();
-    for option in options.as_array().into_iter().flatten() {
-        if let (Some(option_id), Some(kind)) = (
-            option.get("optionId").and_then(Value::as_str),
-            option.get("kind").and_then(Value::as_str),
-        ) && !by_kind.iter().any(|(seen, _)| *seen == kind)
-        {
-            by_kind.push((kind, option_id));
+fn select_permission_option(options: &Value) -> Option<&str> {
+    options.as_array()?.iter().find_map(|option| {
+        if option.get("kind")?.as_str()? != "allow_once" {
+            return None;
+        }
+        option.get("optionId")?.as_str()
+    })
+}
+
+pub(crate) async fn write_permission_outcome(
+    conn: &Connection,
+    id: &Value,
+    option_id: Option<&str>,
+) {
+    let outcome = match option_id {
+        Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),
+        None => json!({"outcome": "cancelled"}),
+    };
+    conn.writer.result(id, &json!({"outcome": outcome})).await;
+}
+
+fn nonblank(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
+}
+
+fn scoped_permission_tool(
+    params: &Map<String, Value>,
+    prompt_session_id: &str,
+) -> Option<PreToolRequest> {
+    let provider_session_id = nonblank(params.get("sessionId")?)?;
+    // ACP supplies a session ID, not a prompt ID. A delayed request on the same
+    // session can first appear in the next prompt and must be gated again there.
+    if provider_session_id != prompt_session_id {
+        return None;
+    }
+    let tool_call = params.get("toolCall")?;
+    let tool_use_id = nonblank(tool_call.get("toolCallId")?)?;
+    let kind = tool_call.get("kind").and_then(Value::as_str);
+    let mut inputs = ["rawInput", "input", "arguments"]
+        .into_iter()
+        .filter_map(|key| tool_call.get(key));
+    let tool_input = inputs.next()?;
+    let input = tool_input.as_object()?;
+    if inputs.any(|other| other != tool_input) {
+        return None;
+    }
+    let tool_name = match tool_call.get("name") {
+        Some(name) => nonblank(name)?.trim(),
+        None if kind == Some("execute") && tool_call.get("rawInput").is_some() => "Bash",
+        None => return None,
+    };
+    let canonical = normalize_acp_tool_name(tool_name);
+    let read_only = matches!(canonical, "Read" | "Glob" | "Grep" | "Ls" | "Fetch");
+    if (kind == Some("execute") && canonical != "Bash")
+        || (read_only
+            && (input.contains_key("command") || matches!(kind, Some("edit" | "delete" | "move"))))
+    {
+        return None;
+    }
+    if canonical == "Bash" {
+        nonblank(input.get("command")?)?;
+    }
+    Some(PreToolRequest {
+        tool_name: tool_name.into(),
+        tool_input: tool_input.clone(),
+        tool_use_id: Some(tool_use_id.into()),
+        permission: Some(PermissionRequest {
+            tool_call: tool_call.clone(),
+            provider_session_id: provider_session_id.into(),
+            prompt_session_id: prompt_session_id.into(),
+        }),
+    })
+}
+
+pub(crate) async fn scoped_permission_option<'a>(
+    conn: &Connection,
+    request: &'a Map<String, Value>,
+    callback: Option<&PreToolCallback>,
+    prompt_session_id: &str,
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<&'a str> {
+    let callback = callback?;
+    let params = params(request)?;
+    let options = params.get("options")?;
+    let option_id = select_permission_option(options)?;
+    if option_id.trim().is_empty()
+        || options
+            .as_array()?
+            .iter()
+            .filter(|option| option.get("optionId").and_then(Value::as_str) == Some(option_id))
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let tool = scoped_permission_tool(params, prompt_session_id)?;
+    tokio::select! {
+        biased;
+        _ = cancelled.wait_for(|cancelled| *cancelled) => None,
+        result = tokio::time::timeout(conn.prompt_timeout, async { callback(tool).await }) => {
+            matches!(result, Ok(Ok(Some(PreToolDecision::Allow { .. }))))
+                .then_some(option_id)
         }
     }
-    ["allow_once", "allow_always"].iter().find_map(|wanted| {
-        by_kind
-            .iter()
-            .find(|(kind, _)| kind == wanted)
-            .map(|(_, option_id)| (*option_id).to_owned())
-    })
 }
 
 fn permission_tool_details(params: &Map<String, Value>) -> (String, Value) {
@@ -469,11 +557,10 @@ async fn permission(
     request: &Map<String, Value>,
     callback: Option<&PreToolCallback>,
 ) {
-    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
     let empty = Map::new();
     let params = params(request).unwrap_or(&empty);
     let Some(option_id) = select_permission_option(field(params, "options")) else {
-        conn.writer.result(id, &cancelled).await;
+        write_permission_outcome(conn, id, None).await;
         return;
     };
     let (tool_name, tool_input) = permission_tool_details(params);
@@ -484,15 +571,14 @@ async fn permission(
         .map(str::to_owned);
     match gate(callback, &tool_name, &tool_input, tool_use_id).await {
         Gate::Allow(_) => {
-            let selected = json!({"outcome": {"outcome": "selected", "optionId": option_id}});
-            conn.writer.result(id, &selected).await;
+            write_permission_outcome(conn, id, Some(option_id)).await;
         }
         Gate::Deny(reason) => {
             log::debug!(
                 "{} ACP declined tool permission ({tool_name}): {reason}",
                 conn.display_name
             );
-            conn.writer.result(id, &cancelled).await;
+            write_permission_outcome(conn, id, None).await;
         }
     }
 }

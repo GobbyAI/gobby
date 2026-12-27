@@ -114,14 +114,14 @@ const HOLDERS_CHANGED: &str = "The sessions holding claims on the tasks this del
 
 /// What an authorized delete checked before it wrote: the tasks it may remove and the claim
 /// holders it locked for their release.
-struct Checked {
+pub(super) struct Checked {
     tasks: HashSet<String>,
     holders: Vec<Uuid>,
 }
 
 /// [`delete_task`] inside the caller's transaction. With `checked`, a task the walk reaches
 /// outside its set, or a claim holder outside its locked holders, refuses the whole delete.
-async fn delete_in(
+pub(super) async fn delete_in(
     tx: &Transaction<'_>,
     task_id: &str,
     mode: DeleteMode,

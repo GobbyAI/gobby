@@ -61,15 +61,26 @@ fn params(request: &SendRequest) -> Value {
             content,
             session_id,
             metadata,
-        } => json!({
-            "mode": "message",
-            "channel_name": channel_name,
-            "content": content,
-            "session_id": session_id,
-            "metadata": metadata,
-            "conversation_id": null,
-            "content_type": null,
-        }),
+            callback_project_id,
+        } => {
+            let mut metadata = metadata.clone();
+            if let Some(project) = callback_project_id
+                && let Some(keyboard_metadata) = metadata
+                    .as_mut()
+                    .filter(|metadata| metadata.contains_key("inline_keyboard"))
+            {
+                keyboard_metadata.insert("callback_project_id".to_owned(), json!(project));
+            }
+            json!({
+                "mode": "message",
+                "channel_name": channel_name,
+                "content": content,
+                "session_id": session_id,
+                "metadata": metadata,
+                "conversation_id": null,
+                "content_type": null,
+            })
+        }
         SendRequest::Proactive {
             channel_name,
             conversation_id,

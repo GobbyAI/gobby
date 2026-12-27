@@ -170,9 +170,7 @@ impl DriverLifecycle for ReplayPorts {
                 HookEventType::Stop => &[RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop],
                 HookEventType::SessionEnd => &[RuleTriggerEvent::SessionEnd],
                 HookEventType::WorktreeCreate => &[RuleTriggerEvent::WorktreeCreate],
-                HookEventType::AfterAgent => {
-                    &[RuleTriggerEvent::TurnEnd, RuleTriggerEvent::AfterAgent]
-                }
+                HookEventType::AfterAgent => &[RuleTriggerEvent::AfterAgent],
                 HookEventType::PostCompact => &[
                     RuleTriggerEvent::PostCompact,
                     RuleTriggerEvent::SessionStart,

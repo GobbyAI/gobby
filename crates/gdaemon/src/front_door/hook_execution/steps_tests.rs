@@ -324,13 +324,58 @@ fn droid_paged_context_counts_its_paging() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A kind with no carried queue refuses the overflow before any page (degradation.py:196-199):
-/// the denial stands without its context, and nothing is counted as paged.
+/// Without a readable carried queue, overflow stays an error and a denial still denies.
 #[test]
 fn queueless_overflow_counts_no_paging() -> anyhow::Result<()> {
-    assert_eq!(
-        paged_render("claude", "pre-tool-use", two_pages(HookDecision::Deny))?,
-        (false, Vec::new())
+    let database = carrier_database()?;
+    connect_readwrite_without_grant(database.url())?
+        .batch_execute("ALTER TABLE session_variables RENAME TO fixture_unreadable_variables")?;
+    let telemetry = isolated();
+    let translator = Arc::new(translator("claude", "pre-tool-use", telemetry));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-paging-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            for carrier in [None, Some((Uuid::new_v4(), &pool))] {
+                let overlong = translator
+                    .render_decision(two_pages(HookDecision::Allow), carrier)
+                    .await;
+                assert!(
+                    overlong.is_err_and(|error| error.to_string().contains("queue unavailable"))
+                );
+                let denial = translator
+                    .render_decision(two_pages(HookDecision::Deny), carrier)
+                    .await?;
+                assert!(!denial.context_shown);
+                assert_eq!(
+                    denial.response["hookSpecificOutput"]["permissionDecision"],
+                    "deny"
+                );
+                assert!(denial.queue.session_variables.is_none());
+            }
+            let mut short = two_pages(HookDecision::Allow);
+            short.context = Some("short context".into());
+            let short = translator.render_decision(short, None).await?;
+            assert_eq!(
+                short.response["hookSpecificOutput"]["additionalContext"],
+                "short context"
+            );
+            assert!(short.queue.session_variables.is_none());
+            anyhow::Ok(())
+        })?;
+    assert!(
+        !telemetry
+            .snapshot()
+            .iter()
+            .any(|sample| { sample.labels.contains(&("kind", "context_paged".into())) })
     );
     Ok(())
 }

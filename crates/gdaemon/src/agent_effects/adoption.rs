@@ -13,7 +13,17 @@ pub(super) fn inspect(
 ) -> Result<InspectedCheckout, String> {
     match request.mode {
         WorkspaceMode::Worktree => inspect_worktree(request),
-        WorkspaceMode::Clone => inspect_clone(home, request),
+        WorkspaceMode::Clone => inspect_clone(home, request, false),
+    }
+}
+
+pub(super) fn inspect_for_reconciliation(
+    home: &Path,
+    request: &LocalCheckoutInspection,
+) -> Result<InspectedCheckout, String> {
+    match request.mode {
+        WorkspaceMode::Worktree => inspect_worktree(request),
+        WorkspaceMode::Clone => inspect_clone(home, request, true),
     }
 }
 
@@ -124,6 +134,7 @@ fn inspect_worktree(request: &LocalCheckoutInspection) -> Result<InspectedChecko
 fn inspect_clone(
     home: &Path,
     request: &LocalCheckoutInspection,
+    unattended: bool,
 ) -> Result<InspectedCheckout, String> {
     let root = home.join("clones");
     let outside = || format!("Clone path must be under {}", root.display());
@@ -149,19 +160,24 @@ fn inspect_clone(
         .filter(|branch| !branch.is_empty());
     let commit = git_text(&path, &["rev-parse", "--short", "HEAD"], 5)
         .is_some_and(|value| !value.trim().is_empty());
-    // The inspector must not write the index or invoke configured filesystem monitors.
-    let status = git_text(
-        &path,
-        &[
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain",
-        ],
-        10,
-    );
-    if (branch_name.is_none() && !commit) || status.is_none() {
+    let status_available = if unattended {
+        admitted_status_available(&path)
+    } else {
+        // The inspector must not write the index or invoke configured filesystem monitors.
+        git_text(
+            &path,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain",
+            ],
+            10,
+        )
+        .is_some()
+    };
+    if (branch_name.is_none() && !commit) || !status_available {
         return Err(format!("Path is not a valid Git clone: {}", path.display()));
     }
     let remote_url = git_text(&path, &["remote", "get-url", "origin"], 5)
@@ -173,6 +189,25 @@ fn inspect_clone(
         base_branch: default_branch(&request.source_root),
         remote_url,
     })
+}
+
+#[cfg(unix)]
+fn admitted_status_available(path: &Path) -> bool {
+    use gobby_core::git_checkout::Checkout;
+
+    tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+        runtime.block_on(async {
+            let Ok(checkout) = Checkout::open_for_expiry(path).await else {
+                return false;
+            };
+            checkout.has_uncommitted().await.is_ok()
+        })
+    })
+}
+
+#[cfg(not(unix))]
+fn admitted_status_available(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
-//! Notices that a pipeline run ended, for the sessions subscribed to it.
+//! Completion notices for the sessions subscribed to an agent or pipeline run.
 
 use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::TransactionError;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -11,6 +11,55 @@ const NOTICE_TYPE: &str = "completion_notification";
 const DEFAULT_CONTENT: &str = "Completion available";
 
 impl Mailbox {
+    /// Store an agent completion under the caller's fenced subscriber transaction.
+    /// A legacy self-origin notice for the same recipient and run settles the subscription.
+    /// The caller holds the subscriber lock, so this only protects the recipient's existence.
+    pub async fn write_agent_completion_notice_in(
+        tx: &Transaction<'_>,
+        session: Uuid,
+        run_id: Uuid,
+        mut result: Map<String, Value>,
+        message: &str,
+    ) -> Result<(), TransactionError> {
+        if tx
+            .query_opt(
+                "SELECT id FROM sessions WHERE id = $1 FOR KEY SHARE",
+                &[&session],
+            )
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        if tx
+            .query_opt(
+                "SELECT 1 FROM inter_session_messages
+                 WHERE to_session = $1 AND message_type = $2
+                   AND from_session = to_session
+                   AND COALESCE(metadata_json->>'completion_id', metadata_json->>'run_id') = $3
+                 LIMIT 1",
+                &[&session, &NOTICE_TYPE, &run_id.to_string()],
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        result.insert("completion_id".into(), json!(run_id));
+        result.insert("completion_message".into(), json!(message));
+        result.insert("wake_requested".into(), Value::Bool(true));
+        let content = ["signoff_message", "continuation_prompt"]
+            .into_iter()
+            .filter_map(|key| result.get(key).and_then(Value::as_str))
+            .chain([message])
+            .find(|text| !text.is_empty())
+            .unwrap_or(DEFAULT_CONTENT)
+            .to_owned();
+        let notice =
+            queued_self_message(session, &content, NOTICE_TYPE, Some(Value::Object(result)));
+        insert_in(tx, &notice).await
+    }
+
     /// Persist the notice of one ending for one subscribed session, and return its id. An
     /// exact notice already in the mailbox, read or not, is returned and not repeated. `None`
     /// means that the session no longer exists, and nothing is written.

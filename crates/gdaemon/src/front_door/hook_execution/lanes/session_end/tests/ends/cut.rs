@@ -387,7 +387,7 @@ fn an_end_cut_after_its_status_write_is_archived_and_the_sweep_ends_its_run() ->
                 .await
                 .context("the end never reached its run's completion")?;
             let cut = rows(&fixture).await?;
-            first.stop.settle_ends().await;
+            first.stop.settle_ends(None).await;
             anyhow::Ok(cut)
         });
         let cut = cut?;
@@ -461,7 +461,7 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
                 .await
                 .context("the end never reached its first step")?;
             let held = rows(&fixture).await?;
-            first.stop.settle_ends().await;
+            first.stop.settle_ends(None).await;
             anyhow::Ok(held)
         });
         let held = held?;

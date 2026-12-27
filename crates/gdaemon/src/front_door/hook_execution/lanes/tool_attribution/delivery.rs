@@ -5,6 +5,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::handlers::skill_interceptor::{ROUTER, load_catalog};
@@ -23,7 +24,7 @@ use crate::front_door::hook_execution::UnboundCheckoutBackend;
 use crate::front_door::hook_runtime::git_operation_ownership::{
     GitOperationOwnership, GitOperationScope, HubGitOperationHost,
 };
-use crate::hook_edit_owners::{HookEditOwner, is_named_edit};
+use crate::hook_edit_owners::{HookEditOwner, IndexNotification, is_named_edit};
 use crate::hook_fact_reads::HookFactReads;
 use crate::hook_handlers::after_tool::after_tool;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
@@ -44,6 +45,7 @@ const NODE_WRITES_UNATTRIBUTED: &str =
 /// What the door admitted for one tool delivery.
 #[derive(Clone, Copy)]
 pub(in crate::front_door::hook_execution::lanes) struct ToolDelivery<'a> {
+    pub edit_trigger: Option<&'a Arc<EditTrigger>>,
     /// The admitted row's binding; `None` when the door bound no session.
     pub binding: Option<WakeBinding<'a>>,
     /// The door-resolved project.
@@ -79,13 +81,19 @@ impl Lanes {
         let AttributionBundle {
             services,
             receipts,
-            notify_index,
             skills,
         } = self.tool_attribution(HookMutationScope {
             machine_id: machine,
             project_id: delivery.project,
         });
-        let edits = HookEditOwner::new(Arc::clone(pool), || UnboundCheckoutBackend, notify_index);
+        let notify = delivery.edit_trigger.map(super::index_notifier);
+        let edits = HookEditOwner::new(
+            Arc::clone(pool),
+            || UnboundCheckoutBackend,
+            notify
+                .as_ref()
+                .map(|callback| callback as IndexNotification<'_>),
+        );
         let services = LaneToolServices {
             pool,
             execution_machine: machine,

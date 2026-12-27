@@ -27,17 +27,28 @@ const CMD_EXE_METACHARACTERS: &str = "&|<>^%!\"";
 
 /// `_build_command` (`:562-783`) for the options the chat call site sets, minus the
 /// executable. `permission_prompt` is the SDK's `can_use_tool` presence, which
-/// selects `--permission-prompt-tool stdio` (`client.py`).
+/// selects `--permission-prompt-tool stdio` (`client.py`). `system_prompt_file` and
+/// `strict_mcp_config` have no SDK caller; unset, they leave the argv as the SDK's.
 pub(super) fn build_flags(
     options: &ClaudeLaunchOptions,
     permission_prompt: bool,
 ) -> Result<Vec<OsString>, ClientError> {
+    let (prompt_flag, prompt): (_, OsString) =
+        match (&options.system_prompt, &options.system_prompt_file) {
+            (Some(_), Some(_)) => {
+                return Err(ClientError::Launch(
+                    "Claude takes a system prompt or a system prompt file, never both".into(),
+                ));
+            }
+            (None, Some(file)) => ("--system-prompt-file", file.into()),
+            (prompt, None) => ("--system-prompt", prompt.clone().unwrap_or_default().into()),
+        };
     let mut argv: Vec<OsString> = vec![
         "--output-format".into(),
         "stream-json".into(),
         "--verbose".into(),
-        "--system-prompt".into(),
-        options.system_prompt.clone().unwrap_or_default().into(),
+        prompt_flag.into(),
+        prompt,
     ];
     if !options.allowed_tools.is_empty() {
         argv.extend([
@@ -74,6 +85,9 @@ pub(super) fn build_flags(
     }
     if let Some(config) = mcp_config(options.mcp_servers.as_ref())? {
         argv.extend(["--mcp-config".into(), config.into()]);
+    }
+    if options.strict_mcp_config {
+        argv.push("--strict-mcp-config".into());
     }
     if options.include_partial_messages {
         argv.push("--include-partial-messages".into());
@@ -276,11 +290,11 @@ pub(super) fn cli_command(
 /// argv prefix and scrubbed environment as the session; Python gives it the raw
 /// daemon environment. The skip is read from the daemon's environment alone.
 pub(super) async fn check_version(
-    options: &ClaudeLaunchOptions,
+    parent_env: &ChildEnvironment,
     cli: &[OsString],
     env: &ChildEnvironment,
 ) {
-    if env_get(&options.parent_env, "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK")
+    if env_get(parent_env, "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK")
         .is_some_and(|value| !value.is_empty())
     {
         return;
@@ -353,6 +367,85 @@ fn unsupported_version(output: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flags(options: ClaudeLaunchOptions) -> Vec<String> {
+        build_flags(&options, true)
+            .unwrap()
+            .into_iter()
+            .map(|flag| flag.into_string().unwrap())
+            .collect()
+    }
+
+    fn with_gobby_mcp() -> ClaudeLaunchOptions {
+        ClaudeLaunchOptions {
+            mcp_servers: Some(serde_json::json!({"gobby": {"command": "gmcp", "args": []}})),
+            ..ClaudeLaunchOptions::default()
+        }
+    }
+
+    #[test]
+    fn default_flags_stay_as_the_sdk_builds_them() {
+        assert_eq!(
+            flags(ClaudeLaunchOptions {
+                system_prompt: Some("prompt".into()),
+                ..with_gobby_mcp()
+            }),
+            [
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--system-prompt",
+                "prompt",
+                "--permission-prompt-tool",
+                "stdio",
+                "--mcp-config",
+                r#"{"mcpServers": {"gobby": {"command": "gmcp", "args": []}}}"#,
+                "--setting-sources=",
+                "--input-format",
+                "stream-json",
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_mcp_config_adds_only_its_flag() {
+        let mut strict = flags(ClaudeLaunchOptions {
+            strict_mcp_config: true,
+            ..with_gobby_mcp()
+        });
+        let flag = strict
+            .iter()
+            .position(|flag| flag == "--strict-mcp-config")
+            .expect("the strict flag is passed");
+        strict.remove(flag);
+        assert_eq!(strict, flags(with_gobby_mcp()));
+    }
+
+    #[test]
+    fn a_system_prompt_file_replaces_the_prompt_argument() {
+        let argv = flags(ClaudeLaunchOptions {
+            system_prompt_file: Some("/private/prompt".into()),
+            ..ClaudeLaunchOptions::default()
+        });
+        assert_eq!(argv[3..5], ["--system-prompt-file", "/private/prompt"]);
+        assert!(!argv.contains(&"--system-prompt".into()), "{argv:?}");
+    }
+
+    #[test]
+    fn a_system_prompt_and_its_file_are_refused_without_the_text() {
+        let refused = build_flags(
+            &ClaudeLaunchOptions {
+                system_prompt: Some("private persona".into()),
+                system_prompt_file: Some("/private/prompt".into()),
+                ..ClaudeLaunchOptions::default()
+            },
+            true,
+        );
+        let Err(ClientError::Launch(message)) = refused else {
+            panic!("a prompt and a prompt file must be refused");
+        };
+        assert!(!message.contains("private persona"), "{message}");
+    }
 
     #[test]
     fn mcp_config_matches_python_json_dumps() {

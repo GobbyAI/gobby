@@ -3,8 +3,9 @@
 //!
 //! The front door names the credential at the upgrade. The connection proves it again before
 //! its first frame, then every `key_recheck`, and at once when this process answered a
-//! credential route. A proof that cannot be made is tolerated for `idle_timeout`. The
-//! timing is the node channel's.
+//! credential route. The first proof and one asked for by such a route are tried again every
+//! `RETRY` until one is made. A proof that cannot be made is tolerated for `idle_timeout`.
+//! The timing is the node channel's.
 
 use std::fmt;
 use std::future::{Future, pending};
@@ -39,6 +40,7 @@ use crate::nodes::channel::ChannelTiming;
 /// Python's refusal close code for a browser socket without a credential.
 pub(super) const AUTHENTICATION_CLOSE: u16 = 4401;
 const UNPROVEN: &str = "Authentication unavailable";
+const RETRY: Duration = Duration::from_secs(1);
 
 /// What a connection keeps of its credential. It never leaves this process.
 pub(super) struct Record {
@@ -250,6 +252,8 @@ impl Lifetime {
         // The upgrade itself was the first proof. Only another one moves this clock.
         let mut proven = Instant::now();
         let mut expiry = None;
+        // A failed proof does not wait for the period while this is set.
+        let mut owed = true;
         loop {
             let proof = tokio::select! {
                 biased;
@@ -262,6 +266,7 @@ impl Lifetime {
                 Ok(Ok(Standing::Good { left })) => {
                     proven = Instant::now();
                     expiry = left.map(|left| proven + left);
+                    owed = false;
                 }
                 Ok(Ok(Standing::Gone)) => return Some(End::Gone),
                 Ok(Err(Unreadable)) => tracing::warn!(
@@ -274,12 +279,17 @@ impl Lifetime {
                 ),
             }
             started = true;
+            let pause = if owed {
+                RETRY.min(timing.key_recheck)
+            } else {
+                timing.key_recheck
+            };
             tokio::select! {
                 biased;
                 () = until(expiry) => return Some(End::Gone),
                 () = sleep_until(proven + timing.idle_timeout) => return Some(End::Unproven),
-                () = signalled(&mut changed) => {}
-                () = tokio::time::sleep(timing.key_recheck) => {}
+                () = signalled(&mut changed) => owed = true,
+                () = tokio::time::sleep(pause) => {}
                 _ = &mut work => return None,
             }
         }

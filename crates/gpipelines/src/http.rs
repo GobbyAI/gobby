@@ -1,6 +1,7 @@
-//! Dormant HTTP surface for pipeline definitions.
+//! Dormant HTTP surfaces for pipeline definitions and executions.
 
 mod definition_actions;
+pub mod executions;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -32,8 +33,8 @@ use crate::store::{
 };
 use definition_actions::{Action, Templates};
 
-const DEFINITIONS: &str = "/api/pipelines/definitions";
-const UNDER_DEFINITIONS: &str = "/api/pipelines/definitions/{*rest}";
+pub const DEFINITIONS: &str = "/api/pipelines/definitions";
+pub const UNDER_DEFINITIONS: &str = "/api/pipelines/definitions/{*rest}";
 
 /// Observer for a committed pipeline definition mutation.
 pub type DefinitionObserver = Arc<dyn Fn(&'static str, Uuid) + Send + Sync>;
@@ -62,7 +63,7 @@ impl PipelineDefinitions {
         self
     }
 
-    async fn answer(&self, request: Request<Body>) -> Response<Body> {
+    pub async fn answer(&self, request: Request<Body>) -> Response<Body> {
         match self.execute(request).await {
             Ok(response) => response,
             Err(error) => error.into_response(),
@@ -239,7 +240,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for PipelineDefinitions {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        route(&parts.method, parts.uri.path()).is_some()
+        claims(&parts.method, parts.uri.path())
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
@@ -253,7 +254,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for PipelineDefinitions {
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
-            if route(request.method(), request.uri().path()).is_none() {
+            if !claims(request.method(), request.uri().path()) {
                 return Ok(request);
             }
             Err(self.answer(request).await)
@@ -263,14 +264,22 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for PipelineDefinitions {
 
 impl BrowserScope for PipelineDefinitions {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        route(method, path).map(|route| match route {
-            Route::List | Route::Get(_) | Route::Action(Action::Export) => ObjectScope::Object {
-                kind: "pipeline_definition",
-            },
-            Route::Action(Action::Templates) => ObjectScope::ProjectSelector,
-            _ => ObjectScope::Refuse,
-        })
+        object_scope(method, path)
     }
+}
+
+pub fn claims(method: &Method, path: &str) -> bool {
+    route(method, path).is_some()
+}
+
+pub fn object_scope(method: &Method, path: &str) -> Option<ObjectScope> {
+    route(method, path).map(|route| match route {
+        Route::List | Route::Get(_) | Route::Action(Action::Export) => ObjectScope::Object {
+            kind: "pipeline_definition",
+        },
+        Route::Action(Action::Templates) => ObjectScope::ProjectSelector,
+        _ => ObjectScope::Refuse,
+    })
 }
 
 enum Route<'a> {
@@ -448,11 +457,15 @@ impl Fields {
                 "There was an error parsing the body",
             )
         })?;
+        Self::parse(&bytes, json_body)
+    }
+
+    fn parse(bytes: &[u8], json_body: bool) -> Result<Self, Error> {
         let value = if bytes.is_empty() {
             Value::Null
         } else if json_body {
-            serde_json::from_slice(&bytes).map_err(|err| {
-                if err.is_io() || std::str::from_utf8(&bytes).is_err() {
+            serde_json::from_slice(bytes).map_err(|err| {
+                if err.is_io() || std::str::from_utf8(bytes).is_err() {
                     return Error::detail(
                         StatusCode::BAD_REQUEST,
                         "There was an error parsing the body",
@@ -468,7 +481,7 @@ impl Fields {
                 Error::Detail(StatusCode::UNPROCESSABLE_ENTITY, detail)
             })?
         } else {
-            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+            Value::String(String::from_utf8_lossy(bytes).into_owned())
         };
         match value {
             Value::Object(fields) => Ok(Self(fields)),
@@ -619,7 +632,11 @@ impl Fields {
     }
 
     fn enabled(&self, nullable: bool) -> Result<Option<bool>, Error> {
-        let Some(value) = self.0.get("enabled") else {
+        self.boolean("enabled", nullable)
+    }
+
+    fn boolean(&self, field: &str, nullable: bool) -> Result<Option<bool>, Error> {
+        let Some(value) = self.0.get(field) else {
             return Ok(None);
         };
         let (kind, message) = match value {
@@ -640,7 +657,7 @@ impl Fields {
         };
         Err(Error::issue(
             kind,
-            json!(["body", "enabled"]),
+            json!(["body", field]),
             message,
             value.clone(),
         ))

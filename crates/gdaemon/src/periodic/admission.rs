@@ -1,7 +1,7 @@
-//! One generation's admission: the slot gates, then `periodic.schedule`.
+//! One generation's admission from either the worker reply or the native schedule.
 //!
-//! Admission runs as its own task per generation, so the command loop keeps native cadence
-//! and detach running while a generation waits here.
+//! Worker admission runs in its own task while the command loop drives native cadence
+//! and detach.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -14,6 +14,10 @@ use crate::periodic::AdmissionDeps;
 use crate::periodic::driver::{Backoff, PeriodicRequest, PortError, WorkerPort};
 use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
 
+mod native;
+
+pub(super) use native::native_schedule;
+
 fn local_steps_bound(spec: &GroupSpec, registry: &Registry) -> bool {
     !spec.segments.is_empty()
         && spec.segments.iter().all(|segment| match segment {
@@ -22,7 +26,7 @@ fn local_steps_bound(spec: &GroupSpec, registry: &Registry) -> bool {
         })
 }
 
-/// One segment of a group's plan for the generation, as `periodic.schedule` returned it.
+/// One segment of a group's admitted plan for the generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlanSegment {
     Python,
@@ -239,12 +243,8 @@ async fn schedule(
         match port.request(request).await {
             Ok(delivered) => return Some(delivered.reply),
             Err(PortError::Busy) => tokio::time::sleep(backoff.next_wait()).await,
-            Err(error) => {
-                tracing::warn!(
-                    generation,
-                    ?error,
-                    "periodic.schedule failed; no group starts"
-                );
+            Err(_) => {
+                tracing::warn!(generation, "periodic.schedule failed; no group starts");
                 return None;
             }
         }

@@ -14,8 +14,12 @@
 //! `dormant_leg_replays_unchanged` holds the other side: with the runtime family on its code
 //! default, every v3 HTTP and non-stdio MCP case still self-replays through the selected families.
 
+#[path = "a1_native_replay/attention.rs"]
+mod attention;
 #[path = "a1_native_replay/seed.rs"]
 mod seed;
+#[path = "a1_native_replay/spawn_http.rs"]
+mod spawn_http;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -716,6 +720,7 @@ impl Recipe<'_> {
             ("none", _) => vec![],
             // "operator" and "machine:bootstrap" are the recordings' labels for the bootstrap key.
             ("operator", _) | ("machine", "bootstrap") => vec![bearer(self.operator)],
+            ("api_key", "minted") => vec![bearer(&self.minted_key().await?)],
             ("break_glass", _) => vec![header(BREAK_GLASS_HEADER, self.break_glass)],
             ("grant", _) => match self.operator_grant().await? {
                 Ok(grant) => vec![
@@ -792,6 +797,27 @@ impl Recipe<'_> {
             _ => return Err(format!("no native recipe for credential {credential}")),
         };
         Ok(Minted::Headers(headers))
+    }
+
+    /// A second API key of the machine's owner, beside the bootstrap key.
+    async fn minted_key(&self) -> Result<String, String> {
+        let mut seed = [0; 32];
+        rand::thread_rng().fill_bytes(&mut seed);
+        let key = api_key_format::encode(&seed);
+        self.db
+            .execute(
+                "INSERT INTO api_keys (id, user_id, machine_id, key_hash, key_hint, label) \
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3, $4, 'minted')",
+                &[
+                    &seed::TEST_USER,
+                    &seed::MACHINE,
+                    &api_key_format::hash(&key),
+                    &api_key_format::hint(&key),
+                ],
+            )
+            .await
+            .map_err(|error| format!("insert a minted key: {error}"))?;
+        Ok(key)
     }
 
     /// A grant the handshake issues to `headers` for `project` on this machine
@@ -1221,7 +1247,7 @@ pub(super) struct RunContext<'a> {
     pub(super) operator: &'a str,
     break_glass: &'a str,
     /// The registry that mints and decides the door's class B cookies.
-    class_b: &'a BrowserTestingRegistry,
+    class_b: &'a Arc<BrowserTestingRegistry>,
     /// The run's own test claimant, when its door has one.
     claimant: Option<&'static GrantClaimant>,
 }
@@ -1446,6 +1472,36 @@ fn door(
     grants: Option<RunGrants>,
     class_b: Option<Arc<BrowserTestingRegistry>>,
 ) -> FrontDoor {
+    let mut state = door_state(pool, home, backend, class_b);
+    if runtime == RouteBackend::Compare {
+        state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
+    }
+    let mut families = selectable(Some(pool), home);
+    if grants.is_some() {
+        // The claimant fixture owns the same roots as the dormant AI and voice families.
+        families.retain(|family| !matches!(family.name(), "ai" | "voice"));
+    }
+    families.extend_from_slice(extra);
+    let mut routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
+    if let Some(grants) = grants {
+        let table = GrantTable::build(&families, &surfaces())
+            .unwrap_or_else(|error| panic!("the claimants' grant table: {error}"));
+        state.context = Arc::new(grant_context(table, grants));
+        // The live code-index family answers its own grant routes, so it is routed Native.
+        routes.insert("code_index".to_owned(), RouteBackend::Native);
+    }
+    let table = RouteTable::new(&families, &routes, &state);
+    FrontDoor::new(state, table)
+}
+
+/// The run's credentials over a down `backend`: API keys, sessions, agents, the break-glass file
+/// and, with `class_b`, class B cookies.
+fn door_state(
+    pool: &Arc<Pool>,
+    home: &Path,
+    backend: SocketAddr,
+    class_b: Option<Arc<BrowserTestingRegistry>>,
+) -> FrontDoorState {
     let resolver: Arc<dyn KeyResolver> = Arc::new(PostgresKeyResolver::new(Arc::clone(pool)));
     let auth = Arc::new(
         AuthState::new(
@@ -1466,25 +1522,7 @@ fn door(
             Arc::new(HubAgentAuthority::new(Arc::clone(pool))),
         );
     }
-    if runtime == RouteBackend::Compare {
-        state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
-    }
-    let mut families = selectable(Some(pool), home);
-    if grants.is_some() {
-        // The claimant fixture owns the same roots as the dormant AI and voice families.
-        families.retain(|family| !matches!(family.name(), "ai" | "voice"));
-    }
-    families.extend_from_slice(extra);
-    let mut routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
-    if let Some(grants) = grants {
-        let table = GrantTable::build(&families, &surfaces())
-            .unwrap_or_else(|error| panic!("the claimants' grant table: {error}"));
-        state.context = Arc::new(grant_context(table, grants));
-        // The live code-index family answers its own grant routes, so it is routed Native.
-        routes.insert("code_index".to_owned(), RouteBackend::Native);
-    }
-    let table = RouteTable::new(&families, &routes, &state);
-    FrontDoor::new(state, table)
+    state
 }
 
 /// The grant service of a door with test claimants: the run's seeded deployment row is its
@@ -1518,11 +1556,16 @@ impl GrantService for RunGrants {
 
 /// An unconfigured family context carrying `table` and `grants`.
 fn grant_context(table: GrantTable, grants: RunGrants) -> FamilyContext {
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = ContextExtensions::new();
     extensions.insert(table);
     let service: Arc<dyn GrantService> = Arc::new(grants);
     extensions.insert(service);
+    unconfigured_context(extensions)
+}
+
+/// An unconfigured family context carrying `extensions` and no worker.
+fn unconfigured_context(extensions: ContextExtensions) -> FamilyContext {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
@@ -1656,7 +1699,7 @@ pub(super) fn in_fresh_run<T>(
 
 /// Prints every outcome, then asserts in order: no harness gap and no parity difference (either
 /// would make the red mean something else), then no case left without a native answer.
-fn assert_native(group: Group, outcomes: &[(String, Outcome)], not_native: &str) {
+fn assert_native(group: impl std::fmt::Debug, outcomes: &[(String, Outcome)], not_native: &str) {
     for (name, outcome) in outcomes {
         eprintln!("{group:?} {name}: {outcome:?}");
     }

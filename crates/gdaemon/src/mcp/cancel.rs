@@ -11,8 +11,8 @@
 //!   which completes, and tombstones the id in the canceller's own namespace;
 //! - an admitted id is Running until its call ends by any path, and Completed after;
 //! - a second admission of a Running or Completed id answers `DUPLICATE_CALL_ID`;
-//! - a cancel naming a Running or Completed id changes nothing and answers
-//!   `{cancelled: false}`.
+//! - a cancel naming a running external call reaches its private pool ID. Cancels naming
+//!   other running or completed calls answer `{cancelled: false}`.
 //!
 //! Tombstones and Completed markers live [`RETENTION`] and share a bound of [`PER_SCOPE`]
 //! per namespace, the oldest evicted first. Expired entries are dropped whenever their
@@ -29,7 +29,7 @@
 //! the Proxy backend, runs in its own task, so a request that goes away stops neither its
 //! dispatch nor the steps after it.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -47,6 +47,7 @@ use super::authority::{AuthorizedScope, DaemonOwnedAuthority, DispatchedPair, Ef
 use super::compat_client::CompatError;
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};
+use super::external::{ExternalCancel, GatewayCall};
 use super::in_process::{self, BoundDispatch};
 use super::intercept::{self, Invoked, NativeTools, Target};
 use super::preflight::Served;
@@ -153,7 +154,7 @@ enum Mark {
 /// [`CallKey`].
 #[derive(Default)]
 struct Bucket {
-    running: HashSet<CallKey>,
+    running: HashMap<CallKey, Option<ExternalCancel>>,
     marks: HashMap<CallKey, (Mark, Instant)>,
     order: VecDeque<CallKey>,
 }
@@ -245,19 +246,28 @@ impl Registry {
         scope: Option<&Scope>,
         call_id: Option<&str>,
     ) -> Result<Running, Refused> {
+        self.admit_with(scope, call_id, None)
+    }
+
+    pub(super) fn admit_with(
+        self: &Arc<Self>,
+        scope: Option<&Scope>,
+        call_id: Option<&str>,
+        target: Option<ExternalCancel>,
+    ) -> Result<Running, Refused> {
         let (Some(scope), Some(call_id)) = (scope, call_id) else {
             return Ok(Running { registration: None });
         };
         let key = CallKey::of(call_id);
         self.with_bucket(scope, |bucket, _| {
-            if bucket.running.contains(&key) {
+            if bucket.running.contains_key(&key) {
                 return Err(Refused::DuplicateCallId);
             }
             match bucket.marks.get(&key).map(|(mark, _)| *mark) {
                 Some(Mark::Tombstone) => Err(Refused::Cancelled),
                 Some(Mark::Completed) => Err(Refused::DuplicateCallId),
                 None => {
-                    bucket.running.insert(key);
+                    bucket.running.insert(key, target);
                     Ok(())
                 }
             }
@@ -270,7 +280,7 @@ impl Registry {
     /// Retires the Running id `key` of `scope` to a Completed marker.
     fn retire(&self, scope: &Scope, key: CallKey) {
         self.with_bucket(scope, |bucket, now| {
-            if bucket.running.remove(&key) {
+            if bucket.running.remove(&key).is_some() {
                 bucket.mark(key, Mark::Completed, now);
             }
         });
@@ -283,8 +293,8 @@ impl Registry {
     pub fn cancel(&self, scope: &Scope, call_id: &str) -> bool {
         let key = CallKey::of(call_id);
         self.with_bucket(scope, |bucket, now| {
-            if bucket.running.contains(&key) {
-                return false;
+            if let Some(target) = bucket.running.get(&key) {
+                return target.as_ref().is_some_and(ExternalCancel::cancel);
             }
             match bucket.marks.get(&key).map(|(mark, _)| *mark) {
                 Some(Mark::Tombstone) => true,
@@ -307,7 +317,7 @@ impl Registry {
         let key = CallKey::of(call_id);
         let now = Instant::now();
         self.namespaces().get(scope).is_some_and(|bucket| {
-            !bucket.running.contains(&key) && bucket.live(&key, now) == Some(Mark::Tombstone)
+            !bucket.running.contains_key(&key) && bucket.live(&key, now) == Some(Mark::Tombstone)
         })
     }
 
@@ -442,6 +452,27 @@ impl CallEntry {
         let mut canonical = call.call;
         let caller = canonical.clone();
         canonical.server = routed(self.tools.table(), &canonical.server, &canonical.tool);
+        if self.tools.external_for(&canonical.server).is_some() {
+            return Some(
+                self.external(
+                    call.scope,
+                    call.call_id,
+                    GatewayCall {
+                        context,
+                        caller,
+                        canonical,
+                        served: Served::RestCall,
+                        enforce: true,
+                        offload: true,
+                        cli_internal: false,
+                        intent: None,
+                        timeout: None,
+                    },
+                )
+                .await
+                .result,
+            );
+        }
         let policy = match self
             .tools
             .table()
@@ -596,6 +627,25 @@ impl CallEntry {
             server: caller_server,
             ..canonical.clone()
         };
+        if self.tools.external_for(&canonical.server).is_some() {
+            return self
+                .external(
+                    scope,
+                    call_id,
+                    GatewayCall {
+                        context,
+                        caller,
+                        canonical,
+                        served,
+                        enforce: pass_runs,
+                        offload,
+                        cli_internal,
+                        intent: intent.map(str::to_owned),
+                        timeout,
+                    },
+                )
+                .await;
+        }
         let table = self.tools.table();
         let proxy = self.tools.proxy();
         // The per-tool route resolves aliases; the call route takes the name as given.
@@ -770,6 +820,23 @@ impl CallEntry {
         }
     }
 
+    async fn external(
+        &self,
+        scope: Option<&Scope>,
+        call_id: Option<&str>,
+        call: GatewayCall,
+    ) -> RestAnswer {
+        super::external::dispatch(
+            Arc::clone(&self.tools),
+            call,
+            &self.cancel,
+            scope,
+            call_id,
+            None,
+        )
+        .await
+    }
+
     /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
     /// handler is given the authorized scope's session and dispatch project when the call
     /// carries a scope, else the context's pair, and that pair is what completion checks.
@@ -810,8 +877,13 @@ impl CallEntry {
             let tool_context = ToolContext {
                 session_id: session_id.clone(),
                 project_id: project_id.clone(),
+                caller_machine: context
+                    .effect_authority
+                    .as_ref()
+                    .and_then(EffectAuthority::verified_machine),
                 principal: intercept::handler_principal(&context),
                 caller: intercept::handler_caller(&context),
+                machine_id: tools.machine().map(str::to_owned),
                 intent: leg.intent.clone(),
                 dispatch_authority: leg.bound.as_ref().map(|bound| bound.authority().clone()),
                 ..ToolContext::default()

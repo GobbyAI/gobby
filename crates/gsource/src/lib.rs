@@ -5,6 +5,7 @@
 
 mod http {
     pub(crate) mod admission;
+    pub(crate) mod branch_checkout;
     pub(crate) mod branches;
     pub(crate) mod commits;
     pub(crate) mod diff;
@@ -22,6 +23,8 @@ pub use http::status::get_local_status;
 pub use http::status_route::{
     RemoteGitStatus, StatusDispatcher, StatusPort, StatusScope, StatusTarget, WorkspaceCounts,
 };
+#[cfg(unix)]
+pub use merge::checkout_guard;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -131,7 +134,7 @@ impl<S: Clone + Send + Sync + NodeStatus + 'static> RouteFamily<S> for SourceCon
             if !http::admission::is_row(&parts.method, parts.uri.path()) {
                 return Ok(Request::from_parts(parts, body));
             }
-            Err(http::service::serve(checkouts, status, state, parts).await)
+            Err(http::service::serve(checkouts, status, state, parts, body).await)
         })
     }
 }

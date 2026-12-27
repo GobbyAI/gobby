@@ -24,7 +24,9 @@ pub mod protocol_text;
 // Always available - lightweight foundation modules.
 #[cfg(feature = "acp-client")]
 pub mod acp;
+pub mod activation;
 pub mod agent_build;
+pub mod agy_tools;
 pub mod ai_context;
 pub mod ai_types;
 pub mod casefold;
@@ -34,9 +36,11 @@ pub mod checkout_paths;
 pub mod child;
 pub mod config;
 pub mod degradation;
+pub mod dependencies;
 pub mod deployment;
 #[cfg(unix)]
 pub mod descriptor_seal;
+pub mod distribution;
 pub mod durable_file;
 #[cfg(feature = "postgres-pool")]
 pub mod embedding_generation;
@@ -44,12 +48,14 @@ pub mod files_home;
 pub mod grant;
 #[cfg(unix)]
 pub mod held_directory;
+mod home;
 pub mod host_usage;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
 pub mod installed_set;
 pub mod invisible_unicode;
 pub mod json;
+pub mod landing_freeze;
 #[cfg(feature = "postgres")]
 mod libpq;
 #[cfg(feature = "postgres")]
@@ -64,6 +70,7 @@ pub mod mcp_canonical;
 pub mod mermaid;
 #[cfg(all(test, unix))]
 pub(crate) mod mid_spawn;
+pub mod pid_file;
 pub mod posix_glob;
 pub mod presence;
 pub mod progress;
@@ -88,14 +95,62 @@ mod windows_security;
 pub mod workflow_export;
 pub mod write_fence;
 
-/// Return Gobby home, respecting `GOBBY_HOME` when set.
+pub use home::HomeUnresolved;
+/// Resolve a supplied `GOBBY_HOME` value using Python's home and tilde rules.
+/// A relative result stays relative. This function does not access the resolved path.
+pub use home::python_gobby_home;
+
+/// Resolve this process's Gobby home from `GOBBY_HOME` and the user home.
 pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {
-    if let Some(home) = std::env::var_os("GOBBY_HOME") {
-        return Ok(std::path::PathBuf::from(home));
+    let configured = std::env::var_os("GOBBY_HOME");
+    python_gobby_home(configured.as_deref()).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod gobby_home_tests {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    #[test]
+    fn gobby_home_matches_python_environment() {
+        const EXPECTED: &str = "GOBBY_TEST_EXPECTED_HOME";
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            assert_eq!(super::gobby_home().unwrap(), PathBuf::from(expected));
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let absolute = home.path().join("custom");
+        for (configured, expected) in [
+            (None, home.path().join(".gobby")),
+            (Some("".as_ref()), home.path().join(".gobby")),
+            (Some(" \t\u{2003}".as_ref()), home.path().join(".gobby")),
+            (Some("~".as_ref()), home.path().to_owned()),
+            (Some("~/custom".as_ref()), absolute.clone()),
+            (Some(absolute.as_os_str()), absolute.clone()),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "gobby_home_tests::gobby_home_matches_python_environment",
+                ])
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env(EXPECTED, expected);
+            match configured {
+                Some(value) => child.env("GOBBY_HOME", value),
+                None => child.env_remove("GOBBY_HOME"),
+            };
+            let result = child.output().unwrap();
+            assert!(
+                result.status.success(),
+                "GOBBY_HOME={configured:?}: {}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+        }
     }
-    dirs::home_dir()
-        .map(|home| home.join(".gobby"))
-        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))
 }
 
 // Feature-gated modules.

@@ -694,7 +694,6 @@ async fn continuation_reconciles_the_mode_and_provider_of_a_reused_session() {
     let original = LiveConfig {
         provider: Some("claude".into()),
         workspace_generation: 3,
-        plan_waiting: true,
         ..LiveConfig::default()
     };
     runtime.register_configured_conversation(

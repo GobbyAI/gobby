@@ -10,8 +10,9 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::mutate::{
-    BulkMoveResult, RunSessionOutcome, StatusSink, bulk_move_sessions, delete_session_in,
-    transition_run_sessions_in, update_status_in,
+    BulkMoveResult, RunSessionOutcome, SessionDeleteOutcome, StatusSink, bulk_move_sessions,
+    delete_session_for_lifecycle_in, delete_session_in, transition_run_sessions_in,
+    update_status_in,
 };
 use gobby_sessions::status_line::{TranscriptFlush, set_status_line};
 use gobby_sessions::terminal_kill::{ExpiryTerminal, expire_session};
@@ -1300,12 +1301,16 @@ fn delete_reference_effects_match_python() -> Result<()> {
 
 #[test]
 fn delete_unreferenced_session_matches_python() -> Result<()> {
-    compare_minimal_delete(false)
+    let (native, python) = minimal_delete_snapshots(false)?;
+    assert_eq!(native, python);
+    Ok(())
 }
 
 #[test]
 fn delete_session_referenced_only_by_memory_matches_python() -> Result<()> {
-    compare_minimal_delete(true)
+    let (native, python) = minimal_delete_snapshots(true)?;
+    assert_eq!(native, python);
+    Ok(())
 }
 
 async fn memory_delete_snapshot(pool: &Pool, seed: bool) -> Result<(String, Option<Uuid>)> {
@@ -1329,7 +1334,7 @@ async fn memory_delete_snapshot(pool: &Pool, seed: bool) -> Result<(String, Opti
     Ok((row.get(0), row.get(1)))
 }
 
-fn compare_minimal_delete(memory_only: bool) -> Result<()> {
+fn minimal_delete_snapshots(memory_only: bool) -> Result<(Value, Value)> {
     let python = with_fixture("active", async |pool, url| {
         let before = if memory_only {
             Some(memory_delete_snapshot(&pool, true).await?)
@@ -1343,7 +1348,7 @@ fn compare_minimal_delete(memory_only: bool) -> Result<()> {
         }
         Ok(outcome)
     })?;
-    with_session("active", async |pool| {
+    let native = with_session("active", async |pool| {
         let before = if memory_only {
             Some(memory_delete_snapshot(&pool, true).await?)
         } else {
@@ -1369,15 +1374,143 @@ fn compare_minimal_delete(memory_only: bool) -> Result<()> {
             panic!("expected one deletion effect, got {recorded:?}");
         };
         let transition = effect.transition.as_ref().expect("deletion transition");
-        assert_eq!(
-            json!([
-                results[0],
-                results[1],
-                [[effect.event, effect.session_id]],
-                [[transition.status, transition.session_id]],
-            ]),
-            python
+        Ok(json!([
+            results[0],
+            results[1],
+            [[effect.event, effect.session_id]],
+            [[transition.status, transition.session_id]],
+        ]))
+    })?;
+    Ok((native, python))
+}
+
+#[test]
+fn lifecycle_delete_retains_a_preflight_reference_for_expiry() -> Result<()> {
+    with_session("active", async |pool| {
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+                 VALUES ($1, $2, 'Retained task', 1, $3)",
+                &[&DEPENDENT, &PROJECT, &SESSION],
+            )
+            .await?;
+        assert_lifecycle_delete_expires_referenced_session(&pool).await
+    })
+}
+
+#[test]
+fn lifecycle_delete_retains_an_unlisted_foreign_key_for_expiry() -> Result<()> {
+    with_session("active", async |pool| {
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "RESET ROLE;
+                 CREATE TABLE lifecycle_delete_reference (
+                     session_id UUID NOT NULL REFERENCES sessions(id)
+                 );
+                 GRANT INSERT, SELECT ON lifecycle_delete_reference TO gobby_daemon_runtime;
+                 SET ROLE gobby_daemon_runtime;",
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO lifecycle_delete_reference (session_id) VALUES ($1)",
+                &[&SESSION],
+            )
+            .await?;
+        assert_lifecycle_delete_expires_referenced_session(&pool).await?;
+        let retained: Uuid = client
+            .query_one("SELECT session_id FROM lifecycle_delete_reference", &[])
+            .await?
+            .get(0);
+        assert_eq!(retained, SESSION);
+        Ok(())
+    })
+}
+
+async fn assert_lifecycle_delete_expires_referenced_session(pool: &Pool) -> Result<()> {
+    let (effects, sink) = record_status_effects();
+    pool.transaction_with_savepoints(None, async |transaction| -> Result<_> {
+        let outcome = delete_session_for_lifecycle_in(transaction, SESSION, sink.clone()).await;
+        assert!(
+            matches!(outcome, Ok(SessionDeleteOutcome::Referenced)),
+            "lifecycle delete must classify the retained reference: {outcome:?}"
         );
+        let expired = update_status_in(transaction, SESSION, "expired", None, sink).await?;
+        assert!(
+            expired.is_some(),
+            "the retained session must still be present"
+        );
+        assert!(effects.lock().unwrap().is_empty());
+        Ok(())
+    })
+    .await?;
+    let (status, _, _) = status_and_marker(pool).await?;
+    assert_eq!(status, "expired");
+    let effects = effects.lock().unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].session_id, SESSION);
+    assert_ne!(effects[0].event, "session_deleted");
+    Ok(())
+}
+
+#[test]
+fn lifecycle_delete_leaves_unrelated_statement_failures_as_errors() -> Result<()> {
+    with_session("active", async |pool| {
+        pool.get()
+            .await?
+            .batch_execute(
+                "RESET ROLE;
+                 CREATE FUNCTION reject_fixture_session_delete() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                     RAISE EXCEPTION USING ERRCODE = '23514';
+                 END;
+                 $$;
+                 CREATE TRIGGER reject_fixture_session_delete BEFORE DELETE ON sessions
+                     FOR EACH ROW EXECUTE FUNCTION reject_fixture_session_delete();
+                 SET ROLE gobby_daemon_runtime;",
+            )
+            .await?;
+        let (effects, sink) = record_status_effects();
+        pool.transaction_with_savepoints(None, async |transaction| -> Result<_> {
+            let error = delete_session_for_lifecycle_in(transaction, SESSION, sink)
+                .await
+                .expect_err("a check violation must remain a delete error");
+            assert_eq!(error.class(), DomainErrorClass::Internal);
+            let row = transaction
+                .query_one("SELECT status FROM sessions WHERE id = $1", &[&SESSION])
+                .await?;
+            assert_eq!(row.get::<_, &str>(0), "active");
+            Ok(())
+        })
+        .await?;
+        let (status, _, _) = status_and_marker(&pool).await?;
+        assert_eq!(status, "active");
+        assert!(effects.lock().unwrap().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn lifecycle_delete_reports_deleted_then_missing() -> Result<()> {
+    with_session("active", async |pool| {
+        let (effects, sink) = record_status_effects();
+        pool.transaction_with_savepoints(None, async |transaction| -> Result<_> {
+            let deleted =
+                delete_session_for_lifecycle_in(transaction, SESSION, sink.clone()).await?;
+            assert_eq!(deleted, SessionDeleteOutcome::Deleted);
+            let missing = delete_session_for_lifecycle_in(transaction, SESSION, sink).await?;
+            assert_eq!(missing, SessionDeleteOutcome::Missing);
+            assert!(effects.lock().unwrap().is_empty());
+            Ok(())
+        })
+        .await?;
+        let effects = effects.lock().unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].session_id, SESSION);
+        assert_eq!(effects[0].event, "session_deleted");
         Ok(())
     })
 }

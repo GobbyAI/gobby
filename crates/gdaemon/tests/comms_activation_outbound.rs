@@ -1,7 +1,15 @@
 //! A8 witnesses for the native send owner (`comms_activation::outbound`): every send leaves a
 //! record of what happened to it. Rows run on an isolated hub with fake channels.
 
+mod channel_commits;
+mod channel_fixtures;
+mod channel_http;
+mod channel_secrets;
+mod channel_tools;
 mod fixtures;
+mod send_http;
+mod send_tools;
+mod stored_channel;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +47,18 @@ async fn a_text_send_is_pending_during_the_adapter_call_and_then_sent() -> Resul
     let mut send = rig.start(Kind::Text, "a8-text", session.clone(), chat());
     reached(&mut send, &entered).await?;
 
+    let open_transaction: bool = rig
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+             AND application_name = current_setting('application_name')
+             AND pid <> pg_backend_pid() AND xact_start IS NOT NULL)",
+            &[],
+        )
+        .await?
+        .get(0);
     let row = rig.message(&channel).await?;
     assert_eq!(row["status"], "pending");
     assert_eq!(row["platform_message_id"], Value::Null);
@@ -53,6 +73,10 @@ async fn a_text_send_is_pending_during_the_adapter_call_and_then_sent() -> Resul
 
     resume.notify_one();
     let answer = send.await?;
+    assert!(
+        !open_transaction,
+        "provider call held a database transaction"
+    );
     assert!(answer.is_sent(), "{answer:?}");
     let sent = rig.message(&channel).await?;
     assert_eq!(sent["id"], row["id"]);

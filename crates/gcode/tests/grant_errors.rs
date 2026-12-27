@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use gobby_core::grant::GrantError;
+use gobby_core::write_fence::{EPOCH_ENV, TOKEN_ENV};
 use serde_json::Value;
 
 fn gcode_bin() -> &'static str {
@@ -57,6 +58,8 @@ fn isolated_gcode_with_env(
         .env_remove("GOBBY_AGENT_API_TOKEN")
         .env_remove("GOBBY_AGENT_RUN_ID")
         .env_remove("GOBBY_MANAGED_EXECUTION_ID")
+        .env_remove(EPOCH_ENV)
+        .env_remove(TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -88,6 +91,60 @@ fn isolated_gcode_with_env(
             panic!("gcode timed out: {args:?}");
         }
     }
+}
+
+#[test]
+fn nightly_fence_environment_repair() {
+    assert_eq!(malformed_fence_refusals(&["repair"]), [true; 3]);
+}
+
+#[test]
+fn nightly_fence_environment_full_index() {
+    assert_eq!(malformed_fence_refusals(&["index", "--full"]), [true; 3]);
+}
+
+#[test]
+fn nightly_fence_environment_vector_rebuild() {
+    assert_eq!(malformed_fence_refusals(&["vector", "rebuild"]), [true; 3]);
+}
+
+#[test]
+fn nightly_fence_environment_full_vector_rebuild() {
+    assert_eq!(
+        malformed_fence_refusals(&["vector", "rebuild", "--full"]),
+        [true; 3]
+    );
+}
+
+#[test]
+fn nightly_fence_environment_vector_reconcile() {
+    assert_eq!(
+        malformed_fence_refusals(&["vector", "reconcile"]),
+        [true; 3]
+    );
+}
+
+fn malformed_fence_refusals(command: &[&str]) -> [bool; 3] {
+    const TOKEN: &str = "private-fence-token-fixture";
+    const EPOCH: &str = "9241481713";
+    const INVALID_EPOCH: &str = "private-fence-epoch-fixture";
+    let home = tempfile::tempdir().expect("temporary home");
+    let project = tempfile::tempdir().expect("temporary project");
+    let invalid: [&[(&str, &str)]; 3] = [
+        &[(EPOCH_ENV, EPOCH)],
+        &[(TOKEN_ENV, TOKEN)],
+        &[(TOKEN_ENV, TOKEN), (EPOCH_ENV, INVALID_EPOCH)],
+    ];
+
+    invalid.map(|environment| {
+        let output = isolated_gcode_with_env(home.path(), project.path(), command, environment);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for value in [TOKEN, EPOCH, INVALID_EPOCH] {
+            assert!(!diagnostic.contains(value) && !stdout.contains(value));
+        }
+        !output.status.success() && diagnostic.contains("invalid write fence environment")
+    })
 }
 
 fn parse_error_payload(output: &Output) -> Value {
