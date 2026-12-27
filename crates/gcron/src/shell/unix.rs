@@ -625,6 +625,13 @@ mod tests {
         assert!(first_poll.is_pending());
 
         let bound = started + Duration::from_millis(10);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let without_stop_bound =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
+        assert!(
+            without_stop_bound.is_pending(),
+            "the grace alone still permits a wait"
+        );
         limit.send_replace(Some(bound.into_std()));
         let error = tokio::time::timeout_at(bound + Duration::from_millis(2), read)
             .await
@@ -660,7 +667,7 @@ mod tests {
         let reader = Receiver::from_owned_fd(reader.into())?;
         let (_stop, stop) = watch::channel(Some(Instant::now()));
         let runtime = Handle::current();
-        let (buffered, result) = tokio::task::spawn_blocking(move || {
+        let (buffered, count, result) = tokio::task::spawn_blocking(move || {
             let mut input = PipeInput {
                 reader,
                 runtime,
