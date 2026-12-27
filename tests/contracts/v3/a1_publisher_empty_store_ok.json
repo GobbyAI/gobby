@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:c0e5f3c658da2f4987f3f822613db4130d3fe918"
+    "head:bb8c56e31fca94db47ac3f5ff8b216daac957d3a"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -660,6 +660,9 @@
           "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
+          "hook_inbox_barrier_budget_seconds": 5.0,
+          "hook_inbox_barrier_hard_limit_seconds": 60.0,
+          "hook_inbox_barrier_poll_ms": 50,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
           "inline_mcp_wait_seconds": 10.0,
@@ -697,6 +700,7 @@
           "max_deterministic_attempts": 3
         },
         "logging": {
+          "allow_audit_drain_margin_seconds": 3,
           "allow_audit_max_size_mb": 256,
           "allow_audit_queue_capacity": 8192,
           "allow_audit_retention_days": 14,
@@ -1855,6 +1859,9 @@
           "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
+          "hook_inbox_barrier_budget_seconds": 5.0,
+          "hook_inbox_barrier_hard_limit_seconds": 60.0,
+          "hook_inbox_barrier_poll_ms": 50,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
           "inline_mcp_wait_seconds": 10.0,
@@ -1892,6 +1899,7 @@
           "max_deterministic_attempts": 3
         },
         "logging": {
+          "allow_audit_drain_margin_seconds": 3,
           "allow_audit_max_size_mb": 256,
           "allow_audit_queue_capacity": 8192,
           "allow_audit_retention_days": 14,

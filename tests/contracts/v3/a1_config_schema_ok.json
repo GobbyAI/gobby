@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:c0e5f3c658da2f4987f3f822613db4130d3fe918"
+    "head:bb8c56e31fca94db47ac3f5ff8b216daac957d3a"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -3233,6 +3233,36 @@
           "default": 16,
           "description": "Maximum pending inter-session messages considered for one Native Grok briefing."
         },
+        "hooks.hook_inbox_barrier_budget_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Seconds the native hook inbox barrier waits without progress."
+        },
+        "hooks.hook_inbox_barrier_hard_limit_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 60.0,
+          "description": "Maximum seconds the native hook inbox barrier waits even with progress."
+        },
+        "hooks.hook_inbox_barrier_poll_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 50,
+          "description": "Milliseconds between native hook inbox barrier polls."
+        },
         "hooks.inline_mcp_credential_ttl_seconds": {
           "type": "integer",
           "namespace": "hooks",
@@ -3462,6 +3492,16 @@
           "machineExport": false,
           "default": 3,
           "description": "Deterministic KG failures allowed before a memory leaves the queue"
+        },
+        "logging.allow_audit_drain_margin_seconds": {
+          "type": "integer",
+          "namespace": "logging",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 3,
+          "description": "Extra seconds native shutdown waits beyond the rule allow audit deadline."
         },
         "logging.allow_audit_max_size_mb": {
           "type": "integer",
