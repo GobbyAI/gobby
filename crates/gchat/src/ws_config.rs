@@ -608,7 +608,9 @@ impl ChatRuntime {
                     state.conversations.remove(&id);
                     state.provider_modes.remove(&id);
                     state.tool_contexts.remove(&id);
-                    state.unsettled_modes.remove(&id);
+                    if state.unsettled_modes.remove(&id) {
+                        pending.mode = Some(ChatMode::Plan.as_str().into());
+                    }
                 }
                 if project_changed {
                     state
