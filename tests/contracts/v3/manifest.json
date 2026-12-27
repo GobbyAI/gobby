@@ -2785,6 +2785,8 @@
     "a1_config_mcp_get_machine_id.json",
     "a1_config_patch_conflict.json",
     "a1_config_patch_invalid.json",
+    "a1_config_composer_interval_at_ceiling.json",
+    "a1_config_composer_interval_above_ceiling.json",
     "a1_config_patch_managed_key_422.json",
     "a1_config_patch_ok.json",
     "a1_config_patch_restart_required.json",
