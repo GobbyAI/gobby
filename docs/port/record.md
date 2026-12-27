@@ -10319,6 +10319,11 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   - **Transcript waits of a replayed session end.** A replay must finish inside its own limit. It stops waiting for the transcript at that limit less `hooks.blocking_call_reserve`. The flush gets at most half of the time left, the count gets the rest, and neither waits longer than Python's 5 seconds. A direct end and the sweep keep both 5-second waits.
   - **Cut count.** When that cutoff ends the count and nothing else recorded activity, a run that left a result completes, unless the result is an auth prompt. Any other such run fails with "Agent transcript could not be counted in time, activity unknown" in place of the no-activity text. With an unfinished step the failure names the step and then that text. A count that finished at zero and a transcript that cannot be read keep Python's text.
   - **Remaining gap of a cut count.** The run is settled without its transcript counts, and nothing counts them again. A run that did work but left no result is then recorded as failed.
+  - **Unreadable tool input.** A live before-tool or permission hook whose input Gobby cannot read is denied on every provider, with a fixed text. The log has one `gobby.hooks` warning, "unreadable tool input denied", with the class (`parse`, `read` or `other`) and never the command.
+    - A replayed hook stays queued as before.
+    - There is no audit row for this denial yet.
+    - Where bash and zsh end a quote at different places, the command stays denied, although `bash -n` may accept it.
+    - A panic in the translation, or a translation that does not finish, is still answered as a failed hook, and the tool then runs. No input that does this is known.
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1
