@@ -25,6 +25,15 @@ pub(super) struct Waiting {
     seats: HashMap<Uuid, (DateTime<Utc>, u64)>,
 }
 
+impl Waiting {
+    /// Whether the entry of `session` is still the one `token` made.
+    fn holds(&self, session: Uuid, token: u64) -> bool {
+        self.seats
+            .get(&session)
+            .is_some_and(|(_, newest)| *newest == token)
+    }
+}
+
 /// Whether the attached worker takes calls; one that is stopping is still attached.
 pub(super) fn serving<C: WorkerChannel + Send + 'static>(ops: &WorkerOps<C>) -> bool {
     ops.current()
@@ -84,17 +93,16 @@ struct Submit<C> {
 
 impl<C> Submit<C> {
     fn is_newest(&self) -> bool {
-        lock(&self.waiting)
-            .seats
-            .get(&self.session)
-            .is_some_and(|(_, token)| *token == self.token)
+        lock(&self.waiting).holds(self.session, self.token)
     }
 }
 
 impl<C> Drop for Submit<C> {
     fn drop(&mut self) {
-        if self.is_newest() {
-            lock(&self.waiting).seats.remove(&self.session);
+        // One lock for both steps, so a newer submit never loses its entry here.
+        let mut waiting = lock(&self.waiting);
+        if waiting.holds(self.session, self.token) {
+            waiting.seats.remove(&self.session);
         }
     }
 }
