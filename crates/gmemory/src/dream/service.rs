@@ -124,16 +124,20 @@ fn active_payload(active: ActiveRun) -> Value {
     json!({
         "run_id": active.run_id,
         "scope": active.scope,
-        "options": active.options,
+        "options": public_run_options(active.options),
         "phase": active.phase,
         "checkpoint": active.checkpoint,
     })
 }
 
-pub(crate) fn status_payload(mut run: DreamRun) -> Value {
-    if let Some(options) = run.options.as_object_mut() {
-        options.remove(ADMITTED_PLANNER);
+fn public_run_options(mut options: Value) -> Value {
+    if let Some(fields) = options.as_object_mut() {
+        fields.remove(ADMITTED_PLANNER);
     }
+    options
+}
+
+pub(crate) fn status_payload(run: DreamRun) -> Value {
     let error = match (run.status.as_str(), run.error) {
         ("failed", Some(error)) if error == "invalid dream prompt" => {
             Some(format!("{error}: {}", DreamSweepConfig::DEFAULT_PROMPT_KEY))
@@ -145,7 +149,7 @@ pub(crate) fn status_payload(mut run: DreamRun) -> Value {
         "project_id": run.project_id,
         "status": run.status,
         "dry_run": run.dry_run,
-        "options": run.options,
+        "options": public_run_options(run.options),
         "plan": run.plan,
         "summary": run.summary,
         "checkpoint": run.checkpoint,
@@ -471,9 +475,15 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         request.dry_run = run.dry_run;
         let service = self.settings();
         let mut config = service.sweep.clone();
-        // Rows created before admission saved planner settings use the current defaults.
+        // Older runs have no saved planner settings and use the current settings.
         if let Some(planner) = run.options.get(ADMITTED_PLANNER) {
-            config.planner = serde_json::from_value(planner.clone())?;
+            config.planner = match serde_json::from_value(planner.clone()) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    return fail_scope(&self.store, id, &DreamSweepError::Store(error.into()))
+                        .await;
+                }
+            };
         }
         let vectors = self.vectors(&config);
         let mut sweep = DreamSweep::new(&self.store, &self.planner);

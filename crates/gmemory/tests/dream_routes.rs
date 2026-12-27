@@ -355,10 +355,26 @@ async fn dream_trigger_matches_python() {
     assert_eq!(body["coalesced"], true);
     assert_eq!(body["run_id"], json!(run_id));
     assert_eq!(body["active"]["run_id"], json!(run_id));
+    assert!(body["active"]["options"].get("_admitted_planner").is_none());
     let (status, body) = request(&router, Method::POST, ROOT, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error_code"], "dream_run_conflict");
     assert_eq!(body["conflict"]["run_id"], json!(run_id));
+    assert!(
+        body["conflict"]["options"]
+            .get("_admitted_planner")
+            .is_none()
+    );
+    let (status, body) = request(
+        &router,
+        Method::GET,
+        &format!("{ROOT}/{run_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["run"]["options"]["project_id"], json!(PROJECT));
+    assert!(body["run"]["options"].get("_admitted_planner").is_none());
     let (status, _) = request(
         &router,
         Method::POST,
@@ -367,6 +383,40 @@ async fn dream_trigger_matches_python() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dream_fails_a_run_with_malformed_admitted_planner_settings() {
+    let (database, service) = setup().await;
+    let Admission::Admitted(id) = service
+        .admit(&DreamRunRequest {
+            project_id: Some(PROJECT),
+            dry_run: true,
+            ..DreamRunRequest::default()
+        })
+        .await
+        .expect("admit a dream run")
+    else {
+        panic!("isolated run must be admitted");
+    };
+    let _database = tokio::task::spawn_blocking(move || {
+        let rows = connect_readwrite_without_grant(database.url())
+            .expect("open private database")
+            .execute(
+                "UPDATE memory_dream_runs SET options = jsonb_set(options, '{_admitted_planner}', 'false')
+                 WHERE id = $1",
+                &[&id],
+            )
+            .expect("replace the saved planner pair with malformed data");
+        assert_eq!(rows, 1);
+        database
+    })
+    .await
+    .expect("corrupt the private fixture row");
+    let run = service.execute_run(id).await.expect("finish the run");
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.error.as_deref(), Some("dream storage request failed"));
+    assert!(run.plan.is_none());
 }
 
 #[tokio::test]

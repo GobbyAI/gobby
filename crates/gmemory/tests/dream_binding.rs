@@ -351,17 +351,31 @@ async fn admitted_dream_keeps_its_planner_profile_and_candidates() {
             DreamServiceConfig::default(),
         )
         .with_context(fixture.context.clone());
+        let request = DreamRunRequest {
+            project_id: Some(project),
+            dry_run: true,
+            ..DreamRunRequest::default()
+        };
         let Admission::Admitted(id) = service
-            .admit(&DreamRunRequest {
-                project_id: Some(project),
-                dry_run: true,
-                ..DreamRunRequest::default()
-            })
+            .admit(&request)
             .await
             .expect("admit a preview with the original settings")
         else {
             panic!("the isolated preview must be newly admitted");
         };
+        let run = service
+            .status(id)
+            .await
+            .unwrap()
+            .expect("read admitted run");
+        let candidates = values
+            .get("memory.dream.candidates")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        assert_eq!(
+            run.options["_admitted_planner"],
+            json!({"profile": "feature_mid", "candidates": candidates})
+        );
         values[key] = changed;
         let changed_epoch = epoch(2, values);
         let Ok(published) = fixture
@@ -370,6 +384,14 @@ async fn admitted_dream_keeps_its_planner_profile_and_candidates() {
             .await;
         assert!(published, "publish {key} after admission");
         assert_eq!(fixture.context.config_epoch().revision, 2);
+        let Admission::Coalesced(active) = service
+            .admit(&request)
+            .await
+            .expect("repeat admission after a routing update")
+        else {
+            panic!("a routing update must preserve coalescing");
+        };
+        assert_eq!(active.run_id, id);
         let run = service
             .execute_run(id)
             .await
