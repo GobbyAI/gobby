@@ -46,7 +46,12 @@ fn a_permanently_invalid_end_archives_and_the_dead_terminal_sweep_settles_once()
             assert_eq!(settled["run"]["status"], "error");
             assert_eq!(
                 settled["run"]["error"],
-                "terminal session died unexpectedly"
+                concat!(
+                    "terminal session died unexpectedly\n\n",
+                    "--- Last 20 lines of terminal output ---\n",
+                    "[capture failed: capture-pane returned no output]\n",
+                    "[full capture in agent_runs.result]",
+                )
             );
             assert_eq!(settled["session"]["status"], "expired");
             assert_eq!(drain.pass().await?, (0, 0));
@@ -68,8 +73,14 @@ fn an_invalid_end_for_a_live_terminal_does_not_settle_the_run() -> anyhow::Resul
     run(async |fixture| {
         let queued = seed_end_with_claim(&fixture).await?;
         fixture.seed_steps().await?;
-        archive_without_settling(&fixture, &queued, Presence::Live).await?;
+        seed_replay_context(&fixture, &queued).await?;
         let active = rows(&fixture).await?;
+        with_spawn_worker(&fixture, async |handles| {
+            let drain = with_terminal_proof(&fixture, handles, Presence::Live, ready(), None)?;
+            assert_end_retained(&fixture, &drain, &queued, &active).await
+        })
+        .await?;
+        assert!(quarantined(&fixture)?.is_empty());
         assert!(
             sweep_with_pane(&fixture, true, Arc::new(Deliveries::default()))
                 .await?

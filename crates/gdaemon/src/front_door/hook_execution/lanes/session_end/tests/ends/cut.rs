@@ -1434,15 +1434,21 @@ fn the_drain_retires_a_superseded_key_only_after_the_archive() -> anyhow::Result
             ))
             .await
             .expect_err("the key-removal trigger refuses the lane's role");
-        assert_eq!(
-            refused
-                .downcast_ref::<tokio_postgres::Error>()
-                .and_then(tokio_postgres::Error::as_db_error)
-                .map(tokio_postgres::error::DbError::message),
-            Some("test key removal refusal")
-        );
+        let db_error = refused
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(tokio_postgres::Error::as_db_error)
+            .context("the trigger returns a database error")?;
+        assert_eq!(db_error.message(), "test key removal refusal");
+        assert_eq!(db_error.code(), &SqlState::RAISE_EXCEPTION);
         let first = Lifetime::new(&fixture, None)?;
-        assert_eq!(first.pass().await?, (1, 0), "the delivery was archived");
+        let error = first
+            .pass()
+            .await
+            .expect_err("the retirement write was refused");
+        assert_eq!(
+            error.to_string(),
+            "the drain pass failed: Ordinary { message: \"hub hook drain: PostgreSQL statement failed\" }"
+        );
         assert!(!queued.exists());
         // After the drain, a missing archive is reported by the reason assertion below.
         std::fs::create_dir_all(inbox(&fixture).join("quarantine"))?;
@@ -2288,7 +2294,7 @@ fn an_archived_end_leaves_the_dead_runs_settlement_to_the_sweep() -> anyhow::Res
             settled["task"]["labels"],
         );
 
-        // Compare with the normal pre-write replay and the claimed task control.
+        // The sweep settles the dead run after archival without replaying SessionEnd effects.
         assert_eq!(
             (
                 ended,
@@ -2303,12 +2309,12 @@ fn an_archived_end_leaves_the_dead_runs_settlement_to_the_sweep() -> anyhow::Res
             (
                 vec![uuid(RUN)],
                 &json!("expired"),
-                &json!("success"),
+                &json!("error"),
                 &json!(SESSION),
-                &json!(["retained"]),
-                vec![uuid(RUN)],
-                1,
-                1,
+                &json!([format!("{PLAN_LABEL}{SESSION}"), "retained"]),
+                Vec::<Uuid>::new(),
+                0,
+                0,
             )
         );
         Ok(())
@@ -2787,6 +2793,7 @@ fn an_unmarked_end_waits_for_terminal_recovery_and_run_resume() -> anyhow::Resul
                     &[&uuid(RUN), &stored_metadata],
                 )
                 .await?;
+            seed_replay_context(&fixture, &queued).await?;
             let before = rows(&fixture).await?;
             with_spawn_worker(&fixture, async |handles| {
                 let progress = Arc::new(StartupProgress::new());
