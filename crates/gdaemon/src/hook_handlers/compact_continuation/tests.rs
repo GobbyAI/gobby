@@ -530,6 +530,7 @@ async fn seed_compact_attempt(fixture: &Fixture) -> anyhow::Result<String> {
 
 #[test]
 fn restart_recovers_dead_dispatch_and_unconfirmed_compact_without_a_draft() -> anyhow::Result<()> {
+    use gobby_core::bootstrap::RouteBackend;
     use gobby_sessions::handoff_dispatch::{
         ClaimSite, claim_staged_compact, prepare_compact_continuation,
     };
