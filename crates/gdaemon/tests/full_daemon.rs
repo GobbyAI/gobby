@@ -630,8 +630,8 @@ fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
-fn admission(daemon: &FullDaemon) -> Option<Value> {
-    let body = agent()
+fn health(daemon: &FullDaemon) -> Option<Value> {
+    agent()
         .get(&format!("{}/api/health", daemon.front_door()))
         .set(
             "Authorization",
@@ -639,8 +639,11 @@ fn admission(daemon: &FullDaemon) -> Option<Value> {
         )
         .call()
         .ok()
-        .and_then(|response| response.into_json::<Value>().ok())?;
-    body["gdaemon"].get("admission").cloned()
+        .and_then(|response| response.into_json::<Value>().ok())
+}
+
+fn admission(daemon: &FullDaemon) -> Option<Value> {
+    health(daemon)?["gdaemon"].get("admission").cloned()
 }
 
 /// Whether `/api/health` reports an open generation. Only a Rust-mode serve reports one.
@@ -1201,10 +1204,15 @@ fn start_sweeps_dead_pid_database() {
 fn dormancy_v2_13_cases_replay_unchanged() {
     let Some(_url) = test_hub() else { return };
     let daemon = start_daemon().expect("the full daemon starts");
-    // The grant handshake is a POST, which the front door refuses until admission opens.
+    // The handshake needs open admission. The disabled code-index group marks receipt of the
+    // separate periodic schedule built from the same fixture config as the Python replay.
     assert!(
-        wait_for(|| admission_open(&daemon)),
-        "the generation's admission never opened"
+        wait_for(|| health(&daemon).is_some_and(|body| {
+            let report = &body["gdaemon"];
+            report["admission"]["state"] == "open"
+                && report["periodic"]["withheld"]["code-index-maintenance"] == "withheld:not_built"
+        })),
+        "the generation did not open admission and publish its periodic schedule"
     );
     let manifest = load_manifest();
     let cases = load_all_cases(&manifest);
@@ -1239,6 +1247,14 @@ fn dormancy_v2_13_cases_replay_unchanged() {
                         "opened_worker_live": true,
                     },
                     "degraded": [],
+                    "periodic": {
+                        "withheld": {
+                            "code-index-maintenance": "withheld:not_built",
+                            "provider-capability-refresh": "withheld:not_built",
+                            "session-kg": "withheld:not_built",
+                        },
+                        "missing_owners": [],
+                    },
                 })),
                 "the object Rust mode adds to the health body"
             );
