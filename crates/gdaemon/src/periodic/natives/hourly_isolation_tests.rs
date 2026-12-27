@@ -232,10 +232,14 @@ impl Fixture {
 
     async fn register_expired(&self, kind: Kind, branch: &str, checkout: &Path) -> Result<Uuid> {
         let id = Uuid::new_v4();
+        let (target_column, target_value) = match kind {
+            Kind::Worktree => (", cleanup_target_branch", ", 'main'"),
+            Kind::Clone => ("", ""),
+        };
         let query = format!(
             "INSERT INTO {} (id, project_id, machine_id, branch_name, {}, base_branch,
-                             status, cleanup_after)
-             VALUES ($1, $2, $3, $4, $5, 'main', 'merged', '2020-01-01T00:00:00+00:00')",
+                             status, cleanup_after{target_column})
+             VALUES ($1, $2, $3, $4, $5, 'main', 'merged', '2020-01-01T00:00:00+00:00'{target_value})",
             kind.directory(),
             kind.path_column(),
         );
@@ -630,7 +634,7 @@ async fn unproven_checkout_results(
                 base_branch: Some("main".into()),
                 force: false,
                 force_delete_branch: false,
-                merged_into: None,
+                merged_into: matches!(kind, Kind::Worktree).then(|| "main".into()),
                 surface: LocalRemovalSurface::HourlyExpiry,
                 recovery: None,
             })
@@ -831,10 +835,25 @@ async fn hourly_expiry_keeps_legacy_worktree_with_unknown_target() -> Result<()>
     let id = fixture
         .register_expired(Kind::Worktree, "legacy-unknown", &checkout)
         .await?;
+    let conn = fixture.pool.get().await?;
+    conn.execute(
+        "UPDATE worktrees SET cleanup_target_branch=NULL WHERE id=$1",
+        &[&id],
+    )
+    .await?;
 
     fixture.run(EXPIRED_WORKTREES).await?;
     assert!(checkout.is_dir());
     assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    conn.execute(
+        "UPDATE worktrees SET cleanup_target_branch='main' WHERE id=$1",
+        &[&id],
+    )
+    .await?;
+    drop(conn);
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(!checkout.exists());
+    assert!(fixture.rows(Kind::Worktree).await?.is_empty());
     Ok(())
 }
 
@@ -847,32 +866,80 @@ async fn hourly_expiry_keeps_a_worktree_with_a_live_process_in_its_descendant() 
     let id = fixture
         .register_expired(Kind::Worktree, "busy-due", &checkout)
         .await?;
-    fixture
-        .pool
-        .get()
-        .await?
-        .execute(
-            "UPDATE worktrees SET cleanup_target_branch='main' WHERE id=$1",
-            &[&id],
-        )
+    let target = fixture
+        .home
+        .join("cache/sandbox/cargo-target")
+        .join(crate::nodes::agents::sandbox::checkout_component(&checkout));
+    fs::create_dir_all(&target)?;
+    let (descendant, mut child) = spawn_descendant_cwd(&checkout)?;
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(child.try_wait()?.is_none());
+    assert!(descendant.is_dir());
+    assert!(target.is_dir());
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+
+    child.kill().await?;
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(!checkout.exists());
+    assert!(!target.exists());
+    assert!(fixture.rows(Kind::Worktree).await?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hourly_expiry_keeps_a_clone_with_a_live_process_in_its_descendant() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Clone, "busy-due")?;
+    let id = fixture
+        .register_expired(Kind::Clone, "busy-due", &checkout)
         .await?;
+    let (descendant, mut child) = spawn_descendant_cwd(&checkout)?;
+    let effects = fixture
+        .family
+        .extension::<Arc<dyn MachineEffects>>()
+        .context("fixture checkout effects")?;
+    let request = LocalWorkspaceRemove {
+        project_id: fixture.project,
+        mode: WorkspaceMode::Clone,
+        path: checkout.clone(),
+        branch_name: Some("busy-due".into()),
+        source_root: fixture.source.clone(),
+        base_branch: Some("main".into()),
+        force: false,
+        force_delete_branch: false,
+        merged_into: None,
+        surface: LocalRemovalSurface::HourlyExpiry,
+        recovery: None,
+    };
+    // The periodic slot only counts clones today. Exercise the deletion effect directly.
+    fixture.run(EXPIRED_CLONES).await?;
+    assert!(
+        matches!(effects.local_workspace_remove(request.clone()).await,
+        LocalRemoveOutcome::Refused { error_code: Some(code), .. } if code == "worktree_in_use")
+    );
+    assert!(descendant.is_dir());
+    assert_eq!(fixture.rows(Kind::Clone).await?, BTreeSet::from([id]));
+    child.kill().await?;
+    assert!(matches!(
+        effects.local_workspace_remove(request).await,
+        LocalRemoveOutcome::Removed
+    ));
+    assert!(!checkout.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn spawn_descendant_cwd(checkout: &Path) -> Result<(PathBuf, tokio::process::Child)> {
     let descendant = checkout.join("process-cwd");
     std::fs::create_dir(&descendant)?;
-    let mut child = tokio::process::Command::new("sleep")
+    let child = tokio::process::Command::new("sleep")
         .arg("60")
         .current_dir(&descendant)
         .kill_on_drop(true)
         .spawn()?;
-
-    fixture.run(EXPIRED_WORKTREES).await?;
-    assert!(
-        child.try_wait()?.is_none(),
-        "the process must still be alive"
-    );
-    assert!(descendant.is_dir());
-    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
-    child.kill().await?;
-    Ok(())
+    Ok((descendant, child))
 }
 
 #[tokio::test]
@@ -1543,6 +1610,7 @@ enum LateGuard {
     StopHold,
     UnreadableStopHold,
     LeaseLost,
+    Reactivated,
 }
 
 async fn expiry_keeps_files_after_the_candidate_list(change: LateGuard) -> Result<bool> {
@@ -1608,6 +1676,15 @@ async fn expiry_keeps_files_after_the_candidate_list(change: LateGuard) -> Resul
         result = waiting => result.context("wait for deletion to reach its row recheck")??,
     }
     match change {
+        LateGuard::Reactivated => {
+            // Leave the old due time and target so only activation and version guard the row.
+            barrier
+                .execute(
+                    "UPDATE worktrees SET status='active' WHERE id=$1",
+                    &[&protected_id],
+                )
+                .await?;
+        }
         LateGuard::LeaseLost => {
             barrier
                 .execute(
@@ -1687,6 +1764,12 @@ async fn a_run_started_after_candidate_listing_keeps_its_checkout() -> Result<()
 #[tokio::test]
 async fn a_task_claimed_after_candidate_listing_keeps_its_checkout() -> Result<()> {
     assert!(expiry_keeps_files_after_the_candidate_list(LateGuard::ClaimedTask).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worktree_reactivated_after_candidate_listing_keeps_its_checkout() -> Result<()> {
+    assert!(expiry_keeps_files_after_the_candidate_list(LateGuard::Reactivated).await?);
     Ok(())
 }
 

@@ -193,6 +193,15 @@ impl Checkout {
             self.run(&["check-ref-format", &reference], REF_TIMEOUT)
                 .await?,
         )?;
+        if self
+            .run(&["symbolic-ref", "--quiet", &reference], REF_TIMEOUT)
+            .await?
+            .status
+            .code()
+            != Some(1)
+        {
+            return Err(Unavailable);
+        }
         let commit = format!("{reference}^{{commit}}");
         let bytes = success(
             self.run(

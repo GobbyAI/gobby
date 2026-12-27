@@ -606,7 +606,19 @@ fn a_landing_marks_the_tasks_worktree() -> Result<()> {
 
 #[test]
 fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Result<()> {
-    with_world(async |mut world| {
+    assert_eq!(land_with_members(CheckoutExpiryOwner::Native)?, 3);
+    Ok(())
+}
+
+#[test]
+fn landing_creates_no_expiry_while_python_owns_hourly_cleanup() -> Result<()> {
+    assert_eq!(land_with_members(CheckoutExpiryOwner::Python)?, 0);
+    Ok(())
+}
+
+fn land_with_members(owner: CheckoutExpiryOwner) -> Result<usize> {
+    let mut marked = 0;
+    with_expiry_owner(owner, async |mut world| {
         world.fresh().await?;
         let first = world.candidate("first", &[("docs/first.md", "first\n")], &world.base)?;
         let second = world.candidate("second", &[("docs/second.md", "second\n")], &first)?;
@@ -677,6 +689,15 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
             ),
             (
                 "fresh", &second, &second, project, MACHINE, "active", "active",
+            ),
+            (
+                "unrelated-base",
+                &first,
+                &outside,
+                project,
+                MACHINE,
+                "active",
+                "active",
             ),
             (
                 "outside",
@@ -761,6 +782,11 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
                     )
                     .await?;
             }
+            let expected = if owner == CheckoutExpiryOwner::Native {
+                expected
+            } else {
+                status
+            };
             rows.push((id, branch, expected));
         }
 
@@ -781,16 +807,24 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
             let due: bool = row.get(2);
             let base_branch: String = row.get(3);
             let cleanup_target: Option<String> = row.get(4);
+            marked += usize::from(merged);
             assert_eq!(status, expected, "{branch}");
             assert_eq!(merged, expected == "merged", "{branch}");
             assert_eq!(due, expected == "merged", "{branch}");
             assert_eq!(base_branch, "original-base", "{branch}");
             assert_eq!(
                 cleanup_target.as_deref(),
-                merged.then_some("trunk"),
+                if merged {
+                    Some("trunk")
+                } else if branch == "second" && owner == CheckoutExpiryOwner::Python {
+                    Some("old-landing")
+                } else {
+                    None
+                },
                 "{branch}"
             );
         }
         Ok(())
-    })
+    })?;
+    Ok(marked)
 }

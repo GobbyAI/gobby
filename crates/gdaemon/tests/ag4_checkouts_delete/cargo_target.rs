@@ -129,15 +129,23 @@ async fn expired_worktree_cleanup_uses_landing_branch_instead_of_original_base()
 
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_a_row_without_a_landing_branch() -> Result<()> {
-    check_unavailable_landing_branch(None).await
+    assert_eq!(
+        check_unavailable_landing_branch(None).await?,
+        "Landing branch unavailable"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_a_row_with_a_missing_landing_branch() -> Result<()> {
-    check_unavailable_landing_branch(Some("missing-landing")).await
+    assert_eq!(
+        check_unavailable_landing_branch(Some("missing-landing")).await?,
+        "Landing branch unavailable"
+    );
+    Ok(())
 }
 
-async fn check_unavailable_landing_branch(target: Option<&str>) -> Result<()> {
+async fn check_unavailable_landing_branch(target: Option<&str>) -> Result<Value> {
     let fixture = Fixture::open(Kind::Worktree).await?;
     mark_expired(&fixture).await?;
     close_fixture_task(&fixture).await?;
@@ -152,13 +160,9 @@ async fn check_unavailable_landing_branch(target: Option<&str>) -> Result<()> {
 
     let reply = cleanup_expired(&fixture, false).await?;
     assert_eq!(reply["count"], 1, "{reply}");
-    assert_eq!(
-        reply["cleaned"][0]["git_skip_reason"], "Landing branch unavailable",
-        "{reply}"
-    );
     assert_eq!(fixture.row_status().await?.as_deref(), Some("merged"));
     assert!(fixture.checkout.is_dir());
-    Ok(())
+    Ok(reply["cleaned"][0]["git_skip_reason"].clone())
 }
 
 #[tokio::test]
@@ -221,7 +225,7 @@ async fn reactivating_a_worktree_clears_its_old_cleanup_target() -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn check_protected_checkout(scenario: &str, reason: &str) -> Result<()> {
+async fn check_protected_checkout(scenario: &str) -> Result<Value> {
     let fixture = Fixture::open(Kind::Worktree).await?;
     mark_expired(&fixture).await?;
     close_fixture_task(&fixture).await?;
@@ -276,7 +280,6 @@ async fn check_protected_checkout(scenario: &str, reason: &str) -> Result<()> {
     let entry = &reply["cleaned"][0];
     assert_eq!(entry["id"], json!(fixture.id), "{scenario}: {reply}");
     assert_eq!(entry["reason"], "expired", "{scenario}: {reply}");
-    assert_eq!(entry["git_skip_reason"], reason, "{scenario}: {reply}");
     assert_eq!(
         fixture.row_status().await?.as_deref(),
         Some("merged"),
@@ -284,40 +287,60 @@ async fn check_protected_checkout(scenario: &str, reason: &str) -> Result<()> {
     );
     assert!(fixture.checkout.is_dir(), "{scenario}: {reply}");
     assert!(target.is_dir(), "{scenario}: {reply}");
-    Ok(())
+    Ok(entry["git_skip_reason"].clone())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_dirty_checkout() -> Result<()> {
-    check_protected_checkout("dirty", "Worktree has uncommitted changes").await
+    assert_eq!(
+        check_protected_checkout("dirty").await?,
+        "Worktree has uncommitted changes"
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_untracked_files() -> Result<()> {
-    check_protected_checkout("untracked", "Worktree has uncommitted changes").await
+    assert_eq!(
+        check_protected_checkout("untracked").await?,
+        "Worktree has uncommitted changes"
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_checkout_ahead_of_landing() -> Result<()> {
-    check_protected_checkout("ahead", "Git no longer reports the branch as merged").await
+    assert_eq!(
+        check_protected_checkout("ahead").await?,
+        "Git no longer reports the branch as merged"
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_locked_checkout() -> Result<()> {
-    check_protected_checkout("locked", "Worktree is locked").await
+    assert_eq!(
+        check_protected_checkout("locked").await?,
+        "Worktree is locked"
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_live_process_checkout() -> Result<()> {
-    check_protected_checkout("live process", "A live process is using the worktree").await
+    assert_eq!(
+        check_protected_checkout("live process").await?,
+        "A live process is using the worktree"
+    );
+    Ok(())
 }
 
-async fn removes_targets(kind: Kind) -> Result<()> {
+async fn removes_targets(kind: Kind) -> Result<bool> {
     let fixture = Fixture::open(kind).await?;
     let targets = targets(&fixture)?;
     for target in &targets {
@@ -338,18 +361,25 @@ async fn removes_targets(kind: Kind) -> Result<()> {
             target.display()
         );
     }
-    assert!(unrelated.is_dir());
-    Ok(())
+    Ok(unrelated.is_dir())
 }
 
 #[tokio::test]
 async fn worktree_delete_removes_three_cargo_targets() -> Result<()> {
-    removes_targets(Kind::Worktree).await
+    assert!(
+        removes_targets(Kind::Worktree).await?,
+        "unrelated Cargo targets must survive"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn clone_delete_removes_three_cargo_targets() -> Result<()> {
-    removes_targets(Kind::Clone).await
+    assert!(
+        removes_targets(Kind::Clone).await?,
+        "unrelated Cargo targets must survive"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -363,7 +393,11 @@ async fn missing_cargo_targets_are_clean() -> Result<()> {
     Ok(())
 }
 
-async fn keeps_row_on_cleanup_error(kind: Kind, deleted_field: &str, prefix: &str) -> Result<()> {
+async fn keeps_row_on_cleanup_error(
+    kind: Kind,
+    deleted_field: &str,
+    prefix: &str,
+) -> Result<Value> {
     let fixture = Fixture::open(kind).await?;
     let [target, ..] = targets(&fixture)?;
     // A regular file where a cache directory is expected is a safe, deterministic
@@ -371,7 +405,6 @@ async fn keeps_row_on_cleanup_error(kind: Kind, deleted_field: &str, prefix: &st
     std::fs::create_dir_all(target.parent().context("project cache")?)?;
     std::fs::write(&target, "not a directory")?;
     let reply = fixture.mcp_delete(&arguments(&fixture)).await;
-    assert_eq!(reply["error_code"], "cargo_target_cleanup_failed");
     assert_eq!(reply["success"], false);
     assert_eq!(reply[deleted_field], true);
     assert!(
@@ -383,27 +416,31 @@ async fn keeps_row_on_cleanup_error(kind: Kind, deleted_field: &str, prefix: &st
     assert_eq!(fixture.row_status().await?, Some("deleting".into()));
     assert!(!fixture.checkout.exists());
     assert!(target.is_file());
-    Ok(())
+    Ok(reply)
 }
 
 #[tokio::test]
 async fn worktree_cargo_cleanup_failure_keeps_row() -> Result<()> {
-    keeps_row_on_cleanup_error(
+    let reply = keeps_row_on_cleanup_error(
         Kind::Worktree,
         "git_deleted",
         "Git worktree files were deleted, but Cargo target cleanup failed: ",
     )
-    .await
+    .await?;
+    assert_eq!(reply["error_code"], "cargo_target_cleanup_failed");
+    Ok(())
 }
 
 #[tokio::test]
 async fn clone_cargo_cleanup_failure_keeps_row() -> Result<()> {
-    keeps_row_on_cleanup_error(
+    let reply = keeps_row_on_cleanup_error(
         Kind::Clone,
         "files_deleted",
         "Clone files were deleted, but Cargo target cleanup failed: ",
     )
-    .await
+    .await?;
+    assert_eq!(reply["error_code"], "cargo_target_cleanup_failed");
+    Ok(())
 }
 
 async fn store_build_root(fixture: &Fixture, value: &str) -> Result<()> {

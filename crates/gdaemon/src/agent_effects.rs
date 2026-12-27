@@ -344,10 +344,13 @@ fn remove_local(
         }
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
-    let deadline = (request.surface == LocalRemovalSurface::HourlyExpiry)
+    let deadline = request
+        .surface
+        .requires_expiry_proof()
         .then(|| Instant::now() + Duration::from_secs(60));
-    if let Some(deadline) = deadline
-        && !expiry_safety::all_work_merged(request, deadline)
+    // Admit the hourly Git view before running any ordinary Git command.
+    if request.surface == LocalRemovalSurface::HourlyExpiry
+        && deadline.is_some_and(|deadline| !expiry_safety::all_work_merged(request, deadline))
     {
         return refused(
             "Cannot prove that all checkout work is saved and merged",
@@ -370,7 +373,7 @@ fn remove_local(
         };
         outcome
     } else if request.mode == WorkspaceMode::Clone {
-        remove_clone(request)
+        remove_clone(request, deadline)
     } else {
         remove_worktree(request, deadline)
     };
@@ -411,11 +414,17 @@ fn cleanup_targets(
     LocalRemoveOutcome::Removed
 }
 
-fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
+fn remove_clone(request: &LocalWorkspaceRemove, deadline: Option<Instant>) -> LocalRemoveOutcome {
     if !request.path.exists() {
-        return LocalRemoveOutcome::Removed;
+        return if deadline.is_some() {
+            refused("Checkout path is absent", "checkout_expiry_unproven")
+        } else {
+            LocalRemoveOutcome::Removed
+        };
     }
-    let top = git_text(&request.path, &["rev-parse", "--show-toplevel"]);
+    let top = worktree_git(&request.path, &["rev-parse", "--show-toplevel"], deadline)
+        .filter(|output| output.status == GitExit::Code(0))
+        .and_then(|output| String::from_utf8(output.stdout).ok());
     if top.as_deref().map(str::trim).map(Path::new) != Some(request.path.as_path()) {
         return refused("Refusing to delete invalid clone", "invalid_clone_path");
     }
@@ -431,10 +440,34 @@ fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             }
         }
     }
+    if let Some(deadline) = deadline
+        && let Err(outcome) = expiry_removal_guard(request, deadline)
+    {
+        return outcome;
+    }
     match fs::remove_dir_all(&request.path) {
         Ok(()) => LocalRemoveOutcome::Removed,
         Err(error) => incomplete(error.to_string(), "clone_removal_incomplete", false),
     }
+}
+
+fn expiry_removal_guard(
+    request: &LocalWorkspaceRemove,
+    deadline: Instant,
+) -> Result<(), LocalRemoveOutcome> {
+    if !expiry_safety::all_work_merged(request, deadline) {
+        return Err(refused(
+            "Cannot prove that all checkout work is saved and merged",
+            "checkout_expiry_unproven",
+        ));
+    }
+    if !expiry_safety::cwd_unoccupied(&request.path, deadline) {
+        return Err(refused(
+            "A live process is using the worktree",
+            "worktree_in_use",
+        ));
+    }
+    Ok(())
 }
 
 fn remove_worktree(
@@ -485,6 +518,23 @@ fn remove_worktree(
         .split("\0\0")
         .find(|entry| entry.split('\0').any(|field| field == registration));
     let exists = request.path.exists();
+    if deadline.is_some() && !exists {
+        return refused("Checkout path is absent", "checkout_expiry_unproven");
+    }
+    if deadline.is_some()
+        && registered.is_some_and(|entry| {
+            entry
+                .split('\0')
+                .any(|field| field == "locked" || field.starts_with("locked "))
+        })
+    {
+        return refused("Worktree is locked", "worktree_locked");
+    }
+    if deadline.is_some()
+        && (request.merged_into.is_none() || request.force || request.force_delete_branch)
+    {
+        return refused("Landing branch unavailable", "merge_target_unresolvable");
+    }
     // Ruling b4b9a036 B: a clean detached HEAD is accepted only when a local landing branch is
     // named, force is off, git reports HEAD detached and the registration records it detached.
     let mut detached_head = None;
@@ -679,6 +729,11 @@ fn remove_worktree(
         }
     }
     if exists {
+        if let Some(deadline) = deadline
+            && let Err(outcome) = expiry_removal_guard(request, deadline)
+        {
+            return outcome;
+        }
         let mut args = vec!["worktree", "remove"];
         if force_tree {
             args.push("--force");

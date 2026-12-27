@@ -20,7 +20,6 @@ use gobby_core::{
     machine::read_machine_id_from_home,
     postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
 };
-use serde_json::json;
 use tokio::time::{Instant, timeout_at};
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
@@ -29,10 +28,7 @@ use crate::{
     deletion::{
         self, CLEANUP_TASK_CLOSED, Finalization, Kind, Outcome, RemovalIdentity, WriteError,
     },
-    effects::{
-        LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
-        PreparedLocalRemoval,
-    },
+    effects::{LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects},
     runs::RunReadError,
 };
 
@@ -435,41 +431,6 @@ async fn last_candidate_recheck(
         }
     }
     Ok(true)
-}
-
-pub(crate) async fn finish_local_expiry(
-    tx: &Transaction<'_>,
-    candidate: &Candidate,
-    request: LocalWorkspaceRemove,
-    remove: PreparedLocalRemoval,
-) -> Result<Outcome, WriteError> {
-    let branch = request.branch_name.clone();
-    Ok(match remove(request).await {
-        LocalRemoveOutcome::Removed => {
-            let artifacts = deletion::finalize_removed(
-                tx,
-                candidate.identity(),
-                Some(&candidate.path),
-                Finalization::Hourly,
-            )
-            .await?;
-            Outcome::Removed {
-                id: candidate.id,
-                project: candidate.project,
-                machine: candidate.machine,
-                branch,
-                path: candidate.path.clone(),
-                artifacts,
-                remote: false,
-            }
-        }
-        LocalRemoveOutcome::Refused {
-            error, error_code, ..
-        } => Outcome::Refused(json!({"error": error, "error_code": error_code})),
-        LocalRemoveOutcome::Incomplete {
-            error, error_code, ..
-        } => Outcome::Incomplete(json!({"error": error, "error_code": error_code})),
-    })
 }
 
 async fn cleanup_absent_targets(effects: &dyn MachineEffects, candidate: &Candidate) -> bool {
