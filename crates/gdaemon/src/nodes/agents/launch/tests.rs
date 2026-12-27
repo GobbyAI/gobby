@@ -800,6 +800,40 @@ fn droid_exec_plan_refuses_a_preexisting_settings_link() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn droid_exec_plan_refuses_a_replaced_settings_parent() -> Result<()> {
+    let fixture = DroidPlanFixture::new(None)?;
+    let settings = fixture.settings_path();
+    let assets = settings.parent().context("settings directory")?;
+    let target = fixture.gobby_home.join("settings-sentinel");
+    fs::DirBuilder::new().mode(0o700).create(&target)?;
+    let target_arg = crate::nodes::agents::repair::shell_quote(
+        target.to_str().context("settings sentinel path")?,
+    );
+    // Replace the directory only after the sandbox has staged its own files.
+    fs::write(
+        &fixture.context.installation.node,
+        format!(
+            "#!/bin/sh\nset -eu\n[ \"$2\" = --settings ]\nassets=${{3%/*}}\n\
+             /bin/mv \"$assets\" \"$assets-original\"\n/bin/ln -s {target_arg} \"$assets\"\n",
+        ),
+    )?;
+    fs::write(
+        &fixture.executable,
+        "#!/bin/sh\n: > provider-started\nexit 99\n",
+    )?;
+
+    let failure = fixture
+        .prepare()
+        .expect_err("a replaced settings parent must refuse preparation");
+    assert_eq!(failure.reason, ExitReason::PrepareFailed);
+    assert_eq!(failure.detail, "droid_settings_file_unavailable");
+    assert_eq!(fs::read_link(assets)?, target);
+    assert!(fs::read_dir(&target)?.next().is_none());
+    assert!(!fixture.workspace.join("provider-started").try_exists()?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn droid_settings_retire_on_the_exact_host_exit() -> Result<()> {
     let home = tempfile::tempdir()?;
