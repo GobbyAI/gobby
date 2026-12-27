@@ -699,6 +699,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-registry",
             "ui",
         ]
     );
@@ -886,6 +887,7 @@ fn families_list_holds_no_surface() {
             "ui",
             "voice",
             "webhooks",
+            "mcp-registry",
         ]
     );
 }
@@ -1400,6 +1402,7 @@ fn activation_plan_excludes_surfaces() {
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-registry",
             "ui",
         ],
         "no surface is activated"
@@ -1460,6 +1463,7 @@ async fn composition_preserves_startup() {
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-registry",
             "ui",
         ],
         "projects sits at its sorted place without a pool"
@@ -1508,6 +1512,7 @@ async fn composition_preserves_startup() {
                 "terminal_ws",
                 "voice",
                 "webhooks",
+                "mcp-registry",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.
                 "ui",

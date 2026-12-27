@@ -83,19 +83,25 @@ fn settled_call(settlement: Settlement) -> anyhow::Result<()> {
             settlement != Settlement::Finishes,
             "only a finished settlement drops its receipt: {after}"
         );
+        let cut = matches!(settlement, Settlement::ScanCut | Settlement::JobTreeCut);
+        // A cut settlement needs no clock: its lock is held until the handler returned, or its
+        // cutoff had passed at the start. The last try may end just before the cutoff.
+        assert!(cut || now < cutoff, "the settlement's cutoff");
         assert_eq!(
-            now >= cutoff,
-            matches!(settlement, Settlement::ScanCut | Settlement::JobTreeCut),
-            "the settlement's cutoff"
+            after["worktree_shell_calls"][SHELL_CALL]["completed_at"].is_f64(),
+            cut,
+            "a completed call that still owes its credit keeps its completion time: {after}"
         );
-        let refused = settlement == Settlement::Refused;
         assert_eq!(
             (
                 outcome.is_err(),
                 &after["task_tool_bindings"][&key]["pending"]
             ),
-            (refused, &json!(refused)),
-            "only a refused owner leaves the call open: {outcome:?}"
+            (
+                settlement != Settlement::Finishes,
+                &json!(settlement == Settlement::Refused)
+            ),
+            "a cut credit fails the hook, and only a refused owner leaves the call open: {outcome:?}"
         );
         Ok(())
     })

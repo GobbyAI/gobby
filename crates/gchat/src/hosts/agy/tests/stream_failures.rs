@@ -16,7 +16,12 @@ fn direct_hooks(
         request.target.clone(),
         "agy".into(),
         ContextQueue::default(),
-        TurnNotifications::new(sender, request, "fixture-message".into()),
+        TurnNotifications::new(
+            Some(sender),
+            request,
+            "fixture-message".into(),
+            Arc::new(()),
+        ),
     )
 }
 
@@ -27,7 +32,7 @@ async fn stream_directly(
 ) -> Result<Result<TurnCompletion, TurnStreamError>> {
     let session = hosts.prepare(request).await.map_err(anyhow::Error::msg)?;
     let hooks = direct_hooks(hosts.clone(), request, sender.clone());
-    let mut output = TurnOutput::new(sender.as_ref(), request, &session, &hooks);
+    let mut output = TurnOutput::new(Some(sender.as_ref()), request, &session, &hooks);
     tokio::time::timeout(Duration::from_secs(5), hosts.stream(request, &mut output))
         .await
         .context("the stream did not finish")
@@ -120,7 +125,7 @@ async fn agy_explicit_stop_discards_a_late_canceled_result() -> Result<()> {
     let session = hosts.prepare(&request).await.map_err(anyhow::Error::msg)?;
     let sender = Arc::new(Frames::default());
     let hooks = direct_hooks(hosts.clone(), &request, sender.clone());
-    let mut output = TurnOutput::new(sender.as_ref(), &request, &session, &hooks);
+    let mut output = TurnOutput::new(Some(sender.as_ref()), &request, &session, &hooks);
     let mut stream = hosts.stream(&request, &mut output);
     let frames = sender.clone();
     drive_until(&mut stream, move || saw_delta(&frames, "before stop")).await?;
@@ -184,7 +189,7 @@ async fn agy_refuses_a_write_if_stale_stdout_arrives_after_prepare() -> Result<(
     .await
     .context("fixture never sent the partial stale result")?;
     let hooks = direct_hooks(hosts.clone(), &request, sender.clone());
-    let mut output = TurnOutput::new(sender.as_ref(), &request, &session, &hooks);
+    let mut output = TurnOutput::new(Some(sender.as_ref()), &request, &session, &hooks);
 
     let result = tokio::time::timeout(Duration::from_secs(5), hosts.stream(&request, &mut output))
         .await
@@ -336,7 +341,7 @@ async fn agy_only_accepted_progress_renews_deadline() -> Result<()> {
     let session = hosts.prepare(&request).await.map_err(anyhow::Error::msg)?;
     let sender = Arc::new(Frames::default());
     let hooks = direct_hooks(hosts.clone(), &request, sender.clone());
-    let mut output = TurnOutput::new(sender.as_ref(), &request, &session, &hooks);
+    let mut output = TurnOutput::new(Some(sender.as_ref()), &request, &session, &hooks);
 
     tokio::time::pause();
     let mut stream = hosts.stream(&request, &mut output);
@@ -528,7 +533,7 @@ async fn drop_stream_and_restart(block_write: bool) -> Result<TurnCompletion> {
     let session = hosts.prepare(&request).await.map_err(anyhow::Error::msg)?;
     let sender = Arc::new(Frames::default());
     let hooks = direct_hooks(hosts.clone(), &request, sender.clone());
-    let mut output = TurnOutput::new(sender.as_ref(), &request, &session, &hooks);
+    let mut output = TurnOutput::new(Some(sender.as_ref()), &request, &session, &hooks);
     let mut stream = hosts.stream(&request, &mut output);
     let marker = fixture.cwd.join(if block_write {
         "prompt-byte"
@@ -590,7 +595,7 @@ async fn assert_fixture_child_reaped(fixture: &Fixture) -> Result<()> {
 async fn agy_provider_loss_after_prompt_never_reconnects_in_that_turn() -> Result<()> {
     let fixture = Fixture::new(concat!(
         "launch 1\n",
-        "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"carried context\\n\\n/fixture message\"}}\n",
+        "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"<gobby-context>\\ncarried context\\n</gobby-context>\\n\\n/fixture message\"}}\n",
         "write first-prompt-seen yes\n",
         "stdout {\"event\":\"init\",\"conversation_id\":\"provider-id\",\"init\":{\"model\":\"fixture-model\"}}\n",
         "stderr provider-diagnostic-sentinel\n",

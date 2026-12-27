@@ -232,6 +232,72 @@ fn request(terminal_id: Uuid, text: &str) -> VerifiedSubmitRequest {
     }
 }
 
+#[tokio::test]
+async fn held_delivery_after_lease_loss_keeps_the_admitted_latch() -> anyhow::Result<()> {
+    use std::ops::ControlFlow;
+
+    use gobby_terminals::repository;
+    use gobby_terminals::write::{Origin, PromptIdentity, Stage, WriteRequest};
+
+    let prompt = PromptIdentity {
+        attention_id: "fixture-attention".into(),
+        fingerprint: "fixture-fingerprint".into(),
+    };
+    for prompt in [None, Some(&prompt)] {
+        let (hub, coordinator, script, pool) = fixture_with_pool(
+            ComposerState::Empty,
+            ComposerState::Empty,
+            Delivery::Delivered,
+        )
+        .await?;
+        let (_, authority) = hub.recovery_pool(1).await?;
+        pool.rebind_fence(authority.clone());
+        let terminal_id = script.terminal_id;
+        let held = coordinator.lock_verified_submit(terminal_id).await;
+        let request = WriteRequest {
+            terminal_id,
+            action_key: ACTION.into(),
+            origin: Origin::Attention,
+            step: Step {
+                kind: Kind::Text,
+                payload: TEXT.into(),
+                submit: false,
+            },
+            lease: None,
+            idempotency_key: Some("attempt".into()),
+            fence: None,
+        };
+        let ControlFlow::Continue(admitted) =
+            held.admit(request, &|row| row.id == terminal_id).await?
+        else {
+            panic!("the fixture should admit a fresh write");
+        };
+        let before = hub.get(terminal_id).await?;
+        assert!(before.unresolved_writes.get(ACTION).is_some());
+
+        authority.mark_lost();
+        let result = held.deliver(admitted, prompt).await;
+
+        assert!(
+            matches!(&result, Err(Refusal::Write(failure)) if failure.stage == Stage::None && failure.code == "authority_lost"),
+            "{prompt:?}: {result:?}"
+        );
+        assert!(script.events.lock().unwrap().is_empty(), "{prompt:?}");
+        let read_pool = hub.coordinator_pool()?;
+        let after = read_pool
+            .transaction(None, async |tx| {
+                Ok::<_, anyhow::Error>(repository::get(tx, terminal_id).await?)
+            })
+            .await?
+            .expect("stored terminal");
+        assert_eq!(
+            after.unresolved_writes, before.unresolved_writes,
+            "{prompt:?}"
+        );
+    }
+    Ok(())
+}
+
 async fn run_submit(
     initial_frame: ComposerState,
     final_frame: ComposerState,

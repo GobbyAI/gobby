@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.175"
+version = "0.1.176"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.152"
+version = "1.9.153"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.204"
+version = "0.4.205"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3458,6 +3458,7 @@ dependencies = [
  "gobby-agents",
  "gobby-ai",
  "gobby-chat",
+ "gobby-code",
  "gobby-codeindex",
  "gobby-comms",
  "gobby-core",
@@ -3522,7 +3523,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.115"
+version = "0.9.116"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3577,6 +3578,7 @@ dependencies = [
  "gobby-test-support",
  "percent-encoding",
  "postgres",
+ "postgres-protocol",
  "regex",
  "reqwest",
  "rustix",
@@ -3594,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.79"
+version = "0.1.80"
 dependencies = [
  "anyhow",
  "clap",
@@ -3942,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "base64 0.22.1",
  "bincode",

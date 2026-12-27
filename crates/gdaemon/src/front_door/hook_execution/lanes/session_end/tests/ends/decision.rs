@@ -80,7 +80,7 @@ async fn seed_activity(fixture: &Fixture) -> anyhow::Result<()> {
         .await
 }
 
-async fn seed_step(fixture: &Fixture, snapshot: &str) -> anyhow::Result<()> {
+pub(super) async fn seed_step(fixture: &Fixture, snapshot: &str) -> anyhow::Result<()> {
     fixture
         .sql(&format!(
             "INSERT INTO agent_step_instances

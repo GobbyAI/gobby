@@ -110,7 +110,9 @@ pub(super) fn build(
         }
     };
     let start_proof: Arc<dyn StartProofPort> = match form {
-        StartForm::Worker => Arc::new(WorkerStartProof::new(ops.clone())),
+        StartForm::Worker => {
+            Arc::new(WorkerStartProof::new(ops.clone()).with_pool(Arc::clone(pool)))
+        }
         StartForm::NoWorker => Arc::new(RustStartProof::without_config(home, bin)),
     };
     let ports = AdminLifecyclePorts {

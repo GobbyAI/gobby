@@ -12,6 +12,7 @@ description = "Workspace-private gdaemon chat conversation family"
 workspace = true
 
 [dependencies]
+anyhow = "1"
 axum = { version = "0.8", default-features = false }
 base64 = "0.22"
 chrono = "0.4"
@@ -33,7 +34,6 @@ unicode-normalization = "=0.1.25"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
-anyhow = "1"
 gobby-core = { path = "../gcore", features = ["fake-child"] }
 gobby-test-support = { path = "../gtest-support" }
 tempfile = "3"

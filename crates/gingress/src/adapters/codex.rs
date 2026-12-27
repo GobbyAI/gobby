@@ -78,7 +78,11 @@ impl std::fmt::Display for CodexNormalizationError {
     }
 }
 
-impl Error for CodexNormalizationError {}
+impl Error for CodexNormalizationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
 
 pub struct CodexAdapter<'a, 'checkout, B: NodeCheckoutBackend> {
     hook_type: &'a str,

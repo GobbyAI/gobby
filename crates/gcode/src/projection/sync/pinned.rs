@@ -197,7 +197,7 @@ pub(crate) enum PinnedVectorSync {
 /// Projects the pinned source version into the vector namespace of `ctx`'s overlay.
 pub(crate) fn sync_vector_attempt(
     ctx: &Context,
-    conn: &mut impl GenericClient,
+    conn: &mut postgres::Client,
     lifecycle: &mut CodeSymbolVectorLifecycle,
     file_path: &str,
     attempt: &PinAttempt,
@@ -209,24 +209,41 @@ pub(crate) fn sync_vector_attempt(
         file_path,
         &attempt.content_hash,
     )?;
-    let output = match lifecycle.sync_file_symbols(file_path, &symbols) {
+    let output = match super::sync_vector_symbols(ctx, conn, lifecycle, file_path, &symbols) {
         Ok(output) => output,
-        Err(VectorLifecycleError::IndexedSourceChanged { .. }) => {
+        Err(error)
+            if matches!(
+                error.downcast_ref(),
+                Some(VectorLifecycleError::IndexedSourceChanged { .. })
+            ) =>
+        {
             return Ok(PinnedVectorSync::SourceChanged);
         }
-        Err(VectorLifecycleError::IndexedSourceMissing { .. }) => {
-            if !retire_missing_source(conn, overlay_project_id, file_path, attempt)? {
+        Err(error)
+            if matches!(
+                error.downcast_ref(),
+                Some(VectorLifecycleError::IndexedSourceMissing { .. })
+            ) =>
+        {
+            if !ctx.write_index(conn, |tx| {
+                retire_missing_source(tx, overlay_project_id, file_path, attempt)
+            })? {
                 return Ok(PinnedVectorSync::Superseded);
             }
             retire_missing_source_copies(ctx, conn, file_path)?;
             return Ok(PinnedVectorSync::SourceMissing);
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
     };
     // Prune only after the fence: a superseded attempt must not delete points that a
     // newer attempt wrote for the same path.
-    if !finish_attempt(conn, Stage::Vector, overlay_project_id, file_path, attempt)? {
+    if !ctx.write_index(conn, |tx| {
+        finish_attempt(tx, Stage::Vector, overlay_project_id, file_path, attempt)
+    })? {
         return Ok(PinnedVectorSync::Superseded);
+    }
+    if let Some(lease) = &ctx.index_lease {
+        lease.admit(conn)?;
     }
     code_symbols::prune_stale_file_points(
         lifecycle,
@@ -258,10 +275,11 @@ fn retire_missing_source_copies(
 /// namespace. `Ok(None)` means a newer pin state superseded the attempt.
 pub(crate) fn sync_graph_attempt(
     graph: &mut CodeGraph<'_>,
-    conn: &mut impl GenericClient,
+    conn: &mut postgres::Client,
     overlay_project_id: &str,
     file_path: &str,
     attempt: &PinAttempt,
+    lease: Option<&db::IndexLease>,
 ) -> anyhow::Result<Option<PinnedGraphWrite>> {
     let facts = db::read_version_graph_facts(
         conn,
@@ -273,6 +291,9 @@ pub(crate) fn sync_graph_attempt(
         && facts.definitions.is_empty()
         && facts.calls.is_empty()
         && facts.inheritance.is_empty();
+    if let Some(lease) = lease {
+        lease.admit(conn)?;
+    }
     let relationships_written = if no_facts {
         graph.sync_no_fact_file(&facts.file_path, &facts.content_hash)?;
         0
@@ -287,12 +308,18 @@ pub(crate) fn sync_graph_attempt(
             false,
         )?
     };
-    if finish_attempt(conn, Stage::Graph, overlay_project_id, file_path, attempt)? {
+    if db::write_index(conn, lease, |tx| {
+        finish_attempt(tx, Stage::Graph, overlay_project_id, file_path, attempt)
+    })? {
         // The pin may have moved since the path's last copy was written: the copies of versions
         // nothing references any more leave the overlay's namespace. The caller holds the path's
         // lock, and the pin just recorded keeps the version this attempt wrote.
-        retire::retire_unreferenced_path_versions(graph, conn, overlay_project_id, file_path)
-            .with_context(|| format!("retire the pinned copies {file_path} no longer names"))?;
+        let retired = if lease.is_some() {
+            retire::retire_path(graph, conn, overlay_project_id, file_path, lease)
+        } else {
+            retire::retire_unreferenced_path_versions(graph, conn, overlay_project_id, file_path)
+        };
+        retired.with_context(|| format!("retire the pinned copies {file_path} no longer names"))?;
         Ok(Some(PinnedGraphWrite {
             relationships_written,
             symbols_synced: facts.definitions.len(),

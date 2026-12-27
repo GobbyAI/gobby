@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::approval_policy::normalize_stored_approval_key;
 use crate::approved_tools::add_approved_tool_in;
 use crate::events::StatusEffects;
-use crate::model::SessionRow;
+use crate::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use crate::mutate::{StatusSink, dispatch_after_commit, status_transition};
 use crate::store::SELECT_SESSIONS;
 
@@ -21,6 +21,32 @@ pub async fn read(
         "{SELECT_SESSIONS} WHERE s.id = $1 AND s.project_id = $2 AND s.session_type = 'web_chat'"
     );
     tx.query_opt_as(&sql, &[&session, &project]).await
+}
+
+/// Lock the current web-chat row for a turn's storage operation.
+/// The caller must also verify that the live session and turn still own the write.
+pub async fn lock_turn_row(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    project: Uuid,
+    provider: &str,
+) -> Result<Option<SessionRow>, TransactionError> {
+    tx.acquire_lock(&SessionVariableMutation {
+        session_id: session,
+    })
+    .await?;
+    let sql = format!(
+        "{SELECT_SESSIONS} WHERE s.id = $1 AND s.project_id = $2 \
+         AND s.session_type = 'web_chat' AND s.source = $3 FOR NO KEY UPDATE OF s"
+    );
+    let row: Option<SessionRow> = tx
+        .query_opt_as(&sql, &[&session, &project, &provider])
+        .await?;
+    Ok(row.filter(|row| {
+        row.status
+            .as_deref()
+            .is_some_and(|status| TERMINAL_OWNER_STATUSES.contains(&status))
+    }))
 }
 
 async fn locked_status(

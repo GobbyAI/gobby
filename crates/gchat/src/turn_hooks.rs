@@ -2,30 +2,22 @@
 //! and the prompt-delivered report.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use gobby_core::project_metadata::MetadataRefusal;
 use gobby_sessions::approval_policy::{
-    PlanScratch, are_plan_mode_write_paths_allowed, canonicalize_shell_tool_name,
-    find_out_of_repo_write_path, has_readable_write_targets, is_gcode_shell_command,
-    is_structured_write, is_write_mcp_call, load_project_approval_rules,
-    matches_bash_write_pattern,
-};
-use gobby_sessions::execution_chain::{
-    DIRECT_EXEC_NAMES, FUNCTIONS_EXEC_NAMES, extract_direct_exec_command,
-    functions_exec_shell_input,
+    AdmittedWrite, canonicalize_shell_tool_name, find_out_of_repo_write_path,
+    has_readable_write_targets, is_gcode_shell_command, is_structured_write, is_write_mcp_call,
+    load_project_approval_rules, matches_bash_write_pattern, resolved_write_targets,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 
-use crate::codex_items::{
-    ToolNameMap, build_pre_tool_lifecycle_payload, extract_completed_item_payload,
-};
 use crate::lifecycle::{
-    LifecycleDecision, LifecycleError, LifecycleEvent, LifecyclePort, PromptDelivery,
+    LifecycleDecision, LifecycleError, LifecycleEvent, LifecyclePass, LifecyclePort, PromptDelivery,
 };
 use crate::tool_approval::{
     ApprovalTool, ProviderPermission, needs_tool_approval, provider_permission,
@@ -35,6 +27,11 @@ use crate::ws_config::ChatMode;
 use crate::ws_heartbeat::ChatState;
 use crate::ws_lifecycle::{LIFECYCLE_DEADLINE, LifecycleCall};
 use crate::ws_turn::{TurnHost, TurnIdentity};
+
+mod tool_call;
+
+pub use tool_call::{ToolCall, ToolInput, ToolRefusal, ToolResult};
+use tool_call::{check_item, shell_command};
 
 /// The refusal reason when a hook gives none (Python codex_turns.py:373).
 const BLOCKED_TOOL: &str = "Tool blocked by workflow";
@@ -46,197 +43,6 @@ pub struct TurnPolicy {
     pub project_root: Option<PathBuf>,
     pub approved_tools: Vec<String>,
     pub global_rules: Vec<String>,
-}
-
-/// One tool call, as the provider asked for it. The input may be a value that is not an object.
-#[derive(Clone, PartialEq)]
-pub struct ToolCall {
-    pub name: String,
-    pub input: Value,
-    pub tool_use_id: Option<String>,
-}
-
-impl ToolCall {
-    /// The call a started Codex item describes. An item that cannot be judged is refused, never
-    /// skipped.
-    pub fn from_codex_item<E>(
-        params: &Map<String, Value>,
-        tool_name_map: ToolNameMap<'_>,
-        normalize_display: impl FnOnce(&mut Map<String, Value>) -> Result<(), E>,
-        tool_input_error: impl FnOnce(&Map<String, Value>) -> Option<String>,
-        tool_use_id: Option<String>,
-    ) -> Result<Self, ToolRefusal> {
-        let (mut name, mut input) = build_pre_tool_lifecycle_payload(
-            params,
-            tool_name_map,
-            normalize_display,
-            tool_input_error,
-        )
-        .ok()
-        .flatten()
-        .ok_or(ToolRefusal::Item)?;
-        let item = extract_completed_item_payload(params);
-        let kind = ["type", "itemType"]
-            .iter()
-            .filter_map(|key| item.get(*key)?.as_str())
-            .find(|kind| !kind.is_empty())
-            .unwrap_or_default();
-        let nested = item.get(kind).and_then(Value::as_object);
-        let field = |key: &str| item.get(key).or_else(|| nested?.get(key));
-        match kind {
-            // The item's kind says what runs, whatever its tool name says.
-            "commandExecution" => name = "Bash".into(),
-            "fileChange" => {
-                if !is_structured_write(&name) {
-                    name = "Write".into();
-                }
-                if let (Some(changes), Some(input)) = (field("changes"), input.as_object_mut()) {
-                    input.insert("changes".into(), changes.clone());
-                }
-            }
-            "mcpToolCall" => {
-                if !input.is_object() {
-                    return Err(ToolRefusal::Item);
-                }
-            }
-            _ => {
-                let tool = ["tool", "name", "toolName"]
-                    .iter()
-                    .filter_map(|key| field(key)?.as_str())
-                    .find(|tool| !tool.is_empty())
-                    .unwrap_or_default();
-                let tool = match field("namespace").and_then(Value::as_str) {
-                    Some(namespace) if !namespace.is_empty() && !tool.contains('.') => {
-                        format!("{namespace}.{tool}")
-                    }
-                    _ => tool.to_owned(),
-                };
-                let arguments = field("arguments").unwrap_or(&Value::Null);
-                if DIRECT_EXEC_NAMES.contains(&tool.as_str()) {
-                    let command = extract_direct_exec_command(arguments);
-                    if command.is_none() || shell_command(&input) != command.as_deref() {
-                        return Err(ToolRefusal::Item);
-                    }
-                    name = "Bash".into();
-                } else if FUNCTIONS_EXEC_NAMES.contains(&tool.as_str()) {
-                    let shell = functions_exec_shell_input(arguments).ok_or(ToolRefusal::Item)?;
-                    name = "Bash".into();
-                    input = Value::Object(shell);
-                }
-            }
-        }
-        check_item(&name, &input)?;
-        Ok(Self {
-            name,
-            input,
-            tool_use_id,
-        })
-    }
-
-    /// The id that names this call. A placeholder names none.
-    fn usable_id(&self) -> Option<&str> {
-        self.tool_use_id
-            .as_deref()
-            .filter(|id| !matches!(*id, "" | "unknown"))
-    }
-}
-
-impl fmt::Debug for ToolCall {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ToolCall").finish_non_exhaustive()
-    }
-}
-
-/// One finished tool call.
-#[derive(Clone, PartialEq)]
-pub struct ToolResult {
-    pub name: String,
-    pub input: Value,
-    pub response: Value,
-    pub is_error: Option<bool>,
-    pub tool_use_id: Option<String>,
-    pub pending: bool,
-    pub mcp_server: Option<String>,
-    pub mcp_tool: Option<String>,
-}
-
-impl fmt::Debug for ToolResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ToolResult").finish_non_exhaustive()
-    }
-}
-
-/// The input an allowed call runs with. A host that cannot replace its input must refuse
-/// `Replaced`.
-#[derive(Clone, PartialEq)]
-pub enum ToolInput {
-    Unchanged(Value),
-    Replaced(Value),
-}
-
-impl ToolInput {
-    fn value(&self) -> &Value {
-        match self {
-            Self::Unchanged(input) | Self::Replaced(input) => input,
-        }
-    }
-}
-
-impl fmt::Debug for ToolInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Unchanged(_) => "Unchanged",
-            Self::Replaced(_) => "Replaced",
-        })
-    }
-}
-
-/// Why a tool call may not run.
-#[derive(Clone, PartialEq, Eq)]
-pub enum ToolRefusal {
-    /// The call has no usable name, or its command or input cannot be judged.
-    Item,
-    /// A hook refused, with its reason.
-    Hook(String),
-    /// The hook failed, was late, or gave an answer that cannot be used.
-    HookFailed,
-    /// The hook pipeline cannot name the session.
-    HookSession,
-    OutsideProject,
-    PlanMode,
-    /// The project's approval rules cannot be read.
-    Metadata,
-    /// The provider must refuse this use because persistence could not be confirmed.
-    ApprovalUnconfirmed,
-    /// The turn is over.
-    Stopped,
-}
-
-impl fmt::Debug for ToolRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Item => "Item",
-            Self::Hook(_) => "Hook",
-            Self::HookFailed => "HookFailed",
-            Self::HookSession => "HookSession",
-            Self::OutsideProject => "OutsideProject",
-            Self::PlanMode => "PlanMode",
-            Self::Metadata => "Metadata",
-            Self::ApprovalUnconfirmed => "ApprovalUnconfirmed",
-            Self::Stopped => "Stopped",
-        })
-    }
-}
-
-impl fmt::Display for ToolRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ApprovalUnconfirmed => {
-                f.write_str("Always-approve choice could not be confirmed")
-            }
-            other => fmt::Debug::fmt(other, f),
-        }
-    }
 }
 
 /// The context a conversation owes its next prompt. A turn removes exactly the entries it
@@ -281,6 +87,7 @@ pub struct PendingAsk {
     hooks: TurnHooks,
     name: String,
     input: ToolInput,
+    plan_write: PlanWrite,
 }
 
 impl PendingAsk {
@@ -292,7 +99,9 @@ impl PendingAsk {
     /// The user approved the call. The guards run again, because the mode or the policy may have
     /// changed while the user decided.
     pub async fn confirm(self) -> Result<ToolInput, ToolRefusal> {
-        self.hooks.decide(&self.name, self.input.value()).await?;
+        self.hooks
+            .decide(&self.name, self.input.value(), &self.plan_write)
+            .await?;
         self.hooks.running()?;
         Ok(self.input)
     }
@@ -327,6 +136,19 @@ struct HookAnswer {
     replaced: Option<Value>,
     /// Taken by the first call that uses the answer.
     context: Mutex<Option<String>>,
+    plan_write: PlanWrite,
+}
+
+/// What the rules said about a structured write in plan mode.
+#[derive(Clone, Default)]
+enum PlanWrite {
+    /// No answer, or one for another mode.
+    #[default]
+    Refused,
+    /// No rule judged the write, so a person decides about this call.
+    Ask,
+    /// A rule let the write through.
+    Admitted(AdmittedWrite),
 }
 
 /// `None` when no hook judges the call.
@@ -350,7 +172,7 @@ struct Owed {
 }
 
 struct Turn {
-    state: Arc<Mutex<ChatState>>,
+    state: Weak<Mutex<ChatState>>,
     host: Arc<dyn TurnHost>,
     port: Option<Arc<dyn LifecyclePort>>,
     target: TurnIdentity,
@@ -365,6 +187,8 @@ struct Turn {
 /// How the approval decision treats a call that no guard refused.
 struct Approval {
     asks: bool,
+    /// Only a person answers, for this call alone.
+    needs_person: bool,
     rules_readable: bool,
 }
 
@@ -395,7 +219,7 @@ impl TurnHooks {
     ) -> Self {
         Self {
             turn: Arc::new(Turn {
-                state,
+                state: Arc::downgrade(&state),
                 host,
                 port,
                 target,
@@ -411,7 +235,10 @@ impl TurnHooks {
 
     pub(crate) fn provider_mode(&self, mode: ChatMode, provider_mode_id: &str) -> bool {
         let target = &self.turn.target;
-        let mut state = locked(&self.turn.state);
+        let Some(state) = self.turn.state.upgrade() else {
+            return false;
+        };
+        let mut state = locked(&state);
         let Some((live, config)) = state.conversations.get(&target.conversation_id) else {
             return false;
         };
@@ -430,12 +257,16 @@ impl TurnHooks {
                 .provider_modes
                 .insert(target.conversation_id.clone(), mode);
         }
-        self.notifications().mode_changed(mode, provider_mode_id);
+        self.notifications()
+            .mode_changed(&state, mode, provider_mode_id);
         true
     }
 
     pub(crate) fn plan_approved(&self) {
-        let mut state = locked(&self.turn.state);
+        let Some(state) = self.turn.state.upgrade() else {
+            return;
+        };
+        let mut state = locked(&state);
         state
             .provider_modes
             .remove(&self.turn.target.conversation_id);
@@ -444,6 +275,17 @@ impl TurnHooks {
 
     pub(crate) fn notifications(&self) -> MutexGuard<'_, TurnNotifications> {
         locked(&self.turn.notifications)
+    }
+
+    pub(crate) fn with_notifications<T>(
+        &self,
+        action: impl FnOnce(Option<&ChatState>, &mut TurnNotifications) -> T,
+    ) -> T {
+        // A delivery must enqueue before releasing either lock. When callers also
+        // hold the host session, its lock precedes these two.
+        let state = self.turn.state.upgrade();
+        let state = state.as_deref().map(locked);
+        action(state.as_deref(), &mut self.notifications())
     }
 
     pub(crate) fn live_model(&self) -> Option<String> {
@@ -575,11 +417,21 @@ impl TurnHooks {
         }
     }
 
+    /// Read the effective mode for a running turn with a settled mode.
+    pub(crate) fn settled_mode(&self) -> Result<ChatMode, ToolRefusal> {
+        let Some((mode, false)) = self.mode() else {
+            return Err(ToolRefusal::Stopped);
+        };
+        self.running()?;
+        Ok(mode)
+    }
+
     /// The conversation's mode, and whether a change of it is unsettled. `None` when the live
     /// conversation is gone or belongs to another identity.
     pub(crate) fn mode(&self) -> Option<(ChatMode, bool)> {
         let target = &self.turn.target;
-        let state = locked(&self.turn.state);
+        let state = self.turn.state.upgrade()?;
+        let state = locked(&state);
         let (live, config) = state.conversations.get(&target.conversation_id)?;
         (live.project_id == target.project_id && live.session_id == target.session_id).then(|| {
             (
@@ -593,19 +445,41 @@ impl TurnHooks {
         self.mode().map(|(mode, _)| mode)
     }
 
+    /// The mode the rules judge in. A change that is unsettled counts as plan mode.
+    fn rule_mode(&self) -> Option<ChatMode> {
+        self.mode()
+            .map(|(mode, unsettled)| if unsettled { ChatMode::Plan } else { mode })
+    }
+
+    /// What a rule let through for the write `id` in plan mode.
+    pub(crate) fn admitted_write(&self, id: &str) -> Option<AdmittedWrite> {
+        let answers = locked(&self.turn.answers);
+        answers
+            .iter()
+            .rev()
+            .filter(|stored| stored.id == id)
+            .find_map(|stored| match stored.cell.get() {
+                Some(Ok(Some(answer))) => match &answer.plan_write {
+                    PlanWrite::Admitted(write) => Some(write.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
     /// One hook evaluation. `None` without a port or when web chat does not own the event.
     async fn evaluate(
         &self,
         event: LifecycleEvent,
         data: Value,
         mode: Option<ChatMode>,
-    ) -> Result<Option<LifecycleDecision>, ToolRefusal> {
+    ) -> Result<Option<LifecyclePass>, ToolRefusal> {
         let Some(port) = &self.turn.port else {
             return Ok(None);
         };
         let call = LifecycleCall::for_mode(port, &self.turn.target, &self.turn.provider, mode)
             .ok_or(ToolRefusal::HookSession)?;
-        Ok(call.evaluate(event, data).await.map(|pass| pass.decision))
+        Ok(call.evaluate(event, data).await)
     }
 
     /// An event whose decision has no effect. The tool has run, so its context is kept even when
@@ -614,20 +488,24 @@ impl TurnHooks {
         if self.running().is_err() {
             return self.context(None);
         }
-        match self.evaluate(event, data, self.event_mode()).await {
-            Ok(Some(LifecycleDecision::Response(response))) => {
-                self.context(response_context(&response))
-            }
+        match self.evaluate(event, data, self.rule_mode()).await {
+            Ok(Some(LifecyclePass {
+                decision: LifecycleDecision::Response(response),
+                ..
+            })) => self.context(response_context(&response)),
             _ => self.context(None),
         }
     }
 
     async fn permission(&self, event: LifecycleEvent, data: Value) -> Result<(), ToolRefusal> {
         self.running()?;
-        let decision = self.evaluate(event, data, self.event_mode()).await;
+        let pass = self.evaluate(event, data, self.rule_mode()).await;
         self.running()?;
-        match decision {
-            Ok(Some(LifecycleDecision::Response(response))) => {
+        match pass {
+            Ok(Some(LifecyclePass {
+                decision: LifecycleDecision::Response(response),
+                ..
+            })) => {
                 refusal_reason(&response).map_or(Ok(()), |reason| Err(ToolRefusal::Hook(reason)))
             }
             _ => Ok(()),
@@ -643,6 +521,7 @@ impl TurnHooks {
         check_item(&call.name, &call.input)?;
         let answer = self.hook(&call).await?;
         let (mut hook_asks, mut auto_approve, mut replaced) = (false, false, None);
+        let mut plan_write = PlanWrite::Refused;
         if let Some(answer) = answer {
             context.text = locked(&answer.context).take();
             self.running()?;
@@ -652,12 +531,14 @@ impl TurnHooks {
             hook_asks = answer.asks;
             auto_approve = answer.auto_approve;
             replaced = answer.replaced.clone();
+            plan_write = answer.plan_write.clone();
         }
         let input = replaced.map_or(ToolInput::Unchanged(call.input), ToolInput::Replaced);
-        let approval = self.decide(&call.name, input.value()).await?;
+        let approval = self.decide(&call.name, input.value(), &plan_write).await?;
         // The hook's approval answers the question and nothing else.
         let approved = auto_approve
             && !hook_asks
+            && !approval.needs_person
             && approval.rules_readable
             && matches!(input, ToolInput::Replaced(_));
         self.running()?;
@@ -666,6 +547,7 @@ impl TurnHooks {
                 hooks: self.clone(),
                 name: call.name,
                 input,
+                plan_write,
             }));
         }
         Ok(ToolGate::Allow(input))
@@ -675,17 +557,17 @@ impl TurnHooks {
     /// chat mode stays the same.
     async fn hook(&self, call: &ToolCall) -> HookOutcome {
         let Some(id) = call.usable_id() else {
-            let outcome = self.evaluate_tool(call, self.event_mode()).await;
+            let outcome = self.evaluate_tool(call, self.rule_mode()).await;
             return outcome;
         };
         loop {
             self.running()?;
-            let mode = self.event_mode();
+            let mode = self.rule_mode();
             let cell = self.answer_cell(id, call, mode);
             // A call that waited evaluates again when the running one was dropped.
             let outcome = cell
                 .get_or_try_init(async || {
-                    if self.running().is_ok() && self.event_mode() != mode {
+                    if self.running().is_ok() && self.rule_mode() != mode {
                         return Err(());
                     }
                     Ok(match self.running() {
@@ -735,15 +617,27 @@ impl TurnHooks {
         if let Some(id) = call.usable_id() {
             data["tool_use_id"] = id.into();
         }
-        let decision = self
+        let pass = self
             .evaluate(LifecycleEvent::BeforeTool, data, mode)
             .await?;
-        Ok(decision.map(|decision| Arc::new(HookAnswer::new(decision))))
+        Ok(pass.map(|pass| {
+            let answered = matches!(pass.decision, LifecycleDecision::Response(_));
+            let mut answer = HookAnswer::new(pass.decision);
+            if answered && mode == Some(ChatMode::Plan) {
+                answer.plan_write = pass.plan_write.map_or(PlanWrite::Ask, PlanWrite::Admitted);
+            }
+            Arc::new(answer)
+        }))
     }
 
     /// The guards and the approval rules for the input that will run, under the policy, rules and
-    /// mode of this moment.
-    async fn decide(&self, name: &str, input: &Value) -> Result<Approval, ToolRefusal> {
+    /// mode of this moment. `plan_write` is what the rules said about the call in plan mode.
+    async fn decide(
+        &self,
+        name: &str,
+        input: &Value,
+        plan_write: &PlanWrite,
+    ) -> Result<Approval, ToolRefusal> {
         self.running()?;
         let policy = self.turn.host.tool_policy(&self.turn.target);
         let rules = project_rules(policy.project_root.clone()).await;
@@ -761,27 +655,30 @@ impl TurnHooks {
         let is_claude = self.turn.provider == "claude";
         // An unsettled or unknown mode gets the plan guards and the normal question.
         let settled = mode.and_then(|(mode, unsettled)| (!unsettled).then_some(mode));
-        let roots = ScratchRoots::new(&self.turn.provider);
-        let scratch = roots.as_ref().map(ScratchRoots::scratch);
+        let planning = matches!(settled, None | Some(ChatMode::Plan));
         let root = policy.project_root.as_deref();
+        // The rules may have seen another input, so the one that runs is compared.
+        let admitted = match (plan_write, root) {
+            (PlanWrite::Admitted(write), Some(root)) if planning => {
+                resolved_write_targets(name, fields, root)
+                    .is_some_and(|own| own.iter().all(|target| write.targets.contains(target)))
+            }
+            _ => false,
+        };
         match root {
             None if writes => return Err(ToolRefusal::OutsideProject),
-            None => {}
-            Some(root) => {
-                let scratch = scratch.as_ref().filter(|_| settled == Some(ChatMode::Plan));
-                if find_out_of_repo_write_path(name, fields, root, scratch).is_some() {
-                    return Err(ToolRefusal::OutsideProject);
-                }
+            Some(root)
+                if !(admitted && settled == Some(ChatMode::Plan))
+                    && find_out_of_repo_write_path(name, fields, root).is_some() =>
+            {
+                return Err(ToolRefusal::OutsideProject);
             }
+            _ => {}
         }
-        if matches!(settled, None | Some(ChatMode::Plan)) {
-            let admitted = |root: &Path| {
-                scratch.as_ref().is_some_and(|scratch| {
-                    are_plan_mode_write_paths_allowed(name, fields, root, scratch)
-                })
-            };
+        let needs_person = planning && writes && matches!(plan_write, PlanWrite::Ask);
+        if planning {
             let refused = if writes {
-                !root.is_some_and(admitted)
+                !admitted && !needs_person
             } else if canonicalize_shell_tool_name(name) == "Bash" {
                 !is_gcode_shell_command(fields)
                     && (is_claude || shell_command(input).is_none_or(matches_bash_write_pattern))
@@ -820,7 +717,8 @@ impl TurnHooks {
             },
         };
         Ok(Approval {
-            asks,
+            asks: asks || needs_person,
+            needs_person,
             rules_readable,
         })
     }
@@ -840,6 +738,7 @@ impl HookAnswer {
             auto_approve: false,
             replaced: None,
             context: Mutex::default(),
+            plan_write: PlanWrite::Refused,
         };
         let mut response = match decision {
             LifecycleDecision::NoDecision => return answer,
@@ -888,20 +787,6 @@ fn refusal_reason(response: &Map<String, Value>) -> Option<String> {
     })
 }
 
-fn shell_command(input: &Value) -> Option<&str> {
-    input.get("command")?.as_str()
-}
-
-/// A call without a name, or a shell call without a readable command, cannot be judged.
-fn check_item(name: &str, input: &Value) -> Result<(), ToolRefusal> {
-    if name.trim().is_empty()
-        || (canonicalize_shell_tool_name(name) == "Bash" && shell_command(input).is_none())
-    {
-        return Err(ToolRefusal::Item);
-    }
-    Ok(())
-}
-
 /// The project's approval rules, read off the runtime's threads. No root holds no rules.
 async fn project_rules(root: Option<PathBuf>) -> Result<Vec<String>, MetadataRefusal> {
     let Some(root) = root else {
@@ -910,30 +795,4 @@ async fn project_rules(root: Option<PathBuf>) -> Result<Vec<String>, MetadataRef
     tokio::task::spawn_blocking(move || load_project_approval_rules(&root, LIFECYCLE_DEADLINE))
         .await
         .unwrap_or(Err(MetadataRefusal::Unreadable(std::io::ErrorKind::Other)))
-}
-
-/// Where this machine lets the active provider keep scratch files in plan mode.
-struct ScratchRoots<'a> {
-    provider: &'a str,
-    home: PathBuf,
-    temp_roots: [PathBuf; 2],
-}
-
-impl<'a> ScratchRoots<'a> {
-    /// `None` without a home directory, which admits no plan-mode write.
-    fn new(provider: &'a str) -> Option<Self> {
-        Some(Self {
-            provider,
-            home: std::env::home_dir()?,
-            temp_roots: [std::env::temp_dir(), PathBuf::from("/tmp")],
-        })
-    }
-
-    fn scratch(&self) -> PlanScratch<'_> {
-        PlanScratch {
-            provider: self.provider,
-            home: &self.home,
-            temp_roots: &self.temp_roots,
-        }
-    }
 }

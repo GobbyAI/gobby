@@ -47,10 +47,17 @@ pub(crate) async fn finalize_removed(
     }
     let artifact = format!("{}_id", kind.name());
     let column = kind.path_column();
+    let other_column = match kind {
+        Kind::Worktree => Kind::Clone.path_column(),
+        Kind::Clone => Kind::Worktree.path_column(),
+    };
     let artifacts = tx
         .execute(
             &format!(
-                "UPDATE task_artifacts SET {artifact}=NULL, {column}=NULL WHERE {artifact}=$1"
+                "UPDATE task_artifacts
+                 SET {artifact}=NULL, {column}=NULL,
+                     base_commit_sha=CASE WHEN {other_column} IS NULL THEN NULL ELSE base_commit_sha END
+                 WHERE {artifact}=$1"
             ),
             &[&id],
         )

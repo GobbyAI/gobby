@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{
     WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsDisconnectReason, WsHandlerError,
-    WsLifecyclePort, WsSchedule,
+    WsLifecyclePort, WsSchedule, WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
@@ -67,6 +67,15 @@ pub(crate) struct ChatState {
 }
 
 impl ChatState {
+    pub(crate) fn revoke_turn_delivery(&mut self, conversation_id: &str) {
+        for binding in self.connections.values_mut() {
+            if binding.conversation_id == conversation_id {
+                // Keep the socket bound while its next heartbeat reauthorizes turn output.
+                binding.delivery = None;
+            }
+        }
+    }
+
     pub(crate) fn effective_mode(&self, conversation: &str, ceiling: ChatMode) -> ChatMode {
         self.provider_modes
             .get(conversation)
@@ -79,6 +88,33 @@ impl ChatState {
 pub(crate) struct ChatBinding {
     pub(crate) conversation_id: String,
     pub(crate) project_id: Option<String>,
+    pub(crate) delivery: Option<ChatDelivery>,
+}
+
+pub(crate) struct ChatDelivery {
+    pub(crate) session_id: String,
+    pub(crate) caller: Caller,
+    pub(crate) sender: Arc<dyn WsSender>,
+}
+
+impl ChatBinding {
+    pub(crate) fn for_connection(
+        conversation_id: String,
+        project_id: Option<String>,
+        session_id: Option<String>,
+        caller: &Caller,
+        sender: &Arc<dyn WsSender>,
+    ) -> Self {
+        Self {
+            conversation_id,
+            project_id,
+            delivery: session_id.map(|session_id| ChatDelivery {
+                session_id,
+                caller: caller.clone(),
+                sender: sender.clone(),
+            }),
+        }
+    }
 }
 
 /// Single owner of live conversations and per-connection chat bindings.
@@ -89,6 +125,7 @@ pub struct ChatRuntime {
     pub(crate) decision_host: Option<Arc<dyn DecisionHost>>,
     pub(crate) reconnect_host: Option<Arc<dyn crate::ws_reconnect::ReconnectHost>>,
     pub(crate) turn_host: Option<Arc<dyn TurnHost>>,
+    pub(crate) turn_store: Option<crate::turn_storage::TurnStore>,
     pub(crate) speech: Option<Arc<dyn crate::speech::ChatSpeech>>,
     /// The hook pipeline's lifecycle port, evaluated at each web-chat lifecycle moment.
     pub(crate) lifecycle: Option<Arc<dyn crate::lifecycle::LifecyclePort>>,
@@ -158,14 +195,14 @@ impl ChatRuntime {
             return;
         }
         conversation.last_activity = Utc::now();
-        let project_id = conversation.project_id.clone();
-        state.connections.insert(
-            connection.id,
-            ChatBinding {
-                conversation_id: id.to_owned(),
-                project_id: Some(project_id),
-            },
+        let binding = ChatBinding::for_connection(
+            id.to_owned(),
+            Some(conversation.project_id.clone()),
+            Some(conversation.session_id.clone()),
+            &connection.caller,
+            &connection.sender,
         );
+        state.connections.insert(connection.id, binding);
     }
 }
 
@@ -240,8 +277,8 @@ impl WsLifecyclePort for ChatRuntime {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
-            self.disconnect_turns(connection.id).await;
             self.state().connections.remove(&connection.id);
+            self.disconnect_turns(connection.id).await;
             self.observation.disconnect(connection.id);
             Ok(())
         })

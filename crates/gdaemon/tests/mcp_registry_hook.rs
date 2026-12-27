@@ -145,12 +145,24 @@ const SESSION_WRITES: [&str; 13] = [
     "restore_session_transcript",
 ];
 
-/// The session fragments `production_families` composes after the task reads.
-fn session_fragments() -> Vec<(String, Vec<String>)> {
+/// The registry and session fragments composed after the task reads.
+fn registry_and_session_fragments() -> Vec<(String, Vec<String>)> {
     vec![
         (
             "gobby-hub".to_owned(),
             vec!["list_cross_project_sessions".to_owned()],
+        ),
+        ("gobby-hub".to_owned(), vec!["hub_stats".to_owned()]),
+        (
+            "gobby".to_owned(),
+            [
+                "list_mcp_servers",
+                "add_mcp_server",
+                "import_mcp_server",
+                "remove_mcp_server",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         ),
         (
             "gobby-sessions".to_owned(),
@@ -264,14 +276,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         })
         .collect();
     let mut expected = task_and_project_fragments();
-    expected.extend(session_fragments());
-    expected.insert(
-        expected
-            .iter()
-            .position(|(server, _)| server == "gobby-sessions")
-            .expect("session fragments"),
-        ("gobby-hub".to_owned(), vec!["hub_stats".to_owned()]),
-    );
+    expected.extend(registry_and_session_fragments());
     #[cfg(unix)]
     expected.push((
         "gobby-sessions".to_owned(),

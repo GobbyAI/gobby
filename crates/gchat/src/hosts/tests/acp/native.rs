@@ -336,7 +336,7 @@ async fn configured_system_prompt_survives_rejection_and_retires_on_delivery() {
 async fn attach_method(capability_marker: Option<&str>) -> Value {
     let (workspace, rig, host, _) = fixture(false);
     let root = &workspace.0;
-    *rig.fake.provider_resume_id.lock().unwrap() = Some("saved-fixture-id".into());
+    *rig.fake.launch_resume_id.lock().unwrap() = Some("saved-fixture-id".into());
     if let Some(marker) = capability_marker {
         fs::write(root.join(marker), "").unwrap();
     }
@@ -380,7 +380,7 @@ async fn configured_attach_uses_load_when_resume_is_unavailable() {
 #[tokio::test]
 async fn configured_attach_refuses_saved_history_without_resume_or_load() {
     let (workspace, rig, host, _) = fixture(false);
-    *rig.fake.provider_resume_id.lock().unwrap() = Some("saved-fixture-id".into());
+    *rig.fake.launch_resume_id.lock().unwrap() = Some("saved-fixture-id".into());
     let root = &workspace.0;
     fs::write(root.join("send-content"), "").unwrap();
     fs::write(root.join("send-result"), "").unwrap();

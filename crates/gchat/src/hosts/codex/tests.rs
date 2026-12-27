@@ -228,6 +228,7 @@ impl LifecyclePort for Ports {
                 prompt_delivery: matches!(event, LifecycleEvent::BeforeAgent).then(|| {
                     PromptDelivery::new(Uuid::parse_str(SESSION).unwrap(), Map::new(), vec![])
                 }),
+                plan_write: None,
             }
         })
     }

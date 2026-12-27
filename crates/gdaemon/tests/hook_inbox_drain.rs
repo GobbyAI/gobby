@@ -1019,6 +1019,76 @@ fn an_archived_hook_logs_its_event_type_and_age_once() {
     }
 }
 
+/// #27453 (FAIL at RED, where both are silent). A queued tool decision that is dropped, and a hook
+/// quarantined because its client is too old, each log one line with the event type and age alone.
+#[cfg(unix)]
+#[test]
+fn a_dropped_decision_and_a_below_floor_hook_each_log_one_line() {
+    let Some(hub) = hub() else { return };
+    // The drain spawns its pass, and only the test thread's log is collected.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for (hook_type, event_type, capable, message) in [
+        (
+            "pre-tool-use",
+            "before_tool",
+            true,
+            "queued tool decision dropped as expired",
+        ),
+        (
+            "post-tool-use",
+            "after_tool",
+            false,
+            "queued hook quarantined below the response floor",
+        ),
+    ] {
+        let inbox = Inbox::new();
+        let mut envelope = hook(LOCAL);
+        envelope["hook_type"] = json!(hook_type);
+        envelope["input_data"]["cwd"] = json!("/synthetic/path");
+        envelope["input_data"]["tool_input"] = json!({"command": "synthetic command"});
+        if !capable {
+            envelope
+                .as_object_mut()
+                .unwrap()
+                .remove("response_capability");
+        }
+        let path = inbox.put(&residue_id("synthetic"), &envelope);
+        age(&path, 90);
+        let pass = pass(
+            &runtime,
+            hub.pool.clone(),
+            &inbox,
+            Dispatches::default(),
+            no_acks(),
+        );
+        assert!(pass.dispatched.is_empty(), "{hook_type}");
+        assert!(!path.exists(), "{hook_type}");
+        let text = String::from_utf8(std::mem::take(&mut *logs.0.lock().unwrap())).unwrap();
+        let lines: Vec<_> = text.lines().filter(|line| line.contains(message)).collect();
+        assert_eq!(lines.len(), 1, "{hook_type}: {text}");
+        assert!(lines[0].contains("WARN"), "{text}");
+        assert!(
+            lines[0].contains(&format!("event_type=\"{event_type}\"")),
+            "{text}"
+        );
+        assert!(lines[0].contains("age_s="), "{text}");
+        for private in ["synthetic", LOCAL, HUB] {
+            assert!(!lines[0].contains(private), "{private} in {text}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn below_floor_envelope_releases_its_claim_and_is_quarantined() {

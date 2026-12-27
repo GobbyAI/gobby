@@ -177,7 +177,11 @@ impl Fixture {
                     &[&task, &project],
                 )?;
                 db.execute(
-                    "INSERT INTO task_artifacts(task_id, worktree_id, worktree_path) VALUES ($1, $2, $3) ON CONFLICT (task_id) DO UPDATE SET worktree_id = EXCLUDED.worktree_id, worktree_path = EXCLUDED.worktree_path",
+                    "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, target_branch)
+                     VALUES ($1, $2, $3, 'main')
+                     ON CONFLICT (task_id) DO UPDATE
+                     SET worktree_id=EXCLUDED.worktree_id, worktree_path=EXCLUDED.worktree_path,
+                         target_branch=EXCLUDED.target_branch",
                     &[&task, &id, &checkout_text],
                 )?;
                 db.execute(
@@ -488,6 +492,79 @@ async fn recorded_http_clone_deletes_row_and_local_tree() -> Result<()> {
     assert_http_delete(Kind::Clone, CLONE_HTTP).await
 }
 
+#[tokio::test]
+async fn clone_delete_clears_its_artifact_base_and_preserves_the_worktree_base() -> Result<()> {
+    let fixture = Fixture::open(Kind::Clone).await?;
+    let clone_path = fixture.checkout.to_str().context("clone path")?;
+    let retained_path = fixture.checkout.with_file_name("retained-worktree");
+    let retained_path = retained_path.to_str().context("retained worktree path")?;
+    let retained_worktree = Uuid::new_v4();
+    let retained_task = Uuid::new_v4();
+    let base = "0123456789abcdef0123456789abcdef01234567";
+    let connection = fixture.pool.get().await?;
+    connection
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, validation_criteria)
+             VALUES ($1, $3, 'deleted checkout', 'fixture'), ($2, $3, 'retained checkout', 'fixture')",
+            &[&fixture.task, &retained_task, &fixture.project],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
+             VALUES ($1, $2, $3, 'retained-worktree', $4)",
+            &[
+                &retained_worktree,
+                &fixture.project,
+                &fixture.machine,
+                &retained_path,
+            ],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO task_artifacts (task_id, clone_id, clone_path, base_commit_sha, target_branch)
+             VALUES ($1, $2, $3, $4, 'main')",
+            &[&fixture.task, &fixture.id, &clone_path, &base],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, base_commit_sha)
+             VALUES ($1, $2, $3, $4)",
+            &[&retained_task, &retained_worktree, &retained_path, &base],
+        )
+        .await?;
+    drop(connection);
+
+    let (status, body) = fixture.http_delete().await?;
+
+    assert_eq!(status, 200, "{body}");
+    fixture.assert_deleted().await?;
+    let connection = fixture.pool.get().await?;
+    let deleted = connection
+        .query_one(
+            "SELECT clone_id, clone_path, base_commit_sha, target_branch
+             FROM task_artifacts WHERE task_id=$1",
+            &[&fixture.task],
+        )
+        .await?;
+    assert_eq!(deleted.get::<_, Option<Uuid>>(0), None);
+    assert_eq!(deleted.get::<_, Option<String>>(1), None);
+    assert_eq!(deleted.get::<_, Option<String>>(2), None);
+    assert_eq!(deleted.get::<_, String>(3), "main");
+    let retained = connection
+        .query_one(
+            "SELECT worktree_id, worktree_path, base_commit_sha FROM task_artifacts WHERE task_id=$1",
+            &[&retained_task],
+        )
+        .await?;
+    assert_eq!(retained.get::<_, Uuid>(0), retained_worktree);
+    assert_eq!(retained.get::<_, String>(1), retained_path);
+    assert_eq!(retained.get::<_, String>(2), base);
+    Ok(())
+}
+
 const WORKTREE_MCP: &str = include_str!(
     "../../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-worktrees-delete-worktree.json"
 );
@@ -522,12 +599,15 @@ impl Fixture {
         let connection = self.pool.get().await?;
         let task = connection
             .query_one(
-                "SELECT worktree_id, worktree_path FROM task_artifacts WHERE task_id = $1",
+                "SELECT worktree_id, worktree_path, base_commit_sha, target_branch
+                 FROM task_artifacts WHERE task_id=$1",
                 &[&self.task],
             )
             .await?;
         assert_eq!(task.get::<_, Option<Uuid>>(0), None);
         assert_eq!(task.get::<_, Option<String>>(1), None);
+        assert_eq!(task.get::<_, Option<String>>(2), None);
+        assert_eq!(task.get::<_, String>(3), "main");
         let session = connection
             .query_one(
                 "SELECT workspace_path, workspace_generation FROM sessions WHERE id = $1",
