@@ -101,7 +101,7 @@ impl NativeAttentionHost {
             .map(|(_, after)| *after);
         fence.with_current_binding(&self.pool, || ())?;
         let (mut ids, mut last) = restart::fenced_runs(&self.pool, self.machine_id, after).await?;
-        if ids.is_empty() && after.is_some() {
+        if last.is_none() && after.is_some() {
             (ids, last) = restart::fenced_runs(&self.pool, self.machine_id, None).await?;
         }
         // Capture advances even if classification later excludes or defers this page.

@@ -5,7 +5,7 @@ use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError, quote_iden
 use gobby_core::schema::auth_schema_for;
 use uuid::Uuid;
 
-use super::{RunCursor, RunReadError};
+use super::RunReadError;
 
 struct ParkedBinding {
     run: Uuid,
@@ -17,7 +17,7 @@ const PARKED: &str = "run.status = 'cancelled' AND run.terminal_reason = 'daemon
     AND run.resume_metadata_json -> 'reconciliation_pending' = 'true'::jsonb";
 const RETRY: &str = "Managed access revocation for a parked run will be retried";
 
-async fn schema(pool: &Pool) -> Result<String, RunReadError> {
+pub(super) async fn schema(pool: &Pool) -> Result<String, RunReadError> {
     let client = pool.get().await.map_err(TransactionError::from)?;
     let row = client
         .query_one("SELECT current_schema()::text", &[])
@@ -27,34 +27,7 @@ async fn schema(pool: &Pool) -> Result<String, RunReadError> {
     Ok(quote_identifier(&auth_schema_for(name)).map_err(DomainError::internal)?)
 }
 
-pub(super) async fn pending_runs(
-    pool: &Pool,
-    machine: Uuid,
-    after: Option<RunCursor>,
-    limit: i64,
-) -> Result<Vec<RunCursor>, RunReadError> {
-    let auth = schema(pool).await?;
-    let source = parked_source(&auth);
-    let (after_at, after_id) = after.unzip();
-    let client = pool.get().await.map_err(TransactionError::from)?;
-    let rows = client
-        .query(
-            &format!(
-                "SELECT DISTINCT run.updated_at, run.id {source}
-                 AND ($2::timestamptz IS NULL OR (run.updated_at, run.id) > ($2, $3))
-                 ORDER BY run.updated_at, run.id LIMIT $4"
-            ),
-            &[&machine, &after_at, &after_id, &limit],
-        )
-        .await
-        .map_err(TransactionError::from)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.get(0), row.get(1)))
-        .collect())
-}
-
-fn parked_source(auth: &str) -> String {
+pub(super) fn parked_source(auth: &str) -> String {
     format!(
         "FROM {auth}.managed_binding_states($1) binding
          JOIN agent_runs run ON run.id = binding.agent_run_id

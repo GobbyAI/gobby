@@ -5294,10 +5294,11 @@ daemon owns that replay, including for mail committed by a run on another machin
 
 #### Restart reconciliation activation (#27434)
 
-Periodic reconciliation captures up to 500 runs before classifying the inbox. A capture
-advances the cursor even when the barrier stays unsettled or excludes a run. Those runs
-stay eligible and can wait for the next wrap. A new lease can restart the scan from the
-first page. Reconciliation only changes captured runs after a settled barrier.
+Each periodic tick scans one page of up to 500 rows before classifying the inbox. The cursor
+advances to the last row scanned, even when that page has no eligible runs. A query that
+returns zero rows wraps immediately. An unsettled barrier or an exclusion can defer a run
+until the next wrap. A new lease starts from the first page. Reconciliation only changes
+captured runs after a settled barrier.
 
 Before activation, exercise task-backed runs with their own, foreign, heartbeat and missing
 dispatch leases. Verify parking removes a run's own lease and records that it held the lease,

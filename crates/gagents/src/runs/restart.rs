@@ -1,7 +1,5 @@
 //! Proof-based reconciliation of machine-local runs after daemon restart.
 
-use std::collections::BTreeMap;
-
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_sessions::mutate::StatusSink;
@@ -18,74 +16,56 @@ mod credentials;
 const PENDING: &str = "reconciliation_pending";
 const BLOCKED_REASON: &str = "reconciliation_blocked_reason";
 const SPAWN_LEASE: &str = "spawn_lease_run_id";
-const PAGE: usize = 500;
+const PAGE: i64 = 500;
 
 /// Last scanned run in the periodic sweep's `(updated_at, id)` order.
 pub type RunCursor = (DateTime<Utc>, Uuid);
 
-/// Capture the next bounded set for a periodic pass before the inbox barrier runs.
+/// Capture one raw page before the inbox barrier runs. A cursor with no eligible
+/// IDs means the page was scanned and can be passed over on this tick.
 pub async fn fenced_runs(
     pool: &Pool,
     machine: Uuid,
-    mut after: Option<RunCursor>,
-) -> Result<(Vec<Uuid>, Option<RunCursor>), RunReadError> {
-    loop {
-        let candidates = fenced_candidates(pool, machine, after).await?;
-        let mut ids = Vec::new();
-        let mut last = None;
-        for (key, eligible) in candidates.into_iter().take(PAGE) {
-            last = Some(key);
-            if eligible {
-                ids.push(key.1);
-            }
-        }
-        if last.is_none() || !ids.is_empty() {
-            ids.sort_unstable();
-            ids.dedup();
-            return Ok((ids, last));
-        }
-        // A page of legacy metadata or provisional resumes may contain no eligible run.
-        after = last;
-    }
-}
-
-async fn fenced_candidates(
-    pool: &Pool,
-    machine: Uuid,
     after: Option<RunCursor>,
-) -> Result<BTreeMap<RunCursor, bool>, RunReadError> {
+) -> Result<(Vec<Uuid>, Option<RunCursor>), RunReadError> {
     let (after_at, after_id) = after.unzip();
+    let auth = credentials::schema(pool).await?;
+    let parked = credentials::parked_source(&auth);
     let client = pool.get().await.map_err(TransactionError::from)?;
     let rows = client
         .query(
-            "SELECT updated_at, id, resume_metadata_json FROM agent_runs
-             WHERE machine_id = $1 AND status IN ('pending', 'running')
-               AND ($2::timestamptz IS NULL OR (updated_at, id) > ($2, $3))
-               AND (resume_metadata_json -> 'reconciliation_pending' = 'true'::jsonb
-                    OR jsonb_typeof(resume_metadata_json) = 'string')
-             ORDER BY updated_at, id LIMIT $4",
-            &[&machine, &after_at, &after_id, &(PAGE as i64)],
+            &format!(
+                "SELECT updated_at, id, resume_metadata_json, parked
+                 FROM (
+                   SELECT updated_at, id, resume_metadata_json, false AS parked
+                   FROM agent_runs
+                   WHERE machine_id = $1 AND status IN ('pending', 'running')
+                     AND ($2::timestamptz IS NULL OR (updated_at, id) > ($2, $3))
+                     AND (resume_metadata_json -> 'reconciliation_pending' = 'true'::jsonb
+                          OR jsonb_typeof(resume_metadata_json) = 'string')
+                   UNION ALL
+                   SELECT DISTINCT run.updated_at, run.id, NULL::jsonb, true {parked}
+                   AND ($2::timestamptz IS NULL OR (run.updated_at, run.id) > ($2, $3))
+                 ) candidates
+                 ORDER BY updated_at, id LIMIT $4"
+            ),
+            &[&machine, &after_at, &after_id, &PAGE],
         )
         .await
         .map_err(TransactionError::from)?;
     drop(client);
-    let mut candidates: BTreeMap<_, _> = rows
+    let last = rows.last().map(|row| (row.get(0), row.get(1)));
+    let ids = rows
         .into_iter()
-        .map(|row| {
+        .filter_map(|row| {
+            if row.get::<_, bool>(3) {
+                return Some(row.get(1));
+            }
             let metadata = metadata(row.get(2));
-            (
-                (row.get(0), row.get(1)),
-                flag(&metadata, PENDING) && !provisional(&metadata),
-            )
+            (flag(&metadata, PENDING) && !provisional(&metadata)).then(|| row.get(1))
         })
         .collect();
-    candidates.extend(
-        credentials::pending_runs(pool, machine, after, PAGE as i64)
-            .await?
-            .into_iter()
-            .map(|key| (key, true)),
-    );
-    Ok(candidates)
+    Ok((ids, last))
 }
 
 /// Startup considers unfenced local runs. A periodic pass considers only its captured IDs.
