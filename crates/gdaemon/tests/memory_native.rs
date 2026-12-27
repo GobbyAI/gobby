@@ -1,34 +1,132 @@
 //! Real-serve acceptance coverage for the memory family cutover.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use gobby_core::bootstrap::read_hub_database_bootstrap_file;
+use axum::body::{Body, to_bytes};
+use axum::extract::Request;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use gobby_core::bootstrap::{parse_hub_database_bootstrap, read_hub_database_bootstrap_file};
+use gobby_core::capability_signing_key::CAPABILITY_SIGNING_KEY_FILENAME;
+use gobby_core::config::FalkorConfig;
+use gobby_core::falkor::GraphClient;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::front_door::FrontDoor;
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::mcp::routing::ToolKey;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
+use gobby_daemon::state::NodeServices;
+use gobby_runtime::secrets::SecretStore;
+use gobby_test_support::falkor_store::{isolated_falkor, unique_graph_name};
+use gobby_test_support::full_daemon::checkout_python;
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::common::fixture_isolation::{FixtureRoot, assert_fixture_isolation, fixture_command};
+use crate::common::gw2_harness::{
+    GatewayHarness, HarnessOptions, SEED_MACHINE_ID, SEED_PROJECT_ID,
+};
 use crate::fixture_database::ready_database;
 
 const MEMORY_LEDGER: &str =
     include_str!("../../../docs/contracts/parity-ledger-status.d/memory-skills.json");
 const REMAINDER_LEDGER: &str =
     include_str!("../../../docs/contracts/parity-ledger-status.d/remainder.json");
+const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3");
 const CHILD_TEST: &str = "memory_native::no_worker_child";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const INLINE_MEMORY: &str = "Saffron kestrel archive review memory fixture";
+const UNAUTHORIZED_MEMORY: &str = "Memory from the unauthenticated transport probe";
+// The recorder is a client and seeds only the isolated run database. The
+// running daemon, including its auth, hook policy and tool dispatch, is Rust.
+const RECORD_CASES: &str = r#"
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon
+from tests.contracts.recorder_v3 import RunDatabase, observe_template
+
+signal.alarm(1200)
+url, ws_port, project, pid, *paths = sys.argv[1:]
+home = Path(os.environ["GOBBY_HOME"])
+database_url = os.environ["MEMORY_REPLAY_DATABASE_URL"]
+run = RunDatabase(urlsplit(database_url).path.lstrip("/"), database_url, os.environ["DATABASE_URL"])
+daemon = RecorderDaemon(url, int(ws_port), home, Path(project), int(pid))
+operator = {"Authorization": "Bearer " + os.environ["MEMORY_REPLAY_OPERATOR_KEY"]}
+mcp_caller = os.environ.get("MEMORY_REPLAY_MCP_CALLER")
+scratch = home / "memory-replay"
+scratch.mkdir()
+for path in paths:
+    case = json.loads(Path(path).read_text())
+    name = case["name"]
+    try:
+        if mcp_caller and case["kind"] == "mcp":
+            case["credential"] = mcp_caller
+            if mcp_caller == "agent_run:caller":
+                for seed in case["seed"]:
+                    principal = seed.get("principal", {})
+                    if principal.get("label") == "caller":
+                        principal["kind"] = "agent_run"
+            elif case["invocation"]["tool"] == "review_task_memories":
+                case["response"] = {"success": False, "error_code": "missing_session_identity"}
+        actual, _ = observe_template(run, daemon, case, operator=operator, scratch=scratch)
+        response = actual["response"]
+        expected = case["response"]
+        key = "status" if case["kind"] == "http" else "success"
+        observed = response.get(key)
+        if observed != expected.get(key):
+            inactive = response.get("error") == "Memory tools are not active"
+            outcome = "native_memory_inactive" if inactive else "answer_mismatch"
+            result = {"outcome": outcome, "observed": observed, "expected": expected.get(key)}
+        else:
+            payload_key = "body" if key == "status" else "result"
+            required = expected.get(payload_key)
+            payload = response.get(payload_key)
+            if isinstance(required, dict):
+                missing = sorted(required.keys() - (payload.keys() if isinstance(payload, dict) else set()))
+            else:
+                missing = []
+            result = {"outcome": "passed"} if not missing else {"outcome": "missing_fields", "fields": missing}
+            if key == "status" and observed >= 400 and isinstance(required, dict) and isinstance(payload, dict):
+                detail = required.get("detail")
+                if isinstance(detail, str) and payload.get("detail") != detail:
+                    result = {"outcome": "error_detail_mismatch", "status": observed}
+            if "error_code" in expected and response.get("error_code") != expected["error_code"]:
+                result = {"outcome": "mcp_refusal_mismatch"}
+            if marker := case.get("expected_inline_memory"):
+                text = (payload or {}).get("hookSpecificOutput", {}).get("additionalContext", "")
+                if '<memory-index trigger="turn">' not in text or marker not in text:
+                    result = {"outcome": "native_inline_memory_missing"}
+    except Exception as error:
+        result = {"outcome": "recorder_error", "type": type(error).__name__}
+    print(json.dumps({"name": name, **result}), flush=True)
+"#;
+const ADMISSION_CLASSES: &[(&str, &str)] = &[
+    ("local_operator", "operator"),
+    ("api_key", "api_key:minted"),
+    ("cookie", "cookie:caller"),
+    ("managed_cookie", "browser:caller"),
+    ("own_session_token", "session:caller"),
+    ("agent_token", "session:caller"),
+    ("none", "none"),
+];
 
 const OWNED_ROWS: &[(&str, &[&str])] = &[
     (
@@ -110,8 +208,47 @@ const OWNED_ROWS: &[(&str, &[&str])] = &[
     ),
 ];
 
+fn recorded_cases() -> Result<BTreeMap<String, Value>> {
+    let mut cases = BTreeMap::new();
+    for entry in fs::read_dir(CORPUS)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let success_case = name.starts_with("memory_") && name.ends_with("_ok.json");
+        let named_success = matches!(
+            name,
+            "memory_mcp_review_task_memories_closed_by_caller.json"
+                | "memory_mcp_surface_memories_turn_six_words.json"
+        );
+        if !success_case && !named_success {
+            continue;
+        }
+        let case: Value = serde_json::from_reader(File::open(entry.path())?)
+            .with_context(|| format!("parse memory contract case {name}"))?;
+        if case["response"].is_null() {
+            continue;
+        }
+        ensure!(
+            case["name"].as_str() == name.strip_suffix(".json"),
+            "memory case filename differs from its recorded name"
+        );
+        let key = case["ledger_key"]
+            .as_str()
+            .with_context(|| format!("memory contract case {name} needs a ledger key"))?
+            .to_owned();
+        ensure!(
+            !cases.contains_key(&key),
+            "more than one successful contract case for {key}"
+        );
+        cases.insert(key, case);
+    }
+    Ok(cases)
+}
+
 #[test]
-fn cases_cover_the_memory_cutover_ledger() {
+fn cases_cover_the_memory_cutover_ledger() -> Result<()> {
     let mut covered = BTreeSet::new();
     for (owner, rows) in OWNED_ROWS {
         for row in *rows {
@@ -147,6 +284,152 @@ fn cases_cover_the_memory_cutover_ledger() {
         32
     );
     assert_eq!(covered, expected);
+    let cases = recorded_cases()?;
+    assert_eq!(
+        cases.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        covered
+    );
+    Ok(())
+}
+
+fn http_admission_cases() -> Result<BTreeMap<(String, &'static str), Value>> {
+    let mut cases = BTreeMap::new();
+    for entry in fs::read_dir(CORPUS)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(name) = filename.to_str().and_then(|name| {
+            name.strip_prefix("memory_admission_")?
+                .strip_suffix(".json")
+        }) else {
+            continue;
+        };
+        let case: Value = serde_json::from_reader(File::open(entry.path())?)
+            .with_context(|| format!("parse memory admission case {name}"))?;
+        let Some(row) = case["ledger_key"].as_str() else {
+            continue;
+        };
+        let (class, _) = ADMISSION_CLASSES
+            .iter()
+            .find(|(suffix, credential)| {
+                case["credential"] == *credential && name.ends_with(*suffix)
+            })
+            .with_context(|| format!("unknown memory caller class in {name}"))?;
+        ensure!(
+            cases.insert((row.to_owned(), *class), case).is_none(),
+            "duplicate memory admission case {name}"
+        );
+    }
+    Ok(cases)
+}
+
+#[test]
+fn recorded_http_cases_cover_each_caller_class() -> Result<()> {
+    let cases = http_admission_cases()?;
+    let rows = OWNED_ROWS
+        .iter()
+        .flat_map(|(_, rows)| rows.iter())
+        .filter(|row| row.starts_with("HTTP "));
+    let expected: BTreeSet<_> = rows
+        .flat_map(|row| {
+            ADMISSION_CLASSES
+                .iter()
+                .map(move |(class, _)| ((*row).to_owned(), *class))
+        })
+        .collect();
+    assert_eq!(cases.keys().cloned().collect::<BTreeSet<_>>(), expected);
+    Ok(())
+}
+
+struct ReplayTarget<'a> {
+    url: &'a str,
+    ws_port: u16,
+    project: &'a Path,
+    pid: u32,
+    home: &'a Path,
+    database_url: &'a str,
+    operator_key: &'a str,
+}
+
+fn replay_recorded_cases(
+    target: ReplayTarget<'_>,
+    cases: impl IntoIterator<Item = Value>,
+    inline: Option<&Path>,
+    mcp_caller: Option<&str>,
+) -> Result<Vec<Value>> {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let python = checkout_python(&repo);
+    let mut case_names: BTreeSet<String> = cases
+        .into_iter()
+        .map(|case| {
+            case["name"]
+                .as_str()
+                .map(str::to_owned)
+                .context("recorded memory case must have a name")
+        })
+        .collect::<Result<_>>()?;
+    let mut paths: Vec<_> = case_names
+        .iter()
+        .map(|name| Path::new(CORPUS).join(format!("{name}.json")))
+        .collect();
+    if let Some(path) = inline {
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .context("inline memory case filename")?;
+        ensure!(
+            case_names.insert(name.to_owned()),
+            "duplicate memory case {name}"
+        );
+        paths.push(path.to_owned());
+    }
+    let mut client = Command::new(python);
+    client
+        .current_dir(&repo)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("PYTHONPATH", repo.join("src"))
+        .env("HOME", target.home)
+        .env("GOBBY_HOME", target.home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("DATABASE_URL", std::env::var("DATABASE_URL")?)
+        .env("MEMORY_REPLAY_DATABASE_URL", target.database_url)
+        .env("MEMORY_REPLAY_OPERATOR_KEY", target.operator_key)
+        .args(["-c", RECORD_CASES, target.url, &target.ws_port.to_string()])
+        .arg(target.project)
+        .arg(target.pid.to_string())
+        .args(paths);
+    if let Some(caller) = mcp_caller {
+        client.env("MEMORY_REPLAY_MCP_CALLER", caller);
+    }
+    let output = client
+        .output()
+        .context("launch the isolated memory contract client")?;
+    ensure!(
+        output.status.success(),
+        "memory recorder exited: {}",
+        output.status
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let mut seen = BTreeSet::new();
+    let mut failures = Vec::new();
+    for line in stdout.lines() {
+        let result: Value = serde_json::from_str(line).context("read a memory recorder receipt")?;
+        let name = result["name"]
+            .as_str()
+            .context("memory recorder receipt name")?;
+        ensure!(
+            seen.insert(name.to_owned()),
+            "duplicate memory recorder receipt {name}"
+        );
+        if result["outcome"] != "passed" {
+            failures.push(result);
+        }
+    }
+    ensure!(
+        seen == case_names,
+        "memory recorder did not exercise the selected cases"
+    );
+    Ok(failures)
 }
 
 struct IsolatedProbes;
@@ -165,6 +448,182 @@ impl ReadinessProbes for IsolatedProbes {
     }
 }
 
+struct MemoryDependencies {
+    runtime: tokio::runtime::Runtime,
+    server: tokio::task::JoinHandle<()>,
+    loopback: String,
+    graph_name: String,
+    graph_config: FalkorConfig,
+}
+
+impl MemoryDependencies {
+    fn start() -> Result<Self> {
+        let graph = isolated_falkor()?.context("configure the isolated FalkorDB test service")?;
+        let graph_config = FalkorConfig {
+            host: graph.host,
+            port: graph.port,
+            password: Some(graph.password),
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let (listener, address) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let address = listener.local_addr()?;
+            Ok::<_, std::io::Error>((listener, address))
+        })?;
+        let server = runtime.spawn(async move {
+            axum::serve(listener, dependency_routes())
+                .await
+                .expect("serve loopback memory dependencies");
+        });
+        Ok(Self {
+            runtime,
+            server,
+            loopback: format!("http://{address}"),
+            graph_name: unique_graph_name("memory_acceptance"),
+            graph_config,
+        })
+    }
+
+    fn configure(&self, database_url: &str, home: &Path) -> Result<()> {
+        let pool = Arc::new(Pool::build(
+            database_url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "memory-acceptance-fixture".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?);
+        let secrets = SecretStore::new(pool, home.to_owned());
+        let password = self
+            .graph_config
+            .password
+            .as_deref()
+            .context("isolated graph password")?;
+        self.runtime.block_on(secrets.set_in(
+            "memory_acceptance_graph",
+            password,
+            "integration",
+            None,
+            None,
+        ))?;
+        let mut db = connect_readwrite_without_grant(database_url)?;
+        let mut config = db.transaction()?;
+        let values = json!({
+            "databases.falkordb.host": self.graph_config.host,
+            "databases.falkordb.port": self.graph_config.port,
+            "databases.falkordb.graph_name": self.graph_name,
+            "databases.falkordb.graph_search": true,
+            "databases.qdrant.url": self.loopback,
+            "ai.embeddings.api_base": format!("{}/v1", self.loopback),
+            "ai.embeddings.model": "fixture-embedding",
+            "ai.embeddings.dim": 3,
+            "ai.generation.endpoints.fixture-graph.api_base": format!("{}/graph/v1", self.loopback),
+            "ai.generation.endpoints.fixture-graph.model": "fixture-graph",
+            "ai.generation.endpoints.fixture-graph.protocol": "openai-compatible",
+            "ai.generation.endpoints.fixture-dream.api_base": format!("{}/dream/v1", self.loopback),
+            "ai.generation.endpoints.fixture-dream.model": "fixture-dream",
+            "ai.generation.endpoints.fixture-dream.protocol": "openai-compatible",
+            "ai.generation.profile_defaults.feature_low": ["endpoint:fixture-graph/fixture-graph"],
+            "memory.kg.candidates": ["endpoint:fixture-graph/fixture-graph"],
+            "memory.dream.enabled": true,
+            "memory.dream.candidates": ["endpoint:fixture-dream/fixture-dream"],
+            "memory_backup.enabled": true,
+            "memory_backup.backup_path": home.join("memory-exports"),
+        });
+        for (key, value) in values.as_object().expect("fixture settings object") {
+            let encoded = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            config.execute(
+                "INSERT INTO config_store (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[key, &encoded],
+            )?;
+        }
+        config.execute(
+            "INSERT INTO config_store (key, value, is_secret)
+             VALUES ('databases.falkordb.password', '$secret:memory_acceptance_graph', true)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, is_secret = true",
+            &[],
+        )?;
+        config.commit()?;
+        Ok(())
+    }
+}
+
+impl Drop for MemoryDependencies {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Ok(mut graph) = GraphClient::from_config(&self.graph_config, &self.graph_name) {
+            let _ = graph.delete_graph();
+        }
+    }
+}
+
+fn dependency_routes() -> Router {
+    Router::new()
+        .route("/", get(|| async { Json(json!({"version": "1.13.0"})) }))
+        .route("/readyz", get(|| async { "ready" }))
+        .route(
+            "/v1/embeddings",
+            post(|Json(body): Json<Value>| async move {
+                let count = body["input"].as_array().map_or(1, Vec::len);
+                let items: Vec<_> = (0..count)
+                    .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
+                    .collect();
+                Json(json!({"data": items}))
+            }),
+        )
+        .route(
+            "/graph/v1/chat/completions",
+            post(|| async {
+                Json(json!({"choices": [{"message": {"content": "{\"entities\":[]}"}}]}))
+            }),
+        )
+        .route(
+            "/dream/v1/chat/completions",
+            post(|| async {
+                Json(json!({"choices": [{"message": {"content": "{\"actions\":[]}"}}]}))
+            }),
+        )
+        .route(
+            "/collections",
+            get(|| async { Json(json!({"status": "ok", "result": {"collections": []}})) }),
+        )
+        .route(
+            "/collections/{collection}",
+            get(|| async {
+                Json(json!({"status": "ok", "result": {
+                    "status": "green", "points_count": 0, "indexed_vectors_count": 0,
+                    "config": {"params": {"vectors": {"size": 3, "distance": "Cosine"}}},
+                }}))
+            })
+            .put(|| async { Json(json!({"status": "ok", "result": true})) }),
+        )
+        .route(
+            "/collections/{collection}/points",
+            post(|| async { Json(json!({"status": "ok", "result": []})) })
+                .put(|| async { Json(json!({"status": "ok", "result": {"status": "completed"}})) }),
+        )
+        .route(
+            "/collections/{collection}/points/search",
+            post(|| async { Json(json!({"status": "ok", "result": []})) }),
+        )
+        .route(
+            "/collections/{collection}/points/scroll",
+            post(|| async {
+                Json(json!({"status": "ok", "result": {"points": [], "next_page_offset": null}}))
+            }),
+        )
+        .route(
+            "/collections/{collection}/points/delete",
+            post(|| async { Json(json!({"status": "ok", "result": {"status": "completed"}})) }),
+        )
+}
+
 #[test]
 #[ignore = "launched by the isolated memory serve acceptance test"]
 fn no_worker_child() -> Result<()> {
@@ -172,7 +631,7 @@ fn no_worker_child() -> Result<()> {
     ensure!(
         std::env::var_os("GOBBY_HOME").as_deref() == Some(std::env::current_dir()?.as_os_str())
     );
-    ensure!(std::path::Path::new(".memory-no-worker-fixture").is_file());
+    ensure!(Path::new(".memory-no-worker-fixture").is_file());
     gobby_daemon::logging::install_pre_config();
     let native_tools: Vec<_> = OWNED_ROWS
         .iter()
@@ -199,14 +658,17 @@ struct NoWorker {
 }
 
 impl NoWorker {
-    fn start(database_url: &str, hub: bool) -> Result<Self> {
+    fn start(database_url: &str, hub: bool, dependencies: &MemoryDependencies) -> Result<Self> {
         let root = FixtureRoot::new(database_url);
+        dependencies.configure(database_url, root.path())?;
         let bootstrap_path = root.bootstrap_path();
         let mut bootstrap: Value = serde_json::from_slice(&fs::read(&bootstrap_path)?)?;
         bootstrap["hub"] = json!(hub);
+        bootstrap["front_door"]["routes"]["auth"] = json!("native");
         bootstrap["front_door"]["routes"]["hooks"] = json!("native");
         bootstrap["front_door"]["routes"]["memory"] = json!("native");
         fs::write(bootstrap_path, serde_json::to_vec(&bootstrap)?)?;
+        fs::write(root.path().join("machine_id"), SEED_MACHINE_ID)?;
         fs::write(root.path().join(".memory-no-worker-fixture"), [])?;
 
         let mut command = fixture_command(&std::env::current_exe()?, root.path());
@@ -252,6 +714,21 @@ impl NoWorker {
         format!("http://127.0.0.1:{}{path}", self.root.ports.http)
     }
 
+    fn recorder_home(&self) -> Result<PathBuf> {
+        // The recorder writes case checkouts beside its home. Give it an inner
+        // directory so those checkouts and all credential files die with the fixture.
+        let home = self.root.path().join("recorder-home");
+        fs::create_dir(&home)?;
+        for name in [
+            "bootstrap.yaml",
+            "machine_id",
+            CAPABILITY_SIGNING_KEY_FILENAME,
+        ] {
+            fs::copy(self.root.path().join(name), home.join(name))?;
+        }
+        Ok(home)
+    }
+
     fn assert_backend_off(&self) {
         assert!(!self.root.path().join("backend-started").exists());
         let backend = SocketAddr::from(([127, 0, 0, 1], self.root.ports.http_backend()));
@@ -288,51 +765,291 @@ impl Drop for NoWorker {
     }
 }
 
-#[test]
-fn lists_native_memory_without_the_worker() -> Result<()> {
-    for hub in [true, false] {
-        let Some(database) = ready_database() else {
-            return Ok(());
-        };
-        let mut db = connect_readwrite_without_grant(database.url())?;
-        let user = Uuid::new_v4();
-        db.execute(
-            "INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'Fixture', 'fixture')",
-            &[&user, &format!("{user}@example.test")],
-        )?;
-        db.execute(
-            "INSERT INTO config_store (key, value) VALUES ('test_mode', 'true') \
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            &[],
-        )?;
-        drop(db);
+fn seed_startup(database_url: &str) -> Result<()> {
+    let mut db = connect_readwrite_without_grant(database_url)?;
+    let user = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'Fixture', 'fixture')",
+        &[&user, &format!("{user}@example.test")],
+    )?;
+    db.execute(
+        "INSERT INTO config_store (key, value) VALUES ('test_mode', 'true') \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        &[],
+    )?;
+    db.execute(
+        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'memory-fixture')
+         ON CONFLICT (id) DO NOTHING",
+        &[&SEED_PROJECT_ID],
+    )?;
+    Ok(())
+}
 
-        let serve = NoWorker::start(database.url(), hub)?;
-        let key = read_hub_database_bootstrap_file(&serve.root.bootstrap_path())?
-            .and_then(|bootstrap| bootstrap.api_key)
-            .context("the isolated daemon must publish an operator API key")?;
+fn seed_inline_memory(database_url: &str) -> Result<()> {
+    let mut db = connect_readwrite_without_grant(database_url)?;
+    db.execute(
+        "INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, rationale)
+         VALUES (gen_random_uuid(), NULL, true, 'fact', $1, 'user', 'Synthetic memory rule probe')",
+        &[&INLINE_MEMORY],
+    )?;
+    let rule = json!({
+        "event": "before_tool",
+        "effects": [{
+            "type": "mcp_call",
+            "server": "gobby-memory",
+            "tool": "surface_memories",
+            "arguments": {"trigger": "turn", "text": INLINE_MEMORY},
+            "inject_result": true,
+            "block_on_failure": true,
+        }],
+    });
+    db.execute(
+        "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags)
+         VALUES (gen_random_uuid(), 'memory-acceptance-probe', 10, $1::text::jsonb, true, '[\"default\"]')",
+        &[&rule.to_string()],
+    )?;
+    Ok(())
+}
+
+fn write_inline_memory_case(home: &Path) -> Result<PathBuf> {
+    let name = "memory_inline_injection";
+    let case = json!({
+        "schema_version": 3,
+        "name": name,
+        "family": "memory",
+        "kind": "http",
+        "backend": "up",
+        "credential": "agent_run:seat",
+        "seed": [{"project": {}}, {"principal": {
+            "kind": "agent_run", "label": "seat", "agent": "synthetic-memory-rule-seat",
+            "fixed_session": true,
+        }}],
+        "request": {
+            "method": "POST",
+            "path": "/api/hooks/execute",
+            "query": {},
+            "headers": {"X-Gobby-Envelope-Id": name},
+            "body": {
+                "schema_version": 1,
+                "response_capability": "hook-response.v1",
+                "enqueued_at": "2099-01-01T00:00:00Z",
+                "critical": false,
+                "hook_type": "pre-tool-use",
+                "source": "claude",
+                "input_data": {
+                    "session_id": "memory_inline_injection/seat",
+                    "machine_id": SEED_MACHINE_ID,
+                    "cwd": "@checkout@",
+                    "terminal_context": {"gobby_agent_run_id": "@run_id:seat@"},
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": "@checkout@/synthetic.txt"},
+                },
+            },
+        },
+        "response": {"status": 200, "body": {}},
+        "expected_inline_memory": INLINE_MEMORY,
+    });
+    let path = home.join(format!("{name}.json"));
+    fs::write(&path, serde_json::to_vec(&case)?)?;
+    Ok(path)
+}
+
+fn reject_rest_transport_identity(serve: &NoWorker, database_url: &str) -> Result<()> {
+    let arguments = json!({"content": UNAUTHORIZED_MEMORY, "rationale": "Synthetic test row"});
+    let canonical = json!({
+        "server_name": "gobby-memory",
+        "tool_name": "create_memory",
+        "arguments": arguments,
+    });
+    let client = agent();
+    for (path, body) in [
+        ("/api/mcp/tools/call", canonical),
+        ("/api/mcp/gobby-memory/tools/create_memory", arguments),
+    ] {
         let case = json!({
-            "name": "native_memory_list",
-            "credential": "operator",
-            "request": {"method": "GET", "path": "/api/memories", "headers": {}},
+            "name": "memory_rest_mcp_headers_are_not_identity",
+            "credential": "none",
+            "request": {
+                "method": "POST",
+                "path": path,
+                "headers": {
+                    "mcp-session-id": "foreign-transport-session",
+                    "mcp-protocol-version": "2025-06-18",
+                },
+                "body": body,
+            },
         });
-        let credentials = Credentials {
-            operator_key: Some(key),
-            ..Credentials::default()
-        };
-        let capture = send_case(&agent(), &serve.url(""), &case, &credentials);
-        serve.assert_backend_off();
-        serve.stop()?;
-
-        let capture = capture.context("read the isolated memory route")?;
-        let response = &capture["response"];
-        let body = &response["body"];
+        let answer = send_case(&client, &serve.url(""), &case, &Credentials::default())?;
         assert_eq!(
-            response["status"], 200,
-            "native memory list, hub={hub}: {body}"
+            answer["response"]["status"], 401,
+            "REST authority at {path}"
         );
-        assert_eq!(body["memories"], json!([]), "hub={hub}: {body}");
-        assert_eq!(body["total_memories"], 0, "hub={hub}: {body}");
     }
+    let mut db = connect_readwrite_without_grant(database_url)?;
+    let effects = db.query_one(
+        "SELECT count(*) FROM memories WHERE content = $1",
+        &[&UNAUTHORIZED_MEMORY],
+    )?;
+    assert_eq!(effects.get::<_, i64>(0), 0, "unadmitted REST wrote memory");
+    Ok(())
+}
+
+fn replay_without_worker(
+    database_url: &str,
+    hub: bool,
+    mcp_caller: Option<&str>,
+) -> Result<Vec<Value>> {
+    seed_startup(database_url)?;
+    if mcp_caller.is_none() {
+        seed_inline_memory(database_url)?;
+    }
+    let dependencies = MemoryDependencies::start()?;
+    let serve = NoWorker::start(database_url, hub, &dependencies)?;
+    let key = read_hub_database_bootstrap_file(&serve.root.bootstrap_path())?
+        .and_then(|bootstrap| bootstrap.api_key)
+        .context("the isolated daemon must publish an operator API key")?;
+    let home = serve.recorder_home()?;
+    let mut cases = Vec::new();
+    let inline = if mcp_caller.is_none() {
+        reject_rest_transport_identity(&serve, database_url)?;
+        cases.extend(recorded_cases()?.into_values());
+        cases.extend(http_admission_cases()?.into_values());
+        Some(write_inline_memory_case(&home)?)
+    } else {
+        cases.extend(
+            recorded_cases()?
+                .into_values()
+                .filter(|case| case["kind"] == "mcp"),
+        );
+        None
+    };
+    let result = replay_recorded_cases(
+        ReplayTarget {
+            url: &serve.url(""),
+            ws_port: serve.root.ports.websocket,
+            project: &serve.root.files_home(),
+            pid: serve.child.id(),
+            home: &home,
+            database_url,
+            operator_key: &key,
+        },
+        cases,
+        inline.as_deref(),
+        mcp_caller,
+    );
+    serve.assert_backend_off();
+    serve.stop()?;
+    result
+}
+
+#[test]
+fn recorded_memory_rows_work_without_the_python_backend() -> Result<()> {
+    let mut failures = Vec::new();
+    for (mode, hub) in [("hub", true), ("standalone", false)] {
+        for caller in [
+            None,
+            Some("agent_run:caller"),
+            Some("api_key:minted"),
+            Some("cookie:caller"),
+        ] {
+            let Some(database) = ready_database() else {
+                return Ok(());
+            };
+            failures.extend(
+                replay_without_worker(database.url(), hub, caller)?
+                    .into_iter()
+                    .map(|receipt| json!({"mode": mode, "caller": caller, "receipt": receipt})),
+            );
+        }
+    }
+    assert!(failures.is_empty(), "Native memory receipts: {failures:?}");
+    Ok(())
+}
+
+#[test]
+fn recorded_memory_rows_use_the_worker_on_proxy() -> Result<()> {
+    let dependencies = Arc::new(MemoryDependencies::start()?);
+    let settings = Arc::clone(&dependencies);
+    let gateway = GatewayHarness::start(HarnessOptions {
+        native_mount: true,
+        configure: Some(Box::new(move |context| {
+            settings
+                .configure(context.database_url, context.home)
+                .map_err(|error| error.to_string())
+        })),
+        ..HarnessOptions::default()
+    });
+    let (url, ws_port, home, project, pid) = gateway.replay_target();
+    let result = replay_recorded_cases(
+        ReplayTarget {
+            url: &url,
+            ws_port,
+            project: &project,
+            pid,
+            home: &home,
+            database_url: gateway.database_url(),
+            operator_key: &gateway.operator_key(),
+        },
+        recorded_cases()?.into_values(),
+        None,
+        None,
+    );
+    gateway.teardown();
+    let failures = result?;
+    assert!(failures.is_empty(), "Proxy memory receipts: {failures:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_keeps_relaying_memory_to_its_hub() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let hub = Router::new().fallback(|request: Request| async move {
+        axum::Json(json!({
+            "answer_from": "isolated-hub",
+            "method": request.method().as_str(),
+            "path": request.uri().path(),
+        }))
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, hub).await });
+    let bootstrap = parse_hub_database_bootstrap(&format!(
+        "datastore_mode: remote\nhub_daemon_url: http://{address}\napi_key: memory-node-fixture\n\
+         front_door:\n  enabled: true\n  routes:\n    memory: native\n"
+    ))?
+    .context("memory node bootstrap")?;
+    let home = tempfile::tempdir()?;
+    let (node, _claim) =
+        NodeServices::prepare(&bootstrap, &home.path().join("bootstrap.yaml"), home.path())?
+            .context("isolated memory node owner")?;
+    let front_door = FrontDoor::node(node, false);
+    for (row, case) in recorded_cases()? {
+        let (method, path) = if row.starts_with("HTTP ") {
+            (
+                case["request"]["method"].as_str().context("HTTP method")?,
+                case["request"]["path"]
+                    .as_str()
+                    .context("HTTP memory path")?
+                    .to_owned(),
+            )
+        } else {
+            let invocation = &case["invocation"];
+            let server = invocation["server"].as_str().context("MCP server")?;
+            let tool = invocation["tool"].as_str().context("MCP tool")?;
+            ("POST", format!("/api/mcp/{server}/tools/{tool}"))
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path.as_str())
+            .body(Body::empty())?;
+        let response = front_door.handle(request, address, false).await;
+        assert_eq!(response.status().as_u16(), 200, "node relay for {row}");
+        let answer: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(
+            answer,
+            json!({"answer_from": "isolated-hub", "method": method, "path": path}),
+            "node relay for {row}"
+        );
+    }
+    server.abort();
     Ok(())
 }
