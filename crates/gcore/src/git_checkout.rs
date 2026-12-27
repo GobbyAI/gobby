@@ -216,6 +216,28 @@ impl Checkout {
             .ok_or(Unavailable)
     }
 
+    /// Prove that a recorded local branch is absent in the admitted checkout.
+    pub async fn local_branch_absent(&self, branch: &str) -> Result<bool, Unavailable> {
+        let reference = format!("refs/heads/{branch}");
+        success(
+            self.run(&["check-ref-format", &reference], REF_TIMEOUT)
+                .await?,
+        )?;
+        match self
+            .run(
+                &["show-ref", "--verify", "--quiet", &reference],
+                REF_TIMEOUT,
+            )
+            .await?
+            .status
+            .code()
+        {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(Unavailable),
+        }
+    }
+
     /// Whether the clone holds a stash or a local branch or tag beyond the given commit.
     pub async fn has_unsaved_clone_refs(&self, base: &str) -> Result<bool, Unavailable> {
         if !self.is_full_oid(base) {

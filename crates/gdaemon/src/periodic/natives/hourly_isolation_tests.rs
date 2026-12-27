@@ -400,6 +400,7 @@ fn git(root: &Path, args: &[&str]) -> Result<()> {
 #[tokio::test]
 async fn two_iterations_replay_the_recorded_isolation_case() -> Result<()> {
     let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
     let cases: Value = serde_json::from_str(include_str!(
         "../../../../../tests/contracts/periodic/cases/isolation.json"
     ))?;
@@ -1322,6 +1323,13 @@ async fn missing_cleanup_keeps_worktree_when_source_checkout_is_unknown_or_inval
         fixture.source.join(".git"),
         fixture.source.join("unavailable"),
     )?;
+    let parent = fixture.source.parent().context("source parent")?;
+    git(parent, &["init", "--initial-branch=main"])?;
+    git(
+        parent,
+        &["commit", "--allow-empty", "-m", "unrelated parent"],
+    )?;
+    git(&fixture.source, &["rev-parse", "--show-toplevel"])?;
     fixture.run(MISSING_RECORDS).await?;
     assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
     Ok(())

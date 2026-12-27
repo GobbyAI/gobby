@@ -286,15 +286,25 @@ fn remove_local(
     build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
     if request.surface == LocalRemovalSurface::MissingRegistry {
-        return match request.path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                cleanup_targets(home, request, pool, build_root)
-            }
-            _ => refused(
+        if !matches!(request.path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return refused(
                 "Checkout path is no longer absent",
                 "checkout_cleanup_changed",
-            ),
-        };
+            );
+        }
+        if request.mode == WorkspaceMode::Worktree
+            && !expiry_safety::recorded_branch_absent(
+                request,
+                Instant::now() + Duration::from_secs(15),
+            )
+        {
+            return refused(
+                "Cannot prove the recorded branch is absent from the source checkout",
+                "worktree_cleanup_branch_unproven",
+            );
+        }
+        return cleanup_targets(home, request, pool, build_root);
     }
     if !RemovalLock::supported() {
         return refused(
@@ -519,7 +529,10 @@ fn remove_worktree(
         .find(|entry| entry.split('\0').any(|field| field == registration));
     let exists = request.path.exists();
     if deadline.is_some() && !exists {
-        return refused("Checkout path is absent", "checkout_expiry_unproven");
+        return refused(
+            "Checkout path is absent. Use ordinary worktree deletion to resolve a partially removed checkout.",
+            "checkout_expiry_unproven",
+        );
     }
     if deadline.is_some()
         && registered.is_some_and(|entry| {

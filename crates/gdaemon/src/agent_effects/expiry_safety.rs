@@ -27,7 +27,7 @@ impl BranchProof {
     pub(super) fn remove(&self, repo: &Path, deadline: Instant) -> Result<(), LocalRemoveOutcome> {
         if !self.branch_available(repo, None, deadline) {
             return Err(super::incomplete(
-                "Worktree files were deleted, but branch occupancy could not be cleared",
+                "Worktree files were deleted, but branch occupancy could not be cleared. Resolve the remaining branch with ordinary worktree deletion.",
                 "worktree_removal_incomplete",
                 true,
             ));
@@ -45,7 +45,7 @@ impl BranchProof {
         .is_some_and(|output| output.status == gobby_core::git_child::GitExit::Code(0))
         {
             return Err(super::incomplete(
-                "Worktree files were deleted, but a branch changed or Git refused its removal",
+                "Worktree files were deleted, but a branch changed or Git refused its removal. Resolve the remaining branch with ordinary worktree deletion.",
                 "worktree_removal_incomplete",
                 true,
             ));
@@ -141,6 +141,37 @@ fn detached_marker_clear(marker: &Path, branch_ref: &str) -> bool {
 
 #[cfg(not(unix))]
 fn detached_marker_clear(_marker: &Path, _branch_ref: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub(super) fn recorded_branch_absent(request: &LocalWorkspaceRemove, deadline: Instant) -> bool {
+    let Some(branch) = request
+        .branch_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+    else {
+        return false;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    matches!(
+        runtime.block_on(async {
+            tokio::time::timeout_at(deadline.into(), async {
+                let source =
+                    gobby_core::git_checkout::Checkout::open_for_expiry(&request.source_root)
+                        .await?;
+                source.local_branch_absent(branch).await
+            })
+            .await
+        }),
+        Ok(Ok(true))
+    )
+}
+
+#[cfg(not(unix))]
+pub(super) fn recorded_branch_absent(_request: &LocalWorkspaceRemove, _deadline: Instant) -> bool {
     false
 }
 

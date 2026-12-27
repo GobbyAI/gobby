@@ -147,6 +147,7 @@ async fn recheck_fixture(status: &str) -> Result<(RunDatabase, Pool, Candidate)>
         machine,
         path,
         source: None,
+        branch: Some("fixture".into()),
         version: row.get(0),
         cleanup_after: None,
     };
