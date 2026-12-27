@@ -593,7 +593,7 @@ fn other_ai_address_keys_require_operator_on_both_patch_surfaces() {
 }
 
 #[test]
-fn crane_address_requires_operator_on_both_patch_surfaces() {
+fn address_keys_require_operator_on_both_patch_surfaces() {
     let daemon = GatewayHarness::start_with_native_tools(
         HarnessOptions {
             native_mount: true,
@@ -604,52 +604,73 @@ fn crane_address_requires_operator_on_both_patch_surfaces() {
     let managed = daemon.agent_session(SEED_PROJECT_ID);
     install_rule(
         &daemon,
-        "fixture-allow-crane-address-patch",
+        "fixture-allow-plain-address-patch",
         AUTH_EVENT,
         &managed,
         json!([{"type": "set_permission_response", "permission_decision": "allow"}]),
     );
-    let address = "voice.tts_crane_url";
+    let addresses = [
+        "voice.tts_crane_url",
+        "skills.hubs.fixture%2Eaddress.base_url",
+        "communications.webhook_base_url",
+    ];
     let revision = stored_config(&daemon).0;
+    let mut values = json!({
+        "voice.tts_enabled": false,
+        "communications.enabled": false,
+        "skills.hubs.fixture%2Eaddress.type": "clawdhub"
+    });
+    for address in addresses {
+        values[address] = json!(FIXTURE_ADDRESS);
+    }
     let (status, body) = daemon.request(
         "PATCH",
         PATH,
         json!({"authorization": format!("Bearer {}", daemon.operator_key())}),
-        json!({
-            "expected_revision": revision,
-            "values": {address: FIXTURE_ADDRESS, "voice.tts_enabled": false}
-        }),
+        json!({"expected_revision": revision, "values": values}),
     );
-    assert_eq!(status, 200, "operator Crane address write: {body}");
+    assert_eq!(status, 200, "operator address write: {body}");
     let initial = stored_config(&daemon);
     assert_eq!(initial.0, revision + 1);
-    let stored_address = initial.1[address]["value"].as_str().unwrap();
-    assert_eq!(
-        serde_json::from_str::<String>(stored_address).unwrap(),
-        FIXTURE_ADDRESS
-    );
+    for address in addresses {
+        let stored_address = initial.1[address]["value"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(stored_address).unwrap(),
+            FIXTURE_ADDRESS,
+            "operator address write for {address}"
+        );
+    }
 
-    for (method, path, denied) in [("PATCH", PATH, 403), ("POST", MCP_PATH, 200)] {
-        for (operation, mut request) in [
-            ("replace", json!({"values": {address: REPLACEMENT_ADDRESS}})),
-            ("unset", json!({"unset": [address]})),
-        ] {
-            request["expected_revision"] = json!(initial.0);
-            let (status, body) = daemon.request(method, path, agent_headers(&managed), request);
-            let label = format!("{method} {operation} {address}");
-            assert_eq!(status, denied, "{label}: {body}");
-            let error = body.get("error").expect("Crane address patch refused");
-            assert_eq!(error["code"], "config_patch_forbidden", "{label}: {body}");
-            let error = error.to_string();
-            assert!(error.contains(address), "{label}: {body}");
-            assert!(!error.contains(FIXTURE_ADDRESS) && !error.contains(REPLACEMENT_ADDRESS));
-            assert_eq!(
-                stored_config(&daemon),
-                initial,
-                "{label} wrote configuration"
-            );
+    let mut failures = Vec::new();
+    for address in addresses {
+        for (method, path, denied) in [("PATCH", PATH, 403), ("POST", MCP_PATH, 200)] {
+            for (operation, mut request) in [
+                ("replace", json!({"values": {address: REPLACEMENT_ADDRESS}})),
+                ("unset", json!({"unset": [address]})),
+            ] {
+                let before = stored_config(&daemon);
+                request["expected_revision"] = json!(before.0);
+                let (status, body) = daemon.request(method, path, agent_headers(&managed), request);
+                let after = stored_config(&daemon);
+                let error = &body["error"];
+                let diagnostic = error.to_string();
+                if status != denied
+                    || error["code"] != "config_patch_forbidden"
+                    || !diagnostic.contains(address)
+                    || diagnostic.contains(FIXTURE_ADDRESS)
+                    || diagnostic.contains(REPLACEMENT_ADDRESS)
+                    || after != before
+                {
+                    failures.push(format!(
+                        "{method} {operation} {address}: status {status}, expected {denied}; \
+                         error {diagnostic}; revision {} to {}",
+                        before.0, after.0
+                    ));
+                }
+            }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
