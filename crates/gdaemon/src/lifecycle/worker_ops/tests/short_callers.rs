@@ -214,7 +214,11 @@ async fn reject_stale_queued_writers(change: impl Fn(&Pool, &WriteFence)) {
             .ops
             .invoke_composer(ComposerOp::OpenWait, json!({}), Instant::now() + NEAR)
             .await;
-        assert_eq!(preceding, Err(OpError::Deadline), "{caller:?}");
+        assert_eq!(
+            preceding,
+            Err((OpError::Deadline, "deadline_after_frame")),
+            "{caller:?}"
+        );
         let frames = rig.worker.ops();
         assert_eq!(frames, [ComposerOp::OpenWait.name()], "{caller:?}");
         let ops = ops.under_lease(&pool);

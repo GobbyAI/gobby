@@ -3,9 +3,9 @@
 //!
 //! The ledger is Python's while it runs, so no write here touches a native ledger. A reducer
 //! failure is logged and swallowed and the composer half still runs, as Python does. A failed op,
-//! a refused op and a missing worker each log one fixed warning and succeed: the hook never
-//! fails on the composer. A close refused because no dialog is open is the usual case and logs
-//! nothing, as in Python.
+//! a refused op and a missing worker each log one warning, which names the op, the session and a
+//! fixed class and never the worker's text, and succeed: the hook never fails on the composer. A
+//! close refused because no dialog is open is the usual case and logs nothing, as in Python.
 //!
 //! Every op carries only the admitted binding's five facts and its one declared extra, and makes
 //! no database call here; the worker resolves the terminal itself. Differences from Python:
@@ -70,6 +70,8 @@ use crate::lifecycle::worker_ops::{
 const OP_DEADLINE: Duration = Duration::from_secs(5);
 /// How long an op that was never written waits before it is tried again.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
+/// The warning's class of an op that found no attached worker.
+const NO_WORKER: &str = "no_worker";
 
 /// One seat's newest resume close, kept only while no open has followed it.
 #[derive(PartialEq, Eq)]
@@ -221,8 +223,9 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
     }
 
     /// Sends `op` with the binding's five facts and `extra`, and returns the generation of the
-    /// worker that answered it true or false. Anything but a true reply logs one fixed warning
-    /// and succeeds, except a false `composer.close_wait`: no dialog was open.
+    /// worker that answered it true or false. Anything but a true reply logs one warning with the
+    /// op, the session and the failure's fixed class, and succeeds, except a false
+    /// `composer.close_wait`: no dialog was open.
     ///
     /// Only an op that was never written is tried again, all before the attempt's deadline.
     async fn op(
@@ -247,7 +250,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
             let client = ops.current();
             let reply = match &client {
                 Some(client) if attempt.skips && self.is_hung(client) => {
-                    break (Err(OpError::Unwritten), None);
+                    break (Err((OpError::Unwritten, "link_hung")), None);
                 }
                 Some(client) => {
                     client
@@ -256,10 +259,12 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
                 }
                 // Only a provider-limit hold waits for a worker (COORD-26902-N1), and only
                 // while its lease holds.
-                None if op == ComposerOp::Block && !ops.lease_lost() => Err(OpError::Unwritten),
-                None => Err(OpError::NotServing),
+                None if op == ComposerOp::Block && !ops.lease_lost() => {
+                    Err((OpError::Unwritten, NO_WORKER))
+                }
+                None => Err((OpError::NotServing, NO_WORKER)),
             };
-            let again = reply == Err(OpError::Unwritten)
+            let again = matches!(reply, Err((OpError::Unwritten, _)))
                 && attempt.retries
                 && Instant::now() + RETRY_EVERY < attempt.deadline;
             if !again {
@@ -268,7 +273,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
             tokio::time::sleep(RETRY_EVERY).await;
         };
         // A full queue refuses an op at once; that says nothing about the frame on the link.
-        if matches!(reply, Err(OpError::Deadline | OpError::Unwritten))
+        if matches!(reply, Err((OpError::Deadline | OpError::Unwritten, _)))
             && attempt.is_spent()
             && let Some(client) = &client
             && let Some(frame) = client.frame_in_flight()
@@ -276,22 +281,29 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
             *lock(&self.hung) = Some((client.generation(), frame));
         }
         let generation = client.map(|client| client.generation());
-        match reply {
-            Ok(Value::Bool(true)) => generation,
-            Ok(Value::Bool(false)) if op == ComposerOp::CloseWait => generation,
-            Err(OpError::Unwritten) if op == ComposerOp::Block => {
+        let kind = match reply {
+            Ok(Value::Bool(true)) => return generation,
+            Ok(Value::Bool(false)) if op == ComposerOp::CloseWait => return generation,
+            Err((OpError::Unwritten, _)) if op == ComposerOp::Block => {
                 tracing::warn!(
                     session = %binding.session,
                     kind = "provider_limit",
                     "Provider limit hold was never sent"
                 );
-                None
+                return None;
             }
-            _ => {
-                tracing::warn!("Turn composer op failed");
-                None
-            }
-        }
+            Ok(Value::Bool(false)) => "answered_false",
+            Ok(_) => "answered_other",
+            // The class only: a worker's own message may quote what it was given.
+            Err((_, class)) => class,
+        };
+        tracing::warn!(
+            op = op.name(),
+            session = %binding.session,
+            kind,
+            "Turn composer op failed"
+        );
+        None
     }
 
     /// Whether the frame an earlier op ran out of time behind is still on `client`'s link.

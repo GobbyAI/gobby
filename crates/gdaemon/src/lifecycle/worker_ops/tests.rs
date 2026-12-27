@@ -364,7 +364,7 @@ async fn a_composer_op_past_its_deadline_retires_nothing() {
             .ops
             .invoke_composer(op, json!({}), Instant::now() + NEAR)
             .await;
-        assert_eq!(reply, Err(OpError::Deadline));
+        assert_eq!(reply, Err((OpError::Deadline, "deadline_after_frame")));
         assert_eq!(
             rig.worker.ops(),
             [wire_op],
@@ -796,7 +796,7 @@ async fn an_unanswered_composer_op_retires_the_worker_at_60_s() {
         .ops
         .invoke_composer(ComposerOp::OpenWait, json!({}), written + NEAR)
         .await;
-    assert_eq!(reply, Err(OpError::Deadline));
+    assert_eq!(reply, Err((OpError::Deadline, "deadline_after_frame")));
     tokio::time::sleep_until(written + Duration::from_secs(59)).await;
     settle().await;
     assert!(
@@ -821,7 +821,7 @@ async fn a_late_composer_reply_keeps_the_generation_serving() {
         .ops
         .invoke_composer(ComposerOp::OpenWait, json!({}), written + NEAR)
         .await;
-    assert_eq!(reply, Err(OpError::Deadline));
+    assert_eq!(reply, Err((OpError::Deadline, "deadline_after_frame")));
     tokio::time::sleep_until(written + Duration::from_secs(59)).await;
     rig.worker.release();
     let next = rig
