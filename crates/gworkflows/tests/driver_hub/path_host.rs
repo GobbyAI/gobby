@@ -864,6 +864,25 @@ async fn every_shell_tool_name_reaches_both_rules() {
     }
 }
 
+/// A working directory that cannot be resolved leaves the write's repository scope unknown.
+/// Python resolves such a directory without an error, so the shared table has no row for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_edit_of_unknown_scope_is_judged_by_its_target() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let link = directory.path().join("loop");
+    std::os::unix::fs::symlink(&link, &link).expect("a link to itself");
+    let table = shell_table();
+    for (file, expected) in [
+        ("~/.claude/plans/a.md", HookDecision::Allow),
+        ("~/.claude/settings.json", HookDecision::Block),
+    ] {
+        let call = json!({"file_path": file, "content": "x", "cwd": link});
+        let actual = shell_decision(&table, "Write", call, false, true).await;
+        assert_eq!(actual, expected, "{file}");
+    }
+}
+
 #[tokio::test]
 async fn a_write_is_a_plan_only_when_every_check_that_ran_said_yes() {
     let block = json!({"type": "block", "reason": "Fixture refusal"});
