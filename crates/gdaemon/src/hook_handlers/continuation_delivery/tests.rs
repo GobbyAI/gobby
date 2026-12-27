@@ -632,6 +632,7 @@ struct NativeScript {
     mode: NativeMode,
     writes: Mutex<Vec<Kind>>,
     frame: Mutex<Option<String>>,
+    wipe_started: Mutex<Option<std::time::Instant>>,
     armed: AtomicBool,
     receipts: PromptReceiptBook,
 }
@@ -690,8 +691,13 @@ impl Runtime for NativeScript {
             match step.kind {
                 Kind::Text => {
                     assert_eq!(step.payload, PROMPT);
-                    if matches!(self.mode, NativeMode::ReplaceComposer(_)) {
+                    if let NativeMode::ReplaceComposer(reason) = self.mode {
                         assert!(self.frame.lock().unwrap().is_none());
+                        let started = self.wipe_started.lock().unwrap().take().unwrap();
+                        eprintln!(
+                            "{reason:?}: erase and empty proof took {:?}",
+                            started.elapsed()
+                        );
                     }
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
                     if self.mode == NativeMode::MatchingHookDuringPaste {
@@ -701,6 +707,9 @@ impl Runtime for NativeScript {
                 Kind::Key if step.payload != "enter" => {
                     assert!(matches!(self.mode, NativeMode::ReplaceComposer(_)));
                     assert!(!self.armed.load(Ordering::SeqCst));
+                    if first_enter {
+                        *self.wipe_started.lock().unwrap() = Some(std::time::Instant::now());
+                    }
                     let mut frame = self.frame.lock().unwrap();
                     if let Some(text) = frame.as_mut() {
                         match step.payload.as_str() {
@@ -745,6 +754,12 @@ impl Runtime for NativeScript {
 impl ComposerProbe for NativeScript {
     fn read<'a>(&'a self, _: &'a Terminal) -> BoxFut<'a, ComposerState> {
         Box::pin(async {
+            // During an erase redraw the screen can temporarily lose its composer frame.
+            if matches!(self.mode, NativeMode::ReplaceComposer(_))
+                && (1..16).contains(&self.writes.lock().unwrap().len())
+            {
+                return ComposerState::Unreadable;
+            }
             self.frame
                 .lock()
                 .unwrap()
@@ -1198,6 +1213,7 @@ fn run_native_held_by(
             mode,
             writes: Mutex::new(Vec::new()),
             frame: Mutex::new(frame),
+            wipe_started: Mutex::new(None),
             armed: AtomicBool::new(false),
             receipts: PromptReceiptBook::default(),
         });

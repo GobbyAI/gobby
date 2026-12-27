@@ -442,27 +442,12 @@ impl ComposerAttempt for NativeAttempt<'_> {
                 prompt,
             };
             let request = self.request(prompt);
-            // Match the compact wipe's bounded edit sequence. Never send an
-            // interrupt or Enter as part of this pass.
-            let keys = std::iter::once(ComposerKey::Insert)
-                .chain((0..128).flat_map(|_| [ComposerKey::Delete, ComposerKey::KillRight]))
-                .chain((0..128).flat_map(|_| [ComposerKey::Backspace, ComposerKey::KillLeft]));
-            for key in keys {
-                if !matches!(
-                    self.lease
-                        .composer_key(&request, key, self.host.probe, &guard)
-                        .await,
-                    Ok(Some(WriteDelivery::Delivered))
-                ) {
-                    return Ok(false);
-                }
-            }
-            if !self.writable().await
-                || !matches!(
-                    self.lease.probe(self.host.probe).await,
-                    Ok(ComposerState::Empty)
-                )
-            {
+            if !matches!(
+                self.lease
+                    .wipe_composer(&request, self.host.probe, &guard, PROOF_WINDOW, PROOF_POLL)
+                    .await,
+                Ok(true)
+            ) {
                 return Ok(false);
             }
             let mut ledger = self.host.ledger.lock().await;
@@ -620,10 +605,6 @@ impl VerifiedWriteGuard for InitialWipeCheck<'_> {
             let attempt = self.attempt;
             if !matches!(write, VerifiedWrite::Drain)
                 || !attempt.same_pane(terminal)
-                || !matches!(
-                    attempt.lease.probe(attempt.host.probe).await,
-                    Ok(ComposerState::Draft(_) | ComposerState::Empty)
-                )
                 || !attempt.writable().await
             {
                 return false;

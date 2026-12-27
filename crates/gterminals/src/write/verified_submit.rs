@@ -3,7 +3,7 @@
 use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::{
@@ -53,7 +53,6 @@ pub enum VerifiedWrite {
 pub enum ComposerKey {
     Enter,
     EraseLeft(usize),
-    Insert,
     KillLeft,
     KillRight,
     Backspace,
@@ -516,7 +515,6 @@ impl VerifiedSubmitLease<'_> {
                 (VerifiedWrite::Drain, Kind::Input, "\x7f".repeat(count))
             }
             ComposerKey::EraseLeft(_) => return Ok(None),
-            ComposerKey::Insert => (VerifiedWrite::Drain, Kind::Key, "insert".into()),
             ComposerKey::KillLeft => (VerifiedWrite::Drain, Kind::Key, "ctrl_u".into()),
             ComposerKey::KillRight => (VerifiedWrite::Drain, Kind::Key, "ctrl_k".into()),
             ComposerKey::Backspace => (VerifiedWrite::Drain, Kind::Key, "backspace".into()),
@@ -600,6 +598,124 @@ impl VerifiedSubmitLease<'_> {
             }
         }
     }
+
+    /// Erase a composer under an initial continuation's verified write lease.
+    /// A partial or uncertain erase keeps the recovery record for the whole pass.
+    pub async fn wipe_composer(
+        &self,
+        request: &VerifiedSubmitRequest,
+        probe: &dyn ComposerProbe,
+        guard: &dyn VerifiedWriteGuard,
+        proof_window: Duration,
+        proof_poll: Duration,
+    ) -> Result<bool, Refusal> {
+        if request.terminal_id != self.terminal_id {
+            return Err(Refusal::IdempotencyConflict);
+        }
+        let coordinator = self.coordinator.get();
+        let id = self.terminal_id;
+        let terminal = coordinator.require(id).await?;
+        let action = composer_key_action(&request.action_key);
+        if terminal.unresolved_writes.contains_key(&action) {
+            return Ok(false);
+        }
+        let target = coordinator.verified_submit_target(&terminal);
+        let pending_text = terminal.unresolved_writes.get(&request.action_key);
+        if let Some(entry) = pending_text {
+            let digest = fingerprint(
+                &json!(["verified-submit", request.idempotency_key, request.text]).to_string(),
+            );
+            if !allows_enter(entry, &digest, &target) {
+                return Ok(false);
+            }
+        }
+        if !guard.allows(&terminal, VerifiedWrite::Drain).await
+            || !wait_for_composer(probe, &terminal, proof_window, proof_poll, |state| {
+                !matches!(state, ComposerState::Unreadable)
+            })
+            .await
+        {
+            return Ok(false);
+        }
+        let runtime = coordinator.runtime_for(&terminal)?;
+        let digest = fingerprint(
+            &json!([
+                "verified-composer-wipe",
+                target,
+                request.idempotency_key,
+                request.text
+            ])
+            .to_string(),
+        );
+        coordinator
+            .persist(id, &action, Origin::Daemon, Some(&digest), None)
+            .await?;
+
+        // Match the bounded compact wipe without sending Enter or an interrupt.
+        let keys = std::iter::once("insert")
+            .chain((0..128).flat_map(|_| ["delete", "ctrl_k"]))
+            .chain((0..128).flat_map(|_| ["backspace", "ctrl_u"]));
+        for (index, key) in keys.enumerate() {
+            let step = Step {
+                kind: Kind::Key,
+                payload: key.into(),
+                submit: false,
+            };
+            let result = self
+                .dispatch(
+                    runtime,
+                    &terminal,
+                    step,
+                    VerifiedWrite::Drain,
+                    Some((guard, &terminal)),
+                )
+                .await;
+            if index == 0
+                && (result.is_none()
+                    || matches!(&result, Some(Err(failure)) if failure.stage == Stage::None))
+            {
+                coordinator.clear(id, &action).await?;
+            }
+            match result {
+                Some(Ok(Delivery::Delivered)) => {}
+                Some(Err(failure)) => return Err(Refusal::Write(failure)),
+                _ => return Ok(false),
+            }
+        }
+
+        if !wait_for_composer(probe, &terminal, proof_window, proof_poll, |state| {
+            matches!(state, ComposerState::Empty)
+        })
+        .await
+            || !guard.allows(&terminal, VerifiedWrite::Drain).await
+        {
+            return Ok(false);
+        }
+        if pending_text.is_some() {
+            coordinator.clear(id, &request.action_key).await?;
+        }
+        coordinator.clear(id, &action).await?;
+        Ok(true)
+    }
+}
+
+async fn wait_for_composer(
+    probe: &dyn ComposerProbe,
+    terminal: &Terminal,
+    window: Duration,
+    poll: Duration,
+    accepts: impl Fn(ComposerState) -> bool,
+) -> bool {
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        if let Ok(state) = timeout_at(deadline, probe.read(terminal)).await
+            && accepts(state)
+        {
+            return true;
+        }
+        sleep_until(deadline.min(Instant::now() + poll)).await;
+    }
+    false
 }
 
 fn composer_key_action(action: &str) -> String {
