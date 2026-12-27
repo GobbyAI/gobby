@@ -51,6 +51,7 @@ use crate::unhealthy_ports;
 
 #[cfg(unix)]
 mod snapshot;
+mod stop_join;
 mod waits;
 
 const ENVELOPE: &str = "n-1767225600000-cut-end";
@@ -311,33 +312,35 @@ impl Lifetime {
     async fn pass(&self) -> anyhow::Result<(u64, u64)> {
         let pass = self.drain.drain_once(HORIZON);
         #[cfg(unix)]
-        let pass = async {
-            if let Some(worker) = &self.replay_worker {
-                let mut peer = worker.peer.lock().await;
-                let before = self.end.decisions_started.load(Ordering::Relaxed);
-                let mut requests = 0;
-                tokio::pin!(pass);
-                let result = loop {
-                    tokio::select! {
-                        biased;
-                        () = answer_replay_worker(&mut peer) => requests += 1,
-                        result = &mut pass => break result,
-                    }
-                };
-                let decisions = self.end.decisions_started.load(Ordering::Relaxed) - before;
-                assert_eq!(
-                    requests, decisions,
-                    "spawn checks for the admitted replay decisions"
-                );
-                result
-            } else {
-                pass.await
-            }
-        };
+        let pass = self.answer_spawn_checks(pass);
         let fields = pass
             .await
             .map_err(|error| anyhow::anyhow!("the drain pass failed: {error:?}"))?;
         Ok((fields.replayed, fields.residue_hook_count))
+    }
+
+    #[cfg(unix)]
+    async fn answer_spawn_checks<T>(&self, pass: impl Future<Output = T>) -> T {
+        let Some(worker) = &self.replay_worker else {
+            return pass.await;
+        };
+        let mut peer = worker.peer.lock().await;
+        let before = self.end.decisions_started.load(Ordering::Relaxed);
+        let mut requests = 0;
+        tokio::pin!(pass);
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = answer_replay_worker(&mut peer) => requests += 1,
+                result = &mut pass => break result,
+            }
+        };
+        let decisions = self.end.decisions_started.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            requests, decisions,
+            "spawn checks for the admitted replay decisions"
+        );
+        result
     }
 }
 
@@ -2272,6 +2275,24 @@ struct ReplayWorker {
 }
 
 #[cfg(unix)]
+impl ReplayWorker {
+    fn install(handles: &mut LaneHandles) -> anyhow::Result<Self> {
+        use tokio::sync::{mpsc, watch};
+
+        let (link, peer) = crate::lifecycle::worker_channel::WorkerLink::test_pair()?;
+        let (retire, _retires) = mpsc::unbounded_channel();
+        let session = WorkerSession::new(1).expect("the fixture worker generation is nonzero");
+        let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
+        let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
+        handles.worker_ops = Arc::new(WorkerOps::new(watch::channel(Some(ops)).1));
+        Ok(Self {
+            peer: peer.into(),
+            _driver: driver,
+        })
+    }
+}
+
+#[cfg(unix)]
 async fn answer_replay_worker(peer: &mut tokio::net::UnixStream) {
     use tokio::io::AsyncWriteExt;
 
@@ -2306,24 +2327,14 @@ fn dead_replay_lifetime(
 ) -> anyhow::Result<Lifetime> {
     #[cfg(unix)]
     {
-        use tokio::sync::{mpsc, watch};
-
         let mut handles = handles;
-        let (link, peer) = crate::lifecycle::worker_channel::WorkerLink::test_pair()?;
-        let (retire, _retires) = mpsc::unbounded_channel();
-        let session = WorkerSession::new(1).expect("the fixture worker generation is nonzero");
-        let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
-        let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
-        handles.worker_ops = Arc::new(WorkerOps::new(watch::channel(Some(ops)).1));
+        let worker = ReplayWorker::install(&mut handles)?;
         let progress = Arc::new(StartupProgress::new());
         progress.mark_recovery_ready();
         let extensions = terminal_proof_extensions(Presence::Absent, progress);
         let mut lifetime =
             Lifetime::over_extensions(fixture, hold, handles, processor, extensions)?;
-        lifetime.replay_worker = Some(ReplayWorker {
-            peer: peer.into(),
-            _driver: driver,
-        });
+        lifetime.replay_worker = Some(worker);
         Ok(lifetime)
     }
     #[cfg(not(unix))]

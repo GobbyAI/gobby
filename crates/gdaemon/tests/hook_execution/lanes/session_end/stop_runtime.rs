@@ -7,10 +7,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::route_family::RouteFamily;
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout};
+use tracing::instrument::WithSubscriber;
 
 use super::PROMPT;
 use super::daemon::{
@@ -40,8 +41,19 @@ impl ConfigEpochSource for NoStoredEpoch {
 pub(super) struct StopRuntime {
     pub(super) control: StopControl,
     owner: tokio::task::JoinHandle<Result<()>>,
-    pub(super) shutdown: watch::Sender<bool>,
     _home: tempfile::TempDir,
+}
+
+/// Whether the pool still takes a guarded write.
+pub(super) async fn fence_open(pool: &Pool) -> Result<bool> {
+    let outcome: Result<u64, TransactionError> = pool
+        .transaction(None, async |tx| tx.execute("SELECT 1", &[]).await)
+        .await;
+    match outcome {
+        Ok(_) => Ok(true),
+        Err(TransactionError::Stale(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl Drop for StopRuntime {
@@ -59,7 +71,7 @@ impl StopRuntime {
         family: &'static dyn RouteFamily<FrontDoorState>,
         activated: &Notify,
         worker: Option<&str>,
-    ) -> Result<(Self, watch::Receiver<BackendStatus>)> {
+    ) -> Result<(Self, watch::Receiver<BackendStatus>, watch::Sender<bool>)> {
         let home = tempfile::tempdir()?;
         let lease_pool = Arc::new(Pool::build(
             database_url,
@@ -133,19 +145,22 @@ impl StopRuntime {
         let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
         let (stop, shutdown) = watch::channel(false);
         let owner_home = home.path().to_owned();
-        let owner = tokio::spawn(async move {
-            state
-                .run(
-                    supervisor,
-                    shutdown,
-                    bootstrap,
-                    terminals,
-                    owner_home,
-                    (families, Default::default()),
-                    None,
-                )
-                .await
-        });
+        let owner = tokio::spawn(
+            async move {
+                state
+                    .run(
+                        supervisor,
+                        shutdown,
+                        bootstrap,
+                        terminals,
+                        owner_home,
+                        (families, Default::default()),
+                        None,
+                    )
+                    .await
+            }
+            .with_current_subscriber(),
+        );
         timeout(PROMPT, activated.notified())
             .await
             .context("the lifetime was never admitted")?;
@@ -153,10 +168,10 @@ impl StopRuntime {
             Self {
                 control,
                 owner,
-                shutdown: stop,
                 _home: home,
             },
             worker,
+            stop,
         ))
     }
 

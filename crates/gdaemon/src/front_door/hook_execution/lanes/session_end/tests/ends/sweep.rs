@@ -30,14 +30,17 @@ use crate::hook_session_end::{RowEndedRun, SessionEndRelease, SessionEndReleases
 /// A run of the fixture's machine that the moved session is bound to instead.
 const ANOTHER_RUN: &str = "5e5d0000-0000-4000-8000-0000000000a9";
 
-struct AllowEnd;
+pub(super) struct AllowEnd(pub(super) Option<Arc<std::sync::atomic::AtomicUsize>>);
 
 impl RuleDriver for AllowEnd {
     fn evaluate<'a>(
         &'a self,
         _: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(async {
+        Box::pin(async move {
+            if let Some(calls) = &self.0 {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(DriverOutcome {
                 response: Default::default(),
                 eager_changes: Default::default(),
@@ -90,11 +93,13 @@ pub(super) fn hook_door_with_extensions(
     )?;
     let (config_publisher, config) = config_channel(handles.config.borrow().clone());
     let publisher = Arc::clone(&handles.publisher);
-    extensions.insert(RulePass {
-        driver: Arc::new(AllowEnd),
-        tools: handles.tools.clone(),
-        activation: Arc::new(UnboundActivation),
-    });
+    if extensions.get::<RulePass>().is_none() {
+        extensions.insert(RulePass {
+            driver: Arc::new(AllowEnd(None)),
+            tools: handles.tools.clone(),
+            activation: Arc::new(UnboundActivation),
+        });
+    }
     extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries.clone());
     extensions.insert(receipt_store(Arc::clone(&fixture.pool)));
     if overrides.is_some() {
