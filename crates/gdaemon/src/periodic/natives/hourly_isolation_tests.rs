@@ -859,7 +859,8 @@ async fn hourly_expiry_keeps_legacy_worktree_with_unknown_target() -> Result<()>
 
 #[cfg(unix)]
 #[tokio::test]
-async fn hourly_expiry_removes_worktree_merged_only_into_the_recorded_landing_branch() -> Result<()> {
+async fn hourly_expiry_removes_worktree_merged_only_into_the_recorded_landing_branch() -> Result<()>
+{
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
     let checkout = fixture.checkout(Kind::Worktree, "train-member")?;
@@ -908,6 +909,41 @@ async fn hourly_expiry_removes_worktree_merged_only_into_the_recorded_landing_br
     git(
         &fixture.source,
         &["show-ref", "--verify", "--quiet", "refs/heads/train"],
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hourly_expiry_keeps_a_worktree_when_its_branch_is_the_landing_target() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "landing-itself")?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "landing-itself", &checkout)
+        .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET cleanup_target_branch='landing-itself' WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+
+    assert!(checkout.exists());
+    assert_eq!(fixture.rows(Kind::Worktree).await?.len(), 1);
+    git(
+        &fixture.source,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/landing-itself",
+        ],
     )?;
     Ok(())
 }

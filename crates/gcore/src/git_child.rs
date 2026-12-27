@@ -62,6 +62,7 @@ pub fn run_git_without_fetching(
 pub fn run_git_for_local_removal(
     root: &Path,
     args: &[OsString],
+    stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {
     let overlay = [
@@ -84,7 +85,7 @@ pub fn run_git_for_local_removal(
     .into_iter()
     .chain(args.iter().cloned())
     .collect::<Vec<_>>();
-    run_git_with_overlay(root, &args, None, timeout, overlay)
+    run_git_with_overlay(root, &args, stdin, timeout, overlay)
 }
 
 /// Run Git with a child-local C locale for callers parsing human-readable output.

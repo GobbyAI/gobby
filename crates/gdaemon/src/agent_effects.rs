@@ -350,7 +350,7 @@ fn remove_local(
         .then(|| Instant::now() + Duration::from_secs(60));
     // Admit the hourly Git view before running any ordinary Git command.
     if request.surface == LocalRemovalSurface::HourlyExpiry
-        && deadline.is_some_and(|deadline| !expiry_safety::all_work_merged(request, deadline))
+        && deadline.is_some_and(|deadline| expiry_safety::merge_proof(request, deadline).is_none())
     {
         return refused(
             "Cannot prove that all checkout work is saved and merged",
@@ -454,20 +454,20 @@ fn remove_clone(request: &LocalWorkspaceRemove, deadline: Option<Instant>) -> Lo
 fn expiry_removal_guard(
     request: &LocalWorkspaceRemove,
     deadline: Instant,
-) -> Result<(), LocalRemoveOutcome> {
-    if !expiry_safety::all_work_merged(request, deadline) {
+) -> Result<expiry_safety::MergeProof, LocalRemoveOutcome> {
+    let Some(proof) = expiry_safety::merge_proof(request, deadline) else {
         return Err(refused(
             "Cannot prove that all checkout work is saved and merged",
             "checkout_expiry_unproven",
         ));
-    }
+    };
     if !expiry_safety::cwd_unoccupied(&request.path, deadline) {
         return Err(refused(
             "A live process is using the worktree",
             "worktree_in_use",
         ));
     }
-    Ok(())
+    Ok(proof)
 }
 
 fn remove_worktree(
@@ -728,12 +728,29 @@ fn remove_worktree(
             );
         }
     }
-    if exists {
-        if let Some(deadline) = deadline
-            && let Err(outcome) = expiry_removal_guard(request, deadline)
-        {
-            return outcome;
+    let expiry_branch = if let Some(deadline) = deadline {
+        match expiry_removal_guard(request, deadline) {
+            Ok(expiry_safety::MergeProof(Some(proof))) => {
+                if !proof.branch_available(source, Some(&registration), deadline) {
+                    return refused(
+                        "Cannot prove the branch is unused by other checkouts",
+                        "worktree_branch_in_use",
+                    );
+                }
+                Some((proof, deadline))
+            }
+            Ok(expiry_safety::MergeProof(None)) => {
+                return refused(
+                    "Worktree branch proof is unavailable",
+                    "checkout_expiry_unproven",
+                );
+            }
+            Err(outcome) => return outcome,
         }
+    } else {
+        None
+    };
+    if exists {
         let mut args = vec!["worktree", "remove"];
         if force_tree {
             args.push("--force");
@@ -747,14 +764,11 @@ fn remove_worktree(
             );
         }
     }
-    // Interactive deletion uses its explicit merge proof or force option. Unattended
-    // expiry also honors Git's own branch deletion check.
-    let branch_delete = if request.surface == LocalRemovalSurface::HourlyExpiry {
-        "-d"
-    } else {
-        "-D"
-    };
-    if !git_ok(source, &["branch", branch_delete, "--", branch]) {
+    if let Some((proof, deadline)) = expiry_branch {
+        if let Err(outcome) = proof.remove(source, deadline) {
+            return outcome;
+        }
+    } else if !git_ok(source, &["branch", "-D", "--", branch]) {
         return incomplete(
             "Git branch deletion failed",
             "worktree_removal_incomplete",
@@ -784,9 +798,7 @@ fn remove_worktree(
 
 fn worktree_git(root: &Path, args: &[&str], deadline: Option<Instant>) -> Option<GitOutput> {
     if let Some(deadline) = deadline {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let args = args.iter().copied().map(Into::into).collect::<Vec<_>>();
-        return run_git_for_local_removal(root, &args, remaining.min(Duration::from_secs(30))).ok();
+        return removal_git(root, args, None, deadline);
     }
     let output = git(root, args).ok()?;
     Some(GitOutput {
@@ -797,6 +809,17 @@ fn worktree_git(root: &Path, args: &[&str], deadline: Option<Instant>) -> Option
         stdout: output.stdout,
         stderr: output.stderr,
     })
+}
+
+fn removal_git(
+    root: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    deadline: Instant,
+) -> Option<GitOutput> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let args = args.iter().copied().map(Into::into).collect::<Vec<_>>();
+    run_git_for_local_removal(root, &args, stdin, remaining.min(Duration::from_secs(30))).ok()
 }
 
 /// Remove only the admitted relative entry, using no-follow directory descriptors for every
