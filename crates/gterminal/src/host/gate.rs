@@ -31,6 +31,16 @@ pub(crate) fn run(argv: Vec<OsString>) -> ! {
     if injected_fault("setsid") {
         fail("setsid", io::Error::from_raw_os_error(libc::EINVAL));
     }
+    if injected_fault("before-setsid") {
+        // Holds in the host's session until a signal or the host's own exit.
+        let host = unsafe { libc::getppid() };
+        while unsafe { libc::getppid() } == host {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        unsafe {
+            libc::_exit(127);
+        }
+    }
     if unsafe { libc::setsid() } < 0 {
         fail("setsid", io::Error::last_os_error());
     }

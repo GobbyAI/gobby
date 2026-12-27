@@ -114,4 +114,74 @@ mod tests {
     fn shutdown_liveness_treats_missing_process_as_gone() {
         assert!(!process_alive_for_shutdown(7, 7, false, |_| false));
     }
+
+    /// Runs `script` in a session of its own, so a shutdown here can reach
+    /// nothing but the script's processes.
+    #[cfg(unix)]
+    fn session_leader(script: &str) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().expect("spawn session leader")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_ends_descendants_in_other_process_groups() {
+        use std::io::BufRead;
+
+        let mut leader = session_leader("set -m; sleep 60 & echo $!; exec sleep 60");
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().expect("leader stdout"))
+            .read_line(&mut line)
+            .expect("read descendant pid");
+        let descendant: u32 = line.trim().parse().expect("descendant pid");
+        // SAFETY: getpgid only reads process state.
+        let group = unsafe { libc::getpgid(descendant as libc::pid_t) };
+        assert_eq!(group, descendant as libc::pid_t, "own process group");
+
+        shutdown_pane_processes(PaneId::from_raw(1), leader.id(), None);
+
+        let ended = wait_for_processes_to_exit(
+            &[descendant],
+            leader.id(),
+            None,
+            std::time::Duration::from_secs(5),
+        );
+        let status = leader.wait().expect("reap leader");
+        assert!(!status.success(), "leader was signalled: {status}");
+        assert!(ended, "descendant {descendant} outlived its pane");
+    }
+
+    /// The live process stands in for one that took over a reaped child's pid.
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_leaves_the_pid_of_a_reaped_child_alone() {
+        let mut stranger = session_leader("exec sleep 60");
+
+        shutdown_pane_processes(
+            PaneId::from_raw(1),
+            stranger.id(),
+            Some(&AtomicBool::new(true)),
+        );
+
+        let status = stranger.try_wait().expect("poll stranger");
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+        assert_eq!(status, None, "shutdown signalled a reaped child's pid");
+    }
 }
