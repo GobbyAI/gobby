@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gobby_core::acp::CallbackError;
 use gobby_core::acp::claude::{ClaudeControlCallback, ClaudeControlRequest};
+use gobby_core::postgres_pool::FenceCapture;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::timeout;
@@ -28,6 +29,8 @@ const CONTEXT_FAILED: &str = "Session context is unavailable";
 pub(super) struct Turn {
     pub callbacks: Callbacks,
     pub request_id: String,
+    /// The daemon's write lease as the turn began. Every commit of the turn runs under it.
+    pub lease: FenceCapture,
     /// Context the prompt hook still has to send.
     pub parts: Mutex<Vec<String>>,
     /// Held while an answer takes from the queue and while the queue is stored.
@@ -155,7 +158,8 @@ impl Chat {
             return;
         }
         // A tool decision waits for this, and the CLI waits for the decision.
-        let report = self.port.transcript(&self.target, "", Path::new(path));
+        let session = input["session_id"].as_str().unwrap_or_default();
+        let report = self.port.transcript(&self.target, session, Path::new(path));
         if !matches!(timeout(TRANSCRIPT_LIMIT, report).await, Ok(Ok(()))) {
             self.state().transcript_reported = false;
         }
