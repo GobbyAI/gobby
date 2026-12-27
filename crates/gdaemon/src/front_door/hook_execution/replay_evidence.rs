@@ -27,6 +27,7 @@ use crate::codex_thread_seat::ThreadSeat;
 pub(in crate::front_door::hook_execution) struct DeliveryCaller {
     pub peer: Option<VerifiedSocketPeer>,
     pub claim: Option<ProvenCli>,
+    pub cli_launch_run: Option<AdmittedLaunchRun>,
     pub launch_run: Option<AdmittedLaunchRun>,
     /// The claim brought the session back.
     pub revived: bool,
@@ -43,7 +44,33 @@ pub(in crate::front_door::hook_execution) struct AdmittedLaunchRun {
     pub source: String,
 }
 
+impl AdmittedLaunchRun {
+    pub(in crate::front_door::hook_execution) fn matches_row(
+        &self,
+        row: &gobby_sessions::model::SessionRow,
+    ) -> bool {
+        row.agent_run_id == Some(self.run)
+            && row.id == self.session
+            && row.machine_id == self.machine
+            && row.project_id == self.project
+            && row.source == self.source
+    }
+}
+
 impl DeliveryCaller {
+    pub(in crate::front_door::hook_execution) fn matches_launch_start(
+        &self,
+        row: &gobby_sessions::model::SessionRow,
+        bound: Option<Uuid>,
+    ) -> bool {
+        if self.launch_run.is_some() {
+            return bound == Some(row.id);
+        }
+        self.cli_launch_run
+            .as_ref()
+            .is_some_and(|claim| claim.matches_row(row))
+    }
+
     pub(super) fn new(
         peer: Option<VerifiedSocketPeer>,
         proven: Option<&ProvenClaim>,
@@ -52,6 +79,7 @@ impl DeliveryCaller {
         Self {
             peer,
             claim: proven.and_then(ProvenClaim::owner),
+            cli_launch_run: None,
             launch_run: None,
             revived: proven.is_some_and(ProvenClaim::revived),
             seat,

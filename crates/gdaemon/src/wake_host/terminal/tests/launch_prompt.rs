@@ -248,6 +248,8 @@ async fn launch_submit_does_not_confirm_when_the_final_reply_fails() -> Result<(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartCaller {
     Cli,
+    CliWithoutClaim,
+    CliReplay,
     Managed,
     FreshManaged,
     DifferentLiveOwner,
@@ -261,6 +263,15 @@ enum StartCaller {
     ClaimWithOtherRun,
     BlockedSubmit,
     ReplyFailure,
+}
+
+#[tokio::test]
+async fn an_unclaimed_or_replayed_cli_start_does_not_signal_launch() -> Result<()> {
+    for caller in [StartCaller::CliWithoutClaim, StartCaller::CliReplay] {
+        let (started, _) = door_start(true, caller).await?;
+        assert!(!started, "{caller:?}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -290,7 +301,11 @@ async fn door_start(
         caller,
         StartCaller::ClaimWithoutRun | StartCaller::ClaimWithOtherRun
     );
-    let managed = caller != StartCaller::Cli && !wrong_bound_run;
+    let managed = !wrong_bound_run
+        && !matches!(
+            caller,
+            StartCaller::Cli | StartCaller::CliWithoutClaim | StartCaller::CliReplay
+        );
     let verified = managed && caller != StartCaller::HeaderOnly;
     let admitted = matches!(
         caller,
@@ -472,9 +487,10 @@ async fn door_start(
                 iat: 0,
                 exp: i64::MAX,
             }),
-            key_machine: (!managed).then(|| LOCAL.to_string()),
+            key_machine: (!managed && caller != StartCaller::CliWithoutClaim)
+                .then(|| LOCAL.to_string()),
             agent_run: managed,
-            replayed: caller == StartCaller::Replay,
+            replayed: matches!(caller, StartCaller::Replay | StartCaller::CliReplay),
             interaction_authority: None,
             peer: (caller != StartCaller::NoPeer).then(|| peer.clone()),
             scope: EpochScope::Local,
@@ -1785,6 +1801,20 @@ async fn launch_draft_settlement_returns_when_its_pane_is_replaced() -> Result<(
     let launch::Delivery::OperatorDraft(bound) = prompt.deliver(deadline).await else {
         anyhow::bail!("expected the old pane's operator draft");
     };
+    let outgoing_messages = async || -> Result<Vec<Uuid>> {
+        Ok(pool
+            .get()
+            .await?
+            .query(
+                "SELECT id FROM inter_session_messages WHERE from_session = $1 ORDER BY id",
+                &[&identity.child_session_id],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect())
+    };
+    let messages_before_replacement = outgoing_messages().await?;
     rig.pane
         .execute(
             "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = $1",
@@ -1802,16 +1832,15 @@ async fn launch_draft_settlement_returns_when_its_pane_is_replaced() -> Result<(
         .get()
         .await?
         .query_one(
-            "SELECT r.error, r.resume_metadata_json ->> 'native_spawn_phase', t.attempt_generation,
-            (SELECT count(*) FROM inter_session_messages WHERE from_session = $2)
+            "SELECT r.error, r.resume_metadata_json ->> 'native_spawn_phase', t.attempt_generation
          FROM agent_runs r JOIN terminals t ON t.id = r.terminal_id WHERE r.id = $1",
-            &[&identity.run_id, &identity.child_session_id],
+            &[&identity.run_id],
         )
         .await?;
     assert_eq!(row.get::<_, Option<String>>(0), None);
     assert_eq!(row.get::<_, Option<&str>>(1), Some("prompt"));
     assert_eq!(row.get::<_, i32>(2), bound.attempt_generation + 1);
-    assert_eq!(row.get::<_, i64>(3), 0);
+    assert_eq!(outgoing_messages().await?, messages_before_replacement);
     assert!(stop.0.lock().unwrap().is_empty());
     assert!(rig.pane.writes().is_empty());
     Ok(())

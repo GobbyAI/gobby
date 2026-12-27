@@ -158,19 +158,32 @@ fn a_lease_keeps_an_uncertain_login_and_retries_proven_absence_after_restart() -
             });
             binding.send_replace(Some(test_host(pool, &successor)?));
             let _ = call(registry, PARENT, args.clone()).await?;
-            assert_eq!(run_status(pool, run).await?, "cancelled");
-            let pending_retirement: bool = pool
-                .get()
-                .await?
-                .query_one(
-                    "SELECT COALESCE(resume_metadata_json->>'native_spawn_phase' = 'retire', false)
+            let retirement_phase = async || -> Result<Option<String>> {
+                Ok(pool
+                    .get()
+                    .await?
+                    .query_one(
+                        "SELECT resume_metadata_json->>'native_spawn_phase'
                      FROM agent_runs WHERE id = $1",
-                    &[&run],
-                )
-                .await?
-                .get(0);
-            let retry_was_recorded =
-                successor.revoke_needs_retry.load(Ordering::SeqCst) && pending_retirement;
+                        &[&run],
+                    )
+                    .await?
+                    .get(0))
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(25));
+                loop {
+                    poll.tick().await;
+                    if successor.revoke_needs_retry.load(Ordering::SeqCst)
+                        && retirement_phase().await?.as_deref() == Some("retire")
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await
+            .context("the failed revoke was not recorded")??;
+            assert_eq!(run_status(pool, run).await?, "cancelled");
             assert!(role_can_login(pool, &login.role_name).await?);
             assert_eq!(successor.cleanup_count.load(Ordering::SeqCst), 0);
 
@@ -184,14 +197,34 @@ fn a_lease_keeps_an_uncertain_login_and_retries_proven_absence_after_restart() -
             });
             binding.send_replace(Some(test_host(pool, &restarted)?));
             let _ = call(registry, PARENT, args).await?;
-            let stands = role_can_login(pool, &login.role_name).await?;
-            if stands {
+            let retired = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(25));
+                loop {
+                    poll.tick().await;
+                    if !role_can_login(pool, &login.role_name).await?
+                        && !login.bootstrap_path.exists()
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await;
+            if retired.is_err() {
+                let phase = retirement_phase().await?;
+                let stands = role_can_login(pool, &login.role_name).await?;
+                let bootstrap_exists = login.bootstrap_path.exists();
                 issuer
                     .revoke(run, None, "synthetic-fixture-cleanup")
                     .await?;
+                anyhow::bail!(
+                    "retirement did not finish: phase {phase:?}, role can login {stands}, bootstrap exists {bootstrap_exists}"
+                );
             }
-            assert!(retry_was_recorded, "the failed revoke was not recorded");
-            assert!(!stands, "the retired attempt's role still accepts logins");
+            retired??;
+            assert!(
+                !role_can_login(pool, &login.role_name).await?,
+                "the retired attempt's role still accepts logins"
+            );
             assert!(!login.bootstrap_path.exists());
             Ok(())
         },

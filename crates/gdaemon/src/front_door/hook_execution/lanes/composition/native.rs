@@ -233,18 +233,14 @@ impl DoorHandlers<'_> {
             && row.project_id == self.project
             && row.source == event.source.as_str()
             && row.external_id == event.session_id
-            && row.agent_run_id == Some(run.run)
-            && row.id == run.session
-            && row.machine_id == run.machine
-            && row.project_id == run.project
-            && row.source == run.source)
-            .then_some((
-                run,
-                StartupPin {
-                    cli_pid: *cli_pid,
-                    cli_create_time: start.legacy_seconds(),
-                },
-            ))
+            && run.matches_row(row))
+        .then_some((
+            run,
+            StartupPin {
+                cli_pid: *cli_pid,
+                cli_create_time: start.legacy_seconds(),
+            },
+        ))
     }
 
     fn admitted_launch_run(&self, row: &SessionRow, event: &HookEvent) -> Option<Uuid> {
@@ -498,13 +494,11 @@ impl DoorHandlers<'_> {
             && !self.delivery.is_detached_replay()
             && let Some(host) = &lanes.launch_attention
             && let Some(session) = result.metadata.get("session_id").and_then(Value::as_str)
-            && self
-                .bound
-                .is_some_and(|row| Uuid::parse_str(session) == Ok(row.id))
             && let Some(project) = result.metadata.get("project_id").and_then(Value::as_str)
             && let Ok(project) = Uuid::parse_str(project)
             && let Some(row) = proven_row(self.rows, Some(session), handles.hub).await
             && row.project_id == project
+            && caller.matches_launch_start(&row, self.bound.map(|bound| bound.id))
             && let Some(run) = self.admitted_launch_run(&row, event)
         {
             host.observe_launch_start(row.id, project, event, run);
