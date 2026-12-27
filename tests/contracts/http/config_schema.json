@@ -2270,6 +2270,16 @@
           "default": 1440,
           "description": "Maximum duration for bounded cron actions"
         },
+        "cron.shell_pipe_drain_grace_ms": {
+          "type": "integer",
+          "namespace": "cron",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 50,
+          "description": "Maximum milliseconds to wait for native shell output to close after stopping"
+        },
         "cron.stale_run_grace_seconds": {
           "type": "integer",
           "namespace": "cron",
