@@ -6,7 +6,6 @@
 
 use std::convert::Infallible;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,12 +17,15 @@ use bytes::Bytes;
 use futures_util::stream;
 use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
-use super::hmr::{Answer, Dial, Head, Vite, assert_waited, skip, v4, within};
+use super::hmr::{
+    Answer, Dial, Head, ReservedVitePort, Vite, assert_waited, available_loopbacks, skip, v4,
+    within,
+};
 use crate::ui_serving::dev_proxy;
 
 /// Python's 502 (`_app_ui.py:264-266`).
@@ -825,7 +827,7 @@ async fn no_env_proxy() {
 /// `localhost` is either loopback address, and Vite may listen on one of them alone.
 #[tokio::test]
 async fn vite_reached_on_either_loopback_address() {
-    for ip in [v4(), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+    for ip in available_loopbacks() {
         let written = String::from_utf8(ok()).expect("an ASCII answer");
         let vite = Vite::start(ip, Answer::Write(written)).await;
         let answered = answer(ask(get("/x"), vite.port)).await;
@@ -878,11 +880,8 @@ async fn client_disconnect_499() {
 /// A connection nobody takes is `httpx.ConnectError` (`_app_ui.py:264-266`).
 #[tokio::test]
 async fn upstream_down_502() {
-    let unbound = {
-        let listener = TcpListener::bind((v4(), 0)).await.expect("bind");
-        listener.local_addr().expect("address").port()
-    };
-    let answered = answer(ask(get("/x"), unbound)).await;
+    let unbound = ReservedVitePort::new(v4());
+    let answered = answer(ask(get("/x"), unbound.port())).await;
     assert_eq!(answered.text(), UNAVAILABLE);
 }
 

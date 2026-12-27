@@ -17,7 +17,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
@@ -124,16 +124,82 @@ pub(super) struct Vite {
     pub(super) dials: mpsc::UnboundedReceiver<Dial>,
 }
 
-impl Vite {
-    pub(super) async fn start(ip: IpAddr, answer: Answer) -> Vite {
-        let listener = TcpListener::bind((ip, 0)).await.expect("bind a stub Vite");
-        Self::from_listener(listener, answer)
+const PORT_ATTEMPTS: usize = 16;
+
+/// A `localhost` port reserved on both loopbacks, with neither socket listening yet.
+pub(super) struct ReservedVitePort {
+    primary: TcpSocket,
+    opposite: Option<TcpSocket>,
+}
+
+impl ReservedVitePort {
+    pub(super) fn new(ip: IpAddr) -> Self {
+        Self::from_socket(bind_loopback(ip, 0).expect("bind a Vite fixture port"))
     }
 
-    fn from_listener(listener: TcpListener, answer: Answer) -> Vite {
-        let port = listener.local_addr().expect("the stub's address").port();
+    fn from_socket(mut primary: TcpSocket) -> Self {
+        let mut retries = PORT_ATTEMPTS - 1;
+        loop {
+            let address = primary.local_addr().expect("the Vite fixture address");
+            let opposite_ip = if address.is_ipv4() { v6() } else { v4() };
+            let opposite = match bind_loopback(opposite_ip, address.port()) {
+                Ok(opposite) => Some(opposite),
+                Err(error) if opposite_ip.is_ipv6() && ipv6_unavailable(&error) => None,
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && retries > 0 => {
+                    retries -= 1;
+                    primary =
+                        bind_loopback(address.ip(), 0).expect("bind another Vite fixture port");
+                    continue;
+                }
+                Err(error) => panic!("reserve Vite fixture port on {opposite_ip}: {error}"),
+            };
+            return Self { primary, opposite };
+        }
+    }
+
+    pub(super) fn port(&self) -> u16 {
+        self.primary
+            .local_addr()
+            .expect("the Vite fixture address")
+            .port()
+    }
+}
+
+fn bind_loopback(ip: IpAddr, port: u16) -> io::Result<TcpSocket> {
+    let socket = if ip.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.bind(SocketAddr::new(ip, port))?;
+    Ok(socket)
+}
+
+fn ipv6_unavailable(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EAFNOSUPPORT) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+    )
+}
+
+impl Vite {
+    pub(super) async fn start(ip: IpAddr, answer: Answer) -> Vite {
+        Self::serve(ReservedVitePort::new(ip), answer)
+    }
+
+    fn serve(sockets: ReservedVitePort, answer: Answer) -> Vite {
+        let port = sockets.port();
+        let listener = sockets
+            .primary
+            .listen(128)
+            .expect("listen on the stub Vite port");
         let (seen, dials) = mpsc::unbounded_channel();
         tokio::spawn(async move {
+            let _opposite = sockets.opposite;
             while let Ok((mut stream, _)) = listener.accept().await {
                 let request = Head::read(&mut stream).await;
                 let key = request.get("sec-websocket-key").unwrap_or_default();
@@ -174,22 +240,35 @@ pub(super) fn v4() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
+fn v6() -> IpAddr {
+    IpAddr::V6(Ipv6Addr::LOCALHOST)
+}
+
+pub(super) fn available_loopbacks() -> impl Iterator<Item = IpAddr> {
+    let ipv6 = match bind_loopback(v6(), 0) {
+        Ok(_) => Some(v6()),
+        Err(error) if ipv6_unavailable(&error) => None,
+        Err(error) => panic!("probe IPv6 loopback: {error}"),
+    };
+    std::iter::once(v4()).chain(ipv6)
+}
+
 #[tokio::test]
 async fn vite_avoids_a_port_occupied_on_the_other_loopback() {
-    let ip = Ipv6Addr::LOCALHOST;
-    for _ in 0..16 {
+    let ip = v6();
+    for _ in 0..PORT_ATTEMPTS {
         let opposite = match TcpListener::bind((ip, 0)).await {
             Ok(listener) => listener,
-            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => return,
+            Err(error) if ipv6_unavailable(&error) => return,
             Err(error) => panic!("bind the IPv6 collision fixture: {error}"),
         };
         let occupied = opposite.local_addr().expect("the occupied address").port();
-        let listener = match TcpListener::bind((v4(), occupied)).await {
-            Ok(listener) => listener,
+        let primary = match bind_loopback(v4(), occupied) {
+            Ok(socket) => socket,
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
             Err(error) => panic!("bind the IPv4 collision fixture: {error}"),
         };
-        let vite = Vite::from_listener(listener, Answer::Silent);
+        let vite = Vite::serve(ReservedVitePort::from_socket(primary), Answer::Silent);
         assert_ne!(vite.port, occupied, "reuse of the opposite family's port");
         let refused = within(
             "the opposite loopback refuses",
@@ -198,6 +277,8 @@ async fn vite_avoids_a_port_occupied_on_the_other_loopback() {
         .await
         .expect_err("reservation must not listen");
         assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        let rebound = bind_loopback(ip, vite.port).expect_err("reservation must hold the port");
+        assert_eq!(rebound.kind(), io::ErrorKind::AddrInUse);
         return;
     }
     panic!("could not arrange a port occupied on both loopback addresses");
@@ -335,12 +416,9 @@ const FORBIDDEN: (&str, Option<&str>, Option<&str>) =
 /// 403 (`websockets_sansio_impl.py:322-336`). A backend that answers no upgrade fails too.
 #[tokio::test]
 async fn upstream_down_handshake_403_empty() {
-    let unbound = {
-        let listener = TcpListener::bind((v4(), 0)).await.expect("bind");
-        listener.local_addr().expect("address").port()
-    };
+    let unbound = ReservedVitePort::new(v4());
     let (head, _stream) = handshake(
-        unbound,
+        unbound.port(),
         "/__vite_hmr",
         &[("Sec-WebSocket-Protocol", "vite-hmr")],
     )
@@ -795,7 +873,7 @@ async fn upstream_targets<'a>(cases: &[(&'a str, &str)]) -> Vec<(&'a str, String
 /// loopback address alone.
 #[tokio::test]
 async fn vite_reached_on_either_loopback_address() {
-    for ip in [v4(), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+    for ip in available_loopbacks() {
         let vite = Vite::start(ip, Answer::Accept(None)).await;
         let (head, _stream) = handshake(vite.port, "/__vite_hmr", &[]).await;
         assert_eq!(head.second(), "101", "Vite on {ip}: {head:?}");
