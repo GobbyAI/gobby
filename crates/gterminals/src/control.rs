@@ -25,6 +25,8 @@ pub enum ControlError {
     NotAuthenticated,
     #[error("host protocol {host:?} is unsupported")]
     UnsupportedProtocol { host: Option<u32> },
+    #[error("host does not support clean spawn environments")]
+    UnsupportedCleanSpawnEnvironment,
     #[error("reply id {actual} does not match request id {expected}")]
     UnexpectedResponseId { expected: String, actual: String },
     #[error("host refused: {error}")]
@@ -128,6 +130,7 @@ pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: String,
     pub env: BTreeMap<String, String>,
+    /// Spawn with exactly `env` on a host that advertises `spawn_clear_env_v1`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub clear_env: bool,
     pub cols: u16,
@@ -585,6 +588,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
     }
 
     pub async fn spawn(&mut self, request: &SpawnRequest) -> Result<SpawnPrepared, ControlError> {
+        if request.clear_env
+            && self.host_epoch.is_some()
+            && !self
+                .capabilities
+                .iter()
+                .any(|capability| capability == "spawn_clear_env_v1")
+        {
+            return Err(ControlError::UnsupportedCleanSpawnEnvironment);
+        }
         let fields = serde_json::to_value(request)
             .map_err(|err| ControlError::Malformed(err.to_string()))?;
         let reply = self.mutating("spawn", fields).await?;

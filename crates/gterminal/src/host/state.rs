@@ -382,6 +382,11 @@ impl HostState {
         if self.draining.load(Ordering::SeqCst) {
             return err("host_draining");
         }
+        let clear_env = match extra.get("clear_env") {
+            None => false,
+            Some(Value::Bool(clear_env)) => *clear_env,
+            Some(_) => return err("invalid_clear_env"),
+        };
         let terminal_id = s(extra, "terminal_id");
         let spawn_key = s(extra, "spawn_key");
         let reservation_id = s(extra, "reservation_id");
@@ -419,6 +424,12 @@ impl HostState {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if clear_env
+            && argv.first().is_some_and(|program| !program.contains('/'))
+            && !env.iter().any(|(name, _)| name == "PATH")
+        {
+            return err("spawn_path_required");
+        }
         let deadline_ms = extra
             .get("commit_deadline_ms")
             .and_then(Value::as_u64)
@@ -435,6 +446,8 @@ impl HostState {
             spawn_key: spawn_key.clone(),
         };
         let fingerprint = spawn_fingerprint(&argv, &env, &cwd, dims, &reservation_id, &reserve_key);
+        // Preserve the legacy fingerprint and distinguish the same spawn in clean mode.
+        let fingerprint = if clear_env { !fingerprint } else { fingerprint };
         // The child waits at the gate until commit, so the theme resolved here
         // answers its first OSC 10/11 query: the spawning client's own theme,
         // else the current ground of the `theme_from` pane (the daemon names
@@ -486,11 +499,11 @@ impl HostState {
         #[cfg(feature = "vt-engine")]
         {
             let child = match spawn_prepared(
-                dims.0,
-                dims.1,
+                dims,
                 &cwd,
                 &argv,
                 &env,
+                clear_env,
                 self.config.scrollback_limits(),
                 spawn_theme.as_ref(),
             ) {
