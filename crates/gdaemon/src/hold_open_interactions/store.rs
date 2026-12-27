@@ -866,6 +866,12 @@ impl PendingInteractionStore {
     pub fn cleanup(&self) {
         self.live().settle_all(&deny("daemon_shutdown"));
     }
+
+    /// Shutdown within `bound`: ends the running work, refuses later work and wakes every
+    /// remaining waiter as [`Self::cleanup`] does.
+    pub async fn stop(self: &Arc<Self>, _bound: Duration) {
+        self.cleanup();
+    }
 }
 
 fn require_worker(

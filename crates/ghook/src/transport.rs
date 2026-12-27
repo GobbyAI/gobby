@@ -14,6 +14,7 @@
 //!     uuid   = random v4
 //! `.tmp` suffix on the intermediate write — never a valid replay target.
 
+use crate::decision::DecisionHook;
 use crate::envelope::Envelope;
 use crate::session_binding;
 use anyhow::{Context, Result};
@@ -32,6 +33,19 @@ fn post_timeout(hook_type: &str) -> Duration {
         "permission-request" => PERMISSION_REQUEST_POST_TIMEOUT,
         _ => POST_TIMEOUT,
     }
+}
+
+/// How long the daemon asks an AGY web-chat tool to wait for a person's answer, in seconds.
+const ANSWER_WAIT_ENV: &str = "GOBBY_HOOK_ANSWER_WAIT_SECONDS";
+
+/// The longer window of an AGY web-chat tool; `None` keeps [`post_timeout`].
+fn web_chat_wait(
+    _source: &str,
+    _hook: Option<DecisionHook>,
+    _web_chat_child: bool,
+    _value: Option<&str>,
+) -> Option<Duration> {
+    None
 }
 const HOOKS_ENDPOINT: &str = "/api/hooks/execute";
 const ENVELOPE_ID_HEADER: &str = "X-Gobby-Envelope-Id";

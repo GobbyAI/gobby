@@ -6,6 +6,37 @@ use std::net::TcpListener;
 use std::thread;
 use tempfile::tempdir;
 
+/// Only an AGY web-chat tool waits for a person. Every other hook, and any unusable value, keeps
+/// the usual window.
+#[test]
+fn only_an_agy_web_chat_tool_waits_for_an_answer() {
+    let tool = Some(DecisionHook::Tool);
+    for (value, seconds) in [("1", 1), ("330", 330), ("600", 600)] {
+        assert_eq!(
+            web_chat_wait("agy", tool, true, Some(value)),
+            Some(Duration::from_secs(seconds))
+        );
+    }
+    for (source, hook, child, value) in [
+        ("agy", tool, false, Some("330")),
+        ("agy", None, true, Some("330")),
+        ("droid", tool, true, Some("330")),
+        ("agy", tool, true, None),
+        ("agy", tool, true, Some("")),
+        ("agy", tool, true, Some("soon")),
+        ("agy", tool, true, Some("NaN")),
+        ("agy", tool, true, Some("-1")),
+        ("agy", tool, true, Some("0")),
+        ("agy", tool, true, Some("601")),
+    ] {
+        assert_eq!(
+            web_chat_wait(source, hook, child, value),
+            None,
+            "{source} {child} {value:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn enqueue_makes_inbox_owner_only() -> anyhow::Result<()> {

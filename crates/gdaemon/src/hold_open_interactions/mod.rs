@@ -40,6 +40,7 @@
 //! - `rebroadcast` leaves out the keys of a payload that is not an object; every payload stored
 //!   here is one.
 
+pub mod answers;
 pub mod binding;
 pub mod publish;
 mod question;
@@ -67,6 +68,8 @@ impl std::error::Error for HoldAuthorityUnavailable {}
 pub use publish::{ConnectionFrames, ConversationLookup, PendingToolFrames, pending_tool_frame};
 pub use store::{Held, NewInteraction, PendingContext, PendingInteractionStore, wait_resolution};
 
+#[cfg(test)]
+mod answers_tests;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
