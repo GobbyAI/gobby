@@ -198,7 +198,8 @@ for path in paths:
                 for field in ("db_delta", "side_effects")
             }
             verdict = http_corpus.classify_replay(case, response, {}, observed=observed)
-            result = {"outcome": verdict.outcome, "pointer": verdict.pointer}
+            outcome = "passed" if verdict.outcome == http_corpus.PASSED else verdict.outcome
+            result = {"outcome": outcome, "pointer": verdict.pointer}
             expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
             if check_no_write and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
                 result["outcome"] = "refusal_changed_memory_rows"
