@@ -572,6 +572,25 @@ mod force_continue_tests {
     }
 
     #[test]
+    fn a_refused_stop_ends_only_at_a_confirmed_limit() {
+        let refused = || {
+            Map::from_iter([
+                ("decision".into(), json!("continue")),
+                ("reason".into(), json!("Review incomplete.")),
+            ])
+        };
+        for count in [None, Some(1), Some(10)] {
+            assert_eq!(strip_unbudgeted_force_continue(refused(), count), refused());
+        }
+        for count in [Some(0), Some(11)] {
+            assert_eq!(
+                strip_unbudgeted_force_continue(refused(), count),
+                Map::new()
+            );
+        }
+    }
+
+    #[test]
     fn unrelated_response_is_unchanged() {
         let original = Map::from_iter([(
             "injectSteps".into(),

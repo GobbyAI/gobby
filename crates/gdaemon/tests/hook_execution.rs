@@ -4345,6 +4345,7 @@ mod agy {
         let bound = Some(SESSION);
         let nothing = json!({});
         let denied = json!({"decision": "deny", "reason": DENY_REASON});
+        let refused = json!({"decision": "continue", "reason": DENY_REASON});
         let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
         // A start's own answer also carries its session banner (agy.py:189-200, :243-244).
         let started = json!({"injectSteps": [
@@ -4408,7 +4409,7 @@ mod agy {
                 local,
                 bound,
                 deny,
-                &nothing,
+                &refused,
             ),
             (
                 "turn end",
@@ -4520,6 +4521,85 @@ mod agy {
             let expected = (Ok((want, false)), expected_asks);
             if observed != expected {
                 wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A refused Stop stands while its count is unknown, as in Python (agy_contract.py:73-80).
+    /// A spent turn, a delivery whose charge was already recorded and a replay end the loop.
+    #[test]
+    fn a_refused_stop_stands_while_its_count_is_unknown() -> Result<()> {
+        let hub = agy_hub()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let refused = || json!({"decision": "continue", "reason": DENY_REASON});
+        let ended = || json!({});
+        let (local, remote) = (EpochScope::Local, node()?);
+        let rows: [(_, _, Option<Prepare>, bool, _); 9] = [
+            (
+                "tenth",
+                local,
+                Some(|| counted(10)),
+                false,
+                receipted(refused()),
+            ),
+            (
+                "eleventh",
+                local,
+                Some(|| counted(11)),
+                false,
+                receipted(ended()),
+            ),
+            (
+                "already recorded",
+                local,
+                Some(prepared),
+                false,
+                receipted(ended()),
+            ),
+            ("no receipt", local, Some(no_receipt), false, refused()),
+            (
+                "store error",
+                local,
+                Some(receipt_store_down),
+                false,
+                refused(),
+            ),
+            ("no store", local, None, false, refused()),
+            ("remote", remote, None, false, refused()),
+            ("replay", local, None, true, ended()),
+            ("remote replay", remote, None, true, ended()),
+        ];
+        let mut wrong = Vec::new();
+        for (name, scope, prepare, replay, want) in rows {
+            let mut delivery = agy(&hub, "Stop", json!({}));
+            if scope != local {
+                // A node's hook that names a conversation is refused before its pass.
+                delivery.rescope(scope);
+                delivery.header = None;
+                delivery.input = json!({
+                    "workspacePaths": ["/srv/node-app"],
+                    "machine_id": NODE,
+                });
+            }
+            let parts = Parts {
+                receipts: prepare
+                    .map(Receipts::new)
+                    .map(|store| store as Arc<dyn ReceiptPreparation>),
+                ..Parts::with(&Recorder::new(deny))
+            };
+            let execution = binding(&hub, parts);
+            let outcome = if replay {
+                runtime.block_on(execution.replay(delivery.admitted()))
+            } else {
+                run(&execution, &delivery)?
+            };
+            let observed = outcome.map(|outcome| json!(outcome.response));
+            if observed != Ok(want.clone()) {
+                wrong.push((name, observed, want));
             }
         }
         assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
