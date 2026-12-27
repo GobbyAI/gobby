@@ -462,6 +462,10 @@ struct VectorState {
     redirect_scroll: bool,
     authenticated_scrolls: usize,
     scroll_page_size: Option<usize>,
+    collection_missing: bool,
+    collection_conflict: bool,
+    collection_requests: Vec<&'static str>,
+    collection_read_gate: Option<Arc<VectorGate>>,
     points: BTreeSet<String>,
     scrolls: Vec<Value>,
     mutations: Vec<&'static str>,
@@ -541,11 +545,7 @@ impl Vectors {
             )
             .route(
                 "/collections/{collection}",
-                get(|| async {
-                    Json(json!({"result": {"config": {"params": {
-                        "vectors": {"size": 3, "distance": "Cosine"},
-                    }}}}))
-                }),
+                get(vector_collection_schema).put(vector_create_collection),
             )
             .route(
                 "/collections/{collection}/points/scroll",
@@ -586,6 +586,44 @@ impl Vectors {
 impl Drop for Vectors {
     fn drop(&mut self) {
         self.server.abort();
+    }
+}
+
+async fn vector_collection_schema(State(state): State<Arc<Mutex<VectorState>>>) -> Response {
+    let (missing, gate) = {
+        let mut state = state.lock().expect("mock state");
+        state.collection_requests.push("GET");
+        (state.collection_missing, state.collection_read_gate.take())
+    };
+    if let Some(gate) = gate {
+        gate.entered.add_permits(1);
+        gate.release
+            .acquire()
+            .await
+            .expect("schema read release")
+            .forget();
+    }
+    if missing {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({"result": {"config": {"params": {
+        "vectors": {"size": 3, "distance": "Cosine"},
+    }}}}))
+    .into_response()
+}
+
+async fn vector_create_collection(
+    State(state): State<Arc<Mutex<VectorState>>>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    assert_eq!(body["vectors"], json!({"size": 3, "distance": "Cosine"}));
+    let mut state = state.lock().expect("mock state");
+    state.collection_requests.push("PUT");
+    state.collection_missing = false;
+    if state.collection_conflict {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
     }
 }
 
@@ -1024,6 +1062,22 @@ async fn reindex_losing_its_lease_leaves_vectors_and_repair_intent_untouched() {
 
 #[tokio::test]
 async fn reindex_losing_its_lease_between_deletes_keeps_the_next_batch() {
+    let report = reindex_with_loss_between_deletes(LeaseLoss::LocalRevocation).await;
+    assert_eq!(report["success"], false, "{report}");
+}
+
+#[tokio::test]
+async fn reindex_superseded_in_postgres_between_deletes_keeps_the_next_batch() {
+    let report = reindex_with_loss_between_deletes(LeaseLoss::DatabaseSupersession).await;
+    assert_eq!(report["success"], false, "{report}");
+}
+
+enum LeaseLoss {
+    LocalRevocation,
+    DatabaseSupersession,
+}
+
+async fn reindex_with_loss_between_deletes(loss: LeaseLoss) -> Value {
     const VECTOR_BATCH: usize = 500;
     let db = Arc::new(database().await);
     let vectors = Vectors::start(Arc::clone(&db), &[]).await;
@@ -1044,7 +1098,18 @@ async fn reindex_losing_its_lease_between_deletes_keeps_the_next_batch() {
 
     let run = tokio::spawn(async move { post(&router, "/api/memories/embeddings/reindex").await });
     gate.wait_for_entry().await;
-    context.serve_pool().expect("fixture pool").revoke_fence();
+    let pool = context.serve_pool().expect("fixture pool");
+    match loss {
+        LeaseLoss::LocalRevocation => pool.revoke_fence(),
+        LeaseLoss::DatabaseSupersession => {
+            let capture = pool.effective_capture();
+            execute(&db, "UPDATE deployment_runtime SET fencing_epoch = 2").await;
+            assert!(
+                capture.is_current(),
+                "the local lease still appears current"
+            );
+        }
+    }
     gate.release.add_permits(1);
 
     let (status, body) = timeout(BUDGET, run)
@@ -1055,8 +1120,67 @@ async fn reindex_losing_its_lease_between_deletes_keeps_the_next_batch() {
     let state = vectors.state.lock().expect("mock state");
     assert_eq!(state.mutations, ["delete"]);
     assert_eq!(state.points, BTreeSet::from([remaining]));
+    body.expect("reindex failure report")
+}
+
+#[tokio::test]
+async fn reindex_revoked_during_missing_collection_read_does_not_create() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (router, context) = fixture(&db, Some(&vectors)).await;
+    let gate = Arc::new(VectorGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    {
+        let mut state = vectors.state.lock().expect("mock state");
+        state.collection_missing = true;
+        state.collection_read_gate = Some(Arc::clone(&gate));
+    }
+    let run = tokio::spawn(async move { post(&router, "/api/memories/embeddings/reindex").await });
+    gate.wait_for_entry().await;
+    context.serve_pool().expect("fixture pool").revoke_fence();
+    gate.release.add_permits(1);
+
+    let (status, body) = timeout(BUDGET, run)
+        .await
+        .expect("reindex finishes after the schema read")
+        .expect("join reindex request");
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.collection_requests, ["GET"]);
+    assert!(state.collection_missing);
+    assert!(state.mutations.is_empty(), "{:?}", state.mutations);
     let report = body.expect("reindex failure report");
     assert_eq!(report["success"], false, "{report}");
+}
+
+#[tokio::test]
+async fn reindex_creates_once_and_verifies_the_schema_on_conflict() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (router, _) = fixture(&db, Some(&vectors)).await;
+    for (missing, conflict, expected_requests) in [
+        (false, false, &["GET"][..]),
+        (true, false, &["GET", "PUT"][..]),
+        (true, true, &["GET", "PUT", "GET"][..]),
+    ] {
+        {
+            let mut state = vectors.state.lock().expect("mock state");
+            state.collection_missing = missing;
+            state.collection_conflict = conflict;
+            state.collection_requests.clear();
+        }
+        let report = successful_report(&router, "/api/memories/embeddings/reindex").await;
+        assert_eq!(report["success"], true, "{report}");
+        let state = vectors.state.lock().expect("mock state");
+        assert!(!state.collection_missing);
+        assert_eq!(
+            state.collection_requests.as_slice(),
+            expected_requests,
+            "missing={missing} conflict={conflict}"
+        );
+    }
 }
 
 #[tokio::test]
