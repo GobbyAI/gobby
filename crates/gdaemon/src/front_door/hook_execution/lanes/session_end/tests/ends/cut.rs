@@ -2378,20 +2378,96 @@ fn the_drain_settles_an_unmarked_end_for_a_proven_dead_terminal_once() -> anyhow
 
 #[cfg(unix)]
 #[test]
-fn the_drain_archives_an_unmarked_end_if_its_terminal_returns_during_admission()
--> anyhow::Result<()> {
+fn the_drain_retains_an_unmarked_end_if_its_terminal_returns_during_admission() -> anyhow::Result<()>
+{
     run(async |fixture| {
         let queued = seed_end_with_claim(&fixture).await?;
-        archive_without_settling(&fixture, &queued, Presence::LiveAfterFirstProbe).await
+        retain_until_dead(&fixture, &queued, Presence::LiveAfterFirstProbe).await
     })
 }
 
 #[cfg(unix)]
 #[test]
-fn the_drain_archives_an_unmarked_end_for_a_live_terminal() -> anyhow::Result<()> {
+fn the_drain_retains_an_unmarked_end_for_a_live_terminal() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_end_with_claim(&fixture).await?;
-        archive_without_settling(&fixture, &queued, Presence::Live).await
+        retain_until_dead(&fixture, &queued, Presence::Live).await
+    })
+}
+
+#[cfg(unix)]
+async fn retain_until_dead(
+    fixture: &Fixture,
+    queued: &Path,
+    presence: Presence,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(inbox(fixture).join("quarantine"))?;
+    let before = rows(fixture).await?;
+    with_spawn_worker(fixture, async |handles| {
+        let progress = Arc::new(StartupProgress::new());
+        progress.mark_recovery_ready();
+        let drain = with_terminal_proof(fixture, handles, presence, progress, None)?;
+        assert_eq!(drain.pass().await?, (0, 1));
+        assert!(queued.exists());
+        assert!(quarantined(fixture)?.is_empty());
+        let retained = rows(fixture).await?;
+        assert_eq!(retained["session"]["status"], "active");
+        assert_eq!(retained["session"]["pending_session_end"], Value::Null);
+        assert_eq!(retained["run"], before["run"]);
+        assert_eq!(retained["task"], before["task"]);
+        assert!(drain.deliveries.runs().is_empty());
+        assert_eq!(drain.end.count("EnqueueAutoLink"), 0);
+        assert_eq!(drain.end.count("DispatchSummary"), 0);
+        Ok(())
+    })
+    .await?;
+
+    let dead = dead_replay(fixture, None)?;
+    assert_eq!(dead.pass().await?, (1, 0));
+    assert!(!queued.exists());
+    let settled = rows(fixture).await?;
+    assert_eq!(settled["session"]["status"], "expired");
+    assert_eq!(settled["session"]["pending_session_end"], Value::Null);
+    assert_eq!(settled["run"]["status"], "success");
+    assert_eq!(settled["task"]["labels"], json!(["retained"]));
+    assert_eq!(dead.pass().await?, (0, 0));
+    assert_eq!(rows(fixture).await?, settled);
+    assert_eq!(dead.deliveries.runs(), [uuid(RUN)]);
+    assert_eq!(dead.end.count("EnqueueAutoLink"), 1);
+    assert_eq!(dead.end.count("DispatchSummary"), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retained_live_end_does_not_block_the_sessions_next_hook() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        std::fs::create_dir_all(inbox(&fixture).join("quarantine"))?;
+        let later_path = inbox(&fixture).join("n-1767225600001-later-notification.json");
+        let mut later: Value = serde_json::from_slice(&std::fs::read(&queued)?)?;
+        later["hook_type"] = json!("Notification");
+        later["enqueued_at"] = json!("2026-01-01T00:00:00.001Z");
+        later["input_data"]["hook_event_name"] = json!("Notification");
+        later["input_data"]["message"] = json!("Synthetic notification");
+        std::fs::write(&later_path, serde_json::to_vec(&later)?)?;
+        with_spawn_worker(&fixture, async |handles| {
+            let progress = Arc::new(StartupProgress::new());
+            progress.mark_recovery_ready();
+            let drain = with_terminal_proof(&fixture, handles, Presence::Live, progress, None)?;
+            let drained = drain.pass().await?;
+            assert!(!later_path.exists(), "the later notification must run");
+            assert!(queued.exists(), "the live end must stay queued");
+            assert_eq!(drained, (1, 1));
+            assert!(quarantined(&fixture)?.is_empty());
+            let retained = rows(&fixture).await?;
+            assert_eq!(retained["session"]["status"], "active");
+            assert_eq!(retained["run"]["status"], "running");
+            assert!(drain.deliveries.runs().is_empty());
+            Ok(())
+        })
+        .await?;
+        Ok(())
     })
 }
 
