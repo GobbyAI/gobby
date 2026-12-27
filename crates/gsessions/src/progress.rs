@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde::Deserialize;
 use serde::de::value::{Error as DecodeError, StrDeserializer};
@@ -130,7 +130,8 @@ impl ProgressEvent {
 /// the daemon's writers of that session and of no other; a second concurrent writer on the hub
 /// would void the once-only guarantee. A failed or cancelled write leaves the streak alone. A
 /// limit in force ([`Pool::limit_from_now`]) covers the wait for the streak lock and the
-/// transaction together.
+/// transaction together. A row that PostgreSQL refuses for good is
+/// [`DomainErrorClass::Validation`].
 pub async fn record_event(
     pool: &Pool,
     session_id: Uuid,
@@ -201,7 +202,7 @@ pub async fn record_event(
         Some(limit) => pool.transaction_until(limit, None, write).await,
         None => pool.transaction(None, write).await,
     }
-    .map_err(DomainError::internal)?;
+    .map_err(unrecorded)?;
     event.recorded_at = row.try_get("recorded_at").map_err(DomainError::internal)?;
     if !inserted {
         return Ok(event);
@@ -214,6 +215,18 @@ pub async fn record_event(
         Some(_) => {}
     }
     Ok(event)
+}
+
+/// PostgreSQL's data (22) and integrity (23) errors refuse the row itself, for example because its
+/// session is gone, so the same write can never be stored: [`DomainErrorClass::Validation`].
+fn unrecorded(error: TransactionError) -> DomainError {
+    let refused = matches!(&error, TransactionError::Server(error)
+        if error.code().is_some_and(|code| matches!(code.code().get(..2), Some("22" | "23"))));
+    if refused {
+        DomainError::new(DomainErrorClass::Validation, "the progress row was refused")
+    } else {
+        DomainError::internal(error)
+    }
 }
 
 /// Escape `\`, `%` and `_` for a LIKE pattern with `ESCAPE '\'`.

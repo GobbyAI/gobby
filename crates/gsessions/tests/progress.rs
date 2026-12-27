@@ -67,8 +67,7 @@ fn hook_progress_skips_missing_tracker_and_continues_after_write_failures() -> R
         record_tool_start(None, SESSION, "Read", &data, None).await;
         record_tool_completion(None, SESSION, "Read", &data, None).await?;
         record_tool_start(Some(&pool), Uuid::nil(), "Read", &data, None).await;
-        let lost = record_tool_completion(Some(&pool), Uuid::nil(), "Read", &data, None).await;
-        assert!(lost.is_err(), "a lost completion was not reported");
+        record_tool_completion(Some(&pool), Uuid::nil(), "Read", &data, None).await?;
 
         assert!(recent_events(&pool, SESSION, 10).await?.is_empty());
         assert!(recent_events(&pool, Uuid::nil(), 10).await?.is_empty());

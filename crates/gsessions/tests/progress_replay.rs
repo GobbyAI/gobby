@@ -30,6 +30,7 @@ const FED: Uuid = Uuid::from_u128(0x32000000000040008000000000000016);
 const TWICE: Uuid = Uuid::from_u128(0x32000000000040008000000000000017);
 const CUT: Uuid = Uuid::from_u128(0x32000000000040008000000000000018);
 const LATE: Uuid = Uuid::from_u128(0x32000000000040008000000000000019);
+const LOST: Uuid = Uuid::from_u128(0x3200000000004000800000000000001a);
 
 /// How long a write that nothing should hold up may take before the row calls it held up.
 const UNHELD: Duration = Duration::from_secs(10);
@@ -448,6 +449,50 @@ fn a_write_past_its_limit_leaves_the_streak_alone() -> Result<()> {
 
         let next = record_event(&pool, LATE, Some("late-4"), passive(10)?).await?;
         assert_eq!(next.details["consecutive_passive_waits"], 2);
+        Ok(())
+    })
+}
+
+/// A completion that a replay can still store is reported. One whose session is gone is only
+/// logged, because no replay can store it.
+#[test]
+fn only_a_completion_a_replay_can_store_is_reported() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        session(&pool, LOST, 19).await?;
+        let data = json!({"tool_output": "done"});
+        let others = others(url)?;
+        let holder = others.get().await?;
+        holder.batch_execute("BEGIN").await?;
+        holder
+            .query_one("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&LOST])
+            .await?;
+        let held = pool
+            .capture_fence()
+            .with_transaction_limit(Duration::from_secs(1))
+            .scope(record_tool_completion(
+                Some(&pool),
+                LOST,
+                "Read",
+                &data,
+                Some("lost-1"),
+            ));
+        let Ok(held) = tokio::time::timeout(UNHELD, held).await else {
+            panic!("a held completion of {LOST} waits without a limit");
+        };
+        assert!(
+            held.is_err(),
+            "a completion past its limit was not reported"
+        );
+        holder.batch_execute("ROLLBACK").await?;
+
+        record_tool_completion(Some(&pool), LOST, "Read", &data, Some("lost-1")).await?;
+        assert_eq!(total(&pool, LOST).await?, 1, "the replay stored no row");
+
+        holder
+            .execute("DELETE FROM sessions WHERE id = $1", &[&LOST])
+            .await?;
+        record_tool_completion(Some(&pool), LOST, "Read", &data, Some("lost-2")).await?;
+        assert_eq!(total(&pool, LOST).await?, 0, "guard: the session is gone");
         Ok(())
     })
 }

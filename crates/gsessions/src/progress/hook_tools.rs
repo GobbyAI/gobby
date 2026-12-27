@@ -1,7 +1,7 @@
 //! Dormant owner for native hook tool progress.
 
 use chrono::Utc;
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -28,7 +28,7 @@ pub async fn record_tool_start(
 }
 
 /// Record a completion for the session resolved by hook admission. The caller keeps the hook
-/// for a replay when this fails.
+/// for a replay when this fails. A row refused for good is only logged: no replay can store it.
 pub async fn record_tool_completion(
     pool: Option<&Pool>,
     session_id: Uuid,
@@ -47,7 +47,10 @@ pub async fn record_tool_completion(
         .or_else(|| data.get("tool_response").filter(|value| truthy(value)))
         .unwrap_or(&data["tool_result"]);
     let progress = classify_tool_call(tool_name, input, result, Utc::now());
-    persist(pool, session_id, call_id, progress).await
+    match persist(pool, session_id, call_id, progress).await {
+        Err(error) if error.class() == DomainErrorClass::Validation => Ok(()),
+        recorded => recorded,
+    }
 }
 
 async fn persist(
