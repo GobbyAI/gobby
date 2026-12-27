@@ -207,7 +207,7 @@ fn a_queued_end_settles_its_run_and_cleans_up() -> anyhow::Result<()> {
 fn a_queued_end_whose_count_hangs_settles_in_one_pass() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, true, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, COUNT, None).await?;
+        let run = settles_in_one_pass(&fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -219,7 +219,7 @@ fn a_queued_end_whose_count_hangs_settles_in_one_pass() -> anyhow::Result<()> {
 fn a_queued_end_whose_flush_hangs_still_counts_the_transcript() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, false, None).await?;
-        let run = settles_in_one_pass(&fixture, FLUSH, None).await?;
+        let run = settles_in_one_pass(&fixture, FLUSH, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -230,7 +230,7 @@ fn a_queued_end_whose_flush_hangs_still_counts_the_transcript() -> anyhow::Resul
 fn a_queued_end_whose_flush_and_count_hang_settles_in_one_pass() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, true, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, BOTH, None).await?;
+        let run = settles_in_one_pass(&fixture, BOTH, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
