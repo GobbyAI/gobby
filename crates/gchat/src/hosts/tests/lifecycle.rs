@@ -389,7 +389,10 @@ async fn failed_stop_blocks_reuse_until_the_provider_is_gone() {
         .expect("the unconfirmed stop must refuse the blocked request");
         let calls = rig.fake.calls();
         assert_eq!(
-            calls[before..].iter().filter(|call| *call == "stop").count(),
+            calls[before..]
+                .iter()
+                .filter(|call| *call == "stop")
+                .count(),
             1,
             "the blocked request must retry the provider stop once after {path}"
         );
