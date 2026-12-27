@@ -322,26 +322,42 @@ fn an_unreadable_transcript_still_fails_a_replayed_run() -> anyhow::Result<()> {
     })
 }
 
-/// Control: a direct hook has no replay limit. Each wait keeps its five seconds, and a run without
-/// counted activity fails as before.
+/// The run after a direct end, which has no replay limit: the wait that hangs keeps its five
+/// seconds. Both in one row would outlast the test runner's limit for a held output pipe, which
+/// then fails another row.
+async fn direct_end(fixture: &Fixture, hangs: Hangs, warning: &str) -> anyhow::Result<Value> {
+    seed(fixture, false, Some("done")).await?;
+    let (lifetime, _driver) = lifetime(fixture, hangs, None).await?;
+    let own = handles(Arc::clone(&fixture.pool), &fixture.homes);
+    let (_, delivery) = hook_delivery(fixture, own, None, &lifetime.deliveries)?;
+    let logs = logs()?;
+    let started = Instant::now();
+    lifetime
+        .door
+        .execute(delivery)
+        .await
+        .map_err(|error| anyhow::anyhow!("the managed end was refused: {error:?}"))?;
+    let took = started.elapsed();
+    assert_eq!(logged(&logs)?.matches(warning).count(), 1, "{warning}");
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    Ok(rows(fixture).await?["run"].clone())
+}
+
+/// Control: the count follows the whole flush wait and finds the activity.
 #[test]
-fn a_direct_end_keeps_both_waits_and_the_rule() -> anyhow::Result<()> {
+fn a_direct_end_keeps_the_flush_wait() -> anyhow::Result<()> {
     run(async |fixture| {
-        seed(&fixture, false, Some("done")).await?;
-        let (lifetime, _driver) = lifetime(&fixture, BOTH, None).await?;
-        let own = handles(Arc::clone(&fixture.pool), &fixture.homes);
-        let (_, delivery) = hook_delivery(&fixture, own, None, &lifetime.deliveries)?;
-        let logs = logs()?;
-        let started = Instant::now();
-        lifetime
-            .door
-            .execute(delivery)
-            .await
-            .map_err(|error| anyhow::anyhow!("the managed end was refused: {error:?}"))?;
-        let took = started.elapsed();
-        logged(&logs)?;
-        assert!(took >= Duration::from_secs(10), "{took:?}");
-        let run = rows(&fixture).await?["run"].clone();
+        let run = direct_end(&fixture, FLUSH, FLUSH_CUT).await?;
+        assert_eq!(run["status"], "success", "{run}");
+        Ok(())
+    })
+}
+
+/// Control: a run without counted activity fails as before.
+#[test]
+fn a_direct_end_keeps_the_count_wait_and_the_rule() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let run = direct_end(&fixture, COUNT, COUNT_CUT).await?;
         assert_eq!(run["status"], "error", "{run}");
         assert!(error(&run).starts_with(NO_ACTIVITY), "{run}");
         Ok(())
