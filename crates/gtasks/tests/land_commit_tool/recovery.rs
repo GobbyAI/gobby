@@ -614,9 +614,27 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
 
         let project = Uuid::parse_str(PROJECT)?;
         let mut rows = Vec::new();
-        for (branch, head, base, project, machine, status, expected) in [
+        for (index, (branch, head, base, project, machine, status, expected)) in [
             (
                 "update-fails",
+                &first,
+                &world.base,
+                project,
+                MACHINE,
+                "active",
+                "active",
+            ),
+            (
+                "missing-tree",
+                &first,
+                &world.base,
+                project,
+                MACHINE,
+                "active",
+                "active",
+            ),
+            (
+                "unknown-base",
                 &first,
                 &world.base,
                 project,
@@ -669,19 +687,31 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
                 "active",
                 "active",
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let tree = world.temp.0.join(branch);
             let path = tree.to_str().context("UTF-8")?;
             if matches!(branch, "first" | "second" | "third" | "outside") {
                 world.git(&["worktree", "add", "-q", path, branch])?;
-            } else {
+            } else if branch != "missing-tree" {
                 world.git(&["worktree", "add", "-q", "-b", branch, path, head])?;
             }
-            let id = Uuid::new_v4();
+            let id = Uuid::from_u128(index as u128 + 1);
             let task = if project == other_project {
-                None
+                let task_id = Uuid::new_v4();
+                world
+                    .client
+                    .execute(
+                        "INSERT INTO tasks (id, project_id, title)
+                         VALUES ($1, $2, 'Foreign project worktree')",
+                        &[&task_id, &project],
+                    )
+                    .await?;
+                task_id
             } else {
-                Some(Uuid::parse_str(&world.task(&[head]).await?.id)?)
+                Uuid::parse_str(&world.task(&[head]).await?.id)?
             };
             world
                 .client
@@ -693,17 +723,16 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
                     &[&id, &project, &machine, &task, &branch, &path, &status],
                 )
                 .await?;
-            if let Some(task) = task {
-                world
-                    .client
-                    .execute(
-                        "INSERT INTO task_artifacts
-                            (task_id, worktree_id, worktree_path, base_commit_sha)
-                         VALUES ($1, $2, $3, $4)",
-                        &[&task, &id, &path, &base],
-                    )
-                    .await?;
-            }
+            let base = (branch != "unknown-base").then_some(base.as_str());
+            world
+                .client
+                .execute(
+                    "INSERT INTO task_artifacts
+                        (task_id, worktree_id, worktree_path, base_commit_sha)
+                     VALUES ($1, $2, $3, $4)",
+                    &[&task, &id, &path, &base],
+                )
+                .await?;
             rows.push((id, branch, expected));
         }
 

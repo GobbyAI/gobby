@@ -88,7 +88,7 @@ async fn expired_worktree_removes_checkout_and_cargo_targets_only_after_task_clo
 }
 
 #[cfg(unix)]
-async fn check_protected_checkout(scenario: &str) -> Result<()> {
+async fn check_protected_checkout(scenario: &str, reason: &str) -> Result<()> {
     let fixture = Fixture::open(Kind::Worktree).await?;
     mark_expired(&fixture).await?;
     close_fixture_task(&fixture).await?;
@@ -98,6 +98,10 @@ async fn check_protected_checkout(scenario: &str) -> Result<()> {
     let mut child = match scenario {
         "dirty" => {
             std::fs::write(fixture.checkout.join("tracked.txt"), "pending edit\n")?;
+            None
+        }
+        "untracked" => {
+            std::fs::write(fixture.checkout.join("untracked.txt"), "unsaved work\n")?;
             None
         }
         "locked" => {
@@ -135,6 +139,11 @@ async fn check_protected_checkout(scenario: &str) -> Result<()> {
         child.wait().await?;
     }
     let reply = result?;
+    assert_eq!(reply["count"], 1, "{scenario}: {reply}");
+    let entry = &reply["cleaned"][0];
+    assert_eq!(entry["id"], json!(fixture.id), "{scenario}: {reply}");
+    assert_eq!(entry["reason"], "expired", "{scenario}: {reply}");
+    assert_eq!(entry["git_skip_reason"], reason, "{scenario}: {reply}");
     assert_eq!(
         fixture.row_status().await?.as_deref(),
         Some("merged"),
@@ -148,25 +157,31 @@ async fn check_protected_checkout(scenario: &str) -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_dirty_checkout() -> Result<()> {
-    check_protected_checkout("dirty").await
+    check_protected_checkout("dirty", "Worktree has uncommitted changes").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_worktree_cleanup_keeps_untracked_files() -> Result<()> {
+    check_protected_checkout("untracked", "Worktree has uncommitted changes").await
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_checkout_ahead_of_landing() -> Result<()> {
-    check_protected_checkout("ahead").await
+    check_protected_checkout("ahead", "Git no longer reports the branch as merged").await
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_locked_checkout() -> Result<()> {
-    check_protected_checkout("locked").await
+    check_protected_checkout("locked", "Worktree is locked").await
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_live_process_checkout() -> Result<()> {
-    check_protected_checkout("live process").await
+    check_protected_checkout("live process", "A live process is using the worktree").await
 }
 
 async fn removes_targets(kind: Kind) -> Result<()> {
