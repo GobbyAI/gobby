@@ -297,13 +297,30 @@ async fn native_serve_invalidate_checks_operator_before_readiness() {
     let family: &dyn RouteFamily<()> = &family;
     let router = family.router();
     let path = format!("{INVALIDATE}?project_id={PROJECT}&project_id={FOREIGN_PROJECT}");
-    for (caller, expected) in [
-        (Admission::Unauthenticated, StatusCode::UNAUTHORIZED),
-        (agent_caller(), StatusCode::UNAUTHORIZED),
-        (confined_browser(), StatusCode::FORBIDDEN),
+    for (label, caller, expected_status, expected_code) in [
         (
+            "anonymous",
+            Admission::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+            "missing_auth",
+        ),
+        (
+            "agent",
+            agent_caller(),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            "confined browser",
+            confined_browser(),
+            StatusCode::FORBIDDEN,
+            "browser_authority_refused",
+        ),
+        (
+            "break-glass operator",
             Admission::Admitted(Caller::BreakGlass),
             StatusCode::SERVICE_UNAVAILABLE,
+            "memory_unavailable",
         ),
     ] {
         let response = router
@@ -316,12 +333,14 @@ async fn native_serve_invalidate_checks_operator_before_readiness() {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), expected);
-        if expected == StatusCode::SERVICE_UNAVAILABLE {
-            let (_, body) = answer(response).await;
+        assert_eq!(response.status(), expected_status, "{label} status");
+        let (_, body) = answer(response).await;
+        assert_eq!(body["code"], expected_code, "{label} response code");
+        if expected_status == StatusCode::SERVICE_UNAVAILABLE {
             assert_eq!(
                 body,
-                json!({"code": "memory_unavailable", "detail": "Memory service unavailable"})
+                json!({"code": "memory_unavailable", "detail": "Memory service unavailable"}),
+                "{label} response body"
             );
         }
     }
