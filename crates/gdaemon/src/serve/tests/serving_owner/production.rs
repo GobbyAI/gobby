@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use axum::{
@@ -67,6 +70,8 @@ enum Scenario {
     Success,
     ToolWriteFails,
     CaptureChanges,
+    JournalAppears,
+    BareAlias,
 }
 
 type Points = BTreeMap<String, BTreeMap<String, Value>>;
@@ -76,6 +81,8 @@ struct VectorFixture {
     pool: Arc<Pool>,
     config: Arc<ConfigEpochPublisher>,
     tool_attempt: Notify,
+    guard_checkpoint: Notify,
+    writes: AtomicUsize,
     raw_tombstone: String,
     tombstone_received: Notify,
     finish_tombstone: Notify,
@@ -90,11 +97,50 @@ async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
     Json(json!({"data": data}))
 }
 
+async fn aliases(State(fixture): State<Arc<VectorFixture>>) -> Json<Value> {
+    let aliases = if matches!(fixture.scenario, Scenario::BareAlias) {
+        fixture.guard_checkpoint.notify_one();
+        json!([{"alias_name": MEMORY_COLLECTION, "collection_name": "memories@fixture"}])
+    } else {
+        json!([])
+    };
+    Json(json!({"status": "ok", "result": {"aliases": aliases}}))
+}
+
 async fn write_points(
     Path(collection): Path<String>,
     State(fixture): State<Arc<VectorFixture>>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    let previous_writes = fixture.writes.fetch_add(1, Ordering::Relaxed);
+    if matches!(fixture.scenario, Scenario::JournalAppears) && previous_writes == 0 {
+        let journal = json!({
+            "run_id": Uuid::new_v4(),
+            "catalog_key": "fixture-next-catalog",
+            "target_dim": 3,
+            "target_model": "fixture-next-model",
+            "target_query_prefix": null,
+            "target_api_base": null,
+            "provider": "fixture",
+            "phase": "staging",
+            "started_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        });
+        // Leave the embedding revision fixed so this exercises the journal check.
+        fixture
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO config_store (key, value, revision)
+                 VALUES ('ai.embeddings.switch_run', $1, $2)",
+                &[&journal.to_string(), &REVISION],
+            )
+            .await
+            .unwrap();
+        fixture.guard_checkpoint.notify_one();
+    }
     if collection == TOOL_COLLECTION {
         if matches!(fixture.scenario, Scenario::ToolWriteFails) {
             fixture.tool_attempt.notify_one();
@@ -142,6 +188,7 @@ async fn delete_points(
     State(fixture): State<Arc<VectorFixture>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
+    fixture.writes.fetch_add(1, Ordering::Relaxed);
     if matches!(fixture.scenario, Scenario::Success)
         && collection == TOOL_COLLECTION
         && body["points"] == json!([fixture.raw_tombstone])
@@ -302,6 +349,8 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
         pool: Arc::clone(&pool),
         config: Arc::clone(&config_publisher),
         tool_attempt: Notify::new(),
+        guard_checkpoint: Notify::new(),
+        writes: AtomicUsize::new(0),
         raw_tombstone: rows.deleted_tool.to_string(),
         tombstone_received: Notify::new(),
         finish_tombstone: Notify::new(),
@@ -330,6 +379,7 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
     });
     let app = Router::new()
         .route("/v1/embeddings", post(embeddings))
+        .route("/aliases", get(aliases))
         .route(
             "/collections/{collection}",
             get(|| async {
@@ -337,7 +387,10 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
                     "vectors": {"size": 3, "distance": "Cosine"}
                 }}}}))
             })
-            .put(|| async { qdrant_ok() }),
+            .put(|State(fixture): State<Arc<VectorFixture>>| async move {
+                fixture.writes.fetch_add(1, Ordering::Relaxed);
+                qdrant_ok()
+            }),
         )
         .route("/collections/{collection}/points", put(write_points))
         .route(
@@ -384,10 +437,17 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
     let driver = periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
         .expect("start R4 for the composed daemon");
 
-    let attempted = tokio::time::timeout(FAMILY_STOP_BUDGET, fixture.tool_attempt.notified()).await;
+    let guard_case = matches!(scenario, Scenario::JournalAppears | Scenario::BareAlias);
+    let checkpoint = if guard_case {
+        &fixture.guard_checkpoint
+    } else {
+        &fixture.tool_attempt
+    };
+    let attempted = tokio::time::timeout(FAMILY_STOP_BUDGET, checkpoint.notified()).await;
     if attempted.is_err() {
         driver.lease_lost().await;
         server.abort();
+        assert!(!guard_case, "cold R4 serving must reach the guard fixture");
         panic!("cold R4 serving must attempt to write the tool collection");
     }
     let consumer = consumer.expect("cold composition must install its own serving consumer");
@@ -473,6 +533,14 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
         let acks = acknowledgements(&pool, id).await;
         driver.lease_lost().await;
         server.abort();
+        if guard_case {
+            let allowed_writes = usize::from(matches!(scenario, Scenario::JournalAppears));
+            assert_eq!(
+                fixture.writes.load(Ordering::Relaxed),
+                allowed_writes,
+                "a conflicted legacy fill must stop before its next Qdrant write"
+            );
+        }
         assert!(retarget.expect("failed retarget must resolve").is_err());
         assert!(
             observed.is_none(),
@@ -501,4 +569,10 @@ fn cold_r4_withholds_slot_and_ack_when_tool_write_fails() {
 #[test]
 fn cold_r4_withholds_slot_and_ack_when_capture_changes() {
     with_hub(async |pool, id| cold_start(pool, id, Scenario::CaptureChanges).await);
+}
+
+#[test]
+fn cold_r4_stops_legacy_writes_on_switch_journal_or_alias() {
+    with_hub(async |pool, id| cold_start(pool, id, Scenario::JournalAppears).await);
+    with_hub(async |pool, id| cold_start(pool, id, Scenario::BareAlias).await);
 }
