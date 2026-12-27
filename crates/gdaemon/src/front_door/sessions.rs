@@ -501,9 +501,11 @@ impl<C: WorkerChannel + Send + Sync + 'static> ComposerRelease for WorkerCompose
             let reply = self
                 .worker
                 .under_lease(&self.pool)
-                .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
+                .invoke_classed("release_composer", params, Instant::now() + INVOKE_DEADLINE)
                 .await
-                .map_err(|_| {
+                .map_err(|(_, class)| {
+                    // The answer is the same for every cause, so the log names it.
+                    tracing::warn!(target: "gobby.daemon", class, "composer release refused");
                     DomainError::new(
                         DomainErrorClass::Unavailable,
                         "Terminal manager not available",
