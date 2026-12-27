@@ -576,7 +576,7 @@ fn with_v1_note(plan: &str) -> String {
         "\n\n## V1 Verification\n`kind: verification`\n\nConcurrent changelog note.\n";
     match plan.split_once("\n\n## M1 ") {
         Some((body, manifest)) => format!("{body}{NOTE}\n## M1 {manifest}"),
-        None => format!("{}{NOTE}", plan.trim_end()),
+        None => format!("{plan}{}", NOTE.trim_start_matches('\n')),
     }
 }
 
