@@ -738,6 +738,8 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 During coexistence, Python template synchronization preserves the `output_repair` field so it carries through to the shared registry rows that native repair reads. Python registers both description limit keys so its config writer can validate and publish the live values the native backend consumes. Both limits require at least one byte.
 
+The inventory writer landed under #27425 could publish a reply after its local lease binding was revoked while the stored epoch was still current. #27429 checks the captured binding before and after both inventory and description writes inside the publication transaction. A revoked or replaced binding aborts the transaction.
+
 Before enabling external native routing, enforce the configured origin for every configured header that can carry a secret. Cover both cross-origin redirects and SSE endpoints with isolated tests that assert header confinement.
 
 **Resolved by:** none recorded

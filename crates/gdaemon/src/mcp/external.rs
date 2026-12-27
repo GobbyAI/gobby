@@ -385,7 +385,10 @@ impl ExternalBackend {
                         {
                             bail!("external MCP server changed during discovery");
                         }
-                        replace_tools(tx, &self.journal, row.id, &inventory).await
+                        fence.with_current_binding(&self.db, || ())?;
+                        let count = replace_tools(tx, &self.journal, row.id, &inventory).await?;
+                        fence.with_current_binding(&self.db, || ())?;
+                        Ok(count)
                     }),
             )
             .await

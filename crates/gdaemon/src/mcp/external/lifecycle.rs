@@ -205,7 +205,10 @@ impl ExternalBackend {
                         {
                             return Ok(false);
                         }
-                        save_description(tx, row, &description).await
+                        context.fence.with_current_binding(&self.db, || ())?;
+                        let changed = save_description(tx, row, &description).await?;
+                        context.fence.with_current_binding(&self.db, || ())?;
+                        Ok(changed)
                     }),
             )
             .await;
