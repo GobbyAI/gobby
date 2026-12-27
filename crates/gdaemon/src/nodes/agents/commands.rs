@@ -27,6 +27,8 @@ use crate::node_commands::{CancelSignal, ExitReason, WriteKind};
 #[cfg(unix)]
 use crate::pane_detection::pane_fingerprint;
 #[cfg(unix)]
+use gobby_runtime::probe::codex::KEY_VARIABLE as CODEX_ENDPOINT_API_KEY_ENV;
+#[cfg(unix)]
 use gobby_terminals::control::{
     ControlError, KillSignal, WriteKind as TerminalWriteKind, WriteRequest,
 };
@@ -429,6 +431,21 @@ async fn spawn(
     }
     if state.runs.contains_key(&run_id) {
         return Dispatched::held(reply_ok(request_id, json!({"accepted": true})), turn);
+    }
+    // A refusal here proves this fresh request has no accepted run or launch effects.
+    if let Some((key, _)) = payload.extra_env.iter().find(|(key, value)| {
+        payload.provider != "codex"
+            || key.as_str() != CODEX_ENDPOINT_API_KEY_ENV
+            || value.contains('\0')
+    }) {
+        drop(state);
+        let name: String = key.escape_default().take(80).collect();
+        let message = format!("Node launch disallows extra_env key \"{name}\"");
+        tracing::warn!(target: "gobby.nodes.agents", "{message}");
+        return Dispatched::held(
+            reply_err(request_id, "invalid_payload", message, Stage::None),
+            turn,
+        );
     }
     if state.live_and_accepted() >= LIVE_LIMIT {
         let message = format!("node holds {LIVE_LIMIT} live or accepted runs");
