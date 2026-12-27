@@ -77,18 +77,18 @@ async fn native_prune_retires_only_the_legacy_system_schedule() -> Result<()> {
 
 async fn check_prune_handoff(hub: bool) -> Result<()> {
     let fixture = TestDb::open().await?.expect("isolated test hub required");
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let now = fixed_now();
     let mut legacy = definition(fixture.project, "code-index:prune");
     legacy.name = "gobby:code-index-prune".into();
     legacy.schedule_type = ScheduleType::Interval;
     legacy.cron_expr = None;
     legacy.interval_seconds = Some(3600);
-    let job = Jobs::reconcile_system_definition(&mut db, legacy, now).await?;
+    let job = Jobs::reconcile_system_definition(&fixture.pool, legacy, now).await?;
     let job_id = Uuid::parse_str(&job.id)?;
     let due = job.next_run_at.expect("hourly schedule");
     let other = Jobs::create(
-        &mut db,
+        &fixture.pool,
         definition(fixture.other_project, "code-index:prune"),
         now,
     )
@@ -244,18 +244,18 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
         max_concurrent_jobs: 1,
     };
     assert!(
-        admit_scheduled(&mut db, fixture.project, job_id, due, owner, due)
+        admit_scheduled(&fixture.pool, fixture.project, job_id, due, owner, due)
             .await?
             .is_none()
     );
     assert!(matches!(
-        admit_manual(&mut db, fixture.project, job_id, owner, due).await?,
+        admit_manual(&fixture.pool, fixture.project, job_id, owner, due).await?,
         ManualAdmission::Retired { .. }
     ));
-    assert!(Jobs::wake(&mut db, job_id, due).await.is_err());
+    assert!(Jobs::wake(&fixture.pool, job_id, due).await.is_err());
     let enable = JobPatch([("enabled".into(), json!(true))].into_iter().collect());
     assert!(
-        Jobs::patch(&mut db, fixture.project, job_id, enable, due)
+        Jobs::patch(&fixture.pool, fixture.project, job_id, enable, due)
             .await
             .is_err()
     );
