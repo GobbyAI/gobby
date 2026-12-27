@@ -791,6 +791,41 @@ async fn droid_settings_retire_on_the_exact_host_exit() -> Result<()> {
 }
 
 #[test]
+fn sandbox_composition_failure_removes_the_original_prompt() -> Result<()> {
+    let fixture = fixture_with_ambient_env()?;
+    let run_id = &fixture.payload.run_id;
+    let prompt = write_prompt_file(&fixture.gobby_home, run_id, "synthetic preparation prompt")
+        .map_err(|failure| anyhow::anyhow!("{}", failure.detail))?;
+    let inputs = policy_inputs(
+        &fixture.gobby_home,
+        &fixture.context,
+        run_id,
+        &fixture.payload,
+        &fixture.workspace,
+        &prompt,
+    );
+
+    let failure = sandbox_from_inputs(inputs, &prompt, &fixture.context.installation, |_| {
+        assert!(
+            prompt.is_file(),
+            "composition must receive the original prompt"
+        );
+        Err::<(), _>(LaunchFailure::new(
+            ExitReason::PrepareFailed,
+            "synthetic composition failure",
+        ))
+    })
+    .expect_err("composition failure must refuse preparation");
+
+    assert_eq!(failure.detail, "synthetic composition failure");
+    assert!(
+        !prompt.try_exists()?,
+        "remove the failed preparation's prompt"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_prompt_file_is_removed_when_the_operator_lookup_fails() {
     let dir = tempfile::tempdir().expect("temp dir");
     let prompt_file = dir.path().join("run.md");
@@ -800,6 +835,7 @@ fn the_prompt_file_is_removed_when_the_operator_lookup_fails() {
         Err(anyhow::anyhow!("passwd lookup failed")),
         &prompt_file,
         &installation(),
+        Ok,
     )
     .expect_err("an unresolved operator account fails the launch");
 
@@ -821,6 +857,7 @@ fn a_failed_removal_is_reported_beside_the_preparation_failure() {
         Err(anyhow::anyhow!("passwd lookup failed")),
         &prompt_file,
         &installation(),
+        Ok,
     )
     .expect_err("an unresolved operator account fails the launch");
 

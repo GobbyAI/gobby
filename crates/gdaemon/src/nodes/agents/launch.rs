@@ -263,25 +263,34 @@ fn prepare_plan(
         );
     }
     let prompt_file = write_prompt_file(gobby_home, run_id, &payload.prompt)?;
-    let sandbox = prepare_sandbox(gobby_home, context, run_id, payload, cwd, &prompt_file)?;
-    let provider_env = build_env(
-        payload,
-        &EnvInputs {
-            cwd,
-            gobby_home,
-            front_door_url: &context.front_door_url,
-            prompt_file: &prompt_file,
-            cache_env: &context.cache_env,
-            sandbox_launch: &sandbox,
-            ambient: &context.ambient,
+    let inputs = policy_inputs(gobby_home, context, run_id, payload, cwd, &prompt_file);
+    let (sandbox, provider_env) = sandbox_from_inputs(
+        inputs,
+        &prompt_file,
+        &context.installation,
+        |sandbox| {
+            let provider_env = build_env(
+                payload,
+                &EnvInputs {
+                    cwd,
+                    gobby_home,
+                    front_door_url: &context.front_door_url,
+                    prompt_file: &prompt_file,
+                    cache_env: &context.cache_env,
+                    sandbox_launch: &sandbox,
+                    ambient: &context.ambient,
+                },
+            )
+            .map_err(prepare_error)?;
+            if payload.provider == "codex" && context.ambient.contains_key("CODEX_HOME") {
+                tracing::warn!(target: "gobby.nodes.agents", "Ambient CODEX_HOME is used only for sandbox policy");
+            }
+            preflight(&sandbox, cwd, &provider_env.env).map_err(|error| {
+                LaunchFailure::new(ExitReason::PrepareFailed, error.to_string())
+            })?;
+            Ok((sandbox, provider_env))
         },
-    )
-    .map_err(prepare_error)?;
-    if payload.provider == "codex" && context.ambient.contains_key("CODEX_HOME") {
-        tracing::warn!(target: "gobby.nodes.agents", "Ambient CODEX_HOME is used only for sandbox policy");
-    }
-    preflight(&sandbox, cwd, &provider_env.env)
-        .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))?;
+    )?;
     let mut command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
     if private_prompt
@@ -334,34 +343,22 @@ fn prepare_error(error: anyhow::Error) -> LaunchFailure {
     LaunchFailure::new(ExitReason::PrepareFailed, format!("{error:#}"))
 }
 
-/// Runs the chokepoint over the prompt file. The file leaves the node as soon as the chokepoint
-/// returns, whether it copied the prompt or refused the launch.
-#[cfg(unix)]
-fn prepare_sandbox(
-    gobby_home: &Path,
-    context: &LaunchContext,
-    run_id: &str,
-    payload: &SpawnPayload,
-    cwd: &Path,
-    prompt_file: &Path,
-) -> Result<SandboxLaunch, LaunchFailure> {
-    let inputs = policy_inputs(gobby_home, context, run_id, payload, cwd, prompt_file);
-    sandbox_from_inputs(inputs, prompt_file, &context.installation)
-}
-
-/// Launches the sandbox from the resolved policy inputs. The prompt file is removed on every path,
-/// including a failed input resolution, because it exists only for this preparation. A failed
+/// Keeps the original prompt through sandbox preparation and removes it before returning. A failed
 /// removal is appended to a preparation failure, which keeps its reason.
 #[cfg(unix)]
-fn sandbox_from_inputs(
+fn sandbox_from_inputs<T>(
     inputs: anyhow::Result<PolicyInputs>,
     prompt_file: &Path,
     installation: &SrtInstallation,
-) -> Result<SandboxLaunch, LaunchFailure> {
-    let prepared = inputs.map_err(prepare_error).and_then(|inputs| {
-        prepare_launch_assets(&inputs, prompt_file, installation)
-            .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))
-    });
+    finish: impl FnOnce(SandboxLaunch) -> Result<T, LaunchFailure>,
+) -> Result<T, LaunchFailure> {
+    let prepared = inputs
+        .map_err(prepare_error)
+        .and_then(|inputs| {
+            prepare_launch_assets(&inputs, prompt_file, installation)
+                .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))
+        })
+        .and_then(finish);
     let removed =
         remove_prompt_file(prompt_file).map_err(|error| format!("remove prompt file: {error}"));
     match (prepared, removed) {

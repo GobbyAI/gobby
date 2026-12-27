@@ -300,7 +300,7 @@ pub(in crate::nodes::agents) fn prepare_launch_assets(
             gobby,
             &installation.node,
             &installation.runner,
-            &env,
+            &run_inputs.env,
             &run_key,
         )
         .map_err(|error| {
@@ -319,7 +319,7 @@ pub(in crate::nodes::agents) fn prepare_launch_assets(
     let mux_tmpdir = if inputs.platform == "linux" {
         layout.tmp.clone()
     } else {
-        monitor::mux_tmpdir(gobby, &env).map_err(lift)?
+        monitor::mux_tmpdir(gobby, &run_inputs.env).map_err(lift)?
     };
     env.insert("GOBBY_SRT_TMPDIR".to_string(), paths::text(&mux_tmpdir));
 
