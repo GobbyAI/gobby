@@ -323,6 +323,14 @@ async def test_restart_bounds_unanswered_host_write(
         tasks: list[asyncio.Task[Any]] = [initial]
         try:
             await asyncio.wait_for(peer.received.wait(), 5)
+            settle_by = asyncio.get_running_loop().time() + client.write_ack_timeout_seconds + 1
+            held_locks = [
+                lock
+                for candidate in restart.seats
+                if (lock := restart.dispatcher._live_wake_locks.get(candidate)) is not None
+                and lock.locked()
+            ]
+            assert held_locks
             if phase == "single":
                 tasks.append(asyncio.create_task(restart.dispatch(back)))
             else:
@@ -346,6 +354,10 @@ async def test_restart_bounds_unanswered_host_write(
                 f"operations={peer.operations} calls={suspended_calls()}"
             )
             results = await asyncio.gather(*tasks)
+            async with asyncio.timeout_at(settle_by):
+                for lock in held_locks:
+                    async with lock:
+                        pass
             assert client.closed and not client._pending
             assert not client._operation_lock.locked()
             assert (
