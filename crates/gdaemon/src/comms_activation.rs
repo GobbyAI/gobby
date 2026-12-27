@@ -3,6 +3,8 @@
 pub mod attachment_delivery;
 mod channel_credentials;
 pub mod channel_owner;
+pub mod chat_backend;
+pub mod chat_transport;
 mod inbound_store;
 pub mod ingress;
 mod native_actions;

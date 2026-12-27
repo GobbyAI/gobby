@@ -87,7 +87,8 @@ impl Press {
 }
 
 /// Whether the write `tx` is about to make is allowed: always without a press, and otherwise
-/// only while the press still counts. The rows it depends on stay locked until `tx` ends.
+/// only while the press still counts. The channel and the asking session stay locked until `tx`
+/// ends; the presser's identity is read without a lock.
 pub(crate) async fn permitted(
     press: Option<&Press>,
     tx: &Transaction<'_>,

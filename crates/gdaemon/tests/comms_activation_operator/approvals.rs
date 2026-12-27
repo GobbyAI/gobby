@@ -60,7 +60,7 @@ impl ResponderBackend for Quiet {
 
 /// A rig with a chat backend that creates sessions for ordinary senders. The daemon's start
 /// creates the system session, which sends each answer.
-async fn chatting() -> Result<Native> {
+pub(super) async fn chatting() -> Result<Native> {
     let create = Map::from_iter([("communications.auto_create_sessions".into(), json!(true))]);
     let native = Native::with_chat(create, Some(Arc::new(Quiet))).await?;
     let machine = native.rig.machine;
