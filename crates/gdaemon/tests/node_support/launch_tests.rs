@@ -204,7 +204,7 @@ macro_rules! command_case {
         fn $test() -> Result<()> {
             let case = CommandCase::new($name)?;
             let environment = case.environment()?;
-            let mut actual = build_command(
+            let actual = build_command(
                 &case.payload,
                 &case.cwd,
                 &case.home,
@@ -212,19 +212,6 @@ macro_rules! command_case {
                 &environment.env,
             )?;
             let expected = serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?;
-            if case.payload.provider == "claude" {
-                let at = expected
-                    .iter()
-                    .position(|arg| arg == "--settings")
-                    .context("oracle settings argument")?
-                    + 1;
-                let mut settings: Value = serde_json::from_str(&expected[at])?;
-                settings["disableAllHooks"] = json!(false);
-                settings["env"] = expected_claude_settings_env(&case.home, &environment.env)?;
-                let actual_settings = actual.get_mut(at).context("native settings payload")?;
-                assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
-                actual_settings.clone_from(&expected[at]);
-            }
             assert_eq!(
                 actual, expected,
                 "{} command differs from the frozen oracle",
@@ -646,6 +633,8 @@ fn codex_prompt_placement() -> Result<()> {
 fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
     for name in ["claude-fresh", "claude-resume"] {
         let mut case = CommandCase::new(name)?;
+        case.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+        case.payload.prompt.clear();
         case.payload.provider_args = vec![
             "--add-dir".into(),
             "/opt/shared".into(),
@@ -751,6 +740,8 @@ fn claude_settings_after_caller_override(
     inline_equals: bool,
 ) -> Result<(Value, Value)> {
     let mut case = CommandCase::new(name)?;
+    case.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    case.payload.prompt.clear();
     let mut environment = case.environment()?.env;
     let mut expected_env = expected_claude_settings_env(&case.home, &environment)?;
     let mut alternatives: serde_json::Map<String, Value> = expected_env
