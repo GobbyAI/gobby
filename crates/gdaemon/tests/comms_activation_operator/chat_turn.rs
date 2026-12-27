@@ -1,0 +1,790 @@
+//! The chat behind the responder (#27280 pair D): one `web_chat` session for each comms session,
+//! run through the chat runtime. Python: `ChatSessionCommsBackend` in
+//! `src/gobby/communications/chat_backend.py`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::{Context, Result};
+use gobby_chat::turn_output::{TurnOutput, TurnStreamError};
+use gobby_chat::ws_config::{ChatMode, LiveConfig};
+use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_chat::ws_turn::{
+    TurnChunk, TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnRequest, TurnSession,
+};
+use gobby_comms::model::ChannelConfig;
+use gobby_comms::responder::{CommunicationsResponder, ResponderBackend, ResponderContext};
+use gobby_core::family::{ConfigEpoch, config_channel};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::comms_activation::chat_sessions::{
+    ChatSessionBackend, ChatSessionParts, NOT_RESET,
+};
+use gobby_daemon::comms_activation::chat_transport::GROUP_ERROR;
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
+use uuid::Uuid;
+
+use super::approvals::chatting_with;
+use super::chat_replies::{Comms, Place, context};
+use super::native_actions::{Loss, Native, eventually};
+use super::questions::{PERSONAL, approval, session_after, stored_session};
+use super::{WAIT, deliver_telegram_update, telegram_channel};
+
+const MEMBER: i64 = 4999;
+const GROUP: i64 = -1_004_200;
+const TOPIC: i64 = 7;
+const NO_AGENT: &str =
+    "Configure responder.agent with an enabled agent definition before sending messages.";
+
+/// One turn as the chat host ran it.
+#[derive(Clone, Debug, PartialEq)]
+struct Ran {
+    session: String,
+    project: String,
+    provider: Option<String>,
+    model: Option<String>,
+    mode: &'static str,
+    agent: Option<String>,
+    content: String,
+}
+
+/// A chat host over the hub's rows: a conversation is the id of its `web_chat` session. A turn
+/// whose content holds "wait" lasts until `finish`, and one with "fail" fails.
+#[derive(Default)]
+struct Host {
+    pool: OnceLock<Arc<Pool>>,
+    ran: Mutex<Vec<Ran>>,
+    ended: Mutex<Vec<String>>,
+    /// The sessions whose waiting turn was dropped.
+    stopped: Mutex<Vec<String>>,
+    started: Notify,
+    finish: Notify,
+    refuses_end: AtomicBool,
+    /// Another session or project that every conversation is resolved to.
+    elsewhere: Mutex<Option<(Option<Uuid>, Option<Uuid>)>>,
+}
+
+impl Host {
+    fn ran(&self) -> Vec<Ran> {
+        self.ran.lock().unwrap().clone()
+    }
+
+    fn ended(&self) -> Vec<String> {
+        self.ended.lock().unwrap().clone()
+    }
+
+    async fn started(&self) -> Result<()> {
+        let started = timeout(WAIT, self.started.notified()).await;
+        started.context("the turn never ran")
+    }
+}
+
+struct Waiting<'a>(&'a Host, &'a str);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.stopped.lock().unwrap().push(self.1.to_owned());
+    }
+}
+
+impl TurnHost for Host {
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move {
+            let Ok(id) = Uuid::parse_str(conversation) else {
+                return Ok(None);
+            };
+            let pool = self.pool.get().expect("the host's hub");
+            let client = pool.get().await.map_err(|error| error.to_string())?;
+            let row = client
+                .query_opt(
+                    "SELECT project_id FROM sessions WHERE id = $1 AND session_type = 'web_chat'",
+                    &[&id],
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            let (session, project) = self.elsewhere.lock().unwrap().unwrap_or_default();
+            Ok(row.map(|row| TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: project.unwrap_or_else(|| row.get(0)).to_string(),
+                session_id: session.unwrap_or(id).to_string(),
+            }))
+        })
+    }
+
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            let live = request.live_config.clone().unwrap_or_default();
+            let pending = request.pending.clone().unwrap_or_default();
+            let mode = match pending.mode.as_deref() {
+                Some("normal") => ChatMode::Normal,
+                Some("bypass") => ChatMode::Bypass,
+                Some("plan") => ChatMode::Plan,
+                _ => live.mode,
+            };
+            let agent = pending.agent_name.or(live.agent_name);
+            let target = &request.target;
+            self.ran.lock().unwrap().push(Ran {
+                session: target.session_id.clone(),
+                project: target.project_id.clone(),
+                provider: request.provider.clone(),
+                model: request.model.clone(),
+                mode: mode.as_str(),
+                agent: agent.clone(),
+                content: request.content.clone(),
+            });
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode,
+                    provider: request.provider.clone().or(live.provider),
+                    agent_name: agent,
+                    ..LiveConfig::default()
+                },
+                message_id: "fixture-message".into(),
+                session_ref: "fixture#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async move {
+            if request.content.contains("wait") {
+                let waiting = Waiting(self, &request.target.session_id);
+                self.started.notify_one();
+                self.finish.notified().await;
+                std::mem::forget(waiting);
+            }
+            if request.content.contains("fail") {
+                return Err(TurnStreamError::Internal);
+            }
+            let answer = TurnChunk {
+                content: format!("answer: {}", request.content),
+                content_blocks: Vec::new(),
+            };
+            let sent = output.chunk(answer).await;
+            sent.map_err(|_| TurnStreamError::OutputClosed)?;
+            Ok(TurnCompletion {
+                sdk_session_id: "fixture-sdk-session".into(),
+                tool_calls_count: 0,
+                usage: None,
+                context_window: None,
+                duration_ms: None,
+            })
+        })
+    }
+
+    fn end<'a>(&'a self, target: &'a TurnIdentity, _: TurnEnd) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            if self.refuses_end.load(Ordering::SeqCst) {
+                return Err("synthetic refusal".into());
+            }
+            self.ended.lock().unwrap().push(target.session_id.clone());
+            Ok(())
+        })
+    }
+
+    fn live_model(&self, target: &TurnIdentity) -> Option<String> {
+        let ran = self.ran.lock().unwrap();
+        let last = ran
+            .iter()
+            .rev()
+            .find(|ran| ran.session == target.session_id);
+        last.and_then(|ran| ran.model.clone())
+    }
+}
+
+/// The backend over the hub, with a chat host and a chat in memory.
+struct Chat {
+    native: Native,
+    host: Arc<Host>,
+    comms: Arc<Comms>,
+    backend: Arc<ChatSessionBackend>,
+}
+
+impl Chat {
+    async fn new() -> Result<Self> {
+        Self::with_candidates(json!([])).await
+    }
+
+    async fn with_candidates(candidates: Value) -> Result<Self> {
+        let native = Native::new().await?;
+        let pool = native.rig.pool.clone();
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, '_personal') ON CONFLICT DO NOTHING",
+                &[&PERSONAL],
+            )
+            .await?;
+        let host = Arc::new(Host {
+            pool: OnceLock::from(pool.clone()),
+            ..Host::default()
+        });
+        let comms = Arc::new(Comms::default());
+        let values = Map::from_iter([("chat.candidates".into(), candidates)]);
+        let (_, config) = config_channel(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(values),
+        });
+        let backend = Arc::new(ChatSessionBackend::new(ChatSessionParts {
+            runtime: Arc::new(ChatRuntime::default().with_turn_host(host.clone())),
+            comms: comms.clone(),
+            pool,
+            machine_id: native.rig.machine,
+            config,
+        }));
+        Ok(Self {
+            native,
+            host,
+            comms,
+            backend,
+        })
+    }
+
+    async fn says(&self, comms_session: Uuid, content: &str) -> Result<Option<String>> {
+        let context = message(comms_session, content, &helper());
+        Ok(self.backend.run_turn(context).await?)
+    }
+
+    /// Starts a turn that waits, and returns once the agent runs.
+    async fn waiting(&self, comms_session: Uuid) -> Result<Turn> {
+        let backend = self.backend.clone();
+        let context = message(comms_session, "wait", &helper());
+        let capture = self.native.rig.pool.capture_fence();
+        let turn = capture.scope(async move { backend.run_turn(context).await.ok() });
+        let turn = tokio::spawn(turn);
+        self.host.started().await?;
+        Ok(turn)
+    }
+
+    /// The stored chats as (id, project, source, model), oldest first.
+    async fn chats(&self) -> Result<Vec<(String, Uuid, String, Option<String>)>> {
+        let client = self.native.rig.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT id::text, project_id, source, model FROM sessions \
+                 WHERE session_type = 'web_chat' AND machine_id = $1 ORDER BY created_at",
+                &[&self.native.rig.machine],
+            )
+            .await?;
+        let chat = |row: &tokio_postgres::Row| (row.get(0), row.get(1), row.get(2), row.get(3));
+        Ok(rows.iter().map(chat).collect())
+    }
+}
+
+type Turn = JoinHandle<Option<Option<String>>>;
+
+async fn ended(turn: Turn) -> Result<()> {
+    let ended = timeout(WAIT, turn).await;
+    ended.context("the turn goes on")??;
+    Ok(())
+}
+
+fn helper() -> Value {
+    json!({"agent": "helper"})
+}
+
+/// A private message of `comms_session` on a channel with the given responder settings.
+fn message(comms_session: Uuid, content: &str, settings: &Value) -> ResponderContext {
+    let mut context = context(Place::Private, content);
+    context.message.session_id = Some(comms_session);
+    context.responder_config = settings.as_object().cloned().unwrap_or_default();
+    context
+}
+
+#[tokio::test]
+async fn a_comms_sessions_messages_share_one_chat_with_its_settings() -> Result<()> {
+    let chat = Chat::with_candidates(json!([{"candidate": "grok/unused"}])).await?;
+    let project = chat.native.project;
+    let settings = json!({
+        "agent": " helper ", "provider": "codex", "model": "m-1", "chat_mode": "plan",
+        "project_id": project.to_string(),
+    });
+    let sender = Uuid::new_v4();
+    for content in ["one", "two"] {
+        let reply = chat.backend.run_turn(message(sender, content, &settings));
+        assert_eq!(reply.await?, None, "the transport sends the reply");
+    }
+    let chats = chat.chats().await?;
+    assert_eq!(chats.len(), 1, "one stored chat");
+    let (session, ..) = &chats[0];
+    let row = (session.clone(), project, "codex".into(), Some("m-1".into()));
+    assert_eq!(chats, [row]);
+    let ran = |content: &str| Ran {
+        session: session.clone(),
+        project: project.to_string(),
+        provider: Some("codex".into()),
+        model: Some("m-1".into()),
+        mode: "plan",
+        agent: Some("helper".into()),
+        content: content.into(),
+    };
+    assert_eq!(chat.host.ran(), [ran("one"), ran("two")]);
+    assert_eq!(chat.comms.texts(), ["answer: one", "answer: two"]);
+    assert_eq!(chat.host.ended(), [] as [String; 0]);
+
+    // Another conversation has its own.
+    let other = message(Uuid::new_v4(), "three", &settings);
+    chat.backend.run_turn(other).await?;
+    assert_eq!(chat.chats().await?.len(), 2);
+    assert_ne!(&chat.host.ran()[2].session, session);
+    Ok(())
+}
+
+/// An agent is the only setting a channel needs.
+#[tokio::test]
+async fn a_chat_defaults_to_the_first_usable_candidate_and_the_personal_project() -> Result<()> {
+    let candidates = json!([
+        {"candidate": "endpoint:lab/m-0"},
+        {"candidate": "grok/m-2", "reasoning_effort": "high"},
+        {"candidate": "codex/m-3"},
+    ]);
+    for (candidates, provider, model) in [
+        (candidates, "grok", Some("m-2")),
+        (json!([]), "claude", None),
+    ] {
+        let chat = Chat::with_candidates(candidates).await?;
+        chat.says(Uuid::new_v4(), "one").await?;
+        let ran = chat.host.ran();
+        assert_eq!(ran.len(), 1, "{provider}");
+        assert_eq!(ran[0].provider.as_deref(), Some(provider));
+        assert_eq!(ran[0].model.as_deref(), model);
+        assert_eq!(ran[0].mode, "normal");
+        assert_eq!(ran[0].project, PERSONAL.to_string());
+        let (_, project, source, stored) = chat.chats().await?.remove(0);
+        assert_eq!((project, source.as_str()), (PERSONAL, provider));
+        assert_eq!(stored.as_deref(), model);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_an_agent_nothing_runs() -> Result<()> {
+    let chat = Chat::new().await?;
+    for settings in [json!({}), json!({"agent": " "}), json!({"agent": 7})] {
+        let reply = chat
+            .backend
+            .run_turn(message(Uuid::new_v4(), "one", &settings));
+        assert_eq!(reply.await?.as_deref(), Some(NO_AGENT), "{settings}");
+    }
+    assert!(chat.host.ran().is_empty());
+    assert!(chat.chats().await?.is_empty());
+    assert_eq!(chat.comms.texts(), [] as [&str; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_first_messages_at_once_store_one_chat() -> Result<()> {
+    let chat = Chat::new().await?;
+    let sender = Uuid::new_v4();
+    let (first, second) = tokio::join!(chat.says(sender, "one"), chat.says(sender, "two"));
+    first?;
+    second?;
+    assert_eq!(chat.chats().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_and_status_answer_for_the_running_turn() -> Result<()> {
+    let chat = Chat::with_candidates(json!([{"candidate": "codex/m-1"}])).await?;
+    let sender = Uuid::new_v4();
+    let status = async || {
+        chat.backend
+            .status(message(sender, "/status", &helper()))
+            .await
+    };
+    let stop = async || {
+        chat.backend
+            .stop_turn(message(sender, "/stop", &helper()))
+            .await
+    };
+    let says = |state: &str| Some(format!("Responder {state}. Provider: codex. Model: m-1."));
+    assert_eq!(status().await?, says("idle"));
+    assert_eq!(stop().await?.as_deref(), Some("No active turn."));
+    assert!(chat.chats().await?.is_empty(), "a command stored a chat");
+
+    let turn = chat.waiting(sender).await?;
+    assert_eq!(status().await?, says("active"));
+    assert_eq!(stop().await?.as_deref(), Some("Stopped the active turn."));
+    ended(turn).await?;
+    chat.host.finish.notify_one();
+    assert_eq!(chat.host.stopped.lock().unwrap().len(), 1);
+    assert_eq!(
+        chat.comms.texts(),
+        [] as [&str; 0],
+        "a stopped turn answered"
+    );
+    assert_eq!(status().await?, says("idle"));
+    assert_eq!(stop().await?.as_deref(), Some("No active turn."));
+    assert_eq!(chat.chats().await?.len(), 1, "the stop ended the chat");
+
+    let help = chat
+        .backend
+        .help(message(sender, "/help", &helper()))
+        .await?;
+    let commands = "Commands: /new, /reset, /stop, /status, /agent, /help";
+    assert_eq!(help.as_deref(), Some(commands));
+    let none = Chat::new().await?;
+    let unnamed = none.backend.status(message(sender, "/status", &helper()));
+    let expected = "Responder idle. Provider: claude. Model: provider default.";
+    assert_eq!(unnamed.await?.as_deref(), Some(expected));
+    Ok(())
+}
+
+/// The responder drops a turn's future when its lease ends.
+#[tokio::test]
+async fn a_dropped_turn_stops_the_agent_and_the_typing() -> Result<()> {
+    let chat = Chat::new().await?;
+    let start = Instant::now();
+    let turn = chat.waiting(Uuid::new_v4()).await?;
+    assert_eq!(chat.comms.typed_at(start).len(), 1);
+    turn.abort();
+    eventually("the agent stops", async || {
+        Ok(chat.host.stopped.lock().unwrap().len() == 1)
+    })
+    .await?;
+    chat.host.finish.notify_one();
+    assert_eq!(chat.comms.texts(), [] as [&str; 0]);
+    Ok(())
+}
+
+/// Both commands stop what runs. The next message starts a chat that knows nothing of the last,
+/// in the configured mode.
+#[tokio::test]
+async fn new_and_reset_leave_the_old_chat_behind() -> Result<()> {
+    for (command, text) in [
+        ("/new", "Started a new conversation."),
+        ("/reset", "Conversation reset."),
+    ] {
+        let chat = Chat::new().await?;
+        let sender = Uuid::new_v4();
+        let turn = chat.waiting(sender).await?;
+        let context = message(sender, command, &helper());
+        let reply = match command {
+            "/new" => chat.backend.new_session(context).await?,
+            _ => chat.backend.reset_session(context).await?,
+        };
+        assert_eq!(reply.as_deref(), Some(text));
+        ended(turn).await?;
+        chat.host.finish.notify_one();
+        chat.says(sender, "two").await?;
+        let ran = chat.host.ran();
+        assert_eq!(ran.len(), 2, "{command}");
+        assert_ne!(ran[0].session, ran[1].session, "{command}");
+        assert_eq!(ran[1].mode, "normal", "{command}");
+        assert_eq!(chat.host.ended(), [ran[0].session.clone()], "{command}");
+        assert_eq!(chat.comms.texts(), ["answer: two"], "{command}");
+        assert_eq!(chat.chats().await?.len(), 2, "{command}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_project_starts_another_chat_there() -> Result<()> {
+    let chat = Chat::new().await?;
+    let sender = Uuid::new_v4();
+    chat.says(sender, "one").await?;
+    let moved = json!({"agent": "helper", "project_id": chat.native.project.to_string()});
+    chat.backend
+        .run_turn(message(sender, "two", &moved))
+        .await?;
+    let ran = chat.host.ran();
+    assert_eq!(ran.len(), 2);
+    assert_ne!(ran[0].session, ran[1].session);
+    assert_eq!(ran[1].project, chat.native.project.to_string());
+    assert_eq!(chat.host.ended(), [ran[0].session.clone()]);
+    assert_eq!(chat.chats().await?[1].1, chat.native.project);
+    Ok(())
+}
+
+/// While the old turn may still run, the conversation keeps its chat and gets no other.
+#[tokio::test]
+async fn a_chat_that_does_not_end_is_kept() -> Result<()> {
+    let chat = Chat::new().await?;
+    let sender = Uuid::new_v4();
+    chat.says(sender, "one").await?;
+    chat.host.refuses_end.store(true, Ordering::SeqCst);
+    let moved = json!({"agent": "helper", "project_id": chat.native.project.to_string()});
+    let backend = &chat.backend;
+    for (act, reply) in [
+        (
+            "/new",
+            backend.new_session(message(sender, "/new", &helper())),
+        ),
+        (
+            "/reset",
+            backend.reset_session(message(sender, "/reset", &helper())),
+        ),
+        (
+            "a new project",
+            backend.run_turn(message(sender, "two", &moved)),
+        ),
+    ] {
+        assert_eq!(reply.await?.as_deref(), Some(NOT_RESET), "{act}");
+        assert_eq!(chat.chats().await?.len(), 1, "{act} stored another chat");
+        assert_eq!(chat.host.ran().len(), 1, "{act}");
+    }
+    chat.host.refuses_end.store(false, Ordering::SeqCst);
+    chat.says(sender, "three").await?;
+    let ran = chat.host.ran();
+    assert_eq!(ran[0].session, ran[1].session);
+    Ok(())
+}
+
+/// The turn's authority is one session in one project, whatever the host makes of them.
+#[tokio::test]
+async fn a_chat_reaches_no_other_session_or_project() -> Result<()> {
+    let elsewhere = Uuid::new_v4();
+    for other in [(Some(elsewhere), None), (None, Some(elsewhere))] {
+        let chat = Chat::new().await?;
+        *chat.host.elsewhere.lock().unwrap() = Some(other);
+        // It may be refused as an error or in words, but never in silence.
+        let reply = chat.says(Uuid::new_v4(), "one").await;
+        let told = !matches!(reply, Ok(None)) || !chat.comms.texts().is_empty();
+        assert!(told, "{other:?}: the refusal is silent");
+        assert_eq!(chat.host.ran(), [], "{other:?}");
+    }
+    Ok(())
+}
+
+/// The chat runtime's own error frame, as the transport's tests imitate it.
+#[tokio::test]
+async fn a_failed_turn_is_told_once() -> Result<()> {
+    let private = "An error occurred. Check daemon logs for details.";
+    for (place, text) in [(Place::Private, private), (Place::Topic, GROUP_ERROR)] {
+        let chat = Chat::new().await?;
+        let mut failing = context(place, "fail");
+        failing.responder_config = helper().as_object().cloned().unwrap_or_default();
+        chat.backend.run_turn(failing).await?;
+        assert_eq!(chat.comms.texts(), [text], "{place:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_lease_stores_no_chat_and_sends_no_reply() -> Result<()> {
+    for loss in Loss::ALL {
+        let chat = Chat::new().await?;
+        chat.native.lease(1).await?;
+        chat.says(Uuid::new_v4(), "one").await?;
+        assert_eq!(
+            chat.comms.texts(),
+            ["answer: one"],
+            "{loss:?}: with its lease"
+        );
+        let late = async { chat.says(Uuid::new_v4(), "two").await.ok() };
+        chat.native.after_losing(loss, late).await?;
+        assert_eq!(chat.chats().await?.len(), 1, "{loss:?}: a chat was stored");
+        assert_eq!(chat.host.ran().len(), 1, "{loss:?}");
+        assert_eq!(chat.comms.texts(), ["answer: one"], "{loss:?}");
+
+        let chat = Chat::new().await?;
+        chat.native.lease(1).await?;
+        let turn = chat.waiting(Uuid::new_v4()).await?;
+        let finish = async {
+            chat.host.finish.notify_one();
+            ended(turn).await
+        };
+        chat.native.after_losing(loss, finish).await??;
+        assert_eq!(
+            chat.comms.texts(),
+            [] as [&str; 0],
+            "{loss:?}: a late reply"
+        );
+    }
+    Ok(())
+}
+
+/// The daemon's composition with a chat host, and a channel whose private chats and group
+/// admit the member.
+async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
+    let host = Arc::new(Host::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    let native = chatting_with(Arc::new(runtime)).await?;
+    let _ = host.pool.set(native.rig.pool.clone());
+    let mut channel = telegram_channel(name, native.project);
+    let group = json!({"allow_from": ["4200", "4999"], "require_mention": true});
+    channel.config_json.extend([
+        ("allow_from".into(), json!(["4200", "4999"])),
+        ("groups".into(), json!({GROUP.to_string(): group})),
+        (
+            "responder".into(),
+            json!({"enabled": true, "agent": "helper", "ack_reaction": "👀"}),
+        ),
+    ]);
+    native.rig.seed_channel(&channel).await?;
+    native.start(&channel).await?;
+    Ok((native, host, channel))
+}
+
+fn responder(native: &Native) -> Result<&CommunicationsResponder> {
+    native
+        .rig
+        .activation
+        .responder()
+        .context("the composed responder")
+}
+
+async fn drained(native: &Native) -> Result<()> {
+    let drained = timeout(WAIT, responder(native)?.drain()).await;
+    drained.context("a turn goes on")
+}
+
+fn in_topic(id: i64, text: &str) -> Value {
+    json!({
+        "update_id": id,
+        "message": {
+            "message_id": id,
+            "message_thread_id": TOPIC,
+            "is_topic_message": true,
+            "chat": {"id": GROUP, "type": "supergroup"},
+            "from": {"id": MEMBER},
+            "text": text,
+        },
+    })
+}
+
+#[tokio::test]
+async fn an_ordinary_message_is_answered_in_its_chat() -> Result<()> {
+    let (native, host, channel) = composed("chat-private").await?;
+    stored_session(&native, &channel, 901).await?;
+    drained(&native).await?;
+    let ran = host.ran();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(
+        (ran[0].content.as_str(), ran[0].agent.as_deref()),
+        ("hello", Some("helper"))
+    );
+    let sends = native.sends();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["chat_id"], json!(MEMBER.to_string()));
+    assert_eq!(native.sent("answer: hello"), 1);
+    assert_eq!(native.loopback.calls("sendChatAction").len(), 1);
+
+    let reactions = native.loopback.calls("setMessageReaction");
+    let shown: Vec<_> = reactions.iter().map(|body| &body["reaction"]).collect();
+    assert_eq!(
+        shown,
+        [&json!([{"type": "emoji", "emoji": "👀"}]), &json!([])]
+    );
+    for body in &reactions {
+        assert_eq!(body["chat_id"], json!(MEMBER.to_string()));
+        assert_eq!(body["message_id"], json!(901));
+    }
+
+    // The reply is stored as the chat's own.
+    let client = native.rig.pool.get().await?;
+    let stored: String = client
+        .query_one(
+            "SELECT session_id::text FROM comms_messages \
+             WHERE channel_id = $1 AND direction = 'outbound'",
+            &[&channel.id],
+        )
+        .await?
+        .get(0);
+    assert_eq!(stored, ran[0].session);
+    drop(client);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_topics_message_is_answered_in_the_topic() -> Result<()> {
+    let (native, host, channel) = composed("chat-topic").await?;
+    session_after(&native, &channel, &in_topic(901, "@fixture_bot hello")).await?;
+    drained(&native).await?;
+    assert_eq!(host.ran().len(), 1);
+    let sends = native.sends();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["chat_id"], json!(GROUP.to_string()));
+    assert_eq!(sends[0]["message_thread_id"], json!(TOPIC));
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// The responder is the only way to a chat turn, so what it refuses reaches none.
+#[tokio::test]
+async fn a_refused_message_reaches_no_chat() -> Result<()> {
+    let (native, host, channel) = composed("chat-refused").await?;
+    responder(&native)?;
+    // A group message that does not name the bot, and a sender whom nothing admits.
+    deliver_telegram_update(&native.rig, &channel, &in_topic(901, "hello all")).await?;
+    let stranger = json!({
+        "update_id": 902,
+        "message": {
+            "message_id": 902,
+            "chat": {"id": 5999, "type": "private"},
+            "from": {"id": 5999},
+            "text": "hello",
+        },
+    });
+    deliver_telegram_update(&native.rig, &channel, &stranger).await?;
+    drained(&native).await?;
+    assert_eq!(host.ran(), []);
+    assert_eq!(native.sends(), [] as [Value; 0]);
+    let client = native.rig.pool.get().await?;
+    let chats: i64 = client
+        .query_one(
+            "SELECT count(*) FROM sessions WHERE session_type = 'web_chat' AND machine_id = $1",
+            &[&native.rig.machine],
+        )
+        .await?
+        .get(0);
+    assert_eq!(chats, 0);
+    drop(client);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// The answer to a comms session's own decision is one turn of its chat. When that turn fails,
+/// the decision says so.
+#[tokio::test]
+async fn an_answered_decision_runs_in_the_chat_and_shows_its_status() -> Result<()> {
+    let (native, host, channel) = composed("chat-decision").await?;
+    native.lease(1).await?;
+    let pool = &native.rig.pool;
+    let fence = pool.capture_fence().write_fence_for(pool)?;
+    responder(&native)?.bind_lease(&fence).await;
+    let session = stored_session(&native, &channel, 901).await?;
+    drained(&native).await?;
+    let (source, approve) = approval(&native, &channel, session, MEMBER, None).await?;
+    // Telegram takes no reply, which fails the turn. It still takes the edit of the decision.
+    native.loopback.requests.lock().unwrap().refuse_sends = true;
+    let press = approve.pressed(&native, MEMBER, MEMBER, None)?;
+    deliver_telegram_update(&native.rig, &channel, &press).await?;
+    eventually("the decision shows its answer's outcome", async || {
+        let shown = native.edits();
+        let text = |body: &Value| body["text"].as_str().unwrap_or_default().contains("failed");
+        Ok(shown.iter().any(text))
+    })
+    .await?;
+    let ran = host.ran();
+    assert_eq!(ran.len(), 2, "the message and its decision's answer");
+    assert_eq!(ran[0].session, ran[1].session);
+    let client = native.rig.pool.get().await?;
+    let decision: Value = client
+        .query_one(
+            "SELECT metadata_json FROM comms_messages WHERE id = $1",
+            &[&source],
+        )
+        .await?
+        .get(0);
+    assert_eq!(decision["callback_state"], json!("answered"));
+    drop(client);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}

@@ -240,6 +240,21 @@ fn feature_candidate(value: &Value) -> Result<Entry, Option<String>> {
     })
 }
 
+/// An entry of `chat.candidates` whose provider can run a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatCandidate {
+    pub provider: String,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+/// The usable entries of a `chat.candidates` value, in order. The first one is the default chat
+/// binding (`_first_configured_chat_binding`, servers/websocket/chat/_session_binding.py:28-48).
+/// An entry that does not parse, or whose provider runs no chat, is left out.
+pub fn chat_candidates(_: &Value) -> Vec<ChatCandidate> {
+    Vec::new()
+}
+
 /// `_parse_feature_candidate_label` (feature_base.py:35-43).
 fn parse_label(candidate: &str) -> Result<(String, String), LabelError> {
     let (provider, model) = match candidate.split_once('/') {

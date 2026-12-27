@@ -4,6 +4,7 @@ pub mod attachment_delivery;
 mod channel_credentials;
 pub mod channel_owner;
 pub mod chat_backend;
+pub mod chat_sessions;
 pub mod chat_transport;
 mod inbound_store;
 pub mod ingress;
@@ -25,6 +26,7 @@ use gobby_comms::adapter::{AdapterCall, AdapterError, ChannelAdapter, SecretLook
 use gobby_comms::inbound::{HubInboundSink, InboundComms};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
+use gobby_comms::responder::CommunicationsResponder;
 use gobby_comms::runtime::{
     ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime, Gate, RetryPolicy,
 };
@@ -354,6 +356,12 @@ impl CommsActivation {
         &self,
     ) -> Option<Arc<gobby_comms::telegram_questions::TelegramQuestionController>> {
         self.store.questions()
+    }
+
+    /// Answers ordinary senders with chat turns; `None` without a chat runtime. The daemon gives
+    /// it each lease with `bind_lease`, and ends its turns with `lose_lease`.
+    pub fn responder(&self) -> Option<&CommunicationsResponder> {
+        None
     }
 
     /// The decision port that GREEN 5293 binds to the native owner.

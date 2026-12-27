@@ -4,6 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
+use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_comms::adapter::{AdapterError, ChannelAdapter};
 use gobby_comms::attachment_send::operator::recorded_dm;
 use gobby_comms::attachments::tools::AttachmentTools;
@@ -14,7 +15,6 @@ use gobby_comms::inbound::{HubInboundSink, OperatorTarget, TranscribeError, Tran
 use gobby_comms::inbound_access::allowed_senders;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::polling::{InboundSink, SinkError};
-use gobby_comms::responder::ResponderBackend;
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime};
 use gobby_comms::send::SendError;
 use gobby_comms::store::StoreError;
@@ -64,7 +64,7 @@ pub struct OperatorIoInputs {
     pub transcript_roots: Vec<PathBuf>,
     pub telegram_adapter: Option<Arc<TelegramAdapterBuilder>>,
     /// The chat behind comms sessions. Without one, no press answers a decision.
-    pub chat_backend: Option<Arc<dyn ResponderBackend>>,
+    pub chat_backend: Option<Arc<ChatRuntime>>,
 }
 
 pub(super) struct NativeOperator {

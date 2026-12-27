@@ -6,9 +6,9 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_comms::adapter::InboundDelivery;
 use gobby_comms::model::ChannelConfig;
-use gobby_comms::responder::{BackendReply, ResponderBackend, ResponderContext};
 use gobby_comms::runtime::ActiveChannels;
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use serde_json::{Map, Value, json};
@@ -29,40 +29,16 @@ const MEMBER: i64 = 4999;
 const GROUP: i64 = -1_004_200;
 const TOPIC: Option<i64> = Some(7);
 
-/// A chat whose turns and commands answer nothing.
-struct Quiet;
-
-impl ResponderBackend for Quiet {
-    fn run_turn(&self, _: ResponderContext) -> BackendReply<'_> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn new_session(&self, _: ResponderContext) -> BackendReply<'_> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn reset_session(&self, _: ResponderContext) -> BackendReply<'_> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn stop_turn(&self, _: ResponderContext) -> BackendReply<'_> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn status(&self, _: ResponderContext) -> BackendReply<'_> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn help(&self, _: ResponderContext) -> BackendReply<'_> {
-        Box::pin(async { Ok(None) })
-    }
+/// A rig with a chat that creates sessions for ordinary senders and answers nothing.
+pub(super) async fn chatting() -> Result<Native> {
+    chatting_with(Arc::default()).await
 }
 
-/// A rig with a chat backend that creates sessions for ordinary senders. The daemon's start
-/// creates the system session, which sends each answer.
-pub(super) async fn chatting() -> Result<Native> {
+/// [`chatting`] with `chat` behind the comms sessions. The daemon's start creates the system
+/// session, which sends each answer.
+pub(super) async fn chatting_with(chat: Arc<ChatRuntime>) -> Result<Native> {
     let create = Map::from_iter([("communications.auto_create_sessions".into(), json!(true))]);
-    let native = Native::with_chat(create, Some(Arc::new(Quiet))).await?;
+    let native = Native::with_chat(create, Some(chat)).await?;
     let machine = native.rig.machine;
     let client = native.rig.pool.get().await?;
     client
