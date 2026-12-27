@@ -11,7 +11,7 @@ pub(super) struct WriteGuards(Arc<Mutex<Book>>);
 #[derive(Default)]
 struct Book {
     active: BTreeMap<Uuid, BTreeMap<String, Target>>,
-    uncertain: BTreeSet<String>,
+    uncertain: BTreeSet<(String, String)>,
 }
 
 struct Target {
@@ -28,7 +28,8 @@ pub(crate) struct WriteGuard {
 }
 
 fn lock(book: &Mutex<Book>) -> MutexGuard<'_, Book> {
-    book.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    book.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl WriteGuards {
@@ -77,6 +78,41 @@ impl WriteGuards {
         });
     }
 
+    pub(super) fn forget_terminal(&self, terminal: &str) {
+        let mut book = lock(&self.0);
+        book.uncertain.retain(|(id, _)| id != terminal);
+        book.active.retain(|_, targets| {
+            targets.remove(terminal);
+            !targets.is_empty()
+        });
+    }
+
+    pub(super) fn retain_epoch(&self, epoch: &str) {
+        let mut book = lock(&self.0);
+        book.uncertain.retain(|(_, prior)| prior == epoch);
+        book.active.retain(|_, targets| {
+            targets.retain(|_, target| target.epoch == epoch);
+            !targets.is_empty()
+        });
+    }
+
+    pub(super) fn retire_after_proof(&self, terminal: &str, prove_empty: impl FnOnce() -> bool) {
+        // Keep settlement ordered with the proof so an in-flight write cannot retire here.
+        let mut book = lock(&self.0);
+        if prove_empty() {
+            book.uncertain.retain(|(id, _)| id != terminal);
+            book.active.retain(|_, targets| {
+                if targets
+                    .get(terminal)
+                    .is_some_and(|target| target.acknowledged)
+                {
+                    targets.remove(terminal);
+                }
+                !targets.is_empty()
+            });
+        }
+    }
+
     pub(super) fn for_each_target(&self, mut visit: impl FnMut(&str)) {
         let book = lock(&self.0);
         for targets in book.active.values() {
@@ -84,7 +120,7 @@ impl WriteGuards {
                 visit(terminal);
             }
         }
-        for terminal in &book.uncertain {
+        for (terminal, _) in &book.uncertain {
             visit(terminal);
         }
     }
@@ -93,7 +129,11 @@ impl WriteGuards {
 impl WriteGuard {
     pub(crate) fn start(&self, terminal: &str, connection: Option<&str>, writes: usize) {
         let mut book = lock(&self.book);
-        if let Some(target) = book.active.get_mut(&self.id).and_then(|group| group.get_mut(terminal)) {
+        if let Some(target) = book
+            .active
+            .get_mut(&self.id)
+            .and_then(|group| group.get_mut(terminal))
+        {
             target.started = true;
             if let Some(connection) = connection {
                 target.attempts.insert(connection.to_owned(), writes);
@@ -104,7 +144,10 @@ impl WriteGuard {
     pub(crate) fn not_sent(&self, terminal: &str, connection: Option<&str>) {
         let mut book = lock(&self.book);
         if let Some(connection) = connection
-            && let Some(target) = book.active.get_mut(&self.id).and_then(|group| group.get_mut(terminal))
+            && let Some(target) = book
+                .active
+                .get_mut(&self.id)
+                .and_then(|group| group.get_mut(terminal))
         {
             target.attempts.remove(connection);
         }
@@ -136,7 +179,8 @@ impl Drop for WriteGuard {
         if let Some(mut group) = book.active.remove(&self.id) {
             group.retain(|terminal, target| {
                 if !target.acknowledged && target.started {
-                    book.uncertain.insert(terminal.clone());
+                    book.uncertain
+                        .insert((terminal.clone(), target.epoch.clone()));
                 }
                 target.acknowledged
             });

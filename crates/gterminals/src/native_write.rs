@@ -229,7 +229,11 @@ impl NativeWrite {
         };
         if let Some(guard) = &guard {
             for (terminal, wire) in terminals.iter().zip(sent) {
-                guard.start(terminal, connection.client.connection_id(), wire.operations.len());
+                guard.start(
+                    terminal,
+                    connection.client.connection_id(),
+                    wire.operations.len(),
+                );
             }
         }
         let limits = WriteLimits {
@@ -420,7 +424,10 @@ impl NativeWrite {
         }
         let terminal_id = terminal.id.to_string();
         let guard = self
-            .begin_guard(vec![(terminal_id.clone(), info.epoch.clone(), 1)], limits.admission)
+            .begin_guard(
+                vec![(terminal_id.clone(), info.epoch.clone(), 1)],
+                limits.admission,
+            )
             .await?;
         self.check_guard_owner(Stage::None)?;
         if let Some(guard) = &guard {
@@ -437,7 +444,14 @@ impl NativeWrite {
         )
         .await;
         if let Some(guard) = &guard
-            && matches!(&outcome, Ok(Delivery::Delivered) | Err(WriteFailure { stage: Stage::None, .. }))
+            && matches!(
+                &outcome,
+                Ok(Delivery::Delivered)
+                    | Err(WriteFailure {
+                        stage: Stage::None,
+                        ..
+                    })
+            )
         {
             guard.settle(&terminal_id);
         }

@@ -5326,6 +5326,8 @@ Both daemons declare all `terminal_host` keys live and read them when the termin
 
 <!-- gport:kept debt:TERM-HOST -->
 - Composer snapshot ownership (#27315). The composer save interval is a restart-required exception to the live terminal host settings above. Activate the Rust saver only in the cut that stops the Python terminal host manager and its periodic and spawn-triggered saves for the same home. Drain the outgoing writer before starting the native owner. Verify that worker-owned and read-only Rust compositions leave the snapshot bytes and mtime unchanged. The native owner takes an exclusive lock before reading the v1 snapshot and holds it through the last in-flight publication and sync, including when its caller is cancelled.
+- While the previous owner holds the lock, the terminal route refuses guarded writes and withholds delivery proof. The native owner retries at the host health interval. After it loads the checkpoint, ordered host resume and replay restore delivery proof. Shutdown fences delivery immediately and drains an in-flight save. The next owner replays from the persisted cursor, and a gap in host history withholds delivery. The saved pre-dispatch guard protects uncertain writes across that boundary.
+- An unreadable snapshot blocks guarded writes and is preserved. To recover, stop the owners for that home, move `runtime/composer_ledger.json` aside to preserve it for diagnosis, and restart the owner. The new ledger requires fresh host evidence before delivery.
 <!-- gport:end debt:TERM-HOST -->
 
 ### AG-WAIT: Agent waits and the completion registry

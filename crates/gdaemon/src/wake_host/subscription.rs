@@ -25,24 +25,14 @@ pub(crate) struct ComposerFeed(Option<JoinHandle<()>>);
 
 impl ComposerFeed {
     #[cfg(unix)]
-    pub(crate) fn owned(
-        ledger: Arc<Mutex<ComposerLedger>>,
-        options: gobby_terminals::host::HostOptions,
-    ) -> Self {
-        Self(Some(tokio::spawn(async move {
-            run(&ledger, || async {
-                Ok(gobby_terminals::host::open_control(&options).await?.0)
-            })
-            .await;
-        })))
-    }
-
-    #[cfg(unix)]
-    pub(crate) async fn stop(&mut self) {
-        if let Some(job) = self.0.take() {
-            job.abort();
-            let _ = job.await;
-        }
+    pub(crate) async fn run_owned(
+        ledger: &Mutex<ComposerLedger>,
+        options: &gobby_terminals::host::HostOptions,
+    ) {
+        run(ledger, || async {
+            Ok(gobby_terminals::host::open_control(options).await?.0)
+        })
+        .await;
     }
 
     pub(crate) fn start(

@@ -3,16 +3,20 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::write::{Kind, Origin, Step};
 
-#[path = "composer_ledger/host_receipts.rs"]
-mod host_receipts;
 #[cfg(unix)]
 mod guards;
+#[path = "composer_ledger/host_receipts.rs"]
+mod host_receipts;
 mod input;
 mod persistence;
 #[cfg(unix)]
@@ -124,6 +128,8 @@ pub struct ComposerLedger {
     #[cfg(unix)]
     guards: guards::WriteGuards,
     unreadable_snapshot: bool,
+    #[cfg(unix)]
+    delivery_owner: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
@@ -203,6 +209,14 @@ impl ComposerLedger {
 
     /// Withhold proof for delivery until the current host subscription has caught up.
     pub fn read_for_delivery(&self, terminal_id: &str) -> ComposerRead {
+        #[cfg(unix)]
+        if self
+            .delivery_owner
+            .as_ref()
+            .is_some_and(|open| !open.load(Ordering::Acquire))
+        {
+            return ComposerRead::Blocked(BlockReason::Gap);
+        }
         if matches!(self.subscription, Subscription::Live) {
             self.read(terminal_id)
         } else {
@@ -250,8 +264,15 @@ impl ComposerLedger {
             self.terminals.clear();
             self.host = Some((epoch.into(), 0));
             self.subscription = Subscription::Live;
+            #[cfg(unix)]
+            {
+                self.guards.retain_epoch(epoch);
+                if self.delivery_owner.is_some() {
+                    self.await_subscription();
+                }
+            }
         }
-        self.release(terminal_id);
+        self.reset_entry(terminal_id);
     }
 
     pub fn observe_host_event(
@@ -295,6 +316,8 @@ impl ComposerLedger {
             }
             HostEvent::Exited { terminal_id } => {
                 self.terminals.remove(terminal_id);
+                #[cfg(unix)]
+                self.guards.forget_terminal(terminal_id);
             }
             HostEvent::Input {
                 terminal_id,
@@ -333,7 +356,11 @@ impl ComposerLedger {
             composer_gap,
         } = resume;
         match self.host_cursor() {
-            Some((prior, _)) if prior != epoch => self.terminals.clear(),
+            Some((prior, _)) if prior != epoch => {
+                self.terminals.clear();
+                #[cfg(unix)]
+                self.guards.retain_epoch(epoch);
+            }
             Some((_, seen)) if seq >= seen && gap => {
                 let complete = since == Some(seen)
                     && seq > seen
@@ -420,16 +447,14 @@ impl ComposerLedger {
 
     pub fn record_submit(&mut self, terminal_id: &str, adopt: bool) {
         if adopt && !self.terminals.contains_key(terminal_id) {
-            self.release(terminal_id);
+            self.reset_entry(terminal_id);
         }
         if let Some(entry) = self.terminals.get_mut(terminal_id) {
-            entry.close_wait(WaitOutcome::Resumed);
-            let seq = next(&mut self.seq);
-            if entry.unflagged_seq > entry.clean_seq {
-                entry.clean_seq = seq;
-            } else {
-                entry.clean_seq = entry.clean_seq.max(entry.flagged_seq);
-            }
+            #[cfg(unix)]
+            self.guards
+                .retire_after_proof(terminal_id, || entry.consume_submit(&mut self.seq));
+            #[cfg(not(unix))]
+            entry.consume_submit(&mut self.seq);
         }
     }
 
@@ -480,6 +505,12 @@ impl ComposerLedger {
     }
 
     pub fn release(&mut self, terminal_id: &str) {
+        #[cfg(unix)]
+        self.guards.retire_after_proof(terminal_id, || true);
+        self.reset_entry(terminal_id);
+    }
+
+    fn reset_entry(&mut self, terminal_id: &str) {
         self.terminals.insert(
             terminal_id.into(),
             Entry {
@@ -561,6 +592,18 @@ struct HumanInput<'a> {
 }
 
 impl Entry {
+    fn consume_submit(&mut self, sequence: &mut u64) -> bool {
+        self.close_wait(WaitOutcome::Resumed);
+        let prior_clean = self.clean_seq;
+        let seq = next(sequence);
+        if self.unflagged_seq > self.clean_seq {
+            self.clean_seq = seq;
+        } else {
+            self.clean_seq = self.clean_seq.max(self.flagged_seq);
+        }
+        self.clean_seq > prior_clean && matches!(self.read(), ComposerRead::Empty)
+    }
+
     fn active_block(&self) -> Option<BlockReason> {
         self.blocked.filter(|_| self.unsafe_seq > self.clean_seq)
     }
