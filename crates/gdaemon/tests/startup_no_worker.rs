@@ -407,12 +407,21 @@ fn get(port: u16, path: &str) -> Option<(u16, Value)> {
 }
 
 fn get_with_headers(port: u16, path: &str, headers: &str) -> Option<(u16, Value)> {
+    request_with_headers(port, "GET", path, headers)
+}
+
+fn request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> Option<(u16, Value)> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n"
     )
     .ok()?;
     let mut raw = Vec::new();
@@ -1081,7 +1090,6 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
     seed(&mut database, true)?;
     let project = Uuid::new_v4();
     let orphan = Uuid::new_v4();
-    let expired = Uuid::new_v4();
     database.execute(
         "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
         &[&project],
@@ -1090,20 +1098,8 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
         &[&orphan, &project],
     )?;
-    database.execute(
-        "INSERT INTO memories (id, project_id, content, dream_action, deleted_at)
-         VALUES ($1, $2, 'expired memory', 'delete', now() - interval '365 days')",
-        &[&expired, &project],
-    )?;
-
     for native in [false, true] {
-        let root = FixtureRoot::new(run.url());
-        if native {
-            let path = root.bootstrap_path();
-            let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            bootstrap["front_door"]["routes"]["memory"] = "native".into();
-            std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
-        }
+        let root = memory_fixture_root(run.url(), native)?;
         let mut lock_client = client(run.url())?;
         let mut lock = lock_client.transaction()?;
         lock.query_one(
@@ -1125,10 +1121,25 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
             get_with_headers(port, "/api/memories?limit=invalid", &headers)
                 .context("the memory route did not answer")
         };
+        if native {
+            let (status, body) = request_with_headers(port, "POST", "/api/memories/reconcile", "")
+                .context("the unauthenticated maintenance route did not answer")?;
+            assert_eq!(status, 401, "{body}");
+            assert_ne!(body["code"], "memory_unavailable", "{body}");
+        }
         let (status, body) = records()?;
-        assert_eq!(status, if native { 503 } else { 404 }, "{body}");
+        assert_eq!(status, 503, "{body}");
         if native {
             assert_eq!(body["code"], "memory_unavailable", "{body}");
+            assert!(body.get("backend").is_none(), "{body}");
+            let public = body.to_string();
+            assert!(!public.contains("127.0.0.1"), "{public}");
+            assert!(
+                !public.contains(root.path().to_string_lossy().as_ref()),
+                "{public}"
+            );
+        } else {
+            assert_eq!(body["backend"]["state"], "down", "{body}");
         }
         lock.commit()?;
         wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
@@ -1142,12 +1153,68 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
             )?
             .get(0);
         assert_eq!(status, if native { "interrupted" } else { "running" });
-        assert_eq!(records()?.0, if native { 422 } else { 404 });
+        assert_eq!(records()?.0, if native { 422 } else { 503 });
         assert!(!root.path().join("backend-started").exists());
-        if !native {
-            let retained =
-                database.query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])?;
-            assert!(retained.is_some(), "Proxy purged the expired memory");
+    }
+    Ok(())
+}
+
+fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
+    let root = FixtureRoot::new(url);
+    if native {
+        let path = root.bootstrap_path();
+        let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        bootstrap["front_door"]["routes"]["memory"] = "native".into();
+        std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
+    }
+    Ok(root)
+}
+
+#[test]
+fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
+    let Some(run) = ready_database() else {
+        anyhow::bail!("memory retention test requires the isolated hub");
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
+        &[&project],
+    )?;
+    let mut window = BOOT_WAIT;
+    for native in [true, false] {
+        let expired = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO memories (id, project_id, content, dream_action, deleted_at)
+             VALUES ($1, $2, 'expired memory', 'delete', now() - interval '365 days')",
+            &[&expired, &project],
+        )?;
+        let root = memory_fixture_root(run.url(), native)?;
+        let mut served = boot(&root, "memory-retention-composition");
+        let port = root.ports.http;
+        wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+            row["restart_recovery_pending"] == false
+        })
+        .map_err(anyhow::Error::msg)?;
+
+        let mut purged = || {
+            database
+                .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])
+                .expect("read the isolated retention fixture")
+                .is_none()
+        };
+        let started = Instant::now();
+        let result = wait_for_row_matching(&mut served, port, window, |_| purged());
+        if native {
+            assert!(
+                result.is_ok(),
+                "Native did not purge the due row: {result:?}"
+            );
+            window = started.elapsed() + Duration::from_millis(100);
+        } else {
+            assert!(served.exited().is_none(), "{}", served.stderr());
+            assert!(result.is_err() && !purged(), "Proxy purged the due row");
         }
     }
     Ok(())
@@ -1567,7 +1634,7 @@ fn wait_for_row_matching(
     boot: &mut Boot,
     port: u16,
     within: Duration,
-    matches: impl Fn(&Value) -> bool,
+    mut matches: impl FnMut(&Value) -> bool,
 ) -> Result<Value, String> {
     let started = Instant::now();
     let mut seen: Vec<String> = Vec::new();

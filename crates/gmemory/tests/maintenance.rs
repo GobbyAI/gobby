@@ -286,6 +286,7 @@ async fn request_as(
 #[tokio::test]
 async fn maintenance_writes_require_operator_admission() {
     let db = Arc::new(database().await);
+    execute(&db, SEED).await;
     let vectors = Vectors::start(Arc::clone(&db), &[LIVE]).await;
     let (router, _) = fixture(&db, Some(&vectors)).await;
     let agent = AgentClaims {
@@ -305,13 +306,21 @@ async fn maintenance_writes_require_operator_admission() {
     );
     let rejected = Refusal::new(StatusCode::UNAUTHORIZED, Some("test_credential_rejected"));
     let callers = [
-        (None, StatusCode::UNAUTHORIZED, "missing_auth"),
+        ("absent", None, StatusCode::UNAUTHORIZED, "missing_auth"),
         (
+            "unauthenticated",
+            Some(Admission::Unauthenticated),
+            StatusCode::UNAUTHORIZED,
+            "missing_auth",
+        ),
+        (
+            "rejected credential",
             Some(Admission::Rejected(rejected)),
             StatusCode::UNAUTHORIZED,
             "test_credential_rejected",
         ),
         (
+            "confined browser",
             Some(Admission::Admitted(Caller::BrowserConfined(Confinement {
                 user_id: "maintenance-fixture-user".into(),
                 project_id: PROJECT.into(),
@@ -324,44 +333,84 @@ async fn maintenance_writes_require_operator_admission() {
         ),
     ];
     let other_callers = [
-        Caller::Agent(agent.clone()),
-        Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
-            principal: grant.principal.clone(),
-            grant,
-            bearer: GrantBearer::Agent(agent),
-        })),
-        Caller::Internal {
-            family: "other",
-            on_behalf: None,
-        },
-        Caller::DaemonOwned {
-            pipeline_execution_id: None,
-            launcher: LauncherScope::unbound(),
-        },
-    ];
-    let refusals = callers.into_iter().chain(other_callers.map(|caller| {
+        ("agent", Caller::Agent(agent.clone())),
+        ("agent renewal", Caller::AgentRenewal(agent.clone())),
         (
-            Some(Admission::Admitted(caller)),
-            StatusCode::UNAUTHORIZED,
-            "route_not_permitted",
-        )
-    }));
+            "runtime grant",
+            Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+                principal: grant.principal.clone(),
+                grant,
+                bearer: GrantBearer::Agent(agent),
+            })),
+        ),
+        (
+            "internal",
+            Caller::Internal {
+                family: "other",
+                on_behalf: None,
+            },
+        ),
+        (
+            "daemon owned",
+            Caller::DaemonOwned {
+                pipeline_execution_id: None,
+                launcher: LauncherScope::unbound(),
+            },
+        ),
+    ];
+    let refusals = callers
+        .into_iter()
+        .chain(other_callers.map(|(name, caller)| {
+            (
+                name,
+                Some(Admission::Admitted(caller)),
+                StatusCode::UNAUTHORIZED,
+                "route_not_permitted",
+            )
+        }));
     let repair_intent = has_repair_intent(&db).await;
     let prior_job = request(&router, Method::GET, JOB_STATUS).await;
-    for (admission, expected_status, code) in refusals {
-        for path in [
-            "/api/memories/reconcile",
-            "/api/memories/embeddings/reindex",
-            "/api/memories/crossrefs/rebuild",
-            "/api/memories/invalidate",
-            "/api/memories/graph/rebuild",
-            "/api/memories/graph/clear",
-        ] {
+    // Use invalid queries for every authority row so an absent gate can be observed
+    // on all six routes without letting the first request start a competing job.
+    let operator_controls = [
+        (
+            "/api/memories/reconcile?dry_run=invalid",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/memories/embeddings/reindex?project_id=missing-project",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/api/memories/crossrefs/rebuild?project_id=missing-project",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/api/memories/invalidate?project_id=missing-project",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/api/memories/graph/rebuild?project_id=missing-project",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/memories/graph/clear?project_id=missing-project",
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    let mut differences = Vec::new();
+    for (caller, admission, expected_status, code) in refusals {
+        for (path, _) in operator_controls {
             let (status, body) = request_as(&router, Method::POST, path, admission.clone()).await;
-            assert_eq!(status, expected_status, "{path} ({code}): {body:?}");
-            assert_eq!(body.expect("typed refusal")["code"], code, "{path}");
+            let response_code = body.as_ref().and_then(|body| body["code"].as_str());
+            if status != expected_status || response_code != Some(code) {
+                differences.push(format!(
+                    "{path} ({caller}) expected {expected_status} {code}, received {status} {body:?}"
+                ));
+            }
         }
     }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
     assert_eq!(has_repair_intent(&db).await, repair_intent);
     assert_eq!(request(&router, Method::GET, JOB_STATUS).await, prior_job);
     {
@@ -369,6 +418,30 @@ async fn maintenance_writes_require_operator_admission() {
         assert_eq!(effects.embedding_calls, 0);
         assert!(effects.mutations.is_empty());
     }
+
+    let api_key = Admission::Admitted(Caller::ApiKey {
+        user_id: "maintenance-fixture-user".into(),
+        machine_id: "maintenance-fixture".into(),
+        key_id: "maintenance-fixture-key".into(),
+    });
+    for (path, handler_status) in operator_controls {
+        let (status, body) = request_as(&router, Method::POST, path, Some(api_key.clone())).await;
+        assert_eq!(status, handler_status, "ApiKey control {path}: {body:?}");
+        assert!(
+            body.expect("handler reply").get("detail").is_some(),
+            "{path}"
+        );
+    }
+    let (status, body) = request_as(
+        &router,
+        Method::POST,
+        "/api/memories/reconcile?dry_run=true",
+        Some(Admission::Admitted(Caller::Browser {
+            user_id: "maintenance-fixture-user".into(),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "Browser control: {body:?}");
     let (status, body) = post(&router, "/api/memories/reconcile?dry_run=true").await;
     assert_eq!(status, StatusCode::OK, "operator control: {body:?}");
 }
