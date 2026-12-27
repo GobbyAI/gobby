@@ -35,7 +35,7 @@ mod tests;
 
 use delivery::Delivery;
 use hooks::{Staged, Turn};
-use ports::ClaudePort;
+use ports::{ClaudePort, PreparedModel};
 use process::{Process, failure, permission_mode};
 
 /// Together they stay below the time the router gives an interrupt.
@@ -359,7 +359,11 @@ impl Chat {
                 let state = self.state();
                 (state.resume.clone(), state.model.clone())
             };
-            let context_window = match model.or(configured) {
+            let plain = |name| PreparedModel {
+                name,
+                endpoint: None,
+            };
+            let context_window = match model.or(configured).map(plain) {
                 Some(model) => timeout(WINDOW_LIMIT, self.port.context_window(&model))
                     .await
                     .unwrap_or_default(),
@@ -490,14 +494,14 @@ impl Chat {
         }
     }
 
-    async fn switch_model(&self, model: &str) {
-        let (process, from) = {
+    async fn switch_model(&self, model: &str, prepared: &PreparedModel) {
+        let process = {
             let mut state = self.state();
-            let from = state.model.replace(model.into());
-            (state.process.clone().filter(|_| !state.stale), from)
+            state.model = Some(model.into());
+            state.process.clone().filter(|_| !state.stale)
         };
         let switched = match process {
-            Some(process) if self.port.same_endpoint(from.as_deref(), model) => {
+            Some(process) if prepared.endpoint.is_none() => {
                 let client = process.client.read().await;
                 client.set_model(Some(model)).await.is_ok()
             }
@@ -598,10 +602,9 @@ impl ProviderHost for Host {
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             let chat = self.chat(target).ok_or(UNAVAILABLE)?;
-            if !self.port.accepts_model(model) {
-                return Err(UNAVAILABLE.into());
-            }
-            chat.switch_model(model).await;
+            let prepared = self.port.prepare(target, model).await;
+            let prepared = prepared.map_err(|_| UNAVAILABLE)?;
+            chat.switch_model(model, &prepared).await;
             Ok(())
         })
     }

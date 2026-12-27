@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::Host;
-use super::ports::{ClaudePort, ClaudeProcess, Paged, SandboxLists, StagedContext};
+use super::ports::{ClaudePort, ClaudeProcess, Paged, PreparedModel, SandboxLists, StagedContext};
 use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use crate::hosts::ports::{HostPorts, StoredChat};
 use crate::hosts::{ChatHosts, ProviderHost, StopOutcome};
@@ -37,6 +37,7 @@ use crate::ws_turn::{
     TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
 };
 
+mod endpoints;
 mod permissions;
 mod port;
 mod stops;
@@ -184,7 +185,7 @@ START = starts() + 1
 flags = sys.argv[1:]
 # Only the names: a value can be a secret of the machine that runs the test.
 entry = {"event": "start", "argv": flags, "sandbox": os.environ.get("FIXTURE_SANDBOX"),
-         "names": sorted(os.environ)}
+         "key": os.environ.get("FIXTURE_KEY"), "names": sorted(os.environ)}
 if "--system-prompt-file" in flags:
     path = flags[flags.index("--system-prompt-file") + 1]
     with open(path) as text:
@@ -252,6 +253,7 @@ struct Fake {
     release_tools: Notify,
     release_stop: Notify,
     release_page: Notify,
+    release_prepare: Notify,
 }
 
 impl Fake {
@@ -275,14 +277,18 @@ impl HostPorts for Fake {
         _session_hint: Option<&'a str>,
     ) -> BoxFut<'a, Result<Option<StoredChat>, String>> {
         Box::pin(async move {
+            let (mode, model) = {
+                let state = self.state();
+                (state.mode, state.script.stored_model.unwrap_or("old"))
+            };
             Ok(Some(StoredChat {
                 target: target(),
                 config: LiveConfig {
                     provider: Some("claude".into()),
-                    mode: self.state().mode,
+                    mode,
                     ..LiveConfig::default()
                 },
-                model: Some("old".into()),
+                model: Some(model.into()),
                 project_root: Some(self.root.clone()),
                 approved_tools: Vec::new(),
                 ended: false,
@@ -350,9 +356,14 @@ impl ClaudePort for Fake {
     fn process<'a>(
         &'a self,
         _: &'a TurnIdentity,
-        _: &'a ProviderLaunch,
+        launch: &'a ProviderLaunch,
     ) -> BoxFut<'a, Result<ClaudeProcess, String>> {
         Box::pin(async move {
+            let model = match launch.model.as_deref() {
+                Some(model) => Some(self.prepared(model).await?),
+                None => None,
+            };
+            let key = self.state().script.key;
             let path = std::env::var_os("PATH").expect("PATH");
             let (sandbox_prepare, settings, sandbox_lists) = {
                 let state = self.state();
@@ -364,10 +375,15 @@ impl ClaudePort for Fake {
             };
             Ok(ClaudeProcess {
                 cli_path: self.root.join("claude"),
+                model,
                 sandbox_prepare,
                 parent_env: [("PATH".into(), path)].into(),
                 env_overrides: [("FIXTURE_OVERRIDE".into(), "1".into())].into(),
-                required_env: [("FIXTURE_REQUIRED".into(), "1".into())].into(),
+                required_env: [
+                    ("FIXTURE_REQUIRED".into(), "1".into()),
+                    ("FIXTURE_KEY".into(), key.into()),
+                ]
+                .into(),
                 settings,
                 sandbox_lists,
                 mcp_servers: json!({"gobby": {"command": "gobby", "args": []}}),
@@ -499,17 +515,23 @@ impl ClaudePort for Fake {
         })
     }
 
-    fn accepts_model(&self, model: &str) -> bool {
-        model != port::REFUSED_MODEL
+    fn prepare<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<PreparedModel, String>> {
+        Box::pin(self.prepared(model))
     }
 
-    fn same_endpoint(&self, _from: Option<&str>, to: &str) -> bool {
-        to != "elsewhere"
-    }
-
-    fn context_window<'a>(&'a self, _model: &'a str) -> BoxFut<'a, Option<u64>> {
+    fn context_window<'a>(&'a self, model: &'a PreparedModel) -> BoxFut<'a, Option<u64>> {
         Box::pin(async move {
-            if self.state().script.window_hangs {
+            let hangs = {
+                let script = &mut self.state().script;
+                let limit = model.endpoint.as_ref().and_then(|endpoint| endpoint.limit);
+                script.windows.push((model.name.clone(), limit));
+                script.window_hangs
+            };
+            if hangs {
                 std::future::pending::<()>().await;
             }
             None
@@ -758,6 +780,7 @@ impl Rig {
             release_tools: Notify::new(),
             release_stop: Notify::new(),
             release_page: Notify::new(),
+            release_prepare: Notify::new(),
         });
         let host = Arc::new(Host::new(fake.clone()));
         let provider: Arc<dyn ProviderHost> = host.clone();

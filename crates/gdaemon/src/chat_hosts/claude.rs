@@ -6,7 +6,10 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess, Paged, StagedContext};
+use gobby_ai::AiState;
+use gobby_chat::hosts::claude::ports::{
+    ClaudePort, ClaudeProcess, Paged, PreparedModel, StagedContext,
+};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::config::context_delivery::page_room;
@@ -34,6 +37,9 @@ pub const NO_GMCP: &str = "The managed gmcp helper was not found";
 pub const NO_FOLDER: &str = "The chat's working directory is not an existing absolute folder";
 pub const LOCAL_MODEL: &str = "Model 'local' has been removed; replace it with 'endpoint:<name>'";
 pub const ENDPOINT_MODEL: &str = "Claude chats cannot use a generation endpoint yet";
+/// Given to the CLI as the key of an endpoint without one, so that it does not use the user's
+/// own sign-in there. It is no secret.
+pub const NO_ENDPOINT_KEY: &str = "gobby-endpoint-without-key";
 pub const SANDBOX: &str = "Claude chats cannot start with an enabled sandbox yet";
 pub const NO_LEASE: &str = "The daemon does not hold its write lease";
 pub const QUEUE_UNREADABLE: &str = "The chat's waiting context could not be read";
@@ -56,6 +62,8 @@ pub struct ClaudeChatPort {
     pub ambient: BTreeMap<String, String>,
     pub windows: Arc<dyn ModelWindows>,
     pub overrides: Arc<dyn ContextOverridesRead>,
+    /// Prepares the model of a generation endpoint and observes its context limit.
+    pub ai: Arc<AiState>,
 }
 
 /// Every refusal is a fixed text, so neither a log nor the caller gets a path or an entry.
@@ -69,6 +77,16 @@ fn model_refusal(model: &str) -> Option<&'static str> {
         Some(LOCAL_MODEL)
     } else {
         model.starts_with("endpoint:").then_some(ENDPOINT_MODEL)
+    }
+}
+
+fn plain(model: &str) -> Result<PreparedModel, &'static str> {
+    match model_refusal(model) {
+        Some(refusal) => Err(refusal),
+        None => Ok(PreparedModel {
+            name: model.into(),
+            endpoint: None,
+        }),
     }
 }
 
@@ -189,9 +207,7 @@ impl ClaudeChatPort {
         target: &TurnIdentity,
         launch: &ProviderLaunch,
     ) -> Result<ClaudeProcess, &'static str> {
-        if let Some(refusal) = launch.model.as_deref().and_then(model_refusal) {
-            return Err(refusal);
-        }
+        let model = launch.model.as_deref().map(plain).transpose()?;
         if !matches!(launch.sandbox.policy, SandboxPolicy::Disabled) {
             return Err(SANDBOX);
         }
@@ -223,6 +239,7 @@ impl ClaudeChatPort {
         ];
         Ok(ClaudeProcess {
             cli_path,
+            model,
             sandbox_prepare: None,
             parent_env: env
                 .into_iter()
@@ -472,20 +489,20 @@ impl ClaudePort for ClaudeChatPort {
         })
     }
 
-    fn accepts_model(&self, model: &str) -> bool {
-        model_refusal(model).is_none()
+    fn prepare<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<PreparedModel, String>> {
+        Box::pin(async move { plain(model).map_err(refused) })
     }
 
-    fn same_endpoint(&self, from: Option<&str>, to: &str) -> bool {
-        self.accepts_model(to) && from.is_none_or(|from| self.accepts_model(from))
-    }
-
-    fn context_window<'a>(&'a self, model: &'a str) -> BoxFut<'a, Option<u64>> {
+    fn context_window<'a>(&'a self, model: &'a PreparedModel) -> BoxFut<'a, Option<u64>> {
         Box::pin(async move {
             let overrides = self.overrides.context_window_overrides().await.ok()?;
-            let window = match marked_override(model, Some(&overrides)) {
+            let window = match marked_override(&model.name, Some(&overrides)) {
                 Some(window) => window,
-                None => self.windows.context_window("claude", model).await?,
+                None => self.windows.context_window("claude", &model.name).await?,
             };
             u64::try_from(window).ok()
         })
