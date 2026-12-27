@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use axum::body::{Body, to_bytes};
-use axum::extract::ws::Message;
 use axum::http::{Request, StatusCode};
 use gobby_chat::session_create::SessionCreateRoute;
 use gobby_chat::ws_observe::{CliDelivery, FallbackContext, ObservedSessionType};
@@ -16,6 +15,7 @@ use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use serde_json::json;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 use crate::chat_hosts::session_create::NativeSessionCreate;
