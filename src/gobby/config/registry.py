@@ -6,9 +6,9 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from types import MappingProxyType, UnionType
-from typing import Literal, Union, get_args, get_origin
+from typing import Annotated, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined, to_jsonable_python
 
@@ -778,6 +778,16 @@ def _supplemental_key_specs() -> tuple[ConfigKeySpec, ...]:
             5000,
             activation=ActivationPolicy.RESTART_REQUIRED,
             description="Milliseconds from acceptance to settlement of a failure record.",
+        ),
+        ConfigKeySpec(
+            "python_worker.queue_capacity",
+            Annotated[int, Field(ge=1, le=64)],
+            4,
+            activation=ActivationPolicy.RESTART_REQUIRED,
+            description=(
+                "Calls that can wait for the Python worker, from 1 to 64. The worker serves one "
+                "call at a time, so a longer queue adds waiting."
+            ),
         ),
     )
     machine = (

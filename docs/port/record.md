@@ -11280,7 +11280,9 @@ and refusal.
 
 ### #27474 Calls that meet a full worker queue
 
-- The worker's queue holds four calls. A full queue refuses the next one with class `queue_full`, and nothing is sent. `call_with_place` in `crates/gdaemon/src/lifecycle/worker_ops.rs` asks again every 50 milliseconds until the caller's own deadline. No deadline changed. Each try keeps the same worker and lease, only `queue_full` is tried again, and at most one frame is sent. A call that finds no place logs one warning with its class and op.
+- `python_worker.queue_capacity` sets how many calls the worker's queue holds: 4 by default, 1 to 64 allowed. The maximum of 64 is the implementer's judgment, with no measurement behind it. The worker serves one call at a time, so a longer queue adds waiting. The daemon reads the key once at start, before a worker attaches. A failed read or a value outside the range refuses the start.
+- A program from before this key refuses to start its Python worker while a row for the key is stored ("Unknown stored configuration key"). Before restoring such a program, reset the key to its default.
+- A full queue refuses the next one with class `queue_full`, and nothing is sent. `call_with_place` in `crates/gdaemon/src/lifecycle/worker_ops.rs` asks again every 50 milliseconds until the caller's own deadline. No deadline changed. Each try keeps the same worker and lease, only `queue_full` is tried again, and at most one frame is sent. A call that finds no place logs one warning with its class and op.
 - These calls wait: the composer release (#27242), the handoff hops, the continuation after a compact, and the live wakes with their result poll. The live wakes include DAEMON BACK and the wake after a provider error.
 - The poll for a wake's result has no lease check. It only reads a result.
 - A call that gets its place with less than `MIN_WRITE_BUDGET` (100 milliseconds) left sends nothing and ends with class `caller_gone`. No test row covers this.
