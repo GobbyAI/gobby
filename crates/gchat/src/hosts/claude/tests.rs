@@ -23,6 +23,7 @@ use super::Host;
 use super::ports::{ClaudePort, ClaudeProcess, Paged, PreparedModel, SandboxLists, StagedContext};
 use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use crate::hosts::ports::{HostPorts, StoredChat};
+use crate::hosts::state::StorageOwner;
 use crate::hosts::{ChatHosts, ProviderHost, StopOutcome};
 use crate::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
@@ -674,6 +675,10 @@ impl TurnHost for Recorder {
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         self.hosts.prepare(request)
+    }
+
+    fn storage_owner(&self, target: &TurnIdentity) -> Option<StorageOwner> {
+        self.hosts.storage_owner(target)
     }
 
     fn prepare_with_host_status<'a>(

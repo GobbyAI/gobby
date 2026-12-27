@@ -318,3 +318,47 @@ async fn the_turn_goes_on_after_a_refused_transcript() {
     assert_eq!(rig.fake.state().transcripts.len(), 2);
     assert!(!json!(rig.frames()).to_string().contains(PROVIDER_TEXT));
 }
+
+#[tokio::test]
+async fn a_web_turn_is_saved_with_its_answer() -> anyhow::Result<()> {
+    let Some((_database, pool)) = crate::hosts::tests::storage::fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new(
+        "for text in ('one', 'two'):\n    opening()\n    request()\n    \
+         assistant([{'type': 'text', 'text': text}])\n    done()\nidle()\n",
+    );
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    for request in ["first", "second"] {
+        assert_eq!(rig.turn(request).await["done"], true);
+    }
+
+    assert_eq!(rig.results(), [None, None]);
+    let history = crate::store::history(&pool, SESSION, 0, 10).await?;
+    let messages: Vec<_> = history
+        .messages
+        .iter()
+        .map(|message| (message.role.as_str(), message.content.as_str()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            ("user", "hello"),
+            ("assistant", "one"),
+            ("user", "hello"),
+            ("assistant", "two"),
+        ]
+    );
+    // The seeded row holds another ID until the turn stores Claude's own.
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT external_id FROM sessions WHERE id = $1",
+            &[&Uuid::parse_str(SESSION)?],
+        )
+        .await?;
+    assert_eq!(row.try_get::<_, &str>("external_id")?, "fixture");
+    Ok(())
+}
