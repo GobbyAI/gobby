@@ -594,6 +594,10 @@ impl ClaudePort for ClaudeChatPort {
         })
     }
 
+    fn endpoint_identity(&self, model: &str) -> Option<u64> {
+        Some(endpoint_prepare::current_identity(&self.ai, model)?.value())
+    }
+
     /// An endpoint's model never gets the window of a Claude model with the same name. An
     /// override only lowers what was observed on this machine.
     fn context_window<'a>(&'a self, model: &'a PreparedModel) -> BoxFut<'a, Option<u64>> {

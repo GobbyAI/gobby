@@ -2,7 +2,7 @@
 //! `ensure_local_model` and `refresh_local_model_context` (agents/local_model.py).
 
 use std::fmt;
-use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use url::Url;
 use super::candidates::parse_endpoint_model_selector;
 use super::endpoint::{served_model_ids, vllm_origin};
 use crate::AiState;
-use crate::config::AiConfigSnapshot;
+use crate::config::{AiConfigSnapshot, GenerationEndpoint};
 use crate::host::{AiHost, HostRequest, HostTimeouts};
 use crate::local_context::{LocalContextCredential, LocalContextRoute};
 
@@ -36,6 +36,7 @@ pub const UNKNOWN: &str = "The generation endpoint is not configured";
 pub const RESPONSES: &str = "Responses generation endpoints require provider='codex'";
 pub const GENERIC_AUTO: &str = "model: auto requires an endpoint that lists its loaded models";
 pub const ADDRESS: &str = "The generation endpoint's address is refused";
+pub const MODEL_NAME: &str = "The generation endpoint's model name is refused";
 pub const CREDENTIAL: &str = "The generation endpoint's credential is unavailable";
 pub const UNREACHABLE: &str = "The generation endpoint did not answer";
 pub const REJECTED: &str = "The generation endpoint refused the request";
@@ -45,7 +46,7 @@ pub const NOT_ONE_SERVED: &str = "model: auto requires exactly one served vLLM m
 pub const NOT_SERVED: &str = "The generation endpoint does not serve the requested model";
 
 /// Tells one configuration of an endpoint from another in this process. It covers the name, the
-/// base URL and the key's binding, and is never written anywhere.
+/// base URL, the protocols and the key's binding, and is never written anywhere.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EndpointIdentity(u64);
 
@@ -116,8 +117,8 @@ pub async fn prepare(
     };
     // One snapshot, so that the address, the key and the identity belong together.
     let config = state.config().ok_or(UNKNOWN)?;
-    let endpoint = config.generation_endpoints().remove(&name).ok_or(UNKNOWN)?;
-    let requested = selected.unwrap_or_else(|| endpoint.model.trim().to_owned());
+    let mut endpoint = config.generation_endpoints().remove(&name).ok_or(UNKNOWN)?;
+    let requested = named(selected.unwrap_or_else(|| endpoint.model.trim().to_owned()))?;
     if endpoint.wire_api == "responses" {
         return Err(RESPONSES);
     }
@@ -126,9 +127,14 @@ pub async fn prepare(
     }
     let address = Url::parse(endpoint.api_base.trim()).map_err(|_| ADDRESS)?;
     let signed = !address.username().is_empty() || address.password().is_some();
-    if signed || !state.host().allows_generation(&config, &name) {
+    // Each of them can hold a key.
+    let extended = address.query().is_some() || address.fragment().is_some();
+    if signed || extended || !state.host().allows_generation(&config, &name) {
         return Err(ADDRESS);
     }
+    let identity = identity(&config, &name, &endpoint);
+    // From here on only the form that was checked, which is also the stored route's.
+    endpoint.api_base = address.as_str().trim_end_matches('/').to_owned();
     let key = config
         .generation_endpoint_key(&name, state.secrets())
         .await
@@ -152,6 +158,8 @@ pub async fn prepare(
         }
         _ => requested,
     };
+    // With `auto` the server chose it.
+    let model = named(model)?;
     let credential = key.as_deref().and_then(LocalContextCredential::from_key);
     let route = state.local_store().and_then(|store| {
         let machine = &store.machine_id;
@@ -164,16 +172,47 @@ pub async fn prepare(
             credential.as_ref(),
         )
     });
-    let mut identity = KEYS.build_hasher();
-    let binding = config.generation_endpoint_key_identity(&name, &KEYS);
-    (&name, &endpoint.api_base, binding).hash(&mut identity);
     Ok(Some(PreparedEndpoint {
         model,
         api_base: endpoint.api_base,
         key,
         route: route.filter(|route| route.is_local),
-        identity: EndpointIdentity(identity.finish()),
+        identity,
     }))
+}
+
+/// The identity that `prepare` would give the endpoint of `model` now. `None` when `model`
+/// selects no endpoint, or one that was removed or is forbidden. It sends no request and opens
+/// no key.
+pub fn current_identity(state: &AiState, model: &str) -> Option<EndpointIdentity> {
+    let (name, _) = parse_endpoint_model_selector(model.trim()).ok()??;
+    let config = state.config()?;
+    let endpoint = config.generation_endpoints().remove(&name)?;
+    let allowed = state.host().allows_generation(&config, &name);
+    allowed.then(|| identity(&config, &name, &endpoint))
+}
+
+fn identity(
+    config: &AiConfigSnapshot,
+    name: &str,
+    endpoint: &GenerationEndpoint,
+) -> EndpointIdentity {
+    let GenerationEndpoint {
+        api_base,
+        protocol,
+        wire_api,
+        ..
+    } = endpoint;
+    let key = config.generation_endpoint_key_identity(name, &KEYS);
+    EndpointIdentity(KEYS.hash_one((name, api_base, protocol, wire_api, key)))
+}
+
+/// The model's name, if a CLI cannot take it for an option.
+fn named(model: String) -> Result<String, &'static str> {
+    if model.starts_with('-') || model.contains(char::is_control) {
+        return Err(MODEL_NAME);
+    }
+    Ok(model)
 }
 
 fn bearer(key: &str) -> Result<HeaderValue, &'static str> {

@@ -208,6 +208,15 @@ impl Chat {
             .unwrap_or(Err(TurnStreamError::Internal))
     }
 
+    /// Whether the process still has the address and key its endpoint is configured with.
+    fn is_current(&self, state: &ChatState) -> bool {
+        let Some(running) = endpoint(state.prepared.as_ref()) else {
+            return true;
+        };
+        let selected = state.model.as_deref();
+        selected.and_then(|model| self.port.endpoint_identity(model)) == Some(running)
+    }
+
     /// The old process has ended before the new one starts.
     async fn connect(
         self: &Arc<Self>,
@@ -223,6 +232,7 @@ impl Chat {
             if let Some(process) = &state.process
                 && !state.stale
                 && !state.busy
+                && self.is_current(&state)
             {
                 return Ok(process.clone());
             }

@@ -45,7 +45,7 @@ pub struct PreparedModel {
 /// The generation endpoint that serves a model.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PreparedEndpoint {
-    /// Changes with the endpoint, its address or its key. Never stored or logged.
+    /// Changes with the endpoint, its address, protocol or key. Never stored or logged.
     pub identity: u64,
     /// Whether the endpoint is a server on this machine, whose context limit can be observed.
     pub is_local: bool,
@@ -130,6 +130,10 @@ pub trait ClaudePort: Send + Sync {
         target: &'a TurnIdentity,
         model: &'a str,
     ) -> BoxFut<'a, Result<PreparedModel, String>>;
+
+    /// The identity a preparation of the selected `model` would give its endpoint now. `None`
+    /// when the endpoint was removed or is forbidden. It asks no server and opens no key.
+    fn endpoint_identity(&self, model: &str) -> Option<u64>;
 
     fn context_window<'a>(&'a self, model: &'a PreparedModel) -> BoxFut<'a, Option<u64>>;
 }
