@@ -27,9 +27,12 @@ fn arguments(fixture: &Fixture) -> Value {
 
 async fn mark_expired(fixture: &Fixture) -> Result<()> {
     let conn = fixture.pool.get().await?;
+    conn.batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS cleanup_target_branch text")
+        .await?;
     conn.execute(
         "UPDATE worktrees SET status='merged', base_branch='main', task_id=$2,
-                merged_at=now(), cleanup_after=now()-interval '1 minute' WHERE id=$1",
+                cleanup_target_branch='main', merged_at=now(),
+                cleanup_after=now()-interval '1 minute' WHERE id=$1",
         &[&fixture.id, &fixture.task],
     )
     .await?;
@@ -47,6 +50,15 @@ async fn close_fixture_task(fixture: &Fixture) -> Result<()> {
 }
 
 async fn cleanup_expired(fixture: &Fixture, force_delete_branch: bool) -> Result<Value> {
+    worktree_mcp(
+        fixture,
+        "cleanup_stale_worktrees",
+        &json!({"dry_run": false, "force_delete_branch": force_delete_branch}),
+    )
+    .await
+}
+
+async fn worktree_mcp(fixture: &Fixture, tool: &str, arguments: &Value) -> Result<Value> {
     let caller = Caller::ApiKey {
         user_id: fixture.owner.to_string(),
         machine_id: fixture.machine.to_string(),
@@ -57,11 +69,11 @@ async fn cleanup_expired(fixture: &Fixture, force_delete_branch: bool) -> Result
         fixture.project,
         &caller,
         "gobby-worktrees",
-        "cleanup_stale_worktrees",
-        &json!({"dry_run": false, "force_delete_branch": force_delete_branch}),
+        tool,
+        arguments,
     )
     .await
-    .map_err(|error| anyhow::anyhow!("cleanup failed: {error:?}"))
+    .map_err(|error| anyhow::anyhow!("{tool} failed: {error:?}"))
 }
 
 #[tokio::test]
@@ -84,6 +96,91 @@ async fn expired_worktree_removes_checkout_and_cargo_targets_only_after_task_clo
     assert_eq!(closed["success"], true, "{closed}");
     fixture.assert_deleted().await?;
     assert!(targets.iter().all(|path| !path.exists()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_worktree_cleanup_uses_landing_branch_instead_of_original_base() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    mark_expired(&fixture).await?;
+    close_fixture_task(&fixture).await?;
+    git(
+        &fixture.checkout,
+        &["commit", "--allow-empty", "-m", "later work"],
+    )?;
+    git(&fixture.checkout, &["branch", "original-base"])?;
+    {
+        let conn = fixture.pool.get().await?;
+        conn.execute(
+            "UPDATE worktrees SET base_branch='original-base' WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    }
+
+    let reply = cleanup_expired(&fixture, false).await?;
+    assert_eq!(reply["count"], 1, "{reply}");
+    assert_eq!(
+        reply["cleaned"][0]["git_skip_reason"], "Git no longer reports the branch as merged",
+        "{reply}"
+    );
+    assert_eq!(fixture.row_status().await?.as_deref(), Some("merged"));
+    assert!(fixture.checkout.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_worktree_cleanup_keeps_a_row_without_a_landing_branch() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    mark_expired(&fixture).await?;
+    close_fixture_task(&fixture).await?;
+    {
+        let conn = fixture.pool.get().await?;
+        conn.execute(
+            "UPDATE worktrees SET cleanup_target_branch=NULL WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    }
+
+    let reply = cleanup_expired(&fixture, false).await?;
+    assert_eq!(reply["count"], 1, "{reply}");
+    assert_eq!(
+        reply["cleaned"][0]["git_skip_reason"], "Landing branch unavailable",
+        "{reply}"
+    );
+    assert_eq!(fixture.row_status().await?.as_deref(), Some("merged"));
+    assert!(fixture.checkout.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reactivating_a_worktree_clears_its_old_cleanup_target() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    mark_expired(&fixture).await?;
+
+    let reply = worktree_mcp(
+        &fixture,
+        "reactivate_worktree",
+        &json!({"worktree_id": fixture.id}),
+    )
+    .await?;
+    assert_eq!(
+        fixture.row_status().await?.as_deref(),
+        Some("active"),
+        "{reply}"
+    );
+    let conn = fixture.pool.get().await?;
+    let row = conn
+        .query_one(
+            "SELECT cleanup_target_branch, cleanup_after IS NULL, base_branch
+             FROM worktrees WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Option<String>>(0), None, "{reply}");
+    assert!(row.get::<_, bool>(1));
+    assert_eq!(row.get::<_, String>(2), "main");
     Ok(())
 }
 

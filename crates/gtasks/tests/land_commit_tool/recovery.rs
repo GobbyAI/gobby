@@ -607,7 +607,8 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
         world
             .client
             .batch_execute(
-                "ALTER TABLE worktrees ADD CONSTRAINT fixture_refuses_mark
+                "ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS cleanup_target_branch text;
+                 ALTER TABLE worktrees ADD CONSTRAINT fixture_refuses_mark
                  CHECK (branch_name <> 'update-fails' OR status <> 'merged')",
             )
             .await?;
@@ -719,7 +720,7 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
                     "INSERT INTO worktrees
                         (id, project_id, machine_id, task_id, branch_name, worktree_path,
                          base_branch, status)
-                     VALUES ($1, $2, $3::text::uuid, $4, $5, $6, 'trunk', $7)",
+                     VALUES ($1, $2, $3::text::uuid, $4, $5, $6, 'original-base', $7)",
                     &[&id, &project, &machine, &task, &branch, &path, &status],
                 )
                 .await?;
@@ -733,6 +734,16 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
                     &[&task, &id, &path, &base],
                 )
                 .await?;
+            if branch == "second" {
+                // A later landing must replace the cleanup target left by earlier work.
+                world
+                    .client
+                    .execute(
+                        "UPDATE worktrees SET cleanup_target_branch='old-landing' WHERE id=$1",
+                        &[&id],
+                    )
+                    .await?;
+            }
             rows.push((id, branch, expected));
         }
 
@@ -742,7 +753,8 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
             let row = world
                 .client
                 .query_one(
-                    "SELECT status, merged_at IS NOT NULL, cleanup_after IS NOT NULL
+                    "SELECT status, merged_at IS NOT NULL, cleanup_after IS NOT NULL,
+                            base_branch, cleanup_target_branch
                      FROM worktrees WHERE id = $1",
                     &[&id],
                 )
@@ -750,9 +762,17 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
             let status: String = row.get(0);
             let merged: bool = row.get(1);
             let due: bool = row.get(2);
+            let base_branch: String = row.get(3);
+            let cleanup_target: Option<String> = row.get(4);
             assert_eq!(status, expected, "{branch}");
             assert_eq!(merged, expected == "merged", "{branch}");
             assert_eq!(due, expected == "merged", "{branch}");
+            assert_eq!(base_branch, "original-base", "{branch}");
+            assert_eq!(
+                cleanup_target.as_deref(),
+                merged.then_some("trunk"),
+                "{branch}"
+            );
         }
         Ok(())
     })
