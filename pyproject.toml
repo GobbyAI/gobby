@@ -301,6 +301,7 @@ dev = [
     "aioimaplib>=1.0",
     "pytest-timeout>=2.4.0",
     "types-aiofiles>=25.1.0.20260409",
+    "pillow>=13.0.0",
 ]
 
 [tool.coverage.run]
