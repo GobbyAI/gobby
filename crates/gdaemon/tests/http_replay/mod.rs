@@ -1069,27 +1069,30 @@ fn mux_stdio_refusal_adapts_only_the_exact_recorded_python_answer() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn v3_cases_proxy_self_replay() {
-    let (harness, _) = start_mux_stdio_harness();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("a test runtime");
-    runtime.block_on(replay_v3_cases(&harness.gmcp_stdio()));
-    teardown(harness);
+    #[cfg(unix)]
+    let accounted = {
+        let (harness, _) = start_mux_stdio_harness();
+        let accounted = runtime.block_on(replay_v3_cases(&harness.gmcp_stdio()));
+        teardown(harness);
+        accounted
+    };
+    #[cfg(not(unix))]
+    let accounted = runtime.block_on(replay_v3_cases());
+    assert_eq!(
+        accounted,
+        manifest_len(&v3_manifest()),
+        "every manifest case replays through the driver or is a pinned stdio case"
+    );
 }
 
-#[cfg(not(unix))]
-#[tokio::test]
-async fn v3_cases_proxy_self_replay() {
-    replay_v3_cases().await;
-}
-
-async fn replay_v3_cases(#[cfg(unix)] gmcp: &GmcpStdio) {
+async fn replay_v3_cases(#[cfg(unix)] gmcp: &GmcpStdio) -> usize {
     let cases = proxied_cases(&v3_manifest());
-    let listed = manifest_len(&v3_manifest());
     // Other families' cases and unsupported platform bindings keep their pinned refusal.
     const STDIO_NOT_YET_REPLAYED: &[&str] = &[
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1143,11 +1146,7 @@ async fn replay_v3_cases(#[cfg(unix)] gmcp: &GmcpStdio) {
         STDIO_NOT_YET_REPLAYED,
         "the stdio cases not yet replayed are the pinned set"
     );
-    assert_eq!(
-        replayed + stdio.len() + platform_refused,
-        listed,
-        "every manifest case replays through the driver or is a pinned stdio case"
-    );
+    replayed + stdio.len() + platform_refused
 }
 
 /// `file` with a pattern rule on the string at `pointer` (under `/response`), whose recorded value
