@@ -421,6 +421,71 @@ fn repairs_validate_the_entire_set_before_editing_and_retry_cleanly() -> Result<
     Ok(())
 }
 
+#[test]
+fn repairs_refuse_noninteractive_evidence() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let (fixture, _, mut args) = recorded_fixture(&hub, "apply_plan_review_repairs_ok")?;
+    seed_typed_repair_findings(&hub, &fixture, &args);
+    hub.harness.execute(
+        "UPDATE plan_review_evidence AS evidence
+         SET session_id = NULL, stage = 'review', task_id = (
+             SELECT id FROM tasks WHERE project_id = evidence.project_id AND seq_num = 1
+         ) WHERE evidence_id = $1::text::uuid",
+        &[&args["evidence_id"].as_str().context("evidence id")?],
+    );
+    let path = fixture.plan();
+    let before = fs::read(&path)?;
+    let rows = fixture.rows(&hub);
+    args["accepted_finding_ids"] = json!(["F1"]);
+    let reply = fixture.call(&hub, &registry, 1, "apply_plan_review_repairs", args)?;
+    assert_eq!(reply["error"], "not_interactive_evidence", "{reply}");
+    assert_eq!(fs::read(&path)?, before);
+    assert_eq!(fixture.rows(&hub), rows);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn acceptance_repair_preserves_lettered_item_indent_and_separator() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let (fixture, _, mut args) = recorded_fixture(&hub, "apply_plan_review_repairs_ok")?;
+    seed_typed_repair_findings(&hub, &fixture, &args);
+    let repairs = json!([{
+        "kind": "add_acceptance", "section_id": "1.1",
+        "items": [{"prose": "More docs exist", "artifact": "file: `docs/second.md`"}]
+    }]);
+    hub.harness.execute(
+        "UPDATE plan_review_evidence
+         SET round_result = jsonb_set(round_result, '{findings,0,repairs}', $2::text::jsonb)
+         WHERE evidence_id = $1::text::uuid",
+        &[
+            &args["evidence_id"].as_str().context("evidence id")?,
+            &repairs.to_string(),
+        ],
+    );
+    let path = fixture.plan();
+    let original = fs::read_to_string(&path)?;
+    let styled = original.replace("- 1.1.1 — Docs exist.", "  - 1.1.A1.1 — Docs exist.");
+    assert_ne!(styled, original);
+    fs::write(&path, &styled)?;
+    let rows = fixture.rows(&hub);
+    args["accepted_finding_ids"] = json!(["F1"]);
+    let reply = fixture.call(&hub, &registry, 1, "apply_plan_review_repairs", args)?;
+    assert_eq!(reply["changed"], true, "{reply}");
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        styled.replace(
+            "file: `docs/synthetic.md`\n\n## V1",
+            "file: `docs/synthetic.md`\n  - 1.1.2 — More docs exist. file: `docs/second.md`.\n\n## V1",
+        ),
+    );
+    assert_eq!(fixture.rows(&hub), rows);
+    hub.harness.teardown();
+    Ok(())
+}
+
 fn seed_pending(hub: &Hub, fixture: &ReviewFixture, args: &Value, expected: &Value) -> Result<()> {
     let path = fixture.plan();
     let original = fs::read(&path)?;
@@ -447,38 +512,200 @@ fn seed_pending(hub: &Hub, fixture: &ReviewFixture, args: &Value, expected: &Val
     Ok(())
 }
 
+fn pending_with_reviewed_drift(hub: &Hub) -> Result<(ReviewFixture, Value, Vec<Value>, String)> {
+    let (fixture, case, args) = recorded_fixture(hub, "apply_plan_review_manifest_ok")?;
+    seed_pending(hub, &fixture, &args, &case["response"]["result"]["result"])?;
+    let original = fs::read_to_string(fixture.plan())?;
+    let divergent = original.replacen("Body.", "Concurrent writer.", 1);
+    assert_ne!(original, divergent);
+    fs::write(fixture.plan(), &divergent)?;
+    let pending = fixture.rows(hub);
+    Ok((fixture, args, pending, divergent))
+}
+
 #[test]
-fn pending_apply_rechecks_source_admission_and_fence_before_replacement() -> Result<()> {
+fn pending_apply_revokes_intent_after_reviewed_drift() -> Result<()> {
     let hub = Hub::open()?;
     let registry = hub.registry(2, false)?;
-    let (fixture, case, args) = recorded_fixture(&hub, "apply_plan_review_manifest_ok")?;
-    let expected = &case["response"]["result"]["result"];
+    let (fixture, args, mut expected_rows, divergent) = pending_with_reviewed_drift(&hub)?;
     let tool = "apply_plan_review_manifest";
-    seed_pending(&hub, &fixture, &args, expected)?;
-    let pending = fixture.rows(&hub);
-    let original = fs::read(fixture.plan())?;
-    let divergent = std::str::from_utf8(&original)?.replacen("Body.", "Concurrent writer.", 1);
-    fs::write(fixture.plan(), &divergent)?;
     let stale = fixture.call(&hub, &registry, 2, tool, args.clone())?;
     assert_eq!(stale["error"], "stale_plan_evidence", "{stale}");
     assert_eq!(fs::read_to_string(fixture.plan())?, divergent);
-    assert_eq!(fixture.rows(&hub), pending);
-    fs::write(fixture.plan(), &original)?;
+    expected_rows[0]["manifest_state"] = json!("revoked");
+    expected_rows[0]["round_result"] = Value::Null;
+    assert_eq!(fixture.rows(&hub), expected_rows);
+    let retry = fixture.call(&hub, &registry, 2, tool, args)?;
+    assert_eq!(retry["error"], "manifest_revoked", "{retry}");
+    assert_eq!(fs::read_to_string(fixture.plan())?, divergent);
+    assert_eq!(fixture.rows(&hub), expected_rows);
+    hub.harness.teardown();
+    Ok(())
+}
 
-    let denied = fixture.call(&hub, &registry, 1, tool, args.clone())?;
+#[test]
+fn pending_apply_wrong_caller_cannot_revoke_intent_after_reviewed_drift() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let (fixture, args, pending, divergent) = pending_with_reviewed_drift(&hub)?;
+    let denied = fixture.call(&hub, &registry, 1, "apply_plan_review_manifest", args)?;
     assert_eq!(denied["error"], "unauthorized_seat", "{denied}");
-    assert_eq!(fs::read(fixture.plan())?, original);
+    assert_eq!(fs::read_to_string(fixture.plan())?, divergent);
     assert_eq!(fixture.rows(&hub), pending);
-    let revoked = hub.registry(2, true)?;
-    let denied = fixture.call(&hub, &revoked, 2, tool, args.clone())?;
-    assert_eq!(denied["error"], "review_evidence_failed", "{denied}");
-    assert_eq!(fs::read(fixture.plan())?, original);
-    assert_eq!(fixture.rows(&hub), pending);
+    hub.harness.teardown();
+    Ok(())
+}
 
+#[test]
+fn pending_apply_lost_lease_cannot_revoke_intent_after_reviewed_drift() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, true)?;
+    let (fixture, args, pending, divergent) = pending_with_reviewed_drift(&hub)?;
+    let denied = fixture.call(&hub, &registry, 2, "apply_plan_review_manifest", args)?;
+    assert_eq!(denied["error"], "review_evidence_failed", "{denied}");
+    assert_eq!(fs::read_to_string(fixture.plan())?, divergent);
+    assert_eq!(fixture.rows(&hub), pending);
+    hub.harness.teardown();
+    Ok(())
+}
+
+fn with_v1_note(plan: &str) -> String {
+    const NOTE: &str =
+        "\n\n## V1 Verification\n`kind: verification`\n\nConcurrent changelog note.\n";
+    match plan.split_once("\n\n## M1 ") {
+        Some((body, manifest)) => format!("{body}{NOTE}\n## M1 {manifest}"),
+        None => format!("{}{NOTE}", plan.trim_end()),
+    }
+}
+
+#[test]
+fn pending_apply_commits_rebound_hashes_for_v1_only_drift() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let (fixture, case, args) = recorded_fixture(&hub, "apply_plan_review_manifest_ok")?;
+    let tool = "apply_plan_review_manifest";
+    seed_pending(&hub, &fixture, &args, &case["response"]["result"]["result"])?;
+    let path = fixture.plan();
+    let changed = with_v1_note(&fs::read_to_string(&path)?);
+    fs::write(&path, &changed)?;
+    let entries = args["round_result"]["manifest_entries"]
+        .as_array()
+        .context("recorded manifest entries")?;
+    let rendered = gobby_plans::review::render_manifest(&path, changed.as_bytes(), entries)?;
+    hub.harness.execute(
+        "CREATE FUNCTION fixture_interrupt_rebound_manifest() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RAISE EXCEPTION 'fixture interrupted rebound manifest completion'; END;
+         $$",
+        &[],
+    );
+    hub.harness.execute(
+        "CREATE CONSTRAINT TRIGGER fixture_interrupt_rebound_manifest AFTER UPDATE
+         ON plan_review_evidence DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         WHEN (NEW.manifest_state = 'applied') EXECUTE FUNCTION fixture_interrupt_rebound_manifest()",
+        &[],
+    );
+    let interrupted = fixture.call(&hub, &registry, 2, tool, args.clone())?;
+    assert_eq!(
+        interrupted["error"], "review_evidence_failed",
+        "{interrupted}"
+    );
+    let rows = fixture.rows(&hub);
+    assert_eq!(rows[0]["manifest_state"], "pending");
+    assert_eq!(
+        rows[0]["manifest_result"],
+        json!({
+            "source_plan_hash": format!("{:x}", Sha256::digest(changed.as_bytes())),
+            "rendered_plan_hash": format!("{:x}", Sha256::digest(&rendered)),
+        })
+    );
+    assert_eq!(fs::read(&path)?, rendered);
+    hub.harness.execute(
+        "DROP TRIGGER fixture_interrupt_rebound_manifest ON plan_review_evidence",
+        &[],
+    );
+    let inode = fs::metadata(&path)?.ino();
     let applied = fixture.call(&hub, &registry, 2, tool, args)?;
-    assert_eq!(applied["result"], *expected, "{applied}");
-    assert_ne!(fs::read(fixture.plan())?, original);
+    assert_eq!(applied, case["response"]["result"]);
     assert_eq!(fixture.rows(&hub)[0]["manifest_state"], "applied");
+    assert_eq!(fs::read(&path)?, rendered);
+    assert_eq!(fs::metadata(&path)?.ino(), inode);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn pending_apply_recovers_v1_edit_after_rename_before_completion() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let (fixture, case, args) = recorded_fixture(&hub, "apply_plan_review_manifest_ok")?;
+    let tool = "apply_plan_review_manifest";
+    let path = fixture.plan();
+    hub.harness.execute(
+        "CREATE FUNCTION fixture_wait_after_manifest_rename() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             PERFORM pg_advisory_xact_lock(27396);
+             RAISE EXCEPTION 'fixture interrupted completion after V1 edit';
+           END;
+         $$",
+        &[],
+    );
+    hub.harness.execute(
+        "CREATE CONSTRAINT TRIGGER fixture_wait_after_manifest_rename AFTER UPDATE
+         ON plan_review_evidence DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         WHEN (NEW.manifest_state = 'applied') EXECUTE FUNCTION fixture_wait_after_manifest_rename()",
+        &[],
+    );
+    let mut blocker = postgres::Client::connect(hub.harness.database_url(), postgres::NoTls)?;
+    blocker.query_one("SELECT pg_advisory_lock(27396)", &[])?;
+    let writer_path = path.clone();
+    let (interrupted, writer) = hub.runtime.block_on(async {
+        let writer = tokio::task::spawn_blocking(move || -> Result<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let blocked: bool = blocker
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
+                         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                         AND classid = 0 AND objid = 27396 AND objsubid = 1 AND NOT granted)",
+                        &[],
+                    )?
+                    .get(0);
+                if blocked {
+                    let published = fs::read_to_string(&writer_path)?;
+                    anyhow::ensure!(published.contains("## M1 Task Manifest"), "rename must precede the edit");
+                    let changed = with_v1_note(&published);
+                    fs::write(writer_path, &changed)?;
+                    return Ok(changed);
+                }
+                anyhow::ensure!(Instant::now() < deadline, "candidate did not reach completion barrier");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        tokio::join!(
+            registry.call(SERVER, tool, fixture.context(2), args.clone()),
+            writer
+        )
+    });
+    let interrupted = interrupted?;
+    let changed = writer??;
+    assert_eq!(
+        interrupted["error"], "review_evidence_failed",
+        "{interrupted}"
+    );
+    assert_eq!(fixture.rows(&hub)[0]["manifest_state"], "pending");
+    assert_eq!(fs::read_to_string(&path)?, changed);
+    let inode = fs::metadata(&path)?.ino();
+    hub.harness.execute(
+        "DROP TRIGGER fixture_wait_after_manifest_rename ON plan_review_evidence",
+        &[],
+    );
+    let recovered = fixture.call(&hub, &registry, 2, tool, args)?;
+    assert_eq!(recovered, case["response"]["result"]);
+    assert_eq!(fixture.rows(&hub)[0]["manifest_state"], "applied");
+    assert_eq!(fs::read_to_string(&path)?, changed);
+    assert_eq!(fs::metadata(&path)?.ino(), inode);
     hub.harness.teardown();
     Ok(())
 }
