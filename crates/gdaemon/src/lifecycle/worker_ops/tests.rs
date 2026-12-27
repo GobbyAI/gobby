@@ -6,7 +6,7 @@
 //! send.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -47,6 +47,8 @@ pub(crate) enum Answer {
     HeldError(&'static str, &'static str),
     /// The frame is read and never answered.
     Wedged,
+    /// The frame receipt is timestamped and never answered.
+    TimestampedWedge(Arc<OnceLock<Instant>>),
     /// The frame is answered with bytes that are no reply envelope.
     Malformed,
 }
@@ -126,6 +128,10 @@ impl WorkerChannel for FakeWorker {
         let result = match answer {
             Answer::Reply(payload) | Answer::Held(payload) => payload,
             Answer::Wedged => return std::future::pending().await,
+            Answer::TimestampedWedge(received) => {
+                received.set(Instant::now()).expect("one frame receipt");
+                return std::future::pending().await;
+            }
             Answer::Lost => return Err(ChannelError),
             Answer::MissingResult => return Ok(envelope(generation, &operation_id, None)),
             Answer::Malformed => return Ok(b"not json".to_vec()),

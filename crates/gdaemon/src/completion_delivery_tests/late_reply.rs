@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -76,10 +76,10 @@ async fn a_wedged_completion_retires_at_the_exchange_bound_and_leaves_the_subscr
     // Read the durable row outside paused time so database socket scheduling does not drive
     // the exchange clock. Both in-exchange reads report the same count observed in the hub.
     tokio::time::pause();
-    let mut worker = rig([Answer::Wedged]);
+    let received = Arc::new(OnceLock::new());
+    let mut worker = rig([Answer::TimestampedWedge(Arc::clone(&received))]);
     let pending = Rereads::answering([Ok(1), Ok(1), Ok(1)]);
     let (delivery, stop) = completion_delivery(attached(&worker), pending.read(), recovered());
-    let started = Instant::now();
     assert_eq!(delivery.deliver_completion(existing(RUN)).await, Ok(()));
     sleep(Duration::from_secs(36)).await;
     let premature_retire = worker
@@ -93,7 +93,7 @@ async fn a_wedged_completion_retires_at_the_exchange_bound_and_leaves_the_subscr
         worker.queued_requests(),
     );
     let retired = timeout(Duration::from_secs(25), worker.retires.recv()).await;
-    let retired_at = started.elapsed();
+    let retired_at = received.get().map(Instant::elapsed);
     sleep(Duration::from_secs(6)).await;
     let after = (worker.worker.frames(), pending.calls());
     stop.stop().await;
@@ -109,7 +109,12 @@ async fn a_wedged_completion_retires_at_the_exchange_bound_and_leaves_the_subscr
         matches!(retired, Ok(Some(_))),
         "the exchange bound must retire"
     );
-    assert_eq!(retired_at, Duration::from_secs(60));
+    let retired_at = retired_at.expect("the worker read the wedged frame");
+    // The paused Tokio timer wheel can round the deadline up to its next tick.
+    assert!(
+        (Duration::from_secs(60)..=Duration::from_millis(60_005)).contains(&retired_at),
+        "exchange retired {retired_at:?} after frame receipt"
+    );
     assert_eq!(after, (vec![existing_frame(RUN)], vec![RUN, RUN]));
     Ok(())
 }
