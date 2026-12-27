@@ -344,6 +344,8 @@ async def test_deadline_followup_also_releases_the_session_lock(
 ) -> None:
     dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
     wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_ms)
+    lock = asyncio.Lock()
+    dispatcher._live_wake_locks[SLOW_ID] = lock
     retry_probe_cancelled = asyncio.Event()
     retry_backoff = asyncio.Event()
     wait_for_probe = asyncio.Event()
@@ -371,7 +373,7 @@ async def test_deadline_followup_also_releases_the_session_lock(
         assert outcome["skipped"] == "wake_dispatch_deadline"
         assert outcome["decline_reason"] == "wake_dispatch_deadline"
         await asyncio.wait_for(retry_probe_cancelled.wait(), 4)
-        assert not dispatcher._live_wake_locks[SLOW_ID].locked()
+        assert not lock.locked()
         assert probe.await_count == 2
         probe.assert_awaited_with(SLOW_ID, require_unread=True)
     finally:
@@ -385,6 +387,8 @@ async def test_deferred_refresh_releases_the_session_lock_at_the_dispatch_deadli
 ) -> None:
     dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
     wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_ms)
+    lock = asyncio.Lock()
+    dispatcher._live_wake_locks[SLOW_ID] = lock
     cancelled = asyncio.Event()
     wait_for_probe = asyncio.Event()
 
@@ -407,7 +411,7 @@ async def test_deferred_refresh_releases_the_session_lock_at_the_dispatch_deadli
     await asyncio.wait_for(dispatcher._refresh_and_retry_wake(SLOW_ID), 4)
     await asyncio.wait_for(cancelled.wait(), 2)
 
-    assert not dispatcher._live_wake_locks[SLOW_ID].locked()
+    assert not lock.locked()
     refresh.assert_awaited_once_with(SLOW_ID)
     probe.assert_awaited_once_with(SLOW_ID, require_unread=True)
     followup.assert_called_once()
@@ -457,6 +461,8 @@ async def test_singleton_followup_routes_release_the_lock_at_deadline(
 ) -> None:
     dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
     wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_ms)
+    lock = asyncio.Lock()
+    dispatcher._live_wake_locks[SLOW_ID] = lock
     cancelled = asyncio.Event()
     wait_for_probe = asyncio.Event()
 
@@ -494,7 +500,7 @@ async def test_singleton_followup_routes_release_the_lock_at_deadline(
         persist.assert_awaited_once()
 
     await asyncio.wait_for(cancelled.wait(), 2)
-    assert not dispatcher._live_wake_locks[SLOW_ID].locked()
+    assert not lock.locked()
     probe.assert_awaited_once()
     followup.assert_called_once()
     assert followup.call_args.args[1]["skipped"] == "wake_dispatch_deadline"

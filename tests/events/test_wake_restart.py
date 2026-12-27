@@ -13,7 +13,7 @@ import pytest
 
 from gobby.events.live_wake import TerminalActivity
 from gobby.events.wake import CONTINUE_WAKE_MESSAGE, WakeDispatcher
-from gobby.events.wake_batch import notice_dispatch
+from gobby.events.wake_batch import notice_dispatch, wake_dispatch_timeout_seconds
 from gobby.events.wake_recovery import WakeReplayCoordinator
 from gobby.runner_init import orchestration
 from gobby.sessions.mailbox import MailboxSendResult, MailboxService
@@ -258,6 +258,18 @@ async def cut_off_hold(restart: Restart, monkeypatch: pytest.MonkeyPatch) -> Non
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         assert peer.operations == ["text", "text"]
+        held_locks = []
+        for seat, terminal in restart.seats.items():
+            lock = restart.dispatcher._live_wake_locks.get(seat)
+            assert lock is not None and lock.locked()
+            assert restart.coordinator.logical_action_lock(terminal).locked()
+            held_locks.append(lock)
+        async with asyncio.timeout(3):
+            await client.close()
+            for lock in held_locks:
+                async with lock:
+                    pass
+        assert restart.latched() == set(restart.seats)
         restart.assert_unlocked()
 
 
@@ -671,16 +683,28 @@ async def test_cancelled_text_fences_a_concurrent_wake_before_lock_release(
         second: asyncio.Task[MailboxSendResult] | None = None
         try:
             await asyncio.wait_for(peer.received.wait(), 5)
-            second = asyncio.create_task(restart.direct(seat, wake=True))
-            await asyncio.sleep(0)
-            assert not second.done()
+            settle_by = asyncio.get_running_loop().time() + client.write_ack_timeout_seconds + 1
+            session_lock = restart.dispatcher._live_wake_locks[seat]
+            composer_lock = restart.coordinator.logical_action_lock(terminal)
             with monkeypatch.context() as patch:
                 patch.setattr(writer, "wait_closed", asyncio.Event().wait)
                 first.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(first, 2)
+                assert session_lock.locked()
+                assert composer_lock.locked()
+                timeout = wake_dispatch_timeout_seconds(restart.dispatcher)
+                with pytest.raises(TimeoutError):
+                    async with asyncio.timeout(timeout), session_lock:
+                        pytest.fail("the session lock released before the host ACK timeout")
+                assert composer_lock.locked()
+                assert recorded == []
+                second = asyncio.create_task(restart.direct(seat, wake=True))
+                await asyncio.sleep(0)
+                assert not second.done()
+                async with asyncio.timeout_at(settle_by):
+                    result = await second
             assert recorded == [(True, True, 0)]
-            result = await asyncio.wait_for(second, 3)
             assert result.success
             assert not any(outcome["delivered"] for outcome in result.wake_results)
             assert peer.operations == ["paste"]
