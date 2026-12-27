@@ -708,6 +708,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `terminal_host.restart_max_attempts` | `integer` | `5` | ≥ `1` | live | public | Consecutive host restart failures before native launch is disabled. |
 | `terminal_host.shutdown_grace_seconds` | `number` | `10.0` | ≥ `0` | live | public | Grace period for host_shutdown and process-group reaping. |
 | `terminal_host.socket_dir` | `string` | `"~/.gobby"` | — | live | public | Directory for gterm sockets, pidfile, and control token. |
+| `terminal_host.wake_dispatch_timeout_ms` | `integer` | `4000` | ≥ `100`, ≤ `4500` | restart_required | public | Maximum milliseconds the mailbox waits for wake dispatch, including preparation. A write already in flight keeps ownership until acknowledgement settles. |
 | `terminal_host.write_ack_timeout_seconds` | `number` | `6.0` | > `0`, ≤ `30` | live | public | Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay. |
 
 ### terminals
