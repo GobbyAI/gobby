@@ -123,8 +123,10 @@ pub(super) async fn apply_handoff(
     args: &Value,
     guard: &mut Option<Arc<PlanFolder>>,
 ) -> Result<Value, EvidenceError> {
-    let file = handoff_file(tx, context, caller, args).await?;
-    let stored = PlanFolder::stored_path(&file.relative);
+    let stored = {
+        let file = handoff_file(tx, context, caller, args).await?;
+        PlanFolder::stored_path(&file.relative)
+    };
     store::lock_plan(tx, caller.project, &stored.to_string_lossy()).await?;
     let caller = Caller::admit_for_publication(tx, context).await?;
     let file = handoff_file(tx, context, &caller, args).await?;
