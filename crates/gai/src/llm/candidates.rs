@@ -144,13 +144,24 @@ fn candidate_request(
 }
 
 /// A feature routing error that does not include the supplied value.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum FeatureRoutingError {
-    #[error("profile is invalid")]
     Profile,
-    #[error("candidates entry {0} is invalid")]
     Candidate(usize),
 }
+
+impl std::fmt::Display for FeatureRoutingError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Profile => formatter.write_str("profile is invalid"),
+            Self::Candidate(position) => {
+                write!(formatter, "candidates entry {position} is invalid")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FeatureRoutingError {}
 
 /// Check feature routing before a caller stores it for later generation.
 pub fn validate_feature_routing(
