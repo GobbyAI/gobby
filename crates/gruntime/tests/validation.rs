@@ -319,6 +319,27 @@ fn native_pool_share_config_validation_is_strict_and_bounded() -> Result<()> {
 }
 
 #[test]
+fn terminal_probe_timeout_is_live_and_bounded() -> Result<()> {
+    let key = "hooks.terminal_probe_timeout_ms";
+    assert_eq!(activation_of(key), Some(Activation::Live));
+    for value in ["1", "100", "1000"] {
+        assert_eq!(json::dumps(&validate_value(key, &parse(value)?)?), value);
+    }
+    for (value, reason) in [
+        ("0", "Input should be greater than or equal to 1"),
+        ("1001", "Input should be less than or equal to 1000"),
+        ("null", "Input should be a valid integer"),
+    ] {
+        let error = validate_value(key, &parse(value)?).expect_err("invalid limit must be refused");
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid value for configuration key '{key}': {reason}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn per_key_core_cases_match_python() -> Result<()> {
     let corpus = corpus()?;
     let mut failures = Vec::new();

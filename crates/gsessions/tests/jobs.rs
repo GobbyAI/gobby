@@ -786,3 +786,45 @@ fn orphaned_handoff_reads_terminals_only_through_owner_api() -> Result<()> {
         Ok(())
     })
 }
+
+/// A session whose inherited pane was refused names no terminal. While its recorded CLI runs it
+/// still waits for its handoff; a reused pid with another start time does not hold it.
+#[test]
+fn orphaned_handoff_spares_a_running_cli_without_a_terminal() -> Result<()> {
+    with_session("active", async |pool| {
+        let pid = std::process::id();
+        let birth = process_birth_identity(pid)
+            .context("the test process has a birth")?
+            .created_at;
+        let waiting = |name: &str, birth: f64| {
+            json!({"name": name, "status": "awaiting_handoff", "updated_minutes_ago": 45,
+                   "terminal_context": {"parent_pid": pid, "parent_create_time": birth}})
+        };
+        let request = json!({"sessions": [
+            waiting("running", birth),
+            waiting("reused_pid", birth - 100.0),
+        ]});
+        let names = commit_seed(&pool, &request).await?;
+        let sent = Sent::default();
+
+        let count = run(
+            &pool,
+            ExpiryStep::OrphanedHandoffs,
+            &settings(Some(MACHINE)),
+            &Owner::default(),
+            &sent,
+        )
+        .await?;
+
+        assert_eq!(
+            statuses(&pool, &names).await?,
+            expected(&[("reused_pid", "expired"), ("running", "awaiting_handoff")])
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            sent.transitions(&names),
+            [("reused_pid".to_owned(), "expired".to_owned())]
+        );
+        Ok(())
+    })
+}
