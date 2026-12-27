@@ -3,16 +3,81 @@
 //! found: a call that registers in between is then never missed.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, Instant};
 
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_sessions::hook_rows::HookMutationScope;
+use rand::Rng as _;
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::store::current;
 
+/// Another transaction holds the lock of a checkout.
+#[derive(Debug)]
+struct CheckoutHeld;
+
+impl fmt::Display for CheckoutHeld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("another call holds the checkout lock")
+    }
+}
+
+impl std::error::Error for CheckoutHeld {}
+
+/// The tries of one write that takes checkouts with [`lock_checkout`]. A waiter keeps no lock and
+/// no pool connection between tries. `deadline` bounds the tries and the write, and every try uses
+/// the write fence captured before the first.
+pub(crate) struct CheckoutTries<'a> {
+    pool: &'a Pool,
+    deadline: Option<Instant>,
+    capture: FenceCapture,
+}
+
+impl<'a> CheckoutTries<'a> {
+    pub(crate) fn new(pool: &'a Pool, deadline: Option<Instant>) -> Self {
+        Self {
+            pool,
+            deadline,
+            capture: FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence()),
+        }
+    }
+
+    /// Runs `work`, which locks its checkouts before any write, in a new transaction. `None` means
+    /// that a lock was held: nothing was written, the pause is over, and the caller tries again.
+    pub(crate) async fn run<T>(
+        &self,
+        work: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let capture = self.capture.clone();
+        let tried = match self.deadline {
+            Some(deadline) => {
+                let write = self.pool.transaction_until(deadline.into(), None, work);
+                capture.scope(write).await
+            }
+            None => capture.scope(self.pool.transaction(None, work)).await,
+        };
+        match tried {
+            Err(error) if error.is::<CheckoutHeld>() => {}
+            done => return done.map(Some),
+        }
+        // Random, so that waiters which started together do not keep colliding.
+        let pause = Duration::from_millis(rand::thread_rng().gen_range(20..60));
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() + pause >= deadline)
+        {
+            return Err(TransactionError::DeadlinePassed.into());
+        }
+        tokio::time::sleep(pause).await;
+        Ok(None)
+    }
+}
+
 /// Serializes the native begin and end of calls in this checkout across sessions, until `txn`
-/// ends. A caller with several checkouts locks them in path order.
+/// ends. A caller with several checkouts locks them in path order. A held lock is an error that
+/// ends the try of [`CheckoutTries::run`].
 pub(crate) async fn lock_checkout(
     txn: &Transaction<'_>,
     scope: HookMutationScope,
@@ -22,12 +87,18 @@ pub(crate) async fn lock_checkout(
         "hook-shell:{}:{}:{root}",
         scope.machine_id, scope.project_id
     );
-    txn.query_one(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&key],
-    )
-    .await?;
-    Ok(())
+    let locked: bool = txn
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&key],
+        )
+        .await?
+        .get(0);
+    if locked {
+        Ok(())
+    } else {
+        Err(CheckoutHeld.into())
+    }
 }
 
 /// The other sessions with a current call in this checkout, and those calls' ids. A session's

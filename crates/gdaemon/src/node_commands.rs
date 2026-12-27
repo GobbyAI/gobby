@@ -47,6 +47,7 @@ literal_string!(CommandTag, "command");
 literal_string!(ReplyTag, "reply");
 literal_string!(SpawnCommandName, "agent.spawn");
 literal_string!(CancelCommandName, "agent.cancel");
+literal_string!(StopExactCommandName, "agent.stop_exact");
 literal_string!(WriteCommandName, "terminal.write");
 literal_string!(WorkspaceMergeName, "workspace.merge");
 literal_string!(WorkspaceRemoveName, "workspace.remove");
@@ -429,11 +430,34 @@ pub struct WriteCommand {
     pub payload: WritePayload,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopExactPayload {
+    pub run_id: String,
+    pub terminal_id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub expected_host_epoch: Option<String>,
+    pub signal: CancelSignal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopExactCommand {
+    #[serde(rename = "type")]
+    pub frame_type: CommandTag,
+    #[serde(deserialize_with = "positive_u64")]
+    pub v: u64,
+    pub request_id: String,
+    pub command: StopExactCommandName,
+    pub payload: StopExactPayload,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum CommandFrame {
     Spawn(Box<SpawnCommand>),
     Cancel(CancelCommand),
+    StopExact(StopExactCommand),
     Write(WriteCommand),
     Merge(MergeCommand),
     Remove(RemoveCommand),
@@ -456,6 +480,22 @@ pub struct StoppedResult {
     pub stopped: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopExactStatus {
+    Stopped,
+    Absent,
+    Unproven,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopExactResult {
+    pub status: StopExactStatus,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub observed_host_epoch: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyResult {}
@@ -465,6 +505,7 @@ pub struct EmptyResult {}
 pub enum ReplyResult {
     Accepted(AcceptedResult),
     Stopped(StoppedResult),
+    StopExact(StopExactResult),
     Empty(EmptyResult),
     Merge(MergeResult),
     Remove(RemoveResult),

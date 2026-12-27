@@ -13,7 +13,7 @@ use crate::node_commands::{
 use crate::nodes::registry::Registry;
 
 /// Durable identity supplied by the owner before either transport can be used.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchIdentity {
     pub attempt_id: Uuid,
     pub machine_id: Uuid,

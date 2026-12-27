@@ -54,7 +54,7 @@ pub(super) struct Held {
     /// The volume root and every ancestor, open without delete sharing.
     pinned: Vec<OwnedHandle>,
     root: OwnedHandle,
-    root_identity: Identity,
+    pub(super) root_identity: Identity,
     /// The capture directory once opened; an export hold creates a missing one on first use.
     capture: OnceLock<Option<OwnedHandle>>,
     capture_name: Vec<u16>,

@@ -389,6 +389,17 @@ fn run() -> anyhow::Result<()> {
         Err(error) => return usage::handle_parse_error(error),
     };
     init_logger(cli.quiet);
+    let fence = match &cli.command {
+        Command::Repair
+        | Command::Index { full: true, .. }
+        | Command::Vector {
+            command: VectorCommand::Rebuild { .. } | VectorCommand::Reconcile { .. },
+        } => gobby_core::write_fence::WriteFence::from_env(&|name| {
+            std::env::var_os(name).map(|value| value.into_string().unwrap_or_default())
+        })
+        .map_err(|_| anyhow::anyhow!("invalid write fence environment"))?,
+        _ => None,
+    };
     // A tool-chat principal is held to its checkout before any path is resolved.
     config::anchored::admit(&cli)?;
     let format = cli::effective_format(cli.format, &cli.command);
@@ -415,7 +426,7 @@ fn run() -> anyhow::Result<()> {
 
     let mut index_timings = matches!(&cli.command, Command::Index { .. })
         .then(|| crate::index::indexer::IndexTimings::new("dispatch.context"));
-    let ctx = config::Context::resolve_with_services(
+    let mut ctx = config::Context::resolve_with_services(
         cli.project.as_deref(),
         cli.quiet,
         service_config_selection(
@@ -431,6 +442,10 @@ fn run() -> anyhow::Result<()> {
         }
     })?;
     config::anchored::bind(&ctx)?;
+    if let Some(fence) = fence {
+        ctx.index_lease = Some(crate::db::IndexLease::for_child(fence));
+        ctx.admit_index_effect()?;
+    }
     if let Some(timings) = &mut index_timings {
         timings.phase("dispatch.command");
     }

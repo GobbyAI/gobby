@@ -2,6 +2,9 @@ use super::*;
 use crate::turn_hooks::TurnHooks;
 use crate::turn_output::TurnNotifications;
 
+#[path = "relaunch/turn_model.rs"]
+mod turn_model;
+
 #[derive(Default)]
 struct Relaunch {
     fake: Arc<Fake>,

@@ -13,6 +13,7 @@ use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
@@ -380,6 +381,49 @@ fn processor_without_a_worker_fails_the_pass_closed() -> anyhow::Result<()> {
             .process(uuid(SESSION), false)
             .await
             .expect_err("a pass with no worker fails before it mirrors anything");
+        Ok(())
+    })
+}
+
+/// The read position stays where it was, so the same processor sends the text once a lease is
+/// held again.
+#[test]
+fn a_pass_under_a_lost_lease_mirrors_nothing_and_is_read_again() -> anyhow::Result<()> {
+    run(async |homes, pool| {
+        const DEPLOYMENT: &str = "endlanefixture01";
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO deployment_runtime
+                     (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&DEPLOYMENT],
+            )
+            .await?;
+        let fence = WriteFence::new(DEPLOYMENT, 1);
+        pool.rebind_fence(fence.clone());
+        let mut worker = worker(None)?;
+        let handles = handles(Arc::clone(&pool), &homes);
+        let processor = processor_with(&handles, worker.ops.clone())
+            .context("the end lane builds the processor")?;
+        live_message(&processor, &homes).await?;
+
+        fence.mark_lost();
+        let refused = processor.process(uuid(SESSION), false).await;
+        let sent = worker.take();
+        pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+        for _ in 0..2 {
+            processor
+                .process(uuid(SESSION), false)
+                .await
+                .map_err(|error| anyhow::anyhow!("a pass under a held lease: {error:?}"))?;
+        }
+
+        assert!(refused.is_err(), "a pass under a lost lease fails");
+        assert_eq!(ops(&sent), Vec::<&str>::new(), "the lost lease sent an op");
+        let seen = worker.take();
+        let mirrored = ops(&seen).into_iter().filter(|op| *op == MIRROR).count();
+        assert_eq!(mirrored, 1, "the text is mirrored once");
         Ok(())
     })
 }

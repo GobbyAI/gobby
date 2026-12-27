@@ -156,6 +156,8 @@ async fn terminal_tool_effects_queued_before_the_loss_send_no_frame() {
     let tools = TerminalToolEffects {
         ops: WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
         invoke_budget: INVOKE_DEADLINE,
+        #[cfg(unix)]
+        native_gate: None,
     }
     .under_lease(&effects.pool);
     let mut in_flight = effects.operator_write(&terminal, &request);

@@ -3980,6 +3980,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "terminal_host.write_ack_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "terminals.attach_history_lines",
       "public": "plain",
       "removed": false

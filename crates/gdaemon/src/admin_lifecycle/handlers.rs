@@ -5,12 +5,13 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Response, StatusCode};
 use gobby_core::family::BackendStatus;
+use gobby_core::pid_file::CheckedDaemonIdentity;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::admission::{Caller, bool_value, query_arg};
-use super::bodies;
 use super::ports::{AdminLifecyclePorts, GuardRefusal, HandoffGuard};
+use super::{bodies, checked};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::shutdown_intent::MarkerIntent;
 use crate::lifecycle::stop::control::{
@@ -124,6 +125,7 @@ pub(super) async fn shutdown(
     parts: &Parts,
     caller: &Caller,
     admitted: AdmittedUnder,
+    identity: Option<&CheckedDaemonIdentity>,
 ) -> Result<Value, Box<Response<Body>>> {
     let entered = Instant::now();
     let [terminals, force, restart_supervisor] =
@@ -150,6 +152,11 @@ pub(super) async fn shutdown(
     } else {
         MarkerIntent::Stop
     };
+    // The PID claim can change during preflight. Keep the recheck next to dispatch,
+    // including when force skips both guards.
+    if let Some(identity) = identity {
+        checked::require_current(state, identity)?;
+    }
     commit_stop(
         ports,
         admitted,

@@ -242,7 +242,11 @@ async fn as_owner(pool: &Pool, sql: &str) -> Result<()> {
 }
 
 /// send_keys to the bound terminal seat, with `between` run while the gate op is held.
-fn send_keys_rebound_during_the_gate(between: &str) -> Result<Option<ToolResult>> {
+fn send_keys_rebound_during_the_gate(
+    between: &str,
+    arguments: Value,
+    gate_reply: Value,
+) -> Result<Option<ToolResult>> {
     let key = api_key_format::generate();
     let Some(run) = database(&key, State::LiveTerminal)? else {
         return Ok(None);
@@ -255,7 +259,7 @@ fn send_keys_rebound_during_the_gate(between: &str) -> Result<Option<ToolResult>
         let context = verified_context(Arc::clone(&pool), &key).await?;
         as_owner(&pool, &terminal_seat()).await?;
         let script = rig([
-            Answer::Held(Value::Null),
+            Answer::Held(gate_reply),
             Answer::Reply(json!({"_type": "Delivered"})),
         ]);
         let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
@@ -266,12 +270,7 @@ fn send_keys_rebound_during_the_gate(between: &str) -> Result<Option<ToolResult>
             source,
             WORKER_REPLY_BUDGET,
         )])?;
-        let call = registry.call(
-            "gobby-sessions",
-            "send_keys",
-            context,
-            send_keys_arguments(),
-        );
+        let call = registry.call("gobby-sessions", "send_keys", context, arguments);
         let rebind = async {
             tokio::time::timeout(WORKER_REPLY_BUDGET, async {
                 while !script
@@ -309,7 +308,9 @@ fn send_keys_refuses_a_binding_that_changed_during_the_gate() -> Result<()> {
     let released = format!("UPDATE terminals SET session_id = NULL WHERE id = '{TERMINAL}'");
     let mut outcomes = Vec::new();
     for (case, between) in [("rebound", rebound), ("released", released)] {
-        let Some(result) = send_keys_rebound_during_the_gate(&between)? else {
+        let Some(result) =
+            send_keys_rebound_during_the_gate(&between, send_keys_arguments(), Value::Null)?
+        else {
             return Ok(());
         };
         let ops: Vec<String> = result.ops().into_iter().map(str::to_owned).collect();
@@ -323,6 +324,126 @@ fn send_keys_refuses_a_binding_that_changed_during_the_gate() -> Result<()> {
             ("released", unconfirmed(), gate_only),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn send_keys_refuses_a_clear_result_after_the_target_binding_is_removed() -> Result<()> {
+    let released = format!("UPDATE terminals SET session_id = NULL WHERE id = '{TERMINAL}'");
+    let Some(result) = send_keys_rebound_during_the_gate(
+        &released,
+        json!({"session_id": TARGET, "keys": "ctrl_u", "literal": false, "idempotency_key": "fixture-key"}),
+        json!({"_type": "ComposerCleared"}),
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(result.ops(), ["send_keys_target_refusal"]);
+    assert_eq!(
+        result.response,
+        unconfirmed(),
+        "a clear result cannot authorize success after the target loses its binding"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn invoke_release_composer(state: State<'_>, after_auth: &str) -> Result<Option<ToolResult>> {
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::mpsc;
+
+    use crate::front_door::sessions::{composer_worker, tools};
+    use crate::lifecycle::worker_channel::{WorkerLink, read_frame};
+    use crate::lifecycle::worker_exchange::ExchangeDriver;
+    use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
+    use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, tests::FakeWorker};
+
+    let key = api_key_format::generate();
+    let Some(run) = database(&key, state)? else {
+        return Ok(None);
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = pool_for(&run)?;
+        let context = verified_context(Arc::clone(&pool), &key).await?;
+        as_owner(&pool, after_auth).await?;
+        let (link, mut peer) = WorkerLink::test_pair()?;
+        let worker = FakeWorker::answering([Answer::Reply(json!(TERMINAL))]);
+        let (retire, _retires) = mpsc::unbounded_channel();
+        let session = WorkerSession::new(7).expect("fixture generation is nonzero");
+        let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
+        let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
+        let ops = WorkerOps::new(watch::channel(Some(ops)).1);
+        let family = tools(&pool).with_composer_release(composer_worker(ops, Arc::clone(&pool)));
+        let registry = ToolRegistry::new(vec![Box::new(family)])?;
+        let call = registry.call(
+            "gobby-sessions",
+            "release_composer",
+            context,
+            json!({"session_id": TARGET}),
+        );
+        let mut fake = worker.clone();
+        let reply = async {
+            let request = read_frame(&mut peer, 64 * 1024)
+                .await
+                .map_err(|_| anyhow!("read fixture request"))?;
+            let reply = fake
+                .exchange(&request, 64 * 1024)
+                .await
+                .map_err(|_| anyhow!("prepare fixture reply"))?;
+            peer.write_u32(u32::try_from(reply.len())?).await?;
+            peer.write_all(&reply).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let response = tokio::time::timeout(WORKER_REPLY_BUDGET, async {
+            tokio::pin!(call);
+            tokio::select! {
+                response = &mut call => Ok(response?),
+                result = reply => {
+                    result?;
+                    Ok::<_, anyhow::Error>(call.await?)
+                }
+            }
+        })
+        .await??;
+        Ok(Some(ToolResult {
+            response,
+            frames: worker.frames(),
+        }))
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn release_composer_refuses_the_terminal_named_only_in_context() -> Result<()> {
+    let Some(result) = invoke_release_composer(State::Sessions, &unbound_seat())? else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": false, "error_code": "no_live_terminal", "error": format!("Session {TARGET} has no live terminal")}),
+        "release must refuse when only the stored context names the terminal"
+    );
+    assert!(
+        result.frames.is_empty(),
+        "unbound release must have no effect"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn release_composer_accepts_the_terminal_bound_to_the_target() -> Result<()> {
+    let Some(result) = invoke_release_composer(State::LiveTerminal, &terminal_seat())? else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": true, "session_id": TARGET, "terminal_id": TERMINAL})
+    );
+    assert_eq!(result.ops(), ["release_composer"]);
     Ok(())
 }
 

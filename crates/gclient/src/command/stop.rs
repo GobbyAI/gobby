@@ -1,8 +1,342 @@
 //! `gobby stop`: admission, handoff and run checks, then the daemon's shutdown.
 
-use super::operator::OperatorOutput;
-use super::operator_dispatch::{not_ported, OperatorContext};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-pub async fn run(_arguments: &[String], _context: &OperatorContext) -> OperatorOutput {
-    not_ported("stop")
+use gobby_core::pid_file::{read_checked_daemon, CheckedDaemonIdentity, ProbeState};
+use reqwest::header::HeaderValue;
+use reqwest::StatusCode;
+use tokio::time::{sleep_until, timeout_at, Instant};
+
+use super::operator::{escape_terminal_text, status_error, OperatorClient, OperatorOutput};
+use super::operator_dispatch::OperatorContext;
+use super::protected_runs::clear_protected_runs;
+use super::service::{recover_service_stop, service_stop_hold_refusal, ServiceStopRecovery};
+
+mod local;
+
+#[cfg(test)]
+#[path = "stop/tests.rs"]
+mod tests;
+
+const USAGE: &str = "Usage: gobby stop [OPTIONS]";
+const HELP: &str = concat!(
+    "Usage: gobby stop [OPTIONS]\n\n  Stop the Gobby daemon.\n\nOptions:\n",
+    "  --docker     Stop Docker containers too.\n",
+    "  --force      Interrupt protected runs and pending handoffs.\n",
+    "  --wait       Wait for protected runs and pending handoffs.\n",
+    "  --terminals  Stop the terminal host too.\n",
+    "  --help       Show this message and exit.\n",
+);
+const HANDOFF_POLL: Duration = Duration::from_secs(1);
+const HANDOFF_WAIT: Duration = Duration::from_secs(30 * 60);
+const IDENTITY_CHANGED: &str = "the daemon identity changed before shutdown";
+
+#[derive(Default)]
+struct Options {
+    docker: bool,
+    force: bool,
+    wait: bool,
+    terminals: bool,
+}
+
+impl Options {
+    fn parse(arguments: &[String]) -> Result<Self, OperatorOutput> {
+        let mut options = Self::default();
+        let mut positional = Vec::new();
+        let mut end_of_options = false;
+        for argument in arguments {
+            if end_of_options {
+                positional.push(argument.as_str());
+                continue;
+            }
+            match argument.as_str() {
+                "--docker" => options.docker = true,
+                "--force" => options.force = true,
+                "--wait" => options.wait = true,
+                "--terminals" => options.terminals = true,
+                "--" => end_of_options = true,
+                "--help" => {
+                    return Err(OperatorOutput {
+                        stdout: HELP.into(),
+                        ..OperatorOutput::default()
+                    });
+                }
+                argument if argument.starts_with('-') && argument != "-" => {
+                    let (name, value) = argument
+                        .split_once('=')
+                        .map_or((argument, false), |(name, _)| (name, true));
+                    let message = if value
+                        && matches!(
+                            name,
+                            "--docker" | "--force" | "--wait" | "--terminals" | "--help"
+                        ) {
+                        format!(
+                            "Option '{}' does not take a value.",
+                            escape_terminal_text(name)
+                        )
+                    } else {
+                        format!("No such option '{}'.", escape_terminal_text(name))
+                    };
+                    return Err(usage_error(&message));
+                }
+                argument => positional.push(argument),
+            }
+        }
+        if !positional.is_empty() {
+            let joined = positional.join(" ");
+            let label = if positional.len() == 1 {
+                "argument"
+            } else {
+                "arguments"
+            };
+            return Err(usage_error(&format!(
+                "Got unexpected extra {label} ({})",
+                escape_terminal_text(&joined)
+            )));
+        }
+        if options.force && options.wait {
+            return Err(usage_error("--force and --wait are mutually exclusive"));
+        }
+        Ok(options)
+    }
+}
+
+fn usage_error(message: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 2,
+        stderr: format!("{USAGE}\nTry 'gobby stop --help' for help.\n\nError: {message}\n"),
+        ..OperatorOutput::default()
+    }
+}
+
+pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+    run_with_admission(arguments, context, || {
+        gobby_core::activation::refusal("stop", false)
+    })
+    .await
+}
+
+async fn run_with_admission(
+    arguments: &[String],
+    context: &OperatorContext,
+    admission: impl FnOnce() -> Option<&'static str>,
+) -> OperatorOutput {
+    let options = match Options::parse(arguments) {
+        Ok(options) => options,
+        Err(output) => return output,
+    };
+    let mut output = OperatorOutput::default();
+    if let Some(refusal) = admission() {
+        refuse(&mut output, refusal);
+        return output;
+    }
+    if let Err(error) = stop(context, &options, &mut output).await {
+        refuse(&mut output, &error);
+    }
+    output
+}
+
+async fn stop(
+    context: &OperatorContext,
+    options: &Options,
+    output: &mut OperatorOutput,
+) -> Result<(), String> {
+    let pid_file = context.gobby_home.join("gobby.pid");
+    let identity = singleton(context, &pid_file).await?;
+    output.stdout.push_str("Stopping Gobby daemon...\n");
+    if let Some(identity) = identity {
+        let client = context.client().map_err(|error| error.message)?;
+        if !clear_protected_runs(&client, options.force, options.wait, |message, error| {
+            step(output, message, error);
+        })
+        .await
+        {
+            output.exit = 1;
+            return Ok(());
+        }
+        request_stop(&client, &pid_file, &identity, options, output).await?;
+        finish_stop(&identity, || remove_service(context, &identity)).await?;
+        step(output, "Daemon stopped", false);
+    } else {
+        step(output, "Daemon is not running", false);
+    }
+    if options.docker {
+        stop_containers(context, output).await?;
+    }
+    Ok(())
+}
+
+async fn singleton(
+    context: &OperatorContext,
+    pid_file: &Path,
+) -> Result<Option<CheckedDaemonIdentity>, String> {
+    let mut state = local::inspect(pid_file.to_owned(), false)
+        .await
+        .map_err(|error| format!("cannot inspect the singleton: {error}"))?;
+    if matches!(
+        state,
+        ProbeState::LiveReservation | ProbeState::StaleReservation
+    ) {
+        state = local::inspect(pid_file.to_owned(), true)
+            .await
+            .map_err(|error| format!("cannot cancel the service start reservation: {error}"))?;
+    }
+    if state == ProbeState::Transitioning {
+        match recover_service_stop(context)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            ServiceStopRecovery::Unsettled => return Err(service_stop_hold_refusal(pid_file)),
+            ServiceStopRecovery::NoHold => {}
+            ServiceStopRecovery::Cleared => {
+                state = local::inspect(pid_file.to_owned(), false)
+                    .await
+                    .map_err(|error| format!("cannot inspect the singleton: {error}"))?;
+            }
+        }
+    }
+    match state {
+        ProbeState::Absent => Ok(None),
+        ProbeState::Daemon => checked_identity(pid_file.to_owned())
+            .await?
+            .map(Some)
+            .ok_or_else(|| "the singleton does not prove the daemon's identity".to_owned()),
+        ProbeState::Maintenance => Err("a maintenance campaign holds the singleton".into()),
+        ProbeState::Transitioning => Err("the singleton is transitioning".into()),
+        ProbeState::LiveReservation | ProbeState::StaleReservation => {
+            Err("the service start reservation could not be cancelled".into())
+        }
+    }
+}
+
+async fn checked_identity(pid_file: PathBuf) -> Result<Option<CheckedDaemonIdentity>, String> {
+    tokio::task::spawn_blocking(move || read_checked_daemon(&pid_file))
+        .await
+        .map_err(|error| format!("cannot read the daemon identity: {error}"))?
+        .map_err(|error| format!("cannot read the daemon identity: {error}"))
+}
+
+async fn request_stop(
+    client: &OperatorClient,
+    pid_file: &Path,
+    identity: &CheckedDaemonIdentity,
+    options: &Options,
+    output: &mut OperatorOutput,
+) -> Result<(), String> {
+    let encoded = serde_json::to_vec(identity).map_err(|error| error.to_string())?;
+    let header = HeaderValue::from_bytes(&encoded)
+        .map_err(|_| "the daemon identity cannot be sent as a shutdown header".to_owned())?;
+    let deadline = Instant::now() + HANDOFF_WAIT;
+    let mut waiting = false;
+    loop {
+        let attempt = async {
+            if checked_identity(pid_file.to_owned()).await?.as_ref() != Some(identity) {
+                return Err(IDENTITY_CHANGED.into());
+            }
+            client
+                .checked_shutdown(header.clone(), options.force, options.terminals)
+                .await
+                .map_err(|error| error.message)
+        };
+        let reply = match timeout_at(deadline, attempt).await {
+            Ok(reply) => reply?,
+            Err(_) => return Err("timed out waiting for pending handoffs".into()),
+        };
+        let status = reply.body.as_ref().and_then(|body| body["status"].as_str());
+        match (reply.status, status) {
+            (StatusCode::OK, Some("shutting_down")) => return Ok(()),
+            (StatusCode::SERVICE_UNAVAILABLE, _) => {
+                return Err("this daemon cannot be stopped with this verb yet".into());
+            }
+            (StatusCode::CONFLICT, Some("handoff_pending")) if options.wait => {
+                if !waiting {
+                    step(output, "Waiting for pending handoffs to finish...", false);
+                    waiting = true;
+                }
+                sleep_until((Instant::now() + HANDOFF_POLL).min(deadline)).await;
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for pending handoffs".into());
+                }
+            }
+            (StatusCode::CONFLICT, Some("handoff_pending")) => {
+                return Err(
+                    "a handoff is pending; use --wait to defer or --force to interrupt".into(),
+                );
+            }
+            (StatusCode::CONFLICT, Some("stop_identity_mismatch")) => {
+                return Err(IDENTITY_CHANGED.into());
+            }
+            (StatusCode::OK, _) => return Err("daemon did not confirm shutdown".into()),
+            (status, _) => return Err(status_error(status)),
+        }
+    }
+}
+
+async fn finish_stop(
+    identity: &CheckedDaemonIdentity,
+    remove_service: impl AsyncFnOnce() -> io::Result<()>,
+) -> Result<(), String> {
+    local::wait_for_exit(identity)
+        .await
+        .map_err(|error| format!("incomplete stop: {error}"))?;
+    remove_service().await.map_err(|error| {
+        format!(
+            "incomplete stop: the admitted daemon exited. Service shutdown is unconfirmed: {error}"
+        )
+    })
+}
+
+async fn remove_service(
+    context: &OperatorContext,
+    identity: &CheckedDaemonIdentity,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        super::service::stop_service_after_daemon_exit(context, identity).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = identity;
+        let state = local::inspect(context.gobby_home.join("gobby.pid"), false).await?;
+        if state != ProbeState::Absent {
+            return Err(io::Error::other("the singleton is no longer free"));
+        }
+        Ok(())
+    }
+}
+
+async fn stop_containers(
+    context: &OperatorContext,
+    output: &mut OperatorOutput,
+) -> Result<(), String> {
+    let gdaemon = context.gdaemon().map_err(|error| error.message)?;
+    let home = context
+        .gobby_home
+        .to_str()
+        .ok_or("invalid Gobby home path")?;
+    output.stdout.push_str("Stopping Docker containers...\n");
+    let reply = gdaemon
+        .read(["managed-services", "stop"], &[("GOBBY_HOME", home)])
+        .await
+        .map_err(|error| error.message)?;
+    if reply.exit != 0 {
+        return Err(format!("Docker stop failed (gdaemon exit {})", reply.exit));
+    }
+    Ok(())
+}
+
+fn refuse(output: &mut OperatorOutput, message: &str) {
+    output.exit = 1;
+    step(output, &format!("Refusing to stop: {message}"), true);
+}
+
+fn step(output: &mut OperatorOutput, message: &str, error: bool) {
+    let (stream, marker) = if error {
+        (&mut output.stderr, "!")
+    } else {
+        (&mut output.stdout, "+")
+    };
+    stream.push_str(&format!("  {marker} {}\n", escape_terminal_text(message)));
 }

@@ -609,22 +609,25 @@ impl ChatRuntime {
 
     fn bind_configuration(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
-        let project_id = state
-            .conversations
-            .get(id)
-            .map(|(live, _)| live.project_id.clone())
-            .or_else(|| {
+        let (project_id, session_id) = match state.conversations.get(id) {
+            Some((live, _)) => (Some(live.project_id.clone()), Some(live.session_id.clone())),
+            None => (
                 state
                     .pending_configuration
                     .get(id)
-                    .and_then(|pending| pending.project_id.clone())
-            });
+                    .and_then(|pending| pending.project_id.clone()),
+                None,
+            ),
+        };
         state.connections.insert(
             connection.id,
-            ChatBinding {
-                conversation_id: id.into(),
+            ChatBinding::for_connection(
+                id.into(),
                 project_id,
-            },
+                session_id,
+                &connection.caller,
+                &connection.sender,
+            ),
         );
     }
 

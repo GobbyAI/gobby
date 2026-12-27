@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 use fakes::{FakeSend, rows_for_mcp_result, slack_rows};
 use gobby_comms::attachment_send::operator::{
     DAEMON_RUN_REFUSED, DirectoryCall, DirectoryError, InstalledAgent, NOT_PERMITTED_ON_CHANNEL,
-    OperatorDirectory,
+    OperatorDirectory, OperatorIdentity,
 };
 use gobby_comms::attachment_send::tools::{SendAttachmentTools, send_answer};
 use gobby_comms::attachment_send::{
@@ -40,7 +40,7 @@ use gobby_comms::store;
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use hub::{Fixture, PROJECT};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -194,12 +194,12 @@ impl OperatorDirectory for EmptyDirectory {
     fn active_channel<'a>(&'a self, _name: &'a str) -> DirectoryCall<'a, Option<ChannelConfig>> {
         self.none("active_channel", None)
     }
-    fn identity_metadata<'a>(
+    fn identity<'a>(
         &'a self,
         _channel_id: Uuid,
         _external_user_id: &'a str,
-    ) -> DirectoryCall<'a, Option<Map<String, Value>>> {
-        self.none("identity_metadata", None)
+    ) -> DirectoryCall<'a, Option<OperatorIdentity>> {
+        self.none("identity", None)
     }
 }
 
@@ -223,6 +223,7 @@ impl HubDirectory {
                     InstalledAgent {
                         enabled: true,
                         operator_messaging: agent["definition"]["operator_messaging"] == true,
+                        communications_admin: false,
                     },
                 ))
             })
@@ -286,27 +287,15 @@ impl OperatorDirectory for HubDirectory {
         })
     }
 
-    fn identity_metadata<'a>(
+    fn identity<'a>(
         &'a self,
         channel_id: Uuid,
         external_user_id: &'a str,
-    ) -> DirectoryCall<'a, Option<Map<String, Value>>> {
+    ) -> DirectoryCall<'a, Option<OperatorIdentity>> {
         Box::pin(async move {
-            let client = self.pool.get().await.map_err(|_| DirectoryError)?;
-            let row = client
-                .query_opt(
-                    "SELECT metadata_json FROM comms_identities \
-                     WHERE channel_id = $1 AND external_user_id = $2",
-                    &[&channel_id, &external_user_id],
-                )
+            store::operator_identity(&self.pool, channel_id, external_user_id)
                 .await
-                .map_err(|_| DirectoryError)?;
-            Ok(row
-                .and_then(|row| row.try_get::<_, Value>(0).ok())
-                .and_then(|value| match value {
-                    Value::Object(map) => Some(map),
-                    _ => None,
-                }))
+                .map_err(|_| DirectoryError)
         })
     }
 }

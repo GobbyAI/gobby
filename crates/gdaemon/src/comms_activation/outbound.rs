@@ -382,15 +382,8 @@ impl NativeSendParts {
         self.limiter.wait_if_needed(channel.id).await.is_ok()
     }
 
-    /// Refuses once the pool gave up the lease this send started under. The send's own capture
-    /// outlives a revoke, and its transactions pass until the hub's epoch rises.
     fn still_leased(&self) -> Result<(), StoreError> {
-        let started_leased = FenceCapture::current_for(&self.pool)
-            .is_some_and(|lease| lease.is_armed_for(&self.pool));
-        if started_leased && !self.pool.capture_fence().is_armed_for(&self.pool) {
-            return Err(TransactionError::Stale(StaleAuthority::revoked()).into());
-        }
-        Ok(())
+        still_leased(&self.pool)
     }
 
     /// Whether the channel is still active with the same id and adapter.
@@ -456,6 +449,17 @@ impl NativeSendParts {
     }
 }
 
+/// Refuses once the pool gave up the lease this task started under. The task's own capture
+/// outlives a revoke, and its transactions pass until the hub's epoch rises.
+pub(super) fn still_leased(pool: &Pool) -> Result<(), StoreError> {
+    let started_leased =
+        FenceCapture::current_for(pool).is_some_and(|lease| lease.is_armed_for(pool));
+    if started_leased && !pool.capture_fence().is_armed_for(pool) {
+        return Err(TransactionError::Stale(StaleAuthority::revoked()).into());
+    }
+    Ok(())
+}
+
 /// The adapter call itself.
 async fn call(
     channel: &ActiveChannel,
@@ -514,6 +518,7 @@ impl CommsSend for NativeSend {
                     content,
                     session_id,
                     metadata,
+                    callback_project_id,
                     ..
                 } => self
                     .prepare(
@@ -524,10 +529,18 @@ impl CommsSend for NativeSend {
                         false,
                     )
                     .await
-                    .and_then(|outgoing| {
+                    .and_then(|mut outgoing| {
                         if let Some(ttl) = outgoing.metadata.get("callback_ttl_seconds") {
                             bounded_callback_ttl(ttl)
                                 .map_err(|error| Unsent::Invalid(error.to_string()))?;
+                        }
+                        if let Some(project) = callback_project_id
+                            && outgoing.metadata.contains_key("inline_keyboard")
+                        {
+                            outgoing.metadata.insert(
+                                "callback_project_id".to_owned(),
+                                Value::String(project.clone()),
+                            );
                         }
                         Ok(outgoing)
                     }),
@@ -566,10 +579,14 @@ impl CommsSend for NativeSend {
                     ))
                 }
                 Ok(message) => {
-                    let fields = match serde_json::to_value(&message) {
+                    let mut fields = match serde_json::to_value(&message) {
                         Ok(Value::Object(fields)) => fields,
                         _ => Map::new(),
                     };
+                    fields.insert(
+                        "created_at".to_owned(),
+                        Value::String(message.python_created_at()),
+                    );
                     Ok(if message.status == "sent" {
                         SendOutcome::Sent(fields)
                     } else {

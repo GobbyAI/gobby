@@ -13,6 +13,25 @@ pub enum TurnStreamError {
 }
 
 impl TurnStreamError {
+    pub(crate) fn client_error(self) -> (&'static str, &'static str) {
+        match self {
+            Self::RateLimited => (
+                "RATE_LIMITED",
+                "Rate limited by Claude API. Please wait and try again.",
+            ),
+            Self::Auth => ("AUTH_ERROR", "Authentication error with Claude API."),
+            Self::Timeout => ("TIMEOUT", "Request timed out. Please try again."),
+            Self::Connection => (
+                "CONNECTION_ERROR",
+                "Connection to Claude API failed. Please try again.",
+            ),
+            Self::Internal | Self::OutputClosed => (
+                "INTERNAL_ERROR",
+                "An error occurred. Check daemon logs for details.",
+            ),
+        }
+    }
+
     /// Classify the first structured provider status and known transport facts.
     pub fn classify(first_status: Option<u16>, timed_out: bool, connection_error: bool) -> Self {
         match first_status {
