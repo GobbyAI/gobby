@@ -52,8 +52,8 @@ const MODEL: &str = "fixture-joint-embedding";
 const REVISION: i64 = 19;
 const EMBEDDING_KEY: &str = "ai.embeddings.api_key";
 const QDRANT_KEY: &str = "databases.qdrant.api_key";
-const SECRET_NAME: &str = "fixture-serving-token";
-const SECRET_REFERENCE: &str = "$secret:fixture-serving-token";
+const SECRET_NAME: &str = "FIXTURE_SERVING_TOKEN";
+const SECRET_REFERENCE: &str = "$secret:FIXTURE_SERVING_TOKEN";
 const PUBLISHED_KEY: &str = "fixture-published-key";
 
 struct Catalog;
