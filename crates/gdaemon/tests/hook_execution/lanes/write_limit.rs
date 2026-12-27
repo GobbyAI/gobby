@@ -28,6 +28,8 @@ use super::super::{
 use super::session_end::{ENVELOPE_ID, end, fenced_hub, queued_end};
 use super::tool::{CALL, Claimed, bash};
 
+mod budget;
+
 const LIMIT: Duration = Duration::from_secs(3);
 /// Several limits: a hook still running then waits without one.
 const UNLIMITED: Duration = Duration::from_secs(20);
