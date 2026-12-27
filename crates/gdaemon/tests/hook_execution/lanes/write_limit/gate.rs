@@ -424,7 +424,17 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
         "guard: the hook never reached the held receipt: {took:?}"
     );
     assert!(!ran, "the tool ran while its receipt was held: {answer}");
-    assert_eq!(answer, no_time_left().to_string());
+    // The session's earlier receipts are read before its rules run, so the pass fails closed.
+    let failed_closed = json!({"status": 200, "body": {
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason":
+                "Workflow evaluation failed; blocking tool call for safety: SeamUnavailable",
+        },
+    }});
+    assert_eq!(serde_json::from_str::<Value>(&answer)?, failed_closed);
     owed("held receipt")?;
 
     // Reads pass here, so the write of the receipt itself is what waits.

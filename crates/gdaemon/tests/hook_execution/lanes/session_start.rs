@@ -4,6 +4,7 @@
 //! blocking budget, and what its pass stages rides the prompt's one receipt. Every row runs a
 //! Claude prompt for a stored session whose start is deferred, on the isolated test hub.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,11 +17,15 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::process_identity::table::process_facts;
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
+use gobby_daemon::front_door::hook_execution::HookExecution;
 use gobby_daemon::front_door::hook_execution::lanes::{HookBroadcast, LaneOverrides, WebhookPorts};
-use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
+use gobby_ingress::adapter_execution::{
+    AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
+};
 use gobby_ingress::encodes_denial;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::Webhooks;
+use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_sessions::model::SessionRow;
 use gobby_workflows::engine::driver::{
@@ -34,6 +39,9 @@ use super::compaction::door::installed_pass;
 use crate::hook_execution::{
     Delivery, ENVELOPE, EXTERNAL, HUB, Hub, LIVE, OWNER, PROJECT, Parts, Prepared, Receipts,
     SESSION, binding, claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
+};
+use crate::hooks_ingress::{
+    Home, PEER, delivery as http_delivery, live_post, observe, scripted_door,
 };
 
 pub(crate) mod admission;
@@ -852,8 +860,68 @@ fn bare(outcome: &Outcome) -> Option<serde_json::Map<String, Value>> {
     })
 }
 
+/// Runs `delivery` behind an HTTP request: mail is shown only while the request's admission is
+/// open.
+struct Posted {
+    door: HookExecution,
+    delivery: Delivery,
+    /// Whether the last answer was the pass's own verdict.
+    evaluated: Mutex<bool>,
+}
+
+impl AdapterExecution for Posted {
+    fn execute(&self, _: AdmittedDelivery) -> BoxFut<'_, Outcome> {
+        Box::pin(async move {
+            let answer = self.door.execute(self.delivery.admitted()).await;
+            *self.evaluated.lock().expect("the last answer") =
+                answer.as_ref().is_ok_and(|answer| answer.evaluated);
+            answer
+        })
+    }
+}
+
+/// Posts `delivery` over the hub's own receipt store. Whether its pass was the verdict, and the
+/// answer's status and body.
+fn posted(door: &Door, passes: &Arc<Passes>, delivery: Delivery) -> Result<(bool, String)> {
+    let parts = Parts {
+        receipts: Some(Arc::new(HubReceiptPreparation::new(
+            Arc::clone(&door.hub.pool),
+            Arc::new(chrono::Utc::now),
+        ))),
+        lanes: Some(Arc::new(door.hooks.clone())),
+        ..Parts::with(passes)
+    };
+    let adapter = Arc::new(Posted {
+        door: binding(&door.hub, parts),
+        delivery,
+        evaluated: Mutex::new(false),
+    });
+    let home = Home::new(Some(HUB));
+    let front = scripted_door(&home.path, Arc::clone(&adapter), json!({}));
+    let body = http_delivery(
+        "claude",
+        "pre-tool-use",
+        hub_tool_call(&door.hub.project_dir),
+    );
+    let peer: SocketAddr = PEER.parse()?;
+    let answer = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            observe(
+                front
+                    .handle(live_post(LIVE, &body, SESSION), peer, false)
+                    .await,
+            )
+            .await
+        });
+    let evaluated = *adapter.evaluated.lock().expect("the last answer");
+    Ok((evaluated, answer.to_string()))
+}
+
 /// Row 1. A start that runs out of time under a live tool decision refuses the tool. The session
-/// it registered stays, and the next call settles its one receipt there and shows the mail.
+/// it registered stays, and the next call settles its one receipt there. It shows the mail only
+/// to the CLI that owns the session.
 ///
 /// Documented difference: Python answers an allow with a receipt (hook_manager.py:484-506). The
 /// next call does not repeat the start, as in Python: only the call that registers the session
@@ -862,32 +930,64 @@ fn bare(outcome: &Outcome) -> Option<serde_json::Map<String, Value>> {
 fn deferred_start_gives_no_verdict_and_keeps_the_receipt_session() -> Result<()> {
     const MAIL: &str = "synthetic mail after a refused start";
     let door = fresh_door()?;
-    refused_by_its_start(&door, &fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
+    let owned = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
+    refused_by_its_start(&door, &owned)?;
     let session = registered(&door.hub)?;
 
     door.hub
         .session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
-    connect_readwrite_without_grant(door.hub.database.url())?.execute(
+    let mut admin = connect_readwrite_without_grant(door.hub.database.url())?;
+    // Registration records the owner of a known CLI only, and this test process is none.
+    admin.execute(
+        "UPDATE sessions SET terminal_context = $2::text::jsonb WHERE id = $1::text::uuid",
+        &[&session, &owned.input["terminal_context"].to_string()],
+    )?;
+    admin.execute(
         "INSERT INTO inter_session_messages (id, from_session, to_session, content, priority,
              sent_at, message_type)
          VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3, 'normal', now(),
              'message')",
         &[&SESSION, &session, &MAIL],
     )?;
+
+    // A caller that proves nothing is served, and the mail stays owed.
     let passes = Passes::new(marking, OnStart::Answers);
-    let receipts = Receipts::new(prepared);
-    let next = fresh_tool(&door.hub, Instant::now() + HOOK);
-    let outcome = door.deliver(&passes, &receipts, &next)?;
-    assert_eq!(passes.events(), [HookEventType::BeforeTool]);
+    let unproven = fresh_tool(&door.hub, Instant::now() + HOOK);
+    let (evaluated, text) = posted(&door, &passes, unproven)?;
+    assert!(evaluated, "the unproven call got no verdict: {text}");
+    assert!(
+        !text.contains(MAIL),
+        "an unproven caller saw the mail: {text}"
+    );
+    let owed: bool = admin
+        .query_one(
+            "SELECT delivered_at IS NULL FROM inter_session_messages",
+            &[],
+        )?
+        .get(0);
+    assert!(owed, "the mail counts as delivered");
+
+    // The CLI repeats its call.
+    let (evaluated, text) = posted(&door, &passes, owned.deadline(Instant::now() + HOOK))?;
+    assert!(evaluated, "the next call's own pass is the verdict: {text}");
+    assert!(text.contains(MAIL), "the mail was not shown: {text}");
     assert_eq!(
-        receipt_names(&receipts),
+        passes.events(),
+        [HookEventType::BeforeTool, HookEventType::BeforeTool]
+    );
+    let stored = admin
+        .query(
+            "SELECT session_id::text, original_envelope_id::text FROM hook_receipt_effects",
+            &[],
+        )?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect::<Vec<(String, String)>>();
+    assert_eq!(
+        stored,
         [(session, format!("live-{LIVE}"))],
         "one receipt, on the kept session, under the live id"
     );
-    let answer = outcome.map_err(|error| anyhow!("the next call was refused: {error:?}"))?;
-    assert!(answer.evaluated, "the next call's own pass is the verdict");
-    let text = json!(answer.response).to_string();
-    assert!(text.contains(MAIL), "the mail was not shown: {text}");
 
     // The session never started, and a stored rule still decides on its tools.
     let rule = json!({

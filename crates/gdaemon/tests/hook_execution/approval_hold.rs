@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::body::Body;
 use axum::http::Request;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::hook_ledger::{ENVELOPE_PROCESSING_LEASE_TTL_SECONDS, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
@@ -148,9 +149,14 @@ impl World {
     }
 
     /// A door whose rule pass answers `reply` and whose waits `person` ends. The pass releases
-    /// its admission when it ends, as the native driver does.
+    /// its admission when it ends, as the native driver does. The binding reads the same config
+    /// `values` as the door.
     fn door(&self, person: &Arc<Person>, reply: Reply, values: Value) -> FrontDoor {
         let parts = Parts {
+            config: ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(values.as_object().cloned().unwrap_or_default()),
+            },
             interactions: Some(Arc::clone(person) as Arc<dyn Interactions>),
             ..Parts::with(&Recorder::releasing(reply))
         };
