@@ -696,7 +696,7 @@ fn scheduled_prune_keeps_points_without_the_target_project_label() {
         let mut fixture = Fixture::new();
         let local = point(fixture.orphan, Uuid::new_v4(), "write");
         let mut foreign = point(fixture.orphan, Uuid::new_v4(), "write");
-        foreign["payload"]["project_id"] = json!(Uuid::new_v4());
+        foreign["payload"]["project_id"] = json!(Uuid::new_v4().to_string());
         let mut unowned = point(fixture.orphan, Uuid::new_v4(), "write");
         unowned["payload"]
             .as_object_mut()
