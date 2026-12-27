@@ -410,7 +410,8 @@ fn refused() -> TransportError {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use gobby_core::config::embedding_keys;
     use serde_json::json;
@@ -418,6 +419,190 @@ mod tests {
 
     use super::super::{DormantAiHost, publish_ai_config, tests::active_state};
     use super::*;
+    use crate::ai_transport::{REFUSED_PEER, RESOLVE_FAILED, Resolve, validate_destination};
+
+    fn publish_endpoint(
+        publisher: &watch::Sender<Option<Arc<AiConfigSnapshot>>>,
+        revision: i64,
+        base: &str,
+    ) {
+        publish_ai_config(
+            Some(active_state(
+                revision,
+                json!({
+                    "ai.generation.endpoints.fixture.api_base": base,
+                    "ai.generation.endpoints.fixture.model": "fixture-model",
+                }),
+            )),
+            "fixture",
+            publisher,
+            &AtomicBool::new(false),
+        );
+    }
+
+    struct EndpointAnswers {
+        addresses: Vec<SocketAddr>,
+        calls: AtomicUsize,
+    }
+
+    impl Resolve for EndpointAnswers {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFut<'a, std::io::Result<Vec<SocketAddr>>> {
+            assert_eq!(host, "model.fixture.invalid");
+            assert_eq!(port, 8443);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(self.addresses.clone()) })
+        }
+    }
+
+    async fn checked_endpoint(
+        scheme: &str,
+        answers: &[&str],
+    ) -> (Result<Vec<SocketAddr>, TransportError>, usize) {
+        let base = format!("{scheme}://model.fixture.invalid:8443/v1");
+        let (publisher, mut active) = watch::channel(None);
+        publish_endpoint(&publisher, 1, &base);
+        let snapshot = active.borrow().clone().expect("fixture config published");
+        let resolver = EndpointAnswers {
+            addresses: answers
+                .iter()
+                .map(|ip| SocketAddr::new(ip.parse().expect("fixture address"), 8080))
+                .collect(),
+            calls: AtomicUsize::new(0),
+        };
+        let result = match endpoint_destination(&mut active, &snapshot, "fixture") {
+            Some(destination) => validate_destination(&destination, &resolver).await,
+            None => Err(refused()),
+        };
+        (result, resolver.calls.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn configured_plain_http_admits_only_the_named_private_ranges() {
+        let cases = [
+            ("9.255.255.255", false),
+            ("10.0.0.0", true),
+            ("10.255.255.255", true),
+            ("11.0.0.0", false),
+            ("172.15.255.255", false),
+            ("172.16.0.0", true),
+            ("172.31.255.255", true),
+            ("172.32.0.0", false),
+            ("192.167.255.255", false),
+            ("192.168.0.0", true),
+            ("192.168.255.255", true),
+            ("192.169.0.0", false),
+            ("100.63.255.255", false),
+            ("100.64.0.0", true),
+            ("100.127.255.255", true),
+            ("100.128.0.0", false),
+            ("fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("fc00::", true),
+            ("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true),
+            ("fe00::", false),
+            ("100.100.100.200", false),
+            ("fd00:ec2::254", false),
+            ("169.254.10.2", false),
+            ("fe80::1", false),
+            ("224.1.2.3", false),
+            ("ff00::1", false),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("255.255.255.255", false),
+            ("127.0.0.1", false),
+            ("::1", false),
+            ("::ffff:10.1.2.3", true),
+            ("::ffff:100.100.100.200", false),
+            ("::ffff:169.254.10.2", false),
+        ];
+        let mut actual = Vec::new();
+        for (ip, _) in cases {
+            let (result, lookups) = checked_endpoint("http", &[ip]).await;
+            actual.push((ip, result.is_ok(), lookups));
+        }
+        assert_eq!(actual, cases.map(|(ip, allowed)| (ip, allowed, 1)));
+    }
+
+    #[tokio::test]
+    async fn configured_private_http_drops_ipv6_link_local_before_dial() {
+        let (result, lookups) = checked_endpoint("http", &["fe80::1", "10.1.2.3"]).await;
+        assert_eq!(result, Ok(vec!["10.1.2.3:8443".parse().unwrap()]));
+        assert_eq!(lookups, 1);
+        let (result, lookups) = checked_endpoint("http", &["fe80::1"]).await;
+        assert_eq!(result, Err(TransportError::Connect(RESOLVE_FAILED.into())));
+        assert_eq!(lookups, 1);
+    }
+
+    #[tokio::test]
+    async fn configured_private_http_refuses_the_entire_mixed_answer_set() {
+        for reject in [
+            "8.8.8.8",
+            "169.254.10.2",
+            "fd00:ec2::254",
+            "100.100.100.200",
+        ] {
+            let (result, lookups) = checked_endpoint("http", &["10.1.2.3", reject]).await;
+            assert_eq!(
+                result,
+                Err(TransportError::Other(REFUSED_PEER.into())),
+                "{reject}"
+            );
+            assert_eq!(lookups, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_https_requires_one_scope_and_refuses_embedded_private_ipv4() {
+        for (answer, expected) in [("8.8.8.8", true), ("10.1.2.3", true), ("fd00::1", true)] {
+            let (result, lookups) = checked_endpoint("https", &[answer]).await;
+            assert_eq!(result.is_ok(), expected, "{answer}: {result:?}");
+            assert_eq!(lookups, 1);
+        }
+        let (mixed, _) = checked_endpoint("https", &["8.8.8.8", "10.1.2.3"]).await;
+        assert_eq!(mixed, Err(TransportError::Other(REFUSED_PEER.into())));
+        for answer in [
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "64:ff9b::a01:203",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:1",
+            "64:ff9b::6464:64c8",
+            "2002:a01:203::",
+            "2002:7f00:1::",
+            "2002:a9fe:1::",
+            "2002:6464:64c8::",
+        ] {
+            let (result, lookups) = checked_endpoint("https", &[answer]).await;
+            assert_eq!(
+                result,
+                Err(TransportError::Other(REFUSED_PEER.into())),
+                "{answer}"
+            );
+            assert_eq!(lookups, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_endpoint_refuses_empty_resolution_without_dialling() {
+        let (result, lookups) = checked_endpoint("https", &[]).await;
+        assert_eq!(result, Err(TransportError::Connect(RESOLVE_FAILED.into())));
+        assert_eq!(lookups, 1);
+    }
+
+    #[test]
+    fn replacing_an_endpoint_revokes_the_previous_snapshot_grant() {
+        let (publisher, mut active) = watch::channel(None);
+        publish_endpoint(&publisher, 1, "https://model.fixture.invalid:8443/v1");
+        let first = active.borrow().clone().expect("first configuration");
+        assert!(endpoint_destination(&mut active, &first, "fixture").is_some());
+        publish_endpoint(&publisher, 2, "https://model.fixture.invalid:9443/v1");
+        let second = active.borrow().clone().expect("replacement configuration");
+        assert!(endpoint_destination(&mut active, &first, "fixture").is_none());
+        assert!(endpoint_destination(&mut active, &second, "fixture").is_some());
+    }
 
     #[tokio::test]
     async fn native_embedding_host_runs_only_configured_local_readiness_commands() {

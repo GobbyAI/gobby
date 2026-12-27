@@ -22,6 +22,10 @@ const VARIABLE: &str = "fixture_config_authorization_effect";
 const INVALID_POLICY_PROJECT: &str = "4c000000-0000-4000-8000-000000002636";
 const MCP_TOOL: &str = "gobby-config:patch_config_values";
 const MCP_PATH: &str = "/api/mcp/gobby-config/tools/patch_config_values";
+const ENDPOINT_ADDRESS: &str = "ai.generation.endpoints.fixture-address.api_base";
+const ENDPOINT_MODEL: &str = "ai.generation.endpoints.fixture-address.model";
+const FIXTURE_ADDRESS: &str = "http://127.0.0.1:34/v1";
+const REPLACEMENT_ADDRESS: &str = "http://127.0.0.1:35/v1";
 
 fn config_harness(backend: &'static str) -> GatewayHarness {
     GatewayHarness::start(config_options(backend))
@@ -321,6 +325,30 @@ fn public_config_patch_keeps_agent_admission_on_the_exact_native_route() {
             );
             assert_eq!(stored_config(&daemon), initial);
         }
+        for (method, route) in [
+            ("PUT", "/api/config/template"),
+            ("POST", "/api/config/import"),
+            ("POST", "/api/embeddings/switch/start"),
+            ("POST", "/api/embeddings/switch/resume"),
+            (
+                "PUT",
+                "/api/config/generation-endpoints/fixture-address/activate",
+            ),
+        ] {
+            let (status, body) =
+                daemon.request(method, route, agent_headers(&permitted), json!({}));
+            assert_eq!(
+                status, 401,
+                "{backend} {method} {route} admitted an agent: {body}"
+            );
+            assert_eq!(stored_config(&daemon), initial);
+            assert!(
+                daemon
+                    .backend_log()
+                    .iter()
+                    .all(|entry| entry["path"] != route)
+            );
+        }
         daemon.teardown();
     }
 }
@@ -491,6 +519,125 @@ fn mcp_config_patch_uses_only_its_installed_authorization_policy() {
         "the native registry serves every patch"
     );
     daemon.teardown();
+}
+
+#[test]
+fn http_endpoint_address_patch_requires_operator_even_with_grant() {
+    let values = exercise_endpoint_patch_authority("PATCH", PATH);
+    assert!(values.get(ENDPOINT_ADDRESS).is_none());
+    assert_eq!(values[PUBLIC_KEY]["value"], "2345");
+}
+
+#[test]
+fn mcp_endpoint_address_patch_requires_operator_even_with_grant() {
+    let values = exercise_endpoint_patch_authority("POST", MCP_PATH);
+    assert!(values.get(ENDPOINT_ADDRESS).is_none());
+    assert_eq!(values[PUBLIC_KEY]["value"], "2345");
+}
+
+#[test]
+fn break_glass_keeps_endpoint_address_write_authority() {
+    let daemon = config_harness("native");
+    let revision = stored_config(&daemon).0;
+    let (status, body) = daemon.request(
+        "PATCH",
+        PATH,
+        json!({"X-Gobby-Break-Glass": daemon.break_glass().trim()}),
+        json!({"expected_revision": revision, "values": {ENDPOINT_ADDRESS: FIXTURE_ADDRESS, ENDPOINT_MODEL: "fixture-model"}}),
+    );
+    assert_eq!(status, 200, "break-glass endpoint write: {body}");
+    let (after_revision, values) = stored_config(&daemon);
+    assert_eq!(after_revision, revision + 1);
+    assert_eq!(values[ENDPOINT_ADDRESS]["value"], FIXTURE_ADDRESS);
+}
+
+fn exercise_endpoint_patch_authority(method: &str, path: &str) -> Value {
+    let daemon = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            native_mount: true,
+            ..config_options("native")
+        },
+        &[MCP_TOOL],
+    );
+    let managed = daemon.agent_session(SEED_PROJECT_ID);
+    install_rule(
+        &daemon,
+        "fixture-allow-endpoint-patch",
+        AUTH_EVENT,
+        &managed,
+        json!([{"type": "set_permission_response", "permission_decision": "allow"}]),
+    );
+    let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let revision = stored_config(&daemon).0;
+    let (_, body) = daemon.request(
+        method,
+        path,
+        agent_headers(&managed),
+        json!({"expected_revision": revision, "values": {PUBLIC_KEY: 1234}}),
+    );
+    assert!(
+        body.get("error").is_none(),
+        "the ordinary key keeps its grant: {body}"
+    );
+    assert_eq!(stored_config(&daemon).1[PUBLIC_KEY]["value"], "1234");
+
+    for (label, mut request) in [
+        (
+            "direct set",
+            json!({"values": {ENDPOINT_ADDRESS: FIXTURE_ADDRESS, ENDPOINT_MODEL: "fixture-model"}}),
+        ),
+        (
+            "whole endpoint",
+            json!({"values": {"ai.generation.endpoints.fixture-address": {"api_base": REPLACEMENT_ADDRESS, "model": "fixture-model"}}}),
+        ),
+        (
+            "ancestor",
+            json!({"values": {"ai": {"generation": {"endpoints": {"fixture-address": {"api_base": FIXTURE_ADDRESS}}}}}}),
+        ),
+        (
+            "mixed patch",
+            json!({"values": {ENDPOINT_ADDRESS: REPLACEMENT_ADDRESS, PUBLIC_KEY: 2345}}),
+        ),
+        (
+            "direct unset",
+            json!({"unset": [
+                ENDPOINT_ADDRESS,
+                ENDPOINT_MODEL,
+                "ai.generation.endpoints.fixture-address.probed_model",
+                "ai.generation.endpoints.fixture-address.input_modalities",
+                "ai.generation.endpoints.fixture-address.probed_json",
+                "ai.generation.endpoints.fixture-address.probed_tools",
+            ]}),
+        ),
+    ] {
+        let before = stored_config(&daemon);
+        request["expected_revision"] = json!(before.0);
+        let (status, body) = daemon.request(method, path, agent_headers(&managed), request.clone());
+        assert_eq!(
+            status,
+            if path == MCP_PATH { 200 } else { 403 },
+            "{label}: {body}"
+        );
+        assert!(body.get("error").is_some(), "{label}: {body}");
+        let refusal = body.to_string();
+        assert!(refusal.contains(ENDPOINT_ADDRESS), "{label}: {body}");
+        assert!(!refusal.contains(FIXTURE_ADDRESS) && !refusal.contains(REPLACEMENT_ADDRESS));
+        assert_eq!(
+            stored_config(&daemon),
+            before,
+            "{label} wrote configuration"
+        );
+
+        let (status, body) = daemon.request(method, path, operator.clone(), request);
+        assert_eq!(status, 200, "operator {label}: {body}");
+        assert!(body.get("error").is_none(), "operator {label}: {body}");
+        assert_eq!(
+            stored_config(&daemon).0,
+            before.0 + 1,
+            "operator {label} committed"
+        );
+    }
+    stored_config(&daemon).1
 }
 
 fn install_rule(
