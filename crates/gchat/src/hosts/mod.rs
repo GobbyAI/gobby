@@ -647,7 +647,7 @@ impl TurnHost for ChatHosts {
                 .ok_or(TurnStreamError::Internal)?;
             if session.state().ended_row {
                 self.ports
-                    .activate(&request.target)
+                    .activate(&request.target, None)
                     .await
                     .map_err(|_| TurnStreamError::Internal)?;
                 session.state().ended_row = false;

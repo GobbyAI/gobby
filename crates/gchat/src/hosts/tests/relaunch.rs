@@ -81,8 +81,12 @@ impl HostPorts for Relaunch {
         })
     }
 
-    fn activate<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
-        self.fake.activate(target)
+    fn activate<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        cleared_external_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        self.fake.activate(target, cleared_external_id)
     }
 
     fn clear<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {

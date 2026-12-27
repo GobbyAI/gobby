@@ -213,19 +213,28 @@ impl HostPorts for Fake {
                 project_root: self.root.lock().unwrap().clone(),
                 approved_tools: vec!["stored".into()],
                 ended: self.ended.load(Ordering::SeqCst),
+                cleared_external_id: None,
             }))
         })
     }
 
-    fn activate<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+    fn activate<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, String>> {
         Box::pin(async move {
             self.record("activate");
             if self.activation_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
             self.ended.store(false, Ordering::SeqCst);
-            Ok(())
+            Ok(true)
         })
+    }
+
+    fn clear<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
     }
 
     fn persist_approval<'a>(
