@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use gobby_test_support::full_daemon::SeedContext;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
-    GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_PROJECT_ID,
+    GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID, SEED_PROJECT_ID,
 };
 use crate::mcp_gw2_agent::{CALL_PATH, assert_blocked, post};
 use crate::mcp_gw2_harness::create_rule;
@@ -463,16 +464,16 @@ fn native_memory_backup_uses_the_verified_dispatch_project() {
         json!({"path": caller_path}),
         json!({"project_id": foreign_project}),
     ] {
-        let (_, refused) = tool(&daemon, RECORDS, "backup_memories", arguments.clone());
-        assert_ne!(refused["success"], true, "{arguments}: {refused}");
+        let (_, refused) = tool(&daemon, RECORDS, "backup_memories", arguments);
+        assert!(refused["success"] == false || refused["result"]["success"] == false);
         for path in [&caller_path, &target, &foreign_target] {
-            assert!(!path.exists(), "{arguments} created {}", path.display());
+            assert!(!path.exists(), "refused backup created a file");
         }
     }
 
     let (status, body) = tool(&daemon, RECORDS, "backup_memories", json!({}));
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["result"]["backed_up"], 1, "{body}");
+    assert_eq!(status, 200);
+    assert_eq!(body["result"]["backed_up"].as_u64(), Some(1));
     let export = fs::read_to_string(target).expect("read the scoped backup");
     let memory: Value = serde_json::from_str(&export).expect("exactly one exported JSONL record");
     assert_eq!(memory["id"], local);
@@ -487,18 +488,14 @@ fn native_memory_restore_resolves_the_configured_relative_source() {
     let (_, _, home, checkout, _) = daemon.replay_target();
     let source = checkout.join(".gobby/memories.jsonl");
     let caller_path = home.join("caller-chosen.jsonl");
+    daemon.execute(
+        "DELETE FROM project_checkouts WHERE machine_id = $1::text::uuid AND project_id = $2::text::uuid",
+        &[&SEED_MACHINE_ID, &SEED_PROJECT_ID],
+    );
     let local = uuid::Uuid::new_v4().to_string();
     let decoy = uuid::Uuid::new_v4().to_string();
     for (path, id) in [(&source, &local), (&caller_path, &decoy)] {
-        let record = json!({
-            "id": id,
-            "project_id": SEED_PROJECT_ID,
-            "content": "isolated restore source",
-            "type": "fact",
-            "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-01T00:00:00Z",
-        });
-        fs::write(path, format!("{record}\n")).expect("seed the restore input");
+        write_restore_source(path, &[backup_record(id, SEED_PROJECT_ID, false)]);
     }
 
     let (_, refused) = tool(
@@ -507,10 +504,10 @@ fn native_memory_restore_resolves_the_configured_relative_source() {
         "restore_memories",
         json!({"path": caller_path}),
     );
-    assert_ne!(refused["success"], true, "{refused}");
+    assert!(refused["success"] == false || refused["result"]["success"] == false);
     let (status, body) = tool(&daemon, RECORDS, "restore_memories", json!({}));
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["result"]["restored"], 1, "{body}");
+    assert_eq!(status, 200);
+    assert_eq!(body["result"]["restored"].as_u64(), Some(1));
     let restored = daemon.query(
         "SELECT id::text FROM memories WHERE id IN ($1::text::uuid, $2::text::uuid)",
         &[&local, &decoy],
@@ -518,6 +515,342 @@ fn native_memory_restore_resolves_the_configured_relative_source() {
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].get::<_, String>(0), local);
     assert!(!ran_in_python(&daemon, RECORDS, "restore_memories"));
+    daemon.teardown();
+}
+
+fn backup_record(id: &str, project: &str, global: bool) -> Value {
+    json!({
+        "id": id,
+        "project_id": project,
+        "content": "isolated restore source",
+        "type": "fact",
+        "is_global": global,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    })
+}
+
+fn write_restore_source(path: &Path, records: &[Value]) {
+    let mut jsonl = String::new();
+    for record in records {
+        jsonl.push_str(&record.to_string());
+        jsonl.push('\n');
+    }
+    fs::write(path, jsonl).expect("seed the restore input");
+}
+
+fn seed_backup_config(context: &SeedContext<'_>, key: &str, value: Value) -> Result<(), String> {
+    let mut admin = gobby_core::postgres::connect_readwrite_without_grant(context.database_url)
+        .map_err(|_| "open the isolated config store".to_owned())?;
+    admin
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&key, &value.to_string()],
+        )
+        .map_err(|_| "seed the isolated backup setting".to_owned())?;
+    Ok(())
+}
+
+const BACKUP_TOOLS: [&str; 2] = [
+    "gobby-memory:backup_memories",
+    "gobby-memory:restore_memories",
+];
+
+#[test]
+fn native_memory_backup_tools_report_disabled_manager() {
+    let daemon = memory_serve_seeded(true, &BACKUP_TOOLS, |context| {
+        seed_backup_config(context, "memory_backup.enabled", json!(false))
+    });
+    let (_, _, home, checkout, _) = daemon.replay_target();
+    let id = uuid::Uuid::new_v4().to_string();
+    let existing = uuid::Uuid::new_v4().to_string();
+    seed_backup_memory(&daemon, &existing, SEED_PROJECT_ID, false);
+    let before = memory_snapshot(&daemon, std::slice::from_ref(&existing));
+    write_restore_source(
+        &checkout.join(".gobby/memories.jsonl"),
+        &[backup_record(&id, SEED_PROJECT_ID, false)],
+    );
+    let outcomes = ["backup_memories", "restore_memories"].map(|name| {
+        let (status, body) = tool(&daemon, RECORDS, name, json!({}));
+        (
+            status,
+            body["success"].as_bool(),
+            body["result"]["success"].as_bool(),
+            body["result"]["error"].as_str() == Some("Memory backup manager not available"),
+            ran_in_python(&daemon, RECORDS, name),
+        )
+    });
+    assert!(memory_snapshot(&daemon, &[id, existing]) == before);
+    assert!(
+        !home
+            .join("backups")
+            .join(SEED_PROJECT_ID)
+            .join("memories.jsonl")
+            .exists()
+    );
+    assert_eq!(outcomes, [(200, Some(true), Some(false), true, false); 2]);
+    daemon.teardown();
+}
+
+#[test]
+fn native_memory_backup_custom_absolute_path_round_trips_own_global_row() {
+    let daemon = memory_serve_seeded(true, &BACKUP_TOOLS, |context| {
+        seed_backup_config(
+            context,
+            "memory_backup.backup_path",
+            json!(context.home.join("custom-memory.jsonl")),
+        )
+    });
+    let home = daemon.gobby_home();
+    let custom = home.join("custom-memory.jsonl");
+    let managed = home
+        .join("backups")
+        .join(SEED_PROJECT_ID)
+        .join("memories.jsonl");
+    let id = uuid::Uuid::new_v4().to_string();
+    seed_backup_memory(&daemon, &id, SEED_PROJECT_ID, true);
+    let expected = memory_snapshot(&daemon, std::slice::from_ref(&id));
+    assert_eq!(expected.len(), 1);
+
+    let (backup_status, backup) = tool(&daemon, RECORDS, "backup_memories", json!({}));
+    let exported = fs::read_to_string(&custom)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    daemon.execute("DELETE FROM memories WHERE id = $1::text::uuid", &[&id]);
+    let (restore_status, restore) = tool(&daemon, RECORDS, "restore_memories", json!({}));
+
+    assert_eq!((backup_status, restore_status), (200, 200));
+    assert_eq!(backup["result"]["backed_up"].as_u64(), Some(1));
+    assert_eq!(restore["result"]["restored"].as_u64(), Some(1));
+    assert!(exported.is_some_and(|row| row["id"] == id
+        && row["project_id"] == SEED_PROJECT_ID
+        && row["is_global"] == true));
+    assert!(!managed.exists());
+    assert!(
+        memory_snapshot(&daemon, &[id]) == expected,
+        "operator global round trip changed ownership, content, or visibility"
+    );
+    assert!(!ran_in_python(&daemon, RECORDS, "backup_memories"));
+    assert!(!ran_in_python(&daemon, RECORDS, "restore_memories"));
+    daemon.teardown();
+}
+
+#[test]
+fn native_memory_backup_custom_relative_path_uses_daemon_checkout() {
+    let relative = "custom-memory.jsonl";
+    let daemon = memory_serve_seeded(true, &BACKUP_TOOLS, move |context| {
+        seed_backup_config(context, "memory_backup.backup_path", json!(relative))
+    });
+    let (_, _, home, checkout, _) = daemon.replay_target();
+    let registered = home.join("registered-checkout");
+    fs::create_dir(&registered).expect("make the registered fixture checkout");
+    daemon.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES
+         ($1::text::uuid, $2::text::uuid, $3)
+         ON CONFLICT (machine_id, project_id) DO UPDATE SET root_path = EXCLUDED.root_path",
+        &[
+            &SEED_MACHINE_ID,
+            &SEED_PROJECT_ID,
+            &registered.to_str().expect("fixture checkout UTF-8"),
+        ],
+    );
+    let id = uuid::Uuid::new_v4().to_string();
+    let decoy = uuid::Uuid::new_v4().to_string();
+    write_restore_source(
+        &checkout.join(relative),
+        &[backup_record(&decoy, SEED_PROJECT_ID, false)],
+    );
+    seed_backup_memory(&daemon, &id, SEED_PROJECT_ID, false);
+    let expected = memory_snapshot(&daemon, std::slice::from_ref(&id));
+    assert_eq!(expected.len(), 1);
+
+    let (backup_status, backup) = tool(&daemon, RECORDS, "backup_memories", json!({}));
+    daemon.execute("DELETE FROM memories WHERE id = $1::text::uuid", &[&id]);
+    let (restore_status, restore) = tool(&daemon, RECORDS, "restore_memories", json!({}));
+
+    assert_eq!((backup_status, restore_status), (200, 200));
+    assert_eq!(backup["result"]["backed_up"].as_u64(), Some(1));
+    assert_eq!(restore["result"]["restored"].as_u64(), Some(1));
+    assert!(registered.join(relative).is_file());
+    assert!(
+        memory_snapshot(&daemon, &[id, decoy]) == expected,
+        "round trip missed the daemon checkout or imported the cwd decoy"
+    );
+    assert!(!ran_in_python(&daemon, RECORDS, "backup_memories"));
+    assert!(!ran_in_python(&daemon, RECORDS, "restore_memories"));
+    daemon.teardown();
+}
+
+fn seed_backup_memory(daemon: &GatewayHarness, id: &str, project: &str, global: bool) {
+    daemon.execute(
+        "INSERT INTO memories (id, project_id, content, is_global, updated_at)
+         VALUES ($1::text::uuid, $2::text::uuid, 'existing restore fixture', $3, '2025-01-01T00:00:00Z')",
+        &[&id, &project, &global],
+    );
+}
+
+fn memory_snapshot(daemon: &GatewayHarness, ids: &[String]) -> Vec<(String, String, String, bool)> {
+    daemon
+        .query(
+            "SELECT id::text, project_id::text, content, is_global FROM memories
+             WHERE id::text = ANY($1) ORDER BY id",
+            &[&ids],
+        )
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+#[test]
+fn native_memory_restore_refuses_foreign_owners_and_ids_atomically() {
+    let daemon = memory_serve(true, &["gobby-memory:restore_memories"]);
+    let (_, _, _, checkout, _) = daemon.replay_target();
+    let source = checkout.join(".gobby/memories.jsonl");
+    let foreign_project = uuid::Uuid::new_v4().to_string();
+    daemon.execute(
+        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'foreign restore project')",
+        &[&foreign_project],
+    );
+    let mut outcomes = Vec::new();
+    for (label, incoming_project, existing, stale) in [
+        (
+            "foreign incoming owner",
+            foreign_project.as_str(),
+            false,
+            false,
+        ),
+        ("foreign existing ID", SEED_PROJECT_ID, true, false),
+        ("stale foreign existing ID", SEED_PROJECT_ID, true, true),
+    ] {
+        let valid = uuid::Uuid::new_v4().to_string();
+        let rejected = uuid::Uuid::new_v4().to_string();
+        if existing {
+            seed_backup_memory(&daemon, &rejected, &foreign_project, false);
+        }
+        let mut record = backup_record(&rejected, incoming_project, false);
+        if stale {
+            record["created_at"] = json!("2024-01-01T00:00:00Z");
+            record["updated_at"] = record["created_at"].clone();
+        }
+        write_restore_source(
+            &source,
+            &[backup_record(&valid, SEED_PROJECT_ID, false), record],
+        );
+        let ids = [valid, rejected];
+        let before = memory_snapshot(&daemon, &ids);
+        let (status, body) = tool(&daemon, RECORDS, "restore_memories", json!({}));
+        let reason = body["result"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        outcomes.push((
+            label,
+            status,
+            body["success"].as_bool(),
+            body["result"]["success"].as_bool(),
+            reason.contains("project"),
+            memory_snapshot(&daemon, &ids) == before,
+        ));
+    }
+    assert!(!ran_in_python(&daemon, RECORDS, "restore_memories"));
+    for (label, status, wrapper_success, success, project_reason, unchanged) in outcomes {
+        assert_eq!(
+            (status, wrapper_success, success, project_reason, unchanged),
+            (200, Some(true), Some(false), true, true),
+            "{label}"
+        );
+    }
+    daemon.teardown();
+}
+
+#[test]
+fn native_memory_restore_refuses_agent_global_writes_atomically() {
+    const DEFINITION: &str = "fixture-memory-restore-writer";
+    let daemon = memory_serve(true, &["gobby-memory:restore_memories"]);
+    let agent = daemon.agent_session(SEED_PROJECT_ID);
+    daemon.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, $3::text::jsonb, true)",
+        &[
+            &SEED_PROJECT_ID,
+            &DEFINITION,
+            &json!({"capabilities": [], "surfaces": [], "workflows": {"rule_selectors": {}}})
+                .to_string(),
+        ],
+    );
+    daemon.execute(
+        "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2::text::jsonb)
+         ON CONFLICT (session_id) DO UPDATE SET variables = session_variables.variables || EXCLUDED.variables",
+        &[&agent.session_id, &json!({"_agent_type": DEFINITION}).to_string()],
+    );
+    let (_, _, _, checkout, _) = daemon.replay_target();
+    let source = checkout.join(".gobby/memories.jsonl");
+    let restore = || {
+        post(
+            &daemon,
+            CALL_PATH,
+            &agent.headers(),
+            &json!({"server_name": RECORDS, "tool_name": "restore_memories", "arguments": {}}),
+        )
+    };
+
+    let local = uuid::Uuid::new_v4().to_string();
+    write_restore_source(&source, &[backup_record(&local, SEED_PROJECT_ID, false)]);
+    let (status, body) = restore();
+    assert_eq!(
+        (
+            status,
+            body["success"].as_bool(),
+            body["result"]["restored"].as_u64()
+        ),
+        (200, Some(true), Some(1)),
+        "agent must reach the native handler with an authorized ordinary memory",
+    );
+    assert_eq!(memory_snapshot(&daemon, &[local]).len(), 1);
+
+    let mut outcomes = Vec::new();
+    for (label, existing, input_global) in [
+        ("new global row", None, true),
+        ("widen a local row", Some(false), true),
+        ("replace an existing global row", Some(true), false),
+    ] {
+        let valid = uuid::Uuid::new_v4().to_string();
+        let rejected = uuid::Uuid::new_v4().to_string();
+        if let Some(global) = existing {
+            seed_backup_memory(&daemon, &rejected, SEED_PROJECT_ID, global);
+        }
+        write_restore_source(
+            &source,
+            &[
+                backup_record(&valid, SEED_PROJECT_ID, false),
+                backup_record(&rejected, SEED_PROJECT_ID, input_global),
+            ],
+        );
+        let ids = [valid, rejected];
+        let before = memory_snapshot(&daemon, &ids);
+        let (status, body) = restore();
+        let reason = body["result"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        outcomes.push((
+            label,
+            status,
+            body["success"].as_bool(),
+            body["result"]["success"].as_bool(),
+            reason.contains("operator") && reason.contains("global"),
+            memory_snapshot(&daemon, &ids) == before,
+        ));
+    }
+    assert!(!ran_in_python(&daemon, RECORDS, "restore_memories"));
+    for (label, status, wrapper_success, success, operator_reason, unchanged) in outcomes {
+        assert_eq!(
+            (status, wrapper_success, success, operator_reason, unchanged),
+            (200, Some(true), Some(false), true, true),
+            "{label}"
+        );
+    }
     daemon.teardown();
 }
 
