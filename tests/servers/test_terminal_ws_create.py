@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -305,6 +307,68 @@ def _create_server(temp_db: HubDatabase) -> tuple[WebSocketServer, MagicMock]:
     runtime = MagicMock(backend="native")
     server.terminal_runtime_registry = MagicMock(resolve=MagicMock(return_value=runtime))
     return server, runtime
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shell_source", "account_shell", "request_command", "expected"),
+    [
+        ("executable", True, None, "env"),
+        (None, True, None, "account"),
+        ("relative", True, None, "account"),
+        ("missing", True, None, "account"),
+        ("nonexecutable", True, None, "account"),
+        ("relative", False, None, "/bin/sh"),
+        ("missing", False, None, "/bin/sh"),
+        (None, False, [], "/bin/sh"),
+        ("executable", True, ["/bin/sh", "-i"], "explicit"),
+    ],
+)
+async def test_create_defaults_to_a_trusted_usable_shell(
+    temp_db: HubDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    shell_source: str | None,
+    account_shell: bool,
+    request_command: list[str] | None,
+    expected: str,
+) -> None:
+    pwd = pytest.importorskip("pwd")
+    server, _runtime = _create_server(temp_db)
+    spawn = AsyncMock(return_value=WebSpawnResult(False, "terminal-1", "spawn_failed"))
+    monkeypatch.setattr("gobby.terminals.web_spawn.spawn_web_terminal", spawn)
+    websocket = MockWebSocket()
+    server.clients[websocket] = {}
+
+    paths = {name: tmp_path / name for name in ("env", "account", "nonexecutable", "missing")}
+    for name in ("env", "account"):
+        paths[name].symlink_to("/bin/sh")
+    paths["nonexecutable"].touch(mode=0o600)
+    if shell_source is None:
+        monkeypatch.delenv("SHELL", raising=False)
+    else:
+        candidates = {"executable": str(paths["env"]), "relative": "sh"}
+        monkeypatch.setenv("SHELL", candidates.get(shell_source) or str(paths[shell_source]))
+
+    def account(_uid: int) -> SimpleNamespace:
+        if not account_shell:
+            raise KeyError("fixture has no passwd entry")
+        return SimpleNamespace(pw_shell=str(paths["account"]))
+
+    monkeypatch.setattr(pwd, "getpwuid", account)
+    data: dict[str, Any] = {"request_id": "shell", "rows": 24, "cols": 80}
+    if request_command is not None:
+        data["command"] = request_command
+    try:
+        await server._handle_terminal_create(websocket, data)
+        spawn.assert_awaited_once()
+        command = (
+            request_command if expected == "explicit" else [str(paths.get(expected, expected))]
+        )
+        assert spawn.await_args is not None
+        assert spawn.await_args.kwargs["command"] == command
+    finally:
+        await server.lease_registry.shutdown_lifecycle_publication()
 
 
 @pytest.mark.asyncio

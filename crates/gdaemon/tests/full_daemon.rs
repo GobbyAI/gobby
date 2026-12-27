@@ -849,10 +849,19 @@ fn default_terminal_ws_creates_and_kills_a_web_shell() {
     assert!(!report.processes_alive_at_drop);
 }
 
+#[cfg(unix)]
 #[test]
 fn default_terminal_ws_proxies_a_detached_hosts_first_frame() {
     let Some(_url) = test_hub() else { return };
-    let daemon = start_daemon().expect("the full daemon starts");
+    let shell_path = tempfile::tempdir().expect("make the restricted shell search path");
+    std::os::unix::fs::symlink("/bin/sh", shell_path.path().join("sh"))
+        .expect("make sh available on the restricted search path");
+    let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .seed(python_seed)
+        .path_prefix(shell_path.path())
+        .backend_script("tests/e2e/restricted_pane_path_bootstrap.py")
+        .start()
+        .expect("the full daemon starts with a shell search path that omits zsh");
     assert!(wait_for(|| admission_open(&daemon)), "admission opens");
     let host_pid = daemon
         .terminal_host_pid()
@@ -882,6 +891,29 @@ fn default_terminal_ws_proxies_a_detached_hosts_first_frame() {
             .expect("the terminal websocket answers")
             .expect("the websocket upgrades");
             terminal_ws_frame(&mut socket, "connection_established", None).await;
+
+            let control = json!({
+                "type": "terminal_create",
+                "request_id": "explicit-shell",
+                "project_id": PROJECT_ID,
+                "rows": 24,
+                "cols": 80,
+                "command": ["/bin/sh"],
+            });
+            socket
+                .send(Message::Text(control.to_string().into()))
+                .await
+                .expect("request the explicit shell on the same host");
+            let control = terminal_ws_frame(
+                &mut socket,
+                "terminal_create_result",
+                Some("explicit-shell"),
+            )
+            .await;
+            assert_eq!(control["success"], true, "explicit shell: {control}");
+            assert_eq!(control["backend"], "native");
+            assert!(control["terminal_id"].is_string());
+            eprintln!("restricted worker PATH: explicit shell reached the detached host");
 
             socket
                 .send(Message::Text(
