@@ -17,7 +17,7 @@ pub(super) const BRANCHES: &str = "/api/source-control/branches";
 pub(super) const BRANCH_PREFIX: &str = "/api/source-control/branches/";
 pub(super) const COMMITS_SUFFIX: &str = "/commits";
 pub(super) const DIFF: &str = "/api/source-control/diff";
-const CHECKOUT: &str = "/api/source-control/branches/checkout";
+pub(super) const CHECKOUT: &str = "/api/source-control/branches/checkout";
 
 const fn claim(method: Method, path: PathMatch) -> RouteClaim {
     RouteClaim {

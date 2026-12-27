@@ -5,6 +5,7 @@
 
 mod http {
     pub(crate) mod admission;
+    pub(crate) mod branch_checkout;
     pub(crate) mod branches;
     pub(crate) mod commits;
     pub(crate) mod diff;
@@ -133,7 +134,7 @@ impl<S: Clone + Send + Sync + NodeStatus + 'static> RouteFamily<S> for SourceCon
             if !http::admission::is_row(&parts.method, parts.uri.path()) {
                 return Ok(Request::from_parts(parts, body));
             }
-            Err(http::service::serve(checkouts, status, state, parts).await)
+            Err(http::service::serve(checkouts, status, state, parts, body).await)
         })
     }
 }

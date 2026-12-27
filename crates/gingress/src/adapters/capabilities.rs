@@ -194,6 +194,14 @@ pub fn provider_capabilities(source: &str) -> Option<&'static ProviderCapabiliti
     })
 }
 
+/// The event type a log line may name for an envelope's hook. It comes from the source's own table,
+/// so no text of the envelope reaches the log.
+pub fn logged_event_type(source: &str, hook_type: &str) -> &'static str {
+    provider_capabilities(source)
+        .and_then(|provider| provider.get_hook(hook_type))
+        .map_or("unlisted", |hook| hook.event_type)
+}
+
 /// The event types a tool decision delivers (Python's `TOOL_DECISION_EVENTS`).
 const TOOL_DECISION_EVENTS: [&str; 2] = ["before_tool", "permission_request"];
 

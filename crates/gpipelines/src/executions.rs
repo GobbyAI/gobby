@@ -48,7 +48,7 @@ impl ExecutionStatus {
         }
     }
 
-    fn from_stored(value: &str) -> Option<Self> {
+    pub(crate) fn from_stored(value: &str) -> Option<Self> {
         Some(match value {
             "pending" => Self::Pending,
             "running" => Self::Running,

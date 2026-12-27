@@ -8,7 +8,7 @@ use std::thread::ThreadId;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::super::ClientError;
@@ -19,7 +19,7 @@ use super::notifications::NotificationContext;
 use super::run::queued_for_thread;
 use super::{
     CodexApprovalCallback, CodexCallbacks, CodexClock, CodexConnectionState, CodexNotification,
-    CodexNotificationCallback, CodexRequestCallback, wait_for,
+    CodexNotificationCallback, CodexNotificationObserver, CodexRequestCallback, wait_for,
 };
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -58,6 +58,7 @@ pub(super) struct Handlers {
     pub(super) requests: BTreeMap<String, CodexRequestCallback>,
     pub(super) approval: Option<CodexApprovalCallback>,
     global: Option<CodexNotificationCallback>,
+    pub(super) observers: BTreeMap<String, CodexNotificationObserver>,
     pub(super) subscriptions: Vec<(u64, String, CodexNotificationCallback)>,
     pub(super) next_subscription: u64,
 }
@@ -73,6 +74,7 @@ pub(super) struct Shared {
     link: Mutex<Link>,
     /// Frame writes, request handlers and abandoned-turn interrupts; `None` once stopped.
     tasks: Mutex<Option<JoinSet<()>>>,
+    pub(super) pending_answers: watch::Sender<usize>,
     pub(super) handlers: Mutex<Handlers>,
     /// Held while a notification callback starts, so that `unsubscribe` can wait for it.
     starting: Mutex<()>,
@@ -97,10 +99,12 @@ impl Shared {
                 pending: HashMap::new(),
             }),
             tasks: Mutex::new(Some(JoinSet::new())),
+            pending_answers: watch::channel(0).0,
             handlers: Mutex::new(Handlers {
                 requests: callbacks.requests,
                 approval: callbacks.approval,
                 global: callbacks.notification,
+                observers: BTreeMap::new(),
                 subscriptions: Vec::new(),
                 next_subscription: 0,
             }),
@@ -305,7 +309,13 @@ impl Shared {
         match (method, id) {
             // The app-server numbers its requests independently of ours.
             (Some(method), Some(id)) => {
-                self.spawn(self.clone().answer(id, method, take_params(&mut message)));
+                self.pending_answers.send_modify(|count| *count += 1);
+                let pending = PendingAnswer(self.pending_answers.clone());
+                let answer = self.clone().answer(id, method, take_params(&mut message));
+                self.spawn(async move {
+                    answer.await;
+                    drop(pending);
+                });
             }
             (None, Some(id)) => self.resolve(&id, message),
             (Some(method), None) => {
@@ -373,6 +383,10 @@ impl Shared {
     /// subscribers, in that order, and to the runs (`client_rpc.py:291-310`). The
     /// callbacks run in `deliver`, so one may await a request on this client.
     fn notify(&self, method: String, params: Value, deliveries: &mpsc::UnboundedSender<Delivery>) {
+        let observer = lock(&self.handlers).observers.get(&method).cloned();
+        if let Some(observer) = observer {
+            observer(&params);
+        }
         let params = match params {
             Value::Object(fields) => Value::Object(lock(&self.context).enrich(&method, fields)),
             other => other,
@@ -396,6 +410,14 @@ impl Shared {
                 && (!queued_for_thread(&notification, &run.thread_id)
                     || run.events.send(notification.clone()).is_ok())
         });
+    }
+}
+
+struct PendingAnswer(watch::Sender<usize>);
+
+impl Drop for PendingAnswer {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 

@@ -1,5 +1,67 @@
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn exact_notification_observer_marks_before_the_next_server_request() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let client = fake(
+        r#"IFS= read -r frame
+echo '{"method":"fixture/block-delivery","params":{}}'
+echo '{"method":"thread/settings/updatedOther","params":{"threadId":"thread-a"}}'
+echo '{"id":6,"method":"fixture/approval","params":{}}'
+IFS= read -r unrelated
+case "$unrelated" in
+  *'"allowed":true'*) ;;
+  *) echo '{"id":2,"error":{"code":-32603,"message":"observer ran for another method"}}'; exit 1 ;;
+esac
+echo '{"method":"thread/settings/updated","params":{"threadId":"thread-a"}}'
+echo '{"id":7,"method":"fixture/approval","params":{}}'
+IFS= read -r reply
+case "$reply" in
+  *'"allowed":false'*) echo '{"id":2,"result":{"denied":true}}' ;;
+  *) echo '{"id":2,"result":{"denied":false}}' ;;
+esac"#,
+        &[("TRAP", "exit 0")],
+    )
+    .await;
+    let revoked = Arc::new(AtomicBool::new(false));
+    let delivery_blocked = Arc::new(tokio::sync::Notify::new());
+    client.add_notification_handler("fixture/block-delivery", {
+        let blocked = delivery_blocked.clone();
+        Arc::new(move |_| {
+            let blocked = blocked.clone();
+            Box::pin(async move {
+                blocked.notified().await;
+                Ok(())
+            })
+        })
+    });
+    client.register_notification_observer("thread/settings/updated", {
+        let revoked = revoked.clone();
+        Arc::new(move |params| {
+            if params["threadId"] == "thread-a" {
+                revoked.store(true, Ordering::Release);
+            }
+        })
+    });
+    client.register_request_handler("fixture/approval", {
+        let revoked = revoked.clone();
+        Arc::new(move |_| {
+            let allowed = !revoked.load(Ordering::Acquire);
+            Box::pin(async move { Ok(json!({"allowed": allowed})) })
+        })
+    });
+    let response = client
+        .shared
+        .request("fixture/run", json!({}))
+        .await
+        .unwrap();
+    delivery_blocked.notify_one();
+    client.stop().await.unwrap();
+    assert_eq!(response["denied"], true);
+}
+
 #[test]
 fn turn_effort_comes_from_the_option_then_the_legacy_override() {
     let effort = |effort: Option<&str>, overrides: Value| {
@@ -61,7 +123,7 @@ const PID: &str = r#"read -r frame; echo "{\"id\":2,\"result\":$$}""#;
 
 /// Whether the child is gone. A zombie still counts as present.
 #[cfg(unix)]
-fn reaped(pid: &Value) -> bool {
+pub(super) fn reaped(pid: &Value) -> bool {
     let pid = libc::pid_t::try_from(pid.as_i64().unwrap()).unwrap();
     // SAFETY: signal 0 only checks that the process exists.
     let found = unsafe { libc::kill(pid, 0) } == 0;

@@ -22,7 +22,8 @@ use gobby_ingress::adapter_execution::{
     PendingHold,
 };
 use gobby_ingress::adapters::agy::{
-    self, AgyDispatches, execution_num, merge_start, strip_unbudgeted_force_continue,
+    self, AgyDispatches, explicit_invocation_zero, merge_start, strip_force_continue,
+    strip_unbudgeted_force_continue,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
@@ -33,7 +34,9 @@ use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
 use gobby_ingress::pipeline::ordering::HookManager;
-use gobby_ingress::pipeline::receipt::{ReceiptPreparation, UnboundReceiptPreparation};
+use gobby_ingress::pipeline::receipt::{
+    AgyTurnBudget, ReceiptPreparation, UnboundReceiptPreparation,
+};
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::processor::Processor;
@@ -52,6 +55,7 @@ use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 
 mod answer;
+mod archived_call;
 mod binding_reads;
 mod failures;
 pub mod lanes;
@@ -66,7 +70,6 @@ mod session_claim;
 mod steps;
 mod window_notice;
 
-use crate::hook_inbox_drain::ReplayBinding;
 use answer::{LaneHold, broadcast};
 use binding_reads::{bound_session, proven_session};
 pub use failures::project_error;
@@ -78,6 +81,7 @@ pub use ports::{
     UnboundCheckoutBackend, agy_brain_root, claude_projects_root, droid_sessions_root,
     grok_sessions_root, receipt_store, session_codex_observations,
 };
+use replay::Detached;
 use session_claim::{Attribution, HookCaller, ProvenClaim, attributed_session, claim};
 pub(super) use steps::row_binding;
 use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
@@ -187,7 +191,7 @@ impl HookExecution {
         delivery: AdmittedDelivery,
         mode: SweepMode,
         proven: &mut Option<ProvenClaim>,
-        replay: Option<ReplayBinding>,
+        replay: Option<Detached>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
         let stop = self.door().map(|door| &door.lanes.handles().stop);
         // Outlives the delivery's future, so the stop waits until all of it is gone.
@@ -214,9 +218,10 @@ impl HookExecution {
         delivery: AdmittedDelivery,
         mode: SweepMode,
         proven: &mut Option<ProvenClaim>,
-        replay: Option<ReplayBinding>,
+        replay: Option<Detached>,
         end: &OnceLock<EndHold>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let closes_archived = matches!(replay, Some(Detached::CloseArchived(_)));
         let (hub, admitted_machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
             mut envelope,
@@ -307,13 +312,14 @@ impl HookExecution {
             )
             .await?
         };
-        let mutation_scope = replay.and_then(|binding| binding.mutation_scope());
+        let mutation_scope = replay.and_then(|replay| replay.binding().mutation_scope());
         let replay_row = match mutation_scope {
             Some(scope) => Some(replay::scoped_row(&rows, scope).await?),
             None => None,
         };
         let tool_decision = is_tool_decision(&source, &envelope.hook_type);
         if !tool_decision
+            && !closes_archived
             && let Some(door) = self.door()
             && let Err(error) = door.lanes.receipt_sweep().sweep(&scope, mode).await
         {
@@ -416,17 +422,53 @@ impl HookExecution {
             hold: None,
             notice: None,
         };
-        let Some(event) = adapter
-            .translate(overflow_permit.or(transcript_permit))
-            .await?
-        else {
+        let translated = adapter
+            .translate(
+                overflow_permit.or(transcript_permit),
+                tool_decision && !replayed,
+                closes_archived,
+            )
+            .await?;
+        let translated = match translated {
+            Ok(translated) => translated,
+            Err(_) if closes_archived => {
+                let session = replay.and_then(|archived| archived.binding().session);
+                archived_call::log_unparsable(session.map(|session| session.id));
+                return Ok(empty);
+            }
+            Err(cause) => {
+                // The door sends a denial as final although no rule pass evaluated it.
+                let response = adapter
+                    .render_answer(cause.denial())
+                    .map_err(|_| unavailable("the denial could not be rendered"))?;
+                return Ok(AdapterOutcome { response, ..empty });
+            }
+        };
+        let Some(event) = translated else {
+            if closes_archived {
+                archived_call::log_unproven("envelope");
+            }
             return Ok(empty);
         };
         let (start, mut event) = match adapter.dispatches(event) {
-            AgyDispatches::None => return Ok(empty),
+            AgyDispatches::None => {
+                if closes_archived {
+                    archived_call::log_unproven("envelope");
+                }
+                return Ok(empty);
+            }
             AgyDispatches::One(event) => (None, event),
             AgyDispatches::Pair { start, original } => (Some(start), original),
         };
+        if closes_archived {
+            let (Some(door), Some(scope)) = (self.door(), mutation_scope) else {
+                return Err(unavailable("no hook lanes are bound"));
+            };
+            archived_call::close(door.lanes.handles(), scope, &event, deadline)
+                .await
+                .map_err(|error| unavailable(error.to_string()))?;
+            return Ok(empty);
+        }
         if event.event_type == HookEventType::SessionEnd
             && let Some(door) = self.door()
         {
@@ -558,15 +600,32 @@ impl HookExecution {
         };
         staged_effects = rendered.carried(staged_effects);
         let mut response = rendered.response;
-        // hooks.py:282-284: only a forced continuation spends its execution's budget.
-        let execution_num = forces_continue(&response)
-            .then(|| execution_num(&adapter.envelope.input_data))
-            .flatten();
+        let agy_turn_budget = if kind == AdapterKind::Agy
+            && scope == EpochScope::Local
+            && mode == SweepMode::Live
+            && !replayed
+        {
+            if adapter.envelope.hook_type == "PreInvocation"
+                && adapter
+                    .envelope
+                    .input_data
+                    .as_object()
+                    .is_some_and(explicit_invocation_zero)
+            {
+                Some(AgyTurnBudget::Start)
+            } else if forces_continue(&response) {
+                Some(AgyTurnBudget::Continue)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let receipt_session = receipt_owner.map(|id| id.to_string());
         let request = replay_evidence::receipt_request(
             scope,
             receipt_session.as_deref().zip(delivery_id.as_deref()),
-            execution_num,
+            agy_turn_budget,
             &staged_effects,
             tool_decision,
             skipped_begin,
@@ -601,12 +660,29 @@ impl HookExecution {
                 .await?
                 .response;
         }
-        // receipt_redelivery.py:113-148: a forced continuation stands only within a counted
-        // budget. Python keeps an uncounted one; it is stripped here (recorded difference).
-        let count = receipt
-            .as_ref()
-            .and_then(|receipt| receipt.force_continue_count);
-        response = strip_unbudgeted_force_continue(response, count);
+        // receipt_redelivery.py:113-148: a marker stands only within a counted budget. Python
+        // also keeps one on a receipt without a count (recorded difference). A fresh Stop
+        // whose count is unknown keeps its refusal, as in Python, until AGY's own number of it
+        // reaches the limit.
+        if kind == AdapterKind::Agy {
+            let count = receipt
+                .as_ref()
+                .and_then(|receipt| receipt.force_continue_count);
+            // The store counts every charge except one for an envelope it already recorded.
+            let recorded = agy_turn_budget == Some(AgyTurnBudget::Continue)
+                && receipt.is_some()
+                && count.is_none();
+            response = if replayed || mode == SweepMode::Replay || recorded {
+                strip_force_continue(response)
+            } else {
+                strip_unbudgeted_force_continue(response, count)
+            };
+            if count.is_none()
+                && let Some(input) = adapter.envelope.input_data.as_object()
+            {
+                response = agy::end_uncounted_stop(response, input, receipt_session.as_deref());
+            }
+        }
         // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
         if let Some(receipt) = receipt {
             if let Some(mail) = &mut mail {

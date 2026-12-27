@@ -6,10 +6,14 @@ pub mod admin_lifecycle;
 pub mod agent_effects;
 #[cfg(unix)]
 pub mod agent_prompt_sweep;
+pub mod agent_spawn;
 pub(crate) mod agent_spawn_facts;
+pub mod agent_spawn_http;
 pub mod agent_spawn_preview;
 mod agent_tools;
 pub use agent_tools::coordination_wait;
+#[cfg(unix)]
+pub mod agy_activation;
 pub use agent_tools::install_assignment_notifier;
 pub mod agent_workspace_maintenance;
 pub mod agent_workspaces;
@@ -32,6 +36,7 @@ pub mod comms_send_ops;
 pub mod completion_delivery;
 pub mod cron_runtime;
 pub mod cwd_marker_checkouts;
+pub mod expansion_compile;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;

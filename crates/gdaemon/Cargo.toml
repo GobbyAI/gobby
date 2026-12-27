@@ -107,7 +107,7 @@ tower-service = "0.3"
 tracing = "0.1.44"
 tracing-subscriber = "0.3"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -126,10 +126,17 @@ tokio = { version = "1", features = ["test-util"] }
 # Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
 ring = "0.17"
 gobby-client = { path = "../gclient" }
+gobby-code = { path = "../gcode" }
 gobby-ingress = { path = "../gingress", features = ["test-support"] }
 gobby-test-support = { path = "../gtest-support" }
 gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
+# Test support only: the bounded-scope park gate the claim-fence tests use.
 gobby-core = { path = "../gcore", features = ["activation-test-support", "bounded-scope-park"] }
+
+[[test]]
+name = "mcp_oauth"
+path = "tests/mcp_oauth.rs"
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"

@@ -25,6 +25,10 @@ mod launchd;
 #[cfg(unix)]
 mod manager_route;
 #[cfg(unix)]
+mod post_exit;
+#[cfg(unix)]
+pub(super) use post_exit::stop_service_after_daemon_exit;
+#[cfg(unix)]
 mod stop_client;
 #[cfg(unix)]
 mod systemd;

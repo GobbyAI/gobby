@@ -546,7 +546,21 @@ impl BroadcastBroker {
     /// subscriptions. The one caller is the hold-open pending-tool frame, which Python sends
     /// to every client of the session's conversation.
     pub fn publish_where(&self, batch: &Batch, selects: &dyn Fn(WsConnectionId) -> bool) {
-        self.publish_selected_by(batch, |id, _| selects(WsConnectionId::new(id.get())));
+        let mut registrations: Vec<_> = self
+            .entries()
+            .iter()
+            .filter(|(_, entry)| entry.broadcast_ready)
+            .map(|(&id, entry)| Registration {
+                id,
+                link: Arc::clone(&entry.link),
+            })
+            .collect();
+        // The selector may take locks used by callers that enqueue through this broker.
+        registrations.retain(|registration| selects(WsConnectionId::new(registration.id.get())));
+        let mut entries = self.entries();
+        for registration in registrations {
+            deliver(&mut entries, &registration, batch.clone(), None, false);
+        }
     }
 
     fn publish_selected(&self, batch: &Batch, selects: impl Fn(&Entry) -> bool) {

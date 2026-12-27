@@ -177,6 +177,22 @@ def receipt_state(home: Path, session_id: str, envelope_id: str) -> dict[str, An
     return {**row, "staged_payload": _decode_jsonb(row["staged_payload"])}
 
 
+def receipt_budgets(home: Path, envelope_id: str) -> dict[str, Any]:
+    rows = _database(home).fetchall(
+        """
+        SELECT receipt.session_id::text, receipt.original_envelope_id,
+               receipt.current_envelope_id, receipt.state, receipt.delivery_generation,
+               budget.execution_num, budget.count
+        FROM hook_receipt_effects AS receipt
+        LEFT JOIN hook_force_continue_budgets AS budget ON budget.session_id = receipt.session_id
+        WHERE receipt.original_envelope_id = %s
+        ORDER BY receipt.session_id, receipt.receipt_id, budget.execution_num
+        """,
+        (envelope_id,),
+    )
+    return {"rows": rows}
+
+
 def latest_message(home: Path, session_id: str) -> dict[str, Any]:
     row = _database(home).fetchone(
         """
@@ -377,6 +393,7 @@ COMMANDS: dict[str, Callable[..., dict[str, Any]]] = {
     "grok-briefing": grok_briefing,
     "old-receipt": old_receipt,
     "receipt-state": receipt_state,
+    "receipt-budgets": receipt_budgets,
     "latest-message": latest_message,
     "channel": channel,
     "inbound-state": inbound_state,

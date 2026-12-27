@@ -38,6 +38,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use super::failures::UnreadableInput;
 use super::replay_evidence::DeliveryCaller;
 use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
@@ -197,17 +198,30 @@ impl Translator {
     }
 
     /// `read` is the permit of a Grok delivery's overflow read or of a Droid or AGY
-    /// delivery's transcript read.
+    /// delivery's transcript read. A hook that `decides` about a tool learns why its input could
+    /// not be read, and one that `closes_archived` that its command never parses. Every other
+    /// failure, and every other hook, gets the adapter's error.
     pub(super) async fn translate(
         self: &Arc<Self>,
         read: Option<OwnedSemaphorePermit>,
-    ) -> Result<Option<HookEvent>, AdapterExecutionError> {
+        decides: bool,
+        closes_archived: bool,
+    ) -> Result<Result<Option<HookEvent>, UnreadableInput>, AdapterExecutionError> {
         let permit = match read {
             None => self.codex_permit().await?,
             held => held,
         };
-        self.step(permit, |native, delivery, _| native.to_event(delivery))
-            .await
+        self.step(permit, move |native, delivery, _| {
+            native.to_event(delivery).map(Ok).or_else(|error| {
+                let cause = UnreadableInput::of(error.as_ref());
+                if decides || (closes_archived && cause == UnreadableInput::Parse) {
+                    Ok(Err(cause))
+                } else {
+                    Err(error)
+                }
+            })
+        })
+        .await
     }
 
     /// The passes the event dispatches: AGY's own (agy.py:146-204), else the event once.
@@ -635,6 +649,7 @@ impl Native for AgyStep<'_, '_> {
 /// Whether a rendered AGY answer forces another turn.
 pub(super) fn forces_continue(rendered: &Map<String, Value>) -> bool {
     rendered.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
+        || rendered.get("decision").and_then(Value::as_str) == Some("continue")
 }
 
 /// Help routing until HOOK-2 supplies the installed policy: every prompt stays as sent.

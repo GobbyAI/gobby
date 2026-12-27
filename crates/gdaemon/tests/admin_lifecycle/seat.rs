@@ -8,11 +8,12 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Builder;
 use gobby_core::admission::AgentClaims;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::FrontDoorState;
-use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
+
+use super::daemon::front_door::FrontDoorState;
+use super::daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 
 const KEY: [u8; 32] = [41; 32];
 const SESSION: &str = "sess-1";

@@ -291,10 +291,32 @@ pub(super) struct Rig {
     pub(super) config: watch::Sender<ConfigEpoch>,
     pub(super) session: Uuid,
     pub(super) pool: Arc<Pool>,
-    sender: NativeSend,
+    pub(super) sender: NativeSend,
     files: Arc<DeliverySend>,
     home: tempfile::TempDir,
     database: RunDatabase,
+}
+
+/// Raises the stored epoch, which supersedes the lease the pool is armed for.
+pub(super) async fn supersede(pool: &Pool, epoch: i64) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO deployment_runtime \
+             (deployment_token, fencing_epoch, grant_signing_secret) \
+             VALUES ($1, $2, 'synthetic') \
+             ON CONFLICT (deployment_token) DO UPDATE SET fencing_epoch = $2",
+            &[&DEPLOYMENT, &epoch],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The daemon takes the lease at `epoch`: it is stored, and the pool is armed for it.
+pub(super) async fn take_lease(pool: &Pool, epoch: i64) -> Result<()> {
+    supersede(pool, epoch).await?;
+    pool.rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
+    Ok(())
 }
 
 pub(super) fn epoch(rate: u32, burst: u32) -> ConfigEpoch {
@@ -461,6 +483,7 @@ impl Rig {
                     content: CONTENT.into(),
                     session_id: session,
                     metadata,
+                    callback_project_id: None,
                 },
                 Kind::Proactive => SendRequest::Proactive {
                     channel_name,
@@ -476,27 +499,12 @@ impl Rig {
         }))
     }
 
-    /// Raises the stored epoch, which supersedes the lease the pool is armed for.
     pub(super) async fn supersede(&self, epoch: i64) -> Result<()> {
-        self.pool
-            .get()
-            .await?
-            .execute(
-                "INSERT INTO deployment_runtime \
-                 (deployment_token, fencing_epoch, grant_signing_secret) \
-                 VALUES ($1, $2, 'synthetic') \
-                 ON CONFLICT (deployment_token) DO UPDATE SET fencing_epoch = $2",
-                &[&DEPLOYMENT, &epoch],
-            )
-            .await?;
-        Ok(())
+        supersede(&self.pool, epoch).await
     }
 
-    /// The daemon takes the lease at `epoch`: it is stored, and the pool is armed for it.
     pub(super) async fn take_lease(&self, epoch: i64) -> Result<()> {
-        self.supersede(epoch).await?;
-        self.pool.rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
-        Ok(())
+        take_lease(&self.pool, epoch).await
     }
 
     pub(super) async fn send(&self, kind: Kind, channel: &str, metadata: Value) -> Result<Answer> {

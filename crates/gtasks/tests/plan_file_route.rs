@@ -36,7 +36,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use gobby_core::config::plan_file_limit;
 use gobby_core::family::{ConfigEpoch, config_channel};
-use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
+use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_tasks::mcp::{

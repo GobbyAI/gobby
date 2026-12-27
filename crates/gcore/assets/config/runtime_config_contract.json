@@ -6083,6 +6083,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 6.0,
+      "description": "Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay.",
+      "key": "terminal_host.write_ack_timeout_seconds",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 500,
       "description": "Scrollback lines restored to the web terminal on attach; 0 disables the restore. Render cost is linear in lines on the primary VT core (~0.26 ms/line on a desktop, ~0.9 ms/line at the pinned 4x mobile throttle), and the built-in fallback core retains at most 1000 rows, so the ceiling is where a larger window stops being deliverable.",
       "key": "terminals.attach_history_lines",

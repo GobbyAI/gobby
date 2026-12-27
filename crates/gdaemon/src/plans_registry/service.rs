@@ -29,7 +29,7 @@ use uuid::Uuid;
 use super::{PROJECT_FORMS, Verb};
 
 #[derive(Debug, thiserror::Error)]
-enum Refusal {
+pub(super) enum Refusal {
     #[error(transparent)]
     Database(#[from] TransactionError),
     #[error("plan ref must not be blank")]
@@ -185,7 +185,7 @@ async fn require_owned_machine(tx: &Transaction<'_>, context: &ToolContext) -> R
     Ok(())
 }
 
-async fn resolve_project(
+pub(super) async fn resolve_project(
     tx: &Transaction<'_>,
     selector: Option<&str>,
     context: &ToolContext,
@@ -240,7 +240,7 @@ async fn spellings(given: &str) -> Result<Vec<String>, Refusal> {
     .await
 }
 
-async fn checkout(
+pub(super) async fn checkout(
     tx: &Transaction<'_>,
     context: &ToolContext,
     project: Uuid,
@@ -646,6 +646,7 @@ async fn generate(
             &input.bytes,
             &record,
             payload,
+            true,
         )?)
     })
     .await

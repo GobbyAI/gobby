@@ -36,6 +36,7 @@ use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::approval_policy::AdmittedWrite;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
@@ -85,6 +86,8 @@ struct Port {
     modes: Mutex<Vec<(LifecycleEvent, Option<String>)>>,
     /// Answers in order, per event. An event with none left gets no decision.
     answers: Mutex<Vec<(LifecycleEvent, LifecycleDecision)>>,
+    /// What the rule engine let through in the next BeforeTool evaluation.
+    plan_write: Mutex<Option<AdmittedWrite>>,
     hold: Mutex<Option<(LifecycleEvent, Arc<Hold>)>>,
     reserve: AtomicBool,
     /// One entry per acknowledgement call.
@@ -110,6 +113,16 @@ impl Port {
 
     fn before_tool(&self, response: Value) {
         self.respond(LifecycleEvent::BeforeTool, response);
+    }
+
+    /// The next BeforeTool pass answers `response`, and a rule admits `targets`. They are no
+    /// plan, because the gate runs every admitted write alike.
+    fn admit(&self, response: Value, targets: &[PathBuf]) {
+        self.before_tool(response);
+        *self.plan_write.lock().expect("plan write") = Some(AdmittedWrite {
+            targets: targets.to_vec(),
+            is_plan: false,
+        });
     }
 
     fn hold(&self, event: LifecycleEvent) -> Arc<Hold> {
@@ -157,6 +170,9 @@ impl LifecyclePort for Port {
                     None => LifecycleDecision::NoDecision,
                 }
             };
+            let plan_write = (event == LifecycleEvent::BeforeTool)
+                .then(|| self.plan_write.lock().expect("plan write").take())
+                .flatten();
             let hold = self
                 .hold
                 .lock()
@@ -172,6 +188,7 @@ impl LifecyclePort for Port {
                 prompt_delivery: reserved.then(|| {
                     PromptDelivery::new(session.session_id, Map::new(), vec!["message".into()])
                 }),
+                plan_write,
             }
         })
     }
@@ -362,14 +379,12 @@ struct Output {
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let value = serde_json::from_str(&text).expect("JSON reply");
-                self.frames.lock().expect("frames").push(value);
-                self.notify.notify_one();
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            let value = serde_json::from_str(&text).expect("JSON reply");
+            self.frames.lock().expect("frames").push(value);
+            self.notify.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -384,7 +399,8 @@ impl Output {
             loop {
                 let ended = self.frames.lock().expect("frames").iter().any(|frame| {
                     frame["request_id"] == request
-                        && (frame["done"] == true || frame["type"] == "error")
+                        && (frame["done"] == true
+                            || matches!(frame["type"].as_str(), Some("error" | "chat_error")))
                 });
                 if ended {
                     return;
@@ -420,6 +436,11 @@ impl Project {
     fn outside(&self, name: &str) -> String {
         let path = self.base.join("outside").join(name);
         path.to_str().expect("UTF-8 path").to_owned()
+    }
+
+    /// Where the fixture's file `name` really is, as the rule engine reports a target.
+    fn resolved(&self, name: &str) -> PathBuf {
+        self.base.canonicalize().expect("fixture").join(name)
     }
 }
 
@@ -944,6 +965,7 @@ async fn the_new_place_of_a_moved_file_is_judged() {
         };
         // A tool may trim the new name, so the guard cannot tell where this one lands.
         let spaced = format!(" {}", chat.project.outside("new.rs"));
+        let plans = [from, inside].map(|name| chat.project.resolved(&format!("root/{name}")));
         for (to, expected) in [
             (json!(inside), "allow"),
             (Value::Null, "allow"),
@@ -951,6 +973,9 @@ async fn the_new_place_of_a_moved_file_is_judged() {
             (json!(spaced), "refuse OutsideProject"),
         ] {
             for call in moves(from, to) {
+                if mode == ChatMode::Plan {
+                    chat.port.admit(plain_allow(), &plans);
+                }
                 let label = format!("{mode:?} {}", call.input);
                 assert_eq!(judge(&live.hooks, call).await, expected, "{label}");
             }
@@ -1170,6 +1195,19 @@ async fn a_prompt_is_acknowledged_only_after_the_host_reports_it_delivered() {
         .send(Err(TurnStreamError::Internal))
         .expect("the turn runs");
     chat.output.ended("failed").await;
+    assert!(
+        chat.output
+            .frames
+            .lock()
+            .expect("frames")
+            .iter()
+            .any(|frame| {
+                frame["request_id"] == "failed"
+                    && frame["type"] == "chat_error"
+                    && frame["code"] == "INTERNAL_ERROR"
+                    && frame["error"] == "An error occurred. Check daemon logs for details."
+            })
+    );
     assert_eq!(chat.port.acknowledged(), 0, "the host failed first");
 
     let live = chat.turn("delivered").await;
@@ -1372,8 +1410,10 @@ async fn a_hook_that_asks_is_never_an_allow() {
             ..Setup::default()
         });
         let live = chat.turn("turn").await;
+        let plan = [chat.project.resolved("root/.gobby/plans/new.md")];
+        chat.port.admit(json!({"decision": "allow"}), &plan);
         assert_eq!(judge(&live.hooks, call.clone()).await, "allow", "{mode:?}");
-        chat.port.before_tool(json!({"decision": "ask"}));
+        chat.port.admit(json!({"decision": "ask"}), &plan);
         assert_eq!(judge(&live.hooks, call).await, "ask", "{mode:?}");
     }
 }
@@ -1514,12 +1554,13 @@ async fn auto_approve_does_not_pass_the_plan_guards() {
         "mcp__gobby__call_tool",
         json!({"server_name": "fixture", "tool_name": "create_row"}),
     );
-    for call in [write("src/new.rs"), write_row] {
+    // Without the plan write rule's word a person decides about the write.
+    for (call, expected) in [(write("src/new.rs"), "ask"), (write_row, "refuse PlanMode")] {
         let name = call.name.clone();
         chat.port.before_tool(json!({
             "decision": "allow", "auto_approve": true, "modified_input": call.input,
         }));
-        assert_eq!(judge(&live.hooks, call).await, "refuse PlanMode", "{name}");
+        assert_eq!(judge(&live.hooks, call).await, expected, "{name}");
     }
 }
 
@@ -1552,17 +1593,24 @@ async fn a_write_outside_the_repository_is_refused_in_normal_and_bypass_mode() {
 }
 
 #[tokio::test]
-async fn plan_mode_admits_plan_artifacts_and_gcode_only() {
-    for provider in ["claude", "codex", "grok", "droid"] {
+async fn without_a_decision_plan_mode_admits_gcode_only() {
+    for (provider, port) in [
+        ("claude", true),
+        ("codex", true),
+        ("grok", true),
+        ("droid", true),
+        ("claude", false),
+    ] {
         let mut chat = Chat::new(Setup {
             provider,
             mode: ChatMode::Plan,
+            port,
             ..Setup::default()
         });
         let live = chat.turn("turn").await;
         for (call, expected) in [
             (write("src/new.rs"), "refuse PlanMode"),
-            (write(".gobby/plans/new.md"), "allow"),
+            (write(".gobby/plans/new.md"), "refuse PlanMode"),
             (bash("rm data"), "refuse PlanMode"),
             (bash("gcode search-symbol name"), "allow"),
         ] {
@@ -1574,6 +1622,148 @@ async fn plan_mode_admits_plan_artifacts_and_gcode_only() {
             );
         }
     }
+}
+
+/// An edit of two files in one call.
+fn write_both(first: &str, second: &str) -> ToolCall {
+    call("Write", json!({"file_paths": [first, second]}))
+}
+
+fn planning(provider: &'static str) -> Setup {
+    Setup {
+        provider,
+        mode: ChatMode::Plan,
+        ..Setup::default()
+    }
+}
+
+fn plain_allow() -> Value {
+    json!({"decision": "allow"})
+}
+
+#[tokio::test]
+async fn a_plan_write_the_rule_admitted_runs_unasked() {
+    for provider in ["claude", "codex", "grok", "droid"] {
+        let mut chat = Chat::new(planning(provider));
+        let live = chat.turn("turn").await;
+        // The gate keeps no list of its own, so a place outside the project counts too.
+        let workspace = chat.project.outside("notes.txt");
+        for (call, targets) in [
+            (
+                write(".gobby/plans/new.md"),
+                vec!["root/.gobby/plans/new.md"],
+            ),
+            (write(&workspace), vec!["outside/notes.txt"]),
+            (
+                write_both(".gobby/plans/new.md", &workspace),
+                vec!["root/.gobby/plans/new.md", "outside/notes.txt"],
+            ),
+        ] {
+            let targets: Vec<PathBuf> = targets
+                .into_iter()
+                .map(|name| chat.project.resolved(name))
+                .collect();
+            chat.port.admit(plain_allow(), &targets);
+            let input = call.input.to_string();
+            let judged = judge(&live.hooks, call).await;
+            assert_eq!(judged, "allow", "{provider} {input}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_admission_covers_only_the_resolved_targets_it_names() {
+    let mut chat = Chat::new(planning("claude"));
+    let live = chat.turn("turn").await;
+    let plan = chat.project.resolved("root/.gobby/plans/new.md");
+    let through_link = chat.project.resolved("root/linked/new.md");
+    for (call, target) in [
+        (write("src/new.rs"), &plan),
+        (write_both(".gobby/plans/new.md", "src/new.rs"), &plan),
+        // The link leads out of the project, so its own name is no resolved target.
+        (write("linked/new.md"), &through_link),
+    ] {
+        chat.port.admit(plain_allow(), std::slice::from_ref(target));
+        let input = call.input.to_string();
+        let judged = judge(&live.hooks, call).await;
+        assert!(judged.starts_with("refuse "), "{input}: {judged}");
+    }
+    // The rules saw the first input. Another one runs.
+    chat.port.admit(
+        json!({"decision": "allow", "modified_input": {"file_path": "src/new.rs"}}),
+        &[plan],
+    );
+    let judged = judge(&live.hooks, write(".gobby/plans/new.md")).await;
+    assert_eq!(judged, "refuse PlanMode");
+}
+
+#[tokio::test]
+async fn with_the_rule_off_a_person_decides_about_every_plan_write() {
+    for provider in ["claude", "codex", "grok", "droid"] {
+        let mut chat = Chat::new(Setup {
+            metadata: allowing(&["tool:Write"]),
+            ..planning(provider)
+        });
+        {
+            let mut policy = chat.host.policy.lock().expect("policy");
+            policy.approved_tools = vec!["tool:Write".into(), "Write".into()];
+            policy.global_rules = vec!["tool:Write".into()];
+        }
+        let live = chat.turn("turn").await;
+        for path in ["src/new.rs", ".gobby/plans/new.md"] {
+            for response in [
+                plain_allow(),
+                json!({
+                    "decision": "allow", "auto_approve": true,
+                    "modified_input": {"file_path": path},
+                }),
+            ] {
+                chat.port.before_tool(response);
+                let asked = ask(&live.hooks, write(path)).await;
+                let confirmed = soon("confirm", asked.confirm()).await;
+                assert!(confirmed.is_ok(), "{provider} {path}: {confirmed:?}");
+            }
+        }
+        // The answer to one call says nothing about the next.
+        chat.port.before_tool(plain_allow());
+        let judged = judge(&live.hooks, write("src/new.rs")).await;
+        assert_eq!(judged, "ask", "{provider}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_or_missing_answer_refuses_a_plan_write() {
+    let mut chat = Chat::new(planning("claude"));
+    let live = chat.turn("turn").await;
+    let path = || write(".gobby/plans/new.md");
+    chat.port.answer(
+        LifecycleEvent::BeforeTool,
+        LifecycleDecision::Blocked { reason: "failed" },
+    );
+    assert_eq!(judge(&live.hooks, path()).await, "refuse HookFailed");
+    assert_eq!(judge(&live.hooks, path()).await, "refuse PlanMode");
+}
+
+#[tokio::test]
+async fn an_admission_is_not_read_from_the_call_or_the_answer_and_ends_with_its_call() {
+    let mut chat = Chat::new(planning("claude"));
+    let live = chat.turn("turn").await;
+    let plan = chat.project.resolved("root/.gobby/plans/new.md");
+    let forged = call(
+        "Write",
+        json!({"file_path": ".gobby/plans/new.md", "plan_write": [plan]}),
+    );
+    chat.port.before_tool(json!({
+        "decision": "allow", "plan_write": [plan], "metadata": {"plan_write": [plan]},
+    }));
+    assert_eq!(judge(&live.hooks, forged).await, "ask");
+
+    chat.port.admit(plain_allow(), std::slice::from_ref(&plan));
+    let first = call_with_id("first", "Write", json!({"file_path": plan}));
+    assert_eq!(judge(&live.hooks, first).await, "allow");
+    chat.port.before_tool(plain_allow());
+    let second = call_with_id("second", "Write", json!({"file_path": plan}));
+    assert_eq!(judge(&live.hooks, second).await, "ask");
 }
 
 // o. Stopping during a call.
@@ -2323,12 +2513,24 @@ async fn an_unsettled_mode_change_applies_the_plan_guards_and_the_normal_questio
     assert_eq!(judge(&live.hooks, other_server()).await, "allow");
     chat.config.fails.store(true, Ordering::SeqCst);
     chat.set_mode("plan").await;
-    for (call, expected) in [
-        (write("src/new.rs"), "refuse PlanMode"),
-        (write(".gobby/plans/new.md"), "ask"),
-        (other_server(), "ask"),
+    chat.port.modes.lock().expect("modes").clear();
+    for (call, admitted, expected) in [
+        (write("src/new.rs"), None, "refuse PlanMode"),
+        (
+            write(".gobby/plans/new.md"),
+            Some("root/.gobby/plans/new.md"),
+            "ask",
+        ),
+        (other_server(), None, "ask"),
     ] {
+        if let Some(name) = admitted {
+            let targets = [chat.project.resolved(name)];
+            chat.port.admit(json!({"decision": "allow"}), &targets);
+        }
         let label = format!("{} {}", call.name, call.input);
         assert_eq!(judge(&live.hooks, call).await, expected, "{label}");
     }
+    // The rules judge an unsettled mode as plan mode.
+    let plan = (LifecycleEvent::BeforeTool, Some("plan".to_owned()));
+    assert_eq!(*chat.port.modes.lock().expect("modes"), vec![plan; 3]);
 }
