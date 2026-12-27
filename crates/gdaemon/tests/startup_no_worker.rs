@@ -1313,6 +1313,66 @@ fn no_worker_native_memory_accepts_published_omitted_settings() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn no_worker_native_invalidate_reports_unresolved_graph_binding() -> Result<()> {
+    let run = ready_database().context("graph binding control requires an isolated test hub")?;
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    let source = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'graph binding control')",
+        &[&project],
+    )?;
+    database.execute(
+        "INSERT INTO memories (id, project_id, content) VALUES
+         ($1, $3, 'Cross-reference source'), ($2, $3, 'Cross-reference target')",
+        &[&source, &target, &project],
+    )?;
+    database.execute(
+        "INSERT INTO memory_crossrefs (source_id, target_id, similarity) VALUES ($1, $2, 0.8)",
+        &[&source, &target],
+    )?;
+
+    let graph = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    graph.set_nonblocking(true)?;
+    let root = memory_fixture_root(run.url(), true)?;
+    let mut epoch = memory_fixture_epoch();
+    // The published reference has no active binding. No test credential is stored.
+    epoch["active_values"] = json!({
+        "databases.falkordb.host": "127.0.0.1",
+        "databases.falkordb.port": graph.local_addr()?.port(),
+        "databases.falkordb.password": format!("$secret:{}", Uuid::new_v4()),
+    });
+    persist_fixture_epoch(&mut database, &root, &epoch)?;
+    let port = root.ports.http;
+    let mut served = boot(&root, "memory-graph-binding");
+    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+        row["restart_recovery_pending"] == false
+    })
+    .map_err(anyhow::Error::msg)?;
+
+    let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
+    let headers = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+    let (status, report) = request_with_headers(port, "POST", "/api/memories/invalidate", &headers)
+        .context("operator invalidate response")?;
+    assert_eq!(status, 200);
+    assert!(!root.path().join("backend-started").exists());
+    assert!(matches!(
+        graph.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    assert_eq!(report["crossrefs_cleared"], 1);
+    assert!(report.get("vectors_cleared").is_none() && report.get("vectors_error").is_none());
+    assert!(report.get("graph_cleared").is_none());
+    assert!(
+        report["graph_error"] == "Graph clear failed",
+        "invalidate must report a safe error for an unresolved graph binding"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "memory-recovery-fixture")]
 #[test]
 fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<()> {
