@@ -1,4 +1,8 @@
+use std::error::Error;
+use std::fmt;
+
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeDelta, Weekday};
+use gobby_workflows::normalize::ShellError;
 use serde_json::{Map, Value};
 
 use crate::envelope::{AdapterDelivery, nonempty_string, python_strip, truthy};
@@ -33,6 +37,33 @@ pub fn select(source: &str) -> Option<AdapterKind> {
         "git" => AdapterKind::Git,
         _ => return None,
     })
+}
+
+/// A provider's tool call that did not normalize. The shell error stays its source, so a caller
+/// can tell a command that never parses from a checkout read that failed this time.
+#[derive(Debug)]
+struct ToolNormalizationError {
+    provider: &'static str,
+    error: ShellError,
+}
+
+impl fmt::Display for ToolNormalizationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { provider, error } = self;
+        write!(f, "{provider} tool normalization failed: {error:?}")
+    }
+}
+
+impl Error for ToolNormalizationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Whether an adapter's translation failed on a shell command that no later try can parse.
+pub fn unparsable_shell(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |&error| error.source())
+        .any(|error| matches!(error.downcast_ref(), Some(ShellError::Parse(_))))
 }
 
 /// Shared translation boundary. Concrete adapters supply the workflow event and response types.

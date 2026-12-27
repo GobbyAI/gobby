@@ -18,7 +18,9 @@ use gobby_chat::lifecycle::{
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::session_variables::SessionVariableMutation;
-use gobby_ingress::adapter_execution::{AdapterExecution, AdmittedDelivery};
+use gobby_ingress::adapter_execution::{
+    AdapterExecution, AdmittedDelivery, LifecycleIdentity, LifecycleRun,
+};
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::receipt_settlement::acknowledge_locked;
 use gobby_workflows::engine::driver::AdmissionRelease;
@@ -240,11 +242,16 @@ impl LifecyclePort for DoorLifecycle {
                 deadline,
                 admission: Box::new(Unheld),
             };
-            let run = self
-                .execution
-                .execute_lifecycle(delivery, session.session_id);
-            let Ok(Ok((outcome, staged))) =
-                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), run).await
+            let trusted = LifecycleIdentity {
+                session: session.session_id,
+                chat_mode: session.chat_mode.clone(),
+            };
+            let run = self.execution.execute_lifecycle(delivery, trusted);
+            let Ok(Ok(LifecycleRun {
+                outcome,
+                staged,
+                plan_write,
+            })) = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), run).await
             else {
                 return failed();
             };
@@ -262,6 +269,7 @@ impl LifecyclePort for DoorLifecycle {
             LifecyclePass {
                 decision: LifecycleDecision::Response(outcome.response),
                 prompt_delivery,
+                plan_write,
             }
         })
     }
@@ -307,6 +315,7 @@ fn without_prompt(decision: LifecycleDecision) -> LifecyclePass {
     LifecyclePass {
         decision,
         prompt_delivery: None,
+        plan_write: None,
     }
 }
 

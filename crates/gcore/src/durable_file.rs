@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 /// An exclusive lock on an open file, released when dropped.
@@ -14,12 +14,19 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct FileLock {
     file: File,
+    /// The file that a sidecar lock guards.
+    target: Option<PathBuf>,
 }
 
 impl FileLock {
     /// Wraps a file whose exclusive lock the caller has just taken.
     pub fn from_locked(file: File) -> Self {
-        Self { file }
+        Self { file, target: None }
+    }
+
+    /// Whether this is the sidecar lock that was taken for `path`.
+    pub(crate) fn guards(&self, path: &Path) -> bool {
+        self.target.as_deref() == Some(path)
     }
 
     /// The locked file.
@@ -44,14 +51,30 @@ impl Drop for FileLock {
 /// 0600, held with `flock(LOCK_EX)` and no timeout, so it interlocks with Python's lock.
 #[cfg(unix)]
 pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
-    exclusive_lock_file(&sibling(path, ".", ".lock")?)
+    let mut lock = exclusive_lock_file(&sibling(path, ".", ".lock")?)?;
+    lock.target = Some(path.to_owned());
+    Ok(lock)
 }
 
-/// Opens the exact lock path at mode 0600 and holds an exclusive flock until drop.
+/// One attempt at the lock of [`exclusive_file_lock`]: `None` while another holder has it.
 #[cfg(unix)]
-pub fn exclusive_lock_file(lock_path: &Path) -> io::Result<FileLock> {
-    use std::os::fd::AsRawFd as _;
+pub fn try_exclusive_file_lock(path: &Path) -> io::Result<Option<FileLock>> {
+    let file = open_lock_file(&sibling(path, ".", ".lock")?)?;
+    match try_exclusive_lock(&file) {
+        Ok(true) => Ok(Some(FileLock {
+            file,
+            target: Some(path.to_owned()),
+        })),
+        Ok(false) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
+/// Opens or creates a lock file. A link or a special file at its path is refused before the mode
+/// is set, so that nothing changes behind it.
+#[cfg(unix)]
+fn open_lock_file(lock_path: &Path) -> io::Result<File> {
     fs::create_dir_all(parent_of(lock_path))?;
     let file = OpenOptions::new()
         .read(true)
@@ -59,8 +82,25 @@ pub fn exclusive_lock_file(lock_path: &Path) -> io::Result<FileLock> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(lock_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the lock file must be a regular file with one link",
+        ));
+    }
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Opens the exact lock path at mode 0600 and holds an exclusive flock until drop.
+#[cfg(unix)]
+pub fn exclusive_lock_file(lock_path: &Path) -> io::Result<FileLock> {
+    use std::os::fd::AsRawFd as _;
+
+    let file = open_lock_file(lock_path)?;
     loop {
         // SAFETY: `flock` reads only the descriptor, which `file` owns and keeps open here.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -77,6 +117,12 @@ pub fn exclusive_lock_file(lock_path: &Path) -> io::Result<FileLock> {
 #[cfg(not(unix))]
 pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
     exclusive_lock_file(path)
+}
+
+/// The bootstrap lock is unix-only.
+#[cfg(not(unix))]
+pub fn try_exclusive_file_lock(path: &Path) -> io::Result<Option<FileLock>> {
+    exclusive_lock_file(path).map(Some)
 }
 
 /// Exact-path file locking is unavailable on this platform.

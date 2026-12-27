@@ -4,8 +4,11 @@ mod agent_cleanup;
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
+mod hourly_isolation;
 mod memory_background;
 mod model_metadata;
+mod observability;
+mod pipeline_maintenance;
 mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;
@@ -434,6 +437,12 @@ impl NativeStep for CompactWorkflowPrune {
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
+    observability::TOOL_CLEANUP,
+    observability::ARCHIVE,
+    observability::SPANS,
+    observability::OBSERVATIONS,
+    observability::SNAPSHOT,
+    observability::RESOURCES,
     NativeEntry::existing(
         agent_monitor::GROUP,
         unhealthy_agents::STEP,
@@ -687,6 +696,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .atomic_row()
     .cut(model_metadata::CUT, model_metadata::cut_active),
+    hourly_isolation::entry(
+        hourly_isolation::EXPIRED_WORKTREES,
+        hourly_isolation::worktrees,
+    ),
+    hourly_isolation::entry(hourly_isolation::EXPIRED_CLONES, hourly_isolation::clones),
+    hourly_isolation::entry(hourly_isolation::REMOTE_EXPIRY, hourly_isolation::remote),
+    hourly_isolation::entry(hourly_isolation::MISSING_RECORDS, hourly_isolation::missing),
+    hourly_isolation::entry(hourly_isolation::RECONCILE, hourly_isolation::reconcile),
     NativeEntry::existing(
         provider_capabilities::STEP,
         provider_capabilities::STEP,
@@ -706,6 +723,22 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         code_index::maintenance_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+    NativeEntry::existing(
+        pipeline_maintenance::APPROVAL_EXPIRY,
+        pipeline_maintenance::APPROVAL_EXPIRY,
+        Some("pipelines"),
+        true,
+        pipeline_maintenance::expiry_step,
+    )
+    .cut(PIPELINES_CUT, pipelines_cut_active),
+    NativeEntry::existing(
+        "system-automation",
+        pipeline_maintenance::PIPELINE_MAINTENANCE,
+        Some("pipelines"),
+        true,
+        pipeline_maintenance::heartbeat_step,
+    )
+    .cut(PIPELINES_CUT, pipelines_cut_active),
 ];
 
 /// Every native step whose group no row of the loop inventory holds: each entry declares its
@@ -822,6 +855,9 @@ mod compact_workflow_prune_tests {
         assert!((entry.construct)(&context).is_err());
     }
 }
+
+#[cfg(test)]
+mod hourly_isolation_tests;
 
 #[cfg(test)]
 mod chat_attachment_cleanup_tests {
@@ -948,3 +984,6 @@ mod capability_refresh_tests {
         assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE1-CUT"));
     }
 }
+
+#[cfg(test)]
+mod pipeline_maintenance_tests;

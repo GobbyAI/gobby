@@ -17,6 +17,32 @@ pub struct PlacementAttempt {
     pub attempt_id: Uuid,
 }
 
+/// A requested workspace layout change after resolving its reference.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PlacementTarget {
+    Tab {
+        workspace: Uuid,
+        title: Option<String>,
+    },
+    Split {
+        pane: Uuid,
+        axis: String,
+    },
+}
+
+/// Reserve the unbound pane in the same transaction as the terminal attempt.
+pub async fn reserve_spawn_pane(
+    tx: &Transaction<'_>,
+    target: &PlacementTarget,
+    attempt: PlacementAttempt,
+    machine: Uuid,
+    project: Uuid,
+) -> Result<(), PlacementError> {
+    super::repository::reserve_spawn_pane(tx, target, attempt.pane_id, machine, project)
+        .await
+        .map_err(layout_error)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PlacementError {
     #[error(transparent)]

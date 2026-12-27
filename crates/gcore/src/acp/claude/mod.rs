@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use super::diagnostics::credential_values;
 use super::launch::{SandboxCleanup, env_get};
-use super::transport::{ShutdownStep, StderrDrain, Writer};
+use super::transport::{ShutdownStep, StderrDrain, Writer, next_shutdown_step};
 use super::{CallbackFuture, ChildEnvironment, ClientError, PromptInput, SandboxLaunch, SessionId};
 
 #[cfg(test)]
@@ -25,6 +25,18 @@ mod reader;
 const DEFAULT_MAX_BUFFER_SIZE: usize = 1024 * 1024;
 /// Each wait in `SubprocessCLITransport.close` (`subprocess_cli.py:1012,1019,1025`).
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// `SubprocessCLITransport.close` (`subprocess_cli.py:1004-1026`): stdin EOF, wait
+/// 5 s, terminate, wait 5 s, kill, wait 5 s. Python may then leave the child
+/// unreaped; the native client still reaps it.
+const CLOSE_STEPS: [ShutdownStep; 7] = [
+    ShutdownStep::CloseStdin,
+    ShutdownStep::Wait(Some(CLOSE_GRACE)),
+    ShutdownStep::Terminate,
+    ShutdownStep::Wait(Some(CLOSE_GRACE)),
+    ShutdownStep::Kill,
+    ShutdownStep::Wait(Some(CLOSE_GRACE)),
+    ShutdownStep::Wait(None),
+];
 
 #[derive(Default)]
 pub struct ClaudeLaunchOptions {
@@ -37,9 +49,13 @@ pub struct ClaudeLaunchOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub system_prompt: Option<String>,
+    /// Passes the prompt by path, which keeps its text out of the process list.
+    pub system_prompt_file: Option<PathBuf>,
     pub allowed_tools: Vec<String>,
     pub permission_mode: Option<String>,
     pub mcp_servers: Option<Value>,
+    /// Loads only `mcp_servers`, never a server the project or user configured.
+    pub strict_mcp_config: bool,
     pub settings: Option<PathBuf>,
     pub setting_sources: Vec<String>,
     pub hooks: Option<Value>,
@@ -100,7 +116,7 @@ impl ClaudeClient {
         let (prepared_argv, overlay) = prepared.unzip();
         let env = launch::compose_env(&options, overlay.as_ref());
         let mut argv = launch::cli_command(&options, prepared_argv, &env)?;
-        launch::check_version(&options, &argv, &env).await;
+        launch::check_version(&options.parent_env, &argv, &env).await;
         argv.extend(launch::build_flags(&options, callbacks.control.is_some())?);
         let mut command = tokio::process::Command::new(&argv[0]);
         command
@@ -231,28 +247,31 @@ impl ClaudeClient {
         let writer = &self.shared.writer;
         let mut child = self.child.lock().await;
         if matches!(child.try_wait(), Ok(None)) {
-            stop_claude(async |step| match step {
-                ShutdownStep::CloseStdin => {
-                    writer.close().await;
-                    false
-                }
-                ShutdownStep::Wait(Some(limit)) => {
-                    tokio::time::timeout(limit, child.wait()).await.is_ok()
-                }
-                ShutdownStep::Wait(None) => {
-                    let _ = child.wait().await;
-                    true
-                }
-                ShutdownStep::Terminate => {
-                    terminate(&mut child);
-                    false
-                }
-                ShutdownStep::Kill => {
-                    let _ = child.start_kill();
-                    false
-                }
-            })
-            .await;
+            let mut steps = CLOSE_STEPS.into_iter();
+            let mut exited = false;
+            while let Some(step) = next_shutdown_step(&mut steps, exited) {
+                exited = match step {
+                    ShutdownStep::CloseStdin => {
+                        writer.close().await;
+                        false
+                    }
+                    ShutdownStep::Wait(Some(limit)) => {
+                        tokio::time::timeout(limit, child.wait()).await.is_ok()
+                    }
+                    ShutdownStep::Wait(None) => {
+                        let _ = child.wait().await;
+                        true
+                    }
+                    ShutdownStep::Terminate => {
+                        terminate(&mut child);
+                        false
+                    }
+                    ShutdownStep::Kill => {
+                        let _ = child.start_kill();
+                        false
+                    }
+                };
+            }
         } else {
             writer.close().await;
         }
@@ -309,25 +328,4 @@ pub(super) fn terminate(child: &mut Child) {
         return;
     }
     let _ = child.start_kill();
-}
-
-/// `SubprocessCLITransport.close` (`subprocess_cli.py:1004-1026`): stdin EOF, wait
-/// 5 s, terminate, wait 5 s, kill, wait 5 s. Python may then leave the child
-/// unreaped; the native client still reaps it. `advance` performs one step and
-/// returns true once the process has exited.
-async fn stop_claude(mut advance: impl AsyncFnMut(ShutdownStep) -> bool) {
-    use ShutdownStep::{CloseStdin, Kill, Terminate, Wait};
-    for step in [
-        CloseStdin,
-        Wait(Some(CLOSE_GRACE)),
-        Terminate,
-        Wait(Some(CLOSE_GRACE)),
-        Kill,
-        Wait(Some(CLOSE_GRACE)),
-        Wait(None),
-    ] {
-        if advance(step).await {
-            return;
-        }
-    }
 }

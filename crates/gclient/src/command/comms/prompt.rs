@@ -194,7 +194,7 @@ impl Console {
     }
 
     /// Click's `confirm` with the default no.
-    pub(super) fn confirm(&mut self, question: &str) -> Result<bool, Stop> {
+    pub(in crate::command) fn confirm(&mut self, question: &str) -> Result<bool, Stop> {
         loop {
             self.show(&format!("{question} [y/N]: "));
             let answer = self.line()?.ok_or(Stop::Aborted)?;

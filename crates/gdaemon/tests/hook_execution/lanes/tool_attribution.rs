@@ -17,6 +17,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, TurnComposer};
 use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
+use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
@@ -28,8 +29,9 @@ use tokio::time::timeout;
 
 use super::super::claims;
 use super::super::{
-    Built, Delivery, EXTERNAL, HUB, Hub, Logs, NODE, NODE_PROJECT, PROJECT, Parts, Recorder,
-    SESSION, allow, binding, codex_port, node, run,
+    Built, Delivery, ENVELOPE, EXTERNAL, HUB, Hub, Logs, NODE, NODE_PROJECT, PROJECT, Parts,
+    Receipts, Recorder, Reply, SESSION, allow, binding, codex_port, node, prepared, run, staging,
+    with_receipts,
 };
 use super::tool::{CALL, Claimed, TASK, bash, denied, edit, git};
 
@@ -382,6 +384,63 @@ fn a_shell_call_without_its_receipt_records_nothing() -> Result<()> {
         };
         assert_eq!(claimed.edited()?, expected, "receipt: {with_receipt}");
     }
+    Ok(())
+}
+
+/// RED (#27453). A live shell call whose file credit fails answers like every failed after-tool
+/// hook: the door is unavailable, so the hook client keeps the hook queued. That holds with a
+/// message waiting in the rule pass too, and no receipt takes the message. The same hook then
+/// credits the file and delivers the message once.
+#[test]
+fn a_failed_live_credit_keeps_its_hook_queued() -> Result<()> {
+    let mut seen = Vec::new();
+    for reply in [allow as Reply, staging as Reply] {
+        let claimed = Claimed::new("claude")?;
+        let input = bash("touch notes.txt");
+        let pre = claimed.claude("PreToolUse", "Bash", input.clone(), Some(CALL));
+        claimed.answer_with(allow, "pre-tool-use", pre)?;
+        claimed.write("notes.txt")?;
+        let mut admin = connect_readwrite_without_grant(claimed.hub.database.url())?;
+        admin.batch_execute(
+            "CREATE FUNCTION credit_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'credit refused'; END $$;
+             CREATE TRIGGER credit_fault BEFORE UPDATE ON session_variables FOR EACH ROW
+             WHEN (NEW.variables -> 'session_edited_files'
+                   IS DISTINCT FROM OLD.variables -> 'session_edited_files')
+             EXECUTE FUNCTION credit_fault()",
+        )?;
+        let receipts = Receipts::new(prepared);
+        let door = binding(
+            &claimed.hub,
+            with_receipts(&Recorder::new(reply), &receipts),
+        );
+        let post = claimed.claude("PostToolUse", "Bash", input, Some(CALL));
+        let delivery = Delivery::claude("post-tool-use", EpochScope::Local, post)
+            .header(SESSION)
+            .envelope(ENVELOPE);
+
+        let queued = matches!(
+            run(&door, &delivery)?,
+            Err(AdapterExecutionError::Unavailable { .. })
+        );
+        let taken = receipts.seen().len();
+        assert_eq!(claimed.edited()?, Value::Null, "the credit was refused");
+
+        admin.batch_execute("DROP TRIGGER credit_fault ON session_variables")?;
+        let answered = run(&door, &delivery)?.is_ok();
+        let messages = receipts
+            .seen()
+            .iter()
+            .filter(|receipt| receipt.staged_effects["pending_message_ids"] == json!(["m-1"]))
+            .count();
+        seen.push((queued, taken, answered, messages, claimed.edited()?));
+    }
+    assert_eq!(
+        seen,
+        [0, 1].map(|messages| (true, 0, true, messages, json!(["notes.txt"]))),
+        "kept queued, receipts of the failed try, answered later, deliveries of the message, \
+         credited files"
+    );
     Ok(())
 }
 

@@ -20,7 +20,7 @@ use crate::{
     adapters::{acp, agy, droid},
     pipeline::{
         DispatchError,
-        receipt::{PreparedReceipt, ReceiptRequest},
+        receipt::{AgyTurnBudget, PreparedReceipt, ReceiptRequest},
     },
     receipt_store::HubReceiptPreparation,
     sessions::verified_identity::{VerifiedSession, Witness},
@@ -110,7 +110,7 @@ impl VerifiedReceiptDelivery {
         self,
         store: &HubReceiptPreparation,
         staged_effects: &StagedEffects,
-        execution_num: Option<i64>,
+        agy_turn_budget: Option<AgyTurnBudget>,
         skip_empty_receipt: bool,
     ) -> Result<Option<PreparedReceipt>, DispatchError> {
         let session_id = self.identity.session_id().to_string();
@@ -120,7 +120,7 @@ impl VerifiedReceiptDelivery {
                     scope: EpochScope::Local,
                     session_id: &session_id,
                     envelope_id: &self.envelope_id,
-                    execution_num,
+                    agy_turn_budget,
                     staged_effects,
                     skip_empty_receipt,
                 },

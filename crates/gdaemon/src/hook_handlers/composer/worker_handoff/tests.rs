@@ -3,7 +3,10 @@ use std::{
     time::Duration,
 };
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::{
+    postgres_pool::{Pool, PoolSettings},
+    write_fence::WriteFence,
+};
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::event::{HookEvent, HookEventType};
 use serde_json::{Value, json};
@@ -12,12 +15,12 @@ use tracing::Level;
 use tracing_subscriber::{Registry, layer::SubscriberExt};
 use uuid::Uuid;
 
-use super::{HANDOFF_DELIVERY_OP, HOP_FAILED_WARNING, OwnedWorkerHandoff, WorkerOpsHandoff};
+use super::{HOP_DEADLINE, HOP_FAILED_WARNING, OwnedWorkerHandoff, WorkerOpsHandoff};
 use crate::front_door::hook_execution::lanes::WorkerHandoff;
 use crate::hook_handlers::{composer::provider_recovery::WakeBinding, test_support::event};
 use crate::lifecycle::worker_ops::{
-    WorkerOpClient, WorkerOps,
-    tests::{Answer, FakeWorker, Loss, Rig, call_around_loss, leased_pool, rig},
+    ComposerOp, HANDOFF_DELIVERY_OP, OpError, WorkerOpClient, WorkerOps,
+    tests::{Answer, FakeWorker, Loss, Rig, call_around_loss, leased_pool, rig, rig_at},
 };
 
 const SESSION: Uuid = Uuid::from_u128(26905);
@@ -82,30 +85,35 @@ fn after_tool_event(tool_output: Value, tool_outcome: Option<Value>) -> HookEven
 }
 
 struct Harness {
-    pool: Arc<Pool>,
     worker: FakeWorker,
     ops: WorkerOps<FakeWorker>,
-    _attached: watch::Sender<Option<WorkerOpClient<FakeWorker>>>,
-    _rig: Rig,
+    attached: watch::Sender<Option<WorkerOpClient<FakeWorker>>>,
+    rig: Rig,
+    pool: Arc<Pool>,
+    fence: WriteFence,
 }
 
 fn harness(answers: impl IntoIterator<Item = Answer>) -> Harness {
     let rig = rig(answers);
     let (attached, current) = watch::channel(Some(rig.ops.clone()));
+    let (fence, pool) = delivery_lease();
     Harness {
-        pool: leased_pool().0,
         worker: rig.worker.clone(),
         ops: WorkerOps::new(current),
-        _attached: attached,
-        _rig: rig,
+        attached,
+        rig,
+        pool: Arc::new(pool),
+        fence,
     }
 }
 
-fn hop(harness: &Harness) -> WorkerOpsHandoff<'_, FakeWorker> {
-    WorkerOpsHandoff {
-        pool: &harness.pool,
-        worker: &harness.ops,
-        deadline: Instant::now() + Duration::from_secs(30),
+impl Harness {
+    fn hop(&self) -> WorkerOpsHandoff<'_, FakeWorker> {
+        WorkerOpsHandoff {
+            worker: &self.ops,
+            pool: &self.pool,
+            deadline: Instant::now() + Duration::from_secs(30),
+        }
     }
 }
 
@@ -129,7 +137,7 @@ async fn after_tool_forwards_only_what_the_python_classifier_reads() {
         Some(json!({"status": "succeeded", "exit_code": 0, "provenance": "fixture", "extra": 1})),
     );
 
-    hop(&h).after_tool(binding(), &delivery).await;
+    h.hop().after_tool(binding(), &delivery).await;
 
     assert_eq!(
         h.worker.frames(),
@@ -163,8 +171,8 @@ async fn after_tool_projects_a_bare_result_and_a_non_object_output() {
     );
     let text = after_tool_event(json!("plain text output"), Some(json!("succeeded")));
 
-    hop(&h).after_tool(binding(), &bare).await;
-    hop(&h).after_tool(binding(), &text).await;
+    h.hop().after_tool(binding(), &bare).await;
+    h.hop().after_tool(binding(), &text).await;
 
     let tool = |output: Value| {
         [
@@ -191,7 +199,7 @@ async fn after_tool_without_tool_names_sends_empty_names() {
     let h = harness([Answer::Reply(json!(false))]);
     let delivery = event(HookEventType::AfterTool);
 
-    hop(&h).after_tool(binding(), &delivery).await;
+    h.hop().after_tool(binding(), &delivery).await;
 
     assert_eq!(
         h.worker.frames(),
@@ -209,7 +217,7 @@ async fn each_other_entry_sends_one_frame_with_its_entry_and_no_tool_fields() {
         Answer::Reply(json!(true)),
         Answer::Reply(json!(false)),
     ]);
-    let handoff = hop(&h);
+    let handoff = h.hop();
 
     handoff.stop(binding()).await;
     handoff.compact_boundary(binding()).await;
@@ -233,7 +241,7 @@ async fn the_lanes_port_sends_each_entry_as_one_hop() {
         Answer::Reply(json!(true)),
         Answer::Reply(json!(true)),
     ]);
-    let handoff = hop(&h);
+    let handoff = h.hop();
     let port: &dyn WorkerHandoff = &handoff;
     let delivery = event(HookEventType::AfterTool);
 
@@ -299,13 +307,238 @@ async fn the_owned_port_takes_each_deadline_when_its_hop_starts() {
 async fn a_repeated_trigger_sends_again_because_dedup_is_pythons_claim() {
     let h = harness([Answer::Reply(json!(true)), Answer::Reply(json!(false))]);
 
-    hop(&h).stop(binding()).await;
-    hop(&h).stop(binding()).await;
+    h.hop().stop(binding()).await;
+    h.hop().stop(binding()).await;
 
     assert_eq!(
         h.worker.frames(),
         vec![frame("stop", no_tool()), frame("stop", no_tool())]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_handoff_reply_keeps_the_generation_serving() {
+    let mut h = harness([Answer::Held(json!(true)), Answer::Reply(json!("next"))]);
+    let start = Instant::now();
+
+    h.hop().stop(binding()).await;
+    assert_eq!(start.elapsed(), HOP_DEADLINE);
+    assert_eq!(h.worker.frames(), [frame("stop", no_tool())]);
+
+    h.worker.release();
+    let reply = h
+        .ops
+        .invoke("probe.next", json!({}), Instant::now() + HOP_DEADLINE)
+        .await;
+    assert_eq!(reply, Ok(json!("next")), "the same worker answers again");
+    assert!(h.rig.retires.try_recv().is_err());
+    assert_eq!(h.worker.ops(), [HANDOFF_DELIVERY_OP, "probe.next"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retrying_an_unanswered_handoff_hop_sends_no_second_delivery() {
+    let h = harness([Answer::Held(json!(true)), Answer::Reply(json!("next"))]);
+    h.hop().stop(binding()).await;
+    assert_eq!(h.worker.frames(), [frame("stop", no_tool())]);
+
+    let port = h.hop();
+    let mut retry = std::pin::pin!(port.stop(binding()));
+    let first_poll = futures_util::poll!(&mut retry);
+    h.worker.release();
+    if first_poll.is_pending() {
+        retry.await;
+    }
+    let next = h
+        .ops
+        .invoke("probe.next", json!({}), Instant::now() + HOP_DEADLINE)
+        .await;
+
+    assert_eq!(h.worker.ops(), [HANDOFF_DELIVERY_OP, "probe.next"]);
+    assert_eq!(next, Ok(json!("next")), "the one late delivery finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn retrying_a_handoff_that_expired_in_the_queue_can_write() {
+    let h = harness([Answer::Held(json!("probe")), Answer::Reply(json!(true))]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut occupied = std::pin::pin!(h.ops.invoke("probe.held", json!({}), deadline));
+    assert!(futures_util::poll!(&mut occupied).is_pending());
+    tokio::task::yield_now().await;
+    assert_eq!(h.worker.ops(), ["probe.held"]);
+
+    h.hop().stop(binding()).await;
+    assert_eq!(h.worker.ops(), ["probe.held"]);
+    let port = h.hop();
+    let mut retry = std::pin::pin!(port.stop(binding()));
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    h.worker.release();
+    assert_eq!(occupied.await, Ok(json!("probe")));
+    retry.await;
+
+    assert_eq!(h.worker.ops(), ["probe.held", HANDOFF_DELIVERY_OP]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_handoff_does_not_swallow_distinct_hops() {
+    for scenario in ["another session", "another entry", "different tool result"] {
+        let h = harness([Answer::Held(json!(true)), Answer::Reply(json!(true))]);
+        let port = h.hop();
+        let first = if scenario == "different tool result" {
+            port.after_tool(
+                binding(),
+                &after_tool_event(json!({"attempt_id": "first"}), None),
+            )
+            .await;
+            frame("after_tool", handoff_tool("first"))
+        } else {
+            port.stop(binding()).await;
+            frame("stop", no_tool())
+        };
+        assert_eq!(h.worker.frames().as_slice(), std::slice::from_ref(&first));
+
+        let mut distinct = std::pin::pin!(async {
+            match scenario {
+                "another session" => {
+                    port.stop(WakeBinding {
+                        session: Uuid::from_u128(26908),
+                        ..binding()
+                    })
+                    .await;
+                    let mut expected = frame("stop", no_tool());
+                    expected.1["session_id"] = json!(Uuid::from_u128(26908));
+                    expected
+                }
+                "another entry" => {
+                    port.compact_boundary(binding()).await;
+                    frame("compact_boundary", no_tool())
+                }
+                _ => {
+                    port.after_tool(
+                        binding(),
+                        &after_tool_event(json!({"attempt_id": "second"}), None),
+                    )
+                    .await;
+                    frame("after_tool", handoff_tool("second"))
+                }
+            }
+        });
+        let result = futures_util::poll!(&mut distinct);
+        h.worker.release();
+        let expected = match result {
+            std::task::Poll::Ready(expected) => expected,
+            std::task::Poll::Pending => distinct.await,
+        };
+        assert_eq!(h.worker.frames(), [first, expected], "{scenario}");
+    }
+}
+
+fn handoff_tool(attempt_id: &str) -> [Value; 4] {
+    [
+        json!("gobby-sessions"),
+        json!("set_handoff"),
+        json!({"attempt_id": attempt_id}),
+        json!({}),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_handoff_retires_its_generation_at_60_seconds() {
+    let mut h = harness([Answer::Wedged]);
+    let start = Instant::now();
+    let generation = h.rig.ops.generation();
+
+    h.hop().stop(binding()).await;
+    assert_eq!(start.elapsed(), HOP_DEADLINE);
+    assert_eq!(h.worker.frames(), [frame("stop", no_tool())]);
+    let retire = tokio::time::timeout_at(start + Duration::from_secs(61), h.rig.retires.recv())
+        .await
+        .expect("retirement by the exchange bound")
+        .expect("retirement signal");
+
+    assert_eq!(start.elapsed(), Duration::from_secs(60));
+    assert_eq!(retire.generation, generation);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handoff_can_be_retried_on_the_replacement_generation() {
+    let mut h = harness([Answer::Wedged]);
+    let start = Instant::now();
+
+    h.hop().stop(binding()).await;
+    let retirement = tokio::time::timeout_at(start + Duration::from_secs(61), h.rig.retires.recv())
+        .await
+        .expect("retirement by the exchange bound")
+        .expect("retirement signal");
+    let replacement = rig_at(retirement.generation + 1, [Answer::Reply(json!(true))]);
+    h.attached.send_replace(Some(replacement.ops.clone()));
+
+    h.hop().stop(binding()).await;
+
+    assert_eq!(h.worker.frames(), [frame("stop", no_tool())]);
+    assert_eq!(replacement.worker.frames(), [frame("stop", no_tool())]);
+}
+
+fn delivery_lease() -> (WriteFence, Pool) {
+    let fence = WriteFence::new("worker-handoff-test", 1);
+    let pool = Pool::build(
+        "postgresql://unused@127.0.0.1/unused",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-test-handoff-lease".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )
+    .expect("build without connecting")
+    .with_fence(fence.clone());
+    (fence, pool)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handoff_under_a_lost_lease_sends_no_frame() {
+    let h = harness([Answer::Reply(json!(true))]);
+    let capture = h.pool.capture_fence();
+    h.fence.mark_lost();
+
+    capture.scope(h.hop().stop(binding())).await;
+
+    assert!(h.worker.frames().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handoff_without_scoped_authority_checks_the_hub_lease() {
+    let h = harness([Answer::Reply(json!(true))]);
+    h.fence.mark_lost();
+
+    h.hop().stop(binding()).await;
+
+    assert!(h.worker.frames().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_handoff_rechecks_its_lease_before_writing() {
+    let h = harness([Answer::Held(json!("probe")), Answer::Reply(json!(true))]);
+    let capture = h.pool.capture_fence();
+    let first = h
+        .rig
+        .ops
+        .invoke_composer(
+            ComposerOp::OpenWait,
+            json!({}),
+            Instant::now() + HOP_DEADLINE,
+        )
+        .await;
+    assert_eq!(first, Err(OpError::Deadline));
+    let preceding = h.worker.ops();
+    assert_eq!(preceding.len(), 1, "the timed-out frame is on the wire");
+    let port = h.hop();
+    let mut queued = std::pin::pin!(capture.scope(port.stop(binding())));
+    assert!(futures_util::poll!(&mut queued).is_pending());
+
+    h.fence.mark_lost();
+    h.worker.release();
+    queued.await;
+
+    assert_eq!(h.worker.ops(), preceding);
 }
 
 /// One captured event: its level, its `target=` and every field as `name=value`.
@@ -367,7 +600,7 @@ async fn a_failed_or_lost_hop_logs_one_fixed_warning_and_never_retries() {
         let records = Records::default();
         let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
 
-        hop(&h).compact_boundary(binding()).await;
+        h.hop().compact_boundary(binding()).await;
 
         assert_eq!(
             h.worker.frames(),
@@ -403,7 +636,7 @@ async fn a_bool_reply_logs_nothing() {
         let records = Records::default();
         let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
 
-        hop(&h).codex_compact_watch(binding()).await;
+        h.hop().codex_compact_watch(binding()).await;
 
         assert_eq!(h.worker.frames().len(), 1);
         assert!(

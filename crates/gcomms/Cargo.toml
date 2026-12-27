@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
-axum = { version = "0.8", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["json"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 form_urlencoded = "1"

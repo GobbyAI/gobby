@@ -986,6 +986,46 @@ async fn all_six_observers_match_expected_changes() {
         }))
     );
 
+    // A native web chat names its mode with every tool call, because it can change inside a
+    // turn. Neither the provider's payload nor a variable replaces it.
+    let chat_tool = |mode: &str, data: serde_json::Value| {
+        let mut tool = event(HookEventType::BeforeTool, SessionSource::Claude, data);
+        tool.metadata = Map::from_iter([
+            ("session_type".into(), json!("web_chat")),
+            ("chat_mode".into(), json!(mode)),
+        ]);
+        tool
+    };
+    let entered = chat_tool(
+        "plan",
+        json!({"permission_mode": "default", "chat_mode": "normal"}),
+    );
+    let unplanned = Map::from_iter([
+        ("plan_mode".into(), json!(false)),
+        ("mode_level".into(), json!(1)),
+        ("chat_mode".into(), json!("normal")),
+    ]);
+    let (result, reads) = observe(ScriptedReads::default(), Kind::Plan, &entered, &unplanned).await;
+    assert_eq!(
+        result,
+        changed(
+            json!({"plan_memory_write_nudge_fired": false, "plan_mode": true, "mode_level": 0})
+        )
+    );
+    assert_eq!(reads, Vec::new());
+    let left = chat_tool("normal", json!({"permission_mode": "plan"}));
+    let (result, _) = observe(ScriptedReads::default(), Kind::Plan, &left, &planned).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "plan_skill_directive_delivered": false,
+            "plan_mode": false,
+            "chat_mode": "normal",
+            "mode_level": 1,
+            "plan_skill_loaded": false,
+        }))
+    );
+
     // Context pressure at turn start (observer_context_usage.py:83-161, 389-507).
     let usage = |used: i64| {
         Read::Available(SessionRow {

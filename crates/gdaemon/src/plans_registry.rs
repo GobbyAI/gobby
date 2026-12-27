@@ -1,5 +1,6 @@
 //! Native registrations for the plan registry. Routing selects Python by default.
 
+mod review_rounds;
 mod service;
 
 use std::sync::Arc;
@@ -137,6 +138,7 @@ impl ToolFamily for PlansTools {
             })
             .read_only(!verb.is_write())
         })
+        .chain(review_rounds::definitions(&self.0))
         .collect();
         ToolServer::new(SERVER, DESCRIPTION, definitions)
     }

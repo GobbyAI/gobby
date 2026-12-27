@@ -152,6 +152,11 @@ fn production_families_with_broker(
         family: Box::new(sessions::hub_tools(&deps.pool)),
     });
     let mut families = compose(fragments);
+    families.push(Box::new(
+        super::registry::management::tools::ManagementTools(
+            super::registry::management::Service::for_tools(Arc::clone(&deps.pool), deps.services),
+        ),
+    ));
     let mut tools = sessions::tools(&deps.pool);
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
@@ -173,6 +178,8 @@ fn production_families_with_broker(
             Arc::clone(&deps.pool),
             deps.worker_ops.clone(),
             transcripts,
+            deps.services
+                .get::<crate::terminal_tools::target_gate::NativeTargetGate>(),
         ));
     }
     families.push(gobby_voice::vocabulary_tools(
@@ -209,6 +216,8 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         broker,
         deps.services.get::<gobby_terminals::WorkspaceRead>(),
+        deps.services,
+        deps.services.get::<crate::agent_spawn::SpawnSlot>(),
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));
@@ -218,6 +227,14 @@ fn production_families_with_broker(
     families.push(super::in_process::config::config_tools(
         Arc::clone(&deps.pool),
         deps.services,
+    ));
+    let capacity = deps
+        .services
+        .get::<Arc<gobby_ai::AiState>>()
+        .and_then(|ai| ai.as_ref().provider_usage());
+    families.push(gobby_obs::metrics_tools::family(
+        Arc::clone(&deps.pool),
+        capacity,
     ));
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));

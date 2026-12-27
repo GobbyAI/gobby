@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::ensure;
 use gobby_agents::step_instances::delete_step_instances;
@@ -18,9 +19,10 @@ use gobby_terminals::repository::mark_exited_in;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::super::tool_attribution::settlement_cutoff;
 use super::super::{LaneHandles, SummaryScheduler, compaction};
 use super::decision::{FactSources, decide};
-use crate::front_door::hook_execution::replay::detached_replay;
+use crate::front_door::hook_execution::replay::{detached_replay, replay_deadline};
 use crate::hook_handlers::compaction::CompactionTarget;
 use crate::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
@@ -356,11 +358,17 @@ impl EndServices for LaneEnd {
                 config: &config,
                 spawns: &*self.worker_ops,
                 tool_classes: &self.tools.tool_class_policy(),
+                cutoff: self.wait_cutoff(),
             };
             decide(sources, owner, run_id, attested_turns.unwrap_or(0))
                 .await
                 .map_err(|_| failed("decide how the run ended"))
         })
+    }
+
+    fn wait_cutoff(&self) -> Option<Instant> {
+        replay_deadline()
+            .map(|deadline| settlement_cutoff(deadline, &self.config.borrow().active_values))
     }
 }
 

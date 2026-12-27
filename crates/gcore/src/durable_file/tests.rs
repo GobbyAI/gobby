@@ -179,6 +179,46 @@ fn lock_holds_the_exact_requested_path() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The lock file is opened and its mode set at a path that others may have prepared, so a link
+/// there must not lead the change to another file.
+#[test]
+fn a_lock_that_is_no_plain_file_is_refused_untouched() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = bootstrap_in(temp.path());
+    let lock_path = temp.path().join(".bootstrap.yaml.lock");
+    let other = temp.path().join("other");
+    fs::write(&other, "other")?;
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o644))?;
+    let refused = |case: &str| {
+        assert!(exclusive_file_lock(&path).is_err(), "{case}: waited for");
+        assert!(
+            super::try_exclusive_file_lock(&path).is_err(),
+            "{case}: tried"
+        );
+        assert_eq!(entry_mode(&other), Some(0o644), "{case}: the mode changed");
+    };
+
+    std::os::unix::fs::symlink(&other, &lock_path)?;
+    refused("a symlink");
+    fs::remove_file(&lock_path)?;
+    fs::hard_link(&other, &lock_path)?;
+    refused("a hard link");
+    fs::remove_file(&lock_path)?;
+    fs::create_dir(&lock_path)?;
+    refused("a directory");
+    fs::remove_dir(&lock_path)?;
+    std::os::unix::fs::symlink(temp.path().join("absent"), &lock_path)?;
+    refused("a dangling symlink");
+    assert!(!temp.path().join("absent").exists());
+
+    fs::remove_file(&lock_path)?;
+    let held = exclusive_file_lock(&path)?;
+    assert!(super::try_exclusive_file_lock(&path)?.is_none());
+    drop(held);
+    assert!(super::try_exclusive_file_lock(&path)?.is_some());
+    Ok(())
+}
+
 /// Dropping the lock frees it even while a child still holds a copy of its description, so a
 /// waiter is never kept out because this process was starting a child.
 #[test]

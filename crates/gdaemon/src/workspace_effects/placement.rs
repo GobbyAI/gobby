@@ -17,7 +17,7 @@ use storage::PlacementAttempt;
 // Match the native inventory reconciler budget for the same fenced host operation.
 const KILL_DEADLINE: Duration = Duration::from_secs(5);
 
-fn claims(attempt: PlacementAttempt) -> [SpawnClaim; 2] {
+pub(crate) fn claims(attempt: PlacementAttempt) -> [SpawnClaim; 2] {
     [
         SpawnClaim {
             resource: SpawnResource::WorkspacePane(attempt.pane_id),

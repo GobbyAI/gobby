@@ -2,6 +2,7 @@
 
 use std::pin::Pin;
 
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::session_ref::{py_int, py_isdigit};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Error, Row};
@@ -165,6 +166,21 @@ pub async fn resolve_mcp_task_reference(
         |client, statement, params| Box::pin(client.query(statement, params)),
         reference,
         project,
+    )
+    .await
+}
+
+/// Resolve a task reference using the same snapshot as the caller's admission.
+pub async fn resolve_mcp_task_reference_in(
+    tx: &Transaction<'_>,
+    reference: &str,
+    project: &str,
+) -> Result<Result<String, String>, TransactionError> {
+    resolve_mcp_task_reference_with(
+        tx,
+        |tx, statement, params| Box::pin(tx.query(statement, params)),
+        reference,
+        Some(project),
     )
     .await
 }

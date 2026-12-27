@@ -5,6 +5,7 @@ mod errors;
 mod events;
 mod notifications;
 mod output;
+mod recipients;
 
 pub(crate) use errors::STREAM_UNAVAILABLE;
 pub use errors::TurnStreamError;

@@ -15,6 +15,8 @@ use super::{
 use crate::repository::Terminal;
 use crate::write_api::Fence;
 
+use super::verified_submit::VerifiedWriteGuard;
+
 /// The attention prompt an answer belongs to. Its node compares it with the pane before typing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptIdentity {
@@ -31,6 +33,12 @@ pub struct AdmittedWrite {
     terminal: Terminal,
     runtime: Arc<dyn Runtime>,
     latch: bool,
+}
+
+pub(super) enum DeliveryMode<'a> {
+    Ordinary,
+    Prompt(&'a PromptIdentity),
+    Guarded(&'a dyn VerifiedWriteGuard),
 }
 
 pub(super) fn require_row(terminal: &Terminal, same: Option<RowCheck<'_>>) -> Result<(), Refusal> {
@@ -99,12 +107,12 @@ impl Coordinator {
         }))
     }
 
-    /// With `prompt`, the runtime must check that identity itself or refuse.
+    /// Dispatch under the write fence, then settle the admitted latch.
     pub(super) async fn deliver(
         &self,
         _held: &OwnedMutexGuard<()>,
         admitted: AdmittedWrite,
-        prompt: Option<&PromptIdentity>,
+        mode: DeliveryMode<'_>,
     ) -> Result<Outcome, Refusal> {
         let AdmittedWrite {
             request,
@@ -120,9 +128,23 @@ impl Coordinator {
         }
         // The latch stays: a lost lease cannot clear it.
         self.check_authority(Stage::None).map_err(Refusal::Write)?;
-        let delivery = match prompt {
-            Some(prompt) => runtime.write_answer(&terminal, &request.step, prompt).await,
-            None => runtime.write(&terminal, &request.step).await,
+        let delivery = match mode {
+            DeliveryMode::Ordinary => Some(runtime.write(&terminal, &request.step).await),
+            DeliveryMode::Prompt(prompt) => {
+                Some(runtime.write_answer(&terminal, &request.step, prompt).await)
+            }
+            DeliveryMode::Guarded(guard) => {
+                guard
+                    .dispatch_guarded(runtime.as_ref(), &terminal, &request.step)
+                    .await
+            }
+        };
+        let Some(delivery) = delivery else {
+            // A guard that refused before dispatch can retire just this latch.
+            if latch {
+                self.clear(request.terminal_id, &request.action_key).await?;
+            }
+            return Err(Refusal::RetiredToken);
         };
         match delivery {
             Ok(Delivery::Delivered) => {

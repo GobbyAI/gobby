@@ -118,6 +118,7 @@ async fn prepare_from(
     inputs: PrepareInputs,
     outcome: Option<PoolOutcome>,
 ) -> Result<ProcessFamilies, StartFailure> {
+    let metrics_started = gobby_obs::MetricsStarted(std::time::Instant::now());
     let pool = fold_outcome(outcome)?;
     let mut start_warnings = Vec::new();
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
@@ -165,6 +166,18 @@ async fn prepare_from(
         startup: inputs.startup,
         extensions: inputs.extensions,
     };
+    parts.extensions.insert(metrics_started);
+    if activation.iter().any(|entry| {
+        matches!(entry.family.name(), "health" | "obs") && entry.backend != RouteBackend::Proxy
+    }) {
+        match gobby_obs::hook_runtime::Observer::start(&parts.home) {
+            Ok(observer) => parts.extensions.insert(observer),
+            Err(_) => start_warning(
+                &mut start_warnings,
+                "hook stamp observer could not start".into(),
+            ),
+        }
+    }
     if let Some(hooks) = activation
         .iter()
         .find(|entry| entry.family.name() == HOOKS_FAMILY)
