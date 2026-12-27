@@ -593,6 +593,66 @@ fn other_ai_address_keys_require_operator_on_both_patch_surfaces() {
 }
 
 #[test]
+fn crane_address_requires_operator_on_both_patch_surfaces() {
+    let daemon = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            native_mount: true,
+            ..config_options("native")
+        },
+        &[MCP_TOOL],
+    );
+    let managed = daemon.agent_session(SEED_PROJECT_ID);
+    install_rule(
+        &daemon,
+        "fixture-allow-crane-address-patch",
+        AUTH_EVENT,
+        &managed,
+        json!([{"type": "set_permission_response", "permission_decision": "allow"}]),
+    );
+    let address = "voice.tts_crane_url";
+    let revision = stored_config(&daemon).0;
+    let (status, body) = daemon.request(
+        "PATCH",
+        PATH,
+        json!({"authorization": format!("Bearer {}", daemon.operator_key())}),
+        json!({
+            "expected_revision": revision,
+            "values": {address: FIXTURE_ADDRESS, "voice.tts_enabled": false}
+        }),
+    );
+    assert_eq!(status, 200, "operator Crane address write: {body}");
+    let initial = stored_config(&daemon);
+    assert_eq!(initial.0, revision + 1);
+    let stored_address = initial.1[address]["value"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<String>(stored_address).unwrap(),
+        FIXTURE_ADDRESS
+    );
+
+    for (method, path, denied) in [("PATCH", PATH, 403), ("POST", MCP_PATH, 200)] {
+        for (operation, mut request) in [
+            ("replace", json!({"values": {address: REPLACEMENT_ADDRESS}})),
+            ("unset", json!({"unset": [address]})),
+        ] {
+            request["expected_revision"] = json!(initial.0);
+            let (status, body) = daemon.request(method, path, agent_headers(&managed), request);
+            let label = format!("{method} {operation} {address}");
+            assert_eq!(status, denied, "{label}: {body}");
+            let error = body.get("error").expect("Crane address patch refused");
+            assert_eq!(error["code"], "config_patch_forbidden", "{label}: {body}");
+            let error = error.to_string();
+            assert!(error.contains(address), "{label}: {body}");
+            assert!(!error.contains(FIXTURE_ADDRESS) && !error.contains(REPLACEMENT_ADDRESS));
+            assert_eq!(
+                stored_config(&daemon),
+                initial,
+                "{label} wrote configuration"
+            );
+        }
+    }
+}
+
+#[test]
 fn break_glass_keeps_endpoint_address_write_authority() {
     let daemon = config_harness("native");
     let revision = stored_config(&daemon).0;
