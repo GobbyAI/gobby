@@ -253,6 +253,7 @@ fn prepare_plan(
     payload: &SpawnPayload,
     cwd: &Path,
 ) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
+    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
     if let Err(error) = seed_trust(&payload.provider, &context.home, cwd) {
         // A trust store that cannot be written only warns; the launch goes on.
         tracing::warn!(

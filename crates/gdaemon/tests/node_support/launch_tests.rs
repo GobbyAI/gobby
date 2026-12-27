@@ -1245,7 +1245,6 @@ async fn droid_interactive_refuses_before_contacting_terminal_host() -> Result<(
     ] {
         for transport in [None, Some(PromptTransport::PrivateV1)] {
             let mut fixture = droid_launch_fixture(DroidMode::Interactive, resume).await?;
-            fixture.payload.execution_mode = Some("interactive".into());
             fixture.payload.prompt = prompt.into();
             fixture.payload.prompt_transport = transport;
             check_droid_refusal(&fixture, "droid_interactive_settings_unverified").await?;
