@@ -379,6 +379,7 @@ async fn turn_refusals_leave_composer_untouched() {
         },
         Script {
             status: "awaiting_approval",
+            composer: ComposerRead::Draft { cursor_only: false },
             ..Script::default()
         },
         Script {
@@ -399,7 +400,9 @@ async fn turn_refusals_leave_composer_untouched() {
             ..Script::default()
         },
         Script {
-            composer: ComposerRead::Draft { cursor_only: false },
+            composer: ComposerRead::Blocked(
+                gobby_terminals::composer_ledger::BlockReason::Untracked,
+            ),
             ..Script::default()
         },
     ] {
