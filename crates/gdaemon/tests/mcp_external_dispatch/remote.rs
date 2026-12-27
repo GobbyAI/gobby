@@ -440,6 +440,44 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
 }
 
 #[tokio::test]
+async fn discovery_discards_inventory_after_an_in_place_connection_edit() -> Result<()> {
+    let world = World::new().await?;
+    let peer = Arc::new(Peer::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/rpc", listener.local_addr()?);
+    let app = Router::new().fallback(handle).with_state(peer.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let id = world.server(SERVER, "http", Some(&url)).await?;
+
+    let discover = world.backend.refresh(PROJECT, SERVER, WAIT);
+    let edit = async {
+        tokio::time::timeout(WAIT, peer.list_started.notified()).await?;
+        let headers = json!({"x-fixture-revision": "new"});
+        let changed = world
+            .db
+            .get()
+            .await?
+            .execute(
+                "UPDATE mcp_servers SET headers = $1, updated_at = now() WHERE id = $2",
+                &[&headers, &id],
+            )
+            .await?;
+        peer.list_released.notify_one();
+        assert_eq!(changed, 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (stale, edited) = tokio::join!(discover, edit);
+    edited?;
+    let query = "SELECT count(*) FROM tools WHERE mcp_server_id = $1";
+    let row = world.db.get().await?.query_one(query, &[&id]).await?;
+    world.backend.shutdown().await;
+    server.abort();
+    assert!(stale.is_err(), "discovery accepted a stale connection spec");
+    assert_eq!(row.get::<_, i64>(0), 0, "stale inventory was published");
+    Ok(())
+}
+
+#[tokio::test]
 async fn external_http_and_sse_use_gateway_tool_result_and_failure_forms() -> Result<()> {
     let (captured, _logs) = capture_daemon_log();
     let world = World::new().await?;
