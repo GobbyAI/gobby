@@ -10,6 +10,8 @@ use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_test_support::hub_guard::database_url_for_tests;
 use tokio_postgres::NoTls;
 
+mod file_credit;
+
 const PROJECT: &str = "27453000-0000-4000-8000-0000000000b1";
 const OWNER: &str = "27453000-0000-4000-8000-0000000000b2";
 const TASK: &str = "27453000-0000-4000-8000-0000000000c1";
@@ -794,7 +796,8 @@ impl Seat {
             .batch_execute(&format!(
                 "INSERT INTO attention_states (entry_id, session_id, attention_id, payload)
                  VALUES ('session:{session}', '{session}', 'session:{session}',
-                     '{{\"turn_lifecycle\": {{\"started_at\": \"{NEW_TURN}\"}}}}'::jsonb)"
+                     '{{\"turn_lifecycle\": {{\"started_at\": \"{NEW_TURN}\"}}}}'::jsonb)
+                 ON CONFLICT (entry_id) DO UPDATE SET payload = EXCLUDED.payload"
             ))
             .await?;
         Ok(())

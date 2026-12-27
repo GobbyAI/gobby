@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::runs::store::HubRuns;
@@ -57,6 +58,10 @@ impl EndServices for DoorEnd<'_> {
 
     fn workflow_cleanup_available(&self) -> Result<bool, HandlerError> {
         self.lane.workflow_cleanup_available()
+    }
+
+    fn wait_cutoff(&self) -> Option<Instant> {
+        self.lane.wait_cutoff()
     }
 
     fn live_terminal<'a>(
