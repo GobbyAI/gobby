@@ -100,6 +100,7 @@ def serve_group(group: str, home: Path, project: Path, machine_id: str) -> None:
     before = own_qdrant_inventory(stores)
     if any(before):
         raise RuntimeError("Memory recorder store token is already in use")
+    print(f"TOKEN {stores.token}", flush=True)
     try:
         with LlmEdge(dim=EDGE_EMBEDDING_DIM) as edge:
             if urlsplit(edge.base_url).hostname != "127.0.0.1":

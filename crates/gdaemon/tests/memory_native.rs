@@ -1736,8 +1736,18 @@ fn proxy_recorded_memory_rows() -> Result<()> {
             .take()
             .map(RecorderStores::finish)
             .transpose();
-        cleanup.with_context(|| format!("clean Memory recorder group {group}"))?;
-        failures.extend(result.with_context(|| format!("run Memory recorder group {group}"))?);
+        match (result, cleanup) {
+            (Ok(receipts), Ok(_)) => failures.extend(receipts),
+            (Ok(receipts), Err(cleanup)) => anyhow::bail!(
+                "clean Memory recorder group {group}: {cleanup:#}\nReplay receipts: {receipts:?}"
+            ),
+            (Err(run), Ok(_)) => {
+                return Err(run).context(format!("run Memory recorder group {group}"));
+            }
+            (Err(run), Err(cleanup)) => anyhow::bail!(
+                "run Memory recorder group {group}: {run:#}\nCleanup failure: {cleanup:#}"
+            ),
+        }
     }
     assert!(failures.is_empty(), "Proxy memory receipts: {failures:?}");
     Ok(())
@@ -1777,11 +1787,23 @@ impl RecorderStores {
         let mut child = command.spawn().context("start Memory recorder stores")?;
         let output = BufReader::new(child.stdout.take().expect("recorder stdout"));
         let mut fixture = Self { child, output };
+        let mut identity = String::new();
+        fixture.output.read_line(&mut identity)?;
+        let token = identity.trim().strip_prefix("TOKEN run_");
+        ensure!(
+            token.is_some_and(
+                |token| token.len() == 12 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+            ),
+            "Memory recorder stores did not identify their run: {}",
+            Self::failure_line(&identity),
+        );
+        eprintln!("Memory recorder group {group}: {}", identity.trim());
         let mut ready = String::new();
         fixture.output.read_line(&mut ready)?;
         ensure!(
             ready.trim() == "READY",
-            "Memory recorder stores did not start"
+            "Memory recorder stores did not start: {}",
+            Self::failure_line(&ready),
         );
         Ok(fixture)
     }
@@ -1794,10 +1816,29 @@ impl RecorderStores {
             "CLEAN run-owned Qdrant inventory before=0 after=0; run graph removed if present";
         ensure!(
             self.child.wait()?.success() && receipt.trim() == clean,
-            "Memory recorder stores did not report successful cleanup"
+            "Memory recorder stores did not report successful cleanup: {}",
+            Self::failure_line(&receipt),
         );
         eprintln!("{clean}");
         Ok(())
+    }
+
+    fn failure_line(line: &str) -> &str {
+        let line = line.trim();
+        if line.is_empty() {
+            return "<no receipt>";
+        }
+        match line.strip_prefix("ERROR ") {
+            Some(class)
+                if !class.is_empty()
+                    && class
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+            {
+                line
+            }
+            _ => "<unexpected receipt>",
+        }
     }
 }
 
