@@ -7,20 +7,30 @@
 
 mod support;
 
-use anyhow::Result;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
 use chrono::{DateTime, TimeDelta, Utc};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_sessions::progress::hook_tools::{record_tool_completion, record_tool_start};
 use gobby_sessions::progress::{
     ProgressEvent, classify_tool_call, classify_tool_start, record_event,
 };
 use serde_json::{Value, json};
-use support::{MACHINE, PROJECT, SESSION, with_session};
+use support::{MACHINE, PROJECT, SESSION, with_fixture, with_session};
 use uuid::Uuid;
 
 const CALL: &str = "toolu-replayed-1";
 const OTHER: Uuid = Uuid::from_u128(0x32000000000040008000000000000011);
 const STREAK: Uuid = Uuid::from_u128(0x32000000000040008000000000000012);
+const HELD: Uuid = Uuid::from_u128(0x32000000000040008000000000000013);
+const FREE: Uuid = Uuid::from_u128(0x32000000000040008000000000000014);
+const STARVED: Uuid = Uuid::from_u128(0x32000000000040008000000000000015);
+const FED: Uuid = Uuid::from_u128(0x32000000000040008000000000000016);
+const TWICE: Uuid = Uuid::from_u128(0x32000000000040008000000000000017);
+
+/// How long a write that nothing should hold up may take before the row calls it held up.
+const UNHELD: Duration = Duration::from_secs(10);
 
 /// A second session row on the fixture's machine and project.
 async fn session(pool: &Pool, id: Uuid, seq: i32) -> Result<()> {
@@ -247,6 +257,131 @@ fn call_ids_match_exactly_never_as_patterns() -> Result<()> {
             total(&pool, SESSION).await?,
             9,
             "an exact repeat of a lookalike id wrote again"
+        );
+        Ok(())
+    })
+}
+
+/// Connections beside the pool under test.
+fn others(url: &str) -> Result<Pool> {
+    Ok(Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-test-progress".into(),
+            acquire_timeout: UNHELD,
+        },
+    )?)
+}
+
+/// L1. A write that waits for its session's locked row holds up no other session's write, and
+/// once the row is released it completes with its own session's streak.
+#[test]
+fn a_held_session_row_holds_up_no_other_session() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        session(&pool, HELD, 12).await?;
+        session(&pool, FREE, 13).await?;
+        let first = record_event(&pool, HELD, Some("held-1"), passive(0)?).await?;
+        assert_eq!(first.details["consecutive_passive_waits"], 1, "guard");
+
+        let others = others(url)?;
+        let holder = others.get().await?;
+        let observer = others.get().await?;
+        holder.batch_execute("BEGIN").await?;
+        holder
+            .query_one("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&HELD])
+            .await?;
+
+        let held = record_event(&pool, HELD, Some("held-2"), passive(5)?);
+        tokio::pin!(held);
+        tokio::select! {
+            biased;
+            done = &mut held => bail!("guard: the write passed the held row: {done:?}"),
+            waits = async {
+                while observer
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND cardinality(pg_blocking_pids(pid)) > 0",
+                        &[],
+                    )
+                    .await?
+                    .get::<_, i64>(0)
+                    < 1
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            } => waits?,
+        }
+
+        let free = record_event(&pool, FREE, Some("free-1"), passive(10)?);
+        let Ok(free) = tokio::time::timeout(UNHELD, free).await else {
+            panic!("the held row of {HELD} held up the write of {FREE}");
+        };
+        assert_eq!(free?.details["consecutive_passive_waits"], 1);
+
+        holder.batch_execute("ROLLBACK").await?;
+        let held = held.await?;
+        assert_eq!(
+            held.details["consecutive_passive_waits"], 2,
+            "the released write lost its session's streak"
+        );
+        assert_eq!(total(&pool, HELD).await?, 2);
+        assert_eq!(total(&pool, FREE).await?, 1);
+        Ok(())
+    })
+}
+
+/// L2. A write that waits for a connection holds up no other session's write that has one.
+#[test]
+fn a_write_without_a_connection_holds_up_no_other_session() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        session(&pool, STARVED, 14).await?;
+        session(&pool, FED, 15).await?;
+        let others = others(url)?;
+        let taken = (pool.get().await?, pool.get().await?);
+
+        let starved = record_event(&pool, STARVED, Some("starved-1"), passive(0)?);
+        tokio::pin!(starved);
+        tokio::select! {
+            biased;
+            done = &mut starved => bail!("guard: the write needed no connection: {done:?}"),
+            () = async {
+                while pool.status().waiting < 1 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+
+        let fed = record_event(&others, FED, Some("fed-1"), passive(5)?);
+        let Ok(fed) = tokio::time::timeout(UNHELD, fed).await else {
+            panic!("{STARVED}'s wait for a connection held up the write of {FED}");
+        };
+        assert_eq!(fed?.details["consecutive_passive_waits"], 1);
+
+        drop(taken);
+        assert_eq!(starved.await?.details["consecutive_passive_waits"], 1);
+        Ok(())
+    })
+}
+
+/// L3 guard. One call delivered twice at the same time is stored once and counted once.
+#[test]
+fn one_call_delivered_twice_at_once_records_once() -> Result<()> {
+    with_session("active", async |pool| {
+        session(&pool, TWICE, 16).await?;
+        let (one, two) = tokio::join!(
+            record_event(&pool, TWICE, Some(CALL), passive(0)?),
+            record_event(&pool, TWICE, Some(CALL), passive(5)?),
+        );
+        assert_eq!(one?.recorded_at, two?.recorded_at, "both return one row");
+        assert_eq!(total(&pool, TWICE).await?, 1);
+
+        let next = record_event(&pool, TWICE, Some("wait-next"), passive(10)?).await?;
+        assert_eq!(
+            next.details["consecutive_passive_waits"], 2,
+            "the doubled call counted twice"
         );
         Ok(())
     })
