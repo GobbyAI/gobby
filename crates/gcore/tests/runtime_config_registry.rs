@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -5,6 +6,8 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use gobby_core::json::Json;
 
+#[path = "runtime_config_registry/docs.rs"]
+mod docs;
 #[path = "runtime_config_registry/render.rs"]
 mod render;
 #[path = "runtime_config_registry/source.rs"]
@@ -78,6 +81,131 @@ fn generated_validation_carrier_matches_checked_in_bytes() -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../gruntime/assets/runtime_config_validation.json");
     check_artifact(&path, &render::carrier(&registry))
+}
+
+#[test]
+fn generated_key_reference_matches_checked_in_bytes() -> Result<()> {
+    let registry = Registry::load()?;
+    registry.validate()?;
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guides/configuration-keys.md");
+    let page = docs::page(&registry);
+    assert!(page.starts_with("# Configuration key reference\n"));
+    check_artifact(&path, &page)
+}
+
+#[test]
+fn key_reference_covers_the_contract_projection() -> Result<()> {
+    let registry = Registry::load()?;
+    let contract = Json::parse(&render::contract(&registry)).expect("contract is JSON");
+    let page = docs::page(&registry);
+    let (exact, patterns) = page
+        .split_once("\n## Key patterns\n")
+        .context("key patterns section")?;
+    let row_keys = |section: &str| {
+        section
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `"))
+            .filter_map(|row| row.split_once("` | ").map(|(name, _)| name.to_owned()))
+            .fold(BTreeMap::new(), |mut counts, name| {
+                *counts.entry(name).or_insert(0) += 1;
+                counts
+            })
+    };
+    for (section, member, name) in [
+        (exact, "exactKeys", "key"),
+        (patterns, "patterns", "pattern"),
+    ] {
+        let keys = contract
+            .at(member)
+            .array()
+            .iter()
+            .map(|entry| (entry.at(name).text().to_owned(), 1))
+            .collect();
+        assert_eq!(row_keys(section), keys, "{member}");
+    }
+    for entry in contract.at("exactKeys").array() {
+        if entry.at("secrecy").text() != "none" {
+            let prefix = format!("| `{}` | ", entry.at("key").text());
+            let row = exact
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .context("secret row")?;
+            assert!(row.contains(" | (secret reference) | "), "{prefix}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn key_reference_cells_render_each_node_kind() -> Result<()> {
+    let cases = [
+        (
+            r#"{"type":"literal","expected":["first",2]}"#,
+            "`\"first\"`, `2`",
+        ),
+        (
+            r#"{"type":"enum","members":["on","off"]}"#,
+            "`\"on\"`, `\"off\"`",
+        ),
+        (r#"{"type":"int","ge":1,"lt":9}"#, "≥ `1`, < `9`"),
+        (r#"{"type":"float","gt":0.5,"le":1.5}"#, "> `0.5`, ≤ `1.5`"),
+        (
+            r#"{"type":"str","min_length":1,"max_length":7,"pattern":"a|b"}"#,
+            "length ≥ `1`, length ≤ `7`, pattern `\"a\\|b\"`",
+        ),
+        (
+            r#"{"type":"default","schema":{"type":"nullable","schema":{"type":"union","choices":[{"schema":{"type":"literal","expected":[1]}},{"schema":{"type":"literal","expected":[2]}}]}}}"#,
+            "`1` or `2` or null",
+        ),
+        (
+            r#"{"type":"function-after","function":{"name":"private_validator"},"schema":{"type":"int","ge":0}}"#,
+            "≥ `0` plus a custom validation rule",
+        ),
+        (r#"{"type":"list"}"#, "—"),
+    ];
+    let mut entries = Vec::new();
+    for (index, (schema, _)) in cases.iter().enumerate() {
+        let source = format!(
+            r#"{{"key":"sample.item{index}","namespace":"sample","type":"string","activation":"live","visibility":"public","machineExport":false,"secrecy":"none","pattern":false,"description":"first|second\nline","schema":{schema},"fields":[],"sourcePath":null}}"#,
+        );
+        entries.push(Json::parse(&source).expect("synthetic schema row"));
+    }
+    entries.extend([
+        Json::parse(r#"{"key":"sample.object","namespace":"sample","type":"object","activation":"live","visibility":"public","machineExport":false,"secrecy":"none","pattern":false,"description":"Object","default":"a`b","schema":{"type":"dict"},"fields":[{"name":"name"},{"name":"role"}],"sourcePath":null}"#)
+            .expect("synthetic object row"),
+        Json::parse(r#"{"key":"sample.secret","namespace":"sample","type":"string","activation":"live","visibility":"machine","machineExport":false,"secrecy":"reference","pattern":false,"description":"Secret","default":"NeverPublishThisFixture","schema":{"type":"str"},"fields":[],"sourcePath":null}"#)
+            .expect("synthetic secret row"),
+        Json::parse(r#"{"key":"sample.{name}","namespace":"sample","type":"string","activation":"live","visibility":"restricted","machineExport":true,"secrecy":"none","pattern":true,"description":"Pattern","schema":{"type":"str"},"fields":[],"sourcePath":null}"#)
+            .expect("synthetic pattern row"),
+    ]);
+    let registry = Registry {
+        root: Json::Object(vec![("entries".into(), Json::Array(entries))]),
+    };
+    let page = docs::page(&registry);
+    let rows: Vec<_> = page.lines().collect();
+    let mut missing = Vec::new();
+    for (index, (_, allowed)) in cases.iter().enumerate() {
+        let expected = format!(
+            "| `sample.item{index}` | `string` | (none) | {allowed} | live | public | first\\|second line |"
+        );
+        if !rows.contains(&expected.as_str()) {
+            missing.push(expected);
+        }
+    }
+    for expected in [
+        r#"| `sample.object` | `object` | ``"a`b"`` | `name`, `role` | live | public | Object |"#,
+        "| `sample.secret` | `string` | (secret reference) | — | live | machine | Secret |",
+        "| `sample.{name}` | `name` | `string` | — | live | restricted | Pattern |",
+    ] {
+        if !rows.contains(&expected) {
+            missing.push(expected.into());
+        }
+    }
+    assert!(missing.is_empty(), "missing expected rows: {missing:#?}");
+    assert!(!page.contains("NeverPublishThisFixture"));
+    assert!(!page.contains("private_validator"));
+    Ok(())
 }
 
 fn change(entry: &mut Json, name: &str, replacement: Json) {
