@@ -269,14 +269,16 @@ fn overlap_with_session_end(settlement: SpawnSettlement) -> Result<(bool, EndedR
         let observer = pool.get().await?;
         let terminal = observer
             .query_one(
-                "UPDATE terminals SET state = 'live' WHERE id = $1 RETURNING attempt_generation",
+                "UPDATE terminals SET state = 'live', locator = '{\"host_terminal_id\":\"fixture-slot\"}',
+                     locator_key = 'native:fixture-epoch:fixture-slot', host_epoch = 'fixture-epoch'
+                 WHERE id = $1 RETURNING attempt_generation, host_epoch",
                 &[&TERMINAL],
             )
             .await?;
         let bound = TerminalIncarnation {
             terminal_id: TERMINAL,
             attempt_generation: terminal.get(0),
-            host_epoch: None,
+            host_epoch: terminal.get(1),
         };
         let candidates = host
             .fence

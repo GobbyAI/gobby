@@ -12,10 +12,12 @@ use gobby_agents::unhealthy::process::SystemProcesses;
 use gobby_agents::unhealthy::{DeadTerminal, Sweep, UnhealthyPorts, UnhealthySweep};
 use gobby_core::family::Extensions;
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::SessionVariableMutation;
 use gobby_ingress::SessionAdmission;
 use gobby_ingress::adapter_execution::AdapterExecution;
 use gobby_ingress::seams::HandlerError;
 use tokio::sync::{Notify, Semaphore};
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::super::super::end_services;
@@ -577,6 +579,151 @@ fn losing_the_daemon_lease_after_the_verdict_keeps_the_unwritten_end_queued() ->
         assert!(first.deliveries.runs().is_empty());
         Ok(())
     })
+}
+
+#[test]
+fn end_waits_on_a_claimed_planning_task_before_locking_the_session() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        let first = Lifetime::new(&fixture, Some(Hold::AfterCommit))?;
+        let (pass, observed) =
+            tokio::join!(first.pass(), observe_end_lock_order(&fixture, &first, true));
+        observed?;
+        assert_eq!(pass?, (1, 0));
+        assert!(!queued.exists());
+        let final_rows = rows(&fixture).await?;
+        assert_eq!(final_rows["task"]["labels"], json!(["retained"]));
+        assert_eq!(final_rows["task"]["claimed_by_session_id"], SESSION);
+        assert_eq!(final_rows["run"]["status"], "success");
+        Ok(())
+    })
+}
+
+#[test]
+fn end_waits_on_the_session_variable_key_before_locking_the_run() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        let first = Lifetime::new(&fixture, Some(Hold::VerdictReady))?;
+        let (pass, observed) = tokio::join!(
+            first.pass(),
+            observe_end_lock_order(&fixture, &first, false)
+        );
+        assert_eq!(
+            observed?, "advisory",
+            "the end waited on session variable key 950"
+        );
+        assert_eq!(pass?, (1, 0));
+        assert!(!queued.exists());
+        let final_rows = rows(&fixture).await?;
+        assert_eq!(final_rows["run"]["status"], "success");
+        assert_eq!(final_rows["task"]["claimed_by_session_id"], SESSION);
+        Ok(())
+    })
+}
+
+async fn seed_end_with_claim(fixture: &Fixture) -> anyhow::Result<PathBuf> {
+    let queued = seed_queued_run(fixture).await?;
+    fixture.seed_pane().await?;
+    fixture
+        .seed_task(json!([format!("{PLAN_LABEL}{SESSION}"), "retained"]))
+        .await?;
+    fixture
+        .sql(&format!(
+            "UPDATE tasks SET claimed_by_session_id = '{SESSION}' WHERE id = '{TASK}';
+         UPDATE agent_runs SET terminal_id = '{PANE}', task_id = '{TASK}' WHERE id = '{RUN}';
+         UPDATE terminals SET agent_run_id = '{RUN}' WHERE id = '{PANE}'"
+        ))
+        .await?;
+    Ok(queued)
+}
+
+async fn observe_end_lock_order(
+    fixture: &Fixture,
+    lifetime: &Lifetime,
+    wait_on_task: bool,
+) -> anyhow::Result<String> {
+    tokio::time::timeout(PROMPT, lifetime.end.reached.notified())
+        .await
+        .context("end reached the fixture's pause")?;
+    let observer = fixture.pool.get().await?;
+    fixture
+        .pool
+        .transaction(None, async |holder| {
+            if wait_on_task {
+                // The existing spawn-start task lock, held before its session-variable lock.
+                holder
+                    .query_one(
+                        "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
+                        &[&uuid(TASK)],
+                    )
+                    .await?;
+            } else {
+                holder
+                    .acquire_lock(&SessionVariableMutation {
+                        session_id: uuid(SESSION),
+                    })
+                    .await?;
+                holder
+                    .query_one(
+                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+                        &[&uuid(SESSION)],
+                    )
+                    .await?;
+            }
+            let blocker_pid: i32 = holder
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await?
+                .get(0);
+            lifetime.end.proceed.notify_one();
+
+            let observed = async {
+                let wait_event: String = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if let Some(row) = observer
+                            .query_opt(
+                                "SELECT wait_event FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event IS NOT NULL
+                           AND $1 = ANY(pg_blocking_pids(pid))",
+                                &[&blocker_pid],
+                            )
+                            .await?
+                        {
+                            return Ok::<_, anyhow::Error>(row.get(0));
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .context("end did not wait on the controlled transaction")??;
+                let rows = [
+                    ("agent_runs", RUN),
+                    ("terminals", PANE),
+                    ("sessions", SESSION),
+                ];
+                let checks = if wait_on_task { &rows[..] } else { &rows[..2] };
+                for (table, id) in checks {
+                    if let Err(error) = observer
+                        .query_one(
+                            &format!("SELECT id FROM {table} WHERE id = $1 FOR UPDATE NOWAIT"),
+                            &[&uuid(id)],
+                        )
+                        .await
+                    {
+                        anyhow::ensure!(
+                            error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE),
+                            "{error:?}"
+                        );
+                        anyhow::bail!(
+                            "end locked {table} before the controlled lock (SQLSTATE 55P03)"
+                        );
+                    }
+                }
+                Ok(wait_event)
+            }
+            .await;
+            Ok::<_, anyhow::Error>(observed)
+        })
+        .await?
 }
 
 #[test]
