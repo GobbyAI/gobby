@@ -43,10 +43,102 @@ impl SnapshotFixture {
     fn read(&self, terminal: &Terminal) -> Result<ComposerRead> {
         read_snapshot(&self.path, terminal.id)
     }
+
+    fn obstruct(&self) -> Result<PathBuf> {
+        let backup = self.path.with_extension("before");
+        std::fs::rename(&self.path, &backup)?;
+        std::fs::create_dir(&self.path)?;
+        Ok(backup)
+    }
+
+    fn restore(&self, backup: &Path) -> Result<()> {
+        std::fs::remove_dir(&self.path)?;
+        std::fs::rename(backup, &self.path)?;
+        Ok(())
+    }
 }
 
 fn read_snapshot(path: &Path, terminal: Uuid) -> Result<ComposerRead> {
     Ok(ComposerLedger::load(path)?.read(&terminal.to_string()))
+}
+
+fn snapshot_at_cursor(seq: u64) -> ComposerLedger {
+    let mut ledger = ComposerLedger::default();
+    ledger.record_spawn("fixture-terminal", EPOCH);
+    ledger.observe_host_event(EPOCH, seq, HostEvent::Control, None, 0.0);
+    ledger
+}
+
+/// Negative control using the v1 codec with two uncoordinated callers.
+#[tokio::test]
+async fn composer_save_order_keeps_newest_cursor_after_waiter_cancellation() -> Result<()> {
+    const BOUND: Duration = Duration::from_secs(10);
+
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("composer_ledger.json");
+    snapshot_at_cursor(40).save(&path)?;
+
+    let (captured, capture_seen) = tokio::sync::oneshot::channel();
+    let (publish, publication) = std::sync::mpsc::sync_channel(1);
+    let old_path = path.clone();
+    let mut older_publish = tokio::task::spawn_blocking(move || -> Result<()> {
+        let older = snapshot_at_cursor(41);
+        let _ = captured.send(());
+        publication.recv_timeout(BOUND)?;
+        older.save(&old_path)?;
+        Ok(())
+    });
+    tokio::time::timeout(BOUND, capture_seen).await??;
+    {
+        let mut waiter = std::pin::pin!(async { (&mut older_publish).await });
+        anyhow::ensure!(
+            futures_util::poll!(&mut waiter).is_pending(),
+            "old save is held"
+        );
+    }
+
+    let new_path = path.clone();
+    let newer_publish =
+        tokio::task::spawn_blocking(move || snapshot_at_cursor(43).save(&new_path)).await?;
+    let cursor_before_release =
+        ComposerLedger::load(&path).map(|ledger| ledger.host_cursor().map(|(_, seq)| seq));
+
+    publish.send(())?;
+    let older_publish = tokio::time::timeout(BOUND, older_publish).await??;
+    newer_publish?;
+    older_publish?;
+
+    assert_eq!(
+        ComposerLedger::load(&path)?.host_cursor(),
+        Some((EPOCH, 43)),
+        "a save whose caller was cancelled must not overwrite a newer cursor"
+    );
+    assert_eq!(
+        cursor_before_release?,
+        Some(40),
+        "a second save cannot publish while the captured save remains in flight"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn composer_guard_next_save_persists_after_the_snapshot_path_recovers() -> Result<()> {
+    let terminal = row(Some("retry-save"), Some(EPOCH));
+    let fixture = SnapshotFixture::new(&[&terminal])?;
+    let host = FakeHost::new(|_| ok());
+    let writer = fixture.writer(&host);
+    let backup = fixture.obstruct()?;
+
+    let input = step(Kind::Input, "fixture", false);
+    let first = writer.write(&terminal, &input).await;
+    fixture.restore(&backup)?;
+    let second = writer.write(&terminal, &input).await;
+
+    assert_eq!(second, Ok(Delivery::Delivered));
+    assert_eq!(fixture.read(&terminal)?, GAP, "the next save is durable");
+    assert_eq!(first.expect_err("obstructed save").stage, Stage::None);
+    assert_eq!(host.writes_to("retry-save").len(), 1);
+    Ok(())
 }
 
 #[tokio::test]
@@ -55,9 +147,7 @@ async fn composer_guard_save_failure_sends_no_frame_and_next_save_recovers() -> 
     let fixture = SnapshotFixture::new(&[&terminal])?;
     let host = FakeHost::new(|_| ok());
     let writer = fixture.writer(&host);
-    let backup = fixture.path.with_extension("before");
-    std::fs::rename(&fixture.path, &backup)?;
-    std::fs::create_dir(&fixture.path)?;
+    let backup = fixture.obstruct()?;
 
     let input = step(Kind::Input, "fixture", false);
     let failed = writer.write(&terminal, &input).await;
@@ -69,8 +159,7 @@ async fn composer_guard_save_failure_sends_no_frame_and_next_save_recovers() -> 
     assert_eq!(failure.stage, Stage::None);
     assert!(failure.detail.contains("nothing was typed"));
 
-    std::fs::remove_dir(&fixture.path)?;
-    std::fs::rename(&backup, &fixture.path)?;
+    fixture.restore(&backup)?;
     assert_eq!(
         writer.write(&terminal, &input).await,
         Ok(Delivery::Delivered)
