@@ -9,6 +9,7 @@ use gobby_comms::adapter::AdapterError;
 use gobby_comms::inbound::OperatorQuestionFeedback;
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::SinkError;
+use gobby_comms::responder::CommunicationsResponder;
 use gobby_comms::runtime::ActiveChannels;
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_actions::{
@@ -33,6 +34,7 @@ pub(super) struct NativeActions {
     view: Arc<RuntimeView>,
     telegram: Arc<TelegramComms>,
     operator: Arc<NativeOperator>,
+    responder: Option<Arc<CommunicationsResponder>>,
     mailbox: OperatorMailbox,
 }
 
@@ -43,6 +45,7 @@ impl NativeActions {
         view: Arc<RuntimeView>,
         telegram: Arc<TelegramComms>,
         operator: Arc<NativeOperator>,
+        responder: Option<Arc<CommunicationsResponder>>,
         wakes: Arc<dyn WakeDispatcher>,
     ) -> Self {
         let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), wakes));
@@ -52,6 +55,7 @@ impl NativeActions {
             view,
             telegram,
             operator,
+            responder,
             mailbox: OperatorMailbox::new(mailbox, machine_id),
         }
     }
@@ -195,7 +199,12 @@ impl ActionComms for NativeActions {
     }
 
     fn will_respond<'a>(&'a self, message: &'a CommsMessage) -> BoxFut<'a, bool> {
-        Box::pin(self.telegram.will_chat(message))
+        Box::pin(async move {
+            match &self.responder {
+                Some(responder) => responder.will_respond(message).await,
+                None => false,
+            }
+        })
     }
 
     fn operator_conversation<'a>(
