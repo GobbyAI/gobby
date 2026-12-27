@@ -140,10 +140,25 @@ fn clean_env_present_non_boolean_is_refused() {
 
 #[test]
 fn clean_env_relative_program_requires_the_supplied_path() {
-    let (_dir, _child, mut stream, _) = host();
-    let mut request = request(&mut stream, "missing-path", json!(["sleep", "20"]));
-    request["clear_env"] = json!(true);
-    let reply = seq_spawn(&mut stream, 1, request);
+    let (dir, _child, mut stream, _) = host();
+    let empty = dir.path().join("empty-path");
+    std::fs::create_dir(&empty).expect("empty executable search path");
+    let mut empty_path = request(&mut stream, "empty-path", json!(["sleep", "20"]));
+    empty_path["clear_env"] = json!(true);
+    empty_path["env"]["PATH"] = json!(empty);
+    let prepared = seq_spawn(&mut stream, 1, empty_path);
+    assert_eq!(prepared["ok"], true);
+    let committed = rpc(
+        &mut stream,
+        "spawn_commit",
+        json!({"terminal_id": "empty-path", "spawn_key": "env-check-spawn"}),
+    );
+    assert_eq!(committed["error"], "exec_failed");
+    assert_eq!(committed["code"], libc::ENOENT);
+
+    let mut missing_path = request(&mut stream, "missing-path", json!(["sleep", "20"]));
+    missing_path["clear_env"] = json!(true);
+    let reply = seq_spawn(&mut stream, 2, missing_path);
     assert_eq!(reply["error"], "spawn_path_required");
 }
 
