@@ -359,6 +359,14 @@ async fn state_in(
     lock: bool,
     extra_terminal: Option<Uuid>,
 ) -> Result<EndState, EndError> {
+    let extra_owner = if let Some(id) = extra_terminal {
+        repository::get(tx, id).await?.map(|pane| pane.agent_run_id)
+    } else {
+        None
+    };
+    // Run-owned panes, even those owned by another run, precede sessions to match run
+    // settlement. Start binds take the session first and only lock panes without a run.
+    let early_extra = extra_terminal.filter(|_| extra_owner.flatten().is_some());
     let run = if let Some(id) = run_id {
         let sql = "SELECT terminal_id, started_at, status, resume_metadata_json FROM agent_runs
             WHERE id = $1 AND machine_id = $2 AND (child_session_id IS NULL OR child_session_id = $3)";
@@ -374,7 +382,7 @@ async fn state_in(
         let terminal_id = row
             .try_get::<_, Option<Uuid>>(0)
             .map_err(TransactionError::from)?;
-        if let Some(extra) = extra_terminal.filter(|extra| Some(*extra) != terminal_id) {
+        if let Some(extra) = early_extra.filter(|extra| Some(*extra) != terminal_id) {
             tx.query(
                 "SELECT id FROM terminals WHERE id = $1 OR id = $2 ORDER BY id FOR UPDATE",
                 &[&extra, &terminal_id],
@@ -408,7 +416,7 @@ async fn state_in(
             terminal,
         })
     } else {
-        if let Some(terminal) = extra_terminal {
+        if let Some(terminal) = early_extra {
             repository::get_for_update(tx, terminal).await?;
         }
         None
@@ -421,6 +429,16 @@ async fn state_in(
             &[&owner.session, &run_id],
         )
         .await?;
+    }
+    if let Some(id) = extra_terminal {
+        let pane = if early_extra.is_some() {
+            repository::get(tx, id).await?
+        } else {
+            repository::get_for_update(tx, id).await?
+        };
+        if pane.map(|pane| pane.agent_run_id) != extra_owner {
+            return Err(EndError::Changed);
+        }
     }
     let row = tx
         .query_opt(

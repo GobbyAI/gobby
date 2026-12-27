@@ -73,6 +73,8 @@ enum Hold {
     BeforePlanningLock,
     /// Between releasing the epic workspace and deleting session steps.
     BeforeStepCleanup,
+    /// Before releasing an unmanaged pane, until the concurrent bind holds its session.
+    BeforeTerminalRelease,
     /// At the first effect after the end's transaction commits.
     AfterCommit,
     /// Refuse one cleanup effect without hanging the adapter.
@@ -123,6 +125,12 @@ impl EndServices for HeldEnd {
             }
             if matches!(&step, SessionEndStep::DeleteStepInstances)
                 && self.hold == Some(Hold::BeforeStepCleanup)
+            {
+                self.reached.notify_one();
+                self.proceed.notified().await;
+            }
+            if matches!(&step, SessionEndStep::ReleaseTerminal { .. })
+                && self.hold == Some(Hold::BeforeTerminalRelease)
             {
                 self.reached.notify_one();
                 self.proceed.notified().await;
@@ -537,8 +545,13 @@ async fn sweep_over(
 
 /// The reason of each quarantined hook.
 fn quarantined(fixture: &Fixture) -> anyhow::Result<Vec<Value>> {
+    let entries = match std::fs::read_dir(inbox(fixture).join("quarantine")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
     let mut reasons = Vec::new();
-    for entry in std::fs::read_dir(inbox(fixture).join("quarantine"))? {
+    for entry in entries {
         let path = entry?.path();
         if path.to_string_lossy().ends_with(".meta.json") {
             let meta: Value = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -1159,6 +1172,79 @@ fn an_end_without_a_run_still_recovers_session_releases() -> anyhow::Result<()> 
         let settled = stored_session(&fixture).await?;
         assert_eq!(settled["pending_session_end"], Value::Null);
         assert_eq!(fixture.steps(SESSION).await?, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_unmanaged_end_releases_its_pane_after_a_concurrent_bind() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        fixture.seed_pane().await?;
+        let drain = Lifetime::new(&fixture, Some(Hold::BeforeTerminalRelease))?;
+        let (observer, connection) =
+            tokio_postgres::connect(&fixture.database_url, tokio_postgres::NoTls).await?;
+        let bind = async {
+            tokio::time::timeout(PROMPT, drain.end.reached.notified()).await?;
+            fixture
+                .pool
+                .transaction(None, async |holder| {
+                    let session = uuid(SESSION);
+                    let terminal = uuid(PANE);
+                    holder
+                        .query_one("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&session])
+                        .await?;
+                    let blocker: i32 = holder.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+                    drain.end.proceed.notify_one();
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        loop {
+                            if observer
+                                .query_opt(
+                                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                                     AND $1 = ANY(pg_blocking_pids(pid))",
+                                    &[&blocker],
+                                )
+                                .await?
+                                .is_some()
+                            {
+                                return Ok::<_, tokio_postgres::Error>(());
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .context("the end must wait for the bind's session lock")??;
+                    holder
+                        .query_one(
+                            "SELECT id FROM terminals WHERE id = $1 FOR UPDATE NOWAIT",
+                            &[&terminal],
+                        )
+                        .await
+                        .context("the pane must still be available to the bind")?;
+                    let outcome = gobby_terminals::repository::session_binding::bind_session(
+                        holder, terminal, session, uuid(PROJECT), None,
+                    )
+                    .await?;
+                    assert!(matches!(
+                        outcome,
+                        gobby_terminals::repository::session_binding::BindOutcome::Bound { .. }
+                    ));
+                    anyhow::Ok(())
+                })
+                .await
+        };
+        let concurrent = async { tokio::join!(drain.pass(), bind) };
+        let (pass, bound) = tokio::select! {
+            results = concurrent => results,
+            closed = connection => {
+                closed.context("bind lock observer connection failed")?;
+                anyhow::bail!("bind lock observer closed early");
+            }
+        };
+        bound?;
+        assert_eq!(pass?, (1, 0));
+        assert!(!queued.exists());
+        assert_eq!(fixture.pane().await?, json!(["live", null]));
         Ok(())
     })
 }
