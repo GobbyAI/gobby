@@ -315,6 +315,9 @@ async fn a_plain_model_is_no_endpoint() {
     for model in ["opus", "claude-opus", "qwen/endpoint:x"] {
         assert!(matches!(prepare(&rig.state, model).await, Ok(None)));
     }
+    for model in ["-p", "a\nb"] {
+        assert!(matches!(prepare(&rig.state, model).await, Err(MODEL_NAME)));
+    }
     assert!(rig.log().is_empty());
 }
 
