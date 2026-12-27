@@ -57,9 +57,12 @@ import json
 import os
 import signal
 import sys
+import traceback
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from tests.contracts import http_corpus, pilot_policy
+from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
 
@@ -73,10 +76,28 @@ operator = {"Authorization": "Bearer " + os.environ["MEMORY_REPLAY_OPERATOR_KEY"
 mcp_caller = os.environ.get("MEMORY_REPLAY_MCP_CALLER")
 scratch = home / "memory-replay"
 scratch.mkdir()
+policy = pilot_policy.load_policy()
+refusal_tables = (
+    ("memories", ["id"], [
+        "id", "project_id", "content", "is_global", "tags", "updated_at", "deleted_at",
+        "dream_action", "graph_processed", "graph_status", "graph_attempts", "vector_needs_reindex",
+    ]),
+    ("memory_dream_runs", ["id"], ["id", "status", "checkpoint", "updated_at"]),
+    ("memory_dream_snapshots", ["id"], ["id", "run_id", "memory_id", "action", "applied"]),
+    ("memory_crossrefs", ["source_id", "target_id"], ["source_id", "target_id", "similarity"]),
+)
 for path in paths:
     case = json.loads(Path(path).read_text())
     name = case["name"]
     try:
+        if marker := case.get("expected_inline_memory"):
+            # Park the global fixture until the inline case so it cannot change other recordings.
+            with run.connect() as connection:
+                connection.execute(
+                    "INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type) "
+                    "VALUES (gen_random_uuid(), %s, true, 'fact', %s, 'user')",
+                    (os.environ["MEMORY_REPLAY_SEED_PROJECT"], marker),
+                )
         if mcp_caller and case["kind"] == "mcp":
             case["credential"] = mcp_caller
             if mcp_caller == "agent_run:caller":
@@ -85,37 +106,63 @@ for path in paths:
                     if principal.get("label") == "caller":
                         principal["kind"] = "agent_run"
             elif case["invocation"]["tool"] == "review_task_memories":
-                case["response"] = {"success": False, "error_code": "missing_session_identity"}
-        actual, _ = observe_template(run, daemon, case, operator=operator, scratch=scratch)
-        response = actual["response"]
+                case["response"] = {
+                    "success": False,
+                    "error_code": "missing_session_identity",
+                    "error": "review_task_memories requires the calling session identity.",
+                }
         expected = case["response"]
-        key = "status" if case["kind"] == "http" else "success"
-        observed = response.get(key)
-        if observed != expected.get(key):
-            inactive = response.get("error") == "Memory tools are not active"
-            outcome = "native_memory_inactive" if inactive else "answer_mismatch"
-            result = {"outcome": outcome, "observed": observed, "expected": expected.get(key)}
+        refused = (
+            expected["status"] >= 400 if case["kind"] == "http" else expected["success"] is False
+        )
+        if refused:
+            # Recorder snapshots follow seeding, so the assertions isolate request effects.
+            case.setdefault("db_delta", []).extend(
+                {"table": table, "key": key, "columns": columns, "order": "set",
+                 "recorded": {"added": [], "removed": [], "changed": []}}
+                for table, key, columns in refusal_tables
+            )
+        actual, tags = observe_template(
+            run, daemon, case, operator=operator, scratch=scratch,
+            after_pass_observation=policy["after_pass_observation"],
+            response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
+        )
+        response = actual["response"]
+        if marker := case.get("expected_inline_memory"):
+            text = response.get("body", {}).get("hookSpecificOutput", {}).get("additionalContext", "")
+            passed = response["status"] == 200 and '<memory-index trigger="turn">' in text and marker in text
+            result = {"outcome": "passed" if passed else "native_inline_memory_missing"}
         else:
-            payload_key = "body" if key == "status" else "result"
-            required = expected.get(payload_key)
-            payload = response.get(payload_key)
-            if isinstance(required, dict):
-                missing = sorted(required.keys() - (payload.keys() if isinstance(payload, dict) else set()))
-            else:
-                missing = []
-            result = {"outcome": "passed"} if not missing else {"outcome": "missing_fields", "fields": missing}
-            if key == "status" and observed >= 400 and isinstance(required, dict) and isinstance(payload, dict):
-                detail = required.get("detail")
-                if isinstance(detail, str) and payload.get("detail") != detail:
-                    result = {"outcome": "error_detail_mismatch", "status": observed}
-            if "error_code" in expected and response.get("error_code") != expected["error_code"]:
-                result = {"outcome": "mcp_refusal_mismatch"}
-            if marker := case.get("expected_inline_memory"):
-                text = (payload or {}).get("hookSpecificOutput", {}).get("additionalContext", "")
-                if '<memory-index trigger="turn">' not in text or marker not in text:
-                    result = {"outcome": "native_inline_memory_missing"}
+            observed = {
+                field: [entry["recorded"] for entry in actual.get(field, [])]
+                for field in ("db_delta", "side_effects")
+            }
+            verdict = http_corpus.classify_replay(case, response, {}, observed=observed)
+            result = {"outcome": verdict.outcome, "pointer": verdict.pointer}
+            expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
+            if refused and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
+                result["outcome"] = "refusal_changed_memory_rows"
+            elif sorted(tags) != expected_tags:
+                result = {"outcome": "observation_tags_mismatch"}
+            elif verdict.outcome != http_corpus.PASSED and response.get("error") == "Memory tools are not active":
+                result["outcome"] = "native_memory_inactive"
+            elif (
+                verdict.outcome != http_corpus.PASSED
+                and case["kind"] == "http"
+                and expected["status"] != 404
+                and response["status"] == 404
+                and response.get("body") == {"detail": "Not Found"}
+            ):
+                result["outcome"] = "unclaimed_memory_http"
     except Exception as error:
-        result = {"outcome": "recorder_error", "type": type(error).__name__}
+        result = {
+            "outcome": "recorder_error",
+            "type": type(error).__name__,
+            "trace": [
+                f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
+                for frame in traceback.extract_tb(error.__traceback__)
+            ],
+        }
     print(json.dumps({"name": name, **result}), flush=True)
 "#;
 const ADMISSION_CLASSES: &[(&str, &str)] = &[
@@ -393,6 +440,7 @@ fn replay_recorded_cases(
         .env("GOBBY_TEST_PROTECT", "1")
         .env("DATABASE_URL", std::env::var("DATABASE_URL")?)
         .env("MEMORY_REPLAY_DATABASE_URL", target.database_url)
+        .env("MEMORY_REPLAY_SEED_PROJECT", SEED_PROJECT_ID)
         .env("MEMORY_REPLAY_OPERATOR_KEY", target.operator_key)
         .args(["-c", RECORD_CASES, target.url, &target.ws_port.to_string()])
         .arg(target.project)
@@ -785,13 +833,8 @@ fn seed_startup(database_url: &str) -> Result<()> {
     Ok(())
 }
 
-fn seed_inline_memory(database_url: &str) -> Result<()> {
+fn seed_inline_memory_rule(database_url: &str) -> Result<()> {
     let mut db = connect_readwrite_without_grant(database_url)?;
-    db.execute(
-        "INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, rationale)
-         VALUES (gen_random_uuid(), NULL, true, 'fact', $1, 'user', 'Synthetic memory rule probe')",
-        &[&INLINE_MEMORY],
-    )?;
     let rule = json!({
         "event": "before_tool",
         "effects": [{
@@ -901,7 +944,7 @@ fn replay_without_worker(
 ) -> Result<Vec<Value>> {
     seed_startup(database_url)?;
     if mcp_caller.is_none() {
-        seed_inline_memory(database_url)?;
+        seed_inline_memory_rule(database_url)?;
     }
     let dependencies = MemoryDependencies::start()?;
     let serve = NoWorker::start(database_url, hub, &dependencies)?;
@@ -942,28 +985,61 @@ fn replay_without_worker(
     result
 }
 
-#[test]
-fn recorded_memory_rows_work_without_the_python_backend() -> Result<()> {
-    let mut failures = Vec::new();
-    for (mode, hub) in [("hub", true), ("standalone", false)] {
-        for caller in [
-            None,
-            Some("agent_run:caller"),
-            Some("api_key:minted"),
-            Some("cookie:caller"),
-        ] {
-            let Some(database) = ready_database() else {
-                return Ok(());
-            };
-            failures.extend(
-                replay_without_worker(database.url(), hub, caller)?
-                    .into_iter()
-                    .map(|receipt| json!({"mode": mode, "caller": caller, "receipt": receipt})),
-            );
-        }
+fn assert_workerless_replay(hub: bool, caller: Option<&str>) -> Result<()> {
+    let database = ready_database().context("Memory replay requires the isolated test database")?;
+    let failures = replay_without_worker(database.url(), hub, caller)?;
+    let mut counts = BTreeMap::new();
+    for receipt in &failures {
+        let outcome = receipt["outcome"]
+            .as_str()
+            .context("memory receipt outcome")?;
+        *counts.entry(outcome).or_insert(0) += 1;
     }
-    assert!(failures.is_empty(), "Native memory receipts: {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "Native memory outcomes: {counts:?}\nReceipts: {failures:?}"
+    );
     Ok(())
+}
+
+#[test]
+fn workerless_hub_session() -> Result<()> {
+    assert_workerless_replay(true, None)
+}
+
+#[test]
+fn workerless_hub_managed_agent() -> Result<()> {
+    assert_workerless_replay(true, Some("agent_run:caller"))
+}
+
+#[test]
+fn workerless_hub_api_key() -> Result<()> {
+    assert_workerless_replay(true, Some("api_key:minted"))
+}
+
+#[test]
+fn workerless_hub_cookie() -> Result<()> {
+    assert_workerless_replay(true, Some("cookie:caller"))
+}
+
+#[test]
+fn workerless_standalone_session() -> Result<()> {
+    assert_workerless_replay(false, None)
+}
+
+#[test]
+fn workerless_standalone_managed_agent() -> Result<()> {
+    assert_workerless_replay(false, Some("agent_run:caller"))
+}
+
+#[test]
+fn workerless_standalone_api_key() -> Result<()> {
+    assert_workerless_replay(false, Some("api_key:minted"))
+}
+
+#[test]
+fn workerless_standalone_cookie() -> Result<()> {
+    assert_workerless_replay(false, Some("cookie:caller"))
 }
 
 #[test]
@@ -990,7 +1066,9 @@ fn recorded_memory_rows_use_the_worker_on_proxy() -> Result<()> {
             database_url: gateway.database_url(),
             operator_key: &gateway.operator_key(),
         },
-        recorded_cases()?.into_values(),
+        recorded_cases()?
+            .into_values()
+            .chain(http_admission_cases()?.into_values()),
         None,
         None,
     );
