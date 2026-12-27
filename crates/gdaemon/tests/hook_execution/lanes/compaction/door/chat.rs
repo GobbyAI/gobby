@@ -1,6 +1,6 @@
-//! A web chat's compaction through the in-process route (#27267). Python's chat evaluates the
-//! rules at once and runs nothing else (servers/websocket/chat/_lifecycle.py). The hold for a
-//! transcript boundary and the seat's effects belong to a terminal's hook.
+//! A web chat's compaction through the in-process route (#27267). Like Python's chat, it runs the
+//! rules and the handler at once (servers/websocket/chat/_lifecycle.py). The hold for a
+//! transcript boundary, the composer submit and `awaiting_handoff` belong to a terminal's hook.
 
 use std::path::PathBuf;
 
@@ -99,19 +99,7 @@ impl Conversation {
 
     /// Runs one chat event in process and returns the answer.
     fn chat(&self, event: HookEventType, extra: Value) -> Result<Map<String, Value>> {
-        let delivery =
-            Delivery::claude(event.as_str(), EpochScope::Local, self.input(extra)).header(SESSION);
-        let trusted = LifecycleIdentity {
-            session: uuid(SESSION)?,
-            chat_mode: None,
-        };
-        run(async {
-            self.door
-                .execute_lifecycle(delivery.admitted(), trusted)
-                .await
-                .map(|run| run.outcome.response)
-                .map_err(|error| anyhow!("the chat's {event:?} was refused: {error:?}"))
-        })
+        chat(&self.door, event, self.input(extra))
     }
 
     /// Delivers one hook of the terminal's CLI.
@@ -121,6 +109,21 @@ impl Conversation {
             .map(drop)
             .map_err(|error| anyhow!("the terminal's {hook} was refused: {error:?}"))
     }
+}
+
+/// Runs one chat event through `door` in process and returns the answer.
+fn chat(door: &HookExecution, event: HookEventType, input: Value) -> Result<Map<String, Value>> {
+    let delivery = Delivery::claude(event.as_str(), EpochScope::Local, input).header(SESSION);
+    let trusted = LifecycleIdentity {
+        session: uuid(SESSION)?,
+        chat_mode: None,
+    };
+    run(async {
+        door.execute_lifecycle(delivery.admitted(), trusted)
+            .await
+            .map(|run| run.outcome.response)
+            .map_err(|error| anyhow!("the chat's {event:?} was refused: {error:?}"))
+    })
 }
 
 fn trigger(name: Option<&str>) -> Value {
@@ -191,38 +194,89 @@ fn a_chat_leaves_a_terminals_held_compaction_alone() -> Result<()> {
     Ok(())
 }
 
-/// A chat has no seat to hand off: its compaction publishes no attention, records no submit,
-/// leaves the status and asks for no summary. The terminal's own rows above pin all four for a
-/// manual compaction. RED: a manual one has all four.
+/// Whatever its trigger, a chat's compaction reports attention and asks for one summary. Two
+/// deliberate differences from Python: a chat typed nothing in a composer, so it records no
+/// submit, and it has no terminal to continue a handoff, so its status stays. RED: a held one
+/// reports nothing, and a manual one records a submit and waits for a handoff.
 #[test]
-fn a_chats_compaction_has_no_terminal_effect() -> Result<()> {
+fn a_chats_compaction_reports_and_summarizes_without_a_handoff() -> Result<()> {
     let mut seen = Vec::new();
     for name in TRIGGERS {
-        let calls = Arc::new(Calls::default());
-        let seat = Conversation::new(Some(Arc::new(Doubles(Arc::clone(&calls)))))?;
-        seat.chat(HookEventType::PreCompact, trigger(name))?;
-        let status: String = connect_readwrite_without_grant(seat.hub.database.url())?
-            .query_one(
-                "SELECT status FROM sessions WHERE id = $1::text::uuid",
-                &[&SESSION],
-            )?
-            .get(0);
-
-        let counting = Counting::default();
-        let counted = Conversation::new(Some(Arc::new(counting.clone())))?;
-        // This double reads no transcript, so the event names none.
-        let mut unread = trigger(name);
-        unread["transcript_path"] = Value::Null;
-        counted.chat(HookEventType::PreCompact, unread)?;
-        seen.push((
-            name,
-            status,
-            calls.submits.load(Ordering::Relaxed),
-            counting.0.attention.load(Ordering::Relaxed),
-            counting.0.summaries.load(Ordering::Relaxed),
-        ));
+        let effects = effects(trigger(name), |conversation, extra| {
+            conversation
+                .chat(HookEventType::PreCompact, extra)
+                .map(drop)
+        })?;
+        seen.push((name, effects));
     }
-    let expected = TRIGGERS.map(|name| (name, "interrupted".to_owned(), 0, 0, 0));
+    let expected = TRIGGERS.map(|name| (name, ("interrupted".to_owned(), 0, 1, 1)));
     assert_eq!(seen, expected);
+    Ok(())
+}
+
+/// The seat's status after one compaction, then its submits, attention reports and summaries.
+fn effects(
+    extra: Value,
+    deliver: impl Fn(&Conversation, Value) -> Result<()>,
+) -> Result<(String, usize, usize, usize)> {
+    let calls = Arc::new(Calls::default());
+    let seat = Conversation::new(Some(Arc::new(Doubles(Arc::clone(&calls)))))?;
+    deliver(&seat, extra.clone())?;
+    let status = connect_readwrite_without_grant(seat.hub.database.url())?
+        .query_one(
+            "SELECT status FROM sessions WHERE id = $1::text::uuid",
+            &[&SESSION],
+        )?
+        .get(0);
+
+    let counting = Counting::default();
+    let counted = Conversation::new(Some(Arc::new(counting.clone())))?;
+    // This double reads no transcript, so the event names none.
+    let mut unread = extra;
+    unread["transcript_path"] = Value::Null;
+    deliver(&counted, unread)?;
+    Ok((
+        status,
+        calls.submits.load(Ordering::Relaxed),
+        counting.0.attention.load(Ordering::Relaxed),
+        counting.0.summaries.load(Ordering::Relaxed),
+    ))
+}
+
+/// The route comes from the daemon's own call alone. A hook through the HTTP door that names
+/// itself a chat stays a terminal's: its automatic compaction is held, and its manual one hands
+/// the seat off. Control: read the route from the payload.
+#[test]
+fn a_terminals_hook_that_names_itself_a_chat_stays_a_terminals() -> Result<()> {
+    let claimed = |trigger: &str| {
+        let names = json!({"session_type": "web_chat", "hook_route": "chat"});
+        let mut extra = names.clone();
+        extra["trigger"] = json!(trigger);
+        extra["metadata"] = names;
+        extra
+    };
+    let conversation = Conversation::new(None)?;
+    conversation.terminal("pre-compact", claimed("auto"))?;
+    assert!(conversation.heard.events().is_empty(), "it is held");
+
+    let effects = effects(claimed("manual"), |conversation, extra| {
+        conversation.terminal("pre-compact", extra)
+    })?;
+    assert_eq!(effects, ("awaiting_handoff".to_owned(), 1, 1, 1));
+    Ok(())
+}
+
+/// A chat's PostCompact runs its handler at once and only once. No chat host sends one today.
+/// RED: it is held, so the usage stays and no boundary is reported.
+#[test]
+fn a_chats_post_compact_clears_the_usage_and_reports_one_boundary() -> Result<()> {
+    let door = Door::new("claude")?;
+    let post = compact_input(&door.hub, "PostCompact", "auto");
+    chat(&door.door, HookEventType::PostCompact, post)?;
+    let at_once = (door.usage()?, door.boundaries());
+    let call = hub_tool_call(&door.hub.project_dir);
+    chat(&door.door, HookEventType::BeforeTool, call)?;
+    let later = (door.usage()?, door.boundaries());
+    assert_eq!((at_once, later), ((cleared(), 1), (cleared(), 1)));
     Ok(())
 }
