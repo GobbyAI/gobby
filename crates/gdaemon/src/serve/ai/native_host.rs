@@ -50,11 +50,16 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const MAX_COMMAND_TIME: Duration = Duration::from_secs(300);
 
+#[cfg(all(test, unix))]
+type TransportFixture = Arc<dyn Fn(Destination) -> AiHttpTransport + Send + Sync>;
+
 pub(super) struct NativeHost {
     config: SnapshotReceiver,
     secrets: Arc<dyn SecretSource>,
     tls: ClientConfig,
     search_path: Option<OsString>,
+    #[cfg(all(test, unix))]
+    test_transport: Option<TransportFixture>,
 }
 
 impl NativeHost {
@@ -71,10 +76,16 @@ impl NativeHost {
             secrets,
             tls,
             search_path: absolute_search_path(),
+            #[cfg(all(test, unix))]
+            test_transport: None,
         })
     }
 
     fn transport(&self, destination: Destination) -> AiHttpTransport {
+        #[cfg(all(test, unix))]
+        if let Some(transport) = &self.test_transport {
+            return transport(destination);
+        }
         AiHttpTransport::new(
             vec![destination],
             Arc::new(SystemResolver),
@@ -443,6 +454,7 @@ mod tests {
     struct EndpointAnswers {
         addresses: Vec<SocketAddr>,
         calls: AtomicUsize,
+        release: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl Resolve for EndpointAnswers {
@@ -454,8 +466,46 @@ mod tests {
             assert_eq!(host, "model.fixture.invalid");
             assert_eq!(port, 8443);
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async { Ok(self.addresses.clone()) })
+            Box::pin(async {
+                if let Some(release) = &self.release {
+                    release.notified().await;
+                }
+                Ok(self.addresses.clone())
+            })
         }
+    }
+
+    fn generation_request(url: String) -> HostRequest {
+        HostRequest {
+            method: Method::POST,
+            url,
+            headers: [(AUTHORIZATION, "Bearer fixture-key".parse().unwrap())]
+                .into_iter()
+                .collect(),
+            body: bytes::Bytes::from_static(b"fixture prompt"),
+            timeouts: gobby_ai::host::HostTimeouts {
+                connect: Duration::from_secs(2),
+                read: Duration::from_secs(2),
+            },
+        }
+    }
+
+    fn generation_fixture(
+        active: SnapshotReceiver,
+        resolver: Arc<EndpointAnswers>,
+        peer: impl Fn(SocketAddr) -> SocketAddr + Send + Sync + 'static,
+        tls: Option<ClientConfig>,
+    ) -> NativeHost {
+        let mut host = NativeHost::new(active, Arc::new(DormantAiHost)).unwrap();
+        let tls = tls.unwrap_or_else(|| host.tls.clone());
+        let peer = Arc::new(peer);
+        host.test_transport = Some(Arc::new(move |destination| {
+            let mut transport =
+                AiHttpTransport::new(vec![destination], resolver.clone(), tls.clone(), 64);
+            transport.test_peer = Some(peer.clone());
+            transport
+        }));
+        host
     }
 
     async fn checked_endpoint(
@@ -472,6 +522,7 @@ mod tests {
                 .map(|ip| SocketAddr::new(ip.parse().expect("fixture address"), 8080))
                 .collect(),
             calls: AtomicUsize::new(0),
+            release: None,
         };
         let result = match endpoint_destination(&mut active, &snapshot, "fixture") {
             Some(destination) => validate_destination(&destination, &resolver).await,
@@ -602,6 +653,159 @@ mod tests {
         let second = active.borrow().clone().expect("replacement configuration");
         assert!(endpoint_destination(&mut active, &first, "fixture").is_none());
         assert!(endpoint_destination(&mut active, &second, "fixture").is_some());
+    }
+
+    #[tokio::test]
+    async fn configured_generation_refuses_a_different_origin_before_resolution() {
+        let (publisher, active) = watch::channel(None);
+        publish_endpoint(&publisher, 1, "https://model.fixture.invalid:8443/v1");
+        let snapshot = active.borrow().clone().unwrap();
+        let resolver = Arc::new(EndpointAnswers {
+            addresses: Vec::new(),
+            calls: AtomicUsize::new(0),
+            release: None,
+        });
+        let host = generation_fixture(
+            active,
+            resolver.clone(),
+            |_| panic!("unexpected dial"),
+            None,
+        );
+        for target in [
+            "http://model.fixture.invalid:8443/v1",
+            "https://other.fixture.invalid:8443/v1",
+            "https://model.fixture.invalid:9443/v1",
+        ] {
+            let result = host
+                .send_generation(
+                    &snapshot,
+                    "fixture",
+                    true,
+                    generation_request(target.into()),
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Err(GenerationTransportError::Hop(TransportError::Other(message)))
+                    if message == REFUSED_DESTINATION
+            ));
+        }
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn replacing_configuration_cancels_generation_while_resolving() {
+        let base = "https://model.fixture.invalid:8443/v1";
+        let (publisher, active) = watch::channel(None);
+        publish_endpoint(&publisher, 1, base);
+        let snapshot = active.borrow().clone().unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let resolver = Arc::new(EndpointAnswers {
+            addresses: vec!["8.8.8.8:8080".parse().unwrap()],
+            calls: AtomicUsize::new(0),
+            release: Some(release.clone()),
+        });
+        let host = generation_fixture(
+            active,
+            resolver.clone(),
+            |_| panic!("stale request dialled"),
+            None,
+        );
+        let mut pending =
+            host.send_generation(&snapshot, "fixture", true, generation_request(base.into()));
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+        publish_endpoint(&publisher, 2, base);
+        release.notify_one();
+        assert!(matches!(
+            pending.await,
+            Err(GenerationTransportError::AuthorityRefused)
+        ));
+    }
+
+    #[tokio::test]
+    async fn configured_private_https_verifies_certificate_before_sending_payload() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        use crate::front_door::tls::{pinned_client_config, server_config};
+
+        let base = "https://model.fixture.invalid:8443/v1";
+        let (publisher, active) = watch::channel(None);
+        publish_endpoint(&publisher, 1, base);
+        let snapshot = active.borrow().clone().unwrap();
+        for (name, trusted, allowed) in [
+            ("model.fixture.invalid", true, true),
+            ("other.fixture.invalid", true, false),
+            ("model.fixture.invalid", false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let fixture = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+            let cert = fixture.cert.pem();
+            let key = fixture.key_pair.serialize_pem();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+                server_config(cert.as_bytes(), key.as_bytes()).unwrap(),
+            ));
+            let resolver = Arc::new(EndpointAnswers {
+                addresses: vec!["10.1.2.3:8080".parse().unwrap()],
+                calls: AtomicUsize::new(0),
+                release: None,
+            });
+            let host = generation_fixture(
+                active.clone(),
+                resolver.clone(),
+                move |peer| {
+                    assert_eq!(peer, "10.1.2.3:8443".parse().unwrap());
+                    address
+                },
+                trusted.then(|| pinned_client_config(cert.as_bytes()).unwrap()),
+            );
+            let server = tokio::time::timeout(Duration::from_secs(2), async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let Ok(tls) = acceptor.accept(socket).await else {
+                    return false;
+                };
+                let mut tls = BufReader::new(tls);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(tls.read_line(&mut headers).await.unwrap(), 0);
+                }
+                assert!(headers.starts_with("POST /v1 HTTP/1.1\r\n"));
+                assert!(headers.contains("authorization: Bearer fixture-key\r\n"));
+                let mut prompt = [0; b"fixture prompt".len()];
+                tls.read_exact(&mut prompt).await.unwrap();
+                assert_eq!(&prompt, b"fixture prompt");
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+                tls.shutdown().await.unwrap();
+                true
+            });
+            let (result, received) = tokio::join!(
+                host.send_generation(&snapshot, "fixture", true, generation_request(base.into())),
+                server
+            );
+            if allowed {
+                assert_eq!(
+                    result.expect("trusted private endpoint").body.as_ref(),
+                    b"ok"
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(GenerationTransportError::Hop(TransportError::Connect(message)))
+                        if message == crate::ai_transport::TLS_FAILED
+                ));
+            }
+            assert_eq!(received.expect("fixture attempted TLS"), allowed);
+            assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[tokio::test]

@@ -214,6 +214,8 @@ pub struct AiHttpTransport {
     tls: TlsConnector,
     max_body: usize,
     closed: watch::Sender<bool>,
+    #[cfg(test)]
+    pub(crate) test_peer: Option<Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>>,
 }
 
 impl AiHttpTransport {
@@ -233,6 +235,8 @@ impl AiHttpTransport {
             tls: TlsConnector::from(Arc::new(tls)),
             max_body,
             closed: watch::Sender::new(false),
+            #[cfg(test)]
+            test_peer: None,
         }
     }
 
@@ -305,6 +309,8 @@ impl AiHttpTransport {
 
     async fn connect(&self, destination: &Destination) -> Result<TcpStream, TransportError> {
         for peer in validate_destination(destination, self.resolver.as_ref()).await? {
+            #[cfg(test)]
+            let peer = self.test_peer.as_ref().map_or(peer, |select| select(peer));
             if let Ok(stream) = TcpStream::connect(peer).await {
                 return Ok(stream);
             }
