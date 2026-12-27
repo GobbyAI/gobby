@@ -135,12 +135,15 @@ fn clear_refuses_an_ineligible_row_and_rolls_back_a_failed_write() -> Result<()>
         assert!(!clear_chat(&pool, sink.clone()).await?);
         as_chat(&pool).await?;
         let (before, _) = prepare_row(&pool).await?;
-        pool.transaction(None, async |tx| {
-            assert!(!clear(tx, SESSION, Uuid::new_v4(), sink.clone()).await?);
-            assert!(!clear(tx, Uuid::new_v4(), PROJECT, sink.clone()).await?);
-            Ok::<_, TransactionError>(())
-        })
-        .await?;
+        let other = Uuid::new_v4();
+        for (session, project) in [(SESSION, other), (other, PROJECT)] {
+            let cleared = pool
+                .transaction(None, async |tx| {
+                    clear(tx, session, project, sink.clone()).await
+                })
+                .await?;
+            assert!(!cleared);
+        }
 
         let (owner, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
         let connection = tokio::spawn(connection);

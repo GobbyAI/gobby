@@ -353,15 +353,18 @@ fn approval_refuses_wrong_owner_and_ended_rows() -> Result<()> {
             })
             .await?;
             as_chat(&pool).await?;
-            pool.transaction(None, async |tx| {
-                assert!(!approve(tx, SESSION, other, KEY).await?);
-                assert!(!approve(tx, other, PROJECT, KEY).await?);
-                if status != "active" {
-                    assert!(!approve(tx, SESSION, PROJECT, KEY).await?);
-                }
-                Ok::<_, TransactionError>(())
-            })
-            .await?;
+            for (session, project) in [(SESSION, other), (other, PROJECT)] {
+                let approved = pool
+                    .transaction(None, async |tx| approve(tx, session, project, KEY).await)
+                    .await?;
+                assert!(!approved);
+            }
+            if status != "active" {
+                let approved = pool
+                    .transaction(None, async |tx| approve(tx, SESSION, PROJECT, KEY).await)
+                    .await?;
+                assert!(!approved);
+            }
             assert_eq!(stored(&pool).await?, before);
             Ok(())
         })?;
