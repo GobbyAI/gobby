@@ -1,4 +1,4 @@
-version: "2.1.0"
+version: "2.2.0"
 tags: [plan-mode, enforcement, gobby, default]
 
 # plan_files lists where each provider keeps its plan files. Edit it to allow other places.
@@ -8,24 +8,50 @@ tags: [plan-mode, enforcement, gobby, default]
 # - A provider without an entry has no plan files in its folder.
 # - A wide entry admits more than plans: '~/.claude/*.md' also admits CLAUDE.md, and
 #   '~/.claude/agents/*.md' admits agent files. Both instruct later sessions.
+#
+# Shell commands: the first rule judges those Gobby recognizes as writes. It lets the ones
+# Gobby cannot judge run, such as tests, builds and scripts, and a script can write anywhere.
+# To refuse them too, enable block-unproven-shell-plan-mode. An update keeps your choice.
 rules:
   block-edits-plan-mode:
-    description: "Block file edits during plan mode except plan files and scratch paths"
+    description: "Block file edits and recognized shell writes during plan mode except plan files and scratch paths"
     event: before_tool
     enabled: true
     priority: 20
     when: >
       variables.get('plan_mode')
-      and not plan_write_paths_allowed(tool_input, source, plan_files={
+      and (event.data.get('tool_name') != 'Bash'
+      or event.data.get('canonical_tool_kind') == 'write')
+      and (event.data.get('canonical_repo_mutation_scope_unknown')
+      or (not plan_write_paths_allowed(
+      {'file_paths': event.data.get('canonical_file_paths')}
+      if event.data.get('tool_name') == 'Bash' else tool_input, source, plan_files={
       'claude': ['~/.claude/plans/*.md'],
       'droid': ['~/.factory/specs/*.md'],
       'grok': ['~/.grok/sessions/*/{conversation}/plan.md'],
       'agy': ['~/.gemini/antigravity-cli/brain/{conversation}/*.md']})
-      and not write_paths_within(event.data, tool_input, agent_workspace_write_dirs(variables))
+      and not write_paths_within(event.data, tool_input, agent_workspace_write_dirs(variables))))
     effects:
       - type: block
-        tools: [Edit, Write, NotebookEdit]
+        tools: [Edit, Write, NotebookEdit, Bash]
         reason: |
           Use the writable surfaces while plan mode is active: a project plan file, your
           provider's own plan file, OS temp, or your agent workspace. Every target in a
-          multi-file operation must qualify. Other edits resume after ExitPlanMode.
+          multi-file operation must qualify. A shell write is also refused when Gobby cannot
+          tell its target, for example a variable, and a file it reads can count as a target.
+          Use the Write tool with a plan file path. Other edits resume after ExitPlanMode.
+
+  block-unproven-shell-plan-mode:
+    description: "Block shell commands during plan mode unless they are proven read-only"
+    event: before_tool
+    enabled: false
+    priority: 20
+    when: >
+      variables.get('plan_mode') and not event.data.get('canonical_read_only', False)
+    effects:
+      - type: block
+        tools: [Bash, Monitor]
+        reason: |
+          Only shell commands that Gobby can prove read-only run while plan mode is active.
+          Write plan files with the Write tool. Tests, builds and scripts resume after
+          ExitPlanMode.
