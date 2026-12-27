@@ -652,32 +652,11 @@ impl SpawnHost {
                     self.release_settled_placement(&attempt).await;
                     if let Some(mut prompt) = launch {
                         let deadline = Instant::now() + PROMPT_WINDOW;
-                        match prompt.deliver(deadline).await {
-                            LaunchPromptDelivery::Confirmed(proof) => {
-                                if !self
-                                    .commit_prompt(
-                                        &prompt,
-                                        &attempt,
-                                        args.claim,
-                                        &proof.terminal,
-                                        Some(&proof),
-                                    )
-                                    .await
-                                {
-                                    drop(prompt);
-                                    self.end_unsubmitted_launch(
-                                        &attempt,
-                                        Some(proof.terminal),
-                                        LAUNCH_PROMPT_UNCONFIRMED,
-                                        clean_isolation,
-                                    )
-                                    .await;
-                                    let _ = response.send(RemoteAnswer::PromptFailed(
-                                        LAUNCH_PROMPT_UNCONFIRMED,
-                                    ));
-                                    return;
-                                }
-                            }
+                        match self
+                            .deliver_and_settle_prompt(&prompt, &attempt, args.claim, deadline)
+                            .await
+                        {
+                            LaunchPromptDelivery::Confirmed(_) => {}
                             LaunchPromptDelivery::OperatorDraft(bound) => {
                                 prompt.retire_artifact();
                                 let _ =
@@ -752,6 +731,27 @@ impl SpawnHost {
                 .await;
                 let _ = response.send(RemoteAnswer::Refused);
             }
+        }
+    }
+
+    async fn deliver_and_settle_prompt(
+        &self,
+        prompt: &LaunchRegistration<'_>,
+        attempt: &Attempt,
+        claim: bool,
+        delivery_deadline: Instant,
+    ) -> LaunchPromptDelivery {
+        let delivery = prompt.deliver(delivery_deadline).await;
+        let LaunchPromptDelivery::Confirmed(proof) = delivery else {
+            return delivery;
+        };
+        if self
+            .commit_prompt(prompt, attempt, claim, &proof.terminal, Some(&proof))
+            .await
+        {
+            LaunchPromptDelivery::Confirmed(proof)
+        } else {
+            LaunchPromptDelivery::Unconfirmed(proof.terminal)
         }
     }
 
@@ -850,6 +850,22 @@ impl SpawnHost {
         proof: Option<&LaunchProof>,
     ) -> anyhow::Result<bool> {
         settle::finish_prompt(tx, &prompt_test_attempt(identity), false, bound, proof).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_deliver_and_settle_prompt(
+        &self,
+        prompt: &LaunchRegistration<'_>,
+        identity: crate::hub_launch::composition::LaunchIdentity,
+        delivery_deadline: Instant,
+    ) -> LaunchPromptDelivery {
+        self.deliver_and_settle_prompt(
+            prompt,
+            &prompt_test_attempt(identity),
+            false,
+            delivery_deadline,
+        )
+        .await
     }
 
     async fn end_unsubmitted_launch(

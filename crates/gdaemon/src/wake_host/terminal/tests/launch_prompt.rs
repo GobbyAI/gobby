@@ -248,6 +248,8 @@ async fn launch_submit_does_not_confirm_when_the_final_reply_fails() -> Result<(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartCaller {
     Cli,
+    CliWithoutClaim,
+    CliReplay,
     Managed,
     FreshManaged,
     DifferentLiveOwner,
@@ -261,6 +263,15 @@ enum StartCaller {
     ClaimWithOtherRun,
     BlockedSubmit,
     ReplyFailure,
+}
+
+#[tokio::test]
+async fn an_unclaimed_or_replayed_cli_start_does_not_signal_launch() -> Result<()> {
+    for caller in [StartCaller::CliWithoutClaim, StartCaller::CliReplay] {
+        let (started, _) = door_start(true, caller).await?;
+        assert!(!started, "{caller:?}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -290,7 +301,11 @@ async fn door_start(
         caller,
         StartCaller::ClaimWithoutRun | StartCaller::ClaimWithOtherRun
     );
-    let managed = caller != StartCaller::Cli && !wrong_bound_run;
+    let managed = !wrong_bound_run
+        && !matches!(
+            caller,
+            StartCaller::Cli | StartCaller::CliWithoutClaim | StartCaller::CliReplay
+        );
     let verified = managed && caller != StartCaller::HeaderOnly;
     let admitted = matches!(
         caller,
@@ -472,9 +487,10 @@ async fn door_start(
                 iat: 0,
                 exp: i64::MAX,
             }),
-            key_machine: (!managed).then(|| LOCAL.to_string()),
+            key_machine: (!managed && caller != StartCaller::CliWithoutClaim)
+                .then(|| LOCAL.to_string()),
             agent_run: managed,
-            replayed: caller == StartCaller::Replay,
+            replayed: matches!(caller, StartCaller::Replay | StartCaller::CliReplay),
             interaction_authority: None,
             peer: (caller != StartCaller::NoPeer).then(|| peer.clone()),
             scope: EpochScope::Local,
@@ -744,6 +760,93 @@ async fn launch_prompt_pastes_exact_multiline_once_after_its_authenticated_start
         LaunchPromptOutcome::NotReady
     );
     assert_eq!(rig.pane.writes(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_launch_prompt_settles_after_the_delivery_deadline() -> Result<()> {
+    use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+
+    let (rig, _lease) = launch_rig().await?;
+    let identity = target(&rig, 705).await?;
+    let pool = &rig.pane.pool;
+    let host = rig.host();
+    let spawn = SpawnHost::new(
+        Arc::clone(pool),
+        LOCAL,
+        Arc::new(PromptStop::default()),
+        Duration::ZERO,
+    )?;
+    let file = private_prompt(MULTILINE)?;
+    let mut prompt = host
+        .register_launch_prompt(
+            &identity,
+            SessionSource::Claude,
+            false,
+            pool.capture_fence(),
+        )
+        .context("launch registration")?;
+    host.observe_launch_start(
+        identity.child_session_id,
+        identity.project_id,
+        &start_event(&identity, "startup", SessionSource::Claude),
+        identity.run_id,
+    );
+    prompt.attach_prompt(file.path().to_owned());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let settlement = spawn.test_deliver_and_settle_prompt(&prompt, identity.clone(), deadline);
+    tokio::pin!(settlement);
+    tokio::select! {
+        _ = &mut settlement => anyhow::bail!("the launch ended before Enter"),
+        () = rig.pane.launch_entered.notified() => {}
+    }
+    let mut locker = pool.get().await?;
+    let lock = locker.transaction().await?;
+    lock.query_one(
+        "SELECT id FROM agent_runs WHERE id = $1 FOR UPDATE",
+        &[&identity.run_id],
+    )
+    .await?;
+    sleep_until(deadline - Duration::from_secs(1)).await;
+    let mut submitted = event(HookEventType::BeforeAgent);
+    submitted.source = SessionSource::Claude;
+    submitted.data.insert("prompt".into(), json!(MULTILINE));
+    host.observe_launch_submit(
+        identity.child_session_id,
+        identity.project_id,
+        &submitted,
+        identity.run_id,
+    );
+    assert!(
+        timeout_at(deadline + Duration::from_millis(200), &mut settlement)
+            .await
+            .is_err(),
+        "settlement must remain pending past the delivery deadline"
+    );
+    lock.rollback().await?;
+    assert!(matches!(
+        timeout(Duration::from_secs(5), settlement).await?,
+        launch::Delivery::Confirmed(_)
+    ));
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT resume_metadata_json ->> 'native_spawn_phase',
+           (SELECT count(*) FROM inter_session_messages
+            WHERE from_session = $2 AND to_session = $3 AND message_type = 'agent_started')
+         FROM agent_runs WHERE id = $1",
+            &[
+                &identity.run_id,
+                &identity.child_session_id,
+                &identity.parent_session_id,
+            ],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Option<String>>(0), None);
+    assert_eq!(row.get::<_, i64>(1), 1);
+    assert_eq!(rig.pane.kinds(), vec![Kind::Paste, Kind::Key]);
     Ok(())
 }
 
@@ -1698,6 +1801,20 @@ async fn launch_draft_settlement_returns_when_its_pane_is_replaced() -> Result<(
     let launch::Delivery::OperatorDraft(bound) = prompt.deliver(deadline).await else {
         anyhow::bail!("expected the old pane's operator draft");
     };
+    let outgoing_messages = async || -> Result<Vec<Uuid>> {
+        Ok(pool
+            .get()
+            .await?
+            .query(
+                "SELECT id FROM inter_session_messages WHERE from_session = $1 ORDER BY id",
+                &[&identity.child_session_id],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect())
+    };
+    let messages_before_replacement = outgoing_messages().await?;
     rig.pane
         .execute(
             "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = $1",
@@ -1715,16 +1832,15 @@ async fn launch_draft_settlement_returns_when_its_pane_is_replaced() -> Result<(
         .get()
         .await?
         .query_one(
-            "SELECT r.error, r.resume_metadata_json ->> 'native_spawn_phase', t.attempt_generation,
-            (SELECT count(*) FROM inter_session_messages WHERE from_session = $2)
+            "SELECT r.error, r.resume_metadata_json ->> 'native_spawn_phase', t.attempt_generation
          FROM agent_runs r JOIN terminals t ON t.id = r.terminal_id WHERE r.id = $1",
-            &[&identity.run_id, &identity.child_session_id],
+            &[&identity.run_id],
         )
         .await?;
     assert_eq!(row.get::<_, Option<String>>(0), None);
     assert_eq!(row.get::<_, Option<&str>>(1), Some("prompt"));
     assert_eq!(row.get::<_, i32>(2), bound.attempt_generation + 1);
-    assert_eq!(row.get::<_, i64>(3), 0);
+    assert_eq!(outgoing_messages().await?, messages_before_replacement);
     assert!(stop.0.lock().unwrap().is_empty());
     assert!(rig.pane.writes().is_empty());
     Ok(())

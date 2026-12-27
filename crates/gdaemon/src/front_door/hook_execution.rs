@@ -380,6 +380,13 @@ impl HookExecution {
             .await;
         let (transcript, transcript_permit) = transcript.unzip();
         let mut delivery_caller = replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat);
+        if scope == EpochScope::Local
+            && delivery_caller.peer.is_some()
+            && launch_run.is_none()
+            && let Some(claim) = proven.as_ref()
+        {
+            delivery_caller.cli_launch_run = claim.launch_run(&pool, &rows, hub).await;
+        }
         delivery_caller.launch_run = launch_run;
         let adapter = Arc::new(Translator {
             kind,
