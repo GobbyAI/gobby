@@ -1,6 +1,6 @@
 //! `gdaemon managed-services`: starts, stops, installs and reports the compose services.
 //!
-//! Exit 0 is success, with at most one line for the operator on stdout. Exit 1 is a refusal or
+//! Exit 0 is success, with an optional message for the operator on stdout. Exit 1 is a refusal or
 //! a failure, with its reason on stderr. For `refusal`, exit 0 means that every service is
 //! healthy.
 
@@ -179,8 +179,9 @@ fn perform(action: Action) -> Result<Option<String>, String> {
                         let _lock = installer
                             .install(InstallTarget::Qdrant { port }, &cancel)
                             .await?;
-                        hub.publish_qdrant(port).await?;
-                        Ok(Some(format!("Qdrant installed at http://localhost:{port}")))
+                        qdrant_install_message(hub.publish_qdrant(port))
+                            .await
+                            .map(Some)
                     }
                 }
             }
@@ -244,10 +245,10 @@ impl OperatorHub<'_> {
             .map_err(|_| "the hub's database_url cannot be used".into())
     }
 
-    async fn publish_qdrant(&self, port: u16) -> Result<(), String> {
+    async fn publish_qdrant(&self, port: u16) -> Result<String, String> {
         let pool = self.pool()?;
         let store = SecretStore::new(Arc::clone(&pool), self.home.to_owned());
-        let written: Result<(), config_write::ConfigWriteError> = pool
+        let written: Result<String, config_write::ConfigWriteError> = pool
             .transaction(None, async |tx| {
                 let snapshot = config_write::locked_snapshot(tx, &store).await?;
                 let row = tx
@@ -268,7 +269,7 @@ impl OperatorHub<'_> {
                         ),
                         (
                             "databases.qdrant.url".into(),
-                            Json::from(&Value::String(qdrant_url)),
+                            Json::from(&Value::String(qdrant_url.clone())),
                         ),
                     ],
                     unset: Default::default(),
@@ -286,11 +287,22 @@ impl OperatorHub<'_> {
                     },
                 )
                 .await?;
-                Ok(())
+                Ok(qdrant_url)
             })
             .await;
         written.map_err(|_| "Could not write Qdrant configuration to the hub".into())
     }
+}
+
+async fn qdrant_install_message(
+    publication: impl std::future::Future<Output = Result<String, String>>,
+) -> Result<String, String> {
+    let url = publication.await.map_err(|_| {
+        "Qdrant started, but its hub configuration could not be confirmed. Re-run this install with the same port to finish setup."
+    })?;
+    Ok(format!(
+        "Qdrant installed successfully\n  URL: {url}\n\nRestart the daemon to apply: gobby restart"
+    ))
 }
 
 fn published_qdrant_url(
