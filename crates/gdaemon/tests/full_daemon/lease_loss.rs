@@ -209,6 +209,49 @@ fn seen(home: &Path, event: &str, call: &str) -> Option<i128> {
         .map(i128::from)
 }
 
+/// Fixed phrases only: a raw body or log line may hold an address or a credential.
+const BODY_CLASSES: [&str; 6] = [
+    "Terminal manager not available",
+    "backend_refused",
+    "standby",
+    "no_live_terminal",
+    "ledger_unavailable",
+    "self_release",
+];
+const LOG_CLASSES: [&str; 11] = [
+    "backend lease lost",
+    "lease not released",
+    "lease release",
+    "worker generation retired",
+    "caller deadline",
+    "driver ended",
+    "worker readiness deadline elapsed",
+    "worker admission sealed",
+    "backend group cleanup",
+    "panicked",
+    "ERROR",
+];
+
+fn classes(text: &str, known: &[&'static str]) -> Vec<&'static str> {
+    known
+        .iter()
+        .copied()
+        .filter(|class| text.contains(class))
+        .collect()
+}
+
+fn lease_sessions(db: &mut postgres::Client) -> Vec<i32> {
+    db.query(
+        "SELECT pid FROM pg_stat_activity \
+         WHERE datname = current_database() AND application_name LIKE 'gobby-lease-v1:%'",
+        &[],
+    )
+    .expect("read the lease sessions")
+    .iter()
+    .map(|row| row.get(0))
+    .collect()
+}
+
 #[test]
 fn a_lost_lease_refuses_unsent_calls_and_leaves_no_worker() {
     let hub = test_hub().expect("DATABASE_URL is required for the lease loss timeline");
@@ -261,14 +304,53 @@ fn a_lost_lease_refuses_unsent_calls_and_leaves_no_worker() {
     let half_trip = (before.answered - before.sent) / 2;
     let anchor = before.sent + half_trip;
 
+    let lease = lease_sessions(&mut db);
     let accepted = call(&daemon, &headers, ACCEPTED);
     assert!(
         wait_for(|| seen(&home, "frame", ACCEPTED).is_some()),
         "the worker has the accepted call"
     );
+    let noticed_frame = Instant::now();
     let queued = call(&daemon, &headers, QUEUED);
     sleep(Duration::from_millis(300));
-    assert!(!queued.is_finished(), "the second call waits its turn");
+    if queued.is_finished() {
+        let accepted_finished = accepted.is_finished();
+        let lease_now = lease_sessions(&mut db);
+        let worker_now = daemon.current_worker_pid();
+        let stages: Vec<(String, String)> = db
+            .query("SELECT call, stage FROM lease_loss_probe.calls", &[])
+            .expect("read the calls")
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        let frame_ns = seen(&home, "frame", ACCEPTED).expect("the accepted frame") - anchor_ns;
+        let after_frame = |at: Instant| {
+            at.saturating_duration_since(anchor).as_secs_f64() * 1e3 - frame_ns as f64 / 1e6
+        };
+        let answer = queued.join().ok().map(|answer| {
+            json!({"status": answer.status, "body_classes": classes(&answer.body, &BODY_CLASSES),
+                   "sent_ms": after_frame(answer.sent),
+                   "answered_ms": after_frame(answer.answered)})
+        });
+        let log = fs::read_to_string(home.join("logs/daemon.log")).unwrap_or_default();
+        panic!(
+            "the second call waits its turn; EARLY ANSWER (ms from the accepted frame) {:#}",
+            json!({
+                "second_call": answer,
+                "frame_noticed_ms": after_frame(noticed_frame),
+                "accepted_answered": accepted_finished,
+                "committed_stages": stages,
+                "worker": {"before": worker, "now": worker_now},
+                "lease_sessions": {"before": lease, "now": lease_now},
+                "worker_events": events(&home),
+                "log_classes": log
+                    .lines()
+                    .map(|line| classes(line, &LOG_CLASSES))
+                    .filter(|found| !found.is_empty())
+                    .collect::<Vec<_>>(),
+            })
+        );
+    }
 
     let gone = watch(worker);
     let cut = Instant::now();
