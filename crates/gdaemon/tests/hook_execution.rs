@@ -117,6 +117,9 @@ mod proven_pane;
 #[path = "hook_execution/run_session_row.rs"]
 mod run_session_row;
 
+#[path = "hook_execution/unreadable_input.rs"]
+mod unreadable_input;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {

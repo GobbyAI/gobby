@@ -117,6 +117,43 @@ fn case_arm_boundary_preserves_write_scope() {
     }
 }
 
+/// A line continuation joins two lines, so a command that bash reads across them has the facts
+/// of its one-line form.
+#[test]
+fn a_continued_command_has_the_facts_of_its_one_line_form() {
+    let root = tempfile::tempdir().expect("temporary project");
+    let root_text = root.path().to_str().expect("UTF-8 temporary path");
+    let facts = |command: &str| {
+        let mut data = object(&json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command, "cwd": root_text},
+            "project_path": root_text,
+        }));
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root_text, &local, &mut backend);
+        normalize_tool_fields(&mut reads, &mut data, false)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok::<_, String>([
+            data.get("canonical_tool_kind").cloned(),
+            data.get("canonical_repo_mutation").cloned(),
+            data.get("canonical_file_paths").cloned(),
+            data.get("canonical_repo_mutation_scope_unknown").cloned(),
+        ])
+    };
+    for (continued, one_line) in [
+        ("echo a \\\n b > out", "echo a  b > out"),
+        (
+            "f() ( echo a$$'..\\..'\\\n ); f > out",
+            "f() ( echo a$$'..\\..' ); f > out",
+        ),
+    ] {
+        let expected = facts(one_line);
+        assert!(expected.is_ok(), "{one_line}: {expected:?}");
+        assert_eq!(facts(continued), expected, "{continued}");
+    }
+}
+
 /// A head bound times its stdin repeats past `u64` stays broad, as Python's big int does.
 #[test]
 fn overflowing_head_bound_stays_broad() {
