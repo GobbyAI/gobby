@@ -246,3 +246,107 @@ fn a_later_hook_binds_after_an_unreadable_proof() -> Result<()> {
     assert_eq!(stored(&hub)?.1["gobby_terminal_id"], json!(PANE));
     assert_pane(&hub, "active", Some(SESSION))
 }
+
+/// Row 6. A hook without an attested peer, as a replayed one, proves nothing: a stored pane stays
+/// and an unstored one is not added.
+#[test]
+fn a_hook_without_a_peer_changes_neither_key() -> Result<()> {
+    let shell = Shell::spawn(true)?;
+    for already_stored in [true, false] {
+        let own = if already_stored {
+            reported(shell.cli)
+        } else {
+            unnamed(shell.cli)
+        };
+        let hub = pane_hub("claude", "active", &own, &shell, None)?;
+
+        deliver(&hub, &reporting_hook(&hub, shell.cli).peer(None))?;
+
+        let context = stored(&hub)?.1;
+        let case = format!("stored before: {already_stored}");
+        let expected = already_stored.then(|| json!(PANE));
+        assert_eq!(
+            context.get("gobby_terminal_id"),
+            expected.as_ref(),
+            "{case}"
+        );
+        let expected = already_stored.then(|| json!(PANE_REF));
+        assert_eq!(context.get("gobby_pane_ref"), expected.as_ref(), "{case}");
+        assert_eq!(context["term_program"], json!("fixture-terminal"), "{case}");
+        assert_pane(&hub, "active", None)?;
+    }
+    Ok(())
+}
+
+/// Row 7 (PASS at RED). `CLAUDE_JOB_DIR` is inherited like the pane variables, so it says nothing
+/// about the CLI that carries it: an ordinary CLI in its own pane keeps the pane.
+#[test]
+fn an_inherited_job_directory_costs_a_cli_no_pane() -> Result<()> {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "/bin/sleep 120 & echo $!; /bin/sleep 120 & echo $!; wait",
+        ])
+        .env("CLAUDE_JOB_DIR", "/nonexistent/jobs/fixture");
+    let shell = Shell::launch(command, true)?;
+    let hub = pane_hub("claude", "active", &unnamed(shell.cli), &shell, None)?;
+
+    for _ in 0..2 {
+        deliver(&hub, &reporting_hook(&hub, shell.cli))?;
+
+        let context = stored(&hub)?.1;
+        assert_eq!(context["gobby_terminal_id"], json!(PANE));
+        assert_eq!(context["gobby_pane_ref"], json!(PANE_REF));
+        assert_pane(&hub, "active", Some(SESSION))?;
+    }
+    Ok(())
+}
+
+/// Row 7. The daemon proved this Codex seat's pane. Its hooks come from the shared worker, which
+/// reports the pane variables it inherited; they do not replace the proven pane.
+#[test]
+fn a_shared_worker_leaves_a_proven_codex_pane_alone() -> Result<()> {
+    const INHERITED: &str = "74747474-2222-4333-8444-555555555555";
+    let (seat, worker) = (Shell::spawn(true)?, Shell::spawn(true)?);
+    let own = reported(seat.cli);
+    let hub = pane_hub("codex", "active", &own, &seat, Some(SESSION))?;
+    live_pane(&hub, INHERITED, &worker, None)?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO codex_thread_hosts (machine_id, external_id, host_pid, host_create_time)
+         VALUES ($1, $2, $3, $4)",
+        &[
+            &HUB,
+            &EXTERNAL,
+            &i32::try_from(worker.cli.pid)?,
+            &worker.cli.birth,
+        ],
+    )?;
+    let mut input = hub_tool_call(&hub.project_dir);
+    input["terminal_context"] = json!({
+        "gobby_terminal_id": INHERITED,
+        "gobby_pane_ref": "0:3:0:0",
+        "term_program": "worker-terminal",
+    });
+    let claimant = PeerClaimant::SharedHost {
+        parent_pid: worker.cli.pid,
+        start: worker.cli.start(),
+    };
+    let delivery = Delivery::claude("PreToolUse", EpochScope::Local, input)
+        .source("codex")
+        .header(SESSION)
+        .hub_key()
+        .peer(Some(VerifiedSocketPeer::new(
+            HOOK_PID,
+            worker.cli.start(),
+            Some(claimant),
+        )));
+
+    deliver(&hub, &delivery)?;
+
+    let context = stored(&hub)?.1;
+    assert_eq!(context["term_program"], json!("worker-terminal"), "merged");
+    assert_eq!(context["gobby_terminal_id"], json!(PANE));
+    assert_eq!(context["gobby_pane_ref"], json!(PANE_REF));
+    assert_pane(&hub, "active", Some(SESSION))
+}

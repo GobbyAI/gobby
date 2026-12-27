@@ -23,6 +23,7 @@ use crate::front_door::hook_execution::lanes::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
 mod proven_pane;
+pub mod reported_pane;
 pub use proven_pane::ProvenPane;
 
 /// Database and composer services for the dormant, local SessionStart owner.
