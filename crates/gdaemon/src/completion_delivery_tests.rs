@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    COMPOSED_OP, EXISTING_OP, HubPorts, RereadFailed, completion_delivery, hub_pending,
-    serve_completion,
+    Attempt, COMPOSED_OP, EXISTING_OP, HubPorts, PendingRead, RereadFailed, attempt,
+    completion_delivery, hub_pending, serve_completion,
 };
+use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
 use anyhow::Result;
@@ -52,6 +53,7 @@ impl Rereads {
     fn read(&self) -> HubPorts {
         let rereads = self.clone();
         HubPorts {
+            pool: None,
             pending: Arc::new(move |run_id| {
                 let rereads = rereads.clone();
                 Box::pin(async move {
@@ -85,6 +87,27 @@ fn existing(run_id: Uuid) -> CompletionHandoff {
     CompletionHandoff::Existing {
         run_id,
         message: Some(format!("Agent {run_id} failed")),
+    }
+}
+
+pub(crate) async fn attempt_for_worker_test<C: WorkerChannel + Send + 'static>(
+    ops: &WorkerOps<C>,
+    pending: &PendingRead,
+    composed: bool,
+) -> bool {
+    let run_id = Uuid::from_u128(4);
+    let handoff = if composed {
+        CompletionHandoff::Composed {
+            run_id,
+            result: None,
+            message: "Agent completed".to_owned(),
+        }
+    } else {
+        existing(run_id)
+    };
+    match attempt(ops, pending, &handoff, None).await {
+        Attempt::Settled => true,
+        Attempt::Dropped | Attempt::Exhausted(_) | Attempt::Retry | Attempt::Late { .. } => false,
     }
 }
 
@@ -139,6 +162,53 @@ async fn a_retained_row_brings_one_more_call_after_five_seconds() {
     sleep(Duration::from_secs(12)).await;
     assert_eq!(worker.worker.frames().len(), 2);
     assert_eq!(rereads.calls(), vec![RUN, RUN]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_completion_retry_keeps_the_authority_captured_at_admission() -> Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual retry time only
+    use gobby_core::write_fence::WriteFence;
+
+    let mut crossed_authority = Vec::new();
+    for handoff in [
+        existing(RUN),
+        CompletionHandoff::Composed {
+            run_id: RUN,
+            result: None,
+            message: "Agent completed".to_owned(),
+        },
+    ] {
+        let worker = rig([Answer::Reply(json!(true)), Answer::Reply(json!(true))]);
+        let rereads = Rereads::answering([Ok(1), Ok(0)]);
+        let lease_pool = pool("postgresql://unused@127.0.0.1/unused")?;
+        lease_pool.rebind_fence(WriteFence::new("completion-retry-fixture", 1));
+        let ports = HubPorts {
+            pool: Some(Arc::clone(&lease_pool)),
+            ..rereads.read()
+        };
+        let (delivery, stop) = completion_delivery(attached(&worker), ports, recovered());
+
+        assert_eq!(delivery.deliver_completion(handoff).await, Ok(()));
+        sleep(Duration::from_secs(1)).await;
+        let initial_frames = worker.worker.frames();
+        assert_eq!(initial_frames.len(), 1);
+        assert_eq!(rereads.calls(), [RUN]);
+
+        lease_pool.rebind_fence(WriteFence::new("completion-retry-replacement", 2));
+        sleep(Duration::from_secs(6)).await;
+
+        let frames = worker.worker.frames();
+        let calls = rereads.calls();
+        if frames != initial_frames || calls != [RUN] {
+            crossed_authority.push((initial_frames, frames, calls));
+        }
+        stop.stop().await;
+    }
+    assert!(
+        crossed_authority.is_empty(),
+        "stale completions dispatched or settled: {crossed_authority:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

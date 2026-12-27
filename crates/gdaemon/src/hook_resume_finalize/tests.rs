@@ -41,6 +41,21 @@ const ORIGINAL: &str = "21000000-0000-4000-8000-0000000000a4";
 
 struct RunReader(AgentRunRow);
 
+pub(crate) async fn finalize_for_worker_test<C: WorkerChannel + Send + 'static>(
+    pool: &Pool,
+    worker: &WorkerOps<C>,
+) -> Result<(), FinalizationFailure> {
+    let runs = run(None);
+    ManagedResumeOwner::new(pool, &runs, worker)
+        .finalize_resume(ORIGINAL, RUN, CHILD)
+        .await
+}
+
+pub(crate) async fn seed_resume_worker_test(pool: &Pool) -> anyhow::Result<Uuid> {
+    seed_provisional_run(pool).await?;
+    Ok(Uuid::parse_str(CHILD)?)
+}
+
 impl RunRowRead for RunReader {
     fn run_row<'a>(
         &'a self,

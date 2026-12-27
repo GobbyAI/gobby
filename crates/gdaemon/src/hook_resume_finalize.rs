@@ -85,7 +85,8 @@ impl<C: WorkerChannel + Send + 'static> ManagedRunOwner for ManagedResumeOwner<'
             });
             let result = self
                 .worker
-                .invoke(FINALIZE_OP, params, Instant::now() + FINALIZE_WAIT)
+                .under_lease(self.pool)
+                .invoke_bounded(FINALIZE_OP, params, Instant::now() + FINALIZE_WAIT)
                 .await;
             let error_class = match result {
                 Ok(Value::Null) => return Ok(()),
@@ -101,3 +102,6 @@ impl<C: WorkerChannel + Send + 'static> ManagedRunOwner for ManagedResumeOwner<'
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{finalize_for_worker_test, seed_resume_worker_test};

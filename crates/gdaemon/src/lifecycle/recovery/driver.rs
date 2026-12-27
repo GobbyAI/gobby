@@ -218,6 +218,10 @@ impl RecoveryDriver {
         self.owners.get().map(Arc::as_ref)
     }
 
+    pub(crate) fn serve_pool(&self) -> Option<Arc<gobby_core::postgres_pool::Pool>> {
+        self.ctx.serve_pool()
+    }
+
     fn registration_for(&self, slot: RecoverySlot) -> Option<&Registration> {
         let family = match self.owner_for(slot) {
             OwnerSelection::Legacy => None,

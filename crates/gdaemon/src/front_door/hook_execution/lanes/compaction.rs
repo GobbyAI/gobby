@@ -63,6 +63,7 @@ pub(super) fn part(
             turns,
             handoff: worker_handoff,
             worker: Arc::clone(&handles.worker_ops),
+            pool: Arc::clone(&handles.pool),
         },
         summaries: summaries::Summaries { services },
     })

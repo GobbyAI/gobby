@@ -23,6 +23,24 @@ pub struct CompactContinuation<'a, C> {
     pub deadline: Instant,
 }
 
+#[cfg(test)]
+pub(crate) async fn schedule_for_worker_test<C: WorkerChannel + Send + 'static>(
+    worker: &WorkerOps<C>,
+) -> Result<(), HandlerError> {
+    CompactContinuation {
+        worker,
+        deadline: Instant::now() + Duration::from_secs(5),
+    }
+    .schedule(
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+        Uuid::from_u128(3),
+        "fixture-provider",
+        "fixture-session",
+    )
+    .await
+}
+
 impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
     async fn schedule(
         &self,
@@ -38,7 +56,7 @@ impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
         };
         let result = self
             .worker
-            .invoke(
+            .invoke_bounded(
                 "consume_and_schedule_handoff_compact_continuation",
                 json!({
                     "session_id": session,

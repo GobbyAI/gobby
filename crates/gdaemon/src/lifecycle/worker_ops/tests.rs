@@ -6,7 +6,7 @@
 //! send.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -17,6 +17,9 @@ use tokio::time::Instant;
 use super::*;
 use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH, UNADMITTED_BOUND};
 use crate::lifecycle::worker_handshake::{ChannelError, WORKER_PROTOCOL_VERSION, WorkerSession};
+
+#[path = "tests/short_callers.rs"]
+mod short_callers;
 
 const GENERATION: u64 = 7;
 const PROBE_OP: &str = "probe.op";
@@ -40,8 +43,12 @@ pub(crate) enum Answer {
     MissingResult,
     /// A result envelope, once the gate gives a permit.
     Held(Value),
+    /// An error envelope, once the gate gives a permit.
+    HeldError(&'static str, &'static str),
     /// The frame is read and never answered.
     Wedged,
+    /// The frame receipt is timestamped and never answered.
+    TimestampedWedge(Arc<OnceLock<Instant>>),
     /// The frame is answered with bytes that are no reply envelope.
     Malformed,
 }
@@ -114,18 +121,21 @@ impl WorkerChannel for FakeWorker {
                 .pop_front()
                 .unwrap_or(Answer::Reply(Value::Null))
         };
+        if matches!(&answer, Answer::Held(_) | Answer::HeldError(_, _)) {
+            let permit = self.gate.acquire().await.expect("the gate stays open");
+            permit.forget();
+        }
         let result = match answer {
-            Answer::Reply(payload) => payload,
-            Answer::Held(payload) => {
-                let permit = self.gate.acquire().await.expect("the gate stays open");
-                permit.forget();
-                payload
-            }
+            Answer::Reply(payload) | Answer::Held(payload) => payload,
             Answer::Wedged => return std::future::pending().await,
+            Answer::TimestampedWedge(received) => {
+                received.set(Instant::now()).expect("one frame receipt");
+                return std::future::pending().await;
+            }
             Answer::Lost => return Err(ChannelError),
             Answer::MissingResult => return Ok(envelope(generation, &operation_id, None)),
             Answer::Malformed => return Ok(b"not json".to_vec()),
-            Answer::Error(code, message) => {
+            Answer::Error(code, message) | Answer::HeldError(code, message) => {
                 return Ok(envelope(
                     generation,
                     &operation_id,
@@ -147,6 +157,12 @@ pub(crate) struct Rig {
     pub(crate) ops: WorkerOpClient<FakeWorker>,
     pub(crate) stop: StopFlag,
     pub(crate) retires: mpsc::UnboundedReceiver<Retire>,
+}
+
+impl Rig {
+    pub(crate) fn queued_requests(&self) -> usize {
+        self.ops.client.queued_for_test()
+    }
 }
 
 pub(crate) fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
