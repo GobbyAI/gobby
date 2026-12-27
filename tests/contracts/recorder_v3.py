@@ -624,6 +624,7 @@ def _run_case(
     after_pass_observation: Mapping[str, Any] | None = None,
     response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
     transport: httpx.BaseTransport | None = None,
+    on_principals: Callable[[Mapping[str, recorder_v3_seeds.Principal]], None] | None = None,
 ) -> tuple[Observation, Window]:
     """Run one case end to end and return its raw-but-normalized observation and its window.
 
@@ -688,6 +689,8 @@ def _run_case(
             prepared = prepare_case(
                 run, daemon, case, client=binding.client, registry=run_registry, operator=operator
             )
+        if on_principals is not None:
+            on_principals(prepared.seeded.principals)
         context = prepared.context
         captured: dict[str, str] = {}
 
@@ -1128,6 +1131,7 @@ def observe_template(
     after_pass_observation: Mapping[str, Any] | None = None,
     response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
     transport: httpx.BaseTransport | None = None,
+    on_principals: Callable[[Mapping[str, recorder_v3_seeds.Principal]], None] | None = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Return the recorded case and tags, with any custom transport beneath send policy."""
     case = copy.deepcopy(dict(template))
@@ -1147,6 +1151,7 @@ def observe_template(
             after_pass_observation=after_pass_observation,
             response_secret_fields=response_secret_fields,
             transport=transport,
+            on_principals=on_principals,
         )
     refuse_pending_captures(str(case.get("name", "")), observation.side_effects)
     if "waiver" in case and str(case["waiver"]).endswith(".native-extension"):

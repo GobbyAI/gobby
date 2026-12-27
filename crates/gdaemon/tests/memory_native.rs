@@ -5,13 +5,14 @@ use std::fs::{self, File};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use axum::body::{Body, to_bytes};
-use axum::extract::Request;
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gobby_core::bootstrap::{parse_hub_database_bootstrap, read_hub_database_bootstrap_file};
@@ -56,6 +57,7 @@ const FOREIGN_PROJECT: &str = "00000000-0000-4000-8000-0000000000bb";
 const HTTP_DREAM_START: &str = "memory_dream_dry_run_ok";
 const MCP_DREAM_START: &str = "memory_mcp_memory_dream_ok";
 const INVALIDATE: &str = "memory_invalidate_ok";
+const MEMORY_COLLECTION: &str = "memories";
 // The recorder is a client and seeds only the isolated run database. The
 // running daemon, including its auth, hook policy and tool dispatch, is Rust.
 const RECORD_CASES: &str = r#"
@@ -69,12 +71,15 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts import http_corpus, pilot_policy
+from tests.contracts.normalizers_v3 import NormalizationError
 from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets, seed_from_run_home
 from tests.contracts.recorder_v3_seeds import case_project_id
+from tests.contracts.rules_seed import seed_agent_definitions, seed_step_instance
 from tests.fixtures.hub_guard import check_derived_url, check_test_hub
 
 class ReplayEvidence(httpx.HTTPTransport):
@@ -125,6 +130,49 @@ def receipt_value(document, pointer):
                 return "<absent>"
     return document
 
+def synthetic_tool_definitions(case):
+    if case["kind"] != "mcp":
+        return {}
+    invocation = case["invocation"]
+    tools = [f"{invocation['server']}:{invocation['tool']}"]
+    if case["name"] == "memory_mcp_retire_review_lesson_ok":
+        tools.append("gobby-review-learning:record_review_lesson")
+    definitions = {}
+    for step in case.get("seed", []):
+        principal = step.get("principal", {})
+        if principal.get("agent") != "synthetic-memory-seat":
+            continue
+        label = principal["label"]
+        principal["agent"] = f"memory-replay-{case_project_id(case['name'])}-{label}"
+        definitions[label] = {
+            "name": principal["agent"],
+            "body": {
+                "surfaces": ["persona"],
+                "prompts": {"persona": "Replay one isolated Memory contract case."},
+                "workflows": {"rule_selectors": {}},
+            },
+            "step_workflow": {"steps": [{
+                "name": "replay",
+                "allowed_tools": ["mcp__gobby__call_tool"],
+                "allowed_mcp_tools": tools,
+            }]},
+        }
+    return definitions
+
+def install_tool_steps(database_url, definitions, principals):
+    if not definitions:
+        return
+    database = PostgresHubDatabase(database_url)
+    try:
+        seed_agent_definitions(database, list(definitions.values()))
+        for label, definition in definitions.items():
+            seed_step_instance(
+                database, {"agent": definition["name"], "current_step": "replay"},
+                session_id=principals[label].session_id, definitions=[definition],
+            )
+    finally:
+        database.close()
+
 signal.alarm(1200)
 url, ws_port, project, pid, *paths = sys.argv[1:]
 home = Path(os.environ["GOBBY_HOME"])
@@ -147,6 +195,7 @@ run = RunDatabase(dbname, database_url, base_url)
 daemon = RecorderDaemon(url, int(ws_port), home, Path(project), int(pid))
 operator = {"Authorization": "Bearer " + os.environ["MEMORY_REPLAY_OPERATOR_KEY"]}
 mcp_caller = os.environ.get("MEMORY_REPLAY_MCP_CALLER")
+missing_definition = os.environ.get("MEMORY_REPLAY_MISSING_DEFINITION") == "1"
 scratch = home / "memory-replay"
 scratch.mkdir()
 policy = pilot_policy.load_policy()
@@ -224,15 +273,19 @@ for path in paths:
                 for table, key in refusal_tables
             )
         phase = "observe_case"
+        definitions = {} if missing_definition else synthetic_tool_definitions(case)
         actual, tags = observe_template(
             run, daemon, case, operator=operator, scratch=scratch,
             after_pass_observation=policy["after_pass_observation"],
             response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
             registry=registry, transport=evidence,
+            on_principals=lambda principals: install_tool_steps(database_url, definitions, principals),
         )
         phase = "compare_case"
         response = actual["response"]
-        if marker := case.get("expected_inline_memory"):
+        if missing_definition:
+            result = {"outcome": "missing_definition_not_blocked"}
+        elif marker := case.get("expected_inline_memory"):
             text = response.get("body", {}).get("hookSpecificOutput", {}).get("additionalContext", "")
             passed = response["status"] == 200 and '<memory-index trigger="turn">' in text and marker in text
             result = {"outcome": "passed" if passed else "native_inline_memory_missing"}
@@ -311,6 +364,16 @@ for path in paths:
                 for frame in frames
             ],
         }
+        if missing_definition and isinstance(error, NormalizationError):
+            body = exchange.get("body", {})
+            with run.connect() as connection:
+                (runs,) = connection.execute("SELECT count(*) FROM memory_dream_runs").fetchone()
+            if (
+                exchange.get("status") == 200 and isinstance(body, dict)
+                and body.get("success") is False and body.get("error_code") == "TOOL_BLOCKED"
+                and "[unresolved-agent-definition]" in str(body.get("error", "")) and runs == 0
+            ):
+                result = {"outcome": "passed"}
     finally:
         evidence.close()
     if result["outcome"] != "passed":
@@ -559,17 +622,24 @@ struct ReplayTarget<'a> {
 enum ReplayScope<'a> {
     Matrix(Option<&'a str>),
     Isolated(&'a str),
+    DreamWithoutDefinition,
 }
 
 impl ReplayScope<'_> {
     fn cases(self) -> Result<Vec<Value>> {
         let mut all = recorded_cases()?;
         match self {
-            Self::Isolated(name) => all
-                .into_values()
-                .find(|case| case["name"] == name)
-                .map(|case| vec![case])
-                .context("missing asynchronous Memory recording"),
+            Self::Isolated(_) | Self::DreamWithoutDefinition => {
+                let name = if let Self::Isolated(name) = self {
+                    name
+                } else {
+                    MCP_DREAM_START
+                };
+                all.into_values()
+                    .find(|case| case["name"] == name)
+                    .map(|case| vec![case])
+                    .context("missing isolated Memory recording")
+            }
             Self::Matrix(Some(_)) => Ok(all
                 .into_values()
                 .filter(|case| case["kind"] == "mcp")
@@ -767,6 +837,9 @@ fn replay_recorded_cases(
     if let ReplayScope::Matrix(Some(caller)) = scope {
         client.env("MEMORY_REPLAY_MCP_CALLER", caller);
     }
+    if matches!(scope, ReplayScope::DreamWithoutDefinition) {
+        client.env("MEMORY_REPLAY_MISSING_DEFINITION", "1");
+    }
     let output = client
         .output()
         .context("launch the isolated memory contract client")?;
@@ -823,6 +896,12 @@ pub(super) struct MemoryDependencies {
     loopback: String,
     graph_name: String,
     graph_config: FalkorConfig,
+    vectors: Arc<Mutex<MemoryCollection>>,
+}
+
+struct MemoryCollection {
+    exists: bool,
+    deletes: Vec<String>,
 }
 
 impl MemoryDependencies {
@@ -842,8 +921,13 @@ impl MemoryDependencies {
             let address = listener.local_addr()?;
             Ok::<_, std::io::Error>((listener, address))
         })?;
+        let vectors = Arc::new(Mutex::new(MemoryCollection {
+            exists: true,
+            deletes: Vec::new(),
+        }));
+        let routes = dependency_routes(Arc::clone(&vectors));
         let server = runtime.spawn(async move {
-            axum::serve(listener, dependency_routes())
+            axum::serve(listener, routes)
                 .await
                 .expect("serve loopback memory dependencies");
         });
@@ -853,6 +937,7 @@ impl MemoryDependencies {
             loopback: format!("http://{address}"),
             graph_name: unique_graph_name("memory_acceptance"),
             graph_config,
+            vectors,
         })
     }
 
@@ -937,7 +1022,7 @@ impl Drop for MemoryDependencies {
     }
 }
 
-fn dependency_routes() -> Router {
+fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
     Router::new()
         .route("/", get(|| async { Json(json!({"version": "1.13.0"})) }))
         .route("/readyz", get(|| async { "ready" }))
@@ -969,13 +1054,54 @@ fn dependency_routes() -> Router {
         )
         .route(
             "/collections/{collection}",
-            get(|| async {
-                Json(json!({"status": "ok", "result": {
-                    "status": "green", "points_count": 0, "indexed_vectors_count": 0,
-                    "config": {"params": {"vectors": {"size": 3, "distance": "Cosine"}}},
-                }}))
-            })
-            .put(|| async { Json(json!({"status": "ok", "result": true})) }),
+            get(
+                |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
+                 AxumPath(name): AxumPath<String>| async move {
+                    if name == MEMORY_COLLECTION
+                        && !vectors.lock().expect("collection state").exists
+                    {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"status": {"error": "collection missing"}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({"status": "ok", "result": {
+                            "status": "green", "points_count": 0, "indexed_vectors_count": 0,
+                            "config": {"params": {"vectors": {"size": 3, "distance": "Cosine"}}},
+                        }})),
+                    )
+                },
+            )
+            .put(
+                |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
+                 AxumPath(name): AxumPath<String>| async move {
+                    if name == MEMORY_COLLECTION {
+                        vectors.lock().expect("collection state").exists = true;
+                    }
+                    Json(json!({"status": "ok", "result": true}))
+                },
+            )
+            .delete(
+                |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
+                 AxumPath(name): AxumPath<String>| async move {
+                    let mut vectors = vectors.lock().expect("collection state");
+                    let expected = name == MEMORY_COLLECTION;
+                    vectors.deletes.push(name);
+                    if !expected {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"status": {"error": "collection missing"}})),
+                        );
+                    }
+                    vectors.exists = false;
+                    (
+                        StatusCode::OK,
+                        Json(json!({"status": "ok", "result": true})),
+                    )
+                },
+            ),
         )
         .route(
             "/collections/{collection}/points",
@@ -996,6 +1122,7 @@ fn dependency_routes() -> Router {
             "/collections/{collection}/points/delete",
             post(|| async { Json(json!({"status": "ok", "result": {"status": "completed"}})) }),
         )
+        .with_state(vectors)
 }
 
 #[test]
@@ -1422,6 +1549,14 @@ fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
     gateway.teardown();
     let failures = result?;
     assert!(failures.is_empty(), "Proxy memory receipts: {failures:?}");
+    if matches!(scope, ReplayScope::Isolated(INVALIDATE)) {
+        let vectors = dependencies.vectors.lock().expect("collection state");
+        assert_eq!(
+            vectors.deletes,
+            [MEMORY_COLLECTION.to_owned()],
+            "collection DELETE requests"
+        );
+    }
     Ok(())
 }
 
@@ -1437,7 +1572,14 @@ fn proxy_http_dream_start() -> Result<()> {
 
 #[test]
 fn proxy_mcp_dream_start() -> Result<()> {
+    assert_proxy_replay(ReplayScope::DreamWithoutDefinition)?;
     assert_proxy_replay(ReplayScope::Isolated(MCP_DREAM_START))
+}
+
+#[test]
+#[ignore = "standalone seed diagnostic; the Proxy matrix also covers this case"]
+fn proxy_retire_review_lesson() -> Result<()> {
+    assert_proxy_replay(ReplayScope::Isolated("memory_mcp_retire_review_lesson_ok"))
 }
 
 #[test]
