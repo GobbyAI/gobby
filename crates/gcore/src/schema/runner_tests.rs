@@ -64,15 +64,16 @@ fn worktree_cleanup_target_preserves_legacy_rows_and_python_writes() -> anyhow::
     };
     let next = MIGRATIONS
         .iter()
-        .position(|migration| migration.version == 518)
-        .expect("embedded worktree cleanup target migration");
+        .position(|migration| migration.version == 519)
+        .expect("embedded worktree cleanup proof migration");
     let mut previous =
         SchemaRunner::with_migrations_for_test(&mut owner, "public", &MIGRATIONS[..next])?;
     previous.apply()?;
-    assert_eq!(previous.current_version()?, 517);
+    assert_eq!(previous.current_version()?, 518);
     let before = catalog_manifest(&mut owner, "public")?;
 
-    let (user, project, machine, worktree) = (
+    let (user, project, machine, worktree, task) = (
+        Uuid::new_v4(),
         Uuid::new_v4(),
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -92,6 +93,10 @@ fn worktree_cleanup_target_preserves_legacy_rows_and_python_writes() -> anyhow::
         "INSERT INTO projects (id, name) VALUES ($1, 'Worktree upgrade')",
         &[&project],
     )?;
+    owner.execute(
+        "INSERT INTO tasks (id, project_id, title) VALUES ($1, $2, 'Worktree upgrade')",
+        &[&task, &project],
+    )?;
     let home = tempfile::tempdir()?;
     let checkout = home.path().join("checkout");
     let path = checkout.to_str().expect("UTF-8 fixture path");
@@ -107,40 +112,50 @@ fn worktree_cleanup_target_preserves_legacy_rows_and_python_writes() -> anyhow::
     let report = upgraded.apply()?;
     assert!(!report.baseline_applied);
     assert_eq!(report.migrations_applied, 1);
-    assert_eq!(upgraded.current_version()?, 518);
+    assert_eq!(upgraded.current_version()?, 519);
     let mut after = catalog_manifest(&mut owner, "public")?;
-    let index = after
-        .columns
-        .iter()
-        .position(|column| column.name == "worktrees.cleanup_target_branch")
-        .expect("the upgrade creates the cleanup target column");
-    assert_eq!(
-        after.columns.remove(index).definition,
-        "text|text|YES||NEVER"
-    );
+    for column in [
+        "worktrees.base_commit_sha",
+        "worktrees.cleanup_target_branch",
+    ] {
+        let index = after
+            .columns
+            .iter()
+            .position(|item| item.name == column)
+            .expect("the upgrade creates the cleanup proof column");
+        assert_eq!(
+            after.columns.remove(index).definition,
+            "text|text|YES||NEVER"
+        );
+    }
     assert_eq!(
         after, before,
-        "the upgrade adds only the cleanup target column"
+        "the upgrade adds only the cleanup proof columns"
     );
     let row = owner.query_one(
-        "SELECT base_branch, cleanup_target_branch FROM worktrees WHERE id=$1",
+        "SELECT base_branch, cleanup_target_branch, base_commit_sha FROM worktrees WHERE id=$1",
         &[&worktree],
     )?;
     assert_eq!(row.get::<_, String>(0), "original-base");
     assert_eq!(row.get::<_, Option<String>>(1), None);
+    assert_eq!(row.get::<_, Option<String>>(2), None);
 
+    let base_commit = "0123456789abcdef0123456789abcdef01234567";
     owner.execute(
-        "UPDATE worktrees SET cleanup_target_branch='landed' WHERE id=$1",
-        &[&worktree],
+        "UPDATE worktrees SET cleanup_target_branch='landed', base_commit_sha=$2 WHERE id=$1",
+        &[&worktree, &base_commit],
     )?;
-    python_updates_worktree(&database, home.path(), machine, worktree)?;
+    python_updates_worktree(&database, home.path(), machine, worktree, task)?;
     let row = owner.query_one(
-        "SELECT branch_name, base_branch, cleanup_target_branch FROM worktrees WHERE id=$1",
+        "SELECT status, task_id, base_branch, cleanup_target_branch, base_commit_sha
+         FROM worktrees WHERE id=$1",
         &[&worktree],
     )?;
-    assert_eq!(row.get::<_, String>(0), "python-update");
-    assert_eq!(row.get::<_, String>(1), "original-base");
-    assert_eq!(row.get::<_, String>(2), "landed");
+    assert_eq!(row.get::<_, String>(0), "stale");
+    assert_eq!(row.get::<_, Uuid>(1), task);
+    assert_eq!(row.get::<_, String>(2), "original-base");
+    assert_eq!(row.get::<_, String>(3), "landed");
+    assert_eq!(row.get::<_, String>(4), base_commit);
     Ok(())
 }
 
@@ -149,6 +164,7 @@ fn python_updates_worktree(
     home: &std::path::Path,
     machine: uuid::Uuid,
     worktree: uuid::Uuid,
+    task: uuid::Uuid,
 ) -> anyhow::Result<()> {
     std::fs::write(home.join("machine_id"), machine.to_string())?;
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -177,14 +193,15 @@ try:
     manager = LocalWorktreeManager(db)
     row = manager.get(sys.argv[2])
     assert row is not None and row.branch_name == 'legacy' and row.base_branch == 'original-base'
-    updated = manager.update(sys.argv[2], branch_name='python-update')
-    assert updated is not None and updated.branch_name == 'python-update'
+    updated = manager.update(sys.argv[2], status='stale', task_id=sys.argv[3])
+    assert updated is not None and updated.status == 'stale' and str(updated.task_id) == sys.argv[3]
 finally:
     db.close()
 ",
         ])
         .arg(&database.name)
         .arg(worktree.to_string())
+        .arg(task.to_string())
         .output()?;
     anyhow::ensure!(
         output.status.success(),

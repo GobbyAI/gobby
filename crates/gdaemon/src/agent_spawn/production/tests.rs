@@ -27,8 +27,6 @@ async fn native_spawn_records_the_fork_after_the_base_moves() -> Result<()> {
             database.name().is_some(),
             "expected a disposable spawn database"
         );
-        connect_readwrite_without_grant(database.url())?
-            .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")?;
         Ok(database)
     })
     .await??;

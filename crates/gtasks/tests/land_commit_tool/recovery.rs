@@ -536,12 +536,6 @@ fn a_landing_marks_the_tasks_worktree() -> Result<()> {
             } else {
                 "lane"
             };
-            world
-                .client
-                .batch_execute(
-                    "ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text",
-                )
-                .await?;
             let base = (scenario == "stale_branch").then_some(world.base.as_str());
             world
                 .client
@@ -844,11 +838,6 @@ fn land_with_members(owner: CheckoutExpiryOwner) -> Result<usize> {
 fn landing_checks_the_recorded_worktree_base_and_artifact_identity() -> Result<()> {
     with_expiry_owner(CheckoutExpiryOwner::Native, async |mut world| {
         world.fresh().await?;
-        // Provide the nullable catalog field on the isolated database for tests-first runs.
-        world
-            .client
-            .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")
-            .await?;
         let base = world.candidate("creation-base", &[("docs/base.md", "base\n")], &world.base)?;
         let member = world.candidate("member", &[("docs/member.md", "member\n")], &base)?;
         let tip = world.candidate("train", &[("docs/train.md", "train\n")], &member)?;
