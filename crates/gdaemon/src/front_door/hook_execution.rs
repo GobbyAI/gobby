@@ -22,7 +22,8 @@ use gobby_ingress::adapter_execution::{
     PendingHold,
 };
 use gobby_ingress::adapters::agy::{
-    self, AgyDispatches, explicit_invocation_zero, merge_start, strip_unbudgeted_force_continue,
+    self, AgyDispatches, explicit_invocation_zero, merge_start, strip_force_continue,
+    strip_unbudgeted_force_continue,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
@@ -645,13 +646,22 @@ impl HookExecution {
                 .await?
                 .response;
         }
-        // receipt_redelivery.py:113-148: a forced continuation stands only within a counted
-        // budget. Python keeps an uncounted one; it is stripped here (recorded difference).
-        let count = receipt
-            .as_ref()
-            .and_then(|receipt| receipt.force_continue_count);
+        // receipt_redelivery.py:113-148: a marker stands only within a counted budget. Python
+        // also keeps one on a receipt without a count (recorded difference). A fresh Stop
+        // whose count is unknown keeps its refusal, as in Python.
         if kind == AdapterKind::Agy {
-            response = strip_unbudgeted_force_continue(response, count);
+            let count = receipt
+                .as_ref()
+                .and_then(|receipt| receipt.force_continue_count);
+            // The store counts every charge except one for an envelope it already recorded.
+            let recorded = agy_turn_budget == Some(AgyTurnBudget::Continue)
+                && receipt.is_some()
+                && count.is_none();
+            response = if replayed || mode == SweepMode::Replay || recorded {
+                strip_force_continue(response)
+            } else {
+                strip_unbudgeted_force_continue(response, count)
+            };
         }
         // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
         if let Some(receipt) = receipt {

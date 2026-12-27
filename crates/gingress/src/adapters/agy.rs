@@ -517,22 +517,37 @@ pub const FORCE_CONTINUE_LIMIT: u32 = 10;
 /// Internal typed-dispatch metadata. Null means a budget was required but unconfirmed.
 pub(crate) const FORCE_CONTINUE_BUDGET: &str = "_gobby_force_continue_budget";
 
-/// Remove a force-continue marker unless the caller confirms a durable budget slot.
+/// Remove a force-continue marker unless the caller confirms a durable budget slot. A fresh
+/// answer whose count is unknown (`None`) keeps a refused Stop, as Python does. A replayed
+/// answer goes through [`strip_force_continue`] instead.
 pub fn strip_unbudgeted_force_continue(
     mut response: Map<String, Value>,
     confirmed_count: Option<u32>,
 ) -> Map<String, Value> {
-    if confirmed_count.is_some_and(|count| (1..=FORCE_CONTINUE_LIMIT).contains(&count)) {
-        return response;
+    match confirmed_count {
+        Some(1..=FORCE_CONTINUE_LIMIT) => response,
+        Some(_) => strip_force_continue(response),
+        None => {
+            strip_marker(&mut response);
+            response
+        }
     }
-    if response.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue") {
-        response.remove("terminationBehavior");
-    }
+}
+
+/// Remove every continuation: the marker, and a refused Stop's decision and reason.
+pub fn strip_force_continue(mut response: Map<String, Value>) -> Map<String, Value> {
+    strip_marker(&mut response);
     if response.get("decision").and_then(Value::as_str) == Some("continue") {
         response.remove("decision");
         response.remove("reason");
     }
     response
+}
+
+fn strip_marker(response: &mut Map<String, Value>) {
+    if response.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue") {
+        response.remove("terminationBehavior");
+    }
 }
 
 #[cfg(test)]
@@ -568,6 +583,25 @@ mod force_continue_tests {
         expected.remove("terminationBehavior");
         for count in [None, Some(0), Some(11)] {
             assert_eq!(strip_unbudgeted_force_continue(response(), count), expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_stop_ends_only_at_a_confirmed_limit() {
+        let refused = || {
+            Map::from_iter([
+                ("decision".into(), json!("continue")),
+                ("reason".into(), json!("Review incomplete.")),
+            ])
+        };
+        for count in [None, Some(1), Some(10)] {
+            assert_eq!(strip_unbudgeted_force_continue(refused(), count), refused());
+        }
+        for count in [Some(0), Some(11)] {
+            assert_eq!(
+                strip_unbudgeted_force_continue(refused(), count),
+                Map::new()
+            );
         }
     }
 
