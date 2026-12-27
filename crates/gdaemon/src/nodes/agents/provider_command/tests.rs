@@ -23,6 +23,49 @@ fn a_codex_seat_never_joins_a_shared_host() -> Result<()> {
 }
 
 #[test]
+fn marked_empty_prompts_do_not_create_composer_input_or_launch_arguments() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/node_launch/corpus.json"
+    ))?;
+    let cases = corpus["cases"].as_array().context("the launch corpus")?;
+    assert!(!cases.is_empty(), "the launch corpus has test cases");
+    let (cwd, home) = (Path::new("/fixture/seat"), Path::new("/fixture/home"));
+    let sandbox = sandbox_fixture();
+    let env = native_launch_fixture_env();
+    for case in cases {
+        let name = case["name"].as_str().context("a launch case name")?;
+        let mut payload: SpawnPayload = serde_json::from_value(case["inputs"]["payload"].clone())?;
+        payload.prompt.clear();
+        payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
+        for mode in ["interactive", "one_shot"] {
+            payload.execution_mode = Some(mode.into());
+            assert!(
+                !payload.has_private_composer_prompt(),
+                "{name} {mode}: no empty composer write"
+            );
+            let argv = build_command(&payload, cwd, home, &sandbox, &env)?;
+            assert!(
+                !argv.iter().any(|arg| matches!(
+                    arg.as_str(),
+                    "" | "--prompt-file" | "--prompt-interactive" | "--print" | "--input-format"
+                )),
+                "{name} {mode}: no prompt argument"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn native_launch_fixture_env() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("GOBBY_IS_SPAWNED_AGENT".into(), "1".into()),
+        ("GOBBY_AGENT_RUN_ID".into(), "fixture-run".into()),
+        ("GOBBY_SESSION_ID".into(), "fixture-session".into()),
+        ("GOBBY_PROJECT_ID".into(), "fixture-project".into()),
+    ])
+}
+
+#[test]
 fn initial_and_resume_prompts_stay_out_of_native_launch_arguments() -> Result<()> {
     const SENTINEL: &str = "native-launch-prompt-fixture-marker";
     let corpus: Value = serde_json::from_str(include_str!(

@@ -13,7 +13,7 @@ use gobby_daemon::hub_launch::composition::{
     AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute,
 };
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
-use gobby_daemon::node_commands::Sandbox;
+use gobby_daemon::node_commands::{PromptTransport, Sandbox};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -78,9 +78,16 @@ struct FakeIo {
     received_sandbox: Mutex<Option<Sandbox>>,
     received_prompt_transport: Mutex<Option<Value>>,
     received_nonempty_prompt: AtomicBool,
+    prepared_hub_prompt: Mutex<Option<PreparedHubPrompt>>,
     node_prompt_contract_missing: bool,
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
+}
+
+struct PreparedHubPrompt {
+    transport: Option<PromptTransport>,
+    empty: bool,
+    resume_session_id: Option<String>,
 }
 
 impl SpawnIo for FakeIo {
@@ -274,6 +281,11 @@ impl SpawnIo for PausedPreparation {
         cwd: &'a str,
     ) -> BoxFut<'a, Option<gobby_daemon::agent_spawn::LaunchPlan>> {
         Box::pin(async move {
+            *self.effects.prepared_hub_prompt.lock().unwrap() = Some(PreparedHubPrompt {
+                transport: payload.prompt_transport,
+                empty: payload.prompt.is_empty(),
+                resume_session_id: payload.resume_session_id.clone(),
+            });
             self.pause.entered.notify_one();
             self.pause.release.notified().await;
             self.pause.returned.notify_one();
@@ -480,6 +492,131 @@ fn native_spawn_marks_an_interactive_suffix_without_a_raw_prompt() -> Result<()>
         );
         Ok(())
     })
+}
+
+#[test]
+fn native_spawn_marks_an_empty_fresh_prompt() -> Result<()> {
+    assert_eq!(
+        native_local_empty_prompt_transport(false)?,
+        Some(PromptTransport::PrivateV1),
+        "native fresh launch must mark an empty final prompt"
+    );
+    Ok(())
+}
+
+#[test]
+fn native_spawn_marks_an_empty_resume_prompt() -> Result<()> {
+    assert_eq!(
+        native_local_empty_prompt_transport(true)?,
+        Some(PromptTransport::PrivateV1),
+        "native resume must mark an empty final prompt"
+    );
+    Ok(())
+}
+
+fn native_local_empty_prompt_transport(resume: bool) -> Result<Option<PromptTransport>> {
+    fixture_with_binding(
+        FakeIo::default(),
+        async move |pool, registry, _, binding, _| {
+            let io = Arc::new(FakeIo::default());
+            let preparation = Arc::new(Pause::default());
+            preparation.release.notify_one();
+            let host = SpawnHost::new(
+                Arc::clone(pool),
+                MACHINE.parse()?,
+                Arc::new(PausedPreparation {
+                    effects: Arc::clone(&io),
+                    pause: Arc::clone(&preparation),
+                    succeeds: true,
+                }),
+                Duration::from_millis(10),
+            )?;
+            binding.send_replace(Some(Arc::new(host)));
+            let mut args = spawn_arguments();
+            args["provider"] = json!("claude");
+            args["execution_mode"] = json!("one_shot");
+            args["prompt"] = json!("");
+            if resume {
+                let client = pool.get().await?;
+                client
+                    .execute(
+                        "UPDATE sessions SET status = 'paused', source = 'claude',
+                             external_id = 'fixture-claude-thread'
+                         WHERE id = $1::text::uuid",
+                        &[&CALLER],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        "UPDATE agent_runs SET status = 'completed', provider = 'claude'
+                         WHERE child_session_id = $1::text::uuid",
+                        &[&CALLER],
+                    )
+                    .await?;
+                args["resume_session_id"] = json!(CALLER);
+            }
+
+            let answer = call(registry, PARENT, args).await?;
+
+            assert_eq!(
+                answer["success"], true,
+                "the fixture must reach local launch"
+            );
+            tokio::time::timeout(Duration::from_secs(5), preparation.returned.notified()).await?;
+            let prepared = io.prepared_hub_prompt.lock().unwrap();
+            let prepared = prepared.as_ref().expect("local preparation was observed");
+            assert!(prepared.empty, "the final prompt must be empty");
+            assert_eq!(
+                prepared.resume_session_id.as_deref(),
+                resume.then_some("fixture-claude-thread")
+            );
+            Ok(prepared.transport)
+        },
+    )
+}
+
+#[test]
+fn native_spawn_refuses_an_empty_autonomous_prompt_to_an_unproved_node() -> Result<()> {
+    fixture(
+        FakeIo {
+            node_prompt_contract_missing: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let before = launch_rows(pool).await?;
+            let answer = call(registry, PARENT, empty_autonomous_node_arguments()).await?;
+            assert_eq!(answer["error_code"], "remote_prompt_transport_unavailable");
+            assert_eq!(answer["success"], false);
+            assert_eq!(launch_rows(pool).await?, before);
+            assert_eq!(io.node.load(Ordering::SeqCst), 0);
+            assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn native_spawn_marks_an_empty_autonomous_prompt_to_a_proved_node() -> Result<()> {
+    fixture(FakeIo::default(), async |_, registry, io| {
+        let answer = call(registry, PARENT, empty_autonomous_node_arguments()).await?;
+        assert_eq!(answer["success"], true);
+        assert_eq!(io.node.load(Ordering::SeqCst), 1);
+        assert!(!io.received_nonempty_prompt.load(Ordering::SeqCst));
+        assert_eq!(
+            *io.received_prompt_transport.lock().unwrap(),
+            Some(json!("private_v1")),
+            "a proved node receives the native marker even without a prompt"
+        );
+        Ok(())
+    })
+}
+
+fn empty_autonomous_node_arguments() -> Value {
+    let mut args = spawn_arguments();
+    args["machine"] = json!(NODE);
+    args["execution_mode"] = json!("one_shot");
+    args["prompt"] = json!("");
+    args
 }
 
 #[test]

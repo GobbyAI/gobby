@@ -414,6 +414,36 @@ fn provider_fixture_with_ambient_env(provider: &str) -> Result<DroidPlanFixture>
 }
 
 #[test]
+fn marked_empty_oneshot_uses_no_private_stdin_wrapper() -> Result<()> {
+    let mut fixture = provider_fixture_with_ambient_env("agy")?;
+    fixture.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    fixture.payload.execution_mode = Some("one_shot".into());
+    let run_id = &fixture.payload.run_id;
+    assert!(fixture.payload.prompt.is_empty());
+
+    let (argv, _) = prepare(
+        &fixture.gobby_home,
+        &fixture.context,
+        run_id,
+        &fixture.payload,
+        &fixture.workspace,
+    )
+    .map_err(|failure| anyhow::anyhow!("{}", failure.detail))?;
+
+    assert!(
+        !argv.iter().any(|arg| arg == super::private_stdin::COMMAND),
+        "no private stdin wrapper for an empty prompt"
+    );
+    let stdin =
+        super::private_stdin_path(&fixture.gobby_home, run_id).context("fixture stdin path")?;
+    assert!(
+        !stdin.try_exists()?,
+        "no private stdin file for an empty prompt"
+    );
+    Ok(())
+}
+
+#[test]
 fn sandboxed_codex_protects_default_and_ambient_config_homes() -> Result<()> {
     let mut fixture = provider_fixture_with_ambient_env("codex")?;
     let alternate = fixture.workspace.join("alternate-codex");
