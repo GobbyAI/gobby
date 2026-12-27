@@ -750,11 +750,13 @@ async fn a_hop_without_a_place_ends_at_its_deadline_with_one_warning() {
     h.worker.release();
     settle().await;
     assert_eq!(call_ops(&h.rig), Vec::<String>::new());
+    let class = "class=\"queue_full\"".to_owned();
     let mut given_up = records.all();
     given_up.retain(|(level, fields)| {
-        *level == Level::WARN && fields.contains(&"class=\"queue_full\"".to_owned())
+        *level == Level::WARN && (fields.contains(&class) || fields.contains(&hop_target()))
     });
     assert_eq!(given_up.len(), 1, "{given_up:?}");
     let op = format!("op={HANDOFF_DELIVERY_OP:?}");
+    assert!(given_up[0].1.contains(&class), "{given_up:?}");
     assert!(given_up[0].1.contains(&op), "{given_up:?}");
 }

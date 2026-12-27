@@ -205,14 +205,14 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
 
     /// Delivers a handoff using the composer exchange bound, waiting for a place in a full queue
     /// until `deadline`. Identical pending requests are refused without writing a second frame.
+    /// A refusal names its class; [`QUEUE_FULL`] is already logged.
     pub(crate) async fn invoke_handoff_delivery(
         &self,
         params: Value,
         deadline: Instant,
-    ) -> Result<Value, OpError> {
+    ) -> Result<Value, (OpError, &'static str)> {
         self.call_with_place(HANDOFF_DELIVERY_OP, params, deadline, Admission::Composer)
             .await
-            .map_err(|(error, _)| error)
     }
 
     /// Holds a dispatched write to the exchange bound and checks the caller's captured authority.
