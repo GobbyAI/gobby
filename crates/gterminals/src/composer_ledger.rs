@@ -11,8 +11,14 @@ use crate::write::{Kind, Origin, Step};
 
 #[path = "composer_ledger/host_receipts.rs"]
 mod host_receipts;
+#[cfg(unix)]
+mod guards;
 mod input;
 mod persistence;
+#[cfg(unix)]
+pub mod saver;
+#[cfg(unix)]
+pub(crate) use guards::WriteGuard;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +121,9 @@ pub struct ComposerLedger {
     subscription: Subscription,
     terminals: BTreeMap<String, Entry>,
     verified_writes: BTreeMap<String, host_receipts::PendingWrite>,
+    #[cfg(unix)]
+    guards: guards::WriteGuards,
+    unreadable_snapshot: bool,
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
@@ -173,8 +182,20 @@ pub enum WaitOutcome {
 }
 
 impl ComposerLedger {
+    /// The previous state could not be recovered. Host events cannot prove it clean.
+    pub fn unreadable() -> Self {
+        Self {
+            unreadable_snapshot: true,
+            subscription: Subscription::Awaiting,
+            ..Self::default()
+        }
+    }
+
     /// Inspect recorded content. Write admission uses `read_for_delivery`.
     pub fn read(&self, terminal_id: &str) -> ComposerRead {
+        if self.unreadable_snapshot {
+            return ComposerRead::Blocked(BlockReason::Gap);
+        }
         self.terminals
             .get(terminal_id)
             .map_or(ComposerRead::Blocked(BlockReason::Untracked), Entry::read)
@@ -269,6 +290,8 @@ impl ComposerLedger {
                 if restoring || writer_connection != Some(connection_id) {
                     self.mark_gap(Some(&[terminal_id]));
                 }
+                #[cfg(unix)]
+                self.guards.observe(epoch, terminal_id, connection_id);
             }
             HostEvent::Exited { terminal_id } => {
                 self.terminals.remove(terminal_id);

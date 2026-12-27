@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, FiniteFloat
 
 _MIB = 1024 * 1024
 
@@ -26,6 +26,11 @@ class TerminalHostConfig(BaseModel):
         default=5.0,
         gt=0,
         description="Seconds between control ping health checks.",
+    )
+    composer_ledger_save_interval_seconds: FiniteFloat = Field(
+        default=1.0,
+        ge=0.1,
+        description="Seconds between native composer ledger save attempts.",
     )
     restart_max_attempts: int = Field(
         default=5,

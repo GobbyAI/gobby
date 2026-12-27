@@ -16,10 +16,35 @@ use super::{LedgerProbe, load_ledger};
 const RETRY: Duration = Duration::from_millis(250);
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Owns the subscription for the lifetime of serve's hook door composition.
+/// The process slot shared with the hook door when the native host is owned.
+#[derive(Default)]
+pub(crate) struct NativeComposerLedger(pub Arc<Mutex<ComposerLedger>>);
+
+/// Owns the subscription in either the hook door or the native host lease.
 pub(crate) struct ComposerFeed(Option<JoinHandle<()>>);
 
 impl ComposerFeed {
+    #[cfg(unix)]
+    pub(crate) fn owned(
+        ledger: Arc<Mutex<ComposerLedger>>,
+        options: gobby_terminals::host::HostOptions,
+    ) -> Self {
+        Self(Some(tokio::spawn(async move {
+            run(&ledger, || async {
+                Ok(gobby_terminals::host::open_control(&options).await?.0)
+            })
+            .await;
+        })))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn stop(&mut self) {
+        if let Some(job) = self.0.take() {
+            job.abort();
+            let _ = job.await;
+        }
+    }
+
     pub(crate) fn start(
         home: PathBuf,
         pool: Arc<Pool>,

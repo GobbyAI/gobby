@@ -634,6 +634,7 @@ _RESTART_NESTED_PATHS = frozenset(
         "ui.enabled",
         "ui.mode",
         "ui.web_dir",
+        "terminal_host.composer_ledger_save_interval_seconds",
         # Read once, when the periodic refresh task starts.
         "provider_capabilities.refresh_enabled",
         # Summarizer and labeler copy these at construction. Batch sizes stay

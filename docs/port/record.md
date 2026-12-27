@@ -5325,6 +5325,7 @@ Both daemons declare all `terminal_host` keys live and read them when the termin
 #### Debt not to port
 
 <!-- gport:kept debt:TERM-HOST -->
+- Composer snapshot ownership (#27315). The composer save interval is a restart-required exception to the live terminal host settings above. Activate the Rust saver only in the cut that stops the Python terminal host manager and its periodic and spawn-triggered saves for the same home. Drain the outgoing writer before starting the native owner. Verify that worker-owned and read-only Rust compositions leave the snapshot bytes and mtime unchanged. The native owner takes an exclusive lock before reading the v1 snapshot and holds it through the last in-flight publication and sync, including when its caller is cancelled.
 <!-- gport:end debt:TERM-HOST -->
 
 ### AG-WAIT: Agent waits and the completion registry

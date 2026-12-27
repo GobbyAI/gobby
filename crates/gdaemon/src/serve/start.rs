@@ -367,6 +367,7 @@ where
             gate.set_home(home.to_owned());
             let release = gate.release_port();
             extensions.insert_shared(gate);
+            extensions.insert(crate::wake_host::NativeComposerLedger::default());
             Some(release)
         } else {
             (form == StartForm::Worker && runner == RunnerMode::Rust).then(|| {

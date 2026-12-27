@@ -32,11 +32,16 @@ use teardown::TeardownWait;
 use terminal_ws::{bind_terminal_ws, serves_terminal_ws};
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
+#[cfg(unix)]
+mod composer;
+
 pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
     bm25_repair: Option<JoinHandle<()>>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
+    #[cfg(unix)]
+    composer: Option<composer::ComposerOwner>,
     terminal_ws: Option<Arc<TerminalHandle>>,
     recovery_pool: Option<HookRecoveryPoolBinding>,
     /// The families this lease activated, deactivated at stop.
@@ -71,6 +76,8 @@ impl ActiveServices {
             retention: None,
             bm25_repair: None,
             terminals: None,
+            #[cfg(unix)]
+            composer: None,
             terminal_ws: None,
             recovery_pool: None,
             activated: Vec::new(),
@@ -89,8 +96,7 @@ impl ActiveServices {
             )?;
             if let (Some(writes), Some(authority)) =
                 (pools.terminal_writes, pools.terminal_authority)
-            {
-                services.terminals = start_terminal_host(
+                && let Some(started) = start_terminal_host(
                     terminals,
                     &pools.active,
                     home,
@@ -99,7 +105,13 @@ impl ActiveServices {
                     token,
                     &families.ctx,
                 )
-                .await?;
+                .await?
+            {
+                services.terminals = Some(started.family);
+                #[cfg(unix)]
+                {
+                    services.composer = Some(started.composer);
+                }
             }
             if terminal_ws {
                 host = HostOptions::from_pool(&pools.active, home, machine.clone())
@@ -200,6 +212,12 @@ impl ActiveServices {
             );
         }
         let wait = sockets.await;
+        #[cfg(unix)]
+        if let Some(composer) = self.composer.take()
+            && wait.run(composer.stop()).await.is_none()
+        {
+            left("the terminal composer save lane")?;
+        }
         let terminals = match self.terminals {
             Some(family) if drain => wait
                 .run(family.drain())
@@ -295,6 +313,12 @@ fn left(step: &str) -> Result<()> {
 
 /// Starts the terminal host this daemon owns, on its write and authority pools. A host
 /// whose start fails is kept (its supervisor retries) and marks the context degraded.
+struct StartedTerminalHost {
+    family: gobby_terminals::family::TerminalFamily,
+    #[cfg(unix)]
+    composer: composer::ComposerOwner,
+}
+
 async fn start_terminal_host(
     terminals: &RouteLatch,
     active: &Pool,
@@ -303,7 +327,7 @@ async fn start_terminal_host(
     (writes, authority): (Pool, Pool),
     token: TokenSlot,
     ctx: &FamilyContext,
-) -> Result<Option<gobby_terminals::family::TerminalFamily>> {
+) -> Result<Option<StartedTerminalHost>> {
     let Some(options) =
         gobby_terminals::host::HostOptions::from_pool(active, home, machine.to_owned()).await?
     else {
@@ -319,8 +343,12 @@ async fn start_terminal_host(
         Arc::new(gobby_terminals::host::PostgresEpochAuthority::new(
             authority,
         )),
-    )
-    .with_write_route(
+    );
+    #[cfg(unix)]
+    let composer = composer::ComposerOwner::start(ctx, home, &options).await?;
+    #[cfg(unix)]
+    let family = family.with_composer_saver(Arc::clone(&composer.saver));
+    let family = family.with_write_route(
         &options,
         Arc::new(writes),
         token,
@@ -331,7 +359,11 @@ async fn start_terminal_host(
         let line = report_terminal_host_failure(ctx, &error.to_string());
         tracing::warn!(target: "gobby.daemon", "{line}");
     }
-    Ok(Some(family))
+    Ok(Some(StartedTerminalHost {
+        family,
+        #[cfg(unix)]
+        composer,
+    }))
 }
 
 /// Runs the no-worker form's [`AfterAdmissionStep`] under the lifetime's admitted fence. A
@@ -573,6 +605,8 @@ pub(crate) mod tests {
             retention,
             bm25_repair: None,
             terminals,
+            #[cfg(unix)]
+            composer: None,
             terminal_ws: None,
             recovery_pool: None,
             activated: Vec::new(),
