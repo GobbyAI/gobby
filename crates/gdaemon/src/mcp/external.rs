@@ -376,6 +376,7 @@ impl ExternalBackend {
         redact(&mut result, &resolved.redactions);
         let inventory = inventory(result)?;
         fence
+            .clone()
             .scope(
                 self.db
                     .transaction_finalizing_until(deadline, budget, None, true, async |tx| {

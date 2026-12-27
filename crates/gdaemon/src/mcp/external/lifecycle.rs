@@ -196,6 +196,7 @@ impl ExternalBackend {
 
         let saved = context
             .fence
+            .clone()
             .scope(
                 self.db
                     .transaction_finalizing_until(deadline, budget, None, true, async |tx| {
