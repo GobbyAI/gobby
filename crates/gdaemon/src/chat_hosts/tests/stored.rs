@@ -191,7 +191,11 @@ fn stored_chat_rules_distinguish_unpublished_and_published_empty() -> Result<()>
         assert_eq!(port.global_rules(), None);
         publish.send_replace(ConfigEpoch {
             revision: 1,
-            active_values: Arc::new([("tool_approvals.global_rules".into(), json!([]))].into()),
+            active_values: Arc::new(
+                [("tool_approvals.global_rules".into(), json!([]))]
+                    .into_iter()
+                    .collect(),
+            ),
         });
         assert_eq!(port.global_rules(), Some(json!([])));
         Ok(())
