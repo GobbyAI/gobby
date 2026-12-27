@@ -762,7 +762,11 @@ impl Pool {
         } else {
             outcome
         };
-        let Transaction { inner, .. } = transaction;
+        let inner = {
+            // What else it holds ends here, so its connection can be marked settled below.
+            let ended = transaction;
+            ended.inner
+        };
 
         let value = match outcome {
             Ok(value) => value,
