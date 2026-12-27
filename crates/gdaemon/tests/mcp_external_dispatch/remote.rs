@@ -73,6 +73,7 @@ struct Peer {
     late_started: Notify,
     late_sent: Notify,
     connect_started: Notify,
+    connect_released: Notify,
 }
 
 fn response(status: StatusCode, kind: &str, body: impl Into<Body>) -> Response<Body> {
@@ -119,6 +120,7 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     let legacy = path == "/messages";
     let wire_auth = path == "/wire-auth";
     let hang_connect = path == "/held-connect";
+    let delay_connect = path == "/delayed-connect";
     let redact = path == "/redact";
     if path == "/oauth-fixture" {
         peer.oauth_requests.fetch_add(1, Ordering::Relaxed);
@@ -185,6 +187,10 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
             ));
         }
         Some("initialize") => {
+            if delay_connect {
+                peer.connect_started.notify_one();
+                peer.connect_released.notified().await;
+            }
             peer.initialized.fetch_add(1, Ordering::Relaxed);
             answer["result"] = json!({
                 "protocolVersion": message["params"]["protocolVersion"],

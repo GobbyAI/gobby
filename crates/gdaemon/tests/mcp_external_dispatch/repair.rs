@@ -18,6 +18,7 @@ impl PostDispatch for AfterReplies {
 
 #[tokio::test]
 async fn the_gateway_repairs_only_declared_successful_replies() -> Result<()> {
+    let (log, _subscriber) = capture_daemon_log();
     let world = World::new().await?;
     let peer = Arc::new(Peer::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -26,6 +27,9 @@ async fn the_gateway_repairs_only_declared_successful_replies() -> Result<()> {
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let spec = world.home.path().join("response-spec.json");
     tokio::fs::write(&spec, SPEC).await?;
+    let bad_spec = world.home.path().join("bad-response-spec.json");
+    let marker = "synthetic-private-spec-file-content";
+    tokio::fs::write(&bad_spec, format!("{{\"{marker}\": ")).await?;
     let template = Uuid::from_u128(904);
     let id = world.server(SERVER, "http", Some(&url)).await?;
     let pool = world.db.get().await?;
@@ -50,7 +54,7 @@ async fn the_gateway_repairs_only_declared_successful_replies() -> Result<()> {
         ("repair", "drop", spec.as_path(), "get_item"),
         ("repair", "empty", spec.as_path(), "get_item"),
         ("repair", "drop", spec.as_path(), "get_item_failure"),
-        ("repair", "drop", world.home.path(), "get_item"),
+        ("repair", "drop", bad_spec.as_path(), "get_item"),
     ] {
         let values = json!({
             "output_validation": mode,
@@ -86,6 +90,12 @@ async fn the_gateway_repairs_only_declared_successful_replies() -> Result<()> {
     };
     assert_eq!(serde_json::to_vec(off)?, serde_json::to_vec(strict)?);
     assert_eq!(serde_json::to_vec(off)?, serde_json::to_vec(fall_open)?);
+    assert!(!serde_json::to_string(&replies)?.contains(marker));
+    assert!(!String::from_utf8_lossy(&log.0.lock().unwrap()).contains(marker));
+    let peer_log = tokio::fs::read_to_string(world.home.path().join("servers.log"))
+        .await
+        .unwrap_or_default();
+    assert!(!peer_log.contains(marker));
     assert_eq!(error["isError"], true);
     assert_eq!(error["structuredContent"], off["structuredContent"]);
     assert!(

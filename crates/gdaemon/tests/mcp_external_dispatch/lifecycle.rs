@@ -1,6 +1,8 @@
+use axum::middleware::{Next, from_fn};
 use gobby_core::admission::Confinement;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_daemon::front_door::FrontDoorState;
+use gobby_daemon::front_door::admission::scope_refusal;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::FAMILIES;
@@ -10,16 +12,26 @@ use super::*;
 
 const COLLECTION: &str = "/api/mcp/servers";
 
+#[path = "lifecycle/description.rs"]
+mod description;
+
 fn management_router(world: &World) -> Result<Router> {
+    management_router_with(world, Extensions::new(), ConfigEpoch::unpublished())
+}
+
+fn management_router_with(
+    world: &World,
+    mut extensions: Extensions,
+    epoch: ConfigEpoch,
+) -> Result<Router> {
     let auth = Arc::new(AuthState::new(
         "unserved-lifecycle-fixture".into(),
         None,
         Default::default(),
     )?);
     let mut state = FrontDoorState::new("127.0.0.1:0".parse()?, BackendState::Down, auth);
-    let mut extensions = Extensions::new();
     extensions.insert_shared(Arc::clone(&world.backend));
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let (config_publisher, config) = config_channel(epoch);
     state.context = Arc::new(FamilyContext::new(ContextParts {
         publisher: state.context.publisher(),
         backend: None,
@@ -37,7 +49,22 @@ fn management_router(world: &World) -> Result<Router> {
         .iter()
         .find(|family| family.name() == "mcp-registry")
         .context("native MCP registry family missing")?;
-    Ok(family.router().with_state(state))
+    Ok(family
+        .router()
+        .layer(from_fn(move |request: Request, next: Next| async move {
+            // The fixture supplies verified admission. Apply the same family scope
+            // check as the front door before entering the native handler.
+            if let Some(refusal) = scope_refusal(
+                family.browser_scope(),
+                request.method(),
+                request.uri().path(),
+                request.extensions(),
+            ) {
+                return refusal.into_response();
+            }
+            next.run(request).await
+        }))
+        .with_state(state))
 }
 
 async fn send(
@@ -216,8 +243,10 @@ async fn agent_and_confined_callers_cannot_trigger_registry_writes_or_connection
             (
                 Method::PUT,
                 &item,
-                json!({"values": {"output_validation": "repair"}}),
+                json!({"template_values": {"output_validation": "repair"}}),
             ),
+            (Method::PUT, &item, json!({"spec_path": "unserved-fixture"})),
+            (Method::DELETE, &item, json!({})),
         ] {
             let (status, _) = send(&mut router, caller.clone(), method, path, body).await?;
             assert_eq!(status, StatusCode::FORBIDDEN);
@@ -312,7 +341,7 @@ async fn connection_change_retires_the_sent_call_and_reconnects_once() -> Result
             Caller::BreakGlass,
             Method::PUT,
             &format!("{COLLECTION}/{SERVER}"),
-            json!({"headers": {"x-fixture-revision": "new"}}),
+            json!({"url": format!("{url}-next")}),
         )
         .await?;
         let connected = world.backend.status().into_iter().any(|row| row.connected);
@@ -340,5 +369,98 @@ async fn connection_change_retires_the_sent_call_and_reconnects_once() -> Result
     echo(next, "new connection");
     assert_eq!(peer.initialized.load(Ordering::Relaxed), 2);
     assert_eq!(peer.calls.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_connection_cannot_submit_to_the_old_endpoint_after_switch() -> Result<()> {
+    let world = World::new().await?;
+    let mut router = management_router(&world)?;
+    let old = Arc::new(Peer::default());
+    let new = Arc::new(Peer::default());
+    let old_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let new_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let old_url = format!("http://{}/delayed-connect", old_listener.local_addr()?);
+    let new_url = format!("http://{}/rpc", new_listener.local_addr()?);
+    let old_app = Router::new().fallback(handle).with_state(old.clone());
+    let new_app = Router::new().fallback(handle).with_state(new.clone());
+    let old_server = tokio::spawn(async move { axum::serve(old_listener, old_app).await });
+    let new_server = tokio::spawn(async move { axum::serve(new_listener, new_app).await });
+    let id = world.server(SERVER, "http", Some(&old_url)).await?;
+    let entry = world.entry(true);
+    let budget = (WAIT * 2).as_secs_f64();
+    let old_call = call(
+        &entry,
+        PROJECT,
+        SERVER,
+        "echo",
+        json!({"text": "old"}),
+        None,
+        budget,
+    );
+    let switch = async {
+        tokio::time::timeout(WAIT, old.connect_started.notified()).await?;
+        let item = format!("{COLLECTION}/{SERVER}");
+        let change = send(
+            &mut router,
+            Caller::BreakGlass,
+            Method::PUT,
+            &item,
+            json!({"url": new_url}),
+        );
+        let during_switch = async {
+            tokio::time::timeout(WAIT, async {
+                let db = world.db.get().await?;
+                loop {
+                    let row = db
+                        .query_one("SELECT url FROM mcp_servers WHERE id = $1", &[&id])
+                        .await?;
+                    if row.get::<_, Option<String>>(0).as_deref() == Some(new_url.as_str()) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("registry switch never committed")??;
+            let next = call(
+                &entry,
+                PROJECT,
+                SERVER,
+                "echo",
+                json!({"text": "new"}),
+                None,
+                budget,
+            );
+            tokio::pin!(next);
+            let early = tokio::select! {
+                biased;
+                reply = &mut next => Some(reply),
+                _ = std::future::ready(()) => None,
+            };
+            old.connect_released.notify_one();
+            Ok::<_, anyhow::Error>(match early {
+                Some(reply) => reply,
+                None => next.await,
+            })
+        };
+        let (changed, next) = tokio::join!(change, during_switch);
+        Ok::<_, anyhow::Error>((changed?, next?))
+    };
+    let (old_reply, result) = tokio::join!(old_call, tokio::time::timeout(WAIT * 2, switch));
+    let ((status, body), next) = result.context("registry switch did not finish")??;
+    world.backend.shutdown().await;
+    old_server.abort();
+    new_server.abort();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["success"], true);
+    assert_eq!(
+        old.calls.load(Ordering::Relaxed),
+        0,
+        "late connection submitted to the retired endpoint"
+    );
+    assert!(!matches!(old_reply.form, RestForm::ToolResult));
+    echo(next, "new");
+    assert_eq!(new.calls.load(Ordering::Relaxed), 1);
     Ok(())
 }

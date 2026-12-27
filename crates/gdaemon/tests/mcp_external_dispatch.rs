@@ -459,19 +459,24 @@ async fn stdio_gateway_checks_scope_and_keeps_default_dormant() -> Result<()> {
         assert!(!matches!(refused.form, RestForm::ToolResult));
     }
     assert!(!world.home.path().join("launches").exists());
-    echo(
-        call(
-            &entry,
-            PROJECT,
-            SERVER,
-            "echo",
-            json!({"text": "visible"}),
-            None,
-            4.0,
-        )
-        .await,
-        "visible",
+    let visible = call(
+        &entry,
+        PROJECT,
+        SERVER,
+        "echo",
+        json!({"text": "visible"}),
+        None,
+        4.0,
+    )
+    .await;
+    let launched = world.home.path().join("launches").exists();
+    let connected = world.backend.status().iter().any(|row| row.connected);
+    assert!(
+        matches!(visible.form, RestForm::ToolResult),
+        "admitted stdio call returned {} (fixture launched: {launched}, connected: {connected})",
+        visible.result["error_code"],
     );
+    echo(visible, "visible");
     assert!(
         world
             .backend
