@@ -189,7 +189,11 @@ fn rig_with(
     host: Host,
 ) -> Rig {
     let loader = Loader::with(definitions);
-    let sessions = Sessions::with_live_child();
+    let sessions = Arc::new(Sessions {
+        found: Some(LIVE_CHILD),
+        active: Some(LIVE_CHILD),
+        ..Sessions::default()
+    });
     let log = Arc::new(Log::default());
     let delivery = Arc::new(Delivery { log: log.clone() });
     let host = Arc::new(host);
@@ -387,7 +391,12 @@ fn a_failed_run_resumes_from_its_failed_step_whatever_its_tags() {
 
         let runner = Runner::new();
         let second = rig(&fx, definition, runner.clone(), Arc::default());
-        let reply = fx.run(second.control.resume(resume(id))).expect("resume");
+        let reply = fx
+            .run(second.control.resume(ResumeRequest {
+                session_id: Some(ORIGIN),
+                ..resume(id)
+            }))
+            .expect("resume");
         assert_eq!(
             reply,
             json!({
@@ -404,7 +413,13 @@ fn a_failed_run_resumes_from_its_failed_step_whatever_its_tags() {
         assert_eq!(runner.commands(), vec!["tool retry", "tool after"]);
         let registered = second.sessions.registered();
         assert_eq!(registered.len(), 1);
-        assert_eq!(registered[0].parent_session_id, LIVE_CHILD.id);
+        assert_eq!(registered[0].external_id, format!("pipeline-{id}"));
+        assert_eq!(registered[0].parent_session_id, CALLER);
+        let execution = fx
+            .run(fx.store().get_execution(id))
+            .expect("read resumed run")
+            .expect("resumed run");
+        assert_eq!(execution.session_id, Some(LIVE_CHILD.id));
         assert_eq!(subscribers(&fx, id), vec![CALLER, ORIGIN]);
     }
 }
@@ -1244,7 +1259,7 @@ fn a_run_from_an_earlier_lease_stops_at_its_next_write() {
     }
 }
 
-/// An approved run goes on under its approver, as Python's does.
+/// Approval continues under the scope that launched the run.
 #[test]
 fn an_approved_run_keeps_the_original_scope() {
     let Some(fx) = Fixture::new() else { return };

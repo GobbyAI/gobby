@@ -82,9 +82,8 @@ pub struct PipelineToolHost {
 }
 
 impl PipelineToolHost {
-    /// A host over `entry`. `pool` reads the run and the caller session, `launchers` gives
-    /// each run's launching caller, and `machine_owner_user_id` is the owner the daemon
-    /// resolved for its machine, bound for an agent launcher.
+    /// A host over `entry`. The pool verifies the running step and reads the caller
+    /// session. `launchers` resolves the run's original scope.
     pub fn new(entry: Arc<CallEntry>, pool: Arc<Pool>, launchers: Arc<dyn RunLaunchers>) -> Self {
         Self {
             entry,
