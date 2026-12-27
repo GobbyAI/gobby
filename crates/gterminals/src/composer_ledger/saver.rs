@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard};
 use std::time::Duration;
 
+use gobby_core::durable_file::try_exclusive_lock;
 use tokio::sync::Mutex;
 use tokio::time::{self, Instant};
 
@@ -87,7 +88,9 @@ impl ComposerSaver {
                 options.mode(0o600);
             }
             let owner = options.open(directory.join("composer_ledger.lock"))?;
-            owner.try_lock().map_err(io::Error::from)?;
+            if !try_exclusive_lock(&owner)? {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             let loaded = ComposerLedger::load(&path).unwrap_or_else(|error| {
                 tracing::warn!(target: LOG_TARGET, kind = ?error.kind(), "Composer snapshot could not be recovered");
                 ComposerLedger::unreadable()
