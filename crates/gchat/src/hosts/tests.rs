@@ -1067,6 +1067,11 @@ async fn failed_activation_never_sends_a_prompt() {
     })
     .await
     .expect("activation must refuse the turn");
-    assert!(rig.fake.calls().ends_with(&["activate".into()]));
+    let calls = rig.fake.calls();
+    assert!(calls.ends_with(&["activate".into(), "stop".into()]));
+    let stops = calls.iter().filter(|call| call.as_str() == "stop").count();
+    assert_eq!(stops, 1);
+    assert!(!calls.iter().any(|call| call.starts_with("stream ")));
+    assert!(rig.hosts.session(&target()).is_none());
     assert!(!format!("{:?}", rig.frames()).contains(SECRET));
 }
