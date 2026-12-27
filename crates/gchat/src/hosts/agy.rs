@@ -31,14 +31,14 @@ impl ProviderHost for Unavailable {}
 
 /// The native host is supplied explicitly by the chat launch owner.
 pub struct Host {
-    config: LaunchConfig,
+    config: Arc<LaunchConfig>,
     slots: Mutex<HashMap<TurnIdentity, Arc<Slot>>>,
 }
 
 impl Host {
     pub fn new(config: LaunchConfig) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             slots: Mutex::default(),
         }
     }
@@ -83,40 +83,55 @@ impl ProviderHost for Host {
                 return Err(STREAM_UNAVAILABLE.into());
             }
             self.retire(target).await?;
-            let resume = launch.provider_resume_id.take();
-            let prepared = self
-                .config
-                .prepare(target, &mut launch, resume.as_deref())
-                .await
-                .ok_or(STREAM_UNAVAILABLE)?;
-            let process = Process::spawn(
-                prepared,
-                &self.config.watchdog_executable,
-                resume,
-                launch.system_prompt_override,
-            )
-            .await
-            .ok_or(STREAM_UNAVAILABLE)?;
-            let has_prompt_pipes = process.has_prompt_pipes();
-            self.slots()
-                .insert(target.clone(), Arc::new(Slot::new(process)));
-            if !has_prompt_pipes {
-                self.retire(target).await?;
-                return Err(STREAM_UNAVAILABLE.into());
-            }
             let mut config = request.live_config.clone().unwrap_or_default();
             config.provider = Some("agy".into());
             config.mode = launch.permission_mode;
             config.workspace_generation = launch.workspace_generation;
+            let session_ref = launch
+                .session_ref
+                .take()
+                .unwrap_or_else(|| target.session_id.clone());
+            let slot = {
+                use std::collections::hash_map::Entry;
+
+                let mut slots = self.slots();
+                let Entry::Vacant(entry) = slots.entry(target.clone()) else {
+                    return Err(STREAM_UNAVAILABLE.into());
+                };
+                let owner = self.config.clone();
+                let target = target.clone();
+                entry
+                    .insert(Arc::new(Slot::launch(move |cancel| async move {
+                        let resume = launch.provider_resume_id.take();
+                        let prepared = owner
+                            .prepare(&target, &mut launch, resume.as_deref())
+                            .await?;
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        Process::spawn(
+                            prepared,
+                            &owner.watchdog_executable,
+                            resume,
+                            launch.system_prompt_override,
+                        )
+                        .await
+                    })))
+                    .clone()
+            };
+            if !slot.finish_launch().await.map_err(|_| STREAM_UNAVAILABLE)? {
+                if !slot.launch_cancelled() {
+                    self.retire(target).await?;
+                }
+                return Err(STREAM_UNAVAILABLE.into());
+            }
             Ok(TurnSession {
                 config,
                 message_id: request
                     .message_id
                     .clone()
                     .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                session_ref: launch
-                    .session_ref
-                    .unwrap_or_else(|| target.session_id.clone()),
+                session_ref,
                 current_branch: None,
                 worktree_path: None,
                 plan_auto_switch: false,

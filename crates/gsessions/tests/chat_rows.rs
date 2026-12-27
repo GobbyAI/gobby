@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::Result;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::session_variables::SessionVariableMutation;
-use gobby_sessions::chat_rows::{activate, approve, lock_turn_row, read};
+use gobby_sessions::chat_rows::{activate, approve, clear, lock_turn_row, read, read_for_prepare};
 use gobby_sessions::events::StatusEffects;
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::{StatusSink, status_effect_sink};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -17,6 +18,9 @@ use support::{PROJECT, SESSION, with_fixture, with_session};
 
 const LIMIT: Duration = Duration::from_secs(10);
 const KEY: &str = "Read";
+
+#[path = "chat_rows/clear.rs"]
+mod clear_cases;
 
 #[test]
 fn turn_row_accepts_every_live_owner_status_for_the_current_provider() -> Result<()> {
@@ -349,15 +353,18 @@ fn approval_refuses_wrong_owner_and_ended_rows() -> Result<()> {
             })
             .await?;
             as_chat(&pool).await?;
-            pool.transaction(None, async |tx| {
-                assert!(!approve(tx, SESSION, other, KEY).await?);
-                assert!(!approve(tx, other, PROJECT, KEY).await?);
-                if status != "active" {
-                    assert!(!approve(tx, SESSION, PROJECT, KEY).await?);
-                }
-                Ok::<_, TransactionError>(())
-            })
-            .await?;
+            for (session, project) in [(SESSION, other), (other, PROJECT)] {
+                let approved = pool
+                    .transaction(None, async |tx| approve(tx, session, project, KEY).await)
+                    .await?;
+                assert!(!approved);
+            }
+            if status != "active" {
+                let approved = pool
+                    .transaction(None, async |tx| approve(tx, SESSION, PROJECT, KEY).await)
+                    .await?;
+                assert!(!approved);
+            }
             assert_eq!(stored(&pool).await?, before);
             Ok(())
         })?;
@@ -377,7 +384,7 @@ fn activation_commits_before_notifications_and_approval() -> Result<()> {
                 recorded.lock().unwrap().push((op, params));
             });
             pool.transaction(None, async |tx| {
-                assert!(activate(tx, SESSION, PROJECT, sink.clone()).await?);
+                assert!(activate(tx, SESSION, PROJECT, None, sink.clone()).await?);
                 assert!(events.lock().unwrap().is_empty());
                 assert!(transitions.lock().unwrap().is_empty());
                 Ok::<_, TransactionError>(())
@@ -399,7 +406,7 @@ fn activation_commits_before_notifications_and_approval() -> Result<()> {
                 assert_eq!(transition.status, "active");
             }
             pool.transaction(None, async |tx| {
-                assert!(activate(tx, SESSION, PROJECT, sink).await?);
+                assert!(activate(tx, SESSION, PROJECT, None, sink).await?);
                 assert!(approve(tx, SESSION, PROJECT, KEY).await?);
                 Ok::<_, TransactionError>(())
             })
@@ -418,14 +425,14 @@ fn refused_activation_emits_nothing() -> Result<()> {
     with_session("deleted", async |pool| {
         let (sink, events) = capture();
         pool.transaction(None, async |tx| {
-            assert!(!activate(tx, SESSION, PROJECT, sink.clone()).await?);
+            assert!(!activate(tx, SESSION, PROJECT, None, sink.clone()).await?);
             Ok::<_, TransactionError>(())
         })
         .await?;
         as_chat(&pool).await?;
         pool.transaction(None, async |tx| {
-            assert!(!activate(tx, SESSION, Uuid::new_v4(), sink.clone()).await?);
-            assert!(!activate(tx, SESSION, PROJECT, sink).await?);
+            assert!(!activate(tx, SESSION, Uuid::new_v4(), None, sink.clone()).await?);
+            assert!(!activate(tx, SESSION, PROJECT, None, sink).await?);
             Ok::<_, TransactionError>(())
         })
         .await?;
@@ -442,7 +449,7 @@ fn rolled_back_activation_emits_nothing() -> Result<()> {
         let (sink, events) = capture();
         let result = pool
             .transaction(None, async |tx| {
-                assert!(activate(tx, SESSION, PROJECT, sink).await?);
+                assert!(activate(tx, SESSION, PROJECT, None, sink).await?);
                 tx.execute("SELECT 1 / 0", &[]).await?;
                 Ok::<_, TransactionError>(())
             })
@@ -471,7 +478,9 @@ fn activation_waits_for_variables_before_locking_row() -> Result<()> {
                 .await?;
                 let mut task = tokio::spawn(async move {
                     worker
-                        .transaction(None, async |tx| activate(tx, SESSION, PROJECT, sink).await)
+                        .transaction(None, async |tx| {
+                            activate(tx, SESSION, PROJECT, None, sink).await
+                        })
                         .await
                 });
                 let waited = tokio::time::timeout(LIMIT, async {

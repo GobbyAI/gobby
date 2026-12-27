@@ -16,11 +16,11 @@ use serde_json::json;
 
 use super::Authority;
 use super::approvals::Approvals;
-use crate::hosts::UNAVAILABLE;
+use crate::hosts::connect_task::ConnectCancel;
 use crate::hosts::launch::{ProviderLaunch, SandboxPolicy};
 use crate::ws_turn::TurnIdentity;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ProcessConfig {
     pub(super) executable: PathBuf,
     pub(super) sandbox_prepare: Option<SandboxPrepare>,
@@ -36,6 +36,11 @@ pub(super) struct Connection {
     pub(super) transcript_root: Option<PathBuf>,
     #[cfg(test)]
     pub(super) refuse_next_stop: AtomicBool,
+}
+
+pub(super) enum ConnectFailure {
+    Unavailable,
+    Unreaped(Box<CodexClient>),
 }
 
 impl Connection {
@@ -57,14 +62,15 @@ impl ProcessConfig {
         launch: &ProviderLaunch,
         resume: Option<&str>,
         model: Option<String>,
-    ) -> Result<Connection, String> {
-        if !self.executable.is_absolute() {
-            return Err(UNAVAILABLE.into());
+        cancel: &ConnectCancel,
+    ) -> Result<Connection, ConnectFailure> {
+        if !self.executable.is_absolute() || cancel.is_cancelled() {
+            return Err(ConnectFailure::Unavailable);
         }
         let cwd = tokio::fs::canonicalize(&launch.cwd)
             .await
-            .map_err(|_| UNAVAILABLE)?;
-        let cwd_text = cwd.to_str().ok_or(UNAVAILABLE)?;
+            .map_err(|_| ConnectFailure::Unavailable)?;
+        let cwd_text = cwd.to_str().ok_or(ConnectFailure::Unavailable)?;
         let allow: Vec<_> = BASE_ENV_ALLOW
             .iter()
             .copied()
@@ -108,7 +114,10 @@ impl ProcessConfig {
         };
         let mut sandbox_mode = "workspace-write";
         if let SandboxPolicy::Enabled(policy) = &launch.sandbox.policy {
-            let prepare = self.sandbox_prepare.as_ref().ok_or(UNAVAILABLE)?;
+            let prepare = self
+                .sandbox_prepare
+                .as_ref()
+                .ok_or(ConnectFailure::Unavailable)?;
             let argv = options.app_server_argv();
             let prepared = prepare(SandboxRequest {
                 options: SandboxOptions {
@@ -125,7 +134,7 @@ impl ProcessConfig {
                 env: options.parent_env.clone(),
             })
             .await
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| ConnectFailure::Unavailable)?;
             if prepared.argv.len() > argv.len() && prepared.argv.ends_with(&argv) {
                 sandbox = CodexSandboxAuthority::DangerFullAccess;
                 sandbox_mode = "danger-full-access";
@@ -135,13 +144,19 @@ impl ProcessConfig {
             }
             options.prepared_launch = Some(prepared);
         }
+        if cancel.is_cancelled() {
+            if let Some(prepared) = options.prepared_launch.take() {
+                (prepared.cleanup)();
+            }
+            return Err(ConnectFailure::Unavailable);
+        }
         let resume = resume.map(|id| SessionId(id.into()));
         let authority = Authority::new(cwd_text.into(), resume.clone(), sandbox);
         let approvals = Arc::new(Approvals::default());
         // Permit approval decisions in fake-provider tests until the live wire is verified.
         let client = CodexClient::connect(options, approvals.callbacks(cfg!(all(test, unix))))
             .await
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| ConnectFailure::Unavailable)?;
         client.register_notification_observer("thread/settings/updated", authority.observer());
         client.register_notification_observer("item/started", approvals.file_observer());
         let thread_options = CodexThreadOptions {
@@ -157,11 +172,18 @@ impl ProcessConfig {
             experimental_raw_events: true,
             ..CodexThreadOptions::default()
         };
-        let thread = match resume {
-            Some(id) => client.resume_thread_with_options(&id, thread_options).await,
-            None => client.start_thread(thread_options).await,
+        let thread = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            thread = async {
+                match resume {
+                    Some(id) => client.resume_thread_with_options(&id, thread_options).await,
+                    None => client.start_thread(thread_options).await,
+                }
+            } => thread.ok(),
         };
-        if let Ok(thread) = thread
+        if let Some(thread) = thread
+            && !cancel.is_cancelled()
             && let Some(sandbox) = thread.sandbox_authority
             && authority.bind(thread.id.clone(), sandbox)
         {
@@ -176,7 +198,9 @@ impl ProcessConfig {
                 refuse_next_stop: AtomicBool::new(false),
             });
         }
-        let _ = client.stop().await;
-        Err(UNAVAILABLE.into())
+        match client.stop().await {
+            Ok(()) => Err(ConnectFailure::Unavailable),
+            Err(_) => Err(ConnectFailure::Unreaped(Box::new(client))),
+        }
     }
 }

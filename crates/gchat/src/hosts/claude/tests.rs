@@ -286,6 +286,7 @@ impl HostPorts for Fake {
                 project_root: Some(self.root.clone()),
                 approved_tools: Vec::new(),
                 ended: false,
+                cleared_external_id: None,
             }))
         })
     }
@@ -323,8 +324,16 @@ impl HostPorts for Fake {
         })
     }
 
-    fn activate<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    fn activate<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn clear<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
     }
 
     fn persist_approval<'a>(

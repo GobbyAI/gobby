@@ -97,6 +97,23 @@ fn definition_result(result: DefinitionChanges) -> Value {
     })
 }
 
+#[test]
+fn definition_variables_do_not_plant_a_chat_clear_marker() -> Result<()> {
+    let case =
+        json!({"rules": [], "skills": [], "variables": [], "defaults": {}, "spawned": false});
+    let body = json!({
+        "name": "fixture-agent",
+        "workflows": {"variables": {"_web_chat_cleared": true, "fixture_visible": true}}
+    });
+    let result = build_case(&case, &body)?;
+    assert_eq!(
+        result.changes.get("fixture_visible"),
+        Some(&Value::Bool(true))
+    );
+    assert!(!result.changes.contains_key("_web_chat_cleared"));
+    Ok(())
+}
+
 fn persona_result(
     body: &Value,
     skills: &[SkillFacts<'_>],

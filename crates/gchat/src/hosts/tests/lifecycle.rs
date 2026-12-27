@@ -176,7 +176,10 @@ async fn disconnect_and_configuration_cancel_interrupt_once_and_revoke_hooks() {
             rig.runtime.disconnect_turns(rig.connection.id).await;
         } else {
             let live = rig.runtime.conversation(ID).unwrap();
-            rig.runtime.cancel_configured_turn(ID, &live).await;
+            rig.runtime
+                .cancel_configured_turn(ID, &live)
+                .await
+                .expect("cancel configured turn");
         }
         tokio::time::timeout(WAIT, rig.fake.interrupted.notified())
             .await
@@ -379,8 +382,20 @@ async fn failed_stop_blocks_reuse_until_the_provider_is_gone() {
             .unwrap();
         let before = rig.fake.calls().len();
         rig.send("chat_message", "blocked").await;
+        rig.receive_frames(&mut Vec::new(), |frame| {
+            frame["request_id"] == "blocked" && frame["type"] == "chat_error"
+        })
+        .await
+        .expect("the unconfirmed stop must refuse the blocked request");
         let calls = rig.fake.calls();
-        assert!(calls[before..].iter().any(|call| call == "stop"));
+        assert_eq!(
+            calls[before..]
+                .iter()
+                .filter(|call| *call == "stop")
+                .count(),
+            1,
+            "the blocked request must retry the provider stop once after {path}"
+        );
         assert!(
             !calls[before..]
                 .iter()
@@ -493,16 +508,44 @@ impl crate::ws_config::ConfigHost for Fake {
 
     fn apply<'a>(
         &'a self,
-        _: &'a Caller,
+        caller: &'a Caller,
         effect: ConfigEffect<'a>,
     ) -> BoxFut<'a, Result<(), ConfigError>> {
         Box::pin(async move {
             match effect {
                 ConfigEffect::CancelTurn { .. } => self.record("cancel"),
                 ConfigEffect::PersistIdle { .. } => self.record("store"),
-                ConfigEffect::SyncLiveMode { .. } => self.record("sync mode"),
+                ConfigEffect::SyncLiveMode { .. } => {
+                    self.record("sync mode");
+                    if self.refuse_mode_sync.load(Ordering::SeqCst) {
+                        return Err(ConfigError {
+                            code: "ERROR",
+                            message: "fixture mode sync refused".into(),
+                        });
+                    }
+                }
                 ConfigEffect::ReleasePlanAsRequestChanges { .. } => self.record("release plan"),
-                ConfigEffect::PersistModeVariables { .. } => self.record("persist mode"),
+                ConfigEffect::PersistModeVariables { session_id, mode } => {
+                    self.record("persist mode");
+                    if self.record_preparation_modes.load(Ordering::SeqCst) {
+                        if self.hold_mode_persist.swap(false, Ordering::SeqCst) {
+                            self.mode_persisting.notify_one();
+                            self.resume_mode_persist.notified().await;
+                        }
+                        if self.refuse_mode_persist.load(Ordering::SeqCst) {
+                            return Err(ConfigError {
+                                code: "ERROR",
+                                message: "fixture mode persist refused".into(),
+                            });
+                        }
+                        *self.persisted_mode.lock().unwrap() = Some(mode);
+                        self.mode_writes.lock().unwrap().push((
+                            caller.clone(),
+                            session_id.into(),
+                            mode,
+                        ));
+                    }
+                }
                 ConfigEffect::StopConversation { .. } => {
                     self.record("stop conversation");
                     let hosts = self.switch_hosts.lock().unwrap().upgrade();

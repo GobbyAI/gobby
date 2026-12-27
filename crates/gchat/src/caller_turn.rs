@@ -8,7 +8,9 @@ use gobby_core::family::websocket::{WsHandlerError, WsSender};
 
 use crate::ws_config::{ChatMode, ConfigTarget};
 use crate::ws_heartbeat::{ChatRuntime, caller_permits};
-use crate::ws_turn::{PROVIDERS, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error};
+use crate::ws_turn::{
+    PROVIDERS, TurnDelivery, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error,
+};
 
 const UNAVAILABLE: &str = "Chat target is unavailable";
 
@@ -58,7 +60,7 @@ impl ChatRuntime {
         }
         let id = turn.conversation_id.clone();
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.clone()));
-        let guard = lock.lock().await;
+        let guard = lock.clone().lock_owned().await;
         let target = match self.live_target(&id) {
             Some(target) => Some(target),
             None => match host.resolve(&id, None).await {
@@ -92,13 +94,16 @@ impl ChatRuntime {
             live_config: self.live_configuration(&id),
             injected_context: None,
         };
-        let launched = self
-            .launch_turn(&host, id, request, Arc::clone(&sink), None)
+        let finished = self
+            .admit_preparation(
+                &host,
+                request,
+                TurnDelivery::new(sink, None),
+                caller,
+                None,
+                lock,
+            )
             .await;
-        let finished = match launched {
-            Ok(finished) => finished,
-            Err(message) => return refuse(&message).await,
-        };
         drop(guard);
         // Dropping `finished` with this future makes the turn's own task stop it.
         match finished.await {
@@ -236,10 +241,11 @@ impl ChatRuntime {
         // A caller reset stops the runtime without SessionEnd, as Python's
         // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
-        self.interrupt(target).await;
+        self.interrupt(target).await?;
         host.end(target, TurnEnd::Reset).await?;
         let mut state = self.state();
         state.conversations.remove(conversation_id);
+        state.unsettled_modes.remove(conversation_id);
         state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);
         state.revoke_turn_delivery(conversation_id);
