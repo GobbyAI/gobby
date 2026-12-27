@@ -142,7 +142,7 @@ async fn cancel_web_preparation(
             .await
             .context("the next turn must start after Stop cancels the switch")?;
         assert_eq!(rig.hosts.live_model(&target()).as_deref(), Some("old"));
-        assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["hello"]);
+        assert_eq!(stream_calls(&rig), [format!("stream {SECOND}")]);
         rig.fake.finish.notify_one();
     }
     Ok(stopped)
@@ -223,7 +223,7 @@ async fn same_socket_dispatch_reaches_mode_and_stop_during_preparation() -> Resu
     rig.fake.hold_start.store(false, Ordering::SeqCst);
     rig.send("chat_message", SECOND).await;
     tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
-    assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["hello"]);
+    assert_eq!(stream_calls(&rig), [format!("stream {SECOND}")]);
     rig.fake.finish.notify_one();
     Ok(())
 }
@@ -248,7 +248,7 @@ async fn second_message_supersedes_a_pending_preparation_without_blocking_anothe
         )
         .await?;
         rig.fake.started.notified().await;
-        assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["other"]);
+        assert_eq!(stream_calls(&rig), ["stream other"]);
         send(&rig, &rig.connection, "chat_message", message(SECOND, ID)).await?;
         rig.fake.started.notified().await;
         Ok::<_, anyhow::Error>(())
@@ -261,7 +261,10 @@ async fn second_message_supersedes_a_pending_preparation_without_blocking_anothe
             )?;
     first?;
     other_and_successor?;
-    assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["other", SECOND]);
+    assert_eq!(
+        stream_calls(&rig),
+        ["stream other".into(), format!("stream {SECOND}")]
+    );
     assert_interrupted(&rig.frames());
     assert_eq!(
         rig.fake
@@ -370,7 +373,15 @@ async fn denied_actions_neither_disclose_nor_cancel_a_pending_preparation() -> R
         .context("refused operations must finish while leaving the original load in place")?;
     first?;
     attempt?;
-    assert_eq!(*rig.fake.prompts.lock().unwrap(), vec![TURN]);
+    assert_eq!(stream_calls(&rig), [format!("stream {TURN}")]);
     rig.fake.finish.notify_one();
     Ok(())
+}
+
+fn stream_calls(rig: &Rig) -> Vec<String> {
+    rig.fake
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("stream "))
+        .collect()
 }
