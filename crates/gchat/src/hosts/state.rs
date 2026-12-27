@@ -149,7 +149,11 @@ impl Session {
                 model: row.model,
                 reasoning_effort: None,
                 root: row.project_root,
-                approved: row.approved_tools,
+                approved: if row.cleared_external_id.is_some() {
+                    Vec::new()
+                } else {
+                    row.approved_tools
+                },
                 cleared_external_id: row.cleared_external_id,
                 must_stop: false,
                 preparation_stop_failed: false,

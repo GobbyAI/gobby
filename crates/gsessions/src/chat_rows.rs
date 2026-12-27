@@ -97,29 +97,20 @@ pub async fn lock_turn_row(
     }))
 }
 
-async fn locked_status(
-    tx: &Transaction<'_>,
-    session: Uuid,
-    project: Uuid,
-) -> Result<Option<String>, TransactionError> {
-    let row = tx.query_opt(
-        "SELECT status FROM sessions WHERE id = $1 AND project_id = $2 AND session_type = 'web_chat' FOR UPDATE",
-        &[&session, &project],
-    ).await?;
-    Ok(row.map(|row| row.try_get(0)).transpose()?.flatten())
-}
-
 pub async fn approve(
     tx: &Transaction<'_>,
     session: Uuid,
     project: Uuid,
     key: &str,
 ) -> Result<bool, TransactionError> {
-    let Some(status) = locked_status(tx, session, project).await? else {
+    let Some((row, false)) = lock_prepared(tx, session, project).await? else {
+        return Ok(false);
+    };
+    let Some(status) = row.status.as_deref() else {
         return Ok(false);
     };
     if matches!(
-        status.as_str(),
+        status,
         "expired" | "deleted" | "cancelled" | "closed" | "completed"
     ) {
         return Ok(false);
@@ -178,11 +169,11 @@ pub async fn activate(
     let Some((mut row, marked)) = lock_prepared(tx, session, project).await? else {
         return Ok(false);
     };
+    if cleared_external_id != marked.then_some(row.external_id.as_str()) {
+        return Ok(false);
+    }
     match row.status.as_deref() {
         None | Some("deleted") => return Ok(false),
-        Some(_) if marked && cleared_external_id != Some(row.external_id.as_str()) => {
-            return Ok(false);
-        }
         Some("active") if !marked => return Ok(true),
         _ => {}
     }
@@ -196,7 +187,8 @@ pub async fn activate(
         .await?;
         row.external_id = web_chat_bootstrap_id();
         tx.execute(
-            "UPDATE sessions SET status = 'active', updated_at = $2, external_id = $3 WHERE id = $1",
+            "UPDATE sessions SET status = 'active', updated_at = $2, external_id = $3,
+             approved_tools_json = NULL WHERE id = $1",
             &[&session, &now, &row.external_id],
         )
         .await?;

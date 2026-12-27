@@ -720,16 +720,18 @@ impl TurnHost for ChatHosts {
                 )
             };
             if workspace_changed {
-                session.revoke(true, None);
+                self.registry
+                    .stop(&session)
+                    .await
+                    .map_err(|_| TurnStreamError::Internal)?;
                 return Err(TurnStreamError::Internal);
             }
             if row.ended || row.cleared_external_id.is_some() || cleared_external_id.is_some() {
                 let activated = self
                     .ports
                     .activate(&request.target, cleared_external_id.as_deref())
-                    .await
-                    .map_err(|_| TurnStreamError::Internal)?;
-                if !activated {
+                    .await;
+                if !matches!(activated, Ok(true)) {
                     self.registry
                         .stop(&session)
                         .await
