@@ -1,7 +1,9 @@
 use super::{
     ExitReason, LaunchContext, LaunchFailure, NodeAgents, RunPhase, SpawnPayload, SrtInstallation,
-    exec_with_private_stdin, prepare_plan, sandbox_from_inputs, settle_exit, write_private,
+    exec_with_private_stdin, prepare, prepare_plan, sandbox_from_inputs, settle_exit,
+    write_private,
 };
+use crate::node_commands::PromptTransport;
 use crate::nodes::agents::state::RunRecord;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -61,6 +63,7 @@ impl DroidPlanFixture {
         let mut payload: SpawnPayload =
             serde_json::from_value(payload["inputs"]["payload"].clone())?;
         payload.resume_session_id = resume.map(str::to_owned);
+        payload.prompt_transport = Some(PromptTransport::PrivateV1);
         payload.source_root = workspace.to_str().context("workspace path")?.into();
         payload.build_root = build.to_str().context("build path")?.into();
         payload.extra_env.clear();
@@ -112,6 +115,32 @@ impl DroidPlanFixture {
         )
         .map(|(argv, _)| argv)
     }
+
+    fn provider_args<'a>(&self, argv: &'a [String]) -> Result<&'a [String]> {
+        let provider_index = argv
+            .iter()
+            .position(|arg| Path::new(arg) == self.executable)
+            .context("prepared plan includes the fake Droid executable")?;
+        Ok(&argv[provider_index + 1..])
+    }
+
+    fn expected_exec_args(&self) -> Result<Vec<&str>> {
+        let mut expected = vec!["exec"];
+        if let Some(resume) = self.payload.resume_session_id.as_deref() {
+            expected.extend(["--session-id", resume]);
+        }
+        expected.extend([
+            "--cwd",
+            self.workspace.to_str().context("workspace path")?,
+            "--model",
+            "model-x",
+            "--reasoning-effort",
+            "high",
+            "--auto",
+            "high",
+        ]);
+        Ok(expected)
+    }
 }
 
 #[test]
@@ -121,28 +150,10 @@ fn droid_exec_plan_passes_one_private_settings_path_for_fresh_and_resume() -> Re
         let argv = fixture
             .prepare()
             .map_err(|error| anyhow::anyhow!("{}", error.detail))?;
-        let provider_index = argv
-            .iter()
-            .position(|arg| Path::new(arg) == fixture.executable)
-            .context("prepared plan includes the fake Droid executable")?;
         let settings = fixture.settings_path();
-        let mut expected = vec!["exec"];
-        if let Some(resume) = resume {
-            expected.extend(["--session-id", resume]);
-        }
-        expected.extend([
-            "--cwd",
-            fixture.workspace.to_str().context("workspace path")?,
-            "--model",
-            "model-x",
-            "--reasoning-effort",
-            "high",
-            "--auto",
-            "high",
-            "--settings",
-            settings.to_str().context("settings path")?,
-        ]);
-        assert_eq!(&argv[provider_index + 1..], expected.as_slice());
+        let mut expected = fixture.expected_exec_args()?;
+        expected.extend(["--settings", settings.to_str().context("settings path")?]);
+        assert_eq!(fixture.provider_args(&argv)?, expected.as_slice());
         assert!(settings.is_absolute());
         let metadata = fs::symlink_metadata(&settings)?;
         assert!(metadata.is_file());
@@ -159,6 +170,28 @@ fn droid_exec_plan_passes_one_private_settings_path_for_fresh_and_resume() -> Re
             json!({"hooks": {"hooksDisabled": false}})
         );
     }
+    Ok(())
+}
+
+#[test]
+fn droid_unmarked_exec_preserves_legacy_args_and_creates_no_settings() -> Result<()> {
+    let mut fixture = DroidPlanFixture::new(None)?;
+    fixture.payload.prompt_transport = None;
+    let prompt = "legacy synthetic first line\nsecond line";
+    fixture.payload.prompt = prompt.into();
+    let (argv, _) = prepare(
+        &fixture.gobby_home,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.workspace,
+    )
+    .map_err(|error| anyhow::anyhow!("{}", error.detail))?;
+
+    let mut expected = fixture.expected_exec_args()?;
+    expected.push(prompt);
+    assert_eq!(fixture.provider_args(&argv)?, expected.as_slice());
+    assert!(!fixture.settings_path().exists());
     Ok(())
 }
 

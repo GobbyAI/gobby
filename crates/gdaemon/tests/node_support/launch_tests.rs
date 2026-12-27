@@ -1220,18 +1220,34 @@ async fn check_droid_refusal(fixture: &LaunchFixture, detail: &str) -> Result<()
 #[cfg(unix)]
 #[tokio::test]
 async fn droid_exec_refuses_while_prompt_transport_is_unverified() -> Result<()> {
-    let fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    let mut fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.set_private_prompt();
+    check_droid_refusal(&fixture, "droid_exec_stdin_unverified").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_exec_with_empty_private_prompt_still_refuses() -> Result<()> {
+    let mut fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    fixture.payload.prompt.clear();
     check_droid_refusal(&fixture, "droid_exec_stdin_unverified").await
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn droid_interactive_refuses_before_contacting_terminal_host() -> Result<()> {
-    for resume in [None, Some("fixture-resume")] {
-        for prompt in ["", "synthetic initial prompt"] {
+    for (resume, prompt) in [
+        (None, ""),
+        (None, "synthetic initial prompt"),
+        (Some("fixture-resume"), ""),
+        (Some("fixture-resume"), "synthetic follow-up prompt"),
+    ] {
+        for transport in [None, Some(PromptTransport::PrivateV1)] {
             let mut fixture = droid_launch_fixture(DroidMode::Interactive, resume).await?;
             fixture.payload.execution_mode = Some("interactive".into());
             fixture.payload.prompt = prompt.into();
+            fixture.payload.prompt_transport = transport;
             check_droid_refusal(&fixture, "droid_interactive_settings_unverified").await?;
         }
     }
