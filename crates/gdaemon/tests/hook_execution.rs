@@ -139,6 +139,7 @@ mod lanes {
     mod worker_handoff;
     mod worktree;
     mod worktree_replay;
+    mod write_limit;
 }
 
 pub(crate) const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
