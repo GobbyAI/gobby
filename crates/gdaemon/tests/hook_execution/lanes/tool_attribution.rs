@@ -510,10 +510,10 @@ fn a_git_operation_begins_and_finishes_through_the_door() -> Result<()> {
 #[test]
 fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
     for (name, bound, owner_has_worktree) in [
-        ("held.rs", true, true),
-        ("held.rs", true, false),
         ("held.rs", false, false),
         ("free.rs", true, true),
+        ("held.rs", true, true),
+        ("held.rs", true, false),
     ] {
         let claimed = Claimed::new("claude")?;
         let mut hub = connect_readwrite_without_grant(claimed.hub.database.url())?;
@@ -546,7 +546,7 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
                 "Paths held.rs are live-attributed to #2; edit them in #2's worktree at {owner_path}."
             )),
             (_, true, false) => Some(
-                "Paths held.rs are live-attributed to #2; edit them in #2's worktree.".into(),
+                "Paths held.rs are live-attributed to #2, which has no registered worktree; finish #2 before editing them.".into(),
             ),
             _ => Some(
                 "Paths held.rs are live-attributed to #2; select #2 with claim_task or finish that task before editing them.".into(),
@@ -574,8 +574,9 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
             "{name}: {response:?}"
         );
         if let Some(expected) = &expected {
-            assert!(
-                text(&response).contains(&json!(expected).to_string()),
+            assert_eq!(
+                response["hookSpecificOutput"]["permissionDecisionReason"],
+                json!(expected),
                 "{name}: {response:?}"
             );
         }

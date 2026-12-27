@@ -334,12 +334,13 @@ fn refused_for(path: &str) -> String {
 }
 
 fn refused_in_bound_worktree(path: &str, owner_worktree: Option<&Path>) -> (&'static str, String) {
-    let location = owner_worktree
-        .map(|root| format!(" at {}", root.display()))
-        .unwrap_or_default();
+    let guidance = match owner_worktree {
+        Some(root) => format!("; edit them in #2's worktree at {}.", root.display()),
+        None => ", which has no registered worktree; finish #2 before editing them.".into(),
+    };
     let message = format!(
         "Cannot link or close this commit; split changes by task. Paths {path} are \
-         live-attributed to #2; edit them in #2's worktree{location}."
+         live-attributed to #2{guidance}"
     );
     (COMMIT_PATHS, message)
 }
