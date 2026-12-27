@@ -262,7 +262,7 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
     let delivery_port = native.clone();
     let task = tokio::spawn(async move {
         tokio::select! {
-            () = deliver(ops, ports.pending,progress, received, halted.clone(), delivery_port) => {}
+            () = deliver(ops, ports.pending, progress, received, halted.clone(), delivery_port) => {}
             () = native::retry(scheduled, halted) => {}
         }
     });

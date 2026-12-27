@@ -1,5 +1,6 @@
-//! A completion whose lease is lost before its frame: it is dropped for good, and only a hand-off
-//! admitted under the next lease is sent.
+//! A completion whose lease is lost before its frame: this process discards the hand-off and sends
+//! only one admitted under the next lease. The stored result stays, and the recovery of the next
+//! worker start delivers it from the subscriber rows.
 
 use gobby_core::write_fence::WriteFence;
 
