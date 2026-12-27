@@ -801,6 +801,7 @@ impl MemoryDependencies {
         let patch = ConfigPatch {
             values: serde_json::from_value::<BTreeMap<String, Value>>(values)?
                 .into_iter()
+                .map(|(path, value)| (path, gobby_core::json::Json::from(&value)))
                 .collect(),
             unset: BTreeSet::new(),
             secrets: vec![(
