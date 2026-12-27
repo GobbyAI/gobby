@@ -1,9 +1,9 @@
 //! The single SRT launch chokepoint (plan 2.5, ROADMAP decision 6).
 //!
-//! Every managed SRT launch goes through `prepare_launch_with`: the refusals run
-//! first, then the run directories, the private provider home, the compiled policy,
-//! the shared monitor, the policy files, and the preflight. `SandboxLaunch::wrap` is
-//! the only place a provider argv gets wrapped.
+//! `prepare_launch_assets` handles refusals, run directories, private provider homes,
+//! policy compilation, monitors, and policy files. Callers run `preflight` with the
+//! final environment before starting a child. `prepare_launch_with` does both steps
+//! for callers that use the sandbox environment and the ambient allowlist.
 
 #[cfg(unix)]
 pub use super::verify::{verify_srt_content, verify_srt_installation};
@@ -84,7 +84,7 @@ pub struct SandboxLaunch {
     pub provider_executable: PathBuf,
     /// Provider arguments the sandbox adds: codex only, `[]` for every other provider.
     pub provider_args: Vec<String>,
-    /// The environment values supplied by this sandbox run.
+    /// The run-owned environment values. The caller composes the rest of the launch environment.
     pub env: BTreeMap<String, String>,
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
@@ -154,6 +154,7 @@ pub fn prepare_launch_with(
 }
 
 /// Builds a launch's assets and sandbox additions before the caller composes its environment.
+/// The caller must run `preflight` with that final environment before starting a child.
 #[cfg(unix)]
 pub(in crate::nodes::agents) fn prepare_launch_assets(
     inputs: &PolicyInputs,
