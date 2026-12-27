@@ -572,6 +572,10 @@ struct Rig {
     output: Arc<Output>,
 }
 
+pub(crate) fn preparation_test_host() -> Arc<dyn TurnHost> {
+    Rig::new().hosts
+}
+
 impl Rig {
     fn new() -> Self {
         let fake = Arc::new(Fake::default());

@@ -467,3 +467,64 @@ fn preparation_error_frame(request: &TurnRequest) -> Value {
         "Failed to start chat session. Please try again.",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hosts::preparation_test_host;
+
+    fn pending_successor() -> (ChatRuntime, TurnIdentity, Arc<()>) {
+        let runtime = ChatRuntime::default();
+        let target = TurnIdentity {
+            conversation_id: "conversation".into(),
+            project_id: "project".into(),
+            session_id: "session".into(),
+        };
+        let token = Arc::new(());
+        runtime.state().pending_turns.insert(
+            target.conversation_id.clone(),
+            PendingTurn {
+                owner: TurnOwner::Caller,
+                target: target.clone(),
+                token: token.clone(),
+                cancellation: watch::channel(None).0,
+                finished: watch::channel(None).1,
+                host: preparation_test_host(),
+            },
+        );
+        (runtime, target, token)
+    }
+
+    #[test]
+    fn stale_pending_generation_cannot_validate_a_same_target_successor() {
+        let (runtime, target, successor) = pending_successor();
+        let stale = Arc::new(());
+
+        assert!(!runtime.is_pending_generation(&target, &stale));
+        assert!(runtime.is_pending_generation(&target, &successor));
+    }
+
+    #[test]
+    fn stale_pending_generation_cannot_remove_a_same_target_successor() {
+        let (runtime, target, successor) = pending_successor();
+        let stale = Arc::new(());
+
+        runtime.remove_pending_generation(&target, &stale);
+        assert!(
+            runtime
+                .state()
+                .pending_turns
+                .get(&target.conversation_id)
+                .is_some_and(|pending| Arc::ptr_eq(&pending.token, &successor)),
+            "stale removal must preserve the successor's token"
+        );
+
+        runtime.remove_pending_generation(&target, &successor);
+        assert!(
+            !runtime
+                .state()
+                .pending_turns
+                .contains_key(&target.conversation_id)
+        );
+    }
+}

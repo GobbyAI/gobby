@@ -818,3 +818,5 @@ use crate::ws_reconnect::{ReconnectHost, ReconnectSnapshot};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::preparation_test_host;
