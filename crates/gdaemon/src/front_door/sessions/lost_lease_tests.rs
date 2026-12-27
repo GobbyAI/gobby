@@ -9,11 +9,11 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::lifecycle::worker_exchange::QUEUE_DEPTH;
-use crate::lifecycle::worker_ops::WorkerOpClient;
 use crate::lifecycle::worker_ops::tests::{
     Answer, FakeWorker, Loss, Rig, call_around_loss, fill_queue, leased_pool, queue_one,
     refuses_a_place, rig, rig_at, settle,
 };
+use crate::lifecycle::worker_ops::{MIN_WRITE_BUDGET, WorkerOpClient};
 
 #[tokio::test(start_paused = true)]
 async fn a_composer_release_sends_no_frame_after_the_lease_is_lost() {
@@ -128,7 +128,7 @@ async fn a_composer_release_without_a_place_is_refused_at_its_deadline() {
         queue_one(&rig).await;
         assert!(refuses_a_place(&rig), "no place came free");
 
-        let shortly_before = deadline - Duration::from_millis(75);
+        let shortly_before = deadline - MIN_WRITE_BUDGET * 3 / 4;
         let early = tokio::time::timeout_at(shortly_before, call.as_mut()).await;
         assert!(early.is_err(), "refused before the deadline: {early:?}");
         if freed_late {
