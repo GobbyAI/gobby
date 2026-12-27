@@ -2,14 +2,18 @@
 
 import os
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
+import periodic_recovery_worker as periodic
 import recovery_worker as base
 import stop_worker
 
 from gobby.runner_lifecycle_agents import _recover_agent_completion_subscribers_on_startup
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.worker.ops import OPS, DomainOp
+
+if TYPE_CHECKING:
+    from gobby.runner import GobbyRunner
 
 EXISTING = "agents.deliver_existing_terminal_run"
 COMPOSED = "agents.deliver_composed_terminal_run"
@@ -35,7 +39,10 @@ class CompletionWorker(stop_worker.StopWorker):
             runner = SimpleNamespace(
                 database=database, worker_form=True, wake_dispatcher=SimpleNamespace(wake=wake)
             )
-            return await _recover_agent_completion_subscribers_on_startup(runner)
+            # The real recovery entry point uses only the three runner ports supplied here.
+            return await _recover_agent_completion_subscribers_on_startup(
+                cast("GobbyRunner", runner)
+            )
         finally:
             database.close()
 
@@ -55,4 +62,4 @@ if __name__ == "__main__":
             name=name, func=f"{__name__}:{function}", params=OPS[name].params
         )
     base.serve = stop_worker.serve
-    stop_worker.periodic.main(CompletionWorker)
+    periodic.main(CompletionWorker)
