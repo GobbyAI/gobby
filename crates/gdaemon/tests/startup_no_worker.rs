@@ -1444,15 +1444,16 @@ fn check_no_worker_memory_config(
     .map_err(anyhow::Error::msg)?;
     let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
     let operator = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+    let operator_json = format!("{operator}Content-Type: application/json\r\n");
     let search_denied = get_with_headers(port, &search, "").context("anonymous search response")?;
     let create_denied = request_with_body(
         port,
         "POST",
         "/api/memories",
         "Content-Type: application/json\r\n",
-        &body,
+        "{}",
     )
-    .context("anonymous create response")?;
+    .context("anonymous malformed create response")?;
     for (status, response) in [search_denied, create_denied] {
         assert_eq!(status, 401, "{label} anonymous request");
         assert_ne!(response["code"], "memory_unavailable");
@@ -1460,19 +1461,18 @@ fn check_no_worker_memory_config(
 
     let (search_status, search_body) =
         get_with_headers(port, &search, &operator).context("operator search response")?;
-    let (create_status, create_body) = request_with_body(
-        port,
-        "POST",
-        "/api/memories",
-        &format!("{operator}Content-Type: application/json\r\n"),
-        &body,
-    )
-    .context("operator create response")?;
+    let (create_status, create_body) =
+        request_with_body(port, "POST", "/api/memories", &operator_json, &body)
+            .context("operator create response")?;
+    let (malformed_status, malformed_body) =
+        request_with_body(port, "POST", "/api/memories", &operator_json, "{}")
+            .context("operator malformed create response")?;
     assert!(!root.path().join("backend-started").exists());
     let after = snapshot(&mut database)?;
     if usable {
         assert_eq!(search_body["results"][0]["id"], json!(seeded));
         assert_eq!(create_body["project_id"], json!(project));
+        assert_eq!(malformed_status, 422, "published config permits validation");
     } else {
         assert_eq!(
             (
@@ -1480,6 +1480,8 @@ fn check_no_worker_memory_config(
                 memory_unavailable_flags(&search_body, &root),
                 create_status,
                 memory_unavailable_flags(&create_body, &root),
+                malformed_status,
+                memory_unavailable_flags(&malformed_body, &root),
                 after == initial,
             ),
             (
@@ -1487,9 +1489,11 @@ fn check_no_worker_memory_config(
                 [true, false, false, false],
                 503,
                 [true, false, false, false],
+                503,
+                [true, false, false, false],
                 true
             ),
-            "{label} search, create and unchanged durable state"
+            "{label} search, valid and malformed create, and unchanged durable state"
         );
     }
     Ok((search_status, create_status, after.len()))
