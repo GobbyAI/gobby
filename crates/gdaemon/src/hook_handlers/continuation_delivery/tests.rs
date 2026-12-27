@@ -609,6 +609,7 @@ const NATIVE_EPOCH: &str = "continuation-test-epoch";
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum NativeMode {
     Confirm,
+    ReplaceComposer(Option<gobby_terminals::composer_ledger::BlockReason>),
     SwallowFirstEnter,
     MatchingHookDuringPaste,
     ReplacePaneAfterReceipt,
@@ -678,9 +679,32 @@ impl Runtime for NativeScript {
             match step.kind {
                 Kind::Text => {
                     assert_eq!(step.payload, PROMPT);
+                    if matches!(self.mode, NativeMode::ReplaceComposer(_)) {
+                        assert!(self.frame.lock().unwrap().is_none());
+                    }
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
                     if self.mode == NativeMode::MatchingHookDuringPaste {
                         self.publish_matching_turn(terminal).await;
+                    }
+                }
+                Kind::Key if step.payload != "enter" => {
+                    assert!(matches!(self.mode, NativeMode::ReplaceComposer(_)));
+                    assert!(!self.armed.load(Ordering::SeqCst));
+                    let mut frame = self.frame.lock().unwrap();
+                    if let Some(text) = frame.as_mut() {
+                        match step.payload.as_str() {
+                            "backspace" => {
+                                text.pop();
+                            }
+                            "ctrl_u" => {
+                                text.truncate(text.rfind('\n').map_or(0, |index| index + 1))
+                            }
+                            "insert" | "delete" | "ctrl_k" => {}
+                            other => panic!("unexpected erase key {other}"),
+                        }
+                        if text.is_empty() {
+                            *frame = None;
+                        }
                     }
                 }
                 Kind::Key => {
@@ -1136,13 +1160,33 @@ fn run_native_held_by(
         }
         let mut ledger = ComposerLedger::default();
         ledger.record_spawn(&NATIVE_ID.to_string(), NATIVE_EPOCH);
+        let frame = if let NativeMode::ReplaceComposer(block) = mode {
+            let draft = "unsent operator text\nsecond line";
+            ledger.observe_write(
+                &NATIVE_ID.to_string(),
+                Origin::Operator,
+                &Step {
+                    kind: Kind::Text,
+                    payload: draft.into(),
+                    submit: false,
+                },
+                true,
+                0.0,
+            );
+            if let Some(reason) = block {
+                ledger.block(&NATIVE_ID.to_string(), reason);
+            }
+            Some(draft.into())
+        } else {
+            None
+        };
         let ledger = Arc::new(AsyncMutex::new(ledger));
         let script = Arc::new(NativeScript {
             pool: pool.clone(),
             ledger: ledger.clone(),
             mode,
             writes: Mutex::new(Vec::new()),
-            frame: Mutex::new(None),
+            frame: Mutex::new(frame),
             armed: AtomicBool::new(false),
             receipts: PromptReceiptBook::default(),
         });
@@ -1192,6 +1236,27 @@ fn native_continuation_with_live_action_hold_submits() -> anyhow::Result<()> {
     let (outcome, writes) = run_native_with_hold(NativeMode::Confirm, NativeHold::Live)?;
     assert_eq!(outcome, TypedDelivery::ConfirmedBeforeAgent);
     assert_eq!(writes, [Kind::Text, Kind::Key]);
+    Ok(())
+}
+
+#[test]
+fn native_first_continuation_replaces_draft_and_tracked_blocks() -> anyhow::Result<()> {
+    use gobby_terminals::composer_ledger::BlockReason;
+
+    for reason in [None, Some(BlockReason::Gap), Some(BlockReason::Interrupt)] {
+        let (outcome, writes) =
+            run_native_with_hold(NativeMode::ReplaceComposer(reason), NativeHold::Live)?;
+        assert_eq!(outcome, TypedDelivery::ConfirmedBeforeAgent, "{reason:?}");
+        let Some((last, before_last)) = writes.split_last() else {
+            panic!("expected a submission");
+        };
+        let Some((text, erase)) = before_last.split_last() else {
+            panic!("expected paste after erase");
+        };
+        assert_eq!((*text, *last), (Kind::Text, Kind::Key));
+        assert!(!erase.is_empty());
+        assert!(erase.iter().all(|kind| *kind == Kind::Key));
+    }
     Ok(())
 }
 
