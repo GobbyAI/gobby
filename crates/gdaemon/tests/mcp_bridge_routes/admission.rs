@@ -57,7 +57,7 @@ impl AgentAuthority for LiveSession {
         reference: &'a str,
         _project_id: &'a str,
     ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
-        Box::pin(async { Ok((reference == self.0).then(|| self.0.clone())) })
+        Box::pin(async move { Ok((reference == self.0).then(|| self.0.clone())) })
     }
 }
 
@@ -66,7 +66,7 @@ impl CapabilityLiveness for LiveSession {
         &'a self,
         claims: &'a AgentClaims,
     ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
-        self.is_live(claims)
+        AgentAuthority::is_live(self, claims)
     }
 }
 
@@ -175,7 +175,7 @@ impl World {
             Default::default(),
         )?);
         let authority = Arc::new(LiveSession(own_id.clone()));
-        let browser = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(move || now)));
+        let browser = Arc::new(BrowserTestingRegistry::new());
         let confined = browser.mint(
             &user.to_string(),
             &AgentClaims {
@@ -325,7 +325,6 @@ async fn bridge_ready_refuses_the_credential_of_a_different_session() -> Result<
     assert_eq!(json_body(rejected).await?["code"], "identity_mismatch");
     assert_eq!(world.ready(world.own).await?, None);
     assert_eq!(world.ready(world.foreign).await?, None);
-
     Ok(())
 }
 
