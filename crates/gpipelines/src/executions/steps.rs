@@ -279,6 +279,19 @@ impl ExecutionStore {
         approved_by: Option<&str>,
         error: Option<&str>,
     ) -> Result<Option<StepExecution>, DomainError> {
+        Ok(self
+            .decide_step_approval(token, status, approved_by, error)
+            .await?
+            .map(|(step, _)| step))
+    }
+
+    pub(crate) async fn decide_step_approval(
+        &self,
+        token: &str,
+        status: StepStatus,
+        approved_by: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<Option<(StepExecution, Option<gobby_core::mcp::LauncherScope>)>, DomainError> {
         let approves = match status {
             StepStatus::Pending => true,
             StepStatus::Failed => false,
@@ -289,46 +302,52 @@ impl ExecutionStore {
         // Lock the matching row before consulting the database clock. A decision
         // that waited on another transaction must still be live when it gets the lock.
         // Clearing the scoped token in the same statement allows only one consumer.
-        let row = self
-            .write_opt(
-                "WITH locked AS MATERIALIZED (
-                     SELECT id, started_at, approval_timeout_seconds
-                     FROM step_executions
-                     WHERE approval_token = $5
-                       AND status = $6
-                       AND execution_id IN (
-                           SELECT id FROM pipeline_executions
-                           WHERE project_id IS NOT DISTINCT FROM $7::uuid
-                       )
-                     FOR UPDATE
-                 ), eligible AS MATERIALIZED (
-                     SELECT id FROM locked
-                     WHERE started_at IS NULL OR approval_timeout_seconds IS NULL
-                        OR started_at + approval_timeout_seconds * INTERVAL '1 second'
-                           > clock_timestamp()
-                 )
-                 UPDATE step_executions
-                 SET status = $1,
-                     approval_token = NULL,
-                     approved_by = $2::text,
+        self.pool.transaction(None, async |tx| {
+            self.check_run_lease().map_err(super::TxnError)?;
+            let Some(locked) = tx.query_opt(
+                "SELECT step.id, step.execution_id, execution.project_id
+                 FROM step_executions AS step
+                 JOIN pipeline_executions AS execution ON execution.id = step.execution_id
+                 WHERE step.approval_token = $1 AND step.status = $2
+                   AND execution.project_id IS NOT DISTINCT FROM $3::uuid
+                 FOR UPDATE OF step FOR SHARE OF execution",
+                &[&token, &waiting, &self.project_id],
+            ).await? else { return Ok(None); };
+            let id: i32 = column(&locked, "id").map_err(super::TxnError)?;
+            let launcher = if let Some(machine) = self.machine_id.filter(|_| approves) {
+                let execution = column(&locked, "execution_id").map_err(super::TxnError)?;
+                let project = column(&locked, "project_id").map_err(super::TxnError)?;
+                super::launch_scope::read_verified(tx, execution, project, machine, true)
+                    .await.map(|record| Some(record.launcher()))
+            } else {
+                Ok(None)
+            };
+            let eligible: bool = column(&tx.query_one(
+                "SELECT started_at IS NULL OR approval_timeout_seconds IS NULL
+                     OR started_at + approval_timeout_seconds * INTERVAL '1 second' > clock_timestamp()
+                     AS eligible
+                 FROM step_executions WHERE id = $1",
+                &[&id],
+            ).await?, "eligible").map_err(super::TxnError)?;
+            if !eligible {
+                return Ok(None);
+            }
+            let launcher = launcher?;
+            self.check_run_lease().map_err(super::TxnError)?;
+            let row = tx.query_opt(
+                "UPDATE step_executions
+                 SET status = $1, approval_token = NULL, approved_by = $2::text,
                      approved_at = CASE WHEN $3::boolean THEN statement_timestamp() END,
                      error = $4::text,
-                     completed_at = CASE WHEN $3::boolean THEN NULL
-                                         ELSE statement_timestamp() END
-                 WHERE id IN (SELECT id FROM eligible)
+                     completed_at = CASE WHEN $3::boolean THEN NULL ELSE statement_timestamp() END
+                 WHERE id = $5 AND (started_at IS NULL OR approval_timeout_seconds IS NULL
+                     OR started_at + approval_timeout_seconds * INTERVAL '1 second' > clock_timestamp())
                  RETURNING *",
-                &[
-                    &status_text,
-                    &approved_by,
-                    &approves,
-                    &error,
-                    &token,
-                    &waiting,
-                    &self.project_id,
-                ],
-            )
-            .await?;
-        row.as_ref().map(StepExecution::from_row).transpose()
+                &[&status_text, &approved_by, &approves, &error, &id],
+            ).await?;
+            row.as_ref().map(StepExecution::from_row).transpose()
+                .map(|step| step.map(|step| (step, launcher))).map_err(super::TxnError)
+        }).await.map_err(|error: super::TxnError| error.0)
     }
 
     /// Waiting steps whose `started_at + approval_timeout_seconds` is before now, oldest
@@ -409,6 +428,7 @@ impl ExecutionStore {
         let pending = StepStatus::Pending.as_str();
         self.pool
             .transaction(None, async |txn| {
+                self.check_run_lease().map_err(TxnError)?;
                 let count = txn
                     .execute(
                         "UPDATE step_executions

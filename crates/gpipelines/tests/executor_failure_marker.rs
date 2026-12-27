@@ -20,7 +20,12 @@ use executor_support::{
 const RESTART_OUTPUT: &str = "Daemon restarted before or during pipeline execution";
 
 fn request(definition: Value) -> ExecuteRequest {
-    ExecuteRequest::new(definition, object(json!({})), PROJECT)
+    ExecuteRequest::new(
+        definition,
+        object(json!({})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    )
 }
 
 fn failing_exec() -> Value {

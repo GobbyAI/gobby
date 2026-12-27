@@ -428,7 +428,7 @@ fn approving_a_nested_gate_resumes_only_the_child() {
     let launcher = fx
         .executor(Runner::new(), Gate::requiring_approval("inner"))
         .with_loader(Loader::with(&[child]));
-    let request = ExecuteRequest::new(parent, object(json!({})), PROJECT);
+    let request = ExecuteRequest::new(parent, object(json!({})), PROJECT, LauncherScope::unbound());
     fx.run(launcher.execute(request))
         .expect_err("the nested run pauses");
     let runs = fx.executions();

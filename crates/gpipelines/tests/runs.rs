@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use executor_support::{
     CALLER, Delivery, Fixture, Gate, LIVE_CHILD, Loader, Log, MACHINE, ORIGIN, PROJECT, Runner,
-    Sessions, exit, object, pipeline,
+    Sessions, USER, exit, object, pipeline,
 };
 
 const NAME: &str = "synthetic-alpha";
@@ -200,6 +200,7 @@ fn rig_with(
         .with_delivery(delivery.clone())
         .with_tool_host(tools);
     let ports = RunPorts {
+        machine_id: MACHINE,
         executor,
         loader,
         sessions: sessions.clone(),
@@ -483,11 +484,20 @@ fn failed_at(fx: &Fixture, definition: &Value, step: &str, status: StepStatus) -
         }))
         .expect("seed");
     fx.seed_step(row.id, step, status, Some("{}"), None);
+    seed_launch_scope(fx, row.id);
     fx.sql(&format!(
         "UPDATE pipeline_executions SET status = 'failed' WHERE id = '{}'",
         row.id
     ));
     row.id
+}
+
+fn seed_launch_scope(fx: &Fixture, id: Uuid) {
+    fx.sql(&format!(
+        "UPDATE pipeline_executions SET launch_scope = jsonb_build_object(\
+         'project_id', '{PROJECT}'::uuid, 'machine_id', '{MACHINE}'::uuid, \
+         'session_id', NULL, 'kind', 'no_request') WHERE id = '{id}'"
+    ));
 }
 
 /// Another project's failed run reads as missing, before anything is claimed.
@@ -546,7 +556,7 @@ fn every_tool_call_carries_the_launcher_nested_runs_included() {
     );
     let child = steps("synthetic-child", json!([tool_step("inner", "plain")]));
     let rig = rig_with(&fx, &[parent, child], Runner::new(), tools.clone(), local());
-    let launcher = LauncherScope::bound(Some("synthetic-user".to_owned()));
+    let launcher = LauncherScope::bound(Some(USER.to_string()));
     let mut request = launch();
     request.launcher = launcher.clone();
     let id = id_of(&fx.run(rig.control.run(request)).expect("run"));
@@ -908,6 +918,7 @@ fn a_cancel_stops_a_run_that_an_approval_continued() {
     step["approval"] = json!({"required": true});
     let definition = steps(NAME, json!([step]));
     let id = fx.seed_run(PROJECT, NAME, Some(&definition), &json!({}));
+    seed_launch_scope(&fx, id);
     fx.wait_at(id, "hold", "synthetic-token");
     let rig = rig(&fx, definition, Runner::new(), tools.clone());
     let control = rig.control.clone();
@@ -1232,21 +1243,32 @@ fn a_run_from_an_earlier_lease_stops_at_its_next_write() {
 
 /// An approved run goes on under its approver, as Python's does.
 #[test]
-fn an_approved_run_carries_the_approvers_scope() {
+fn an_approved_run_keeps_the_original_scope() {
     let Some(fx) = Fixture::new() else { return };
     let mut step = tool_step("gated", "plain");
     step["approval"] = json!({"required": true});
     let definition = steps(NAME, json!([step]));
-    let id = fx.seed_run(PROJECT, NAME, Some(&definition), &json!({}));
-    fx.wait_at(id, "gated", "synthetic-token");
     let tools = Arc::new(Tools::default());
-    let executor = fx
-        .executor(Runner::new(), Gate::open())
-        .with_tool_host(tools.clone());
-    let approver = LauncherScope::bound(Some("synthetic-approver".to_owned()));
-    fx.run(executor.approve("synthetic-token", None, approver.clone()))
-        .expect("approve");
-    assert_eq!(*tools.launchers.lock().unwrap(), vec![(id, approver)]);
+    let rig = rig(&fx, definition, Runner::new(), tools.clone());
+    let original = LauncherScope::bound(Some(USER.to_string()));
+    let paused = fx
+        .run(rig.control.run_foreground(RunRequest {
+            launcher: original.clone(),
+            ..launch()
+        }))
+        .expect("launch");
+    let Err(gobby_pipelines::executor::ExecError::ApprovalRequired(approval)) = paused else {
+        panic!("expected approval, got {paused:?}");
+    };
+    fx.run(
+        rig.control
+            .approve(&approval.token, None, LauncherScope::unbound()),
+    )
+    .expect("approve");
+    assert_eq!(
+        *tools.launchers.lock().unwrap(),
+        vec![(approval.execution_id, original)]
+    );
 }
 
 #[test]

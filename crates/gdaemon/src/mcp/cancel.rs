@@ -543,6 +543,13 @@ impl CallEntry {
     /// registered for cancel, the result is never offloaded and no schema lease is written.
     /// Only a Native tool is served in process. A memory write alone is bound under the
     /// step's scope, evaluated by the entry's policy by the policy pass's own deadline.
+    pub(crate) fn pipeline_tool_route(&self, server: &str, tool: &str) -> (String, bool) {
+        let table = self.tools.table();
+        let server = routed(table, server, tool);
+        let native = matches!(table.resolved_dispatch(&server, tool), Dispatch::Native(_));
+        (server, native)
+    }
+
     pub async fn call_in_process(&self, call: InProcessCall<'_>) -> Value {
         let mut canonical = call.call;
         let caller = canonical.clone();

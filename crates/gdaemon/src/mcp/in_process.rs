@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority, EffectAuthority};
 use super::call_tool;
-use super::compat_client::{CallReq, CompatError};
+use super::compat_client::{CallReq, CompatClient, CompatError};
 use super::dispatch::{
     CallContext, CanonicalCall, InstalledScope, PolicyError, PreDispatch, ToolScopeEvaluation,
 };
@@ -792,29 +792,57 @@ async fn proxy(
     let Some(backend) = tools.proxy() else {
         return Err(InProcessDispatchError::SeamUnavailable);
     };
-    let request = CallReq {
-        surface: "mcp".to_owned(),
-        server_name: server.to_owned(),
-        tool_name: tool.to_owned(),
-        arguments: Value::Object(args),
-        body: None,
-        session_id: receipt.session_id.clone(),
-        project_id: receipt.project_id.clone(),
-        decided: None,
-        prepared: None,
-        timeout: None,
-        cli_internal: false,
-    };
+    let request = proxy_request(
+        (server, tool),
+        args,
+        receipt.session_id.clone(),
+        receipt.project_id.clone(),
+    );
     let reply = match &receipt.outbound {
         Outbound::Credential(credential) => {
             let mut inbound = Request::new(()).into_parts().0;
             inbound.extensions.insert(credential.clone());
             backend.client().call(&inbound, request).await
         }
-        Outbound::DaemonOwned(owned) => backend.client().call_daemon_owned(owned, request).await,
+        Outbound::DaemonOwned(owned) => {
+            return daemon_owned_proxy(backend.client(), owned, request).await;
+        }
         Outbound::NativeOnly => return Err(InProcessDispatchError::SeamUnavailable),
     };
     let mut reply = reply.map_err(compat_error)?;
+    tool_result(std::mem::take(&mut reply.reply))
+}
+
+pub(crate) fn proxy_request(
+    (server, tool): (&str, &str),
+    args: Map<String, Value>,
+    session_id: Option<String>,
+    project_id: Option<String>,
+) -> CallReq {
+    CallReq {
+        surface: "mcp".to_owned(),
+        server_name: server.to_owned(),
+        tool_name: tool.to_owned(),
+        arguments: Value::Object(args),
+        body: None,
+        session_id,
+        project_id,
+        decided: None,
+        prepared: None,
+        timeout: None,
+        cli_internal: false,
+    }
+}
+
+pub(crate) async fn daemon_owned_proxy(
+    client: &CompatClient,
+    authority: &DaemonOwnedAuthority,
+    request: CallReq,
+) -> Result<Value, InProcessDispatchError> {
+    let mut reply = client
+        .call_daemon_owned(authority, request)
+        .await
+        .map_err(compat_error)?;
     tool_result(std::mem::take(&mut reply.reply))
 }
 

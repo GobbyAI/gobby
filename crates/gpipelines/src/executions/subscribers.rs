@@ -89,6 +89,7 @@ impl CompletionSubscriberStore {
         let rows = self
             .pool
             .transaction(None, async |txn| {
+                super::check_ambient_lease(&self.pool).map_err(TxnError)?;
                 Ok::<_, TxnError>(
                     txn.query(
                         "INSERT INTO completion_subscribers (completion_id, session_id)
@@ -225,6 +226,7 @@ impl CompletionSubscriberStore {
     ) -> Result<u64, DomainError> {
         self.pool
             .transaction(None, async |txn| {
+                super::check_ambient_lease(&self.pool).map_err(TxnError)?;
                 Ok::<_, TxnError>(txn.execute(statement, params).await?)
             })
             .await

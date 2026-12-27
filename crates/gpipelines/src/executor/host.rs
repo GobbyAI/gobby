@@ -207,7 +207,7 @@ pub trait PipelineSessions: Send + Sync {
 /// The project checkout the run executes for (`pipeline_executor.py:520-538`). Missing
 /// values and errors fall back to no project path and the branch `main`.
 pub trait ProjectContext: Send + Sync {
-    fn project_path(&self) -> Option<String>;
+    fn project_path(&self, project_id: Uuid) -> BoxFuture<'_, Option<String>>;
 
     fn current_branch<'a>(&'a self, project_path: &'a str) -> BoxFuture<'a, Option<String>>;
 }

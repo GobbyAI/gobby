@@ -98,7 +98,12 @@ fn hold_then_later() -> Value {
 
 /// A run of `definition` for [`PROJECT`], called from [`CALLER`].
 fn request(definition: Value) -> ExecuteRequest {
-    let mut call = ExecuteRequest::new(definition, object(json!({})), PROJECT);
+    let mut call = ExecuteRequest::new(
+        definition,
+        object(json!({})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    );
     call.session_id = Some(CALLER);
     call
 }

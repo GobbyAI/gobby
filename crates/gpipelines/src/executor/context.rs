@@ -210,7 +210,10 @@ impl Executor {
             inputs.insert("session_id".to_owned(), uuid_value(session));
         }
         let project = self.project.as_deref();
-        let project_path = project.and_then(|project| project.project_path());
+        let project_path = match project {
+            Some(project) => project.project_path(seed.project_id).await,
+            None => None,
+        };
         let mut current_branch = None;
         if let (Some(project), Some(path)) = (project, project_path.as_deref())
             && !path.is_empty()

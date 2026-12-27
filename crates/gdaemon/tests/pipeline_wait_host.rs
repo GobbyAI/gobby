@@ -32,8 +32,8 @@ mod expansions;
 
 pub(crate) const PROJECT: Uuid = Uuid::from_u128(0x7a01);
 pub(crate) const OTHER_PROJECT: Uuid = Uuid::from_u128(0x7a02);
-const USER: Uuid = Uuid::from_u128(0x7a03);
-const MACHINE: Uuid = Uuid::from_u128(0x7a04);
+pub(crate) const USER: Uuid = Uuid::from_u128(0x7a03);
+pub(crate) const MACHINE: Uuid = Uuid::from_u128(0x7a04);
 /// Two sessions that can subscribe to a run.
 pub(crate) const FIRST: Uuid = Uuid::from_u128(0x7a11);
 pub(crate) const SECOND: Uuid = Uuid::from_u128(0x7a12);

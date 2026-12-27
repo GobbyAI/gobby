@@ -524,7 +524,13 @@ impl Caller {
         pipeline_execution_id: Option<String>,
     ) -> Self {
         let launcher = match launcher {
-            None | Some(Self::BreakGlass | Self::Internal { .. }) => LauncherScope::unbound(),
+            None => LauncherScope::unbound(),
+            Some(Self::BreakGlass) => {
+                LauncherScope::unbound_from(crate::mcp::UnboundOrigin::BreakGlass)
+            }
+            Some(Self::Internal { .. }) => {
+                LauncherScope::unbound_from(crate::mcp::UnboundOrigin::Internal)
+            }
             Some(Self::ApiKey { user_id, .. } | Self::Browser { user_id }) => {
                 LauncherScope::bound(Some(user_id.clone()))
             }
@@ -539,7 +545,9 @@ impl Caller {
                 grant::GrantBearer::Operator { user_id, .. } => {
                     LauncherScope::bound(user_id.clone())
                 }
-                grant::GrantBearer::BreakGlass => LauncherScope::unbound(),
+                grant::GrantBearer::BreakGlass => {
+                    LauncherScope::unbound_from(crate::mcp::UnboundOrigin::BreakGlass)
+                }
                 grant::GrantBearer::Agent(_) => LauncherScope::bound(machine_owner_user_id),
             },
             Some(Self::DaemonOwned { launcher, .. }) => launcher.clone(),

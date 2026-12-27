@@ -494,7 +494,7 @@ fn owner_api_key_requires_live_admitted_caller_ownership() -> Result<()> {
         assert_api_key_refusal(&pool, "browser", browser).await?;
         let mut daemon = context.clone();
         daemon.caller = Some(ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Unbound { run_fact: None },
+            launcher: LauncherScope::unbound(),
         });
         assert_api_key_refusal(&pool, "daemon-owned", daemon).await?;
 

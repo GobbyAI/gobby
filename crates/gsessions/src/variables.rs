@@ -8,7 +8,7 @@ use gobby_core::admission::py_strip;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{
-    SessionVariableError, decode_default_value, load_defaults, mutate_in,
+    SessionVariableError, SessionVariableMutation, decode_default_value, load_defaults, mutate_in,
 };
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
 use serde_json::{Map, Value, json};
@@ -637,6 +637,43 @@ pub(crate) fn string_repr(text: &str) -> String {
     }
     repr.push(quote);
     repr
+}
+
+/// Sets the protected marker for a pipeline session owned by this machine.
+pub async fn mark_pipeline_agent_type(
+    pool: &Pool,
+    session_id: Uuid,
+    machine_id: Uuid,
+) -> Result<(), DomainError> {
+    let marked = pool
+        .transaction(None, async |txn| {
+            txn.acquire_lock(&SessionVariableMutation { session_id })
+                .await?;
+            let session = txn
+                .query_opt(
+                    "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2
+                     AND source = 'pipeline' FOR UPDATE",
+                    &[&session_id, &machine_id],
+                )
+                .await?;
+            if session.is_none() {
+                return Ok::<_, SessionVariableError>(false);
+            }
+            mutate_in(txn, session_id, &[AGENT_TYPE], false, |variables| {
+                variables.insert(AGENT_TYPE.to_owned(), Value::from("pipeline"));
+                (true, true)
+            })
+            .await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    if !marked {
+        return Err(DomainError::new(
+            DomainErrorClass::NotFound,
+            "Pipeline session is unavailable",
+        ));
+    }
+    Ok(())
 }
 
 /// Records the sandbox runtime's socket root for the session's run. `None` or an empty root

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gobby_agents::completion_wait::CompletionWaiter;
 use gobby_agents::messaging::Mailbox;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_pipelines::executions::{CompletionSubscriberStore, ExecutionStore};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -13,6 +13,7 @@ use super::reads::execution_result;
 
 /// Delivers the endings of pipeline runs, in every project.
 pub struct ExecutionCompletions {
+    pool: Arc<Pool>,
     waiter: Arc<CompletionWaiter>,
     executions: ExecutionStore,
     subscribers: CompletionSubscriberStore,
@@ -25,7 +26,8 @@ impl ExecutionCompletions {
         Self {
             waiter,
             executions: ExecutionStore::new(Arc::clone(&pool), None),
-            subscribers: CompletionSubscriberStore::new(pool),
+            subscribers: CompletionSubscriberStore::new(Arc::clone(&pool)),
+            pool,
             mailbox,
         }
     }
@@ -42,6 +44,7 @@ impl ExecutionCompletions {
         outputs: Option<&Map<String, Value>>,
         error: Option<&str>,
     ) {
+        let lease = self.pool.effective_capture();
         // Without the row the result goes out without its prompt; the row still has it.
         let prompt = match self.executions.get_execution(execution_id).await {
             Ok(run) => run.and_then(|run| run.continuation_prompt),
@@ -63,9 +66,15 @@ impl ExecutionCompletions {
             prompt.as_deref(),
         );
         // Waiters first, so that no mailbox fault or lock holds them.
+        if !can_deliver(&lease) {
+            return;
+        }
         self.waiter
             .notify(execution_id, &Value::Object(result.clone()));
-        self.deliver(execution_id, &result, "").await;
+        lease
+            .clone()
+            .scope(self.deliver_bound(&lease, execution_id, &result, ""))
+            .await;
     }
 
     /// Store one notice of this ending for each subscribed session, wake those sessions once,
@@ -74,6 +83,20 @@ impl ExecutionCompletions {
     /// A notice that could not be stored keeps its row, so a later call delivers it. A failed
     /// wake does not. Python never removes a completed run's rows.
     pub async fn deliver(&self, execution_id: Uuid, result: &Map<String, Value>, message: &str) {
+        let lease = self.pool.effective_capture();
+        lease
+            .clone()
+            .scope(self.deliver_bound(&lease, execution_id, result, message))
+            .await;
+    }
+
+    async fn deliver_bound(
+        &self,
+        lease: &FenceCapture,
+        execution_id: Uuid,
+        result: &Map<String, Value>,
+        message: &str,
+    ) {
         let mut sessions = match self
             .subscribers
             .get_completion_subscribers(execution_id)
@@ -98,6 +121,9 @@ impl ExecutionCompletions {
         let mut served = Vec::with_capacity(sessions.len());
         let mut notices = Vec::with_capacity(sessions.len());
         for session_id in sessions {
+            if !can_deliver(lease) {
+                return;
+            }
             match self
                 .mailbox
                 .write_completion_notice(session_id, execution_id, result, message)
@@ -120,8 +146,14 @@ impl ExecutionCompletions {
         }
 
         // A notice that is already read is skipped by the wake.
+        if !can_deliver(lease) {
+            return;
+        }
         self.mailbox.wake_completion_notices(&notices).await;
 
+        if !can_deliver(lease) {
+            return;
+        }
         if let Err(failure) = self
             .subscribers
             .remove_completion_subscribers(execution_id, Some(&served))
@@ -136,4 +168,12 @@ impl ExecutionCompletions {
             );
         }
     }
+}
+
+fn can_deliver(lease: &FenceCapture) -> bool {
+    if lease.is_current() && !lease.refused() {
+        return true;
+    }
+    lease.note_refused();
+    false
 }

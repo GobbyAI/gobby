@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use chrono::DateTime;
-use executor_support::{CALLER, Delivery, Fixture, Log, PROJECT, Runner, Sessions, exit};
+use executor_support::{CALLER, Delivery, Fixture, Log, MACHINE, PROJECT, Runner, Sessions, exit};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
@@ -113,6 +113,7 @@ impl Surface {
         let control = Arc::new(RunControl::new(
             fx.pool(),
             RunPorts {
+                machine_id: MACHINE,
                 executor,
                 loader,
                 sessions,

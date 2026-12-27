@@ -1,6 +1,6 @@
 //! Hub implementation of the agent-run read ports.
 
-use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use tokio_postgres::{Row, types::FromSql};
 use uuid::Uuid;
@@ -31,6 +31,29 @@ pub async fn record_runtime_in(
 
 /// Reads run rows through the caller's transaction.
 pub struct HubRuns;
+
+/// The pending or running children a session can still cancel, with their machine owners.
+pub async fn active_children(
+    tx: &Transaction<'_>,
+    parent: Uuid,
+) -> Result<Vec<(Uuid, Uuid)>, TransactionError> {
+    let rows = tx
+        .query(
+            "SELECT id, machine_id FROM agent_runs
+             WHERE parent_session_id = $1 AND status IN ('pending', 'running')
+             ORDER BY created_at, id",
+            &[&parent],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get("id").map_err(RowError::from)?,
+                row.try_get("machine_id").map_err(RowError::from)?,
+            ))
+        })
+        .collect()
+}
 
 impl RunRowRead for HubRuns {
     fn run_row<'a>(

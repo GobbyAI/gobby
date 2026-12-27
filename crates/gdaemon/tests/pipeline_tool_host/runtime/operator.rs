@@ -81,7 +81,16 @@ async fn operator(
             .expect("the execution has a snapshot");
     let definition: Value = serde_json::from_str(&snapshot).expect("validated definition snapshot");
     assert_eq!(definition["operator_messaging"], true);
-    Json(json!({"success": true, "delivered": "fixture-only"}))
+    Json(json!({
+        "compat": 1,
+        "dispatched": true,
+        "outcome_class": "executed",
+        "server_name": body["server_name"],
+        "tool_name": body["tool_name"],
+        "arguments": body["arguments"],
+        "result_type": "json",
+        "result": {"success": true, "delivered": "fixture-only"},
+    }))
 }
 
 async fn worker(pool: Arc<Pool>) -> (Arc<CompatClient>, Arc<Seen>) {
@@ -128,9 +137,7 @@ fn exercise(grant: bool) {
     let Some(fx) = Fixture::new() else { return };
     let (compat, seen) = fx.run(worker(Arc::clone(&fx.pool)));
     let loader = Loader::new(vec![definition(grant)]);
-    let Harness {
-        control, launchers, ..
-    } = compose(&fx, Arc::clone(&loader), Some(compat));
+    let Harness { control, .. } = compose(&fx, Arc::clone(&loader), Some(compat));
     let paused = fx.run(control.run_foreground(call(NAME))).expect("started");
     let Err(ExecError::ApprovalRequired(approval)) = paused else {
         panic!("expected the gate, got {paused:?}");
@@ -140,10 +147,6 @@ fn exercise(grant: bool) {
     // The installed definition changes while the execution has its original snapshot.
     *loader.0.lock().expect("fixture definitions") = vec![definition(!grant)];
     let result = fx.run(control.approve(&approval.token, None, LauncherScope::unbound()));
-    assert_eq!(
-        *launchers.asked.lock().expect("verified launcher reads"),
-        vec![approval.execution_id]
-    );
     let calls = seen.0.lock().expect("worker record");
     if grant {
         let end = result.unwrap_or_else(|error| {

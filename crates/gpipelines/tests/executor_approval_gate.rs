@@ -40,7 +40,12 @@ fn gated(approval: Value) -> Value {
 }
 
 fn request(definition: Value) -> ExecuteRequest {
-    ExecuteRequest::new(definition, object(json!({})), PROJECT)
+    ExecuteRequest::new(
+        definition,
+        object(json!({})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    )
 }
 
 /// Run `definition` and return the result with the new execution row.

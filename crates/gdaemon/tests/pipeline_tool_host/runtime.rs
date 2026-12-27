@@ -3,26 +3,24 @@
 use std::sync::{Arc, Mutex};
 
 use gobby_agents::completion_wait::CompletionWaiter;
+use gobby_agents::messaging::Mailbox;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::mcp::compat_client::CompatClient;
-use gobby_daemon::pipeline_host::CompletionReads;
+use gobby_daemon::pipeline_host::{PipelineRuntime, PipelineToolHost, RuntimePorts};
 use gobby_pipelines::executions::{ExecutionStatus, ExecutionStore};
 use gobby_pipelines::executor::{
-    ApprovalManager, BoxFuture, CommandRunner, ExecError, ExecOutcome, ExecRequest, Executor,
-    PipelineLoader, PipelineSessions, PromptFailure, PromptRunner, RegisterSession, SessionRecord,
+    BoxFuture, CommandRunner, ExecError, ExecOutcome, ExecRequest, PipelineLoader,
+    PipelineSessions, PromptFailure, PromptRunner, RegisterSession, SessionRecord,
 };
-use gobby_pipelines::runs::{ChildRun, ResumeRequest, RunControl, RunHost, RunPorts, RunRequest};
+use gobby_pipelines::runs::{ChildRun, ResumeRequest, RunControl, RunHost, RunRequest};
 use gobby_pipelines::{model, render::StepRenderer};
 use gobby_workflows::templates::Templates;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{
-    FIRST, Fixture, Gateway, LauncherScope, Launchers, PROJECT, SERVER, Shared, ToolCaller,
-    api_key_launcher,
-};
-use crate::pipeline_completions::{Dispatcher, Forward, Wake, completions};
-use crate::pipeline_wait_host::{OTHER_PROJECT, host};
+use super::{FIRST, Fixture, Gateway, LauncherScope, PROJECT, SERVER, Shared, ToolCaller};
+use crate::pipeline_completions::{Dispatcher, Wake};
+use crate::pipeline_wait_host::{MACHINE, OTHER_PROJECT, USER};
 
 #[path = "runtime/operator.rs"]
 mod operator;
@@ -140,60 +138,45 @@ impl RunHost for Sessions {
 struct Harness {
     control: Arc<RunControl>,
     shared: Arc<Shared>,
-    launchers: Arc<Launchers>,
     waiter: Arc<CompletionWaiter>,
 }
 
 fn compose(fx: &Fixture, loader: Arc<Loader>, compat: Option<Arc<CompatClient>>) -> Harness {
-    let Gateway {
-        host: tools,
-        shared,
-        launchers,
-    } = Gateway::new(fx, Some(api_key_launcher()));
+    let (entry, shared) = Gateway::entry();
+    let tools = PipelineToolHost::native(entry, Arc::clone(&fx.pool), MACHINE);
     let tools = match compat {
         Some(compat) => tools.with_compat(compat),
         None => tools,
     };
-    let waiter = Arc::<CompletionWaiter>::default();
     let prompt: Arc<dyn PromptRunner> = Arc::new(Prompt);
     let sessions = Arc::new(Sessions);
-    let delivery = Arc::new(Forward(completions(
-        fx,
-        &waiter,
-        &Dispatcher::new(Wake::Delivered),
-    )));
-    let store = || ExecutionStore::new(Arc::clone(&fx.pool), Some(PROJECT));
-    let executor = Executor::new(
-        store(),
-        StepRenderer::new(Some(Arc::new(Templates::new()))).with_env(Vec::new()),
-        Arc::new(ApprovalManager::new(store())),
-        Arc::new(Command),
-        FIRST,
-    )
-    .with_wait_host(Arc::new(host(
-        &waiter,
-        CompletionReads::native(Arc::clone(&fx.pool)),
-    )))
-    .with_tool_host(Arc::new(tools))
-    .with_loader(loader.clone())
-    .with_sessions(sessions.clone())
-    .with_delivery(delivery.clone())
-    .with_prompt_runners(Arc::new(move || Some(Arc::clone(&prompt))));
-    let control = Arc::new(RunControl::new(
+    let mailbox = Arc::new(Mailbox::new(
         Arc::clone(&fx.pool),
-        RunPorts {
-            executor,
+        Dispatcher::new(Wake::Delivered),
+    ));
+    let PipelineRuntime { control, waiter } = PipelineRuntime::new(
+        Arc::clone(&fx.pool),
+        RuntimePorts {
+            machine_id: MACHINE,
+            system_session_id: FIRST,
+            mailbox,
+            renderer: StepRenderer::new(Some(Arc::new(Templates::new()))).with_env(Vec::new()),
+            commands: Arc::new(Command),
             loader,
             sessions: sessions.clone(),
-            delivery,
-            host: sessions,
+            runs: sessions,
+            tools: Arc::new(tools),
+            project: None,
+            prompts: Some(Arc::new(move || Some(Arc::clone(&prompt)))),
+            settings: None,
+            events: None,
+            webhooks: None,
         },
-    ));
+    );
     assert!(shared.control.set(Arc::downgrade(&control)).is_ok());
     Harness {
         control,
         shared,
-        launchers,
         waiter,
     }
 }
@@ -205,7 +188,7 @@ fn call(name: &str) -> RunRequest {
         project_id: PROJECT,
         session_id: Some(FIRST),
         continuation_prompt: None,
-        launcher: LauncherScope::unbound(),
+        launcher: LauncherScope::bound(Some(USER.to_string())),
     }
 }
 

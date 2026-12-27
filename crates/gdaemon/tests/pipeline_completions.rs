@@ -500,6 +500,7 @@ fn an_executor_run_wakes_a_waiting_run() {
             })),
             Map::new(),
             PROJECT,
+            gobby_core::mcp::LauncherScope::unbound(),
         );
         run.execution_id = Some(target);
         let wait = ExecuteRequest::new(
@@ -509,6 +510,7 @@ fn an_executor_run_wakes_a_waiting_run() {
             })),
             Map::new(),
             PROJECT,
+            gobby_core::mcp::LauncherScope::unbound(),
         );
 
         let wakes = Dispatcher::new(Wake::Delivered);

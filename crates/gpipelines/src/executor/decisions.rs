@@ -7,8 +7,9 @@ use gobby_core::mcp::LauncherScope;
 use gobby_core::postgres_pool::FenceCapture;
 use serde_json::{Map, Value};
 
+use super::approvals::approve_with_launcher;
 use super::context::truthy;
-use super::{ExecError, ExecuteRequest, Executor, approve_step, pipeline_name, reject_step};
+use super::{ExecError, ExecuteRequest, Executor, pipeline_name, reject_step};
 use crate::executions::{ExecutionStatus, PipelineExecution};
 use crate::model;
 
@@ -33,7 +34,10 @@ impl Executor {
         approved_by: Option<&str>,
         launcher: LauncherScope,
     ) -> Result<PipelineExecution, ExecError> {
-        match self.admit_approval(token, approved_by, launcher).await? {
+        match self
+            .admit_approval(&self.store, token, approved_by, launcher)
+            .await?
+        {
             Approved::Continue(request) => self.continue_approved(*request).await,
             Approved::Settled(execution) => Ok(*execution),
         }
@@ -42,11 +46,12 @@ impl Executor {
     /// The first half of [`Self::approve`]: consumes the token and prepares the run's request.
     pub(crate) async fn admit_approval(
         &self,
+        store: &ExecutionStore,
         token: &str,
         approved_by: Option<&str>,
         launcher: LauncherScope,
     ) -> Result<Approved, ExecError> {
-        let execution = approve_step(&self.store, token, approved_by).await?;
+        let (execution, original) = approve_with_launcher(store, token, approved_by).await?;
         let snapshot = execution
             .definition_json
             .as_ref()
@@ -72,7 +77,7 @@ impl Executor {
             .get("enabled")
             .is_some_and(|enabled| !truthy(enabled))
         {
-            self.store
+            store
                 .update_execution_status(execution.id, ExecutionStatus::Cancelled, None, None)
                 .await?;
             return Err(ExecError::Invalid(format!(
@@ -84,9 +89,13 @@ impl Executor {
             Some(Value::Object(inputs)) => inputs,
             _ => Map::new(),
         };
-        let mut request = ExecuteRequest::new(pipeline, inputs, execution.project_id);
+        let mut request = ExecuteRequest::new(
+            pipeline,
+            inputs,
+            execution.project_id,
+            original.unwrap_or(launcher),
+        );
         request.execution_id = Some(execution.id);
-        request.launcher = launcher;
         Ok(Approved::Continue(Box::new(request)))
     }
 
@@ -97,6 +106,11 @@ impl Executor {
     ) -> Result<PipelineExecution, ExecError> {
         let resumed = request.execution_id;
         let error = match self.execute(request).await {
+            Err(ExecError::Store(error))
+                if crate::executions::launch_scope::is_unavailable(&error) =>
+            {
+                return Err(ExecError::Store(error));
+            }
             Err(error)
                 if !matches!(error, ExecError::StepFailed(_) | ExecError::StepRefusal(_)) =>
             {
@@ -127,6 +141,15 @@ impl Executor {
         token: &str,
         rejected_by: Option<&str>,
     ) -> Result<PipelineExecution, ExecError> {
-        reject_step(&self.store, self.sessions.as_deref(), token, rejected_by).await
+        self.reject_in(&self.store, token, rejected_by).await
+    }
+
+    pub(crate) async fn reject_in(
+        &self,
+        store: &ExecutionStore,
+        token: &str,
+        rejected_by: Option<&str>,
+    ) -> Result<PipelineExecution, ExecError> {
+        reject_step(store, self.sessions.as_deref(), token, rejected_by).await
     }
 }
