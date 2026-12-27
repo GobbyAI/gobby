@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
+use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Transaction;
 use gobby_workflows::templates::{TemplateMode, Templates};
 use serde_json::{Map, Value};
@@ -52,6 +53,7 @@ fn connection_changed(previous: &ServerRow, current: &ServerRow) -> bool {
         || previous.requires_oauth != current.requires_oauth
         || previous.oauth_provider != current.oauth_provider
         || previous.connect_timeout != current.connect_timeout
+        || previous.template_id != current.template_id
         || previous.runtime_hook != current.runtime_hook
 }
 
@@ -115,6 +117,46 @@ pub async fn warm(list_tools: impl AsyncFnOnce() -> ListToolsOutcome) -> ServerH
     list_tools().await.into()
 }
 
+#[derive(Clone, Copy)]
+pub struct DescriptionLimits {
+    prompt_bytes: usize,
+    output_bytes: usize,
+}
+
+impl Default for DescriptionLimits {
+    fn default() -> Self {
+        Self {
+            prompt_bytes: 8192,
+            output_bytes: 1024,
+        }
+    }
+}
+
+impl DescriptionLimits {
+    pub(crate) fn from_config(epoch: &ConfigEpoch) -> Self {
+        let defaults = Self::default();
+        let size = |key: &str, default| {
+            epoch
+                .active_values
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            prompt_bytes: size(
+                "mcp_client_proxy.description_prompt_bytes",
+                defaults.prompt_bytes,
+            ),
+            output_bytes: size(
+                "mcp_client_proxy.description_output_bytes",
+                defaults.output_bytes,
+            ),
+        }
+    }
+}
+
 /// Generates a description through AI-1B using the configured feature request and prompt bodies.
 pub async fn describe_with_model(
     model: &TextGenerationService,
@@ -123,12 +165,14 @@ pub async fn describe_with_model(
     health: &ServerHealth,
     user_template: &str,
     system_template: &str,
+    limits: DescriptionLimits,
 ) -> Option<String> {
-    describe(
+    describe_bounded(
         server,
         health,
         user_template,
         system_template,
+        limits,
         async |prompt, system| {
             request.prompt = prompt;
             request.system_prompt = Some(system);
@@ -150,50 +194,97 @@ pub async fn describe(
     system_template: &str,
     generate: impl AsyncFnOnce(String, String) -> Result<String>,
 ) -> Option<String> {
+    describe_bounded(
+        server,
+        health,
+        user_template,
+        system_template,
+        DescriptionLimits::default(),
+        generate,
+    )
+    .await
+}
+
+async fn describe_bounded(
+    server: &ServerRow,
+    health: &ServerHealth,
+    user_template: &str,
+    system_template: &str,
+    limits: DescriptionLimits,
+    generate: impl AsyncFnOnce(String, String) -> Result<String>,
+) -> Option<String> {
     if !server.enabled || !description_missing(server) || !health.connected {
         return None;
     }
-    let tools_list = health
-        .full_tool_schemas
-        .iter()
-        .filter_map(|tool| {
-            let name = tool.get("name")?.as_str()?;
-            let description = tool
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            Some(format!("- {name}: {description}"))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut tools_list = String::new();
+    for tool in &health.full_tool_schemas {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let description = tool
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        for piece in ["- ", name, ": ", description, "\n"] {
+            tools_list.push_str(bounded_prefix(
+                piece,
+                limits.prompt_bytes - tools_list.len(),
+            ));
+        }
+        if tools_list.len() == limits.prompt_bytes {
+            break;
+        }
+    }
     if tools_list.is_empty() {
         return None;
     }
 
     let templates = Templates::new();
-    let input = Map::from_iter([
-        ("server_name".into(), Value::String(server.name.clone())),
-        ("tools_list".into(), Value::String(tools_list)),
-    ]);
     // The configured prompt uses the renderer's untrusted filter on both inputs.
-    let rendered = templates
-        .render(TemplateMode::Prompt, user_template, &input)
-        .and_then(|prompt| {
-            templates
-                .render(TemplateMode::Prompt, system_template, &Map::new())
-                .map(|system| (prompt, system))
-        });
-    let Ok((prompt, system)) = rendered else {
+    let Ok(system) = templates.render(TemplateMode::Prompt, system_template, &Map::new()) else {
         tracing::warn!(server_id = %server.id, "MCP server description prompt rendering failed");
         return None;
     };
+    let available = limits.prompt_bytes.checked_sub(system.len())?;
+    let mut name = bounded_prefix(&server.name, available);
+    let mut tools = bounded_prefix(tools_list.trim_end(), available);
+    let prompt = loop {
+        let input = Map::from_iter([
+            ("server_name".into(), Value::String(name.to_owned())),
+            ("tools_list".into(), Value::String(tools.to_owned())),
+        ]);
+        let Ok(prompt) = templates.render(TemplateMode::Prompt, user_template, &input) else {
+            tracing::warn!(server_id = %server.id, "MCP server description prompt rendering failed");
+            return None;
+        };
+        if prompt.len() <= available {
+            break prompt;
+        }
+        if tools.is_empty() {
+            return None;
+        }
+        tools = bounded_prefix(tools, tools.len() / 2);
+        name = bounded_prefix(name, available / 2);
+    };
     match generate(prompt, system).await {
-        Ok(description) if !description.trim().is_empty() => Some(description.trim().to_owned()),
+        Ok(description)
+            if description.len() <= limits.output_bytes && !description.trim().is_empty() =>
+        {
+            Some(description.trim().to_owned())
+        }
         _ => {
             tracing::warn!(server_id = %server.id, "MCP server description generation failed");
             None
         }
     }
+}
+
+fn bounded_prefix(text: &str, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn description_missing(server: &ServerRow) -> bool {
@@ -210,19 +301,10 @@ pub async fn save_description(
     if !server.enabled || !description_missing(server) || description.trim().is_empty() {
         return Ok(false);
     }
-    let query = format!(
-        "SELECT {SERVER_COLUMNS} FROM mcp_servers \
-        WHERE id = $1 AND project_id = $2 AND name = $3 FOR UPDATE"
-    );
-    let current = transaction
-        .query_opt(&query, &[&server.id, &server.project_id, &server.name])
-        .await
-        .context("lock MCP server for generated description")?;
-    let Some(current) = current else {
+    let Some(current) = lock_matching_connection(transaction, server).await? else {
         return Ok(false);
     };
-    let current = decode_server(current)?;
-    if !current.enabled || !description_missing(&current) || connection_changed(server, &current) {
+    if !description_missing(&current) {
         return Ok(false);
     }
     let updated = transaction.execute(
@@ -230,4 +312,26 @@ pub async fn save_description(
         &[&current.id, &current.project_id, &description.trim()],
     ).await.context("save generated MCP server description")?;
     Ok(updated == 1)
+}
+
+/// Lock the row against concurrent updates until the caller completes publication.
+pub(crate) async fn lock_matching_connection(
+    transaction: &Transaction<'_>,
+    expected: &ServerRow,
+) -> Result<Option<ServerRow>> {
+    let query = format!(
+        "SELECT {SERVER_COLUMNS} FROM mcp_servers \
+        WHERE id = $1 AND project_id = $2 AND name = $3 FOR UPDATE"
+    );
+    let current = transaction
+        .query_opt(
+            &query,
+            &[&expected.id, &expected.project_id, &expected.name],
+        )
+        .await
+        .context("lock MCP server for publication")?;
+    Ok(current
+        .map(decode_server)
+        .transpose()?
+        .filter(|current| current.enabled && !connection_changed(expected, current)))
 }

@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use gobby_ai::llm::TextGenerationService;
 use gobby_core::embedding_generation::EmbeddingGenerationState;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::mcp::ToolCaller;
-use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction};
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::tool_results::envelope::ResultForm;
 use gobby_runtime::secrets::SecretStore;
 use serde_json::{Value, json};
@@ -19,21 +22,29 @@ use uuid::Uuid;
 
 use crate::mcp_client::{
     ConnectionStatus, McpErrorCode, McpOp, McpReply, McpRequest, Pool as ClientPool, PoolConfig,
+    ServerSpec,
 };
 
-use super::authority::DispatchedPair;
+use super::authority::{AuthorityClass, DispatchedPair};
 use super::cancel::{Registry, Scope};
 use super::compat_client::REQUEST_MAX_BYTES;
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall, PreDispatch};
 use super::intercept::{self, NativeTools, Target};
+use super::oauth::{OAuthTarget, stored_bearer, stored_bearer_in};
 use super::preflight::Served;
 use super::proxy_backend::{RestAnswer, RestForm, legacy_tool_result};
-use super::registry::spec::{ResolvedSpec, SpecError, build_spec_with_redactions};
+use super::registry::lifecycle::lock_matching_connection;
+use super::registry::spec::{ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer};
 use super::registry::write::{CachedTool, replace_tools};
 use super::registry::{self, ServerRow};
 use super::rest_shapes;
 use super::session::{SessionTable, Ticket};
+
+mod lifecycle;
+mod repair;
+
+pub(crate) use lifecycle::RegistryEffectContext;
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_OPEN: u8 = 0;
@@ -47,6 +58,8 @@ pub struct ExternalBackend {
     clients: Arc<ClientPool>,
     journal: EmbeddingGenerationState,
     policy: Arc<dyn PreDispatch>,
+    config: Option<tokio::sync::watch::Receiver<ConfigEpoch>>,
+    description_model: OnceLock<Arc<TextGenerationService>>,
     seen: Mutex<HashMap<(Uuid, String), Uuid>>,
 }
 
@@ -116,10 +129,11 @@ impl ExternalCancel {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) struct Failure {
     code: &'static str,
     message: &'static str,
+    auth_command: Option<String>,
 }
 
 impl fmt::Display for Failure {
@@ -130,32 +144,46 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-const REFUSED: Failure = Failure {
-    code: "SERVER_UNAVAILABLE",
-    message: "External MCP server is unavailable in this project",
-};
-const FENCED: Failure = Failure {
-    code: "BACKEND_UNAVAILABLE",
-    message: "External MCP dispatch authority is unavailable",
-};
-const TIMEOUT: Failure = Failure {
-    code: "TIMEOUT",
-    message: "External MCP call timed out. If submitted, its outcome is unknown",
-};
-const PREPARE_TIMEOUT: Failure = Failure {
-    code: "TIMEOUT",
-    message: "External MCP call timed out before submission",
-};
-const CANCELLED: Failure = Failure {
-    code: "CANCELLED",
-    message: "External MCP call was cancelled",
-};
+const REFUSED: Failure = Failure::new(
+    "SERVER_UNAVAILABLE",
+    "External MCP server is unavailable in this project",
+);
+const FENCED: Failure = Failure::new(
+    "BACKEND_UNAVAILABLE",
+    "External MCP dispatch authority is unavailable",
+);
+const TIMEOUT: Failure = Failure::new(
+    "TIMEOUT",
+    "External MCP call timed out. If submitted, its outcome is unknown",
+);
+const PREPARE_TIMEOUT: Failure =
+    Failure::new("TIMEOUT", "External MCP call timed out before submission");
+const CANCELLED: Failure = Failure::new("CANCELLED", "External MCP call was cancelled");
 
 impl Failure {
+    const fn new(code: &'static str, message: &'static str) -> Self {
+        Self {
+            code,
+            message,
+            auth_command: None,
+        }
+    }
+
+    fn authorization_required(row: &ServerRow) -> Self {
+        Self {
+            auth_command: Some(oauth_command(row)),
+            ..Self::new("AUTHORIZATION_REQUIRED", "MCP server needs authorization")
+        }
+    }
+
     pub(super) fn reply(self, call: &CanonicalCall) -> Value {
+        let message = match self.auth_command {
+            Some(command) => format!("{}; run {command}", self.message),
+            None => self.message.to_owned(),
+        };
         json!({
             "success": false,
-            "error": self.message,
+            "error": message,
             "error_code": self.code,
             "server_name": call.server,
             "tool_name": call.tool,
@@ -177,8 +205,27 @@ impl ExternalBackend {
             db,
             clients: Arc::new(ClientPool::new(config)),
             policy,
+            config: None,
+            description_model: OnceLock::new(),
             seen: Mutex::default(),
         }
+    }
+
+    /// Supplies the configuration stream for native tool and background callers.
+    pub fn with_config(mut self, config: tokio::sync::watch::Receiver<ConfigEpoch>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    pub(crate) fn config_epoch(&self) -> ConfigEpoch {
+        self.config
+            .as_ref()
+            .map(|config| config.borrow().clone())
+            .unwrap_or_else(ConfigEpoch::unpublished)
+    }
+
+    pub(crate) fn bind_description_model(&self, model: Arc<TextGenerationService>) {
+        let _ = self.description_model.set(model);
     }
 
     pub fn status(&self) -> Vec<ConnectionStatus> {
@@ -251,9 +298,19 @@ impl ExternalBackend {
             .server
             .eq_ignore_ascii_case(&call.server)
             .then_some(&attempt.server);
+        let oauth_operator = matches!(
+            scope.authority().class(),
+            AuthorityClass::ApiKey | AuthorityClass::Browser
+        );
         let (row, resolved) = timeout_at(
             attempt.deadline,
-            self.prepare(attempt.project, &call.server, expected, &attempt.fence),
+            self.prepare(
+                attempt.project,
+                &call.server,
+                expected,
+                &attempt.fence,
+                oauth_operator,
+            ),
         )
         .await
         .map_err(|_| PREPARE_TIMEOUT)??;
@@ -276,7 +333,7 @@ impl ExternalBackend {
             timeout_ms: remaining_ms(attempt.deadline),
         };
         self.remember(attempt.project, &call.server, row.id);
-        let reply = self.request(request).await;
+        let reply = self.request(&request, &row, &attempt.fence).await;
         if !cancel.accept_reply() {
             return Err(CANCELLED);
         }
@@ -296,7 +353,7 @@ impl ExternalBackend {
             .context("invalid inventory budget")?;
         let fence = self.capture();
         let (row, resolved) =
-            timeout_at(deadline, self.prepare(project, server, None, &fence)).await??;
+            timeout_at(deadline, self.prepare(project, server, None, &fence, false)).await??;
         let request = McpRequest {
             call_id: Uuid::new_v4().to_string(),
             op: McpOp::ListTools,
@@ -307,19 +364,23 @@ impl ExternalBackend {
             timeout_ms: remaining_ms(deadline),
         };
         self.remember(project, server, row.id);
-        let mut result = self.request(request).await?;
+        let mut result = self.request(&request, &row, &fence).await?;
         redact(&mut result, &resolved.redactions);
         let inventory = inventory(result)?;
-        fence.scope(self.db.transaction_finalizing_until(deadline, budget, None, true, async |tx| {
-            let current = tx.query_opt(
-                "SELECT id FROM mcp_servers WHERE id = $1 AND project_id = $2 AND name = $3 AND enabled FOR UPDATE",
-                &[&row.id, &row.project_id, &row.name],
-            ).await?;
-            if current.is_none() {
-                bail!("external MCP server changed during discovery");
-            }
-            replace_tools(tx, &self.journal, row.id, &inventory).await
-        })).await
+        fence
+            .scope(
+                self.db
+                    .transaction_finalizing_until(deadline, budget, None, true, async |tx| {
+                        if !self
+                            .connection_matches(tx, &row, Some(&request.server))
+                            .await?
+                        {
+                            bail!("external MCP server changed during discovery");
+                        }
+                        replace_tools(tx, &self.journal, row.id, &inventory).await
+                    }),
+            )
+            .await
     }
 
     pub async fn shutdown(&self) {
@@ -330,7 +391,7 @@ impl ExternalBackend {
             .clear();
     }
 
-    fn capture(&self) -> FenceCapture {
+    pub(crate) fn capture(&self) -> FenceCapture {
         FenceCapture::current_for(&self.db).unwrap_or_else(|| self.db.capture_fence())
     }
 
@@ -394,23 +455,26 @@ impl ExternalBackend {
         server: &str,
         expected: Option<&ServerIdentity>,
         fence: &FenceCapture,
+        oauth_operator: bool,
     ) -> Result<(ServerRow, ResolvedSpec), Failure> {
         let row = self.resolve(project, server).await?;
         let identity = ServerIdentity::from(&row);
         if expected.is_some_and(|expected| *expected != identity) {
             return Err(REFUSED);
         }
-        let spec = match build_spec_with_redactions(&self.db, &self.secrets, &row).await {
+        self.check_current(&row, fence, None).await?;
+        let bearer = self.bearer(&row, oauth_operator).await?;
+        let spec = match build_spec_with_bearer(&self.db, &self.secrets, &row, bearer).await {
             Ok(spec) => spec,
             Err(error) => {
                 self.clients.disconnect(Some(&row.id.to_string())).await;
                 return Err(match error {
-                    SpecError::NeedsConfiguration { .. } => Failure {
-                        code: "NEEDS_CONFIGURATION",
-                        message: "External MCP server has a missing secret",
-                    },
+                    SpecError::NeedsConfiguration { .. } => Failure::new(
+                        "NEEDS_CONFIGURATION",
+                        "External MCP server has a missing secret",
+                    ),
                     SpecError::AuthorizationRequired { .. } => {
-                        transport_failure(McpErrorCode::Unauthorized)
+                        Failure::authorization_required(&row)
                     }
                     _ => REFUSED,
                 });
@@ -419,6 +483,56 @@ impl ExternalBackend {
         if ServerIdentity::from(&self.resolve(project, server).await?) != identity {
             return Err(REFUSED);
         }
+        self.check_current(&row, fence, Some(&spec.spec)).await?;
+        Ok((row, spec))
+    }
+
+    async fn bearer(
+        &self,
+        row: &ServerRow,
+        oauth_operator: bool,
+    ) -> Result<Option<String>, Failure> {
+        if !row.requires_oauth || row.transport == "stdio" {
+            return Ok(None);
+        }
+        if !oauth_operator {
+            return Err(REFUSED);
+        }
+        let target = oauth_target(row)?;
+        stored_bearer(&self.secrets, &target)
+            .await
+            .map(Some)
+            .map_err(|_| Failure::authorization_required(row))
+    }
+
+    async fn connection_matches(
+        &self,
+        tx: &Transaction<'_>,
+        row: &ServerRow,
+        expected: Option<&ServerSpec>,
+    ) -> anyhow::Result<bool> {
+        let Some(current) = lock_matching_connection(tx, row).await? else {
+            return Ok(false);
+        };
+        let Some(expected) = expected else {
+            return Ok(true);
+        };
+        let bearer = if current.requires_oauth && current.transport != "stdio" {
+            let target = oauth_target(&current)?;
+            Some(stored_bearer_in(tx, &self.secrets, &target).await?)
+        } else {
+            None
+        };
+        let resolved = build_spec_in(tx, &self.secrets, &current, bearer).await?;
+        Ok(&resolved.spec == expected)
+    }
+
+    async fn check_current(
+        &self,
+        row: &ServerRow,
+        fence: &FenceCapture,
+        expected: Option<&ServerSpec>,
+    ) -> Result<(), Failure> {
         fence
             .clone()
             .scope(async {
@@ -428,15 +542,42 @@ impl ExternalBackend {
                     .check_external_authority(&transaction)
                     .await
                     .map_err(|_| FENCED)?;
-                transaction.rollback().await.map_err(|_| FENCED)
+                let current = self
+                    .connection_matches(&transaction, row, expected)
+                    .await
+                    .map_err(|_| REFUSED)?;
+                transaction.rollback().await.map_err(|_| FENCED)?;
+                current.then_some(()).ok_or(REFUSED)
             })
-            .await?;
-        Ok((row, spec))
+            .await
     }
 
-    async fn request(&self, request: McpRequest) -> Result<Value, Failure> {
-        match self.clients.request(request).await {
+    async fn request(
+        &self,
+        request: &McpRequest,
+        row: &ServerRow,
+        fence: &FenceCapture,
+    ) -> Result<Value, Failure> {
+        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+        let reply = self
+            .clients
+            .request_checked(request, async || {
+                self.check_current(row, fence, Some(&request.server))
+                    .await
+                    .is_ok()
+            })
+            .await;
+        let reply = match (request.op, request.tool.as_deref()) {
+            (McpOp::CallTool, Some(tool)) => self.repair_output(row, tool, reply, deadline).await,
+            _ => reply,
+        };
+        match reply {
             McpReply::Ok { result, .. } => Ok(result),
+            McpReply::Err(error)
+                if row.requires_oauth && error.code == McpErrorCode::Unauthorized =>
+            {
+                Err(Failure::authorization_required(row))
+            }
             // A peer may control the message, data and authentication challenge. The code is
             // the only transport error field allowed past this boundary.
             McpReply::Err(error) => Err(transport_failure(error.code)),
@@ -476,7 +617,22 @@ fn transport_failure(code: McpErrorCode) -> Failure {
             "External MCP server could not be reached",
         ),
     };
-    Failure { code, message }
+    Failure::new(code, message)
+}
+
+fn oauth_command(row: &ServerRow) -> String {
+    let name = crate::nodes::agents::repair::shell_quote(&row.name);
+    let scope = if row.project_id.to_string() == GLOBAL_PROJECT_ID {
+        " --global"
+    } else {
+        ""
+    };
+    format!("gobby mcp-proxy auth {name}{scope}")
+}
+
+fn oauth_target(row: &ServerRow) -> Result<OAuthTarget, Failure> {
+    OAuthTarget::from_config(row.project_id, row.id, row.url.as_deref().ok_or(REFUSED)?)
+        .map_err(|_| REFUSED)
 }
 
 fn redact(value: &mut Value, secrets: &[String]) {

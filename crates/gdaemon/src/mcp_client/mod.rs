@@ -372,6 +372,15 @@ impl Pool {
 
     /// Runs one request under its `call_id` and budget.
     pub async fn request(&self, request: McpRequest) -> McpReply {
+        self.request_checked(&request, async || true).await
+    }
+
+    /// Revalidates live registry authority before a connection and before submission.
+    pub(crate) async fn request_checked(
+        &self,
+        request: &McpRequest,
+        current: impl AsyncFn() -> bool,
+    ) -> McpReply {
         let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
         let signal = match self.register(&request.call_id) {
             Ok(signal) => signal,
@@ -381,7 +390,7 @@ impl Pool {
             state: &self.state,
             call_id: &request.call_id,
         };
-        self.run(&request, deadline, &signal)
+        self.run(request, deadline, &signal, current)
             .await
             .unwrap_or_else(|failure| McpReply::Err(*failure))
     }
@@ -401,6 +410,21 @@ impl Pool {
     /// Closes the connection for one server, or every connection for `None`. A connect in
     /// progress to that server finishes first, so its connection is closed too.
     pub async fn disconnect(&self, server_id: Option<&str>) {
+        self.disconnect_unless(server_id, None, false).await;
+    }
+
+    /// Retires a registry server's old connection without closing a replacement that won the gate.
+    pub(crate) async fn disconnect_stale(&self, server_id: &str, current: Option<&ServerSpec>) {
+        self.disconnect_unless(Some(server_id), current.map(fingerprint), true)
+            .await;
+    }
+
+    async fn disconnect_unless(
+        &self,
+        server_id: Option<&str>,
+        keep: Option<[u8; 32]>,
+        reset_circuit: bool,
+    ) {
         let gates: Vec<_> = lock(&self.state)
             .servers
             .iter()
@@ -409,10 +433,20 @@ impl Pool {
             .collect();
         join_all(gates.into_iter().map(|(id, gate)| async move {
             let _turn = gate.lock().await;
-            let connection = lock(&self.state)
-                .servers
-                .get_mut(&id)
-                .and_then(|server| server.connection.take());
+            let connection = lock(&self.state).servers.get_mut(&id).and_then(|server| {
+                if server
+                    .connection
+                    .as_ref()
+                    .is_some_and(|connection| Some(connection.fingerprint) == keep)
+                {
+                    return None;
+                }
+                if reset_circuit {
+                    server.failed_connects = 0;
+                    server.opened_at = None;
+                }
+                server.connection.take()
+            });
             if let Some(connection) = connection {
                 connection.close().await;
             }
@@ -481,6 +515,7 @@ impl Pool {
         request: &McpRequest,
         deadline: Instant,
         signal: &CancelSignal,
+        current: impl AsyncFn() -> bool,
     ) -> Result<McpReply, Box<McpError>> {
         let upstream = upstream(request)?;
         let spec = &request.server;
@@ -491,9 +526,20 @@ impl Pool {
         let mut retired: Option<Arc<Connection>> = None;
         loop {
             let connection = self
-                .connection(spec, fingerprint, retired.as_ref(), deadline, signal)
+                .connection(
+                    spec,
+                    fingerprint,
+                    retired.as_ref(),
+                    deadline,
+                    signal,
+                    &current,
+                )
                 .await?;
             // The last checks before the upstream write.
+            if !unless_ended(current(), signal, deadline).await? {
+                self.retire(&spec.id, connection);
+                return Err(cancelled());
+            }
             if signal.is_fired() {
                 return Err(cancelled());
             }
@@ -537,6 +583,7 @@ impl Pool {
         retired: Option<&Arc<Connection>>,
         deadline: Instant,
         signal: &CancelSignal,
+        current: &impl AsyncFn() -> bool,
     ) -> Result<Arc<Connection>, Box<McpError>> {
         let gate = {
             let mut state = lock(&self.state);
@@ -552,6 +599,9 @@ impl Pool {
                 () = signal.fired() => return Err(cancelled()),
                 () = sleep_until(deadline) => return Err(timed_out()),
             };
+            if !unless_ended(current(), signal, deadline).await? {
+                return Err(cancelled());
+            }
             let now = Instant::now();
             let (stale, circuit) = {
                 let mut state = lock(&self.state);
@@ -609,6 +659,9 @@ impl Pool {
             }
         };
         for attempt in 0..attempts {
+            if attempt > 0 && !unless_ended(current(), signal, connect_deadline).await? {
+                return Err(cancelled());
+            }
             if signal.is_fired() {
                 return Err(cancelled());
             }

@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gobby_core::admission::InternalCall;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::append_unlocked_tool;
@@ -32,11 +32,21 @@ use uuid::Uuid;
 use crate::startup::diagnostics::StartupDiagnostics;
 
 use super::cancel::Registry;
+use super::external::ExternalBackend;
 use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
 use super::intercept::NativeTools;
 use super::leases::{LeaseError, LeaseStore, Leases};
 use super::session::{EffectBarrier, SessionTable};
 use super::surface::GatewayMount;
+
+/// Dispatch and registry operations share the explicitly supplied backend. The default
+/// composer leaves this extension absent until external native routing is enabled.
+pub(crate) fn attach_external(tools: NativeTools, extensions: &Extensions) -> NativeTools {
+    match extensions.get::<ExternalBackend>() {
+        Some(backend) => tools.with_external(backend),
+        None => tools,
+    }
+}
 
 /// Reads this node's Tailscale MagicDNS name, or none when it cannot be read. It blocks, so
 /// [`start`] runs it on a blocking thread.

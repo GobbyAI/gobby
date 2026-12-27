@@ -779,6 +779,18 @@ def _supplemental_key_specs() -> tuple[ConfigKeySpec, ...]:
             activation=ActivationPolicy.RESTART_REQUIRED,
             description="Milliseconds from acceptance to settlement of a failure record.",
         ),
+        ConfigKeySpec(
+            "mcp_client_proxy.description_output_bytes",
+            int,
+            1024,
+            description="Maximum UTF-8 bytes accepted from the native MCP description model.",
+        ),
+        ConfigKeySpec(
+            "mcp_client_proxy.description_prompt_bytes",
+            int,
+            8192,
+            description="Maximum UTF-8 bytes in the native MCP description prompts combined.",
+        ),
     )
     machine = (
         ConfigKeySpec(

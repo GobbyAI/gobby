@@ -119,7 +119,7 @@ pub(super) fn retry_delay(value: &str, now: f64) -> Option<f64> {
 }
 
 impl OAuthTarget {
-    fn record_name(&self) -> String {
+    pub(super) fn record_name(&self) -> String {
         let identity = format!("{}\n{}\n{}", self.project, self.server, self.configured_url);
         format!("mcp_oauth_{:x}", Sha256::digest(identity.as_bytes()))
     }
@@ -133,6 +133,10 @@ pub(super) async fn load_record(
         .secret_scoped(&target.record_name(), Some(target.project))
         .await
         .map_err(|_| OAuthError::Storage)?;
+    decode_record(value)
+}
+
+pub(super) fn decode_record(value: Option<String>) -> Result<Record, OAuthError> {
     match value {
         Some(value) if value.len() <= MAX_RECORD_BYTES => {
             serde_json::from_str(&value).map_err(|_| OAuthError::Storage)
