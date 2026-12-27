@@ -19,9 +19,14 @@ use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
 
 /// The steps, by group and name, that are registered and held back: each predicate refuses its
-/// own cut. `terminal-run-sessions` waits for a production host terminal. Whoever activates one
-/// removes it.
-const HELD_BACK: &[(&str, &str)] = &[("agent-monitor", "terminal-run-sessions")];
+/// own cut. `terminal-run-sessions` waits for a production host terminal. The three cleanup steps
+/// wait for `CP-WAVE2-CUT`. Whoever activates a held step removes it from this list.
+const HELD_BACK: &[(&str, &str)] = &[
+    ("agent-monitor", "terminal-run-sessions"),
+    ("zombie-message-cleanup", "zombie-message-cleanup"),
+    ("comms-message-cleanup", "delivered-mailbox-retention"),
+    ("session-expire", "prompt-file-cleanup"),
+];
 
 fn slots(value: &Value) -> Vec<String> {
     value
