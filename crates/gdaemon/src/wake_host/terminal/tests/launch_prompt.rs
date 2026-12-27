@@ -748,6 +748,93 @@ async fn launch_prompt_pastes_exact_multiline_once_after_its_authenticated_start
 }
 
 #[tokio::test]
+async fn confirmed_launch_prompt_settles_after_the_delivery_deadline() -> Result<()> {
+    use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+
+    let (rig, _lease) = launch_rig().await?;
+    let identity = target(&rig, 705).await?;
+    let pool = &rig.pane.pool;
+    let host = rig.host();
+    let spawn = SpawnHost::new(
+        Arc::clone(pool),
+        LOCAL,
+        Arc::new(PromptStop::default()),
+        Duration::ZERO,
+    )?;
+    let file = private_prompt(MULTILINE)?;
+    let mut prompt = host
+        .register_launch_prompt(
+            &identity,
+            SessionSource::Claude,
+            false,
+            pool.capture_fence(),
+        )
+        .context("launch registration")?;
+    host.observe_launch_start(
+        identity.child_session_id,
+        identity.project_id,
+        &start_event(&identity, "startup", SessionSource::Claude),
+        identity.run_id,
+    );
+    prompt.attach_prompt(file.path().to_owned());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let settlement = spawn.test_deliver_and_settle_prompt(&prompt, identity.clone(), deadline);
+    tokio::pin!(settlement);
+    tokio::select! {
+        _ = &mut settlement => anyhow::bail!("the launch ended before Enter"),
+        () = rig.pane.launch_entered.notified() => {}
+    }
+    let mut locker = pool.get().await?;
+    let lock = locker.transaction().await?;
+    lock.query_one(
+        "SELECT id FROM agent_runs WHERE id = $1 FOR UPDATE",
+        &[&identity.run_id],
+    )
+    .await?;
+    sleep_until(deadline - Duration::from_secs(1)).await;
+    let mut submitted = event(HookEventType::BeforeAgent);
+    submitted.source = SessionSource::Claude;
+    submitted.data.insert("prompt".into(), json!(MULTILINE));
+    host.observe_launch_submit(
+        identity.child_session_id,
+        identity.project_id,
+        &submitted,
+        identity.run_id,
+    );
+    assert!(
+        timeout_at(deadline + Duration::from_millis(200), &mut settlement)
+            .await
+            .is_err(),
+        "settlement must remain pending past the delivery deadline"
+    );
+    lock.rollback().await?;
+    assert!(matches!(
+        timeout(Duration::from_secs(5), settlement).await?,
+        launch::Delivery::Confirmed(_)
+    ));
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT resume_metadata_json ->> 'native_spawn_phase',
+           (SELECT count(*) FROM inter_session_messages
+            WHERE from_session = $2 AND to_session = $3 AND message_type = 'agent_started')
+         FROM agent_runs WHERE id = $1",
+            &[
+                &identity.run_id,
+                &identity.child_session_id,
+                &identity.parent_session_id,
+            ],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Option<String>>(0), None);
+    assert_eq!(row.get::<_, i64>(1), 1);
+    assert_eq!(rig.pane.kinds(), vec![Kind::Paste, Kind::Key]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn launch_prompt_waits_for_a_real_resume_start_instead_of_clear_or_compact() -> Result<()> {
     let (rig, _lease) = launch_rig().await?;
     let launch = target(&rig, 710).await?;
