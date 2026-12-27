@@ -327,15 +327,15 @@ async fn rows(fixture: &Fixture) -> anyhow::Result<Value> {
         .await
 }
 
-/// A pane the host no longer has.
-struct GonePane;
+/// A pane whose visibility is controlled by the fixture.
+struct SweepPane(bool);
 
-impl RunTerminal for GonePane {
+impl RunTerminal for SweepPane {
     fn present<'a>(
         &'a self,
         _: Option<&'a TerminalIncarnation>,
     ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
-        Box::pin(async { Ok(Held::Attempt(false)) })
+        Box::pin(async { Ok(Held::Attempt(self.0)) })
     }
 
     fn capture<'a>(
@@ -354,12 +354,12 @@ impl RunTerminal for GonePane {
     }
 }
 
-/// The daemon's own sweep ports over a host that has no pane.
-struct GonePanes(Arc<SweepHost>);
+/// The daemon's own sweep ports with a fixture-controlled pane.
+struct SweepPanes(Arc<SweepHost>, bool);
 
-impl UnhealthyPorts for GonePanes {
+impl UnhealthyPorts for SweepPanes {
     fn terminal(&self, _: Uuid, _: Uuid) -> Box<dyn RunTerminal + '_> {
-        Box::new(GonePane)
+        Box::new(SweepPane(self.1))
     }
 
     fn dead_terminal(
@@ -374,9 +374,17 @@ impl UnhealthyPorts for GonePanes {
 /// One pass of the native unhealthy-run sweep, which finds the fixture's pane gone. Answers the
 /// runs it ended.
 async fn sweep(fixture: &Fixture) -> anyhow::Result<Vec<Uuid>> {
+    sweep_with_pane(fixture, false, Arc::new(Deliveries::default())).await
+}
+
+async fn sweep_with_pane(
+    fixture: &Fixture,
+    present: bool,
+    deliveries: Arc<Deliveries>,
+) -> anyhow::Result<Vec<Uuid>> {
     let mut extensions = Extensions::new();
     extensions.insert(handles(Arc::clone(&fixture.pool), &fixture.homes));
-    extensions.insert::<Arc<dyn CompletionDelivery>>(Arc::new(Deliveries::default()));
+    extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries);
     unhealthy_ports::install(&mut extensions);
     let host = extensions.get::<SweepHost>().context("the sweep's host")?;
     let sessions = host.sessions.clone();
@@ -385,7 +393,7 @@ async fn sweep(fixture: &Fixture) -> anyhow::Result<Vec<Uuid>> {
             pool: &fixture.pool,
             sessions,
             machine_id: uuid(HUB),
-            ports: &GonePanes(host),
+            ports: &SweepPanes(host, present),
             processes: &SystemProcesses,
             held_terminals: &[],
             checked_terminals: &[uuid(PANE)],
@@ -624,9 +632,6 @@ fn end_waits_on_the_session_variable_key_before_locking_the_run() -> anyhow::Res
 async fn seed_end_with_claim(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     let queued = seed_queued_run(fixture).await?;
     fixture.seed_pane().await?;
-    fixture
-        .seed_task(json!([format!("{PLAN_LABEL}{SESSION}"), "retained"]))
-        .await?;
     fixture
         .sql(&format!(
             "UPDATE tasks SET claimed_by_session_id = '{SESSION}' WHERE id = '{TASK}';
@@ -1725,6 +1730,115 @@ fn an_end_cut_after_commit_replays_the_owed_releases() -> anyhow::Result<()> {
         assert_eq!(fixture.json(subscriber_state, RUN).await?, json!([0, 1]));
         Ok(())
     })
+}
+
+#[test]
+fn an_archived_end_leaves_the_dead_runs_settlement_to_the_sweep() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let (drain, _) = archive_end_after_a_later_turn(&fixture).await?;
+        let deliveries = Arc::new(Deliveries::default());
+        let ended = sweep_with_pane(&fixture, false, Arc::clone(&deliveries)).await?;
+        let settled = rows(&fixture).await?;
+        let notices = deliveries.runs();
+        let auto_link = drain.end.count("EnqueueAutoLink");
+        let summary = drain.end.count("DispatchSummary");
+        eprintln!(
+            "archive then sweep: ended={ended:?}, session={}, run={}, claim={}, labels={}, \
+             completion={notices:?}, auto_link={auto_link}, summary={summary}",
+            settled["session"]["status"],
+            settled["run"]["status"],
+            settled["task"]["claimed_by_session_id"],
+            settled["task"]["labels"],
+        );
+
+        // Compare with the normal pre-write replay and the claimed task control.
+        assert_eq!(
+            (
+                ended,
+                &settled["session"]["status"],
+                &settled["run"]["status"],
+                &settled["task"]["claimed_by_session_id"],
+                &settled["task"]["labels"],
+                notices,
+                auto_link,
+                summary,
+            ),
+            (
+                vec![uuid(RUN)],
+                &json!("expired"),
+                &json!("success"),
+                &json!(SESSION),
+                &json!(["retained"]),
+                vec![uuid(RUN)],
+                1,
+                1,
+            )
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn an_archived_end_leaves_a_live_resumed_run_untouched() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let (drain, active) = archive_end_after_a_later_turn(&fixture).await?;
+        let deliveries = Arc::new(Deliveries::default());
+        assert!(
+            sweep_with_pane(&fixture, true, Arc::clone(&deliveries))
+                .await?
+                .is_empty()
+        );
+        assert_eq!(rows(&fixture).await?, active);
+        assert!(deliveries.runs().is_empty());
+        assert_eq!(drain.pass().await?, (0, 0));
+        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
+        assert_eq!(drain.end.count(""), 0);
+        Ok(())
+    })
+}
+
+async fn archive_end_after_a_later_turn(fixture: &Fixture) -> anyhow::Result<(Lifetime, Value)> {
+    let queued = seed_end_with_claim(fixture).await?;
+    let first = Lifetime::new(fixture, Some(Hold::FirstStep))?;
+    let (pass, active) = tokio::join!(first.pass(), async {
+        tokio::time::timeout(PROMPT, first.end.reached.notified())
+            .await
+            .context("the end never reached its first step")?;
+        let active = rows(fixture).await?;
+        first.stop.settle_ends(None).await;
+        anyhow::Ok(active)
+    });
+    let active = active?;
+    assert_eq!(pass?, (0, 1), "a cut end stays queued");
+    assert!(queued.exists());
+    assert_eq!(active["session"]["status"], "active");
+    assert_eq!(active["run"]["status"], "running");
+    assert_eq!(active["task"]["claimed_by_session_id"], SESSION);
+    assert_eq!(rows(fixture).await?, active, "the cut writes nothing");
+    assert!(first.deliveries.runs().is_empty());
+
+    // Set only the timestamp used by the existing archive fence. The sweep reads the pane,
+    // run, session counters and any attested turn generation, which this leaves unchanged.
+    fixture
+        .sql(&format!(
+            "INSERT INTO attention_states (entry_id, session_id, attention_id, payload)
+             VALUES ('session:{SESSION}', '{SESSION}', 'session:{SESSION}',
+                 '{{\"turn_lifecycle\": {{\"started_at\": \"2026-01-01T00:00:01Z\"}}}}'::jsonb)"
+        ))
+        .await?;
+    let drain = Lifetime::new(fixture, None)?;
+    std::fs::create_dir_all(inbox(fixture).join("quarantine"))?;
+    drain.pass().await?;
+    assert!(!queued.exists());
+    assert_eq!(quarantined(fixture)?, [json!("superseded_hook")]);
+    assert_eq!(drain.end.count(""), 0, "the archive never enters the lane");
+    assert!(drain.deliveries.runs().is_empty());
+    assert_eq!(
+        rows(fixture).await?,
+        active,
+        "the archive writes no end state"
+    );
+    Ok((drain, active))
 }
 
 /// An end cut before its status write leaves its session live, so the replay fence admits it.
