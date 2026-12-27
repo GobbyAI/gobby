@@ -1157,7 +1157,9 @@ impl LaunchFixture {
 #[cfg(unix)]
 #[tokio::test]
 async fn launch_spawns_and_commits() -> Result<()> {
-    let fixture = LaunchFixture::new().await?;
+    let mut fixture = LaunchFixture::new().await?;
+    fixture.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    fixture.payload.prompt.clear();
     fixture.launch().await?;
     let requests = fixture.host.requests();
     let spawn = requests
