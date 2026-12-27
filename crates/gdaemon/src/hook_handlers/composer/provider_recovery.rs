@@ -5,7 +5,7 @@ use std::{
 };
 
 use gobby_agents::turn::provider_failure::current_provider_failure;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_sessions::hook_rows::HookMutationScope;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -115,10 +115,10 @@ impl RecoveryJobs {
             }
         }
         let deadline = tokio::time::Instant::now() + delay;
-        tasks.spawn(async move {
+        tasks.spawn(FenceCapture::carry(async move {
             tokio::time::sleep_until(deadline).await;
             job.await;
-        });
+        }));
         #[cfg(test)]
         self.scheduled
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

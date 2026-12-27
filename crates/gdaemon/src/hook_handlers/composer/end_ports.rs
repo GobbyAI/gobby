@@ -7,7 +7,11 @@ use gobby_agents::{
 };
 use std::time::{Duration, Instant};
 
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    domain_error::{DomainError, DomainErrorClass},
+    postgres_pool::{Pool, TransactionError},
+    route_family::BoxFut,
+};
 use gobby_ingress::{
     handlers::session_end::SessionEndStatus, seams::HandlerError,
     sessions::managed::AdmittedSessionEndRun,
@@ -232,8 +236,12 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
             };
             let written = OwnerScopedSessionEndStatus::new(self.pool, self.status.clone())
                 .write(scope, owner.session, disposition)
-                .await
-                .map_err(|_| unavailable())?;
+                .await;
+            let written = match written {
+                Ok(written) => written,
+                Err(error) if timed_out(&error) => return Ok(SessionEndWrite::TimedOut),
+                Err(_) => return Err(unavailable()),
+            };
             Ok(match written {
                 EndStatusOutcome::Applied(row) => SessionEndWrite::Applied {
                     expired: row.status.as_deref() == Some("expired"),
@@ -283,6 +291,16 @@ async fn flush_before_decision(processor: &Processor, session_id: Uuid, cutoff: 
 }
 
 const FLUSH_BOUND: Duration = Duration::from_secs(5);
+
+/// Whether the status write itself ran out of time, or its transaction around it.
+fn timed_out(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DomainError>()
+        .is_some_and(|error| error.class() == DomainErrorClass::Unavailable)
+        || error
+            .downcast_ref::<TransactionError>()
+            .is_some_and(TransactionError::timed_out)
+}
 
 fn unavailable() -> HandlerError {
     HandlerError::SeamUnavailable {

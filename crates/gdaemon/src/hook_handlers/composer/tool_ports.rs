@@ -425,17 +425,22 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         Ok(())
     }
 
-    async fn record_tool_progress(&self, event: &HookEvent, session: &str, tool: &str) {
-        if let Ok(owner) = self.after_owner(session).await {
-            record_tool_completion(
-                Some(self.pool),
-                owner.session,
-                tool,
-                &json!(&event.data),
-                self.call_id(),
-            )
-            .await;
-        }
+    async fn record_tool_progress(
+        &self,
+        event: &HookEvent,
+        session: &str,
+        tool: &str,
+    ) -> Result<(), HandlerError> {
+        let owner = self.after_owner(session).await?;
+        record_tool_completion(
+            Some(self.pool),
+            owner.session,
+            tool,
+            &json!(&event.data),
+            self.call_id(),
+        )
+        .await
+        .map_err(failed)
     }
 
     async fn schedule_handoff_delivery(

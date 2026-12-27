@@ -59,8 +59,13 @@ impl AfterToolPorts for Recorder {
         self.step("track", format!("track {session_id}"))
     }
 
-    async fn record_tool_progress(&self, _event: &HookEvent, session_id: &str, tool_name: &str) {
-        let _ = self.step("progress", format!("progress {session_id} {tool_name}"));
+    async fn record_tool_progress(
+        &self,
+        _event: &HookEvent,
+        session_id: &str,
+        tool_name: &str,
+    ) -> Result<(), HandlerError> {
+        self.step("progress", format!("progress {session_id} {tool_name}"))
     }
 
     async fn schedule_handoff_delivery(
@@ -399,6 +404,21 @@ async fn guarded_step_failures_continue_the_body() {
         assert_plain_allow(response);
         assert_eq!(ports.calls(), BASH_ORDER, "{step}");
     }
+}
+
+/// A completion that was not recorded fails the hook, after every later step has run.
+#[tokio::test]
+async fn a_failed_progress_write_fails_the_hook_after_the_completion() {
+    let ports = Recorder::shell().failing("progress");
+    let response = after_tool(&mut bash_event(), &ports).await;
+
+    assert_eq!(
+        response,
+        Err(HandlerError::Handler {
+            message: "progress failed".into(),
+        })
+    );
+    assert_eq!(ports.calls(), BASH_ORDER);
 }
 
 /// RED: a lost file credit is swallowed. The call is completed first, then the hook fails, so that

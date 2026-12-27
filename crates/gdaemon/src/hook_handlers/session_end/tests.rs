@@ -443,6 +443,7 @@ async fn session_end_lets_the_status_write_decide_the_later_effects() {
         Call::WriteStatus(Expired, false),
         step(UnregisterProcessor),
     ];
+    let stopped = outside.clone();
     for (written, calls) in [
         (SessionEndWrite::Applied { expired: true }, summarized),
         (SessionEndWrite::Applied { expired: false }, whole.clone()),
@@ -463,6 +464,13 @@ async fn session_end_lets_the_status_write_decide_the_later_effects() {
     ports.written = Some(SessionEndWrite::Applied { expired: true });
     ports.fail = Some(Call::WriteStatus(Expired, false));
     assert_allow!("failed write", delivery(json!("other")), &ports, &unlinked).await;
+
+    let mut ports = RecordingPorts::owned();
+    ports.seat().has_admitted_run = true;
+    ports.written = Some(SessionEndWrite::TimedOut);
+    let refused = session_end(&mut delivery(json!("other")), &ports).await;
+    assert!(refused.is_err(), "a write that timed out ended the session");
+    assert_eq!(ports.trace(), stopped);
 }
 
 #[tokio::test]

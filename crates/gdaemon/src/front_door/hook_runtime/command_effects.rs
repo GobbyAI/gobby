@@ -11,7 +11,7 @@ use std::time::Instant;
 use gobby_agents::messaging::mailbox::{Mailbox, Message, WakeDispatcher, WakeOutcome};
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_skills::mcp::{ScriptMaterialization, ScriptMaterializer};
 use gobby_skills::registry::Registry;
@@ -154,7 +154,7 @@ impl RunCommandHost for Host {
         // The runtime owns detached jobs. Shutdown drops their command owners and
         // dedupe claims, and the watchdog stops any remaining owned child group.
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| SpawnRefused)?;
-        drop(runtime.spawn(work));
+        drop(runtime.spawn(FenceCapture::carry(work)));
         Ok(())
     }
 }

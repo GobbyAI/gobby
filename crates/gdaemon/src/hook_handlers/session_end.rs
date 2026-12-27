@@ -71,6 +71,8 @@ pub enum SessionEndWrite {
     AwaitingHandoff,
     AlreadyTerminal,
     NotFoundInScope,
+    /// The write took longer than it may, so the end stops here and is replayed.
+    TimedOut,
 }
 
 pub trait SessionEndPorts: Sync {
@@ -140,6 +142,11 @@ pub async fn session_end(
         let written = ports.write_status(status, spawned_clear).await.ok();
         match written {
             Some(SessionEndWrite::NotFoundInScope) => return Ok(written),
+            Some(SessionEndWrite::TimedOut) => {
+                return Err(HandlerError::Handler {
+                    message: "the session status write timed out".into(),
+                });
+            }
             Some(SessionEndWrite::AlreadyTerminal) => {}
             None => {
                 tracing::warn!(%session_id, operation = "write session status", "SessionEnd effect failed");

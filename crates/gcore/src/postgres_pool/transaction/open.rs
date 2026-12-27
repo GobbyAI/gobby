@@ -20,6 +20,8 @@ use crate::write_fence::{StaleAuthority, WriteFence};
 pub(super) struct Terms<'a, E> {
     pub(super) local: Option<&'a str>,
     pub(super) deadline: Option<Instant>,
+    /// `deadline` again when it is the limit of the capture in force.
+    pub(super) limit: Option<Instant>,
     pub(super) finalization: Option<Finalization<E>>,
     pub(super) fence: Option<Arc<WriteFence>>,
     pub(super) lock: Option<&'a dyn LockTarget>,
@@ -41,9 +43,11 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
+        let limit = self.limit_from_now();
         let terms = Terms {
             local: None,
-            deadline: None,
+            deadline: limit,
+            limit,
             finalization: None,
             fence: self.bound_fence(true)?,
             lock: None,
@@ -92,6 +96,7 @@ impl Pool {
         let Terms {
             local,
             deadline,
+            limit,
             finalization,
             fence,
             lock,
@@ -116,7 +121,8 @@ impl Pool {
             failed: AtomicBool::default(),
             locks: Mutex::default(),
             callbacks: Mutex::default(),
-            statement_deadline: finalization_deadline,
+            statement_deadline: finalization_deadline.or(limit),
+            limited: limit.is_some(),
         };
         let work = async {
             if let Some(local) = local {

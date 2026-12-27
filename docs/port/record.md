@@ -10319,6 +10319,17 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   - **Transcript waits of a replayed session end.** A replay must finish inside its own limit. It stops waiting for the transcript at that limit less `hooks.blocking_call_reserve`. The flush gets at most half of the time left, the count gets the rest, and neither waits longer than Python's 5 seconds. A direct end and the sweep keep both 5-second waits.
   - **Cut count.** When that cutoff ends the count and nothing else recorded activity, a run that left a result completes, unless the result is an auth prompt. Any other such run fails with "Agent transcript could not be counted in time, activity unknown" in place of the no-activity text. With an unfinished step the failure names the step and then that text. A count that finished at zero and a transcript that cannot be read keep Python's text.
   - **Remaining gap of a cut count.** The run is settled without its transcript counts, and nothing counts them again. A run that did work but left no result is then recorded as failed.
+  - **Write limit.** Each transaction that a delivery of the native hook door starts, live or replayed, ends within `hooks.adapter_timeout` of its own start. This covers the work the hook leaves running and the tools its rules call. A caller's own deadline or tighter timeout still wins. A hook with several blocked transactions can take the limit once for each.
+    - Without the limit: read-only snapshots, the web chat lifecycle, and the tools of external MCP servers, which were not checked.
+    - A blocked before-tool hook can lose its tool start, which is only logged. Until the after-tool row arrives, a long-running tool can then count as stagnant, and a passive-wait streak is not reset at the start.
+    - An after-tool completion that is not stored fails the hook after its later steps, so a replay stores it once by its call id.
+    - When the limit ends a COMMIT, its outcome is unknown. A replay settles it by the call id, but the streak in memory can be one short.
+    - A session end whose status write hits the limit stops there and is replayed. Any other failure of that write lets the end go on, as before.
+    - A lost audit row of a background command is only logged.
+    - A landing whose receipt write hits the limit answers with the receipt pending, and a later call records it. An unknown COMMIT there is covered only by the row for a refused receipt, since both take the same path after the error.
+    - No hook reaches the two transactions whose deferred constraints wait at COMMIT (the mailbox write and the spawn preparation).
+    - `prompt_delivered` has no caller yet. The limit and a retry are a condition of wiring it.
+    - Open gap: after a COMMIT with an unknown outcome the plan archive moves the plan file back although the row may say archived.
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1

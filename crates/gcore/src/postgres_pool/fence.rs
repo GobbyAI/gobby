@@ -14,6 +14,9 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use super::{Pool, TransactionError};
 use crate::write_fence::{StaleAuthority, WriteFence, prelude};
@@ -61,6 +64,8 @@ pub struct FenceCapture {
     /// Set once a transaction this capture bound is refused for stale or revoked authority;
     /// shared by clones and never reset.
     refused: Arc<AtomicBool>,
+    /// The longest a transaction this capture binds may take, from its own start.
+    limit: Option<Duration>,
 }
 
 impl FenceCapture {
@@ -140,6 +145,18 @@ impl FenceCapture {
             slot: Arc::clone(&self.slot),
             binding: self.binding.clone(),
             refused: Arc::default(),
+            limit: self.limit,
+        }
+    }
+
+    /// The same capture, whose pool's transactions each end `limit` after their own start. A
+    /// transaction with an explicit deadline keeps that one, and a tighter timeout set inside a
+    /// transaction stays in force. Work carried to a spawned task keeps the limit.
+    #[must_use]
+    pub fn with_transaction_limit(self, limit: Duration) -> Self {
+        Self {
+            limit: Some(limit),
+            ..self
         }
     }
 
@@ -218,7 +235,16 @@ impl Pool {
             slot: Arc::clone(&self.fence),
             binding: self.fence.current(),
             refused: Arc::default(),
+            limit: None,
         }
+    }
+
+    /// When a transaction started now has to end under the limit of this pool's capture in force
+    /// ([`FenceCapture::with_transaction_limit`]), if it has one.
+    pub fn limit_from_now(&self) -> Option<Instant> {
+        FenceCapture::current_for(self)
+            .and_then(|capture| capture.limit)
+            .and_then(|limit| Instant::now().checked_add(limit))
     }
 
     /// Records a refusal for stale or revoked authority on the capture of this pool in force,

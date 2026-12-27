@@ -15,7 +15,7 @@ use gobby_core::admission::AgentClaims;
 use gobby_core::family::FamilyContext;
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::telemetry::Telemetry;
 use gobby_ingress::adapter_execution::{
     AdapterExecutionError, AdapterOutcome, AdmittedDelivery, AnswerHold, InteractionAuthority,
@@ -152,7 +152,8 @@ impl HookExecution {
     }
 
     /// Runs one delivery. A session end that a stop still waits for at its bound is dropped
-    /// there and answers `Unavailable`, so it settles nothing and is replayed.
+    /// there and answers `Unavailable`, so it settles nothing and is replayed. Each transaction
+    /// of the delivery, and of the work it leaves running, ends within `hooks.adapter_timeout`.
     async fn adapt(
         &self,
         delivery: AdmittedDelivery,
@@ -173,10 +174,20 @@ impl HookExecution {
                 std::future::pending().await
             }
         };
-        tokio::select! { biased;
-            () = cut => Err(unavailable("the daemon stopped before the session end finished")),
-            outcome = self.adapt_admitted(delivery, mode, proven, replay, &end) => outcome,
-        }
+        let run = async {
+            tokio::select! { biased;
+                () = cut => Err(unavailable("the daemon stopped before the session end finished")),
+                outcome = self.adapt_admitted(delivery, mode, proven, replay, &end) => outcome,
+            }
+        };
+        let Some(pool) = self.context.serve_pool() else {
+            return run.await;
+        };
+        FenceCapture::current_for(&pool)
+            .unwrap_or_else(|| pool.capture_fence())
+            .with_transaction_limit(gobby_ingress::adapter_timeout(&self.context))
+            .scope(run)
+            .await
     }
 
     /// `end` holds the stop from before a session end's first rule until the delivery is over.
