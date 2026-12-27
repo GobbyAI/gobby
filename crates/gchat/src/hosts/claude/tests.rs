@@ -11,14 +11,16 @@ use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
 };
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_sessions::approval_policy::AdmittedWrite;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::Host;
-use super::ports::{ClaudePort, ClaudeProcess, SandboxLists, StagedContext};
+use super::ports::{ClaudePort, ClaudeProcess, Paged, SandboxLists, StagedContext};
 use crate::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use crate::hosts::ports::{HostPorts, StoredChat};
 use crate::hosts::{ChatHosts, ProviderHost, StopOutcome};
@@ -36,6 +38,7 @@ use crate::ws_turn::{
 };
 
 mod permissions;
+mod port;
 mod stops;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
@@ -237,14 +240,18 @@ struct State {
     sandbox_prepare: Option<SandboxPrepare>,
     settings: Option<PathBuf>,
     sandbox_lists: Option<SandboxLists>,
+    script: port::Script,
 }
 
 /// Every boundary around the host: stores, launch inputs and lifecycle rules.
 struct Fake {
     root: PathBuf,
+    /// Only its lease is used. It never connects.
+    pool: Pool,
     state: Mutex<State>,
     release_tools: Notify,
     release_stop: Notify,
+    release_page: Notify,
 }
 
 impl Fake {
@@ -386,9 +393,16 @@ impl ClaudePort for Fake {
         staged: Option<&'a StagedContext>,
         owed: &'a [Value],
         mut parts: Vec<String>,
-    ) -> BoxFut<'a, Result<(Option<String>, StagedContext), String>> {
+    ) -> BoxFut<'a, Result<Paged, String>> {
         Box::pin(async move {
-            let state = self.state();
+            let held = self.state().script.held_part;
+            if held.is_some_and(|held| parts.iter().any(|part| part == held)) {
+                self.release_page.notified().await;
+            }
+            let mut state = self.state();
+            if staged.is_none() {
+                state.script.order.push("read");
+            }
             if state.page_fails {
                 return Err(PROVIDER_TEXT.into());
             }
@@ -397,9 +411,12 @@ impl ClaudePort for Fake {
                 rest: state.queue.clone(),
             });
             staged.rest.extend(owed.iter().cloned());
+            let mut waiting = vec![0; parts.len()];
             if state.pages_parts {
-                for part in std::mem::take(&mut parts) {
+                for (part, pages) in std::mem::take(&mut parts).iter().zip(&mut waiting) {
+                    let before = staged.rest.len();
                     staged.rest.extend(part.split('|').map(Value::from));
+                    *pages = staged.rest.len() - before;
                 }
             }
             let fitting = state.limit.min(staged.rest.len());
@@ -409,17 +426,46 @@ impl ClaudePort for Fake {
                 .map(|entry| entry.as_str().unwrap().to_owned())
                 .chain(parts)
                 .collect();
-            Ok(((!text.is_empty()).then(|| text.join("\n\n")), staged))
+            // The answer takes from the front, so what waits of the parts is at the end.
+            let mut left = staged.rest.len();
+            for pages in waiting.iter_mut().rev() {
+                *pages = left.min(*pages);
+                left -= *pages;
+            }
+            Ok(Paged {
+                text: (!text.is_empty()).then(|| text.join("\n\n")),
+                context: staged,
+                waiting,
+            })
         })
+    }
+
+    fn lease(&self) -> Result<FenceCapture, String> {
+        let mut state = self.state();
+        state.script.order.push("lease");
+        if state.script.lease_fails {
+            return Err(PROVIDER_TEXT.into());
+        }
+        // Each lease is a new one, as if the daemon had lost the one before and won it again.
+        self.pool.rebind_fence(WriteFence::new("fixture", 1));
+        let lease = self.pool.capture_fence();
+        state.script.leases.push(lease.clone());
+        Ok(lease)
     }
 
     fn commit<'a>(
         &'a self,
         _: &'a TurnIdentity,
+        lease: &'a FenceCapture,
         staged: &'a StagedContext,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             let mut state = self.state();
+            state.script.order.push("commit");
+            state.script.committed.push(lease.clone());
+            if state.script.commit_fails {
+                return Err(PROVIDER_TEXT.into());
+            }
             state.queue = staged.rest.clone();
             // A commit that changes nothing is of no interest to any row.
             if staged.stored != staged.rest {
@@ -432,27 +478,42 @@ impl ClaudePort for Fake {
     fn transcript<'a>(
         &'a self,
         _: &'a TurnIdentity,
+        provider_session_id: &'a str,
         path: &'a Path,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            let hold = {
+            let (hold, fails) = {
                 let mut state = self.state();
                 state.transcripts.push(path.into());
-                state.hold_transcript
+                let session = provider_session_id.to_owned();
+                state.script.provider_sessions.push(session);
+                (state.hold_transcript, state.script.transcript_fails)
             };
             if hold {
                 std::future::pending::<()>().await;
             }
+            if fails {
+                return Err(PROVIDER_TEXT.into());
+            }
             Ok(())
         })
+    }
+
+    fn accepts_model(&self, model: &str) -> bool {
+        model != port::REFUSED_MODEL
     }
 
     fn same_endpoint(&self, _from: Option<&str>, to: &str) -> bool {
         to != "elsewhere"
     }
 
-    fn context_window(&self, _model: &str) -> Option<u64> {
-        None
+    fn context_window<'a>(&'a self, _model: &'a str) -> BoxFut<'a, Option<u64>> {
+        Box::pin(async move {
+            if self.state().script.window_hangs {
+                std::future::pending::<()>().await;
+            }
+            None
+        })
     }
 }
 
@@ -521,11 +582,14 @@ impl LifecyclePort for Fake {
                 if plan_write.is_some() && state.judgement.is_none() {
                     state.judgement = Some(json!({"decision": "allow"}));
                 }
-                let context = state
-                    .contexts
-                    .iter()
-                    .find(|(owner, _)| *owner == event)
-                    .map(|(_, context)| *context);
+                let scripted = (event == LifecycleEvent::AfterTool)
+                    .then(|| state.script.after_tool.pop_front())
+                    .flatten();
+                let context = scripted.or_else(|| {
+                    let mut contexts = state.contexts.iter();
+                    let found = contexts.find(|(owner, _)| *owner == event);
+                    found.map(|(_, context)| *context)
+                });
                 (
                     context,
                     state.judgement.clone().filter(|_| judged),
@@ -663,6 +727,7 @@ impl Rig {
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
         let fake = Arc::new(Fake {
             root: root.clone(),
+            pool: port::unconnected_pool(),
             state: Mutex::new(State {
                 mode: ChatMode::Bypass,
                 history: VecDeque::new(),
@@ -688,9 +753,11 @@ impl Rig {
                 sandbox_prepare: None,
                 settings: None,
                 sandbox_lists: Some(rendered_lists()),
+                script: port::Script::default(),
             }),
             release_tools: Notify::new(),
             release_stop: Notify::new(),
+            release_page: Notify::new(),
         });
         let host = Arc::new(Host::new(fake.clone()));
         let provider: Arc<dyn ProviderHost> = host.clone();

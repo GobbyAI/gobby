@@ -352,13 +352,15 @@ impl Chat {
                 let state = self.state();
                 (state.resume.clone(), state.model.clone())
             };
+            let context_window = match model.or(configured) {
+                Some(model) => self.port.context_window(&model).await,
+                None => None,
+            };
             return Ok(TurnCompletion {
                 sdk_session_id: finished.session_id.or(resume).unwrap_or_default(),
                 tool_calls_count: finished.tool_calls_count,
                 usage: finished.usage,
-                context_window: model
-                    .or(configured)
-                    .and_then(|model| self.port.context_window(&model)),
+                context_window,
                 duration_ms: finished.duration_ms,
             });
         }
@@ -391,7 +393,11 @@ impl Chat {
             return;
         };
         let Staged { context, owed } = &settled.rest;
-        if self.port.commit(&self.target, context).await.is_err() {
+        let Ok(lease) = self.port.lease() else {
+            return;
+        };
+        let stored = self.port.commit(&self.target, &lease, context).await;
+        if stored.is_err() {
             return;
         }
         self.state().owed.drain(..*owed);

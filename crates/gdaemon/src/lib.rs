@@ -23,6 +23,8 @@ pub mod ai_transport;
 mod ai_transport_tests;
 pub mod auth_family;
 mod casefold;
+#[cfg(unix)]
+pub mod chat_hosts;
 pub mod checkout_cargo_link;
 pub mod checkout_create_effects;
 pub mod closure_evaluator;

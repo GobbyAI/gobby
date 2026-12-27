@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use super::Chat;
 use super::delivery::{Anchor, Delivery};
 use super::permissions::{Decided, Source, judge};
-use super::ports::StagedContext;
+use super::ports::{Paged, StagedContext};
 use crate::build_compaction_context;
 use crate::hosts::state::Callbacks;
 use crate::turn_hooks::ToolResult;
@@ -155,7 +155,7 @@ impl Chat {
             return;
         }
         // A tool decision waits for this, and the CLI waits for the decision.
-        let report = self.port.transcript(&self.target, Path::new(path));
+        let report = self.port.transcript(&self.target, "", Path::new(path));
         if !matches!(timeout(TRANSCRIPT_LIMIT, report).await, Ok(Ok(()))) {
             self.state().transcript_reported = false;
         }
@@ -269,7 +269,7 @@ impl Chat {
             .port
             .page(&self.target, staged, &owed[taken..], parts)
             .await;
-        let Ok((text, context)) = paged else {
+        let Ok(Paged { text, context, .. }) = paged else {
             turn.failed.notify_one();
             return Err(());
         };
@@ -303,10 +303,11 @@ impl Chat {
             .port
             .page(&self.target, Some(&staged), &[], parts)
             .await;
-        let Ok((text, StagedContext { rest, .. })) = paged else {
+        let Ok(Paged { text, context, .. }) = paged else {
             turn.failed.notify_one();
             return None;
         };
+        let rest = context.rest;
         match agent {
             Some(agent) => {
                 rests.insert(agent.to_owned(), rest);
