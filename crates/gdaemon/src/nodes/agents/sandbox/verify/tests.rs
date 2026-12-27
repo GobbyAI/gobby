@@ -176,11 +176,19 @@ fn node_version_probe_does_not_inherit_the_parent_environment() -> Result<()> {
         dir.path(),
         concat!(
             "[ \"$1\" = --version ] || exit 1\n",
-            "[ -z \"${CARGO_MANIFEST_DIR+x}${NEXTEST+x}${GOBBY_TEST_PROTECT+x}\" ] || exit 1\n",
+            "if [ -n \"${CARGO_MANIFEST_DIR+x}${NEXTEST+x}${GOBBY_TEST_PROTECT+x}\" ]; then\n",
+            "    : > \"$0.inherited\"\n",
+            "    exit 1\n",
+            "fi\n",
             "echo v22.12.0\n",
         ),
     )?;
-    check_node_version(&node, HANG_GUARD)?;
+    let result = check_node_version(&node, HANG_GUARD);
+    assert!(
+        !node.with_extension("inherited").exists(),
+        "Node --version inherited a test runner marker"
+    );
+    result?;
     Ok(())
 }
 

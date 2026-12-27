@@ -370,19 +370,19 @@ fn sandbox_protects_daemon_hook_config_without_exporting_its_location() -> Resul
     Ok(())
 }
 
-fn codex_fixture_with_ambient_env() -> Result<DroidPlanFixture> {
+fn provider_fixture_with_ambient_env(provider: &str) -> Result<DroidPlanFixture> {
     let mut fixture = fixture_with_ambient_env()?;
-    fixture.payload.provider = "codex".into();
+    fixture.payload.provider = provider.into();
     fs::copy(
         &fixture.executable,
-        fixture.executable.with_file_name("codex"),
+        fixture.executable.with_file_name(provider),
     )?;
     Ok(fixture)
 }
 
 #[test]
 fn sandboxed_codex_protects_default_and_ambient_config_homes() -> Result<()> {
-    let mut fixture = codex_fixture_with_ambient_env()?;
+    let mut fixture = provider_fixture_with_ambient_env("codex")?;
     let alternate = fixture.workspace.join("alternate-codex");
     fixture.context.ambient.insert(
         "CODEX_HOME".into(),
@@ -424,16 +424,75 @@ fn sandboxed_codex_protects_default_and_ambient_config_homes() -> Result<()> {
 
 #[test]
 fn sandboxed_codex_preserves_explicit_config_home() -> Result<()> {
-    let mut fixture = codex_fixture_with_ambient_env()?;
-    let explicit = fixture.workspace.join("requested-codex");
-    let explicit = explicit.to_str().context("requested config home")?;
+    let (env, explicit) = explicit_config_home_fixture("codex", "CODEX_HOME", &["config.toml"])?;
+    assert_eq!(
+        env.get("CODEX_HOME").map(String::as_str),
+        Some(explicit.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn sandboxed_claude_preserves_explicit_config_home() -> Result<()> {
+    let (env, explicit) = explicit_config_home_fixture(
+        "claude",
+        "CLAUDE_CONFIG_DIR",
+        &["settings.json", ".claude.json"],
+    )?;
+    assert_eq!(
+        env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(explicit.as_str())
+    );
+    Ok(())
+}
+
+fn explicit_config_home_fixture(
+    provider: &str,
+    name: &str,
+    filenames: &[&str],
+) -> Result<(BTreeMap<String, String>, String)> {
+    let mut fixture = provider_fixture_with_ambient_env(provider)?;
+    let ambient = fixture.workspace.join("ambient-config");
+    let explicit = fixture.workspace.join("requested-config");
+    fixture.context.ambient.insert(
+        name.into(),
+        ambient.to_str().context("ambient config home")?.into(),
+    );
+    let expected: String = explicit.to_str().context("requested config home")?.into();
     fixture
         .payload
         .extra_env
-        .insert("CODEX_HOME".into(), explicit.into());
+        .insert(name.into(), expected.clone());
+    for root in [&ambient, &explicit] {
+        fs::create_dir(root)?;
+        for file in filenames {
+            let path = root.join(file);
+            fs::write(&path, "{}")?;
+            fixture
+                .payload
+                .sandbox
+                .extra_write_paths
+                .push(path.to_str().context("config path")?.into());
+        }
+    }
     let env = prepared_sandbox_env(&fixture)?;
-    assert_eq!(env.get("CODEX_HOME").map(String::as_str), Some(explicit));
-    Ok(())
+    let settings = fixture.settings_path().with_file_name("settings.json");
+    let policy: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    let denied = policy["filesystem"]["denyWrite"]
+        .as_array()
+        .context("SRT write deny list")?;
+    for (label, root) in [("ambient", &ambient), ("explicit", &explicit)] {
+        for file in filenames {
+            let path = root.join(file);
+            assert!(
+                denied
+                    .iter()
+                    .any(|entry| entry.as_str().map(Path::new) == Some(path.as_path())),
+                "{provider}: {label} config file {file} must be write-denied"
+            );
+        }
+    }
+    Ok((env, expected))
 }
 
 #[test]
