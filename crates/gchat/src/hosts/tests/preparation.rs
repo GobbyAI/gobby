@@ -116,12 +116,9 @@ async fn cancel_web_preparation(
         .context("the blocked preparation future must end without its release signal")?;
     let after = snapshot(&pool).await?;
     assert_eq!(after.1, before.1);
+    let mut frames = rig.frames();
     if command == "delete_chat" {
-        assert!(
-            rig.frames()
-                .iter()
-                .any(|frame| frame["type"] == "chat_deleted")
-        );
+        assert!(frames.iter().any(|frame| frame["type"] == "chat_deleted"));
         if let Some(row) = &after.0 {
             assert_eq!(Some(row), before.0.as_ref());
         }
@@ -130,7 +127,7 @@ async fn cancel_web_preparation(
     }
     resume.notify_one();
     assert_eq!(snapshot(&pool).await?, after);
-    let frames = rig.frames();
+    frames.extend(rig.frames());
     assert_interrupted(&frames);
     assert!(frames.iter().all(|frame| frame["type"] != "model_switched"));
     assert!(rig.fake.prompts.lock().unwrap().is_empty());
@@ -654,7 +651,7 @@ fn assert_mode_saved_before_start(rig: &Rig, caller: &Caller) -> Result<()> {
     let calls = rig.fake.calls();
     let persist = calls
         .iter()
-        .position(|call| call == "persist mode")
+        .rposition(|call| call == "persist mode")
         .context("save Plan")?;
     let start = calls
         .iter()
