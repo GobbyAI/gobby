@@ -1,37 +1,32 @@
 //! A stop that ends the process waits for a session end past its first write, inside the stop's
 //! own bound, and refuses a later one before it writes anything.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
-use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
+use gobby_core::family::BackendStatus;
 use gobby_core::family::lifecycle::{Activation, HookError, StopFailure, StopMode};
-use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
-use gobby_core::postgres_pool::{PoolSettings, TransactionError};
+use gobby_core::postgres_pool::TransactionError;
 use gobby_core::route_family::RouteFamily;
-use gobby_daemon::family_start::{ConfigEpochSource, PrepareInputs, prepare};
+use gobby_daemon as daemon;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::hook_execution::HookExecution;
-use gobby_daemon::front_door::routes::terminal_route_latch;
-use gobby_daemon::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
-use gobby_daemon::lifecycle::backend::{BackendConfig, BackendSupervisor};
-use gobby_daemon::lifecycle::pid_file::{Role, claim_pid_file};
 use gobby_daemon::lifecycle::shutdown_intent::MarkerIntent;
 use gobby_daemon::lifecycle::stop::budget::{T4_SERVICES, TEARDOWN, TEARDOWN_END};
-use gobby_daemon::lifecycle::stop::control::{MarkerSpec, StopControl, StopIntent, StopRequest};
-use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
-use gobby_daemon::state::RuntimeState;
-use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+use gobby_daemon::lifecycle::stop::control::{MarkerSpec, StopIntent, StopRequest};
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout};
 
 use super::*;
+use stop_runtime::StopRuntime;
+
+#[path = "stop_runtime.rs"]
+mod stop_runtime;
 
 /// A hang guard, far above what any step here takes.
 const PROMPT: Duration = Duration::from_secs(10);
@@ -268,16 +263,6 @@ impl RouteFamily<FrontDoorState> for Service {
     }
 }
 
-struct NoStoredEpoch;
-
-impl ConfigEpochSource for NoStoredEpoch {
-    fn read(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ConfigEpoch>> + Send + '_>> {
-        Box::pin(async { Ok(ConfigEpoch::unpublished()) })
-    }
-}
-
 /// The managed end as ghook queued it, with the ledger and door that replay it.
 struct Queued {
     ledger: Ledger,
@@ -322,22 +307,13 @@ impl Queued {
 /// One daemon lifetime over the hub's pool: the runtime owner with its lease, and the hook door
 /// sharing its stop control.
 struct Daemon {
+    runtime: StopRuntime,
     door: Arc<HookExecution>,
     pass: Arc<Recorder>,
     end: Arc<HeldEnd>,
     summaries: Arc<FailedSummary>,
     service: &'static Service,
-    control: StopControl,
     worker: watch::Receiver<BackendStatus>,
-    owner: tokio::task::JoinHandle<Result<()>>,
-    shutdown: watch::Sender<bool>,
-    _home: tempfile::TempDir,
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        self.owner.abort();
-    }
 }
 
 impl Daemon {
@@ -353,47 +329,6 @@ impl Daemon {
         pauses: bool,
         worker: Option<&str>,
     ) -> Result<Self> {
-        let home = tempfile::tempdir()?;
-        let lease_pool = Arc::new(Pool::build(
-            hub.database.url(),
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-stop-join-test".to_owned(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )?);
-        let lease = ActiveDaemonLease::new(
-            lease_pool,
-            &uuid::Uuid::new_v4().to_string(),
-            HUB,
-            LeaseMode::Hub,
-        )?;
-        let observer = lease.subscribe();
-        let lease = Arc::new(NamedLock::new(lease));
-        let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
-            .context("test PID claim")?;
-        let config = BackendConfig::from_command_json(home.path(), worker)?;
-        let write_token = config.write_token.clone();
-        let mut supervisor = BackendSupervisor::with_runner(
-            Some(Arc::clone(&lease)),
-            claim,
-            config,
-            RunnerMode::Rust,
-        );
-        if worker.is_none() {
-            supervisor = supervisor.without_child();
-        }
-        let control = supervisor.stop_control();
-        let worker = supervisor.subscribe();
-        let state = RuntimeState {
-            mode: RunMode::Hub,
-            lease: Some(lease),
-            lease_state: Some(observer.clone()),
-            backend: supervisor.subscribe(),
-            backend_wait: supervisor.subscribe_wait(),
-            write_token,
-            terminal_route: Default::default(),
-        };
         let deliveries = Arc::new(Deliveries::default());
         let service: &'static Service = Box::leak(Box::new(Service {
             pool: Arc::clone(&hub.pool),
@@ -404,60 +339,20 @@ impl Daemon {
             pauses,
             proceed: Notify::new(),
         }));
-        let family: &'static dyn RouteFamily<FrontDoorState> = service;
-        let families = prepare(PrepareInputs {
-            serve_pool: Some(Arc::clone(&hub.pool)),
-            home: home.path().to_owned(),
-            routes: BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]),
-            publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
-            backend: None,
-            lease: Some(observer),
-            epoch_source: Arc::new(NoStoredEpoch),
-            cpu_count: 8,
-            families: vec![family],
-            extensions: Extensions::new(),
-            startup: None,
-        })
-        .await
-        .map_err(|failure| anyhow!("{}: {}", failure.family, failure.message))?;
-        let bootstrap = HubDatabaseBootstrap {
-            mode: RunMode::Hub,
-            hub_daemon_url: None,
-            hub_cert: None,
-            database_url: None,
-            api_key: None,
-            daemon_url: None,
-            bind_host: "127.0.0.1".into(),
-            daemon_port: 0,
-            websocket_port: 0,
-            ui_port: 0,
-            lease_heartbeat_timeout: gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
-            front_door: Default::default(),
-        };
-        let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        let (stop, shutdown) = watch::channel(false);
-        let owner_home = home.path().to_owned();
-        let owner = tokio::spawn(async move {
-            state
-                .run(
-                    supervisor,
-                    shutdown,
-                    bootstrap,
-                    terminals,
-                    owner_home,
-                    (families, Default::default()),
-                    None,
-                )
-                .await
-        });
-        timeout(PROMPT, service.activated.notified())
-            .await
-            .context("the lifetime was never admitted")?;
+        let (runtime, worker) = StopRuntime::start(
+            hub.database.url(),
+            HUB,
+            &hub.pool,
+            service,
+            &service.activated,
+            worker,
+        )
+        .await?;
 
         let summaries = Arc::new(FailedSummary::default());
         let pass = Recorder::new(allow);
         let mut parts = Parts::with(&pass);
-        parts.stop = Some(control.clone());
+        parts.stop = Some(runtime.control.clone());
         parts.completion = Some(deliveries);
         parts.lanes = Some(Arc::new(EndServicesOverride(end.clone())));
         let model = SummaryModelPort(summaries.clone());
@@ -468,11 +363,8 @@ impl Daemon {
             end,
             summaries,
             service,
-            control,
+            runtime,
             worker,
-            owner,
-            shutdown: stop,
-            _home: home,
         })
     }
 
@@ -511,13 +403,7 @@ impl Daemon {
 
     /// Commits a process-ending stop begun at `t0`.
     fn stop(&self, t0: Instant) -> Result<()> {
-        let request = StopRequest {
-            intent: StopIntent::Stop,
-            drain_terminals: false,
-            source: "http_shutdown",
-            marker: None,
-        };
-        self.commit(t0, request)
+        self.runtime.stop(t0)
     }
 
     /// Commits a restart. It replaces the worker and keeps this process, or ends it with none.
@@ -532,26 +418,18 @@ impl Daemon {
                 details: serde_json::Map::new(),
             }),
         };
-        self.commit(Instant::now(), request)
-    }
-
-    fn commit(&self, t0: Instant, request: StopRequest) -> Result<()> {
-        let reservation = (self.control.begin(t0)).map_err(|error| anyhow!("begin: {error:?}"))?;
-        let handed = reservation.hand_off(request);
-        ensure!(handed.is_ok(), "the running supervisor receives the stop");
-        Ok(())
+        self.runtime.commit(Instant::now(), request)
     }
 
     /// The stop has not reached its services after `waits`.
     async fn assert_waits(&self, waits: Duration) {
-        let reached = timeout(waits, self.service.stopping.notified()).await;
-        assert!(reached.is_err(), "the stop went past a held end");
+        self.runtime
+            .assert_waits(&self.service.stopping, waits)
+            .await;
     }
 
     async fn ended(&mut self, within: Duration) -> Result<()> {
-        timeout(within, &mut self.owner)
-            .await
-            .context("the stop did not end")??
+        self.runtime.ended(within).await
     }
 
     fn at_stop(&self) -> Option<(Settled, usize)> {
@@ -809,7 +687,7 @@ fn an_end_cut_without_a_committed_stop_writes_nothing_more_and_the_door_runs_it_
         let held = rows(&hub.pool).await?;
 
         let ending_at = Instant::now();
-        daemon.shutdown.send_replace(true);
+        daemon.runtime.shutdown.send_replace(true);
         daemon.assert_waits(WAITS).await;
         daemon.ended(PROMPT).await?;
         let took = ending_at.elapsed();
