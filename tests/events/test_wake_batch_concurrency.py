@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from gobby.agents.idle_detector import ComposerRead
+from gobby.config.terminal_host import DEFAULT_WAKE_DISPATCH_TIMEOUT_SECONDS, TerminalHostConfig
 from gobby.events import wake_batch
 from gobby.events.live_wake import RETRYABLE_WAKE_SKIPS, TerminalActivity
 from gobby.events.wake import NativeWakeTarget, WakeDispatcher
@@ -30,6 +31,7 @@ pytestmark = pytest.mark.unit
 READY_ID = "9264a39c-68db-5eed-917c-6f7babb8e6b1"
 SLOW_ID = "2a1b0639-bb96-56bf-9dfa-e28194dbab4b"
 NATIVE_TERMINAL_CONTEXT = {"parent_pid": 4242, "term_program": "gterm"}
+SHORT_DISPATCH = TerminalHostConfig(wake_dispatch_timeout_seconds=0.8)
 
 Probe = Callable[[Any, Any], Awaitable[TerminalActivity]]
 
@@ -153,6 +155,7 @@ async def test_fallback_can_use_the_same_terminal_after_native_batch(
         return await _empty_composer(session, row)
 
     dispatcher, sender = _dispatcher_with_store(sessions, store, probe)
+    wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_seconds)
     fallback_entered = asyncio.Event()
     release_fallback = asyncio.Event()
 
@@ -242,6 +245,9 @@ async def test_stuck_probe_is_withheld_and_releases_other_recipient(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     held = _HeldBatch()
+    wake_batch.bind_wake_dispatch_timeout(
+        held.dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_seconds
+    )
     monkeypatch.setattr("gobby.events.wake_batch.target_gate", held.gate)
     monkeypatch.setattr("gobby.events.wake.target_gate", held.gate)
     monkeypatch.setattr(held.dispatcher, "_schedule_composer_retry", MagicMock())
@@ -275,12 +281,14 @@ async def test_inflight_write_keeps_composer_locked_until_settlement(
     monkeypatch: pytest.MonkeyPatch, cancel: bool
 ) -> None:
     dispatcher, sender = _dispatcher([READY_ID], _empty_composer)
+    wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_seconds)
     competitor_waiting = asyncio.Event()
     competitor_entered = asyncio.Event()
     release = asyncio.Event()
     terminal_ids: asyncio.Queue[str] = asyncio.Queue()
 
     async def write(targets: list[NativeWakeTarget]) -> list[dict[str, Any]]:
+        wake_batch.mark_wake_dispatch([target.session_id for target in targets])
         terminal_ids.put_nowait(targets[0].terminal_id)
         await release.wait()
         return await _deliver(targets)
@@ -314,6 +322,16 @@ async def test_inflight_write_keeps_composer_locked_until_settlement(
         await asyncio.wait_for(competitor, 2)
 
     sender.assert_awaited_once()
+
+
+@pytest.mark.parametrize("invalid", [0, -1, 5, float("nan"), float("inf"), True, "0.2"])
+def test_invalid_dispatch_timeout_uses_default(invalid: object) -> None:
+    dispatcher, _ = _dispatcher([READY_ID], _empty_composer)
+    wake_batch.bind_wake_dispatch_timeout(dispatcher, invalid)
+    assert (
+        wake_batch.wake_dispatch_timeout_seconds(dispatcher)
+        == DEFAULT_WAKE_DISPATCH_TIMEOUT_SECONDS
+    )
 
 
 @pytest.mark.asyncio

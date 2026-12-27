@@ -87,6 +87,7 @@ def _wake_result_for(
 async def _send_native_wake_batch(targets: list[NativeWakeTarget]) -> list[dict[str, Any]]:
     """Send complete composer-clear/wake sequences in one native-host request."""
     from gobby.events.wake import CONTINUE_WAKE_MESSAGE
+    from gobby.events.wake_batch import mark_wake_dispatch
     from gobby.terminals.composer_ledger import composer_drain_keys
     from gobby.terminals.native_runtime import TEXT_ENTER_DELAY_SECONDS, NativeBatchOperation
     from gobby.terminals.write_coordinator import NativeWakeBatchRequest
@@ -126,6 +127,7 @@ async def _send_native_wake_batch(targets: list[NativeWakeTarget]) -> list[dict[
                 wake_action_key=f"wake:{target.terminal_id}",
                 operations=tuple(operations),
                 on_submit_dispatch=partial(record_submit, target.session_id),
+                on_write_dispatch=partial(mark_wake_dispatch, (target.session_id,)),
             )
         )
 
@@ -148,6 +150,7 @@ async def _send_terminal_session_wake(
     composer_stranded: bool = False,
     cli_source: str | None = None,
 ) -> datetime | None:
+    from gobby.events.wake_batch import mark_wake_dispatch
     from gobby.hub.machine_routing import is_local_machine
     from gobby.terminals.native_runtime import TEXT_ENTER_DELAY_SECONDS
     from gobby.terminals.write_coordinator import SequenceDelay, WriteRequest
@@ -156,6 +159,7 @@ async def _send_terminal_session_wake(
 
     def record_step(step: WriteRequest) -> None:
         nonlocal submitted_at
+        mark_wake_dispatch()
         if step.submit or (step.kind == "key" and step.payload == "enter"):
             submitted_at = utc_now()
 
@@ -295,6 +299,7 @@ async def _drain_composer_before_wake(
     reply did. This mirrors the watchdog's ``idle-reprompt-clear`` before
     ``idle-reprompt``.
     """
+    from gobby.events.wake_batch import mark_wake_dispatch
     from gobby.terminals.composer_ledger import composer_drain_keys
     from gobby.terminals.write_coordinator import WriteRequest
 
@@ -315,6 +320,7 @@ async def _drain_composer_before_wake(
             for key in composer_drain_keys(str(terminal.id), cli_source)
         ],
         latch=False,
+        on_step_dispatch=lambda _step: mark_wake_dispatch(),
     )
     await _settle_earlier_wake(coordinator, terminal, f"wake:{terminal.id}")
 
@@ -396,6 +402,7 @@ def init_orchestration(runner: GobbyRunner, config: DaemonConfig) -> None:
     from gobby.agents.attention_metadata import AttentionMetadataStore
     from gobby.events.completion_registry import CompletionEventRegistry
     from gobby.events.wake import WakeDispatcher
+    from gobby.events.wake_batch import bind_wake_dispatch_timeout
     from gobby.events.wake_recovery import WakeReplayCoordinator
     from gobby.storage.agents import LocalAgentRunManager
     from gobby.storage.attention import AttentionStateManager
@@ -462,6 +469,9 @@ def init_orchestration(runner: GobbyRunner, config: DaemonConfig) -> None:
         lifecycle_refresh=refresh_wake_lifecycle,
         activity_probe=probe_terminal_activity,
         attention_manager=runner.attention_manager,
+    )
+    bind_wake_dispatch_timeout(
+        runner.wake_dispatcher, config.terminal_host.wake_dispatch_timeout_seconds
     )
     runner.wake_replay_coordinator = WakeReplayCoordinator(
         message_manager=ism_manager,

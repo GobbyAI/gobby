@@ -5,6 +5,9 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 _MIB = 1024 * 1024
+DEFAULT_WAKE_DISPATCH_TIMEOUT_SECONDS = 4.0
+MIN_WAKE_DISPATCH_TIMEOUT_SECONDS = 0.1
+MAX_WAKE_DISPATCH_TIMEOUT_SECONDS = 4.5
 
 
 class TerminalHostConfig(BaseModel):
@@ -59,6 +62,16 @@ class TerminalHostConfig(BaseModel):
         description=(
             "Control write admission and acknowledgement budgets in seconds. "
             "The acknowledgement budget also includes the batch's longest scheduled delay."
+        ),
+    )
+    wake_dispatch_timeout_seconds: float = Field(
+        default=DEFAULT_WAKE_DISPATCH_TIMEOUT_SECONDS,
+        ge=MIN_WAKE_DISPATCH_TIMEOUT_SECONDS,
+        le=MAX_WAKE_DISPATCH_TIMEOUT_SECONDS,
+        strict=True,
+        description=(
+            "Maximum seconds the mailbox waits for wake dispatch, including preparation. "
+            "A write already in flight keeps ownership until acknowledgement settles."
         ),
     )
     max_attachments_per_terminal: int = Field(

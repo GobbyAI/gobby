@@ -20,6 +20,7 @@ import gobby.events.wake_batch as wake_batch_module
 import gobby.runner_init.orchestration as orchestration_module
 import gobby.storage.inter_session_messages as messages_module
 from gobby.agents.idle_detector import ComposerRead
+from gobby.config.terminal_host import TerminalHostConfig
 from gobby.events.live_wake import TerminalActivity
 from gobby.events.wake import LIVE_WAKE_FRESH_SECONDS, NativeWakeTarget, WakeDispatcher
 from gobby.events.wake_recovery import WakeReplayCoordinator
@@ -33,6 +34,7 @@ from gobby.storage.sessions import SessionManager
 from gobby.terminals.host_client import HostBatchTarget
 from gobby.terminals.leases import TerminalLeaseRegistry
 from gobby.terminals.native_runtime import NativeTerminalRuntime
+from gobby.terminals.runtime import IndeterminateWrite
 from gobby.terminals.write_coordinator import UnresolvedWriteStore, WriteCoordinator
 from gobby.utils.datetime import utc_now
 from tests.terminals.fakes import MemoryTerminalStore, make_memory_terminal, runtime_registry
@@ -423,6 +425,48 @@ async def test_abandoned_write_allows_the_next_public_send(harness: Harness) -> 
     assert (await harness.public_send(dispatcher, "next", True))["delivered"] is True
     assert sender.submitted == [harness.terminal_id]
     assert len(harness.messages.get_undelivered_messages(harness.recipient)) == 2
+
+
+@pytest.mark.asyncio
+async def test_dispatch_deadline_leaves_unread_mail_without_retry(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_ack = asyncio.Event()
+    hold_retry = asyncio.Event()
+
+    async def wait_for_retry(_delay: float) -> None:
+        await hold_retry.wait()
+
+    class HeldSender(RecordingSender):
+        async def __call__(self, identity: str, message: str, **kwargs: Any) -> None:
+            wake_batch_module.mark_wake_dispatch()
+            await super().__call__(identity, message, **kwargs)
+            await release_ack.wait()
+            raise IndeterminateWrite(detail="acknowledgement lost")
+
+    sender = HeldSender()
+    dispatcher = harness.dispatcher(sender)
+    settings = TerminalHostConfig(wake_dispatch_timeout_seconds=0.8)
+    wake_batch_module.bind_wake_dispatch_timeout(dispatcher, settings.wake_dispatch_timeout_seconds)
+    monkeypatch.setattr(dispatcher, "_composer_retry_wait", wait_for_retry)
+    dispatcher._schedule_composer_retry(harness.recipient)
+    retry = dispatcher._composer_retries[harness.recipient]
+    try:
+        outcome = await harness.public_send(dispatcher, "still unread", True)
+        assert outcome["delivered"] is False
+        assert outcome["indeterminate"] is True
+        lock = dispatcher._live_wake_locks[harness.recipient]
+    finally:
+        hold_retry.set()
+        release_ack.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(retry, 2)
+    async with asyncio.timeout(2):
+        async with lock:
+            assert not dispatcher._composer_retries
+            assert sender.submitted == [harness.terminal_id]
+            [unread] = harness.messages.get_undelivered_messages(harness.recipient)
+            assert unread.content == "still unread"
 
 
 @pytest.mark.asyncio
