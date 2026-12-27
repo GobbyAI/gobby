@@ -471,6 +471,66 @@ async fn document_store(pool: &Pool) -> Result<(i64, Vec<(String, String, i64)>)
     ))
 }
 
+#[tokio::test]
+async fn invalid_stored_hook_timing_rejects_unrelated_save_and_allows_atomic_repair() -> Result<()>
+{
+    use gobby_core::config::hook_inbox::{BUDGET_KEY, HARD_LIMIT_KEY, POLL_KEY};
+    use gobby_core::json;
+    use gobby_runtime::config_write::{ConfigWrite, ConfigWriteError, commit};
+    use gobby_runtime::secrets::SecretStore;
+    use gobby_runtime::validation::candidate::ConfigPatch;
+
+    database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let revision = super::common::CONFIG_REVISION;
+        let client = pool.get().await?;
+        for (key, value) in [(POLL_KEY, "6000"), (BUDGET_KEY, "5.0"), (HARD_LIMIT_KEY, "4.0")] {
+            client.execute(
+                "INSERT INTO config_store (key, value, source, revision) VALUES ($1, $2, 'seed', $3)",
+                &[&key, &value, &revision],
+            ).await?;
+        }
+        drop(client);
+        let before = document_store(&pool).await?;
+        let store = SecretStore::new(Arc::clone(&pool), home.path().to_owned());
+        let unrelated = ConfigPatch {
+            values: vec![("logging.backup_count".into(), json::parse(b"8")?)],
+            unset: Default::default(),
+            secrets: Vec::new(),
+        };
+        let write = ConfigWrite {
+            patch: &unrelated,
+            expected_revision: revision,
+            source: "test",
+            allow_internal: false,
+            namespace: None,
+        };
+        let answer = commit(&pool, &store, &write).await;
+        assert!(matches!(&answer, Err(ConfigWriteError::Invalid { message, .. })
+            if message.contains(POLL_KEY) && message.contains(HARD_LIMIT_KEY)), "{answer:?}");
+        assert_eq!(document_store(&pool).await?, before);
+
+        let values = [(POLL_KEY, "80"), (BUDGET_KEY, "0.08"), (HARD_LIMIT_KEY, "0.1")];
+        let repair = ConfigPatch {
+            values: values.iter().map(|(key, value)| {
+                Ok(((*key).to_owned(), json::parse(value.as_bytes())?))
+            }).collect::<Result<_>>()?,
+            unset: Default::default(),
+            secrets: Vec::new(),
+        };
+        let committed = commit(&pool, &store, &ConfigWrite { patch: &repair, ..write }).await?;
+        assert_eq!(committed.revision, revision + 1);
+        assert_eq!(committed.changed, values.map(|(key, _)| key.to_owned()).into());
+        let (current, rows) = document_store(&pool).await?;
+        assert_eq!(current, committed.revision);
+        for (key, value) in values {
+            assert!(rows.contains(&(key.to_owned(), value.to_owned(), current)), "{rows:?}");
+        }
+        Ok(())
+    }).await
+}
+
 async fn assert_native_document_replacement(method: Method, path: &str) -> Result<()> {
     super::common::database_case(async |db| {
         let home = tempfile::tempdir()?;

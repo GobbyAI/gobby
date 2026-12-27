@@ -269,11 +269,7 @@ impl ReplayDispatch for InboxReplay {
                 .get()
                 .and_then(Weak::upgrade)
                 .context("no hook execution is bound")?;
-            #[cfg(not(test))]
-            let budget = BARRIER_BUDGET;
-            #[cfg(test)]
-            let budget = self.test_budget;
-            let deadline = std::time::Instant::now() + budget;
+            let deadline = std::time::Instant::now() + self.budget;
             let delivery = AdmittedDelivery {
                 envelope,
                 admitted_header: None,

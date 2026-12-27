@@ -51,9 +51,21 @@ async fn inbox_registration_fixture(
     Option<Arc<HubInboxDrain>>,
     ContextParts,
 ) {
+    inbox_registration_with_extensions(inputs, backend, Extensions::default()).await
+}
+
+async fn inbox_registration_with_extensions(
+    inputs: HookExtensionInputs,
+    backend: RouteBackend,
+    mut extensions: Extensions,
+) -> (
+    ServedDoor,
+    RecoveryRegistry,
+    Option<Arc<HubInboxDrain>>,
+    ContextParts,
+) {
     let home = inputs.home.clone();
     let pool = Arc::clone(&inputs.pool);
-    let mut extensions = Extensions::default();
     let door = hook_extensions_for_backend(inputs, &mut extensions, None, backend).await;
     let ctx = FamilyContext::unconfigured();
     let registry = RecoveryRegistry::default();
@@ -243,6 +255,31 @@ async fn proxy_hook_door_leaves_recovery_inbox_unregistered() -> Result<()> {
     ensure!(registry.freeze().is_empty());
     ensure!(lane.is_none());
     ensure!(parts.extensions.get::<HubInboxDrain>().is_none());
+    shutdown(Some(served)).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_stored_barrier_leaves_proxy_hook_startup_available() -> Result<()> {
+    use crate::front_door::hook_execution::RulePass;
+
+    let home = tempfile::tempdir()?;
+    let mut inputs = test_inputs(home.path());
+    let mut epoch = ConfigEpoch::unpublished();
+    Arc::make_mut(&mut epoch.active_values)
+        .insert(gobby_core::config::hook_inbox::POLL_KEY.into(), json!(6000));
+    let (_publisher, config) = config_channel(epoch);
+    inputs.observer.config = config;
+    let (served, registry, lane, parts) =
+        inbox_registration_fixture(inputs, RouteBackend::Proxy).await;
+    assert!(parts.extensions.get::<RulePass>().is_some());
+    assert!(registry.freeze().is_empty() && lane.is_none());
+    let context = FamilyContext::new(parts);
+    served
+        .door
+        .as_ref()
+        .context("proxy hook door")?
+        .bind(&context);
     shutdown(Some(served)).await;
     Ok(())
 }
