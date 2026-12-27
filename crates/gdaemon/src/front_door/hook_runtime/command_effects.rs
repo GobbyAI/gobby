@@ -174,3 +174,6 @@ impl WakeDispatcher for NoWake {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

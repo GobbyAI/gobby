@@ -2,22 +2,30 @@
 //! lock another session holds never keeps a hook and its connection waiting without end. Work
 //! outside a hook, and a hook that is slow without waiting on the database, are not cut.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use gobby_core::family::ConfigEpoch;
-use gobby_core::hook_ledger::EpochScope;
+use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::HookExecution;
 use gobby_ingress::adapter_execution::{AdapterExecution, AdapterExecutionError, AdapterOutcome};
+use gobby_ingress::{Door, Replay, ReplayOutcome};
 use gobby_sessions::progress::{classify_tool_start, record_event};
-use gobby_workflows::engine::driver::{DriverError, DriverOutcome};
+use gobby_workflows::engine::driver::{
+    DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::super::{Delivery, EXTERNAL, HUB, Parts, Recorder, SESSION, allow, binding};
+use super::super::{
+    Delivery, EXTERNAL, HUB, Hub, PROJECT, Parts, Recorder, SESSION, allow, binding,
+};
+use super::session_end::{ENVELOPE_ID, end, fenced_hub, queued_end};
 use super::tool::{CALL, Claimed, bash};
 
 const LIMIT: Duration = Duration::from_secs(3);
@@ -29,6 +37,10 @@ const PROGRESS: &str = "LOCK TABLE loop_progress IN SHARE MODE";
 /// Blocks every write that refers to the session.
 const SESSION_ROW: &str =
     "SELECT 1 FROM sessions WHERE id = '11111111-2222-4333-8444-555555555555' FOR UPDATE";
+/// Blocks a queued message and nothing else a recovery does.
+const MESSAGES: &str = "LOCK TABLE inter_session_messages IN SHARE MODE";
+/// Blocks a write to a table no hook here writes by itself.
+const AUDIT: &str = "LOCK TABLE workflow_audit_log IN SHARE MODE";
 
 /// A lock another connection holds until it is released or dropped.
 struct Held {
@@ -38,7 +50,11 @@ struct Held {
 
 impl Held {
     fn new(claimed: &Claimed, lock: &'static str) -> Result<Self> {
-        let url = claimed.hub.database.url().to_owned();
+        Self::on(&claimed.hub, lock)
+    }
+
+    fn on(hub: &Hub, lock: &'static str) -> Result<Self> {
+        let url = hub.database.url().to_owned();
         let (ready, taken) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let holder = thread::spawn(move || {
@@ -70,7 +86,11 @@ impl Held {
 }
 
 fn door(claimed: &Claimed, reply: fn() -> Result<DriverOutcome, DriverError>) -> HookExecution {
-    let mut parts = Parts::with(&Recorder::new(reply));
+    door_with(&claimed.hub, &Recorder::new(reply))
+}
+
+fn door_with<D: RuleDriver + 'static>(hub: &Hub, driver: &Arc<D>) -> HookExecution {
+    let mut parts = Parts::with(driver);
     parts.config = ConfigEpoch {
         revision: 1,
         active_values: Arc::new(Map::from_iter([(
@@ -78,7 +98,7 @@ fn door(claimed: &Claimed, reply: fn() -> Result<DriverOutcome, DriverError>) ->
             json!(LIMIT.as_secs_f64()),
         )])),
     };
-    binding(&claimed.hub, parts)
+    binding(hub, parts)
 }
 
 fn delivery(hook_type: &'static str, input: Value, envelope: &str) -> Delivery {
@@ -229,6 +249,230 @@ fn a_session_start_on_a_held_session_row_ends_too() -> Result<()> {
         pool_is_whole(&claimed).await
     })?;
     held.release()
+}
+
+/// A session end whose writes hit the limit is not acknowledged as done, and its queued delivery
+/// ends the session once.
+#[test]
+fn a_held_session_end_is_refused_and_its_replay_ends_the_session_once() -> Result<()> {
+    let hub = fenced_hub()?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    let mut stored = || -> Result<(String, String)> {
+        let row = db.query_one(
+            "SELECT status, updated_at::text FROM sessions WHERE id::text = $1",
+            &[&SESSION],
+        )?;
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    };
+    let execution = Arc::new(door_with(&hub, &Recorder::new(allow)));
+    let held = Held::on(&hub, SESSION_ROW)?;
+    let answer = block_on(ended(&execution, &end(&hub, "exit")))?;
+    held.release()?;
+    assert!(answer.is_err(), "the end counts as done without its write");
+    assert_ne!(stored()?.0, "expired");
+
+    let envelope = queued_end(&hub);
+    let inbox = hub.home.join("hook-inbox");
+    std::fs::create_dir_all(&inbox)?;
+    let ledger = Ledger::new(inbox);
+    let queue = Door::default();
+    let (machine, session) = (Uuid::parse_str(HUB)?, Uuid::parse_str(SESSION)?);
+    let replay = || Replay {
+        ledger: &ledger,
+        envelope_id: ENVELOPE_ID,
+        envelope: &envelope,
+        hub: machine,
+        session: Some(session),
+        timeout: Duration::from_secs(5),
+    };
+    let settled = block_on(async {
+        Ok(queue
+            .replay(replay(), |delivery| {
+                Box::pin(async move { execution.replay(delivery).await })
+            })
+            .await)
+    })?;
+    assert_eq!(settled, ReplayOutcome::Settled);
+    let first = stored()?;
+    assert_eq!(first.0, "expired");
+    let repeated = block_on(async {
+        Ok(queue
+            .replay(replay(), |_| panic!("a settled end was dispatched again"))
+            .await)
+    })?;
+    assert_eq!(repeated, ReplayOutcome::Settled);
+    assert_eq!(stored()?, first);
+    Ok(())
+}
+
+/// Two failures of the session's turn are stored, so the next one is resumed after four seconds:
+/// later than the limit.
+fn third_failure(claimed: &Claimed) -> Result<Delivery> {
+    let payload = json!({"turn_lifecycle": {
+        "generation": 8, "turn_state": "active", "provider_error": {
+            "generation": 7, "attempts": 2, "error_type": "server_error",
+            "message": "Synthetic provider failure", "retryable": true
+        }
+    }});
+    connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        "INSERT INTO attention_states (entry_id, session_id, attention_id, payload)
+         VALUES ($1, $2, $1, $3::text::jsonb)
+         ON CONFLICT (entry_id) DO UPDATE SET payload = EXCLUDED.payload",
+        &[
+            &format!("session:{SESSION}"),
+            &SESSION,
+            &payload.to_string(),
+        ],
+    )?;
+    Ok(delivery(
+        "stop-failure",
+        json!({
+            "session_id": EXTERNAL,
+            "cwd": claimed.root,
+            "machine_id": HUB,
+            "hook_event_name": "StopFailure",
+            "error": "server_error",
+            "error_details": {"message": "Synthetic provider failure", "retryable": true},
+        }),
+        "n-1766200000103-failure",
+    ))
+}
+
+const RESUME_QUEUED: &str = "SELECT EXISTS (SELECT 1 FROM inter_session_messages
+     WHERE to_session::text = $1 AND message_type = 'provider_error_resume')";
+const ATTENTION_RAISED: &str = "SELECT EXISTS (SELECT 1 FROM attention_states
+     WHERE session_id = $1 AND state = 'blocked' AND reason = 'provider_error')";
+
+async fn holds(pool: &Pool, fact: &str) -> Result<bool> {
+    let row = pool.get().await?.query_one(fact, &[&SESSION]).await?;
+    Ok(row.try_get(0)?)
+}
+
+/// Waits for `fact`, or fails once no limit can explain the wait.
+async fn becomes_true(pool: &Pool, fact: &str) -> Result<()> {
+    tokio::time::timeout(UNLIMITED, async {
+        while !holds(pool, fact).await? {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("the scheduled recovery waits on the held lock without a limit")?
+}
+
+/// Work a hook scheduled for later has the limit too, and still reports what it could not do.
+#[test]
+fn a_held_recovery_ends_and_raises_attention() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let failure = third_failure(&claimed)?;
+    let door = door(&claimed, allow);
+    block_on(async {
+        ended(&door, &failure)
+            .await?
+            .map_err(|error| anyhow!("guard: the failed stop was refused: {error:?}"))?;
+        let held = Held::new(&claimed, MESSAGES)?;
+        becomes_true(&claimed.hub.pool, ATTENTION_RAISED).await?;
+        assert!(!holds(&claimed.hub.pool, RESUME_QUEUED).await?);
+        pool_is_whole(&claimed).await?;
+        held.release()
+    })
+}
+
+/// Control: each write starts its own limit, so work scheduled for later than one still writes.
+#[test]
+fn a_recovery_delayed_past_the_limit_still_writes() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let failure = third_failure(&claimed)?;
+    let door = door(&claimed, allow);
+    block_on(async {
+        ended(&door, &failure)
+            .await?
+            .map_err(|error| anyhow!("guard: the failed stop was refused: {error:?}"))?;
+        let scheduled = Instant::now();
+        becomes_true(&claimed.hub.pool, RESUME_QUEUED).await?;
+        ensure!(
+            scheduled.elapsed() > LIMIT,
+            "guard: the recovery ran within the limit"
+        );
+        Ok(())
+    })
+}
+
+/// How a caller bounds its own write more tightly than the hook's limit.
+#[derive(Clone, Copy, Debug)]
+enum Tighter {
+    Deadline,
+    Local,
+}
+
+const TIGHT: Duration = Duration::from_millis(500);
+
+/// Writes to the held audit table inside the hook, under the caller's own bound.
+struct Bounded {
+    pool: Arc<Pool>,
+    bound: Tighter,
+    write: Mutex<Option<(bool, Duration)>>,
+}
+
+impl RuleDriver for Bounded {
+    fn evaluate<'a>(
+        &'a self,
+        _: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            const WRITE: &str = "DELETE FROM workflow_audit_log";
+            let started = Instant::now();
+            let written: Result<u64, TransactionError> = match self.bound {
+                Tighter::Deadline => {
+                    self.pool
+                        .transaction_until((started + TIGHT).into(), None, async |txn| {
+                            txn.execute(WRITE, &[]).await
+                        })
+                        .await
+                }
+                Tighter::Local => {
+                    let local = "SET LOCAL lock_timeout = '500ms'";
+                    self.pool
+                        .transaction_with_local(Some(local), None, async |txn| {
+                            txn.execute(WRITE, &[]).await
+                        })
+                        .await
+                }
+            };
+            if let Ok(mut write) = self.write.lock() {
+                *write = Some((written.is_ok(), started.elapsed()));
+            }
+            allow()
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
+}
+
+/// Control: a caller's own tighter bound still wins inside a hook.
+#[test]
+fn a_callers_tighter_bound_wins() -> Result<()> {
+    for bound in [Tighter::Deadline, Tighter::Local] {
+        let claimed = Claimed::new("claude")?;
+        let driver = Arc::new(Bounded {
+            pool: Arc::clone(&claimed.hub.pool),
+            bound,
+            write: Mutex::default(),
+        });
+        let door = door_with(&claimed.hub, &driver);
+        let held = Held::new(&claimed, AUDIT)?;
+        block_on(ended(&door, &tool_start(&claimed, CALL)))?
+            .map_err(|error| anyhow!("{bound:?}: the hook was refused: {error:?}"))?;
+        held.release()?;
+        let write = *driver.write.lock().map_err(|_| anyhow!("the write"))?;
+        let (written, took) = write.context("guard: the hook made no write")?;
+        ensure!(!written, "guard: {bound:?}: the write was not held");
+        assert!(took < LIMIT, "{bound:?}: the hook's limit won: {took:?}");
+    }
+    Ok(())
 }
 
 /// Control: a hook that is slow without waiting on the database still finishes.

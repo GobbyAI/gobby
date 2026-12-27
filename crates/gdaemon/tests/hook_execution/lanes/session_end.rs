@@ -37,7 +37,7 @@ const TASK: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa31";
 const SUCCESSOR: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa32";
 const RUN: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa33";
 const QUEUED_AT: &str = "2026-12-19T12:00:00Z";
-const ENVELOPE_ID: &str = "n-1766145600000-session-end-fixture";
+pub(super) const ENVELOPE_ID: &str = "n-1766145600000-session-end-fixture";
 const PRIVATE_AUTOLINK_VALUE: &str = "private-auto-link-fixture-value";
 
 #[derive(Default)]
@@ -51,7 +51,7 @@ impl SummaryModel for FailedSummary {
 }
 
 /// A hub whose serve pool holds the write fence, as production's does.
-fn fenced_hub() -> Result<Hub> {
+pub(super) fn fenced_hub() -> Result<Hub> {
     let mut hub = Hub::new(Some(HUB))?;
     let settings = PoolSettings {
         max_size: 4,
@@ -274,7 +274,7 @@ fn register_processor(hub: &Hub, session: uuid::Uuid) -> Result<Arc<RegisteredPr
     Ok(Arc::new(RegisteredProcessor(Arc::clone(processor))))
 }
 
-fn end(hub: &Hub, reason: &str) -> Delivery {
+pub(super) fn end(hub: &Hub, reason: &str) -> Delivery {
     Delivery::claude(
         "session-end",
         EpochScope::Local,
@@ -307,7 +307,7 @@ fn managed_end(hub: &Hub) -> Delivery {
     .agent_run()
 }
 
-fn queued_end(hub: &Hub) -> Value {
+pub(super) fn queued_end(hub: &Hub) -> Value {
     json!({
         "schema_version": 1,
         "source": "claude",
