@@ -33,8 +33,8 @@ impl BranchProof {
             ));
         }
         let transaction = format!(
-            "start\noption no-deref\nverify {} {}\noption no-deref\ndelete {} {}\nprepare\ncommit\n",
-            self.target_ref, self.target_oid, self.source_ref, self.source_oid,
+            "start\noption no-deref\nupdate {} {} {}\noption no-deref\ndelete {} {}\nprepare\ncommit\n",
+            self.target_ref, self.target_oid, self.target_oid, self.source_ref, self.source_oid,
         );
         if !super::removal_git(
             repo,
