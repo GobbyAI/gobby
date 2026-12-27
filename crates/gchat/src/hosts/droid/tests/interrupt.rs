@@ -10,6 +10,83 @@ use super::{
 use crate::caller_turn::CallerTurnEnd;
 use crate::ws_config::ChatMode;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_droid_start_retains_its_watchdog_until_reap() -> anyhow::Result<()> {
+    assert!(held_droid_connect(false).await?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_droid_stream_connect_retains_its_watchdog_until_reap() -> anyhow::Result<()> {
+    assert!(held_droid_connect(true).await?);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn held_droid_connect(reconnect: bool) -> anyhow::Result<bool> {
+    use crate::hosts::tests::watchdog_fixture::{
+        CHECK_PENDING, HeldWatchdog, WATCHDOG_LIMIT, process_exists,
+    };
+    let driver = std::env::var_os("GOBBY_TEST_FAKE_CHILD").expect("fake-child harness binary");
+    let watchdog = HeldWatchdog::new(std::path::Path::new(&driver))?;
+    let script = success_script();
+    let fixture = Fixture::with_watchdog(
+        &format!(
+            "{script}{}{}",
+            script.replacen("launch 1", "launch 2", 1),
+            script.replacen("launch 1", "launch 3", 1)
+        ),
+        ChatMode::Bypass,
+        None,
+        None,
+        Some(watchdog.executable()),
+    );
+    if reconnect {
+        watchdog.release()?;
+        assert!(fixture.prepare("warm-start").await.is_ok());
+        fixture.close_connection().await;
+        watchdog.hold_next()?;
+    }
+    let pid = tokio::select! {
+        pid = watchdog.entered() => pid?,
+        () = async {
+            if reconnect {
+                fixture.turn("held-stream", PROMPT).await;
+            } else {
+                let _ = fixture.prepare("held-start").await;
+            }
+        } => anyhow::bail!("Droid connect finished before the watchdog acknowledgement"),
+    };
+    if reconnect {
+        fixture.settle_cancelled_turn().await;
+    }
+    assert!(
+        !matches!(
+            tokio::time::timeout(CHECK_PENDING, fixture.stop_attempt()).await,
+            Ok(Ok(()))
+        ),
+        "Droid Stop confirmed before its watchdog was reaped"
+    );
+    assert!(process_exists(pid));
+    assert!(!matches!(
+        tokio::time::timeout(CHECK_PENDING, fixture.prepare("before-reap")).await,
+        Ok(Ok(_))
+    ));
+
+    watchdog.release()?;
+    assert!(
+        tokio::time::timeout(WATCHDOG_LIMIT, fixture.stop_attempt())
+            .await?
+            .is_ok()
+    );
+    let reaped = !process_exists(pid);
+    assert!(fixture.prepare("after-reap").await.is_ok());
+    fixture.stop().await;
+    Ok(reaped)
+}
+
 fn interrupt_request() -> Value {
     json!({
         "jsonrpc":"2.0", "type":"request", "factoryApiVersion":"1.0.0",

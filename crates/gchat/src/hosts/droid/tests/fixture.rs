@@ -56,6 +56,16 @@ impl Fixture {
         policy: Option<Value>,
         prepare: Option<SandboxPrepare>,
     ) -> Self {
+        Self::with_watchdog(script, mode, policy, prepare, None)
+    }
+
+    pub(super) fn with_watchdog(
+        script: &str,
+        mode: ChatMode,
+        policy: Option<Value>,
+        prepare: Option<SandboxPrepare>,
+        watchdog: Option<PathBuf>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("isolated provider directory");
         let cwd = dir.path().canonicalize().expect("fixture cwd is canonical");
         let driver = std::env::var_os("GOBBY_TEST_FAKE_CHILD").expect("fake-child harness binary");
@@ -70,7 +80,8 @@ impl Fixture {
             reject_launch: AtomicBool::new(false),
             sandbox_policy: policy,
         });
-        let provider = Arc::new(Host::fixture(program.clone(), program, prepare));
+        let watchdog = watchdog.unwrap_or_else(|| program.clone());
+        let provider = Arc::new(Host::fixture(program, watchdog, prepare));
         let hosts = Arc::new(ChatHosts::with_providers(
             ports.clone(),
             HashMap::from([("droid", provider.clone() as Arc<dyn ProviderHost>)]),
@@ -271,6 +282,22 @@ impl Fixture {
         tokio::time::timeout(WAIT, self.hosts.end(&target(), TurnEnd::Reset))
             .await
             .expect("fixture child stop must finish")
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn close_connection(&self) {
+        let session = self.provider.session(&target()).expect("Droid session");
+        session
+            .lock()
+            .await
+            .close()
+            .await
+            .expect("close old fixture connection");
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn settle_cancelled_turn(&self) {
+        self.runtime.interrupt(&target()).await;
     }
 
     pub(super) fn fail_child_stops(&self, count: usize) {

@@ -418,3 +418,159 @@ fn stream_calls(rig: &Rig) -> Vec<String> {
         .filter(|call| call.starts_with("stream "))
         .collect()
 }
+
+#[tokio::test]
+async fn live_preparation_relaunches_in_the_new_narrower_mode() -> Result<()> {
+    let rig = held_mode_change(Some(ChatMode::Bypass), ChatMode::Plan).await?;
+    assert_prompt_mode(&rig, TURN, ChatMode::Plan).await?;
+    assert_eq!(
+        *rig.fake.persisted_mode.lock().unwrap(),
+        Some(ChatMode::Plan)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_preparation_relaunches_in_the_new_wider_mode() -> Result<()> {
+    let rig = held_mode_change(Some(ChatMode::Plan), ChatMode::Normal).await?;
+    assert_prompt_mode(&rig, TURN, ChatMode::Normal).await?;
+    assert_eq!(
+        *rig.fake.persisted_mode.lock().unwrap(),
+        Some(ChatMode::Normal)
+    );
+    assert!(rig.fake.calls().iter().any(|call| call == "release plan"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_preparation_relaunches_in_the_new_mode() -> Result<()> {
+    let rig = held_mode_change(None, ChatMode::Plan).await?;
+    assert_prompt_mode(&rig, TURN, ChatMode::Plan).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mode_change_then_stop_keeps_the_new_mode_for_the_next_turn() -> Result<()> {
+    let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.send("stop_chat", "stop-held-mode").await;
+    assert_interrupted(&rig.frames());
+    rig.send("chat_message", SECOND).await;
+    assert_prompt_mode(&rig, SECOND, ChatMode::Plan).await?;
+    assert_eq!(
+        *rig.fake.persisted_mode.lock().unwrap(),
+        Some(ChatMode::Plan)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_mode_persist_never_prompts_under_the_previous_permissions() -> Result<()> {
+    let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
+    rig.fake.refuse_mode_persist.store(true, Ordering::SeqCst);
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.fake.resume_read.notify_one();
+    tokio::time::timeout(WAIT, async {
+        while rig.runtime.pending_turn_target(ID).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the unsettled mode must refuse the held turn")?;
+    assert_eq!(stream_calls(&rig), ["stream warm-mode"]);
+    assert!(
+        rig.frames()
+            .iter()
+            .any(|frame| frame["message"] == "fixture mode persist refused")
+    );
+    assert_eq!(*rig.fake.persisted_mode.lock().unwrap(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mode_change_during_the_retry_wins_before_the_prompt() -> Result<()> {
+    let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    rig.fake.resume_read.notify_one();
+    tokio::time::timeout(WAIT, rig.fake.starting.notified())
+        .await
+        .context("the first mode change must trigger a retry")?;
+    set_mode(&rig, ChatMode::Normal).await?;
+    rig.fake.hold_start.store(false, Ordering::SeqCst);
+    rig.fake.resume_start.notify_one();
+    assert_prompt_mode(&rig, TURN, ChatMode::Normal).await?;
+    assert_eq!(
+        *rig.fake.persisted_mode.lock().unwrap(),
+        Some(ChatMode::Normal)
+    );
+    Ok(())
+}
+
+async fn hold_mode_preparation(old_mode: Option<ChatMode>) -> Result<Rig> {
+    let rig = Rig::new();
+    rig.fake
+        .record_preparation_modes
+        .store(true, Ordering::SeqCst);
+    if let Some(old_mode) = old_mode {
+        rig.fake
+            .plan_mode
+            .store(old_mode == ChatMode::Plan, Ordering::SeqCst);
+        rig.send("chat_message", "warm-mode").await;
+        tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+        rig.send("stop_chat", "stop-warm-mode").await;
+        rig.frames();
+        rig.fake.hold_next_read.store(true, Ordering::SeqCst);
+        rig.send("chat_message", TURN).await;
+        tokio::time::timeout(WAIT, rig.fake.reading.notified()).await?;
+    } else {
+        rig.fake.hold_start.store(true, Ordering::SeqCst);
+        rig.send("chat_message", TURN).await;
+        tokio::time::timeout(WAIT, rig.fake.starting.notified()).await?;
+    }
+    Ok(rig)
+}
+
+async fn held_mode_change(old_mode: Option<ChatMode>, mode: ChatMode) -> Result<Rig> {
+    let rig = hold_mode_preparation(old_mode).await?;
+    tokio::time::timeout(WAIT, set_mode(&rig, mode)).await??;
+    rig.fake.hold_start.store(false, Ordering::SeqCst);
+    rig.fake.resume_read.notify_one();
+    rig.fake.resume_start.notify_one();
+    Ok(rig)
+}
+
+async fn set_mode(rig: &Rig, mode: ChatMode) -> Result<()> {
+    send(
+        rig,
+        &rig.connection,
+        "set_mode",
+        json!({"type": "set_mode", "conversation_id": ID, "mode": mode.as_str()}),
+    )
+    .await
+}
+
+async fn assert_prompt_mode(rig: &Rig, request_id: &str, expected: ChatMode) -> Result<()> {
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    assert_eq!(
+        rig.fake.launch_modes.lock().unwrap().last(),
+        Some(&expected)
+    );
+    assert_eq!(
+        rig.fake
+            .prompt_modes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id == request_id)
+            .cloned()
+            .collect::<Vec<_>>(),
+        [(request_id.into(), expected)]
+    );
+    assert_eq!(
+        rig.runtime.live_configuration(ID).map(|config| config.mode),
+        Some(expected)
+    );
+    rig.send("stop_chat", "stop-mode-check").await;
+    Ok(())
+}

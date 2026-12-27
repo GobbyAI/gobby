@@ -35,6 +35,8 @@ mod recipients;
 #[path = "tests/relaunch.rs"]
 mod relaunch;
 mod storage;
+#[cfg(unix)]
+pub(super) mod watchdog_fixture;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
@@ -118,11 +120,17 @@ struct Fake {
     hold_persist: AtomicBool,
     hold_start: AtomicBool,
     hold_next_read: AtomicBool,
+    record_preparation_modes: AtomicBool,
+    refuse_mode_persist: AtomicBool,
+    persisted_mode: Mutex<Option<ChatMode>>,
+    launch_modes: Mutex<Vec<ChatMode>>,
+    prompt_modes: Mutex<Vec<(String, ChatMode)>>,
     hold_switch: AtomicBool,
     wrong_provider: AtomicBool,
     stopped_provider: Mutex<Option<&'static str>>,
     starting: Notify,
     reading: Notify,
+    resume_read: Notify,
     resume_start: Notify,
     switching: Notify,
     resume_switch: Notify,
@@ -145,7 +153,9 @@ struct Fake {
 
 impl Fake {
     fn mode(&self) -> ChatMode {
-        if self.normal_mode.load(Ordering::SeqCst) {
+        if let Some(mode) = *self.persisted_mode.lock().unwrap() {
+            mode
+        } else if self.normal_mode.load(Ordering::SeqCst) {
             ChatMode::Normal
         } else if self.plan_mode.load(Ordering::SeqCst) {
             ChatMode::Plan
@@ -202,7 +212,7 @@ impl HostPorts for Fake {
             self.record("read");
             if self.hold_next_read.swap(false, Ordering::SeqCst) {
                 self.reading.notify_one();
-                std::future::pending::<()>().await;
+                self.resume_read.notified().await;
             }
             if self.read_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
@@ -342,6 +352,14 @@ impl ProviderHost for Provider {
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.1.record(&format!("start {}", self.0));
+            let track_mode = self.1.record_preparation_modes.load(Ordering::SeqCst);
+            if track_mode {
+                self.1
+                    .launch_modes
+                    .lock()
+                    .unwrap()
+                    .push(launch.permission_mode);
+            }
             if let Some(effort) = launch.reasoning_effort.as_deref() {
                 self.1.record(&format!("effort {effort}"));
             }
@@ -360,7 +378,11 @@ impl ProviderHost for Provider {
                     } else {
                         self.0.into()
                     }),
-                    mode: self.1.mode(),
+                    mode: if track_mode {
+                        launch.permission_mode
+                    } else {
+                        self.1.mode()
+                    },
                     ..LiveConfig::default()
                 },
                 message_id: request
@@ -384,7 +406,17 @@ impl ProviderHost for Provider {
     ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             self.1.record(&format!("stream {}", request.request_id));
-            assert!(callbacks.hooks(&request.request_id).is_ok());
+            let hooks = callbacks
+                .hooks(&request.request_id)
+                .expect("active turn hooks");
+            if self.1.record_preparation_modes.load(Ordering::SeqCst) {
+                let (mode, _) = hooks.mode().expect("live turn mode");
+                self.1
+                    .prompt_modes
+                    .lock()
+                    .unwrap()
+                    .push((request.request_id.clone(), mode));
+            }
             let track_prompt = self.1.plan_mode.load(Ordering::SeqCst)
                 || self.1.provider_mode_context.load(Ordering::SeqCst);
             self.1
