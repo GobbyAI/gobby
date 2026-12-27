@@ -86,7 +86,7 @@ async fn passes_until(seat: &Seat, done: impl AsyncFn() -> Result<bool>) -> Resu
         whole_pass(seat).await?;
         let done = done().await?;
         if pass > 1 {
-            eprintln!("PASSES needed more than one: pass {pass}, done {done}");
+            println!("PASSES needed more than one: pass {pass}, done {done}");
         }
         if done {
             return Ok(true);
@@ -349,7 +349,8 @@ fn an_owed_credit_ends_with_its_checkout_and_says_so() -> Result<()> {
 /// uncredited and one line names the call, its checkout and its session. The call started days ago, which counts for nothing.
 #[test]
 fn a_credit_is_retried_only_with_a_current_completion_time() -> Result<()> {
-    let cases: [(&str, fn() -> Value); 5] = [
+    type CompletedAt = fn() -> Value;
+    let cases: [(&str, CompletedAt); 5] = [
         ("590 s ago", || json!(now() - 590.0)),
         ("601 s ago", || json!(now() - 601.0)),
         ("in the future", || json!(now() + 3_600.0)),

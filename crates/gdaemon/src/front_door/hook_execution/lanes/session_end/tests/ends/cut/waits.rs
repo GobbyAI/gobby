@@ -139,7 +139,7 @@ fn logs() -> anyhow::Result<tempfile::NamedTempFile> {
 /// The log so far, also printed: an end only logs the step that failed.
 fn logged(logs: &tempfile::NamedTempFile) -> anyhow::Result<String> {
     let logs = std::fs::read_to_string(logs.path())?;
-    eprintln!("{logs}");
+    println!("{logs}");
     Ok(logs)
 }
 
