@@ -45,7 +45,16 @@ fn epoch(values: Value) -> ConfigEpoch {
 pub(super) async fn serving_epoch(
     db: &gobby_test_support::database::RunDatabase,
     embedding_base: &str,
+    values: Value,
+) -> ConfigEpoch {
+    serving_epoch_with_dim(db, embedding_base, values, 3).await
+}
+
+async fn serving_epoch_with_dim(
+    db: &gobby_test_support::database::RunDatabase,
+    embedding_base: &str,
     mut values: Value,
+    dim: usize,
 ) -> ConfigEpoch {
     let revision = 12;
     let completed = json!({
@@ -55,7 +64,7 @@ pub(super) async fn serving_epoch(
         "old_physical_names": {},
         "caught_up_watermark": 42,
         "catalog_key": "synthetic",
-        "target_dim": 3,
+        "target_dim": dim,
         "target_model": SERVING_MODEL,
         "target_query_prefix": "query: ",
         "target_api_base": embedding_base,
@@ -63,7 +72,7 @@ pub(super) async fn serving_epoch(
     let mut sql = format!("UPDATE config_state SET revision = {revision} WHERE id IS TRUE;");
     for (key, value) in [
         ("ai.embeddings.model", json!(SERVING_MODEL)),
-        ("ai.embeddings.dim", json!(3)),
+        ("ai.embeddings.dim", json!(dim)),
         ("ai.embeddings.catalog_key", json!("synthetic")),
         ("ai.embeddings.query_prefix", json!("query: ")),
         ("ai.embeddings.api_base", json!(embedding_base)),
@@ -84,6 +93,97 @@ pub(super) async fn serving_epoch(
         revision,
         ..epoch(values)
     }
+}
+
+#[tokio::test]
+async fn native_memory_search_uses_registered_embedding_dimension_when_omitted() {
+    let (status, body, requests) = search_with_embedding_dimension(None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(requests, ["embedding", "query", "candidates"]);
+    assert_eq!(body["results"][0]["id"], MEMORY);
+    assert_eq!(body["results"][0]["search_via"], "semantic|keyword");
+}
+
+#[tokio::test]
+async fn native_memory_search_refuses_a_malformed_embedding_dimension() {
+    let (status, body, requests) = search_with_embedding_dimension(Some(json!("malformed"))).await;
+    assert!(requests.is_empty());
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "memory_unavailable");
+}
+
+async fn search_with_embedding_dimension(
+    value: Option<Value>,
+) -> (StatusCode, Value, Vec<&'static str>) {
+    const REGISTERED_DIM: usize = 1024;
+    const DIM_KEY: &str = "ai.embeddings.dim";
+    let db = database(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let embeddings = Arc::clone(&requests);
+    let vectors = Arc::clone(&requests);
+    let points = Arc::clone(&requests);
+    let app = Router::new()
+        .route(
+            "/v1/embeddings",
+            post(move |Json(body): Json<Value>| {
+                let embeddings = Arc::clone(&embeddings);
+                async move {
+                    assert_eq!(body["model"], SERVING_MODEL);
+                    embeddings.lock().unwrap().push("embedding");
+                    Json(json!({"data": [{"index": 0, "embedding": vec![1.0; REGISTERED_DIM]}]}))
+                }
+            }),
+        )
+        .route(
+            "/collections/{collection}/points/search",
+            post(move |Path(collection): Path<String>, Json(body): Json<Value>| {
+                let vectors = Arc::clone(&vectors);
+                async move {
+                    assert_eq!(collection, SERVING_COLLECTION);
+                    assert_eq!(body["vector"].as_array().unwrap().len(), REGISTERED_DIM);
+                    vectors.lock().unwrap().push("query");
+                    Json(json!({"result": [{"id": MEMORY, "score": 1.0}], "status": "ok"}))
+                }
+            }),
+        )
+        .route(
+            "/collections/{collection}/points",
+            post(move |Path(collection): Path<String>, Json(body): Json<Value>| {
+                let points = Arc::clone(&points);
+                async move {
+                    assert_eq!(collection, SERVING_COLLECTION);
+                    assert_eq!(body["ids"], json!([MEMORY]));
+                    points.lock().unwrap().push("candidates");
+                    Json(json!({"result": [{"id": MEMORY, "vector": vec![1.0; REGISTERED_DIM]}], "status": "ok"}))
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut epoch = serving_epoch_with_dim(
+        &db,
+        &format!("http://{address}/v1"),
+        json!({"databases.qdrant.url": format!("http://{address}")}),
+        REGISTERED_DIM,
+    )
+    .await;
+    let active = Arc::make_mut(&mut epoch.active_values);
+    if let Some(value) = value {
+        active.insert(DIM_KEY.into(), value);
+    } else {
+        active.remove(DIM_KEY);
+    }
+    let family = MemoryFamily::serve_records(true);
+    let family: &dyn RouteFamily<()> = &family;
+    family
+        .start(&context_with_config(pool(db.url()), epoch))
+        .await
+        .unwrap();
+    let (status, body) = get(family, &format!("{SEARCH}?q=Corpus&project_id={PROJECT}")).await;
+    server.abort();
+    let requests = requests.lock().unwrap().clone();
+    (status, body, requests)
 }
 
 #[tokio::test]

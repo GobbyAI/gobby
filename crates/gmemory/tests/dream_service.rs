@@ -4,6 +4,7 @@ use std::{
 };
 
 use gobby_core::{
+    family::{ConfigEpoch, FamilyContext},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
@@ -145,16 +146,14 @@ async fn nightly_config_uses_the_protected_runtime_budget() {
 async fn nightly_runs_inline_and_reports_durable_scope_results() {
     let (_db, pool) = setup().await;
     let planner = Planner::default();
-    let config = DreamServiceConfig {
-        sweep: DreamSweepConfig {
-            prompt_path: "fixture/dream-service".into(),
-            related_evidence_enabled: false,
-            reconcile_after_apply: false,
-            ..DreamSweepConfig::default()
-        },
-        ..DreamServiceConfig::default()
-    };
-    let service = MemoryDreamService::new(Arc::clone(&pool), planner.clone(), config);
+    let context = FamilyContext::unconfigured();
+    publish_nightly_fixture_config(&context, json!({})).await;
+    let service = MemoryDreamService::new(
+        Arc::clone(&pool),
+        planner.clone(),
+        DreamServiceConfig::default(),
+    )
+    .with_context(context);
     let output = service
         .run_nightly()
         .await
@@ -180,6 +179,77 @@ async fn nightly_runs_inline_and_reports_durable_scope_results() {
         (count, status.as_deref(), preview),
         (1, Some("completed"), Some(false))
     );
+}
+
+async fn publish_nightly_fixture_config(context: &FamilyContext, mut values: Value) {
+    values["memory.dream.prompt_path"] = json!("fixture/dream-service");
+    values["memory.dream.related_evidence_enabled"] = json!(false);
+    values["memory.dream.reconcile_after_apply"] = json!(false);
+    let epoch = ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(values.as_object().expect("fixture config object").clone()),
+    };
+    assert!(
+        context
+            .config_publisher()
+            .reload(|| async { Ok::<_, ()>(epoch) })
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn nightly_dream_skips_without_an_active_epoch() {
+    assert!(nightly_config_skip_message(None).await.contains("config"));
+}
+
+#[tokio::test]
+async fn nightly_dream_skips_a_malformed_delete_confidence() {
+    let message = nightly_config_skip_message(Some(
+        json!({"memory.dream.min_delete_confidence": "malformed"}),
+    ))
+    .await;
+    assert!(message.contains("config"));
+}
+
+async fn nightly_config_skip_message(values: Option<Value>) -> String {
+    let (_db, pool) = setup().await;
+    let planner = Planner::default();
+    let context = FamilyContext::unconfigured();
+    if let Some(values) = values {
+        publish_nightly_fixture_config(&context, values).await;
+    }
+    let service = MemoryDreamService::new(
+        Arc::clone(&pool),
+        planner.clone(),
+        DreamServiceConfig::default(),
+    )
+    .with_context(context);
+    let snapshot = async || {
+        let db = pool.get().await.expect("connect to the fixture database");
+        let row = db
+            .query_one(
+                "SELECT (SELECT count(*) FROM memory_dream_runs),
+                    (SELECT jsonb_agg(to_jsonb(m) ORDER BY id)::text FROM memories m)",
+                &[],
+            )
+            .await
+            .expect("read dream fixture state");
+        (row.get::<_, i64>(0), row.get::<_, String>(1))
+    };
+    let before = snapshot().await;
+    let result = service.run_nightly().await;
+    assert!(
+        snapshot().await == before,
+        "skipped dream changed the durable state"
+    );
+    assert!(
+        planner.0.lock().unwrap().is_empty(),
+        "skipped dream invoked the planner"
+    );
+    result
+        .unwrap_or_else(|error| error.to_string())
+        .to_ascii_lowercase()
 }
 
 #[tokio::test]

@@ -658,6 +658,17 @@ impl GatewayHarness {
             .expect("query the run database")
     }
 
+    pub fn restart(&mut self) {
+        self.daemon.request_stop().expect("request fixture stop");
+        let status = self
+            .daemon
+            .wait_exit(Duration::from_secs(60))
+            .expect("wait for the fixture to stop")
+            .expect("fixture stop within its shutdown budget");
+        assert!(status.success(), "fixture stop returned {status}");
+        self.daemon.relaunch().expect("relaunch the same fixture");
+    }
+
     pub fn teardown(self) {
         let report = self
             .daemon

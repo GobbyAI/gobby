@@ -419,12 +419,23 @@ fn request_with_headers(
     path: &str,
     headers: &str,
 ) -> Option<(u16, Value)> {
+    request_with_body(port, method, path, headers, "")
+}
+
+fn request_with_body(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> Option<(u16, Value)> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len(),
     )
     .ok()?;
     let mut raw = Vec::new();
@@ -1037,6 +1048,7 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
     let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&bootstrap_file)?)?;
     bootstrap["front_door"]["routes"]["memory"] = "native".into();
     std::fs::write(bootstrap_file, serde_json::to_vec(&bootstrap)?)?;
+    persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
     let port = root.ports.http;
     let mut lock_client = client(run.url())?;
     let mut reconcile_lock = lock_client.transaction()?;
@@ -1120,6 +1132,7 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         let signing_key = [0x7a; 32];
         if native {
             write_capability_signing_key(root.path(), &signing_key)?;
+            persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
         }
         let mut lock_client = client(run.url())?;
         let mut lock = lock_client.transaction()?;
@@ -1241,6 +1254,160 @@ fn memory_unavailable_flags(body: &Value, root: &FixtureRoot) -> [bool; 4] {
         public.contains("127.0.0.1"),
         public.contains(root.path().to_string_lossy().as_ref()),
     ]
+}
+
+fn memory_fixture_epoch() -> Value {
+    json!({
+        "desired_values": {},
+        "active_values": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {},
+    })
+}
+
+fn persist_fixture_epoch(
+    database: &mut postgres::Client,
+    root: &FixtureRoot,
+    state: &Value,
+) -> Result<()> {
+    let token = gobby_core::grant::deployment_token(root.path());
+    database.execute(
+        "INSERT INTO config_active_state (deployment_token, revision, state)
+         VALUES ($1, 1, $2::text::jsonb)",
+        &[&token, &state.to_string()],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn no_worker_native_memory_refuses_missing_active_config() -> Result<()> {
+    assert_eq!(
+        check_no_worker_memory_config("missing", None, false)?,
+        (503, 503, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn no_worker_native_memory_refuses_unreadable_active_config() -> Result<()> {
+    assert_eq!(
+        check_no_worker_memory_config("unreadable", Some(json!({"active_values": []})), false)?,
+        (503, 503, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn no_worker_native_memory_accepts_published_omitted_settings() -> Result<()> {
+    assert_eq!(
+        check_no_worker_memory_config("valid-omitted", Some(memory_fixture_epoch()), true)?,
+        (200, 201, 2)
+    );
+    Ok(())
+}
+
+fn check_no_worker_memory_config(
+    label: &str,
+    state: Option<Value>,
+    usable: bool,
+) -> Result<(u16, u16, usize)> {
+    let run = ready_database().context("memory configuration test requires the isolated hub")?;
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    let seeded = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'memory config fixture')",
+        &[&project],
+    )?;
+    database.execute(
+        "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'distinctive existing memory')",
+        &[&seeded, &project],
+    )?;
+    let body = json!({
+        "content": "distinctive config readiness fixture",
+        "rationale": "verify native memory readiness",
+        "project_id": project,
+    })
+    .to_string();
+    let search = format!("/api/memories/search?q=distinctive&project_id={project}");
+    let snapshot = |database: &mut postgres::Client| -> Result<Vec<String>> {
+        Ok(database
+            .query("SELECT to_jsonb(m)::text FROM memories m ORDER BY id", &[])?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect())
+    };
+    let initial = snapshot(&mut database)?;
+
+    let root = memory_fixture_root(run.url(), true)?;
+    if let Some(state) = state {
+        persist_fixture_epoch(&mut database, &root, &state)?;
+    }
+    let port = root.ports.http;
+    let mut served = boot(&root, label);
+    assert!(
+        wait_accept(&mut served, port).accepted,
+        "fixture did not accept HTTP"
+    );
+    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+        row["restart_recovery_pending"] == false
+    })
+    .map_err(anyhow::Error::msg)?;
+    let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
+    let operator = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+    let search_denied = get_with_headers(port, &search, "").context("anonymous search response")?;
+    let create_denied = request_with_body(
+        port,
+        "POST",
+        "/api/memories",
+        "Content-Type: application/json\r\n",
+        &body,
+    )
+    .context("anonymous create response")?;
+    for (status, response) in [search_denied, create_denied] {
+        assert_eq!(status, 401, "{label} anonymous request");
+        assert_ne!(response["code"], "memory_unavailable");
+    }
+
+    let (search_status, search_body) =
+        get_with_headers(port, &search, &operator).context("operator search response")?;
+    let (create_status, create_body) = request_with_body(
+        port,
+        "POST",
+        "/api/memories",
+        &format!("{operator}Content-Type: application/json\r\n"),
+        &body,
+    )
+    .context("operator create response")?;
+    assert!(!root.path().join("backend-started").exists());
+    let after = snapshot(&mut database)?;
+    if usable {
+        assert_eq!(search_body["results"][0]["id"], json!(seeded));
+        assert_eq!(create_body["project_id"], json!(project));
+    } else {
+        assert_eq!(
+            (
+                search_status,
+                memory_unavailable_flags(&search_body, &root),
+                create_status,
+                memory_unavailable_flags(&create_body, &root),
+                after == initial,
+            ),
+            (
+                503,
+                [true, false, false, false],
+                503,
+                [true, false, false, false],
+                true
+            ),
+            "{label} search, create and unchanged durable state"
+        );
+    }
+    Ok((search_status, create_status, after.len()))
 }
 
 fn memory_maintenance_agent(
