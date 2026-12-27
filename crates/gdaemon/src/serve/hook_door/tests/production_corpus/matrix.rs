@@ -12,9 +12,10 @@ use crate::front_door::hook_execution::lanes::replay_observation::{
     BroadcastProbe, fault_hits, tool_progress,
 };
 
+mod faults;
 mod ordinary;
 mod verdicts;
-use verdicts::{Verdict, check_verdicts, expected_verdicts};
+use verdicts::{Verdict, check_verdicts, expected_verdicts, ordinary_difference};
 
 pub(super) fn node_checkout(row: &Value) -> Result<Option<(Uuid, &str)>> {
     let Some(node) = row.get("node_checkout") else {
@@ -633,7 +634,8 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
             "webhook requests expected 1, observed {count} (native HookWebhooks)"
         ));
     }
-    if case_kind(row)? == CaseKind::Failure {
+    let kind = case_kind(row)?;
+    if kind == CaseKind::Failure {
         if !witnessed {
             differences.clear();
         }
@@ -651,7 +653,11 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         Verdict::Match
     } else {
         differences.sort();
-        Verdict::Mismatch(differences)
+        if kind == CaseKind::Ordinary && unwitnessed.is_empty() {
+            ordinary_difference(row["id"].as_str().context("case ID")?, differences)
+        } else {
+            Verdict::Mismatch(differences)
+        }
     };
     Ok((
         format!(

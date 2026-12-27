@@ -161,6 +161,15 @@ impl RouteReplay {
     }
 
     async fn for_case(pool: Arc<Pool>, row: &Value, epoch: ConfigEpoch) -> Result<Self> {
+        Self::for_case_with_attention(pool, row, epoch, None).await
+    }
+
+    async fn for_case_with_attention(
+        pool: Arc<Pool>,
+        row: &Value,
+        epoch: ConfigEpoch,
+        attention: Option<Arc<gobby_agents::attention::AttentionStore>>,
+    ) -> Result<Self> {
         let (cli, peer) = LocalCli::start()?;
         let root = tempfile::tempdir()?;
         let home = root.path().join("gobby-home");
@@ -195,7 +204,7 @@ impl RouteReplay {
         parts.config = config.clone();
         parts.config_publisher = config_publisher;
         use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
-        let handles = LaneHandles {
+        let mut handles = LaneHandles {
             transcripts,
             home,
             user_home,
@@ -206,6 +215,9 @@ impl RouteReplay {
             tools,
             ..fixture_handles(pool, Arc::clone(&parts.publisher))
         };
+        if let Some(attention) = attention {
+            handles.attention = attention;
+        }
         let observation = ReplayObservation::default();
         let lanes = observation
             .bind(handles.clone())
