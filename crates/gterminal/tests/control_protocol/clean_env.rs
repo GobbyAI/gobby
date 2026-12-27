@@ -54,20 +54,21 @@ fn host() -> (LaunchDir, HostProc, UnixStream, Value) {
     (dir, child, stream, hello)
 }
 
-fn request(stream: &mut UnixStream, terminal: &str, argv: Value) -> Value {
+fn request(stream: &mut UnixStream, terminal: &str, spawn_key: &str, argv: Value) -> Value {
+    let reserve_key = format!("{spawn_key}-reserve");
     let reserved = rpc(
         stream,
         "reserve_observer",
         json!({
-            "terminal_id": terminal, "reserve_key": "env-check-reserve"
+            "terminal_id": terminal, "reserve_key": reserve_key
         }),
     );
     assert_eq!(reserved["ok"], true);
     json!({
         "terminal_id": terminal,
-        "spawn_key": "env-check-spawn",
+        "spawn_key": spawn_key,
         "reservation_id": reserved["reservation_id"],
-        "reserve_key": "env-check-reserve",
+        "reserve_key": reserve_key,
         "argv": argv,
         "env": {"FIXTURE_REQUEST": REQUEST_ENV},
         "cwd": "/",
@@ -76,33 +77,64 @@ fn request(stream: &mut UnixStream, terminal: &str, argv: Value) -> Value {
     })
 }
 
-fn run_probe(terminal: &str, clear_env: Option<bool>, checker: &str) -> bool {
-    let (dir, mut child, mut stream, _) = host();
-    let mut request = request(&mut stream, terminal, json!(["/usr/bin/awk", checker]));
+fn probe(
+    dir: &LaunchDir,
+    stream: &mut UnixStream,
+    terminal: &str,
+    sequence: u64,
+    clear_env: Option<bool>,
+    checker: &str,
+) -> (String, bool) {
+    let spawn_key = format!("env-check-spawn-{sequence}");
+    let mut request = request(
+        stream,
+        terminal,
+        &spawn_key,
+        json!(["/usr/bin/awk", checker]),
+    );
     if let Some(clear_env) = clear_env {
         request["clear_env"] = json!(clear_env);
     }
-    let prepared = seq_spawn(&mut stream, 1, request);
+    let prepared = seq_spawn(stream, sequence, request);
     assert_eq!(prepared["ok"], true, "prepare environment probe");
     let host_terminal_id = prepared["host_terminal_id"]
         .as_str()
-        .expect("host terminal id");
+        .expect("host terminal id")
+        .to_owned();
     let committed = rpc(
-        &mut stream,
+        stream,
         "spawn_commit",
         json!({
-            "terminal_id": terminal, "spawn_key": "env-check-spawn"
+            "terminal_id": terminal, "spawn_key": spawn_key
         }),
     );
     assert_eq!(committed["ok"], true, "commit environment probe");
     let mut passed = false;
-    wait_until_host(&dir, "child environment check result", || {
-        let output = pane_text(&mut stream, host_terminal_id);
+    wait_until_host(dir, "child environment check result", || {
+        let output = pane_text(stream, &host_terminal_id);
         passed = output.contains("CHECK-PASS");
         passed || output.contains("CHECK-FAIL")
     });
-    shutdown_after_snapshot(&mut stream, &mut child, host_terminal_id);
+    (host_terminal_id, passed)
+}
+
+fn run_probe(terminal: &str, clear_env: Option<bool>, checker: &str) -> bool {
+    let (dir, mut child, mut stream, _) = host();
+    let (host_terminal_id, passed) = probe(&dir, &mut stream, terminal, 1, clear_env, checker);
+    shutdown_after_snapshot(&mut stream, &mut child, &host_terminal_id);
     passed
+}
+
+fn retire_pane(stream: &mut UnixStream, host_terminal_id: &str, sequence: u64) {
+    let killed = rpc(
+        stream,
+        "kill",
+        json!({
+            "host_terminal_id": host_terminal_id, "operation_seq": sequence, "grace_ms": 20
+        }),
+    );
+    assert_eq!(killed["ok"], true);
+    assert_eq!(killed["killed"], true);
 }
 
 #[test]
@@ -112,9 +144,28 @@ fn clean_env_child_gets_only_the_supplied_map() {
 
 #[test]
 fn clean_env_replacement_child_gets_only_the_supplied_map() {
+    let (dir, mut child, mut stream, _) = host();
     let terminal = "restarted-environment-launch";
-    assert!(run_probe(terminal, None, INHERITED_ENV));
-    assert!(run_probe(terminal, Some(true), EXACT_ENV));
+    let (former, inherited) = probe(&dir, &mut stream, terminal, 1, None, INHERITED_ENV);
+    assert!(inherited, "initial pane gets the inherited environment");
+    retire_pane(&mut stream, &former, 2);
+    let listed = rpc(&mut stream, "list", json!({}));
+    let terminals = listed["terminals"].as_array().expect("terminal inventory");
+    assert!(
+        terminals
+            .iter()
+            .all(|row| row["host_terminal_id"] != former),
+        "terminal inventory still contains the retired pane"
+    );
+
+    let (replacement, exact) = probe(&dir, &mut stream, terminal, 3, Some(true), EXACT_ENV);
+    assert_ne!(former, replacement);
+    retire_pane(&mut stream, &replacement, 4);
+    super::shutdown_host(&mut child, &mut stream);
+    assert!(
+        exact,
+        "replacement pane gets exactly the requested environment"
+    );
 }
 
 #[test]
@@ -132,7 +183,12 @@ fn clean_env_hello_advertises_the_exact_spawn_capability() {
 #[test]
 fn clean_env_present_non_boolean_is_refused() {
     let (_dir, _child, mut stream, _) = host();
-    let mut request = request(&mut stream, "bad-flag", json!(["/bin/sleep", "20"]));
+    let mut request = request(
+        &mut stream,
+        "bad-flag",
+        "bad-flag",
+        json!(["/bin/sleep", "20"]),
+    );
     request["clear_env"] = json!("true");
     let reply = seq_spawn(&mut stream, 1, request);
     assert_eq!(reply["error"], "invalid_clear_env");
@@ -143,7 +199,12 @@ fn clean_env_relative_program_requires_the_supplied_path() {
     let (dir, _child, mut stream, _) = host();
     let empty = dir.path().join("empty-path");
     std::fs::create_dir(&empty).expect("empty executable search path");
-    let mut empty_path = request(&mut stream, "empty-path", json!(["sleep", "20"]));
+    let mut empty_path = request(
+        &mut stream,
+        "empty-path",
+        "empty-path",
+        json!(["sleep", "20"]),
+    );
     empty_path["clear_env"] = json!(true);
     empty_path["env"]["PATH"] = json!(empty);
     let prepared = seq_spawn(&mut stream, 1, empty_path);
@@ -151,13 +212,18 @@ fn clean_env_relative_program_requires_the_supplied_path() {
     let committed = rpc(
         &mut stream,
         "spawn_commit",
-        json!({"terminal_id": "empty-path", "spawn_key": "env-check-spawn"}),
+        json!({"terminal_id": "empty-path", "spawn_key": "empty-path"}),
     );
     assert_eq!(committed["error"], "exec_failed");
     assert_eq!(committed["code"], "ENOENT");
     assert_eq!(committed["stage"], "PATH");
 
-    let mut missing_path = request(&mut stream, "missing-path", json!(["sleep", "20"]));
+    let mut missing_path = request(
+        &mut stream,
+        "missing-path",
+        "missing-path",
+        json!(["sleep", "20"]),
+    );
     missing_path["clear_env"] = json!(true);
     let reply = seq_spawn(&mut stream, 2, missing_path);
     assert_eq!(reply["error"], "spawn_path_required");
@@ -166,7 +232,12 @@ fn clean_env_relative_program_requires_the_supplied_path() {
 #[test]
 fn clean_env_replay_cannot_change_the_prepared_environment_mode() {
     let (_dir, _child, mut stream, _) = host();
-    let mut request = request(&mut stream, "env-replay", json!(["/bin/sleep", "20"]));
+    let mut request = request(
+        &mut stream,
+        "env-replay",
+        "env-replay",
+        json!(["/bin/sleep", "20"]),
+    );
     let initial = seq_spawn(&mut stream, 1, request.clone());
     assert_eq!(initial["ok"], true);
     request["clear_env"] = json!(false);

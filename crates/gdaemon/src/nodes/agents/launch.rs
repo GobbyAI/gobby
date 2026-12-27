@@ -432,6 +432,7 @@ async fn start_child(
         argv,
         cwd: cwd.display().to_string(),
         env,
+        clear_env: false,
         cols: INITIAL_COLS,
         rows: INITIAL_ROWS,
         commit_deadline_ms: COMMIT_DEADLINE_MS,

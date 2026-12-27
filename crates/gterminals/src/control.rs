@@ -128,6 +128,8 @@ pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: String,
     pub env: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clear_env: bool,
     pub cols: u16,
     pub rows: u16,
     pub commit_deadline_ms: u64,

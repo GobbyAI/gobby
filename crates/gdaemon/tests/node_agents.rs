@@ -261,6 +261,7 @@ async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
         argv: vec!["fake-provider".into()],
         cwd: home.path().display().to_string(),
         env: Default::default(),
+        clear_env: false,
         cols: 80,
         rows: 24,
         commit_deadline_ms: 10_000,
