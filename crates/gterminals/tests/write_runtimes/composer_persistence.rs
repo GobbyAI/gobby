@@ -17,6 +17,19 @@ struct SaverFixture {
     periodic: tokio::task::JoinHandle<()>,
 }
 
+impl SaverFixture {
+    async fn stop(mut self) -> Result<()> {
+        self.saver.close();
+        self.periodic.abort();
+        let joined = (&mut self.periodic).await;
+        self.saver.drained().await;
+        match joined {
+            Err(error) if !error.is_cancelled() => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Drop for SaverFixture {
     fn drop(&mut self) {
         self.saver.close();
@@ -50,7 +63,10 @@ impl SnapshotFixture {
 
     async fn writer(&self, host: &FakeHost) -> Result<(NativeWrite, SaverFixture)> {
         let saver = ComposerSaver::acquire(self.home.path(), Arc::clone(&self.ledger)).await?;
-        let periodic = saver.start_periodic(0.1)?;
+        let worker = Arc::clone(&saver);
+        let periodic = tokio::spawn(async move {
+            worker.run_periodic(Duration::from_millis(100)).await;
+        });
         let writer = NativeWrite::new(HostOptions {
             gobby_home: Some(self.home.path().to_owned()),
             ..host.options()
@@ -461,7 +477,7 @@ async fn composer_guard_operator_can_move_unreadable_snapshot_aside() -> Result<
         (Stage::None, "composer_guard_unavailable".into())
     );
     assert!(host.writes_to("recovered").is_empty());
-    drop(owner);
+    owner.stop().await?;
     let preserved = fixture.path.with_extension("unreadable");
     std::fs::rename(&fixture.path, &preserved)?;
     let (writer, _owner) = fixture.writer(&host).await?;
