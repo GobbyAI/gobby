@@ -278,6 +278,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `cron.enabled` | `boolean` | `true` | — | live | public | Enable the cron scheduler |
 | `cron.max_concurrent_jobs` | `integer` | `5` | — | live | public | Maximum number of concurrently running cron jobs |
 | `cron.running_timeout_seconds` | `integer` | `1440` | — | live | public | Maximum duration for bounded cron actions |
+| `cron.shell_pipe_drain_grace_ms` | `integer` | `50` | ≥ `0`, ≤ `250` | live | public | Maximum milliseconds to wait for native shell output to close after stopping |
 | `cron.stale_run_grace_seconds` | `integer` | `120` | — | live | public | Additional grace before running cron records are considered stale |
 
 ### daemon_health_check_interval
