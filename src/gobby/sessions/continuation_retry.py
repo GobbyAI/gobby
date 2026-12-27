@@ -19,6 +19,7 @@ from gobby.sessions.turn_lifecycle import TurnLifecycleState
 from gobby.storage.attention import AttentionStateManager, session_attention_entry_id
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions import LIVE_SESSION_STATUSES, PROTECTED_SESSION_STATUSES, SessionManager
+from gobby.terminal_ownership import recorded_seat_left
 from gobby.terminals.composer_ledger import read_composer
 from gobby.terminals.pane_io import (
     ComposerReader,
@@ -95,6 +96,8 @@ def continuation_write_refusal(
             return f"session is not live (status={session.status if session else None})"
         if session.status in PROTECTED_SESSION_STATUSES and session.status != "awaiting_handoff":
             return f"session is {session.status}"
+        if recorded_seat_left(session):
+            return "the recorded CLI no longer owns the terminal"
         attention = AttentionStateManager(db).get(session_attention_entry_id(session_id))
         state = TurnLifecycleState.from_payload(attention.payload if attention else None)
         if baseline_generation is not None and state.generation > baseline_generation:

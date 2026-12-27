@@ -40,7 +40,7 @@ from gobby.sessions.handoff_records import record_handoff_delivery
 from gobby.storage.inter_session_messages import InterSessionMessageManager
 from gobby.storage.session_models import Session
 from gobby.terminal_context import parse_terminal_context_value
-from gobby.terminals.composer_ledger import record_composer_command_consumed
+from gobby.terminals.composer_ledger import read_composer, record_composer_command_consumed
 from gobby.terminals.composer_lock import composer_action_lock
 from gobby.terminals.pane_io import (
     COMPOSER_UNKNOWN_ERROR_CODE,
@@ -48,11 +48,10 @@ from gobby.terminals.pane_io import (
     SUBMIT_UNVERIFIED_ERROR_CODE,
     SUBMIT_VERIFY_SECONDS,
     ComposerReader,
-    DrainResult,
     SubmitResult,
     clear_composer,
-    composer_gate_for_write,
     submit_text,
+    wipe_composer,
 )
 
 if TYPE_CHECKING:
@@ -682,30 +681,12 @@ async def _type_handoff_compact_continuation(
             )
         ):
             return _refuse_continuation(session_id, refusal)
-        # An operator draft in the composer would be submitted with the pull
-        # prompt, so require an empty composer or the exact pending prompt; only
-        # stale daemon text is drained.
-        writable, refuse_reason, composer_state = await composer_gate_for_write(
-            pane, action="the set_handoff continuation", pending_payload=prompt
-        )
-        if not writable:
-            return _refuse_continuation(session_id, f"{refuse_reason} (composer {composer_state})")
-        # Stale daemon text of unknown length refuses only on a positive draft frame
-        # after the drain; an unknown frame proceeds (the gobby#15866 stall).
-        drain = (
-            DrainResult(True)
-            if composer_state in {"empty", "held"}
-            else await clear_composer(
-                pane, cli_source, composer_read, verify_seconds=verify_seconds
-            )
-        )
-        if not drain.ok:
-            logger.warning(
-                "Failed clearing the composer before set_handoff continuation for %s: %s",
+        composer = read_composer(pane.target)
+        if composer.state == "unknown" and composer.reason not in {"gap", "interrupt"}:
+            return _refuse_continuation(
                 session_id,
-                drain.reason,
+                "composer could not be confirmed empty before the set_handoff continuation",
             )
-            return SubmitResult(False, drain.reason)
         if db is not None and (
             refusal := await asyncio.to_thread(
                 continuation_write_refusal,
@@ -715,6 +696,21 @@ async def _type_handoff_compact_continuation(
             )
         ):
             return _refuse_continuation(session_id, refusal)
+        # Only the first continuation attempt owns the composer. An exact held
+        # copy may already have left on Enter, so never retype it here.
+        if composer.state != "empty" and not composer.holds_payload(prompt):
+            drain = await wipe_composer(pane)
+            if not drain.ok:
+                return _refuse_continuation(session_id, drain.reason or "composer wipe failed")
+            if db is not None and (
+                refusal := await asyncio.to_thread(
+                    continuation_write_refusal,
+                    db,
+                    session_id,
+                    baseline_generation=baseline_generation,
+                )
+            ):
+                return _refuse_continuation(session_id, refusal)
         result = await submit_text(
             pane,
             prompt,
