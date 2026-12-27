@@ -47,6 +47,8 @@ use crate::periodic::unhealthy_agents::SweepHost;
 use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
 
+#[cfg(unix)]
+mod snapshot;
 mod waits;
 
 const ENVELOPE: &str = "n-1767225600000-cut-end";
