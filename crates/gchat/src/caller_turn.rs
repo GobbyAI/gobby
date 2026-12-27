@@ -79,7 +79,7 @@ impl ChatRuntime {
         }) else {
             return refuse(UNAVAILABLE).await;
         };
-        if !self.pending_project_matches(&id, Some(&target.project_id)) {
+        if !self.pending_target_matches(&id, Some(&target)) {
             return refuse(UNAVAILABLE).await;
         }
         let request = TurnRequest {
@@ -148,18 +148,30 @@ impl ChatRuntime {
         let lock = self.configuration_lock(&ConfigTarget::Conversation(conversation_id.into()));
         let _guard = lock.lock().await;
         let live = self.live_target(conversation_id);
-        let session = match live.clone() {
+        let resolved = match live.clone() {
             Some(target) => Some(target),
             None => host
                 .resolve(conversation_id, None)
                 .await
                 .map_err(|_| UNAVAILABLE.to_owned())?,
-        }
-        .map(|target| target.session_id);
-        if !caller_permits(caller, Some(project_id), session.as_deref())
+        };
+        let session = resolved.as_ref().map(|target| target.session_id.as_str());
+        if !caller_permits(caller, Some(project_id), session)
             || live.as_ref().is_some_and(|target| {
                 !caller_permits(caller, Some(&target.project_id), Some(&target.session_id))
             })
+            || self
+                .pending_configuration(conversation_id)
+                .is_some_and(|pending| {
+                    pending.reset_plan_target.as_ref().is_some_and(|target| {
+                        Some(target) != resolved.as_ref()
+                            || !caller_permits(
+                                caller,
+                                Some(&target.project_id),
+                                Some(&target.session_id),
+                            )
+                    })
+                })
         {
             return Err(UNAVAILABLE.into());
         }
@@ -180,6 +192,7 @@ impl ChatRuntime {
             .entry(conversation_id.to_owned())
             .or_default();
         pending.mode = Some(mode.as_str().into());
+        pending.reset_plan_target = None;
         pending.agent_name = Some(agent_name.into());
         pending.project_id = Some(project_id.into());
         Ok(())
@@ -245,7 +258,14 @@ impl ChatRuntime {
         host.end(target, TurnEnd::Reset).await?;
         let mut state = self.state();
         state.conversations.remove(conversation_id);
-        state.unsettled_modes.remove(conversation_id);
+        if state.unsettled_modes.remove(conversation_id) {
+            let pending = state
+                .pending_configuration
+                .entry(conversation_id.to_owned())
+                .or_default();
+            pending.mode = Some(ChatMode::Plan.as_str().into());
+            pending.reset_plan_target = Some(target.clone());
+        }
         state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);
         state.revoke_turn_delivery(conversation_id);

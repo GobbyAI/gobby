@@ -159,7 +159,7 @@ impl ChatRuntime {
                     if interrupted.borrow().is_some()
                         || (abandoned && ended.is_closed())
                         || !runtime.is_pending_generation(&target, &token)
-                        || !runtime.pending_project_matches(id, Some(&target.project_id))
+                        || !runtime.pending_target_matches(id, Some(&target))
                     {
                         break;
                     }
@@ -213,7 +213,7 @@ impl ChatRuntime {
                 if interrupted.borrow().is_some()
                     || (abandoned && ended.is_closed())
                     || !runtime.is_pending_generation(&target, &token)
-                    || !runtime.pending_project_matches(id, Some(&target.project_id))
+                    || !runtime.pending_target_matches(id, Some(&target))
                 {
                     break;
                 }
