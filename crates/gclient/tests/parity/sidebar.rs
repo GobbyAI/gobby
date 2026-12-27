@@ -17,14 +17,15 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use gobby_client::app::sidebar_model::{AgentEntry, ProjectEntry, SidebarModel, WorktreeEntry};
 use gobby_client::app::{
-    apply_rename, build_menu, rename_project, route_modal_key, route_mouse, Backend,
-    ContextMenuKind, ModalOutcome, MouseGesture, MouseOutcome, Pane, PaneId, Workspace,
-    MOUSE_SCROLL_LINES, PROJECT_DRAG_THRESHOLD,
+    apply_local_menu_action, apply_rename, build_menu, rename_project, route_modal_key,
+    route_mouse, Backend, ContextMenuKind, ModalOutcome, MouseGesture, MouseOutcome, Pane, PaneId,
+    Workspace, MOUSE_SCROLL_LINES, PROJECT_DRAG_THRESHOLD,
 };
 use gobby_client::daemon::{
     Attention, Checkout, ProjectRow, SessionRow, SidebarRows, SourceStatus, WorktreeRow,
 };
 use gobby_client::key_input::KeyInput;
+use gobby_client::prefs::{load_prefs, prefs_path};
 use gobby_client::ui::chrome::{Chrome, Mode, RowState, WorkspaceView};
 use gobby_client::ui::chrome_render::render_workspace;
 use gobby_client::ui::dialogs::{Dialog, RenameKind};
@@ -1159,6 +1160,128 @@ fn agent_row_click_routes_explicit_activation() {
 /// project under the `all` scope, grouped), the machine filter, and sort
 /// grouped or by priority; the bands' filter, scope and sort labels are the
 /// mouse's controls.
+#[test]
+fn agent_sort_orders_values_within_their_project_and_parent() {
+    let mut board = Board::new(&[]);
+    for (name, provider, model, session, task) in [
+        ("zulu", "Zen", "alpha", "#2", "#10"),
+        ("Beta", "anthropic", "Zulu", "#10", "#3"),
+        ("alpha", "Anthropic", "Alpha", "#3", "#2"),
+    ] {
+        board.add(name, provider);
+        let agent = board.agent_mut(name);
+        agent.model = Some(model.to_owned());
+        agent.session_ref = Some(session.to_owned());
+        agent.task_ref = Some(task.to_owned());
+        agent.parent_session_id = Some("parent-session".to_owned());
+    }
+    board.add("", "");
+    board.agent_mut("").parent_session_id = Some("parent-session".to_owned());
+    board.add("parent", "");
+    board.agent_mut("parent").session_id = Some("parent-session".to_owned());
+    board.add("other-project", "");
+    board.agent_mut("other-project").project_id = "separate".to_owned();
+
+    let mut chrome = chrome();
+    chrome.sidebar.all_projects = true;
+    chrome.sidebar.all_sessions = true;
+    focus(&mut chrome, &mut board, "Beta");
+    let home = tempfile::tempdir().unwrap();
+    let path = prefs_path(home.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for (key, asc, desc) in [
+        (
+            "session",
+            ["zulu", "alpha", "Beta"],
+            ["Beta", "alpha", "zulu"],
+        ),
+        ("name", ["alpha", "Beta", "zulu"], ["zulu", "Beta", "alpha"]),
+        ("task", ["alpha", "Beta", "zulu"], ["zulu", "Beta", "alpha"]),
+        (
+            "model",
+            ["alpha", "Beta", "zulu"],
+            ["zulu", "Beta", "alpha"],
+        ),
+    ] {
+        for (direction, expected) in [("asc", asc), ("desc", desc)] {
+            std::fs::write(&path, format!("[ui]\nagent_sort = \"{key}-{direction}\"\n")).unwrap();
+            chrome.prefs = load_prefs(home.path()).unwrap();
+            let rows = agent_rows(&board, &chrome);
+            let labels: Vec<_> = rows
+                .iter()
+                .filter(|row| row.kind == RowKind::Agent)
+                .map(|row| row.label.as_str())
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    "parent",
+                    expected[0],
+                    expected[1],
+                    expected[2],
+                    "",
+                    "other-project"
+                ],
+                "{key}-{direction}"
+            );
+            assert_eq!(rows.iter().find(|row| row.active).unwrap().id, "agent:Beta");
+        }
+    }
+}
+
+#[test]
+fn agents_sort_menu_toggles_in_place_and_remembers_the_choice() {
+    let mut ws = sidebar_workspace(1);
+    let home = tempfile::tempdir().unwrap();
+    ws.set_gobby_home(home.path().to_path_buf());
+    let mut chrome = chrome();
+    let pane = pane(&ws, 0);
+    chrome.open_tab(pane, "Selected");
+    let area = Rect::new(0, 0, 100, 26);
+    let terminal = draw_with_hits(&ws, &mut chrome, area);
+    let heading = chrome.view.sidebar_section_rects[SidebarSection::Agents.index()];
+    let x = row_str(&terminal, heading.y, heading.width)
+        .find("Tab order")
+        .expect("visible default sort") as u16;
+    assert_eq!(
+        route(&ws, &mut chrome, LEFT_DOWN, x, heading.y),
+        MouseOutcome::Handled
+    );
+    let menu = chrome.menu.as_ref().expect("agents sort menu");
+    let anchor = menu.anchor;
+    assert_eq!(menu.items.len(), 6);
+    assert!(menu.items[menu.selected].label.contains("Tab order"));
+    for _ in 0..2 {
+        route_modal_key(&ws, &mut chrome, &key(KeyCode::Down));
+    }
+    for direction in ['▲', '▼'] {
+        let ModalOutcome::Menu { action, .. } =
+            route_modal_key(&ws, &mut chrome, &key(KeyCode::Enter))
+        else {
+            panic!("expected a sort action");
+        };
+        assert!(apply_local_menu_action(&mut ws, &mut chrome, &action));
+        let menu = chrome.menu.as_ref().expect("sort menu stays open");
+        assert_eq!(menu.anchor, anchor);
+        let active = &menu.items[menu.selected].label;
+        assert!(active.contains("Session ref") && active.contains(direction));
+        assert_eq!(
+            menu.items
+                .iter()
+                .filter(|row| row.label.contains(['▲', '▼']))
+                .count(),
+            1
+        );
+        assert_eq!(chrome.focused_pane(), Some(pane));
+        assert_eq!(
+            load_prefs(home.path()).unwrap().agent_sort,
+            chrome.prefs.agent_sort
+        );
+    }
+    route_modal_key(&ws, &mut chrome, &key(KeyCode::Esc));
+    assert!(chrome.menu.is_none());
+}
+
 #[test]
 fn agent_rows_follow_project_and_machine_filter() {
     const REMOTE: &str = "b2f7c0de-9a11-4c3e-8f2a-1d2e3f4a5b6c";
