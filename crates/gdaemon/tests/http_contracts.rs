@@ -1142,6 +1142,13 @@ fn every_native_family_has_corpus_cases() {
     {
         case_families.insert("attention".to_owned());
     }
+    // The v3 corpus records the pipeline definitions GET among its `catalog_tpl` cases.
+    if v3_cases
+        .iter()
+        .any(|case| case.name == "catalog_tpl_http_pipelines_get_ok")
+    {
+        case_families.insert("pipelines".to_owned());
+    }
     case_families.extend(v3_cases.into_iter().map(|case| case.family));
     // The v3 corpus records the Skills routes under its `catalog_skills` family.
     if case_families.contains("catalog_skills") {

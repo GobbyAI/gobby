@@ -11222,3 +11222,13 @@ own directory (#27267, `990ff6e1`). Before activating AGY, verify where AGY
 `antigravity-cli/brain/<conversation>/`. If real AGY uses that location, admit
 only Markdown belonging to the chat's own conversation and test both admission
 and refusal.
+
+### #27242 Write authority ends with the lease
+
+- `crates/gcore/src/write_fence.rs` carries one mark per lease acquisition. `crates/gdaemon/src/lease/mod.rs` sets it when the lease can no longer be verified, before it publishes Lost. Fenced transactions, terminal effects and typed keys check the mark. A deliberate stop leaves it unset, and its last writes work as before.
+- **Accepted remainder:** a session end that is cut after its status write stays unfinished. The planning label, the step instances, the epic binding, the summary and the automatic link are not completed, and a replay does not repair them. The cleanup sweep ends the agent run, and the dispatch lease expires. A stop at the same point has the same result. The repair stays open in #27242.
+- **Accepted remainder:** a landing checks its authority, then moves the ref. A lease that ends between the two does not undo the move. If only the final record is refused, repeating the landing finds the commit landed and writes the record.
+
+### MCP discovery activation condition (#27425)
+
+Before publishing discovered tool inventory, verify that the connection spec generation used for discovery still matches the current row, even when a same-row config edit preserves its ID, project, name and enabled state.

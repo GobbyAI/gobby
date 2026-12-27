@@ -990,7 +990,8 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@mask@"
+          "socket_dir": "@mask@",
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,
@@ -2184,7 +2185,8 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@mask@"
+          "socket_dir": "@mask@",
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,

@@ -8,6 +8,9 @@ use super::*;
 use crate::lifecycle::worker_exchange::QUEUE_DEPTH;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, rig};
 
+#[path = "lost_lease_tests.rs"]
+mod lost_lease;
+
 const OP: &str = "terminal_operator_write";
 
 fn fixture() -> (Value, Terminal, OperatorWrite) {

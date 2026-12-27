@@ -51,7 +51,11 @@ const SKIPPED_PATHS: [&str; 3] = [
 ];
 
 /// Functions the scan reports and does not refuse, each with the reason why it only reads.
-const ALLOWED: [(&str, &str); 3] = [
+const ALLOWED: [(&str, &str); 4] = [
+    (
+        "gdaemon/src/mcp/external.rs::prepare",
+        "read only: checks the captured authority and rolls back",
+    ),
     (
         "gmemory/src/dream/related.rs::keyword",
         "read only: one SELECT under local settings",

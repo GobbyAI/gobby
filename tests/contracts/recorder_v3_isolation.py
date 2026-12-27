@@ -12,6 +12,7 @@ Run layout: the run root is the e2e project directory; it holds the run home
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pwd
 import re
@@ -161,8 +162,17 @@ def daemon_write_log(run_root: Path) -> Path:
 
 def launcher_backend_command(config_path: Path) -> list[str]:
     """The Python backend command the launcher hands to the native front door."""
+    from tests.e2e.readiness_bootstrap import OBSERVE_SESSION_EXPIRY
+
     bootstrap = REPO_ROOT / "tests" / "e2e" / "readiness_bootstrap.py"
-    return [sys.executable, str(bootstrap), "gobby.runner", "--config", str(config_path)]
+    return [
+        sys.executable,
+        str(bootstrap),
+        OBSERVE_SESSION_EXPIRY,
+        "gobby.runner",
+        "--config",
+        str(config_path),
+    ]
 
 
 def _path_bin(run_root: Path, own_entries: Sequence[str] = ()) -> Path:
@@ -420,6 +430,49 @@ def await_startup_notice(
         time.sleep(STARTUP_NOTICE_POLL_SECONDS)
 
 
+class SessionExpiryReadinessError(RuntimeError):
+    """The first startup expiry pass did not end before the recorder could seed."""
+
+
+def await_first_session_expiry(
+    timings: Path,
+    offset: int,
+    *,
+    process: subprocess.Popen[bytes],
+    timeout: float = 60.0,
+) -> None:
+    """Wait for this launch's expiry pass to finish, even when it reports an error."""
+    from tests.e2e.readiness_bootstrap import SESSION_EXPIRY_STAGE
+
+    deadline = time.monotonic() + timeout
+    while True:
+        with timings.open("rb") as stream:
+            stream.seek(offset)
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(event, dict) or event.get("stage") != SESSION_EXPIRY_STAGE:
+                    continue
+                if event.get("state") == "failed":
+                    logging.getLogger(__name__).warning(
+                        "The first session-expire pass ended with an error"
+                    )
+                    return
+                if event.get("state") == "completed":
+                    return
+        if process.poll() is not None:
+            raise SessionExpiryReadinessError(
+                f"the daemon exited before {SESSION_EXPIRY_STAGE} ended; see {timings}"
+            )
+        if time.monotonic() >= deadline:
+            raise SessionExpiryReadinessError(
+                f"missing completion record for {SESSION_EXPIRY_STAGE} after {timeout:.0f}s; see {timings}"
+            )
+        time.sleep(STARTUP_NOTICE_POLL_SECONDS)
+
+
 # Restart recovery runs as a background task the startup notice does not wait for
 # (runner_lifecycle_subsystems.py init_subsystems); its cron scheduler start closes every
 # pending and running cron_runs row of this machine as interrupted. GET /api/health, the
@@ -546,7 +599,9 @@ def start_isolated_daemon(
     home = config_path.parent
     log_file, error_log_file = launcher_capture_files(home.parent)
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    (log_file.parent / "startup-timings.jsonl").touch()
+    timings = log_file.parent / "startup-timings.jsonl"
+    timings.touch()
+    expiry_offset = timings.stat().st_size
     child = dict(env)
     command = e2e.native_daemon_command(child, launcher_backend_command(config_path))
     # The watchdog appends its report to the error log, so the daemon's stream appends too.
@@ -589,6 +644,7 @@ def start_isolated_daemon(
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
         await_startup_notice(log_file, process=process)
         await_restart_recovery(http_port, process=process)
+        await_first_session_expiry(timings, expiry_offset, process=process)
         yield instance
     finally:
         with lifeline:
