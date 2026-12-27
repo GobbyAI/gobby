@@ -1,4 +1,4 @@
-//! Replay the stdio discovery contract through the candidate wrapper.
+//! Replay stdio discovery and local credential refusals through the candidate wrapper.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ use hyper::{Request, Response};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::serve_http1;
@@ -35,6 +36,11 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 const LEDGER_KEY: &str = "MCP stdio gobby:list_tools";
 pub(super) const BOUND_CASE: &str = "mcp_stdio_gobby_list_tools_bound";
 const UNBOUND_CASE: &str = "mcp_stdio_gobby_list_tools";
+const UNBOUND_MUX_CASES: &[&str] = &[
+    "mux_stdio_add_mcp_server_unbound",
+    "mux_stdio_remove_mcp_server_unbound",
+    "mux_stdio_import_mcp_server_unbound",
+];
 const SESSION_ID: &str = "stdio-replay-session";
 const PROJECT_ID: &str = "stdio-replay-project";
 const PYTHON_UNBOUND: &str = "no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act. A Codex TUI attached to Codex's shared app-server daemon cannot be bound to one session: relaunch it with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)";
@@ -116,6 +122,14 @@ pub(super) async fn observe(
     if !admits(case) {
         return Err(DriverError::Differential(unsupported(case)));
     }
+    observe_gmcp(case, window, backend).await
+}
+
+async fn observe_gmcp(
+    case: &Case,
+    window: &Window,
+    backend: Option<SocketAddr>,
+) -> Result<Observation, DriverError> {
     let binary = candidate_binary()?;
     let invocation = case
         .invocation
@@ -157,7 +171,11 @@ pub(super) async fn observe(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(DriverError::Io)?;
-    let response = timeout(HANG_GUARD, exchange(&mut child, invocation))
+    let refusal_trace = stub
+        .as_ref()
+        .filter(|_| UNBOUND_MUX_CASES.contains(&case.name.as_str()))
+        .map(|(_, trace)| trace.as_ref());
+    let response = timeout(HANG_GUARD, exchange(&mut child, invocation, refusal_trace))
         .await
         .unwrap_or_else(|_| Err(shape("gmcp stdio exchange or shutdown timed out")));
     if response.is_err() && child.try_wait().map_err(DriverError::Io)?.is_none() {
@@ -166,6 +184,11 @@ pub(super) async fn observe(
     let response = response?;
     if let Some((target, trace)) = stub {
         target.stop().await.map_err(DriverError::Io)?;
+        if UNBOUND_MUX_CASES.contains(&case.name.as_str())
+            && trace.http_requests.load(Ordering::Relaxed) != 1
+        {
+            return Err(shape("gmcp sent an HTTP request after the startup probe"));
+        }
         let (hits, authenticated) = trace.counts();
         let expected = usize::from(bound);
         if (hits, authenticated) != (expected, expected) {
@@ -192,7 +215,11 @@ fn write_stdio_session_binding(home: &Path) -> Result<(), DriverError> {
         .map_err(|error| shape(format!("store synthetic stdio session binding: {error}")))
 }
 
-async fn exchange(child: &mut Child, invocation: &Value) -> Result<Value, DriverError> {
+async fn exchange(
+    child: &mut Child,
+    invocation: &Value,
+    refusal_trace: Option<&DiscoveryTrace>,
+) -> Result<Value, DriverError> {
     let mut stdin = child.stdin.take().ok_or_else(|| shape("gmcp stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| shape("gmcp stdout"))?;
     let mut lines = BufReader::new(stdout).lines();
@@ -201,6 +228,16 @@ async fn exchange(child: &mut Child, invocation: &Value) -> Result<Value, Driver
         (initialized_message(), None),
         (call_message(invocation), Some(CALL_ID)),
     ] {
+        if id == Some(CALL_ID)
+            && let Some(trace) = refusal_trace
+        {
+            trace.health_seen.notified().await;
+            if trace.http_requests.load(Ordering::Relaxed) != 1 {
+                return Err(shape(
+                    "expected exactly one HTTP startup probe before tools/call",
+                ));
+            }
+        }
         stdin
             .write_all(format!("{message}\n").as_bytes())
             .await
@@ -246,6 +283,8 @@ async fn exchange(child: &mut Child, invocation: &Value) -> Result<Value, Driver
 pub(super) struct DiscoveryTrace {
     requests: AtomicUsize,
     authenticated: AtomicUsize,
+    http_requests: AtomicUsize,
+    health_seen: Notify,
 }
 
 impl DiscoveryTrace {
@@ -274,6 +313,7 @@ pub(super) async fn stub_target(
         let trace = Arc::clone(&target_trace);
         let bearer = bearer.clone();
         let service = service_fn(move |request: Request<Incoming>| {
+            trace.http_requests.fetch_add(1, Ordering::Relaxed);
             let (parts, incoming) = request.into_parts();
             let header = |name| {
                 parts
@@ -294,8 +334,13 @@ pub(super) async fn stub_target(
                         (401, Bytes::from_static(b"{}"))
                     }
                 }
-                ("GET", "/api/health" | "/api/mcp/bridge/tool-timeouts")
-                | ("POST", "/api/mcp/bridge/ready") => (200, Bytes::from_static(b"{}")),
+                ("GET", "/api/health") => {
+                    trace.health_seen.notify_one();
+                    (200, Bytes::from_static(b"{}"))
+                }
+                ("GET", "/api/mcp/bridge/tool-timeouts") | ("POST", "/api/mcp/bridge/ready") => {
+                    (200, Bytes::from_static(b"{}"))
+                }
                 _ => (404, Bytes::from_static(b"{}")),
             };
             async move {
@@ -312,4 +357,36 @@ pub(super) async fn stub_target(
         serve_http1(stream, service)
     });
     Ok((target, trace))
+}
+
+#[tokio::test]
+async fn mux_stdio_unbound_mutations_refuse_locally() {
+    let window = super::open_window();
+    let structured = json!({
+        "success": false,
+        "error_code": "session_credential_unbound",
+        "error": RUST_UNBOUND,
+    });
+    let expected = json!({
+        "jsonrpc": "2.0",
+        "id": CALL_ID,
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(&structured).expect("encode refusal"),
+            }],
+            "isError": false,
+            "structuredContent": structured,
+        },
+    });
+    for name in UNBOUND_MUX_CASES {
+        let (_, case) = super::v3_case(&format!("{name}.json"));
+        let observation = observe_gmcp(&case, &window, None)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(
+            observation.response == expected,
+            "wrong local refusal for {name}"
+        );
+    }
 }
