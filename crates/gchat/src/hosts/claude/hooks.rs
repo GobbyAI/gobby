@@ -109,6 +109,7 @@ async fn hook(chat: Option<&Chat>, input: &Value) -> Value {
                 "UserPromptSubmit" => chat.prompt_hook(&turn).await,
                 "PostToolUse" => chat.tool_hook(&turn, input).await,
                 "PreCompact" => chat.compaction_hook(&turn, input).await,
+                "Stop" => chat.stop_hook(&turn, input).await,
                 _ => json!({}),
             }
         }
@@ -228,6 +229,27 @@ impl Chat {
             agent => self.page_apart(turn, agent, parts).await,
         };
         answer("PreCompact", context)
+    }
+
+    /// Of the CLI's input only `stop_hook_active` goes on: the rest could name what Gobby
+    /// alone says about a turn. Queued context waits for the next prompt.
+    async fn stop_hook(&self, turn: &Turn, input: &Value) -> Value {
+        let Ok(hooks) = turn.callbacks.hooks(&turn.request_id) else {
+            return json!({});
+        };
+        match hooks.may_stop(input["stop_hook_active"] == true).await {
+            Ok(context) => {
+                let parts = context.take().into_iter().collect();
+                answer("Stop", self.page_apart(turn, None, parts).await)
+            }
+            Err(reason) => {
+                let mut held = json!({"decision": "block"});
+                if let Some(reason) = reason {
+                    held["reason"] = reason.into();
+                }
+                held
+            }
+        }
     }
 
     /// Take what fits one answer. Nothing is stored before Claude has the answer.
