@@ -434,8 +434,9 @@ async fn cancelled_agy_start_retains_its_watchdog_until_reap() -> Result<()> {
     };
     let mut fixture = Fixture::new("")?;
     let host = Arc::get_mut(&mut fixture.host).expect("fixture owns AGY host");
-    let watchdog = HeldWatchdog::new(&host.config.watchdog_executable)?;
-    host.config.watchdog_executable = watchdog.executable();
+    let config = Arc::get_mut(&mut host.config).context("fixture owns AGY launch config")?;
+    let watchdog = HeldWatchdog::new(&config.watchdog_executable)?;
+    config.watchdog_executable = watchdog.executable();
     let request = request();
     let launch = || -> Result<ProviderLaunch> {
         let mut launch = fixture.launch();
