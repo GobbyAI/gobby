@@ -18,7 +18,7 @@ use serde_json::Value;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::super::broker::Batch;
-use super::{NativeWs, Op, RESTART};
+use super::{NativeWs, Op, RESTART, Refusal};
 
 /// Events one worker binding may have half received. One more drops the oldest.
 const MAX_OPEN_SETS: usize = 16;
@@ -346,24 +346,33 @@ impl NativeWs {
             .is_some_and(|terminal| terminal.current().is_none())
     }
 
-    /// The restamper of `generation`, once `token` passes and the generation is current.
+    /// The restamper of `generation`, or none when this daemon restamps nothing. A stale proof
+    /// or generation is refused here, so none of its events is ever staged unstamped.
     pub(in crate::websocket) fn restamper(
         &self,
         token: &str,
         generation: &str,
-    ) -> Option<Restamper> {
-        let terminal = self.terminal.clone()?;
+    ) -> Result<Option<Restamper>, Refusal> {
+        let Some(terminal) = self.terminal.clone() else {
+            return Ok(None);
+        };
         let state = self.lock_state();
-        let binding = state
+        if !self.authorizes(token) {
+            return Err(Refusal::Proof);
+        }
+        let Some(binding) = state
             .binding
             .as_ref()
-            .filter(|binding| binding.generation == generation && self.authorizes(token))?;
-        Some(Restamper {
+            .filter(|binding| binding.generation == generation)
+        else {
+            return Err(Refusal::Stale);
+        };
+        Ok(Some(Restamper {
             native: self.clone(),
             generation: generation.to_owned(),
             terminal,
             sets: Arc::clone(&binding.sets),
-        })
+        }))
     }
 
     /// Stamps and queues one event. The caller holds the state lock.

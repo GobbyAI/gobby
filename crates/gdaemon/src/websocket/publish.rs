@@ -151,7 +151,11 @@ async fn publish(
     if oversized {
         return status_only(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let staged = match native.restamper(token, &request.generation) {
+    let restamper = match native.restamper(token, &request.generation) {
+        Ok(restamper) => restamper,
+        Err(refusal) => return status_only(refusal.status()),
+    };
+    let staged = match restamper {
         // Rebuilding an event scales with the event, so it leaves the worker too.
         Some(restamper) => {
             let ops = request.ops;
