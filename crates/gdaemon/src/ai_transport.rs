@@ -177,6 +177,36 @@ impl Resolve for SystemResolver {
     }
 }
 
+pub(crate) async fn validate_destination(
+    destination: &Destination,
+    resolver: &dyn Resolve,
+) -> Result<Vec<SocketAddr>, TransportError> {
+    let origin = &destination.origin;
+    let peers = match &origin.host {
+        Host::Ip(ip) => vec![SocketAddr::new(*ip, origin.port)],
+        Host::Name(name) => {
+            let mut answers = resolver
+                .resolve(name, origin.port)
+                .await
+                .map_err(|_| connect(RESOLVE_FAILED))?;
+            for answer in &mut answers {
+                answer.set_port(origin.port);
+            }
+            answers
+        }
+    };
+    if peers.is_empty() {
+        return Err(connect(RESOLVE_FAILED));
+    }
+    if !peers
+        .iter()
+        .all(|peer| peer_in_scope(destination.peers, peer.ip()))
+    {
+        return Err(other(REFUSED_PEER));
+    }
+    Ok(peers)
+}
+
 /// The granted, closable HTTP/1.1 transport.
 pub struct AiHttpTransport {
     destinations: Vec<Destination>,
@@ -274,31 +304,7 @@ impl AiHttpTransport {
     }
 
     async fn connect(&self, destination: &Destination) -> Result<TcpStream, TransportError> {
-        let origin = &destination.origin;
-        let peers = match &origin.host {
-            Host::Ip(ip) => vec![SocketAddr::new(*ip, origin.port)],
-            Host::Name(name) => {
-                let mut answers = self
-                    .resolver
-                    .resolve(name, origin.port)
-                    .await
-                    .map_err(|_| connect(RESOLVE_FAILED))?;
-                for answer in &mut answers {
-                    answer.set_port(origin.port);
-                }
-                answers
-            }
-        };
-        if peers.is_empty() {
-            return Err(connect(RESOLVE_FAILED));
-        }
-        if !peers
-            .iter()
-            .all(|peer| peer_in_scope(destination.peers, peer.ip()))
-        {
-            return Err(other(REFUSED_PEER));
-        }
-        for peer in peers {
+        for peer in validate_destination(destination, self.resolver.as_ref()).await? {
             if let Ok(stream) = TcpStream::connect(peer).await {
                 return Ok(stream);
             }
