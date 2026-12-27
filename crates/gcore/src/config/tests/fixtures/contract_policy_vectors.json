@@ -2530,7 +2530,7 @@
     },
     {
       "activation": "live",
-      "export": "plain",
+      "export": "skip",
       "identityField": null,
       "key": "mcp_client_proxy.description_output_bytes",
       "public": "plain",
@@ -2538,7 +2538,7 @@
     },
     {
       "activation": "live",
-      "export": "plain",
+      "export": "skip",
       "identityField": null,
       "key": "mcp_client_proxy.description_prompt_bytes",
       "public": "plain",
