@@ -403,23 +403,28 @@ fn configured_close_branch_policy_change_during_decision_stales_close() -> Resul
         let mut request = envelope();
         request.project_path = Some(repo);
         request.commit_sha = Some(&linked);
-        let evaluator = Gated::write(
-            &client,
-            &pool,
-            1,
-            "UPDATE rule_definitions
-             SET definition_json = jsonb_set(definition_json,
-                 '{effects,0,value,integration_branch}', '\"new-delivery\"')
-             WHERE name = 'synthetic-integration'"
-                .to_owned(),
-        );
-        let outcome = finalize_close_envelope(&pool, &request, &evaluator, None).await;
-        assert_eq!(evaluator.seen(), Some(Seen::Write(Ok(1))));
-        assert!(
-            matches!(outcome, Err(super::CloseRefusal::Stale(_))),
-            "{outcome:?}"
-        );
-        assert!(!closed(&client, CHILD).await?.0);
+        // A retarget to the same tip and a retarget to an invalid setting both stale the
+        // old decision. The latter would be a malformed-setting refusal on a fresh close.
+        for value in ["'\"new-delivery\"'", "'null'"] {
+            let evaluator = Gated::write(
+                &client,
+                &pool,
+                1,
+                format!(
+                    "UPDATE rule_definitions
+                     SET definition_json = jsonb_set(definition_json,
+                         '{{effects,0,value,integration_branch}}', {value})
+                     WHERE name = 'synthetic-integration'"
+                ),
+            );
+            let outcome = finalize_close_envelope(&pool, &request, &evaluator, None).await;
+            assert_eq!(evaluator.seen(), Some(Seen::Write(Ok(1))));
+            assert!(
+                matches!(outcome, Err(super::CloseRefusal::Stale(_))),
+                "changed to {value}: {outcome:?}"
+            );
+            assert!(!closed(&client, CHILD).await?.0);
+        }
         Ok(())
     })
 }
