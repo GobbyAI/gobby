@@ -15,23 +15,14 @@ pub use gobby_core::periodic::{
 };
 
 /// Native steps that, once bound, carry their own error rule instead of the Python step's:
-/// `(group, step, skip_rest_on_error, error_scope)`. For registered owners, use the key constants
-/// from [`super::natives::NATIVE_STEPS`] so a rename fails to compile.
-pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[
-    (
-        super::agent_monitor::GROUP,
-        super::run_recovery::RUN_RECOVERY_STEP,
-        false,
-        super::run_recovery::RUN_RECOVERY_SCOPE,
-    ),
-    // The bound sweep still runs after a failed monitor step or a worker short-circuit.
-    (
-        super::agent_monitor::GROUP,
-        "acknowledged-stale-sweep",
-        false,
-        "acknowledged-stale-sweep",
-    ),
-];
+/// `(group, step, skip_rest_on_error, error_scope)`. Keys use the same constants that
+/// [`super::natives::NATIVE_STEPS`] registers, so a rename fails to compile.
+pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[(
+    super::agent_monitor::GROUP,
+    super::run_recovery::RUN_RECOVERY_STEP,
+    false,
+    super::run_recovery::RUN_RECOVERY_SCOPE,
+)];
 
 /// A group's cadence when the driver times it itself: a native-only group, or the fallback
 /// for an op group whose iteration ended with no Python result.
@@ -88,6 +79,33 @@ pub struct GroupSpec {
 }
 
 impl GroupSpec {
+    /// Resolves build eligibility and the first delay from the native admission's startup
+    /// epoch. `None` means the group is disabled for this start.
+    pub fn native_first_run(&self, epoch: &ConfigEpoch) -> Option<Duration> {
+        let rule = super::steps::native_schedule_rule(&self.group);
+        let enabled = rule
+            .enabled_key
+            .and_then(|key| epoch.active_values.get(key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        if !enabled {
+            return None;
+        }
+        let first_run = if rule.first_run_from_interval {
+            rule.interval(epoch).unwrap_or(self.cadence.first_run)
+        } else {
+            self.cadence.first_run
+        };
+        Some(first_run)
+    }
+
+    /// Resolves the group's fallback delay from the epoch captured for this native attempt.
+    pub(crate) fn native_interval(&self, epoch: &ConfigEpoch) -> Duration {
+        super::steps::native_schedule_rule(&self.group)
+            .interval(epoch)
+            .unwrap_or(self.cadence.next)
+    }
+
     /// The `skip_rest_on_error` and `error_scope` of this group's native segment for `step`.
     pub(crate) fn native_error_rule(&self, step: &str) -> Option<(bool, &str)> {
         self.segments.iter().find_map(|segment| match segment {

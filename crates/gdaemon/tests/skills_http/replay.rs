@@ -11,6 +11,7 @@ use gobby_core::admission::AgentClaims;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -125,11 +126,14 @@ const DEFAULTS: &[(&str, &[u8])] = &[(
 struct LiveBrowser(AgentClaims);
 
 impl CapabilityLiveness for LiveBrowser {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
         Box::pin(async move {
-            claims.session_id == self.0.session_id
+            Ok(claims.session_id == self.0.session_id
                 && claims.agent_run_id == self.0.agent_run_id
-                && claims.project_id == self.0.project_id
+                && claims.project_id == self.0.project_id)
         })
     }
 }

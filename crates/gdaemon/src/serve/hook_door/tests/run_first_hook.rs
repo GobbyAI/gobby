@@ -66,11 +66,19 @@ fn a_replayed_first_hook_of_a_run_changes_no_conversation() -> Result<()> {
 /// Control for the row above, passes on RED: the same replay runs once the stored row holds its
 /// conversation. A queued tool decision is dropped and never runs.
 #[test]
+#[allow(clippy::print_stderr)]
 fn a_replayed_hook_of_a_run_uses_the_row_of_its_conversation() -> Result<()> {
     each_hook(|named| {
         let after = replayed(named, CONVERSATION, Some(OWN))?;
-        Ok(after.ran == (named.2 != "PreToolUse")
-            && after.sessions == [(OWN.to_owned(), CONVERSATION.to_owned())])
+        let holds = after.ran == (named.2 != "PreToolUse")
+            && after.sessions == [(OWN.to_owned(), CONVERSATION.to_owned())];
+        if !holds {
+            eprintln!(
+                "{} {}: ran {}, queued {}, sessions {:?}, drain took {:?}",
+                named.0, named.2, after.ran, after.queued, after.sessions, after.took
+            );
+        }
+        Ok(holds)
     })
 }
 
@@ -135,6 +143,8 @@ struct After {
     queued: bool,
     /// Every stored session with its conversation.
     sessions: Vec<(String, String)>,
+    /// How long the drain took.
+    took: std::time::Duration,
 }
 
 /// Queues the hook `named` of [`CONVERSATION`] and runs the recovery drain, with `stored` as the
@@ -168,6 +178,7 @@ fn replayed_after(
             fixture.inbox.join(format!("{ENVELOPE}.json")),
             serde_json::to_vec(&envelope)?,
         )?;
+        let started = std::time::Instant::now();
         fixture
             .recovery()?
             .step
@@ -184,7 +195,9 @@ fn replayed_after(
             )
             .await
             .map_err(|error| anyhow::anyhow!("inbox recovery failed: {error:?}"))?;
+        let took = started.elapsed();
         let after = After {
+            took,
             ran: Ledger::new(fixture.inbox.clone())
                 .is_processed(ENVELOPE)
                 .await?,

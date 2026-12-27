@@ -86,6 +86,16 @@ pub(crate) fn retire_unreferenced_path_versions(
     project: &str,
     path: &str,
 ) -> anyhow::Result<RetireReport> {
+    retire_path(graph, conn, project, path, None)
+}
+
+pub(super) fn retire_path(
+    graph: &mut CodeGraph<'_>,
+    conn: &mut impl GenericClient,
+    project: &str,
+    path: &str,
+    lease: Option<&db::IndexLease>,
+) -> anyhow::Result<RetireReport> {
     if graph.project_id() != project {
         return Err(NamespaceMismatch {
             project: project.to_string(),
@@ -100,9 +110,12 @@ pub(crate) fn retire_unreferenced_path_versions(
         &referenced_hashes(conn, &project_param, path)?,
     );
     for hash in &plan.retired_hashes {
-        retire_version(graph, conn, &project_param, path, hash)?;
+        retire_version(graph, conn, &project_param, path, hash, lease)?;
     }
     if plan.delete_file_node {
+        if let Some(lease) = lease {
+            admit_retirement(conn, lease)?;
+        }
         graph.delete_bare_file_node(path)?;
     }
     Ok(RetireReport {
@@ -120,6 +133,37 @@ pub(crate) fn retire_version(
     project: &uuid::Uuid,
     path: &str,
     hash: &str,
+    lease: Option<&db::IndexLease>,
+) -> anyhow::Result<()> {
+    if let Some(lease) = lease {
+        let mut tx = conn.transaction()?;
+        // The leased caller uses a top-level client. Set the isolation explicitly
+        // so the epoch read sees a fresh snapshot after acquiring the fence.
+        tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
+        lease.guard(&mut tx)?;
+        reset_retired_version(&mut tx, project, path, hash)?;
+        lease.check()?;
+        tx.commit()?;
+        admit_retirement(conn, lease)?;
+    } else {
+        reset_retired_version(conn, project, path, hash)?;
+    }
+    graph.delete_content_version(path, hash)
+}
+
+fn admit_retirement(conn: &mut impl GenericClient, lease: &db::IndexLease) -> anyhow::Result<()> {
+    let mut tx = conn.transaction()?;
+    tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
+    lease.guard(&mut tx)?;
+    tx.rollback()?;
+    lease.check()
+}
+
+fn reset_retired_version(
+    conn: &mut impl GenericClient,
+    project: &uuid::Uuid,
+    path: &str,
+    hash: &str,
 ) -> anyhow::Result<()> {
     // The row stops claiming a graph copy before the copy goes, so a failure between the two
     // leaves the version pending rather than marked projected with nothing behind it.
@@ -130,7 +174,7 @@ pub(crate) fn retire_version(
         &[project, &path, &hash],
     )
     .with_context(|| format!("reset graph_synced of retired version {path}@{hash}"))?;
-    graph.delete_content_version(path, hash)
+    Ok(())
 }
 
 /// True when `ctx` indexes an overlay. Only overlay namespaces retire versions on events; a
@@ -151,7 +195,7 @@ pub(crate) fn retire_after_event(
     if !retires_on_events(ctx) {
         return Ok(());
     }
-    let report = retire_unreferenced_path_versions(graph, conn, &ctx.project_id, path)?;
+    let report = retire_path(graph, conn, &ctx.project_id, path, ctx.index_lease.as_ref())?;
     if !report.retired_hashes.is_empty() {
         log::debug!(
             "retired {} unreferenced graph version(s) of {path} in {} (file node deleted: {})",

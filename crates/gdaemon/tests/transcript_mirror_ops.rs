@@ -4,7 +4,9 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::lifecycle::worker_exchange::ExchangeDriver;
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use gobby_daemon::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
@@ -52,6 +54,17 @@ struct Rig {
     _driver: ExchangeDriver,
 }
 
+/// A pool that never connects: the mirror only reads its lease.
+fn pool() -> Arc<Pool> {
+    let settings = PoolSettings {
+        max_size: 2,
+        application_name: "gobby-gdaemon-transcript-mirror-test".into(),
+        acquire_timeout: Duration::from_secs(1),
+    };
+    let pool = Pool::build("postgresql://unused@127.0.0.1/unused", settings);
+    Arc::new(pool.expect("build without connecting"))
+}
+
 fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
     let (seen_tx, seen) = mpsc::unbounded_channel();
     let worker = ScriptedWorker {
@@ -63,7 +76,7 @@ fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
     let (driver, client) = ExchangeDriver::spawn(worker, session, retire.clone());
     let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
     Rig {
-        mirror: WorkerTranscriptMirror::new(WorkerOps::new(watch::channel(Some(ops)).1)),
+        mirror: WorkerTranscriptMirror::new(pool(), WorkerOps::new(watch::channel(Some(ops)).1)),
         seen,
         _driver: driver,
     }
@@ -152,8 +165,10 @@ async fn transcript_mirror_ops_send_python_call_shapes() {
 
 #[tokio::test]
 async fn transcript_mirror_ops_without_an_owner_are_unavailable() {
-    let detached =
-        WorkerTranscriptMirror::<ScriptedWorker>::new(WorkerOps::new(watch::channel(None).1));
+    let detached = WorkerTranscriptMirror::<ScriptedWorker>::new(
+        pool(),
+        WorkerOps::new(watch::channel(None).1),
+    );
     assert_eq!(
         detached.retry_transcript_deliveries(SESSION).await,
         Err(MirrorError::SeamUnavailable)

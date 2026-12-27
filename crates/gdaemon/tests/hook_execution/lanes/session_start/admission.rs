@@ -262,6 +262,35 @@ fn activated(hub: &Hub, delivery: &Delivery) -> Result<String> {
     Ok(Value::Object(outcome.response).to_string())
 }
 
+#[test]
+fn session_start_resolves_the_reported_model_in_its_provider_catalog() -> Result<()> {
+    for (reported, expected) in [
+        ("unknown-model", "unknown-model"),
+        ("unknown", "original-model"),
+        (" fixturealias ", "fixture-model-1"),
+    ] {
+        let hub = start_hub()?;
+        let cli = Cli::own()?;
+        cli.stores(&hub, "claude", CANONICAL, EXTERNAL, "active")?;
+        sql(
+            &hub,
+            &format!(
+                r#"UPDATE sessions SET model = 'original-model' WHERE id = '{CANONICAL}';
+                   INSERT INTO provider_model_capabilities
+                     (provider, canonical_model, display_name, aliases, generation, provenance)
+                   VALUES ('codex', 'other-model-1', 'Other', '["fixturealias","unknown"]', 1, '{{}}'),
+                          ('claude', 'fixture-model-1', 'Fixture', '["fixturealias"]', 1, '{{}}')"#
+            ),
+        )?;
+        answer(
+            &hub,
+            &start(&hub, cli, "startup", json!({"model": reported})),
+        )?;
+        assert_eq!(session(&hub, CANONICAL)?["model"], expected, "{reported}");
+    }
+    Ok(())
+}
+
 /// The transcript Claude writes for `EXTERNAL` in the project.
 fn claude_transcript(hub: &Hub) -> Result<PathBuf> {
     let project: String = hub
@@ -633,13 +662,18 @@ fn a_compact_start_deletes_its_empty_ghost() -> Result<()> {
     let hub = start_hub()?;
     let cli = Cli::own()?;
     cli.stores(&hub, "claude", CANONICAL, EXTERNAL, "expired")?;
-    hub.variables(CANONICAL, &json!({"handoff_source": "compact"}))?;
+    let carried = json!([["fixture", "waiting context"]]);
+    hub.variables(
+        CANONICAL,
+        &json!({"handoff_source": "compact", "_carried_context": carried}),
+    )?;
     cli.stores(&hub, "claude", SIBLING, "ghost", "active")?;
     transcribed(&hub)?;
     let compacted = compact(&hub, cli, json!({}))?;
     assert_compact_activated(&hub, &compacted)?;
     assert_eq!(session(&hub, CANONICAL)?["status"], "active");
     assert_eq!(row(&hub, "sessions", "id", SIBLING)?, None);
+    assert_eq!(variables(&hub, CANONICAL)?["_carried_context"], carried);
     Ok(())
 }
 
@@ -1891,6 +1925,10 @@ fn a_proven_seats_clear_retires_its_predecessor() -> Result<()> {
     let seat = Seat::launch(&hub)?;
     seat.cli
         .stores(&hub, "codex", CANONICAL, "cleared", "active")?;
+    hub.variables(
+        CANONICAL,
+        &json!({"_carried_context_systemMessage": [["fixture", "waiting context"]]}),
+    )?;
     let (id, rollout) = cleared_thread(&hub)?;
     answer(&hub, &clear(&hub, seat.cli, &id, &rollout, seat.cli))?;
     assert_eq!(session(&hub, CANONICAL)?["status"], "expired");
@@ -1899,6 +1937,7 @@ fn a_proven_seats_clear_retires_its_predecessor() -> Result<()> {
     assert_eq!(facts["_agent_type"], "default");
     assert_eq!(facts["_clear_identity_reset"], true);
     assert_eq!(facts["parent_turn_seq"], 0);
+    assert_eq!(facts["_carried_context_systemMessage"], Value::Null);
     // The clear bind's own mark: gsessions clear_lineage.rs:53-56 and :144-147 are the only
     // writers of this key in crates/ (Python `_terminal_lineage.py`). The successor's parent
     // stays null whether the bind runs or not, so the parent link witnesses nothing.

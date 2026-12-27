@@ -56,7 +56,6 @@ class TerminalHostConfig(BaseModel):
         default=6.0,
         gt=0,
         le=30,
-        allow_inf_nan=False,
         description=(
             "Control write admission and acknowledgement budgets in seconds. "
             "The acknowledgement budget also includes the batch's longest scheduled delay."

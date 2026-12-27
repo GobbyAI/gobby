@@ -30,7 +30,7 @@ pub fn build_command(
     env: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
     Ok(match payload.provider.as_str() {
-        "claude" => claude_argv(payload, cwd, sandbox_launch)?,
+        "claude" => claude_argv(payload, cwd, gobby_home, sandbox_launch, env)?,
         "codex" => codex_argv(payload, cwd, gobby_home, sandbox_launch, env),
         "grok" => grok_argv(payload, cwd),
         "droid" => droid_argv(payload, cwd),
@@ -42,7 +42,9 @@ pub fn build_command(
 fn claude_argv(
     payload: &SpawnPayload,
     cwd: &Path,
+    gobby_home: &Path,
     sandbox_launch: &SandboxLaunch,
+    env: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
     let mut argv = vec!["claude".to_string()];
     match non_empty(&payload.resume_session_id) {
@@ -58,8 +60,11 @@ fn claude_argv(
         argv.push("--strict-mcp-config".into());
     }
     // The preflighted sandbox arguments outrank caller arguments.
-    let (settings, passthrough) =
-        managed_claude_settings([&payload.provider_args, &sandbox_launch.provider_args])?;
+    let (settings, passthrough) = managed_claude_settings(
+        [&payload.provider_args, &sandbox_launch.provider_args],
+        gobby_home,
+        env,
+    )?;
     push_pair(&mut argv, "--settings", &settings);
     argv.extend(passthrough);
     push_prompt(&mut argv, &payload.prompt);
@@ -70,17 +75,24 @@ fn claude_argv(
 /// into one payload, then applies the managed keys on top: a node launch always runs inside
 /// SRT, so Claude's own sandbox stays off, and every managed launch disables idle compaction.
 /// Returns the compact payload and the remaining arguments in their original order.
-fn managed_claude_settings(arg_lists: [&[String]; 2]) -> Result<(String, Vec<String>)> {
+fn managed_claude_settings(
+    arg_lists: [&[String]; 2],
+    gobby_home: &Path,
+    launch_env: &BTreeMap<String, String>,
+) -> Result<(String, Vec<String>)> {
     let mut settings = Value::Object(Map::new());
     let mut passthrough = Vec::new();
     for args in arg_lists {
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            if arg != "--settings" {
+            let raw = if arg == "--settings" {
+                args.next().context("Claude --settings has no value")?
+            } else if let Some(raw) = arg.strip_prefix("--settings=") {
+                raw
+            } else {
                 passthrough.push(arg.clone());
                 continue;
-            }
-            let raw = args.next().context("Claude --settings has no value")?;
+            };
             let payload: Value = serde_json::from_str(raw)
                 .context("Claude --settings must be an inline JSON object")?;
             if !payload.is_object() {
@@ -89,10 +101,52 @@ fn managed_claude_settings(arg_lists: [&[String]; 2]) -> Result<(String, Vec<Str
             merge_settings(&mut settings, payload);
         }
     }
+    if let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) {
+        env.remove("GOBBY_AGENT_API_TOKEN");
+    }
     merge_settings(
         &mut settings,
         json!({"sandbox": {"enabled": false}, "idleCompaction": false}),
     );
+    let mut env = Map::new();
+    for key in [
+        "GOBBY_IS_SPAWNED_AGENT",
+        "GOBBY_AGENT_RUN_ID",
+        "GOBBY_SESSION_ID",
+        "GOBBY_PROJECT_ID",
+    ] {
+        let value = launch_env
+            .get(key)
+            .with_context(|| format!("Claude launch is missing {key}"))?;
+        env.insert(key.into(), json!(value));
+    }
+    for key in [
+        "GOBBY_DAEMON_URL",
+        "GOBBY_PORT",
+        "GOBBY_DAEMON_PORT",
+        "GOBBY_SOURCE",
+        "GOBBY_SHUTDOWN_HOOK_ALLOW_SECONDS",
+    ] {
+        env.insert(
+            key.into(),
+            json!(launch_env.get(key).map_or("", String::as_str)),
+        );
+    }
+    let home = gobby_home
+        .to_str()
+        .context("Claude launch home must be UTF-8")?;
+    anyhow::ensure!(!home.is_empty(), "Claude launch home is empty");
+    for (key, value) in [
+        ("GOBBY_HOME", home),
+        ("GOBBY_HOOKS_DISABLED", "0"),
+        ("CLAUDE_CODE_SHELL_PREFIX", ""),
+        ("CLAUDE_CODE_SIMPLE", "0"),
+        ("CLAUDE_CODE_SAFE_MODE", "0"),
+    ] {
+        env.insert(key.into(), json!(value));
+    }
+    let managed = json!({"disableAllHooks": false, "env": env});
+    merge_settings(&mut settings, managed);
     Ok((serde_json::to_string(&settings)?, passthrough))
 }
 
@@ -267,7 +321,12 @@ fn agy_argv(payload: &SpawnPayload, cwd: &Path) -> Vec<String> {
     push_optional(&mut argv, "--model", &payload.model);
     push_optional(&mut argv, "--effort", &payload.reasoning_effort);
     if !payload.prompt.is_empty() {
-        push_pair(&mut argv, "--print", &payload.prompt);
+        let prompt_flag = if payload.execution_mode.as_deref() == Some("interactive") {
+            "--prompt-interactive"
+        } else {
+            "--print"
+        };
+        push_pair(&mut argv, prompt_flag, &payload.prompt);
     }
     argv.push("--sandbox=false".into());
     argv

@@ -1,8 +1,6 @@
 //! Dormant WebSocket chat turn and cleanup. The host supplies resolved identities and effects.
 
-use std::future::poll_fn;
 use std::sync::Arc;
-use std::task::Poll;
 
 use chrono::Utc;
 use gobby_core::family::websocket::{
@@ -11,16 +9,22 @@ use gobby_core::family::websocket::{
 use gobby_core::route_family::BoxFut;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::lifecycle::{LifecycleDecision, LifecycleEvent};
-use crate::speech::ChatSpeech;
-use crate::turn_hooks::{ContextQueue, TurnHooks, TurnPolicy, response_context};
+use crate::lifecycle::LifecycleEvent;
+use crate::turn_hooks::{ContextQueue, TurnHooks, TurnPolicy};
+pub use crate::turn_output::TurnOutput;
+use crate::turn_output::{TurnNotifications, TurnStreamError};
+use crate::turn_storage::{TurnMetadata, TurnStore, WriteResult};
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, ChatState, LiveConversation, caller_permits};
-use crate::ws_lifecycle::{LifecycleCall, blocked_reason, live_provider};
+use crate::ws_lifecycle::{LIFECYCLE_DEADLINE, live_provider};
+
+mod run;
+use run::{Cancellation, TurnControl, run_turn, signal_cancellation};
 
 pub(crate) const fn turn_claim(message_type: &'static str) -> WsClaim {
     WsClaim {
@@ -29,13 +33,14 @@ pub(crate) const fn turn_claim(message_type: &'static str) -> WsClaim {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TurnIdentity {
     pub conversation_id: String,
     pub project_id: String,
     pub session_id: String,
 }
 
+#[derive(Clone)]
 pub struct TurnRequest {
     pub target: TurnIdentity,
     pub request_id: String,
@@ -50,6 +55,7 @@ pub struct TurnRequest {
     pub injected_context: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct TurnSession {
     pub config: LiveConfig,
     pub message_id: String,
@@ -67,17 +73,19 @@ pub struct TurnChunk {
 
 #[derive(Serialize)]
 pub struct TurnUsage {
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_input_tokens: u64,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_input_tokens: Option<u64>,
 }
 
 pub struct TurnCompletion {
     pub sdk_session_id: String,
     pub tool_calls_count: u64,
     pub usage: Option<TurnUsage>,
+    pub context_window: Option<u64>,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,17 +101,56 @@ pub enum TurnEnd {
 /// This slice uses fixture hosts. Identity lookup is read-only. All other methods
 /// receive a resolved, caller-authorized identity.
 pub trait TurnHost: Send + Sync {
-    fn resolve(&self, conversation: &str, session_hint: Option<&str>) -> Option<TurnIdentity>;
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>>;
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String>;
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>>;
+
+    /// Bind a storage generation to the prepared native host for this turn.
+    fn storage_owner(&self, _target: &TurnIdentity) -> Option<crate::hosts::state::StorageOwner> {
+        None
+    }
+
+    /// Reports whether preparation started a new native host session.
+    fn prepare_with_host_status<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        Box::pin(async move { self.prepare(request).await.map(|session| (session, false)) })
+    }
+
+    /// Prepare a Web turn with its requested effort, atomically in native hosts.
+    fn prepare_with_effort<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        _effort: Option<&'a str>,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        self.prepare_with_host_status(request)
+    }
+
+    /// Select a model on the current host before preparing the Web turn again.
+    fn switch_turn_model<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Err("Model selection is unavailable".into()) })
+    }
 
     fn stream<'a>(
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>>;
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>>;
 
-    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String>;
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>>;
 
     /// The model the live session runs, when the host knows it.
     fn live_model(&self, _target: &TurnIdentity) -> Option<String> {
@@ -114,47 +161,6 @@ pub trait TurnHost: Send + Sync {
     /// a rule during a turn.
     fn tool_policy(&self, _target: &TurnIdentity) -> TurnPolicy {
         TurnPolicy::default()
-    }
-}
-
-pub struct TurnOutput<'a> {
-    sender: &'a dyn WsSender,
-    request: &'a TurnRequest,
-    session: &'a TurnSession,
-    hooks: &'a TurnHooks,
-    text: String,
-}
-
-impl TurnOutput<'_> {
-    /// The turn's hooks, which a client callback can own.
-    pub fn hooks(&self) -> TurnHooks {
-        self.hooks.clone()
-    }
-
-    pub async fn chunk(&mut self, chunk: TurnChunk) -> Result<(), WsHandlerError> {
-        self.text.push_str(&chunk.content);
-        let mut frame = self.stream_frame(false, &chunk.content);
-        frame["content_blocks"] = json!(chunk.content_blocks);
-        send(self.sender, frame).await
-    }
-
-    fn stream_frame(&self, done: bool, content: &str) -> Value {
-        json!({
-            "type": "chat_stream", "conversation_id": self.request.target.conversation_id,
-            "request_id": self.request.request_id, "message_id": self.session.message_id,
-            "content": content, "done": done,
-        })
-    }
-
-    async fn done(&self, completion: TurnCompletion) -> Result<(), WsHandlerError> {
-        let mut frame = self.stream_frame(true, "");
-        frame["session_ref"] = json!(self.session.session_ref);
-        frame["sdk_session_id"] = json!(completion.sdk_session_id);
-        frame["tool_calls_count"] = json!(completion.tool_calls_count);
-        if let Some(usage) = completion.usage {
-            frame["usage"] = json!(usage);
-        }
-        send(self.sender, frame).await
     }
 }
 
@@ -171,24 +177,41 @@ pub(crate) enum TurnOwner {
 pub(crate) struct ActiveTurn {
     owner: TurnOwner,
     target: TurnIdentity,
+    token: Arc<()>,
     task: JoinHandle<()>,
+    cancellation: watch::Sender<Option<Cancellation>>,
+    finished: watch::Receiver<()>,
 }
 
 impl ActiveTurn {
     pub(crate) fn is_running_for(&self, target: &TurnIdentity) -> bool {
         self.target == *target && !self.task.is_finished()
     }
+
+    pub(crate) fn matches_delivery(&self, target: &TurnIdentity, token: &Arc<()>) -> bool {
+        self.is_running_for(target) && Arc::ptr_eq(&self.token, token)
+    }
 }
 
 impl Drop for ActiveTurn {
     fn drop(&mut self) {
-        self.task.abort();
+        signal_cancellation(&self.cancellation, Cancellation::Shutdown);
     }
 }
 
 impl ChatRuntime {
     pub fn with_turn_host(mut self, host: Arc<dyn TurnHost>) -> Self {
         self.turn_host = Some(host);
+        self
+    }
+
+    /// Supply the session database and status sink for native turn storage.
+    pub fn with_turn_storage(
+        mut self,
+        pool: Arc<gobby_core::postgres_pool::Pool>,
+        status_sink: Option<gobby_sessions::mutate::StatusSink>,
+    ) -> Self {
+        self.turn_store = Some(TurnStore::new(pool, status_sink));
         self
     }
 
@@ -209,11 +232,11 @@ impl ChatRuntime {
             "chat_message" => self.start_turn(connection, host, frame).await,
             "stop_chat" => self.stop_turn(connection, host.as_ref(), frame).await,
             "clear_chat" => {
-                self.clean_turn(connection, host.as_ref(), frame, TurnEnd::Clear)
+                self.clean_turn(connection, host, frame, TurnEnd::Clear)
                     .await
             }
             _ => {
-                self.clean_turn(connection, host.as_ref(), frame, TurnEnd::Delete)
+                self.clean_turn(connection, host, frame, TurnEnd::Delete)
                     .await
             }
         };
@@ -258,6 +281,20 @@ impl ChatRuntime {
             )
             .await;
         }
+        let effort = frame
+            .get("reasoning_effort")
+            .filter(|value| !value.is_null());
+        let effort = match effort {
+            Some(value) => match value.as_str().filter(|effort| {
+                !effort.is_empty()
+                    && effort.len() <= 16
+                    && effort.bytes().all(|byte| byte.is_ascii_lowercase())
+            }) {
+                Some(effort) => Some(effort),
+                None => return error(sender, request_id, "Invalid reasoning effort").await,
+            },
+            None => None,
+        };
         let content = field(frame, "content").unwrap_or_default();
         let blocks = frame.get("content_blocks").and_then(Value::as_array);
         if (content.trim().is_empty() && blocks.is_none_or(Vec::is_empty))
@@ -271,7 +308,13 @@ impl ChatRuntime {
             .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.clone()));
         let _guard = lock.lock().await;
-        let target = self.live_target(&id).or_else(|| host.resolve(&id, None));
+        let target = match self.live_target(&id) {
+            Some(target) => Some(target),
+            None => match host.resolve(&id, None).await {
+                Ok(target) => target,
+                Err(_) => return error(sender, request_id, "Chat target is unavailable").await,
+            },
+        };
         let Some(target) = target.filter(|target| {
             permits(connection, frame, &id, target) && self.active_target_matches(target)
         }) else {
@@ -298,9 +341,9 @@ impl ChatRuntime {
             content_blocks: blocks.cloned().unwrap_or_default(),
             pending: self.pending_configuration(&id),
             live_config: self.live_configuration(&id),
-            injected_context: None,
+            injected_context: field(frame, "inject_context").map(str::to_owned),
         };
-        self.start_authorized_turn(connection, host, id, request)
+        self.start_authorized_turn(connection, host, id, request, effort)
             .await
     }
 
@@ -310,14 +353,26 @@ impl ChatRuntime {
         host: &Arc<dyn TurnHost>,
         id: String,
         request: TurnRequest,
+        effort: Option<&str>,
     ) -> Result<(), WsHandlerError> {
-        let request_id = request.request_id.clone();
-        let owner = TurnOwner::Connection(connection.id);
+        let failure = chat_error_frame(
+            &request,
+            &request
+                .message_id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            "INTERNAL_ERROR",
+            "Failed to start chat session. Please try again.",
+        );
         let sender = Arc::clone(&connection.sender);
-        match self.launch_turn(host, id, request, sender, owner).await {
-            Ok(_) => Ok(()),
-            Err(message) => error(connection.sender.as_ref(), &request_id, &message).await,
+        if self
+            .launch_selected_turn(host, id, request, sender, Some(connection), effort)
+            .await
+            .is_err()
+        {
+            enqueue_direct(connection.sender.as_ref(), failure);
         }
+        Ok(())
     }
 
     /// Supersedes the conversation's running turn, prepares the new one, records
@@ -329,29 +384,113 @@ impl ChatRuntime {
         id: String,
         request: TurnRequest,
         sender: Arc<dyn WsSender>,
-        owner: TurnOwner,
+        connection: Option<&WsConnection>,
     ) -> Result<oneshot::Receiver<Result<(), WsHandlerError>>, String> {
-        let superseded = match owner {
-            TurnOwner::Connection(_) => self.interrupt(&request.target).await,
-            // A caller turn never speaks: it stops speech only for a turn it cancels.
-            TurnOwner::Caller => {
-                let cancelled = self.cancel_turn(&request.target).await;
-                if cancelled && let Some(speech) = &self.speech {
-                    speech.stop(&request.target.session_id).await;
+        self.launch_selected_turn(host, id, request, sender, connection, None)
+            .await
+    }
+
+    async fn launch_selected_turn(
+        &self,
+        host: &Arc<dyn TurnHost>,
+        id: String,
+        request: TurnRequest,
+        sender: Arc<dyn WsSender>,
+        connection: Option<&WsConnection>,
+        effort: Option<&str>,
+    ) -> Result<oneshot::Receiver<Result<(), WsHandlerError>>, String> {
+        let owner = connection.map_or(TurnOwner::Caller, |socket| TurnOwner::Connection(socket.id));
+        let superseded = timeout(LIFECYCLE_DEADLINE, async {
+            match owner {
+                TurnOwner::Connection(_) => self.interrupt(&request.target).await,
+                // A caller turn never speaks: it stops speech only for a turn it cancels.
+                TurnOwner::Caller => {
+                    let cancelled = self
+                        .cancel_turn(&request.target, Cancellation::Interrupted)
+                        .await;
+                    if cancelled && let Some(speech) = &self.speech {
+                        speech.stop(&request.target.session_id).await;
+                    }
+                    cancelled
                 }
-                cancelled
             }
-        };
+        })
+        .await
+        .map_err(|_| "The previous chat turn is still finishing".to_owned())?;
         if superseded {
-            host.end(&request.target, TurnEnd::Superseded)?;
+            host.end(&request.target, TurnEnd::Superseded).await?;
         }
         // A session the runtime does not hold yet is launched (Python _session_launch.py:310).
-        let launched = self
-            .state()
-            .conversations
-            .get(&id)
-            .is_none_or(|(live, _)| live.session_id != request.target.session_id);
-        let session = host.prepare(&request)?;
+        let launched = self.state().conversations.get(&id).is_none_or(|(live, _)| {
+            live.project_id != request.target.project_id
+                || live.session_id != request.target.session_id
+        });
+        let web = matches!(owner, TurnOwner::Connection(_));
+        let previous_model = web.then(|| host.live_model(&request.target)).flatten();
+        let (mut session, mut host_started) = if web {
+            host.prepare_with_effort(&request, effort).await?
+        } else {
+            host.prepare_with_host_status(&request).await?
+        };
+        let mut selected_model = None;
+        if web && let Some(model) = &request.model {
+            let current = host.live_model(&request.target);
+            if current.as_deref() == Some(model) {
+                selected_model = Some(model.as_str());
+            } else if launched && current.is_none() {
+                // A fresh host gets the model in its launch request.
+            } else if host.switch_turn_model(&request.target, model).await.is_ok() {
+                let (prepared, started) = host.prepare_with_effort(&request, None).await?;
+                session = prepared;
+                host_started |= started;
+                selected_model = Some(model.as_str());
+            } else {
+                enqueue_direct(
+                    sender.as_ref(),
+                    error_frame(
+                        &request.request_id,
+                        "Failed to switch model. The previous model is still active.",
+                    ),
+                );
+            }
+        }
+        let storage = self
+            .turn_store
+            .as_ref()
+            .map(|store| {
+                store
+                    .bind(host.as_ref(), &request)
+                    .ok_or("Chat target is unavailable")
+            })
+            .transpose()?;
+        let mut selection_written = true;
+        if let Some(storage) = &storage
+            && (selected_model.is_some() || effort.is_some())
+        {
+            let write = storage
+                .patch(TurnMetadata {
+                    model: selected_model,
+                    reasoning_effort: effort,
+                    ..TurnMetadata::default()
+                })
+                .await;
+            if write == WriteResult::Refused {
+                return Err("Chat target is unavailable".into());
+            }
+            selection_written = write == WriteResult::Written;
+        }
+        if selection_written
+            && let (Some(old), Some(new)) = (previous_model.as_deref(), selected_model)
+            && old != new
+        {
+            enqueue_direct(
+                sender.as_ref(),
+                json!({
+                    "type": "model_switched", "conversation_id": id,
+                    "old_model": old, "new_model": new,
+                }),
+            );
+        }
         let lifecycle = self.lifecycle_call(&request.target, &session.config);
         if launched && let Some(lifecycle) = &lifecycle {
             let pending_agent = request
@@ -366,6 +505,7 @@ impl ChatRuntime {
             lifecycle.evaluate(LifecycleEvent::SessionStart, data).await;
         }
         let mut state = self.state();
+        let token = Arc::new(());
         let hooks = TurnHooks::new(
             self.shared_state(),
             Arc::clone(host),
@@ -373,7 +513,19 @@ impl ChatRuntime {
             request.target.clone(),
             live_provider(&session.config).to_owned(),
             context_queue(&mut state, &request.target),
+            TurnNotifications::new(
+                (!web).then(|| sender.clone()),
+                &request,
+                session.message_id.clone(),
+                token.clone(),
+            ),
         );
+        if launched || host_started {
+            state.provider_modes.remove(&id);
+        }
+        if launched {
+            state.revoke_turn_delivery(&id);
+        }
         state.conversations.insert(
             id.clone(),
             (
@@ -386,54 +538,56 @@ impl ChatRuntime {
             ),
         );
         state.pending_configuration.remove(&id);
-        let speech = match owner {
-            TurnOwner::Connection(connection) => {
-                state.connections.insert(
-                    connection,
-                    ChatBinding {
-                        conversation_id: id.clone(),
-                        project_id: Some(request.target.project_id.clone()),
-                    },
-                );
-                self.speech.clone()
-            }
-            TurnOwner::Caller => None,
-        };
+        if let Some(connection) = connection {
+            state.connections.insert(
+                connection.id,
+                ChatBinding::for_connection(
+                    id.clone(),
+                    Some(request.target.project_id.clone()),
+                    Some(request.target.session_id.clone()),
+                    &connection.caller,
+                    &sender,
+                ),
+            );
+        }
+        let speech = web.then(|| self.speech.clone()).flatten();
         let target = request.target.clone();
         let stopped = target.clone();
         let host = Arc::clone(host);
         let (mut ended, receiver) = oneshot::channel();
+        let (cancellation, interrupted) = watch::channel(None);
+        let caller_cancellation = cancellation.clone();
+        let (completion, finished) = watch::channel(());
         let task = tokio::spawn(async move {
-            let speech = speech.as_deref();
-            let mut run = Box::pin(run_turn(
+            let _completion = completion;
+            let control = TurnControl {
+                owner,
+                lifecycle,
+                speech,
+                storage,
+                cancellation: interrupted,
+            };
+            let run = run_turn(
                 host.as_ref(),
                 sender.as_ref(),
-                speech,
-                lifecycle,
+                control,
                 hooks,
                 request,
                 session,
-            ));
-            // The stream is polled first, so a completed turn always reports.
-            // A caller that stops waiting stops its turn: the stream is dropped
-            // and ended with no await between, so a successor's cancel either
-            // aborts the turn before this or finds it ended.
-            let result = poll_fn(|cx| match run.as_mut().poll(cx) {
-                Poll::Ready(result) => Poll::Ready(Some(result)),
-                Poll::Pending if owner == TurnOwner::Caller && ended.poll_closed(cx).is_ready() => {
-                    Poll::Ready(None)
+            );
+            tokio::pin!(run);
+            let result = tokio::select! {
+                biased;
+                result = &mut run => result,
+                () = ended.closed(), if owner == TurnOwner::Caller => {
+                    signal_cancellation(&caller_cancellation, Cancellation::Interrupted);
+                    let result = run.await;
+                    let _ = host.end(&stopped, TurnEnd::Stop).await;
+                    result
                 }
-                Poll::Pending => Poll::Pending,
-            })
-            .await;
-            match result {
-                Some(result) => {
-                    let _ = ended.send(result);
-                }
-                None => {
-                    drop(run);
-                    let _ = host.end(&stopped, TurnEnd::Stop);
-                }
+            };
+            if let Some(result) = result {
+                let _ = ended.send(result);
             }
         });
         state.active_turns.insert(
@@ -441,7 +595,10 @@ impl ChatRuntime {
             ActiveTurn {
                 owner,
                 target,
+                token,
                 task,
+                cancellation,
+                finished,
             },
         );
         Ok(receiver)
@@ -486,9 +643,11 @@ impl ChatRuntime {
             else {
                 continue;
             };
-            if self.interrupt(&target).await
-                && let Err(message) = host.end(&target, TurnEnd::Stop)
-            {
+            let cancelled = self.cancel_turn(&target, Cancellation::UserStop).await;
+            if let Some(speech) = &self.speech {
+                speech.stop(&target.session_id).await;
+            }
+            if cancelled && let Err(message) = host.end(&target, TurnEnd::Stop).await {
                 return error(
                     connection.sender.as_ref(),
                     field(frame, "request_id").unwrap_or_default(),
@@ -510,7 +669,7 @@ impl ChatRuntime {
     async fn clean_turn(
         &self,
         connection: &WsConnection,
-        host: &dyn TurnHost,
+        host: &Arc<dyn TurnHost>,
         frame: &Value,
         reason: TurnEnd,
     ) -> Result<(), WsHandlerError> {
@@ -518,9 +677,22 @@ impl ChatRuntime {
             return Ok(());
         };
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.to_owned()));
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         let session = field(frame, "session_id");
-        let target = self.live_target(id).or_else(|| host.resolve(id, session));
+        let target = match self.live_target(id) {
+            Some(target) => Some(target),
+            None => match host.resolve(id, session).await {
+                Ok(target) => target,
+                Err(_) => {
+                    return error(
+                        connection.sender.as_ref(),
+                        field(frame, "request_id").unwrap_or_default(),
+                        "Chat target is unavailable",
+                    )
+                    .await;
+                }
+            },
+        };
         let project = target.as_ref().map(|target| target.project_id.as_str());
         let authorized = self.pending_project_matches(id, project)
             && match &target {
@@ -538,24 +710,39 @@ impl ChatRuntime {
         if !authorized {
             return error(sender, request_id, "Chat target is unavailable").await;
         }
-        if let Some(target) = target {
-            // SessionEnd runs before teardown (Python session_lifecycle.py:134, :180).
-            self.notify_lifecycle(&target, LifecycleEvent::SessionEnd, json!({}))
-                .await;
-            self.interrupt(&target).await;
-            if let Err(message) = host.end(&target, reason) {
-                return error(sender, request_id, &message).await;
+        let runtime = self.teardown_handle();
+        let host = host.clone();
+        let conversation = id.to_owned();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            if let Some(target) = target {
+                // SessionEnd runs before teardown (Python session_lifecycle.py:134, :180).
+                runtime
+                    .notify_lifecycle(&target, LifecycleEvent::SessionEnd, json!({}))
+                    .await;
+                runtime.interrupt(&target).await;
+                host.end(&target, reason)
+                    .await
+                    .inspect_err(|_| tracing::warn!("Chat teardown failed"))?;
             }
-        }
-        {
-            let mut state = self.state();
+            let id = &conversation;
+            let mut state = runtime.state();
             state.conversations.remove(id);
+            state.provider_modes.remove(id);
+            state.tool_contexts.remove(id);
             state.pending_configuration.remove(id);
             state.continuation_sources.remove(id);
             state.unsettled_modes.remove(id);
             state
                 .connections
-                .retain(|_, binding| binding.conversation_id != id);
+                .retain(|_, binding| binding.conversation_id != *id);
+            Ok::<_, String>(())
+        });
+        if let Err(message) = task
+            .await
+            .unwrap_or_else(|_| Err("Chat target is unavailable".into()))
+        {
+            return error(sender, request_id, &message).await;
         }
         let kind = if reason == TurnEnd::Delete {
             "chat_deleted"
@@ -591,31 +778,38 @@ impl ChatRuntime {
 
     /// Cancels the turn, then stops the session's speech whether or not a turn ran.
     pub(crate) async fn interrupt(&self, target: &TurnIdentity) -> bool {
-        let cancelled = self.cancel_turn(target).await;
+        let cancelled = self.cancel_turn(target, Cancellation::Interrupted).await;
         if let Some(speech) = &self.speech {
             speech.stop(&target.session_id).await;
         }
         cancelled
     }
 
-    async fn cancel_turn(&self, target: &TurnIdentity) -> bool {
-        let active = {
-            let mut state = self.state();
-            let id = &target.conversation_id;
-            if state
+    async fn cancel_turn(&self, target: &TurnIdentity, reason: Cancellation) -> bool {
+        let id = &target.conversation_id;
+        let (mut finished, was_running) = {
+            let state = self.state();
+            let Some(turn) = state
                 .active_turns
                 .get(id)
-                .is_none_or(|turn| turn.target != *target)
-            {
+                .filter(|turn| turn.target == *target)
+            else {
                 return false;
-            }
-            state.active_turns.remove(id)
+            };
+            let was_running = !turn.task.is_finished();
+            signal_cancellation(&turn.cancellation, reason);
+            (turn.finished.clone(), was_running)
         };
-        let Some(mut turn) = active else { return false };
-        turn.task.abort();
-        (&mut turn.task)
-            .await
-            .is_err_and(|error| error.is_cancelled())
+        let _ = finished.changed().await;
+        let mut state = self.state();
+        if state
+            .active_turns
+            .get(id)
+            .is_some_and(|turn| turn.finished.same_channel(&finished))
+        {
+            state.active_turns.remove(id);
+        }
+        was_running
     }
 
     pub(crate) async fn disconnect_turns(&self, connection: WsConnectionId) {
@@ -636,7 +830,7 @@ impl ChatRuntime {
                 .filter(|turn| turn.owner == TurnOwner::Connection(connection))
                 .map(|turn| turn.target.clone());
             if let Some(target) = target {
-                self.cancel_turn(&target).await;
+                self.cancel_turn(&target, Cancellation::Interrupted).await;
             }
         }
     }
@@ -694,84 +888,12 @@ fn context_queue(state: &mut ChatState, target: &TurnIdentity) -> ContextQueue {
     queue
 }
 
-async fn run_turn(
-    host: &dyn TurnHost,
-    sender: &dyn WsSender,
-    speech: Option<&dyn ChatSpeech>,
-    lifecycle: Option<LifecycleCall>,
-    hooks: TurnHooks,
-    mut request: TurnRequest,
-    session: TurnSession,
-) -> Result<(), WsHandlerError> {
-    let _stop = hooks.stop_on_drop();
-    let id = &request.target.conversation_id;
-    send(
-        sender,
-        json!({"type":"tts_status", "conversation_id":id, "status":"idle"}),
-    )
-    .await?;
-    send(sender, json!({"type":"mode_changed", "conversation_id":id, "mode":session.config.mode.as_str(), "reason":"session_restored"})).await?;
-    let mut info = json!({
-        "type": "session_info", "conversation_id": id, "request_id": request.request_id,
-        "db_session_id": request.target.session_id, "session_ref": session.session_ref,
-        "chat_mode": session.config.mode.as_str(), "agent_name": session.config.agent_name,
-        "current_branch": session.current_branch, "worktree_path": session.worktree_path,
-        "plan_auto_switch": session.plan_auto_switch,
-    });
-    if let Some(commands) = &session.available_commands {
-        info["available_commands"] = json!(commands);
-    }
-    send(sender, info).await?;
-    // BeforeAgent runs before the prompt is sent; a block ends the turn unstreamed. The
-    // delivery it reserves stays owed until the host reports the prompt delivered.
-    let mut reserved = None;
-    let mut agent_context = None;
-    if let Some(lifecycle) = &lifecycle {
-        let data = json!({"prompt": request.content, "source": lifecycle.source()});
-        if let Some(pass) = lifecycle.evaluate(LifecycleEvent::BeforeAgent, data).await {
-            if let Some(reason) = blocked_reason(&pass.decision) {
-                return error(sender, &request.request_id, &reason).await;
-            }
-            if let LifecycleDecision::Response(response) = &pass.decision {
-                agent_context = response_context(response);
-            }
-            reserved = pass.prompt_delivery;
-        }
-    }
-    request.injected_context = hooks.carry(agent_context, reserved).await;
-    let mut output = TurnOutput {
-        sender,
-        request: &request,
-        session: &session,
-        hooks: &hooks,
-        text: String::new(),
-    };
-    let streamed = host.stream(&request, &mut output).await;
-    hooks.stop();
-    match streamed {
-        Ok(completion) => {
-            if let Some(speech) = speech
-                && !output.text.trim().is_empty()
-            {
-                speech
-                    .final_reply(
-                        &request.target.session_id,
-                        &session.message_id,
-                        &output.text,
-                    )
-                    .await;
-            }
-            let done = output.done(completion).await;
-            // Stop follows the done frame (Python _stream_events.py:458).
-            if let Some(lifecycle) = &lifecycle {
-                lifecycle
-                    .evaluate(LifecycleEvent::Stop, json!({"reason": "completed"}))
-                    .await;
-            }
-            done
-        }
-        Err(message) => error(sender, &request.request_id, &message).await,
-    }
+fn chat_error_frame(request: &TurnRequest, message_id: &str, code: &str, message: &str) -> Value {
+    json!({
+        "type": "chat_error", "request_id": request.request_id,
+        "conversation_id": request.target.conversation_id, "message_id": message_id,
+        "error": message, "code": code,
+    })
 }
 
 pub(crate) async fn error(
@@ -779,14 +901,18 @@ pub(crate) async fn error(
     request_id: &str,
     message: &str,
 ) -> Result<(), WsHandlerError> {
-    send(
-        sender,
-        json!({"type":"error", "code":"ERROR", "message":message, "request_id":request_id}),
-    )
-    .await
+    send(sender, error_frame(request_id, message)).await
 }
 
-async fn send(sender: &dyn WsSender, value: Value) -> Result<(), WsHandlerError> {
+fn error_frame(request_id: &str, message: &str) -> Value {
+    json!({"type":"error", "code":"ERROR", "message":message, "request_id":request_id})
+}
+
+fn enqueue_direct(sender: &dyn WsSender, frame: Value) {
+    drop(sender.send(WsFrame::Text(frame.to_string())));
+}
+
+pub(crate) async fn send(sender: &dyn WsSender, value: Value) -> Result<(), WsHandlerError> {
     sender
         .send(WsFrame::Text(value.to_string()))
         .await

@@ -400,6 +400,25 @@ async fn link_identity_refusals_match_python() -> Result<()> {
     Ok(())
 }
 
+/// An identity id the server cannot cast answers the server's own message.
+#[tokio::test]
+async fn unlink_identity_answers_the_servers_message() -> Result<()> {
+    let Some(tools) = Tools::open().await? else {
+        return Ok(());
+    };
+    let answer = tools
+        .call("unlink_identity", None, json!({"identity_id": "no-uuid"}))
+        .await?;
+    assert_eq!(
+        answer,
+        json!({
+            "success": false,
+            "error": "invalid input syntax for type uuid: \"no-uuid\"",
+        })
+    );
+    Ok(())
+}
+
 /// Unlinking clears the session; an id no row has answers the recorded empty success.
 #[tokio::test]
 async fn unlink_identity_clears_the_session() -> Result<()> {

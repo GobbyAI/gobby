@@ -8054,7 +8054,7 @@
     },
     {
       "name": "$schema.coordination_message_committed()",
-      "definition": "CREATE OR REPLACE FUNCTION $schema.coordination_message_committed()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nDECLARE wait_id text;\nBEGIN\nPERFORM id FROM sessions WHERE id = NEW.from_session FOR UPDATE;\nIF NEW.message_type NOT IN ('agent_started', 'agent_recovery') THEN\nFOR wait_id IN SELECT id FROM coordination_waits\nWHERE owner_session_id = NEW.from_session AND waiter_session_id = NEW.to_session\nAND outcome = 'waiting' AND reply\nLOOP\nPERFORM resolve_coordination_wait(wait_id, NEW.id::text);\nEND LOOP;\nEND IF;\nIF NEW.message_type = 'coordination_release' THEN\nFOR wait_id IN SELECT id FROM coordination_waits\nWHERE owner_session_id = NEW.from_session AND waiter_session_id = NEW.to_session\nAND outcome = 'waiting'\nAND coordination_key = NEW.metadata_json::jsonb ->> 'coordination_key'\nLOOP\nPERFORM resolve_coordination_wait(wait_id);\nEND LOOP;\nEND IF;\nRETURN NEW;\nEND;\n$function$"
+      "definition": "CREATE OR REPLACE FUNCTION $schema.coordination_message_committed()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nDECLARE wait_id text;\nBEGIN\nPERFORM id FROM sessions WHERE id = NEW.from_session FOR NO KEY UPDATE;\nIF NEW.message_type NOT IN ('agent_started', 'agent_recovery') THEN\nFOR wait_id IN SELECT id FROM coordination_waits\nWHERE owner_session_id = NEW.from_session AND waiter_session_id = NEW.to_session\nAND outcome = 'waiting' AND reply\nLOOP\nPERFORM resolve_coordination_wait(wait_id, NEW.id::text);\nEND LOOP;\nEND IF;\nIF NEW.message_type = 'coordination_release' THEN\nFOR wait_id IN SELECT id FROM coordination_waits\nWHERE owner_session_id = NEW.from_session AND waiter_session_id = NEW.to_session\nAND outcome = 'waiting'\nAND coordination_key = NEW.metadata_json::jsonb ->> 'coordination_key'\nLOOP\nPERFORM resolve_coordination_wait(wait_id);\nEND LOOP;\nEND IF;\nRETURN NEW;\nEND;\n$function$"
     },
     {
       "name": "$schema.coordination_owner_changed()",
@@ -8067,6 +8067,10 @@
     {
       "name": "$schema.enforce_chat_attachments_bound_at_write_once()",
       "definition": "CREATE OR REPLACE FUNCTION $schema.enforce_chat_attachments_bound_at_write_once()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\nIF OLD.bound_at IS NOT NULL AND NEW.bound_at IS DISTINCT FROM OLD.bound_at THEN\nRAISE EXCEPTION 'chat_attachments.bound_at is write-once';\nEND IF;\nRETURN NEW;\nEND;\n$function$"
+    },
+    {
+      "name": "$schema.gobby_admit_code_index_write(requested_token text, requested_epoch bigint)",
+      "definition": "CREATE OR REPLACE FUNCTION $schema.gobby_admit_code_index_write(requested_token text, requested_epoch bigint)\n RETURNS boolean\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\nAS $function$\nDECLARE\nlive_epoch bigint;\nBEGIN\nIF requested_token IS NULL OR requested_token = '' OR requested_epoch IS NULL\nOR pg_catalog.current_setting('transaction_isolation') <> 'read committed'\nTHEN\nRETURN false;\nEND IF;\nPERFORM pg_catalog.pg_advisory_xact_lock_shared(\n('x' || pg_catalog.substr(pg_catalog.encode(pg_catalog.sha256(\npg_catalog.convert_to(\n'gobby:' || requested_token || ':agent-terminal-transition', 'UTF8'\n)\n), 'hex'), 1, 16))::bit(64)::bigint\n);\nSELECT runtime.fencing_epoch INTO live_epoch\nFROM $schema.deployment_runtime AS runtime\nWHERE runtime.deployment_token = requested_token;\nRETURN COALESCE(live_epoch = requested_epoch, false);\nEND;\n$function$"
     },
     {
       "name": "$schema.gobby_shared_preload_libraries()",
@@ -8789,6 +8793,10 @@
     {
       "name": "idx_lifecycle_events_task",
       "definition": "CREATE INDEX idx_lifecycle_events_task ON $schema.task_lifecycle_events USING btree (task_id, created_at)"
+    },
+    {
+      "name": "idx_loop_progress_call",
+      "definition": "CREATE INDEX idx_loop_progress_call ON $schema.loop_progress USING btree (session_id, progress_type, (\nCASE\n    WHEN (details IS JSON OBJECT WITH UNIQUE KEYS) THEN md5(((details)::json ->> 'call_id'::text))\n    WHEN (details IS JSON OBJECT) THEN '!'::text\n    ELSE NULL::text\nEND)) WHERE (\nCASE\n    WHEN (details IS JSON OBJECT WITH UNIQUE KEYS) THEN md5(((details)::json ->> 'call_id'::text))\n    WHEN (details IS JSON OBJECT) THEN '!'::text\n    ELSE NULL::text\nEND IS NOT NULL)"
     },
     {
       "name": "idx_loop_progress_high_value",

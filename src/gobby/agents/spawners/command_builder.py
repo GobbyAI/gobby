@@ -191,8 +191,6 @@ def build_cli_command(
             command.extend(["--auto", "high" if auto_approve else "low"])
 
     elif cli == "agy":
-        # Terminal spawn uses the 1.1.7/1.1.3 recorded TUI flags, not print-mode
-        # `-p` / stream-json. `--mode` is never added (records 1.1.14 and 1.1.23).
         if resume_session_id:
             command.extend(["--conversation", resume_session_id])
         if auto_approve:
@@ -203,10 +201,10 @@ def build_cli_command(
             command.extend(["--model", model])
         if reasoning_effort and reasoning_effort != "auto" and reasoning_flag == "claude-effort":
             command.extend(["--effort", reasoning_effort])
-        # Autonomous spawns must start without a TUI input event. AGY 1.1.25
-        # documents --print as its non-interactive single-prompt mode.
         if prompt and mode != "interactive":
-            command.extend(["--print", prompt])
+            # AGY 1.6.4 submits the initial prompt and leaves the composer open.
+            prompt_flag = "--prompt-interactive" if mode == "terminal" else "--print"
+            command.extend([prompt_flag, prompt])
             prompt_consumed = True
 
     # Add sandbox args before prompt (prompt must be last)

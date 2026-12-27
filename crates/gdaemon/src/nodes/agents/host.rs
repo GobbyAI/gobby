@@ -69,6 +69,7 @@ pub fn node_host_options(home: &Path, machine_id: String) -> HostOptions {
         .collect(),
         // A node has no config epoch to read terminal_host.launchd_job from.
         launchctl: None,
+        ..HostOptions::default()
     }
 }
 

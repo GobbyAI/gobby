@@ -615,6 +615,15 @@ async fn every_bundled_rule_evaluates_cleanly_in_every_context() {
             for context in contexts(&rule.trigger) {
                 delivered += 1;
                 let delivery = deliver(rule.row.clone(), kind, &data, context).await;
+                if kind == HookEventType::AfterAgent && rule.trigger == "turn_end" {
+                    if delivery.evaluated || delivery.blocked || !delivery.failures.is_empty() {
+                        errors.push(format!(
+                            "{} {kind:?} {context:?}: turn_end rule ran at a model boundary",
+                            rule.label
+                        ));
+                    }
+                    continue;
+                }
                 if delivery.evaluated {
                     evaluated += 1;
                     rule_evaluated = true;

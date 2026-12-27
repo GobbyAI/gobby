@@ -18,9 +18,11 @@
 mod acks;
 mod barrier;
 mod classification;
+pub(crate) use classification::{HookRecoveryPool, HookRecoveryPoolBinding};
 pub(crate) mod periodic;
 mod registration;
 mod replay_binding;
+mod unrun;
 
 pub use acks::AckWait;
 pub(crate) use periodic::record_dispatch_settled;
@@ -182,6 +184,17 @@ pub trait ReplayDispatch: Send + Sync {
         envelope: &'a Value,
         binding: ReplayBinding,
     ) -> BoxFut<'a, DispatchOutcome>;
+
+    /// Closes the call that a superseded after-tool hook proves ended, under the same mutation
+    /// scope, without running the hook. `Ok` also covers a hook that closes nothing; an error
+    /// keeps the envelope queued.
+    fn close_archived<'a>(
+        &'a self,
+        _envelope: &'a Value,
+        _binding: ReplayBinding,
+    ) -> BoxFut<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The native step for `RecoverySlot::HookInboxDrain`. Its passes run in tasks it owns, so
@@ -549,12 +562,30 @@ impl Core {
                     processed,
                     live,
                 };
-                let disposition =
+                let decision =
                     decide_admitted_replay(&self.pool, hub.id, request, binding.mutation_scope())
-                        .await
-                        .disposition;
+                        .await;
+                let disposition = decision.disposition;
                 if disposition != "execute" {
-                    return self.apply(id, path, disposition, &identity, attempt).await;
+                    // The call closes before the file moves, so a crash between them retries.
+                    if disposition == "archived" && unrun::event_type(map) == "after_tool" {
+                        self.check_periodic(attempt)?;
+                        let closed = self.dispatch.close_archived(&envelope, binding).await;
+                        if closed.is_err() {
+                            unrun::log_unclosed(map, age);
+                            return Ok(0);
+                        }
+                    }
+                    let settled = self
+                        .apply(id, path, disposition, &identity, attempt)
+                        .await?;
+                    // An unlink settles nothing, so its file tells whether it went.
+                    if settled > 0
+                        || disposition == "unlink" && matches!(spool_gone(path)(), Ok(true))
+                    {
+                        unrun::log_unrun(&decision, map, age);
+                    }
+                    return Ok(settled);
                 }
                 if hub.admits(text(
                     map.get("input_data")

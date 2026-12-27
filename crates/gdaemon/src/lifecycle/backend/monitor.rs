@@ -53,7 +53,7 @@ impl BackendSupervisor {
         if beaten.is_err()
             && let Some(loss) = &self.loss
         {
-            loss.publish();
+            loss.publish_unverified();
         }
         beaten
     }

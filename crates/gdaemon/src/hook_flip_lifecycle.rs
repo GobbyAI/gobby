@@ -156,4 +156,18 @@ impl ReplayDispatch for AdmittedDispatch {
             }
         })
     }
+
+    fn close_archived<'a>(
+        &'a self,
+        envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            anyhow::ensure!(
+                self.admits(envelope, binding).await,
+                "the archived hook's binding changed"
+            );
+            self.inner.close_archived(envelope, binding).await
+        })
+    }
 }

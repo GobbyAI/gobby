@@ -36,6 +36,20 @@ pub enum ComposerRead {
     Empty,
 }
 
+/// The parts of a held composer that a receipted clear key cannot change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldLineage {
+    epoch: String,
+    clean: u64,
+    human: u64,
+    typed: u64,
+    blocked: u64,
+    flagged: u64,
+    unflagged: u64,
+    dialog: u64,
+    wait_clean: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputEffect {
     Control,
@@ -173,6 +187,30 @@ impl ComposerLedger {
         } else {
             ComposerRead::Blocked(BlockReason::Gap)
         }
+    }
+
+    /// Compare this before each clear step and settlement. Daemon erase steps
+    /// intentionally invalidate pending text without freeing the original hold.
+    pub fn held_lineage(&self, terminal_id: &str) -> Option<HeldLineage> {
+        if !matches!(
+            self.read_for_delivery(terminal_id),
+            ComposerRead::Held { .. }
+        ) {
+            return None;
+        }
+        let (epoch, _) = self.host_cursor()?;
+        let entry = self.terminals.get(terminal_id)?;
+        Some(HeldLineage {
+            epoch: epoch.into(),
+            clean: entry.clean_seq,
+            human: entry.human_seq,
+            typed: entry.typed_seq,
+            blocked: entry.unsafe_seq,
+            flagged: entry.flagged_seq,
+            unflagged: entry.unflagged_seq,
+            dialog: entry.dialog_seq,
+            wait_clean: entry.wait_clean,
+        })
     }
 
     pub fn await_subscription(&mut self) {

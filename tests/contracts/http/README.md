@@ -68,8 +68,9 @@ A `schema_version` bump re-records every case.
     even when it serves through claims, as `ui` does.
     The parity guard requires a registered family whose router serves routes to declare
     `native` even while its default backend remains Proxy, as for `cron`, `hooks`,
-    `memory`, `projects`, `sessions`, `skills`, `templates` and `webhooks`. The Templates case checks that its native
-    credential-free GET refusal matches the Python recording when the backend is down.
+    `memory`, `pipelines`, `projects`, `sessions`, `skills`, `templates` and `webhooks`.
+    The Templates case checks that its native credential-free GET refusal matches the Python
+    recording when the backend is down.
     `auth` is `native`; its three cases are grant refusals on `POST /api/embeddings`
     and satisfy the parity check only, while the v3 corpus covers its own routes.
   - `origin: python` families are recorded from the live e2e daemon. Their `up`

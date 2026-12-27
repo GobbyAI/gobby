@@ -152,6 +152,51 @@ class HookTimeoutConfig(BaseModel):
             "not measured."
         ),
     )
+    codex_window_code_lifetime_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=60,
+        description=(
+            "Seconds a printed Codex window code may link its thread to a pane after it was "
+            "made. Python does not read it."
+        ),
+    )
+    codex_window_search_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=10,
+        description=(
+            "Seconds the daemon looks for a Codex window code on the panes after the hook's "
+            "answer went out. Python does not read it."
+        ),
+    )
+    codex_window_failed_proofs: int = Field(
+        default=3,
+        gt=0,
+        le=100,
+        description=(
+            "Failed links in a row after which a Codex thread gets no window code until it "
+            "starts again. Python does not read it."
+        ),
+    )
+    codex_window_panes_at_once: int = Field(
+        default=4,
+        gt=0,
+        le=16,
+        description=(
+            "Panes read at once while the daemon looks for a Codex window code. Python does "
+            "not read it."
+        ),
+    )
+    codex_window_screen_lines: int = Field(
+        default=400,
+        gt=0,
+        le=10_000,
+        description=(
+            "Lines read from the end of each pane while the daemon looks for a Codex window "
+            "code. Python does not read it."
+        ),
+    )
 
     hook_inbox_barrier_budget_seconds: float = Field(
         default=5.0,

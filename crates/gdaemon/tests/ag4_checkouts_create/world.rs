@@ -132,9 +132,22 @@ pub(super) enum Call {
 
 /// A `CreateEffects` that records each call and answers as configured.
 pub(super) struct Recorder {
+    at_marker: Mutex<Option<MarkerChange>>,
+    at_pin: Mutex<Option<Arc<PinPause>>>,
     calls: Mutex<Vec<Call>>,
     marker: Effect,
     pin: Effect,
+}
+
+#[derive(Default)]
+pub(super) struct PinPause {
+    pub entered: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+pub(super) enum MarkerChange {
+    Rotate(tokio_postgres::Client),
+    Replace(Arc<Pool>),
 }
 
 impl CreateEffects for Recorder {
@@ -155,7 +168,27 @@ impl CreateEffects for Recorder {
                 base_commit: base_commit.to_owned(),
             });
         let result = self.marker.apply(checkout);
-        Box::pin(async move { result })
+        let change = self.at_marker.lock().unwrap().take();
+        Box::pin(async move {
+            match change {
+                Some(MarkerChange::Rotate(owner)) => crate::ag4_checkouts_fence::rotate(&owner)
+                    .await
+                    .expect("rotate after insert"),
+                Some(MarkerChange::Replace(pool)) => {
+                    let conn = pool.get().await.unwrap();
+                    let changed = conn
+                        .execute(
+                            "UPDATE worktrees SET status='abandoned' WHERE branch_name='seat'",
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(changed, 1);
+                }
+                None => {}
+            }
+            result
+        })
     }
 
     fn pin(&self, checkout: &Path) -> BoxFut<'_, Result<(), String>> {
@@ -166,7 +199,14 @@ impl CreateEffects for Recorder {
                 checkout: checkout.to_path_buf(),
             });
         let result = self.pin.apply(checkout);
-        Box::pin(async move { result })
+        let pause = self.at_pin.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(pause) = pause {
+                pause.entered.notify_one();
+                pause.resume.notified().await;
+            }
+            result
+        })
     }
 }
 
@@ -215,7 +255,7 @@ pub(super) struct Fixture {
     pub existing_worktree: PathBuf,
     recorder: Option<Arc<Recorder>>,
     _temp: TempDir,
-    _database: RunDatabase,
+    pub(super) _database: RunDatabase,
 }
 
 impl Fixture {
@@ -368,6 +408,8 @@ impl Fixture {
         }
         let recorder = (setup.effects && !setup.native).then(|| {
             Arc::new(Recorder {
+                at_marker: Mutex::new(None),
+                at_pin: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 marker: setup.marker,
                 pin: setup.pin,
@@ -416,6 +458,16 @@ impl Fixture {
 
     pub async fn open_default() -> Result<Self> {
         Self::open(Setup::default()).await
+    }
+
+    pub fn change_at_marker(&self, change: MarkerChange) {
+        *self.recorder.as_ref().unwrap().at_marker.lock().unwrap() = Some(change);
+    }
+
+    pub fn pause_at_pin(&self) -> Arc<PinPause> {
+        let pause = Arc::new(PinPause::default());
+        *self.recorder.as_ref().unwrap().at_pin.lock().unwrap() = Some(Arc::clone(&pause));
+        pause
     }
 
     /// The managed root, `<home>/worktrees`.

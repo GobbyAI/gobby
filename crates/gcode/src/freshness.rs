@@ -18,12 +18,10 @@ const INFLIGHT_ENV: &str = "GCODE_FRESHNESS_INFLIGHT";
 pub(crate) const FOREGROUND_STALE_BUDGET: usize = 50;
 
 /// Wall time a `ProjectRead` refresh may start new work in. Past it an overlay
-/// refresh stops before its next file and any refresh stops before its next
-/// local-import lookup, then the read reports the backlog as `Deferred`. An
-/// overlay read therefore waits at most this plus one statement. A primary
-/// checkout's per-file apply is not cut, because it is shared with the hub and
-/// reconciles orphans over the whole present set, so a primary read waits at
-/// most this plus its at most `FOREGROUND_STALE_BUDGET` files' parse and write.
+/// refresh stops at preparation checkpoints and before its next file. Any
+/// refresh stops before its next local-import lookup, then the read reports the
+/// backlog as `Deferred`. A primary checkout's per-file apply is shared with the
+/// hub and reconciles orphans over the whole present set.
 const FOREGROUND_REFRESH_DEADLINE: Duration = Duration::from_secs(5);
 
 pub enum FreshnessScope {
@@ -184,17 +182,17 @@ fn project_read_freshness(ctx: &Context) -> anyhow::Result<ReadFreshness> {
             stale: Some(Vec::new()),
         });
     }
-    // A read past the foreground budget answers from the rows it already serves,
-    // without the lock or the reconcile. A checkout with no served rows has nothing
-    // to answer from, so its first build always runs.
-    if served_rows > 0 && stale.len() > FOREGROUND_STALE_BUDGET {
+    // Primary checkouts with no served rows still get their first build. A cold
+    // overlay can be a whole worktree with no pins, so it shares the read cap.
+    let overlay = matches!(ctx.index_scope, ProjectIndexScope::Overlay { .. });
+    if (overlay || served_rows > 0) && stale.len() > FOREGROUND_STALE_BUDGET {
         return Ok(ReadFreshness {
             status: FreshnessStatus::Deferred(stale.len()),
             stale: Some(stale),
         });
     }
     let deadline = Instant::now() + FOREGROUND_REFRESH_DEADLINE;
-    let status = match refresh_project(ctx, Some(deadline))? {
+    let status = match refresh_project(ctx, Some(deadline), &stale)? {
         FreshnessStatus::Checked if Instant::now() >= deadline => {
             FreshnessStatus::Deferred(stale.len())
         }
@@ -222,14 +220,28 @@ fn project_freshness(ctx: &Context) -> anyhow::Result<FreshnessStatus> {
     if !project_needs_refresh(ctx)? {
         return Ok(FreshnessStatus::Checked);
     }
-    refresh_project(ctx, None)
+    refresh_project(ctx, None, &[])
 }
 
-fn refresh_project(ctx: &Context, deadline: Option<Instant>) -> anyhow::Result<FreshnessStatus> {
+fn refresh_project(
+    ctx: &Context,
+    deadline: Option<Instant>,
+    stale_paths: &[String],
+) -> anyhow::Result<FreshnessStatus> {
     let _guard = FreshnessGuard::enter();
     let result =
         index_lock::with_project_lock(ctx, IndexLockPolicy::brief_freshness_try(), || {
-            Ok(refresh_files(ctx, Vec::new(), deadline).map_err(|error| degraded_detail(&error)))
+            Ok(refresh_files(
+                ctx,
+                Vec::new(),
+                api::IndexOptions {
+                    deadline,
+                    overlay_stale_paths: stale_paths,
+                    overlay_preparation_budget: deadline.map(|_| FOREGROUND_STALE_BUDGET),
+                    ..api::IndexOptions::default()
+                },
+            )
+            .map_err(|error| degraded_detail(&error)))
         })?;
     Ok(freshness_from_lock(result))
 }
@@ -247,9 +259,13 @@ fn files_freshness(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<Freshness
     if locks.acquired_files.is_empty() {
         return Ok(FreshnessStatus::SkippedBusy(None));
     }
-    match refresh_files(ctx, locks.acquired_files.clone(), None) {
-        Ok(()) if locks.busy_files.is_empty() => Ok(FreshnessStatus::Checked),
-        Ok(()) => Ok(FreshnessStatus::SkippedBusy(None)),
+    match refresh_files(
+        ctx,
+        locks.acquired_files.clone(),
+        api::IndexOptions::default(),
+    ) {
+        Ok(status) if locks.busy_files.is_empty() => Ok(status),
+        Ok(_) => Ok(FreshnessStatus::SkippedBusy(None)),
         Err(error) => Ok(FreshnessStatus::Degraded(degraded_detail(&error))),
     }
 }
@@ -328,8 +344,9 @@ fn degraded_detail(error: &anyhow::Error) -> String {
 fn refresh_files(
     ctx: &Context,
     explicit_files: Vec<PathBuf>,
-    deadline: Option<Instant>,
-) -> anyhow::Result<()> {
+    options: api::IndexOptions<'_>,
+) -> anyhow::Result<FreshnessStatus> {
+    let scanned_stale_count = options.overlay_stale_paths.len();
     let outcome = api::index_files_for_freshness(
         api::IndexRequest {
             project_root: ctx.project_root.clone(),
@@ -340,17 +357,18 @@ fn refresh_files(
             sync_projections: false,
         },
         ctx,
-        api::IndexOptions {
-            deadline,
-            ..api::IndexOptions::default()
-        },
+        options,
     )?;
+    if outcome.overlay_preparation_deferred {
+        return Ok(FreshnessStatus::Deferred(scanned_stale_count));
+    }
     retire::retire_overlay_paths(
         ctx,
         &outcome.deselected_paths,
         db::connect_freshness_readwrite,
     )
-    .map_err(retire_failure_detail)
+    .map_err(retire_failure_detail)?;
+    Ok(FreshnessStatus::Checked)
 }
 
 /// The degraded detail a read reports for a failed retirement of the paths its refresh
@@ -368,9 +386,11 @@ fn retire_failure_detail(failure: retire::RetireFailure) -> anyhow::Error {
     }
 }
 
-fn freshness_from_lock(result: IndexLockResult<Result<(), String>>) -> FreshnessStatus {
+fn freshness_from_lock(
+    result: IndexLockResult<Result<FreshnessStatus, String>>,
+) -> FreshnessStatus {
     match result {
-        IndexLockResult::Acquired(Ok(())) => FreshnessStatus::Checked,
+        IndexLockResult::Acquired(Ok(status)) => status,
         IndexLockResult::Acquired(Err(message)) => FreshnessStatus::Degraded(message),
         IndexLockResult::Busy(holder) => FreshnessStatus::SkippedBusy(holder),
     }

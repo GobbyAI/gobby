@@ -5,8 +5,9 @@ use gobby_agents::messaging::admission::{
     MessagingService, SENDER_MISMATCH, SendMessage, SendResult, Target,
 };
 use gobby_agents::messaging::attachments::{AttachmentDraft, get_for_caller};
-use gobby_agents::messaging::mailbox::{Mailbox, WakeDispatcher};
+use gobby_agents::messaging::mailbox::{Mailbox, Message, WakeDispatcher};
 use gobby_core::hub_identity::system_session_id;
+use gobby_core::json::{DumpError, Json, RAW_CANONICAL, dumps};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_ref::python_uuid;
@@ -23,7 +24,7 @@ use crate::websocket::broker::{Batch, BroadcastBroker};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum TargetKind {
+pub(super) enum TargetKind {
     Global,
     Project,
     Parent,
@@ -245,7 +246,7 @@ async fn send_attachment(
                 &mailbox,
                 result,
                 args.brief,
-                draft.summary(),
+                Some(draft.summary()),
                 failed_broadcasts,
             )
             .await
@@ -254,7 +255,7 @@ async fn send_attachment(
     }
 }
 
-async fn write_parent_result(pool: &Pool, sender: Uuid, content: &str) {
+pub(super) async fn write_parent_result(pool: &Pool, sender: Uuid, content: &str) {
     let updated = pool
         .transaction(None, async |txn| {
             let updated = txn.execute(
@@ -267,11 +268,11 @@ async fn write_parent_result(pool: &Pool, sender: Uuid, content: &str) {
         .await
         .map_err(gobby_core::domain_error::DomainError::internal);
     if let Err(error) = updated {
-        tracing::warn!(%sender, %error, "Could not store the agent run result");
+        tracing::warn!(%sender, error_class = error.class().as_str(), "Could not store the agent run result");
     }
 }
 
-fn publish_messages(
+pub(super) fn publish_messages(
     broker: Option<&BroadcastBroker>,
     sender: Uuid,
     recipients: &[Uuid],
@@ -291,7 +292,7 @@ fn publish_messages(
     failures
 }
 
-fn target(kind: TargetKind, id: Option<&str>) -> Result<Target, Value> {
+pub(super) fn target(kind: TargetKind, id: Option<&str>) -> Result<Target, Value> {
     match kind {
         TargetKind::Session | TargetKind::Agent => {
             let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) else {
@@ -316,7 +317,7 @@ fn target(kind: TargetKind, id: Option<&str>) -> Result<Target, Value> {
     }
 }
 
-async fn project_scope(
+pub(super) async fn project_scope(
     client: &tokio_postgres::Client,
     kind: TargetKind,
     explicit: Option<&str>,
@@ -362,11 +363,11 @@ async fn project_scope(
         .map_err(|_| error(super::HUB_UNAVAILABLE))
 }
 
-async fn send_result(
+pub(super) async fn send_result(
     mailbox: &Mailbox,
     result: SendResult,
     brief: bool,
-    attachment: Value,
+    attachment: Option<Value>,
     failed_ws_broadcasts: Vec<Value>,
 ) -> Value {
     let mut wake_results = Vec::with_capacity(result.wakes.len());
@@ -381,18 +382,10 @@ async fn send_result(
     if !brief || !success {
         let message = match result.message_ids.as_slice() {
             [id] => match mailbox.get(*id).await {
-                Ok(Some(message)) => {
-                    let metadata = message.metadata.map(|mut metadata| {
-                        metadata.sort_all_objects();
-                        metadata.to_string()
-                    });
-                    json!({
-                        "id": message.id, "from_session": message.from_session, "to_session": message.to_session,
-                        "content": message.content, "priority": message.priority, "message_type": message.message_type,
-                        "sent_at": message.sent_at.to_rfc3339(), "delivered_at": message.delivered_at.map(|at| at.to_rfc3339()),
-                        "metadata_json": metadata,
-                    })
-                }
+                Ok(Some(message)) => match message_payload(&message) {
+                    Ok(payload) => payload,
+                    Err(_) => return error("Could not encode message metadata."),
+                },
                 Ok(None) => Value::Null,
                 Err(problem) => return error(problem.message()),
             },
@@ -402,8 +395,11 @@ async fn send_result(
             "success": success, "message_ids": result.message_ids, "recipient_session_ids": result.recipient_session_ids,
             "broadcast_id": result.broadcast_id, "target": result.target, "target_id": result.target_id,
             "selector_metadata": result.selector_metadata, "wake_results": wake_results, "failed_broadcasts": [],
-            "failed_ws_broadcasts": failed_ws_broadcasts, "message": message, "attachment": attachment,
+            "failed_ws_broadcasts": failed_ws_broadcasts, "message": message,
         });
+        if let Some(attachment) = attachment {
+            response["attachment"] = attachment;
+        }
         if let Some(code) = result.error_code {
             response["error_code"] = json!(code);
         }
@@ -438,8 +434,11 @@ async fn send_result(
     };
     let mut response = json!({
         "success": true, "target": result.target, "recipient_count": result.recipient_session_ids.len(),
-        "delivery_status": status, "message_ids": result.message_ids, "attachment": attachment,
+        "delivery_status": status, "message_ids": result.message_ids,
     });
+    if let Some(attachment) = attachment {
+        response["attachment"] = attachment;
+    }
     if let Some(target) = result.target_id {
         response["target_id"] = json!(target);
     }
@@ -457,6 +456,20 @@ async fn send_result(
         response["message"] = json!(NOT_LIVE);
     }
     response
+}
+
+pub(super) fn message_payload(message: &Message) -> Result<Value, DumpError> {
+    let metadata = message
+        .metadata
+        .as_ref()
+        .map(|metadata| dumps(&Json::from(metadata), RAW_CANONICAL))
+        .transpose()?;
+    Ok(json!({
+        "id": message.id, "from_session": message.from_session, "to_session": message.to_session,
+        "content": message.content, "priority": message.priority, "message_type": message.message_type,
+        "sent_at": message.sent_at.to_rfc3339(), "delivered_at": message.delivered_at.map(|at| at.to_rfc3339()),
+        "metadata_json": metadata,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -521,7 +534,7 @@ async fn get_attachment(pool: &Pool, context: &ToolContext, args: GetAttachment)
     }
 }
 
-fn parse_id(raw: &str) -> Option<Uuid> {
+pub(super) fn parse_id(raw: &str) -> Option<Uuid> {
     python_uuid(raw)?.parse().ok()
 }
 

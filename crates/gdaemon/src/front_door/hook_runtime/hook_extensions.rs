@@ -14,11 +14,11 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::Door;
 use gobby_ingress::adapter_execution::{
-    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
+    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
+    AdmittedDelivery, LifecycleIdentity, LifecycleRun,
 };
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_workflows::engine::native_driver::RuleHelpers;
-use gobby_workflows::engine::receipt_effects::StagedEffects;
 use uuid::Uuid;
 
 use super::super::hook_execution::replay::{ExecutionSlot, InboxReplay};
@@ -151,12 +151,12 @@ impl AdapterExecution for AdapterExecutionSlot {
     fn execute_lifecycle(
         &self,
         delivery: AdmittedDelivery,
-        trusted_session: Uuid,
-    ) -> BoxFut<'_, Result<(AdapterOutcome, Option<StagedEffects>), AdapterExecutionError>> {
+        trusted: LifecycleIdentity,
+    ) -> BoxFut<'_, Result<LifecycleRun, AdapterExecutionError>> {
         let bound = self.0.get().and_then(Weak::upgrade);
         Box::pin(async move {
             match bound {
-                Some(execution) => execution.execute_lifecycle(delivery, trusted_session).await,
+                Some(execution) => execution.execute_lifecycle(delivery, trusted).await,
                 None => Err(AdapterExecutionError::Unavailable {
                     message: "adapter execution is not bound".to_owned(),
                 }),

@@ -1,0 +1,197 @@
+use std::net::SocketAddr;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, State};
+use axum::http::{Method, Request, StatusCode, request::Parts};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
+use axum::{Json, Router};
+use gobby_core::admission::Admission;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::route_family::{
+    BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
+};
+use serde_json::{Map, Value};
+use tower_service::Service as _;
+use uuid::Uuid;
+
+use super::super::template_list;
+use super::{Actor, Operation, Reply, Service, Surface, authorize, validate, value_text};
+use crate::front_door::FrontDoorState;
+
+const COLLECTION: &str = "/api/mcp/servers";
+const ITEM: &str = "/api/mcp/servers/{name}";
+const ITEM_CLAIM: &str = "/api/mcp/servers/{}";
+const IMPORT: &str = "/api/mcp/servers/import";
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+pub(crate) struct RegistryFamily;
+pub(crate) static MCP_REGISTRY: RegistryFamily = RegistryFamily;
+
+const fn claim(method: Method, path: PathMatch) -> RouteClaim {
+    RouteClaim {
+        method: Some(method),
+        path,
+        gate: Gate::BeforeRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    }
+}
+
+static CLAIMS: &[RouteClaim] = &[
+    claim(Method::GET, PathMatch::Exact(COLLECTION)),
+    claim(Method::POST, PathMatch::Exact(COLLECTION)),
+    claim(Method::POST, PathMatch::Exact(IMPORT)),
+    claim(Method::PUT, PathMatch::Template(ITEM_CLAIM)),
+    claim(Method::PATCH, PathMatch::Template(ITEM_CLAIM)),
+    claim(Method::DELETE, PathMatch::Template(ITEM_CLAIM)),
+];
+
+impl RouteFamily<FrontDoorState> for RegistryFamily {
+    fn name(&self) -> &'static str {
+        "mcp-registry"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[COLLECTION]
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Proxy
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+            .route(COLLECTION, get(list).post(add))
+            .route(ITEM, put(item).patch(item).delete(item).post(import))
+    }
+
+    fn route_claims(&self) -> &'static [RouteClaim] {
+        CLAIMS
+    }
+
+    fn claims(&self, parts: &Parts) -> bool {
+        CLAIMS
+            .iter()
+            .any(|claim| claim.matches(&parts.method, parts.uri.path(), false))
+    }
+
+    fn serve_claim<'a>(
+        &'a self,
+        state: &'a FrontDoorState,
+        _peer: SocketAddr,
+        request: Request<Body>,
+    ) -> BoxFut<'a, Result<Request<Body>, Response>> {
+        Box::pin(async move {
+            let response = self.router().with_state(state.clone()).call(request).await;
+            Err(response.unwrap_or_else(|never| match never {}))
+        })
+    }
+}
+
+async fn list(State(state): State<FrontDoorState>, request: Request<Body>) -> Response {
+    handle(state, Operation::List, String::new(), request).await
+}
+
+async fn add(State(state): State<FrontDoorState>, request: Request<Body>) -> Response {
+    handle(state, Operation::Add, String::new(), request).await
+}
+
+async fn import(
+    State(state): State<FrontDoorState>,
+    Path(name): Path<String>,
+    request: Request<Body>,
+) -> Response {
+    if name != "import" {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    handle(state, Operation::Import, String::new(), request).await
+}
+
+async fn item(
+    State(state): State<FrontDoorState>,
+    Path(name): Path<String>,
+    request: Request<Body>,
+) -> Response {
+    let operation = match *request.method() {
+        Method::PUT => Operation::Update,
+        Method::PATCH => Operation::Patch,
+        Method::DELETE => Operation::Remove,
+        _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    };
+    handle(state, operation, name, request).await
+}
+
+async fn handle(
+    state: FrontDoorState,
+    operation: Operation,
+    name: String,
+    request: Request<Body>,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let actor = match parts.extensions.get::<Admission>() {
+        Some(Admission::Admitted(caller)) => Actor::http(caller),
+        _ => None,
+    };
+    let actor = match authorize(actor, operation) {
+        Ok(actor) => actor,
+        Err(reply) => return respond(reply),
+    };
+    let mut values = if matches!(operation, Operation::List | Operation::Remove) {
+        Map::new()
+    } else {
+        match to_bytes(body, BODY_LIMIT).await {
+            Ok(bytes) => match serde_json::from_slice::<Map<String, Value>>(&bytes) {
+                Ok(values) => values,
+                Err(_) => return respond(Reply::invalid("Expected a JSON object")),
+            },
+            Err(_) => return respond(Reply::invalid("Invalid MCP registry request body")),
+        }
+    };
+    if let Some(query) = parts.uri.query() {
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            if matches!(key.as_ref(), "project_id" | "scope") {
+                values
+                    .entry(key.into_owned())
+                    .or_insert_with(|| Value::String(value.into_owned()));
+            }
+        }
+    }
+    if let Err(reply) = validate(operation, &name, &values) {
+        return respond(reply);
+    }
+    let fallback = if actor == Actor::Operator
+        && value_text(&values, "project_id").is_none()
+        && value_text(&values, "scope") != Some("global")
+    {
+        match template_list::project_header(&parts.headers)
+            .as_deref()
+            .map(Uuid::try_parse)
+            .transpose()
+        {
+            Ok(project) => project,
+            Err(_) => return respond(Reply::unresolved_project()),
+        }
+    } else {
+        None
+    };
+    let Some(pool) = state.context.serve_pool() else {
+        return respond(Reply::unavailable());
+    };
+    let service = Service {
+        pool,
+        lifecycle: state.context.extension(),
+        model: state.context.extension(),
+        registry: state.context.extension(),
+    };
+    respond(
+        service
+            .execute(operation, Surface::Http, actor, fallback, name, values)
+            .await,
+    )
+}
+
+fn respond(reply: Reply) -> Response {
+    (reply.status, Json(reply.body)).into_response()
+}

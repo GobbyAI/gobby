@@ -5,13 +5,14 @@ mod sender_label;
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use gobby_chat::{caller_turn::CallerTurn, ws_heartbeat::ChatRuntime};
-use gobby_comms::adapter::{AdapterError, OutboundMessage};
+use gobby_comms::adapter::AdapterError;
 use gobby_comms::attachments::{BindingComms, BindingError, BindingSession, ConversationBindings};
 use gobby_comms::decision_store::HubDecisionStore;
 use gobby_comms::inbound::InboundCall;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
+use gobby_comms::outbound::SessionFacts;
+use gobby_comms::polling::SinkError;
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_decisions::{
@@ -26,7 +27,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::RuntimeView;
+use super::outbound::{NativeSend, NativeSendParts, Outgoing, Unsent};
 
 const TELEGRAM: &str = "telegram";
 
@@ -63,37 +64,7 @@ impl TelegramChatAction {
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool> {
         Box::pin(async move {
-            if channel.channel_type != "telegram"
-                || !channel.enabled
-                || channel.id != message.channel_id
-                || message.direction != Direction::Inbound
-                || message.content_type != "text"
-                || message
-                    .metadata_json
-                    .get("conversation_type")
-                    .and_then(Value::as_str)
-                    != Some("private")
-            {
-                return Ok(false);
-            }
-            let (Some(identity), Some(destination)) = (
-                message.identity_id,
-                message
-                    .metadata_json
-                    .get("platform_destination")
-                    .and_then(Value::as_str),
-            ) else {
-                return Ok(false);
-            };
-            let Some(sender) = self.sender(channel.id, identity).await? else {
-                return Ok(false);
-            };
-            let Some(caller) = self
-                .inputs
-                .policy
-                .caller(channel.id, &sender, destination)
-                .await?
-            else {
+            let Some((caller, destination)) = self.admitted(channel, message).await? else {
                 return Ok(false);
             };
             let conversation_id = format!("{}:{destination}", channel.id);
@@ -131,6 +102,44 @@ impl TelegramChatAction {
         })
     }
 
+    /// The chat authority and destination of a message the chat takes; `None` for any other.
+    async fn admitted<'a>(
+        &self,
+        channel: &ChannelConfig,
+        message: &'a CommsMessage,
+    ) -> Result<Option<(Caller, &'a str)>, SinkError> {
+        if !enabled_telegram(channel)
+            || channel.id != message.channel_id
+            || message.direction != Direction::Inbound
+            || message.content_type != "text"
+            || message
+                .metadata_json
+                .get("conversation_type")
+                .and_then(Value::as_str)
+                != Some("private")
+        {
+            return Ok(None);
+        }
+        let (Some(identity), Some(destination)) = (
+            message.identity_id,
+            message
+                .metadata_json
+                .get("platform_destination")
+                .and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
+        let Some(sender) = self.sender(channel.id, identity).await? else {
+            return Ok(None);
+        };
+        let caller = self
+            .inputs
+            .policy
+            .caller(channel.id, &sender, destination)
+            .await?;
+        Ok(caller.map(|caller| (caller, destination)))
+    }
+
     async fn sender(&self, channel: Uuid, identity: Uuid) -> Result<Option<String>, StoreError> {
         let client = self.pool.get().await?;
         let row = client
@@ -149,13 +158,62 @@ pub(super) struct TelegramComms {
     locks: Arc<DecisionLocks>,
     context: Option<DecisionContext>,
     chat: Option<TelegramChatAction>,
+    sender: NativeSend,
+}
+
+/// What a Telegram send's metadata takes from the daemon: the sender label, and the
+/// conversation `session` is attached to. Nothing for another channel type.
+pub(super) async fn session_facts(
+    parts: &NativeSendParts,
+    channel: &ChannelConfig,
+    session: Option<Uuid>,
+) -> Result<SessionFacts, StoreError> {
+    if channel.channel_type != TELEGRAM {
+        return Ok(SessionFacts::default());
+    }
+    let publisher = Arc::new(TelegramPublisher {
+        pool: Arc::clone(&parts.pool),
+        machine_id: parts.machine_id,
+        view: Arc::clone(&parts.channels),
+        pinned: None,
+    });
+    let attached = match session {
+        Some(session) => binding_result(
+            bindings(&publisher, channel.id)
+                .await?
+                .attached_destination(channel.id, session)
+                .await,
+        )?,
+        None => None,
+    };
+    Ok(SessionFacts {
+        attached,
+        reference: None,
+        sender_label: publisher.sender_label(channel, session).await?,
+    })
+}
+
+async fn bindings(
+    publisher: &Arc<TelegramPublisher>,
+    channel_id: Uuid,
+) -> Result<ConversationBindings, StoreError> {
+    let bindings = ConversationBindings::new(publisher.clone());
+    if let Some(channel) = publisher
+        .channel(channel_id)
+        .await?
+        .filter(enabled_telegram)
+    {
+        bindings.restore_telegram_targets(&channel).await;
+    }
+    Ok(bindings)
 }
 
 impl TelegramComms {
     pub(super) fn new(
         pool: Arc<Pool>,
         machine_id: Uuid,
-        view: Arc<RuntimeView>,
+        view: Arc<dyn ActiveChannels>,
+        sender: NativeSend,
         chat: Option<TelegramChatInputs>,
         context: Option<DecisionContext>,
         locks: Arc<DecisionLocks>,
@@ -176,6 +234,7 @@ impl TelegramComms {
             locks,
             context,
             chat,
+            sender,
         }
     }
 
@@ -194,17 +253,18 @@ impl TelegramComms {
         }
     }
 
+    /// Whether [`Self::dispatch_chat`] would take the message. A failed check is `false`, so
+    /// the sender is told that nobody has it.
+    pub(super) async fn will_chat(&self, message: &CommsMessage) -> bool {
+        let (Some(chat), Some(active)) = (&self.chat, self.publisher.select(message.channel_id))
+        else {
+            return false;
+        };
+        matches!(chat.admitted(&active.config, message).await, Ok(Some(_)))
+    }
+
     async fn bindings(&self, channel_id: Uuid) -> Result<ConversationBindings, StoreError> {
-        let bindings = ConversationBindings::new(self.publisher.clone());
-        if let Some(channel) = self
-            .publisher
-            .channel(channel_id)
-            .await?
-            .filter(enabled_telegram)
-        {
-            bindings.restore_telegram_targets(&channel).await;
-        }
-        Ok(bindings)
+        bindings(&self.publisher, channel_id).await
     }
 
     async fn send(
@@ -214,17 +274,11 @@ impl TelegramComms {
         session_id: Option<Uuid>,
         mut metadata: Map<String, Value>,
     ) -> Result<CommsMessage, AdapterError> {
-        let destination = metadata
+        metadata
             .get("platform_destination")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| platform("Telegram destination is unavailable"))?
-            .to_owned();
-        let thread = metadata
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let id = Uuid::new_v4();
+            .ok_or_else(|| platform("Telegram destination is unavailable"))?;
         if let Some(label) = self
             .publisher
             .sender_label(&active.config, session_id)
@@ -233,49 +287,13 @@ impl TelegramComms {
         {
             metadata.insert("telegram_sender_label".into(), Value::String(label));
         }
-        let outbound = OutboundMessage {
-            platform_destination: destination,
-            platform_thread_id: thread.clone(),
-            content: content.to_owned(),
-            content_type: "text".into(),
-            id: Some(id.to_string()),
-            session_id: session_id.map(|id| id.to_string()),
-            metadata,
-        };
-        if !self.publisher.current(&active) {
-            return Err(platform("Telegram channel is unavailable"));
+        let outgoing = Outgoing::text(content, session_id, metadata, None);
+        match self.sender.deliver(active, outgoing).await {
+            // A question needs the platform's message id to be answered or edited.
+            Ok(message) if message.platform_message_id.is_some() => Ok(message),
+            Err(Unsent::NotRecorded) => Err(platform("could not store the Telegram message")),
+            Ok(_) | Err(_) => Err(platform("Telegram message could not be sent")),
         }
-        let platform_message_id = active
-            .adapter
-            .outbound(&outbound)
-            .await
-            .map_err(|_| platform("Telegram message could not be sent"))?
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| platform("Telegram message could not be sent"))?;
-        let message = CommsMessage {
-            id,
-            channel_id: active.config.id,
-            direction: Direction::Outbound,
-            content: outbound.content,
-            created_at: Utc::now(),
-            identity_id: None,
-            content_type: outbound.content_type,
-            platform_message_id: Some(platform_message_id),
-            platform_thread_id: thread,
-            session_id,
-            status: "sent".into(),
-            error: None,
-            metadata_json: Value::Object(outbound.metadata),
-        };
-        self.publisher
-            .pool
-            .transaction(None, async |tx| {
-                store::insert_message_in(tx, &message)
-                    .await
-                    .map(|(stored, _)| stored)
-            })
-            .await
-            .map_err(|_: StoreError| platform("could not store the Telegram message"))
     }
 
     fn named_channel(&self, name: &str) -> Result<ActiveChannel, AdapterError> {
@@ -427,7 +445,7 @@ impl QuestionComms for TelegramComms {
 struct TelegramPublisher {
     pool: Arc<Pool>,
     machine_id: Uuid,
-    view: Arc<RuntimeView>,
+    view: Arc<dyn ActiveChannels>,
     pinned: Option<ActiveChannel>,
 }
 
@@ -584,7 +602,9 @@ fn platform(reason: &str) -> AdapterError {
     AdapterError::Platform(reason.into())
 }
 
-fn binding_result<T>(result: Result<Option<T>, BindingError>) -> Result<Option<T>, StoreError> {
+pub(super) fn binding_result<T>(
+    result: Result<Option<T>, BindingError>,
+) -> Result<Option<T>, StoreError> {
     match result {
         Ok(value) => Ok(value),
         Err(BindingError::Store(error)) => Err(error),

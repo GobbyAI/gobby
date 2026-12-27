@@ -190,16 +190,18 @@ fn pane_hub(
     Ok(hub)
 }
 
-/// A live native terminal `id` that runs `shell` and is bound to `holder`.
+/// A live native terminal `id` that runs `shell` and is bound to `holder`. Its row is older than
+/// what runs in it, as a real pane's is.
 pub(super) fn live_pane(hub: &Hub, id: &str, shell: &Shell, holder: Option<&str>) -> Result<()> {
     let process = json!({"pgid": shell.group.0.id(), "start_time": shell.stamp}).to_string();
     connect_readwrite_without_grant(hub.database.url())?.execute(
         "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
                                 session_id, last_bound_session_id, locator, locator_key,
-                                host_epoch, process)
+                                host_epoch, process, created_at, updated_at)
          VALUES ($1::text::uuid, 'native', 'gobby', 'live', $1::text, $2::text::uuid,
                  $3::text::uuid, $4::text::uuid, $4::text::uuid, '{}', $1::text,
-                 'fixture-epoch', $5::text::jsonb)",
+                 'fixture-epoch', $5::text::jsonb, now() - interval '1 hour',
+                 now() - interval '1 hour')",
         &[&id, &HUB, &PROJECT, &holder, &process],
     )?;
     Ok(())

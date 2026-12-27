@@ -16,19 +16,25 @@ use gobby_agents::effects::{
     LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, PreparedLocalRemoval,
     RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    git_child::{GitExit, GitOutput, run_git_for_local_removal},
+    postgres_pool::Pool,
+    route_family::BoxFut,
+};
 use serde_json::json;
 use std::{
     fs,
     path::{Component, Path, PathBuf},
     process::{Command, Output},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 #[path = "agent_effects/adoption.rs"]
 mod adoption;
+#[path = "agent_effects/expiry_safety.rs"]
+mod expiry_safety;
 
 #[path = "agent_effects/cargo_target.rs"]
 pub(crate) mod cargo_target;
@@ -102,6 +108,20 @@ impl MachineEffects for AgentEffects {
         })
     }
 
+    fn local_checkout_inspect_for_reconciliation(
+        &self,
+        request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        let home = self.home.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                adoption::inspect_for_reconciliation(&home, &request)
+            })
+            .await
+            .map_err(|_| "checkout inspection worker failed".to_owned())?
+        })
+    }
+
     fn local_external_write_roots(
         &self,
         requested: Vec<String>,
@@ -133,29 +153,42 @@ impl MachineEffects for AgentEffects {
         })
     }
 
+    fn local_checkout_removal_guard(&self, path: PathBuf) -> BoxFut<'_, Option<Box<dyn Send>>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || RemovalLock::acquire(&path))
+                .await
+                .ok()?
+                .ok()?
+                .map(|guard| Box::new(guard) as Box<dyn Send>)
+        })
+    }
+
     fn local_workspace_remove(
         &self,
         request: LocalWorkspaceRemove,
     ) -> BoxFut<'_, LocalRemoveOutcome> {
         let home = self.home.clone();
         let pool = Arc::clone(&self.pool);
-        Box::pin(run_local_removal(home, request, move |home| {
-            cargo_target::build_root(home, &pool)
+        Box::pin(run_local_removal(home, request, pool, |home, pool| {
+            cargo_target::build_root(home, pool)
         }))
     }
 
-    fn prepare_retained_worktree_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
+    fn prepare_local_workspace_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
         let home = self.home.clone();
         let configuration_home = home.clone();
         let pool = Arc::clone(&self.pool);
         Box::pin(async move {
+            let configuration_pool = Arc::clone(&pool);
             let build_root = tokio::task::spawn_blocking(move || {
-                cargo_target::build_root(&configuration_home, &pool)
+                cargo_target::build_root(&configuration_home, &configuration_pool)
             })
             .await
             .unwrap_or_else(|error| Err(error.into()));
             let remove: PreparedLocalRemoval = Box::new(move |request| {
-                Box::pin(run_local_removal(home, request, move |_| build_root))
+                Box::pin(run_local_removal(home, request, pool, move |_, _| {
+                    build_root
+                }))
             });
             Some(remove)
         })
@@ -229,16 +262,13 @@ fn git_text(root: &Path, args: &[&str]) -> Option<String> {
         None
     }
 }
-fn git_ok(root: &Path, args: &[&str]) -> bool {
-    git(root, args).is_ok_and(|r| r.status.success())
-}
-
 async fn run_local_removal(
     home: PathBuf,
     request: LocalWorkspaceRemove,
-    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf> + Send + 'static,
+    pool: Arc<Pool>,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf> + Send + 'static,
 ) -> LocalRemoveOutcome {
-    tokio::task::spawn_blocking(move || remove_local(&home, &request, build_root))
+    tokio::task::spawn_blocking(move || remove_local(&home, &request, &pool, build_root))
         .await
         .unwrap_or_else(|_| {
             incomplete(
@@ -252,8 +282,20 @@ async fn run_local_removal(
 fn remove_local(
     home: &Path,
     request: &LocalWorkspaceRemove,
-    build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+    pool: &Pool,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
+    if request.surface == LocalRemovalSurface::MissingRegistry {
+        return match request.path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cleanup_targets(home, request, pool, build_root)
+            }
+            _ => refused(
+                "Checkout path is no longer absent",
+                "checkout_cleanup_changed",
+            ),
+        };
+    }
     if !RemovalLock::supported() {
         return refused(
             "Checkout removal requires a supported lock and file identity proof",
@@ -302,15 +344,51 @@ fn remove_local(
         }
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
-    let outcome = if request.mode == WorkspaceMode::Clone {
+    let deadline = (request.surface == LocalRemovalSurface::HourlyExpiry)
+        .then(|| Instant::now() + Duration::from_secs(60));
+    if let Some(deadline) = deadline
+        && !expiry_safety::all_work_merged(request, deadline)
+    {
+        return refused(
+            "Cannot prove that all checkout work is saved and merged",
+            "checkout_expiry_unproven",
+        );
+    }
+    let outcome = if request.surface == LocalRemovalSurface::Recovery {
+        let outcome = request.recovery.as_ref().and_then(|reservation| {
+            // This worker owns the host lock until Git and target cleanup both exit.
+            tokio::runtime::Handle::current()
+                .block_on(reservation.with_current_row(pool, || remove_worktree(request, None)))
+                .ok()
+                .flatten()
+        });
+        let Some(outcome) = outcome else {
+            return refused(
+                "Checkout recovery could not verify its reservation and authority",
+                "worktree_removal_incomplete",
+            );
+        };
+        outcome
+    } else if request.mode == WorkspaceMode::Clone {
         remove_clone(request)
     } else {
-        remove_worktree(request)
+        remove_worktree(request, deadline)
     };
-    if !matches!(outcome, LocalRemoveOutcome::Removed) {
+    if request.surface == LocalRemovalSurface::HourlyExpiry
+        || !matches!(outcome, LocalRemoveOutcome::Removed)
+    {
         return outcome;
     }
-    let cleanup_error = match build_root(home) {
+    cleanup_targets(home, request, pool, build_root)
+}
+
+fn cleanup_targets(
+    home: &Path,
+    request: &LocalWorkspaceRemove,
+    pool: &Pool,
+    build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
+) -> LocalRemoveOutcome {
+    let cleanup_error = match build_root(home, pool) {
         Ok(build_root) => cargo_target::cleanup_checkout_cargo_target_dir(
             &build_root,
             &request.path,
@@ -330,7 +408,7 @@ fn remove_local(
             true,
         );
     }
-    outcome
+    LocalRemoveOutcome::Removed
 }
 
 fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
@@ -341,7 +419,7 @@ fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
     if top.as_deref().map(str::trim).map(Path::new) != Some(request.path.as_path()) {
         return refused("Refusing to delete invalid clone", "invalid_clone_path");
     }
-    if !request.force {
+    if !request.force && request.surface != LocalRemovalSurface::HourlyExpiry {
         match git_text(&request.path, &["status", "--porcelain=v1", "-z"]) {
             Some(status) if status.is_empty() => (),
             Some(_) => return dirty(request.mode),
@@ -359,7 +437,18 @@ fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
     }
 }
 
-fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
+fn remove_worktree(
+    request: &LocalWorkspaceRemove,
+    deadline: Option<Instant>,
+) -> LocalRemoveOutcome {
+    let git = |root: &Path, args: &[&str]| worktree_git(root, args, deadline);
+    let git_ok = |root: &Path, args: &[&str]| {
+        git(root, args).is_some_and(|output| output.status == GitExit::Code(0))
+    };
+    let git_text = |root: &Path, args: &[&str]| {
+        let output = git(root, args).filter(|output| output.status == GitExit::Code(0))?;
+        String::from_utf8(output.stdout).ok()
+    };
     let source = &request.source_root;
     if request.merged_into.is_some() && request.force_delete_branch {
         return refused(
@@ -409,7 +498,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             && !request.force
             && head
                 .as_ref()
-                .is_ok_and(|result| result.status.code() == Some(1))
+                .is_some_and(|result| result.status == GitExit::Code(1))
             && registered.is_some_and(|entry| entry.split('\0').any(|field| field == "detached"))
         {
             let Some(commit) = git_text(&request.path, &["rev-parse", "--verify", "HEAD^{commit}"])
@@ -422,8 +511,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             detached_head = Some(commit.trim().to_owned());
         } else if !top_matches
             || head
-                .ok()
-                .filter(|result| result.status.success())
+                .filter(|result| result.status == GitExit::Code(0))
                 .and_then(|result| String::from_utf8(result.stdout).ok())
                 .as_deref()
                 .map(str::trim)
@@ -445,9 +533,10 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             "worktree_removal_unverified",
         );
     }
-    let branch_exists = git_ok(source, &["show-ref", "--verify", "--quiet", &branch_ref]);
-    if !branch_exists {
-        return if exists {
+    let branch_status =
+        git(source, &["show-ref", "--verify", "--quiet", &branch_ref]).map(|output| output.status);
+    if branch_status != Some(GitExit::Code(0)) {
+        return if exists || (deadline.is_some() && branch_status != Some(GitExit::Code(1))) {
             refused("Recorded branch not found", "worktree_branch_mismatch")
         } else {
             LocalRemoveOutcome::Removed
@@ -486,7 +575,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
         }
         if request.merged_into.is_some()
             && !git(source, &["symbolic-ref", "--quiet", &target_ref])
-                .is_ok_and(|result| result.status.code() == Some(1))
+                .is_some_and(|result| result.status == GitExit::Code(1))
         {
             return refused(
                 "Merge target must be a direct local branch ref",
@@ -504,8 +593,8 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             source,
             &["merge-base", "--is-ancestor", &branch_ref, &target_ref],
         ) {
-            Ok(output) if output.status.success() => (),
-            Ok(output) if output.status.code() == Some(1) => {
+            Some(output) if output.status == GitExit::Code(0) => (),
+            Some(output) if output.status == GitExit::Code(1) => {
                 return refused(
                     "Worktree branch is not merged",
                     if request.merged_into.is_some() {
@@ -522,8 +611,8 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
                 source,
                 &["merge-base", "--is-ancestor", commit, &target_ref],
             ) {
-                Ok(output) if output.status.success() => (),
-                Ok(output) if output.status.code() == Some(1) => {
+                Some(output) if output.status == GitExit::Code(0) => (),
+                Some(output) if output.status == GitExit::Code(1) => {
                     return refused(
                         "Worktree is not on its recorded branch",
                         "worktree_branch_mismatch",
@@ -542,7 +631,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
     let mut generated = Vec::new();
     let mut force_tree = request.force;
 
-    if exists && !request.force {
+    if exists && !request.force && request.surface != LocalRemovalSurface::HourlyExpiry {
         let Some(status) = git_text(
             &request.path,
             &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -603,9 +692,14 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             );
         }
     }
-    // The exact local branch was proved merged above; -D avoids using a stale upstream as a
-    // second, different merge target. This also handles explicitly forced branch deletion.
-    if !git_ok(source, &["branch", "-D", "--", branch]) {
+    // Interactive deletion uses its explicit merge proof or force option. Unattended
+    // expiry also honors Git's own branch deletion check.
+    let branch_delete = if request.surface == LocalRemovalSurface::HourlyExpiry {
+        "-d"
+    } else {
+        "-D"
+    };
+    if !git_ok(source, &["branch", branch_delete, "--", branch]) {
         return incomplete(
             "Git branch deletion failed",
             "worktree_removal_incomplete",
@@ -613,9 +707,16 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
         );
     }
     let remaining = git_text(source, &["worktree", "list", "--porcelain", "-z"]);
+    let branch_status =
+        git(source, &["show-ref", "--verify", "--quiet", &branch_ref]).map(|output| output.status);
+    let branch_absent = if deadline.is_some() {
+        branch_status == Some(GitExit::Code(1))
+    } else {
+        branch_status != Some(GitExit::Code(0))
+    };
     if request.path.exists()
         || remaining.is_none_or(|list| list.split('\0').any(|field| field == registration))
-        || git_ok(source, &["show-ref", "--verify", "--quiet", &branch_ref])
+        || !branch_absent
     {
         return incomplete(
             "Git worktree removal could not be verified",
@@ -624,6 +725,23 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
         );
     }
     LocalRemoveOutcome::Removed
+}
+
+fn worktree_git(root: &Path, args: &[&str], deadline: Option<Instant>) -> Option<GitOutput> {
+    if let Some(deadline) = deadline {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let args = args.iter().copied().map(Into::into).collect::<Vec<_>>();
+        return run_git_for_local_removal(root, &args, remaining.min(Duration::from_secs(30))).ok();
+    }
+    let output = git(root, args).ok()?;
+    Some(GitOutput {
+        status: output
+            .status
+            .code()
+            .map_or(GitExit::Signaled, GitExit::Code),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 /// Remove only the admitted relative entry, using no-follow directory descriptors for every

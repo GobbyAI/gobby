@@ -24,7 +24,9 @@ use crate::front_door::auth::{AuthState, PostgresKeyResolver};
 use crate::front_door::health::BackendState;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, rig};
+use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::caller_sessions::HubCallerSessions;
+use crate::mcp::in_process::{BoundDispatch, bind_verified_dispatch};
 use crate::mcp::intercept::CallerSessions;
 
 #[path = "bound_pane.rs"]
@@ -32,15 +34,20 @@ mod bound_pane;
 #[path = "capture_scope.rs"]
 mod capture_scope;
 #[cfg(unix)]
+#[path = "target_gate/tests.rs"]
+mod gate_tests;
+#[path = "tests/recipient_admission.rs"]
+mod recipient_admission;
+#[cfg(unix)]
 #[path = "replay.rs"]
 mod replay;
 
 const USER: &str = "26000000-0000-4000-8000-000000000001";
 const MACHINE: &str = "26000000-0000-4000-8000-000000000002";
 const PROJECT: &str = "26000000-0000-4000-8000-000000000003";
-const CALLER: &str = "26000000-0000-4000-8000-000000000004";
-const TARGET: &str = "26000000-0000-4000-8000-000000000005";
-const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
+pub(crate) const CALLER: &str = "26000000-0000-4000-8000-000000000004";
+pub(crate) const TARGET: &str = "26000000-0000-4000-8000-000000000005";
+pub(crate) const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
 /// How long the fixture waits for the scripted worker's reply: every script answers at once
 /// except a wedged one, which this bound ends.
 const WORKER_REPLY_BUDGET: Duration = Duration::from_secs(2);
@@ -160,6 +167,11 @@ fn insert_terminal(client: &mut postgres::Client, machine: &str) -> Result<()> {
 }
 
 async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
+    let (context, _) = verified_dispatch(pool, key).await?;
+    Ok(context)
+}
+
+async fn verified_dispatch(pool: Arc<Pool>, key: &str) -> Result<(ToolContext, BoundDispatch)> {
     let home = tempfile::tempdir()?;
     let auth = AuthState::new(
         "terminal-fixture-proof".into(),
@@ -181,9 +193,10 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
         .resolve(&parts, CALLER, None)
         .await
         .ok_or_else(|| anyhow!("the seeded caller session did not resolve"))?;
-    let caller = verified
+    let authority = verified
         .effect_authority
-        .map(|authority| authority.tool_caller());
+        .ok_or_else(|| anyhow!("the fixture call has no verified authority"))?;
+    let caller = Some(authority.tool_caller());
     assert_eq!(
         caller,
         Some(ToolCaller::ApiKey {
@@ -191,12 +204,23 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
         })
     );
     assert_eq!(verified.session_id, CALLER);
-    Ok(ToolContext {
-        caller,
-        session_id: Some(verified.session_id),
-        project_id: verified.project_id,
-        ..ToolContext::default()
-    })
+    let scope = AuthorizedScope::new(
+        authority,
+        Some(verified.session_id.clone()),
+        verified.project_id.clone(),
+        verified.project_id.clone(),
+    );
+    let dispatch = bind_verified_dispatch(&parts, &scope)
+        .map_err(|error| anyhow!("fixture dispatch admission failed: {error:?}"))?;
+    Ok((
+        ToolContext {
+            caller,
+            session_id: Some(verified.session_id),
+            project_id: verified.project_id,
+            ..ToolContext::default()
+        },
+        dispatch,
+    ))
 }
 
 struct ToolResult {
@@ -281,13 +305,41 @@ fn pool_for(run: &RunDatabase) -> Result<Arc<Pool>> {
     )?))
 }
 
+pub(crate) fn with_bound_terminal<F, Fut>(run_test: F) -> Result<()>
+where
+    F: FnOnce(Arc<Pool>, ToolContext) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    with_bound_terminal_dispatch(|pool, context, _| run_test(pool, context))
+}
+
+fn with_bound_terminal_dispatch<F, Fut>(run_test: F) -> Result<()>
+where
+    F: FnOnce(Arc<Pool>, ToolContext, BoundDispatch) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let key = api_key_format::generate();
+    let Some(run) = database(&key, State::LiveTerminal)? else {
+        println!("{}", gobby_test_support::full_daemon::SKIP_LINE);
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = pool_for(&run)?;
+        let (caller, dispatch) = verified_dispatch(Arc::clone(&pool), &key).await?;
+        run_test(pool, caller, dispatch).await
+    })
+}
+
 #[test]
-fn send_wake_refuses_failed_recipient_policy_without_gate_or_write() -> Result<()> {
+fn send_wake_refuses_failed_composer_gate_without_write() -> Result<()> {
     let Some(result) = invoke(
         "send_wake",
         json!({"session_id": TARGET}),
-        State::Sessions,
-        [Answer::Error("op_failed", "policy unavailable")],
+        State::LiveTerminal,
+        [Answer::Error("op_failed", "composer unavailable")],
     )?
     else {
         return Ok(());
@@ -299,16 +351,16 @@ fn send_wake_refuses_failed_recipient_policy_without_gate_or_write() -> Result<(
         "{response}; worker ops: {ops:?}"
     );
     assert_eq!(response["success"], false);
-    assert_eq!(ops, ["recipient_policy"]);
+    assert_eq!(ops, ["send_keys_target_refusal"]);
     Ok(())
 }
 
 #[test]
-fn send_wake_refuses_lost_recipient_policy_reply_without_gate_or_write() -> Result<()> {
+fn send_wake_refuses_lost_composer_gate_reply_without_write() -> Result<()> {
     let Some(result) = invoke(
         "send_wake",
         json!({"session_id": TARGET}),
-        State::Sessions,
+        State::LiveTerminal,
         [Answer::Wedged],
     )?
     else {
@@ -321,7 +373,7 @@ fn send_wake_refuses_lost_recipient_policy_reply_without_gate_or_write() -> Resu
         "{response}; worker ops: {ops:?}"
     );
     assert_eq!(response["success"], false);
-    assert_eq!(ops, ["recipient_policy"]);
+    assert_eq!(ops, ["send_keys_target_refusal"]);
     Ok(())
 }
 
@@ -410,7 +462,6 @@ fn send_wake_enables_the_composer_gate() -> Result<()> {
         json!({"session_id": TARGET}),
         State::LiveTerminal,
         [
-            Answer::Reply(json!({"_type": "RecipientPolicy", "withheld": []})),
             Answer::Reply(Value::Null),
             Answer::Reply(json!({"_type": "Delivered"})),
         ],
@@ -419,15 +470,8 @@ fn send_wake_enables_the_composer_gate() -> Result<()> {
         return Ok(());
     };
     assert_eq!(result.response["success"], true);
-    assert_eq!(
-        result.ops(),
-        [
-            "recipient_policy",
-            "send_keys_target_refusal",
-            "write_terminal"
-        ]
-    );
-    assert_eq!(result.frames[1].1["composer_gate"], true);
+    assert_eq!(result.ops(), ["send_keys_target_refusal", "write_terminal"]);
+    assert_eq!(result.frames[0].1["composer_gate"], true);
     Ok(())
 }
 
@@ -614,34 +658,6 @@ fn send_keys_maps_the_write_shim_refusals() -> Result<()> {
         assert_eq!(result.response, expected);
         assert_eq!(result.ops(), ["send_keys_target_refusal", "write_terminal"]);
     }
-    Ok(())
-}
-
-#[test]
-fn send_wake_refusal_carries_the_recipient_guidance() -> Result<()> {
-    // team_communications.py:19-23.
-    let Some(result) = invoke(
-        "send_wake",
-        json!({"session_id": TARGET}),
-        State::Sessions,
-        [Answer::Reply(
-            json!({"_type": "RecipientPolicy", "withheld": [TARGET]}),
-        )],
-    )?
-    else {
-        return Ok(());
-    };
-    assert_eq!(
-        result.response["error_code"],
-        "message_recipient_not_allowed"
-    );
-    assert_eq!(
-        result.response["error"],
-        "The recipient definition does not admit this sender's capabilities. \
-         Report to the report_to session named in your launch prompt, or through your report \
-         route. Use gobby-agents:send_message(target='session', target_id=<report route>)."
-    );
-    assert_eq!(result.ops(), ["recipient_policy"]);
     Ok(())
 }
 

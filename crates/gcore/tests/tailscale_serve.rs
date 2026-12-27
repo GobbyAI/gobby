@@ -1,0 +1,208 @@
+//! Reconciling the recorded Tailscale serve routes.
+
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use gobby_core::tailscale::serve::{ExposureRoute, McpMode, reconcile_exposures, remove_route};
+use tempfile::TempDir;
+
+const NODE_STATUS: &str =
+    r#"{"BackendState":"Running","CurrentTailnet":{},"Self":{"DNSName":"node.example.ts.net."}}"#;
+const UI_APPLIED: &str = r#"{
+    "TCP": {"443": {"HTTPS": true}},
+    "Web": {"node.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://localhost:60887"}}}}
+}"#;
+const MCP_APPLIED: &str = r#"{
+    "TCP": {"8443": {"HTTPS": true}},
+    "Web": {"node.example.ts.net:8443": {"Handlers": {"/mcp": {"Proxy": "http://localhost:60887/mcp"}}}}
+}"#;
+const FUNNEL_APPLIED: &str = r#"{
+    "TCP": {"8443": {"HTTPS": true}},
+    "Web": {"node.example.ts.net:8443": {"Handlers": {"/mcp": {"Proxy": "http://localhost:60887/mcp"}}}},
+    "AllowFunnel": {"node.example.ts.net:8443": true}
+}"#;
+const FOREIGN_UI: &str = r#"{
+    "TCP": {"443": {"HTTPS": true}},
+    "Web": {"node.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://localhost:9000"}}}}
+}"#;
+
+struct FakeTailscale(TempDir);
+
+impl FakeTailscale {
+    fn new(current: &str, applied: &str, refused_path: &str) -> Self {
+        let fake = Self(tempfile::tempdir().unwrap());
+        let directory = fake.0.path();
+        for (file, contents) in [
+            ("node.json", NODE_STATUS),
+            ("current.json", current),
+            ("applied.json", applied),
+            ("refused-path", refused_path),
+            ("mutations", ""),
+        ] {
+            fs::write(directory.join(file), contents).unwrap();
+        }
+        let command = fake.command();
+        fs::write(
+            &command,
+            r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+case "$*" in
+    'status --json') /bin/cat node.json ;;
+    'serve status --json') /bin/cat current.json ;;
+    *)
+        printf '%s\n' "$*" >> mutations
+        refused_path=$(/bin/cat refused-path)
+        if [ -n "$refused_path" ]; then
+            for arg do
+                if [ "$arg" = "--set-path=$refused_path" ]; then
+                    printf '%s\n' 'fixture refused route' >&2
+                    exit 1
+                fi
+            done
+        fi
+        case "$*" in
+            *' off') printf '%s\n' '{}' > current.json ;;
+            *) /bin/cp applied.json current.json ;;
+        esac
+        ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+        fake
+    }
+
+    fn command(&self) -> PathBuf {
+        self.0.path().join("tailscale")
+    }
+
+    fn mutations(&self) -> String {
+        fs::read_to_string(self.0.path().join("mutations")).unwrap()
+    }
+}
+
+const DAEMON_PORT: u16 = 60887;
+const UI_COMMAND: &str = "serve --yes --bg --https=443 --set-path=/ http://localhost:60887\n";
+const MCP_COMMAND: &str =
+    "serve --yes --bg --https=8443 --set-path=/mcp http://localhost:60887/mcp\n";
+
+#[test]
+fn reconcile_applies_only_missing_routes() {
+    let fake = FakeTailscale::new("{}", UI_APPLIED, "");
+    let command = fake.command();
+
+    let first = reconcile_exposures(&command, DAEMON_PORT, Some(443), None);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].as_ref().unwrap().changed);
+    assert_eq!(fake.mutations(), UI_COMMAND);
+
+    let second = reconcile_exposures(&command, DAEMON_PORT, Some(443), None);
+    assert_eq!(second.len(), 1);
+    assert!(!second[0].as_ref().unwrap().changed);
+    assert_eq!(fake.mutations(), UI_COMMAND);
+}
+
+#[test]
+fn a_foreign_route_is_never_replaced() {
+    let fake = FakeTailscale::new(FOREIGN_UI, UI_APPLIED, "");
+
+    let results = reconcile_exposures(&fake.command(), DAEMON_PORT, Some(443), None);
+    assert_eq!(results.len(), 1);
+    let error = results[0].as_ref().unwrap_err().to_string();
+    assert!(error.contains("owned by another proxy"), "{error}");
+    assert!(fake.mutations().is_empty());
+}
+
+#[test]
+fn a_failed_route_does_not_block_the_next() {
+    let fake = FakeTailscale::new("{}", MCP_APPLIED, "/");
+
+    let results = reconcile_exposures(
+        &fake.command(),
+        DAEMON_PORT,
+        Some(443),
+        Some((McpMode::Tailnet, 8443)),
+    );
+    assert_eq!(results.len(), 2);
+    let error = results[0].as_ref().unwrap_err().to_string();
+    assert!(error.contains("fixture refused route"), "{error}");
+    assert!(results[1].as_ref().unwrap().changed);
+    assert_eq!(fake.mutations(), [UI_COMMAND, MCP_COMMAND].concat());
+}
+
+#[test]
+fn funnel_never_publishes_a_ui_handler() {
+    let fake = FakeTailscale::new(UI_APPLIED, MCP_APPLIED, "");
+
+    let results = reconcile_exposures(
+        &fake.command(),
+        DAEMON_PORT,
+        None,
+        Some((McpMode::Funnel, 443)),
+    );
+    assert_eq!(results.len(), 1);
+    let error = results[0].as_ref().unwrap_err().to_string();
+    assert!(error.contains("non-/mcp route"), "{error}");
+    assert!(fake.mutations().is_empty());
+}
+
+#[test]
+fn verification_failure_leaves_a_foreign_replacement_alone() {
+    let fake = FakeTailscale::new("{}", FOREIGN_UI, "");
+
+    let results = reconcile_exposures(&fake.command(), DAEMON_PORT, Some(443), None);
+    assert_eq!(results.len(), 1);
+    let error = results[0].as_ref().unwrap_err().to_string();
+    assert!(error.contains("did not install the expected"), "{error}");
+    assert_eq!(fake.mutations(), UI_COMMAND);
+}
+
+#[test]
+fn funnel_installs_only_the_mcp_path() {
+    let fake = FakeTailscale::new("{}", FUNNEL_APPLIED, "");
+
+    let results = reconcile_exposures(
+        &fake.command(),
+        DAEMON_PORT,
+        None,
+        Some((McpMode::Funnel, 8443)),
+    );
+    assert_eq!(results.len(), 1);
+    let installed = results[0].as_ref().unwrap();
+    assert!(installed.enabled && installed.changed && installed.funnel);
+    assert_eq!(
+        installed.url.as_deref(),
+        Some("https://node.example.ts.net:8443/mcp")
+    );
+    assert_eq!(
+        fake.mutations(),
+        "funnel --bg --https=8443 --set-path=/mcp http://localhost:60887/mcp\n"
+    );
+}
+
+#[test]
+fn removal_restores_the_old_route_when_persistence_fails() {
+    let fake = FakeTailscale::new(UI_APPLIED, UI_APPLIED, "");
+    let command = fake.command();
+
+    let error = remove_route(
+        &command,
+        DAEMON_PORT,
+        ExposureRoute::Ui { port: 443 },
+        || Err("fixture could not record removal".into()),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "fixture could not record removal");
+    assert_eq!(
+        fake.mutations(),
+        ["serve --yes --https=443 --set-path=/ off\n", UI_COMMAND].concat()
+    );
+    let results = reconcile_exposures(&command, DAEMON_PORT, Some(443), None);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].as_ref().unwrap().changed);
+}

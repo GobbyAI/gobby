@@ -25,7 +25,7 @@ use std::sync::Arc;
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::FamilyContext;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::session_ref::python_uuid;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -49,6 +49,11 @@ impl Failure {
     /// Python's `error` text.
     pub fn error(&self) -> &str {
         &self.error
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
     }
 
     fn new(error: impl Into<String>, code: &'static str) -> Self {
@@ -85,7 +90,7 @@ fn unavailable() -> DomainError {
     )
 }
 
-fn effects(context: &FamilyContext) -> Option<Arc<dyn CreateEffects>> {
+pub(crate) fn effects(context: &FamilyContext) -> Option<Arc<dyn CreateEffects>> {
     context
         .extension::<Arc<dyn CreateEffects>>()
         .map(|effects| Arc::clone(&*effects))
@@ -261,7 +266,7 @@ async fn frozen(
 
 /// Python's `resolve_task_id_for_mcp`: a `#N`, bare number or path reference resolves in
 /// the context project; anything else is a task id, with `get_task`'s text when missing.
-async fn resolve(
+pub(crate) async fn resolve(
     tx: &gobby_core::postgres_pool::Transaction<'_>,
     reference: &str,
     project: Option<Uuid>,
@@ -461,7 +466,7 @@ async fn create(plan: Plan<'_>) -> Result<Result<Value, Failure>, DomainError> {
         }
     };
 
-    let row = match insert(&plan, &path, &base.branch, task).await {
+    let (row, id, version) = match insert(&plan, &path, &base.branch, task).await {
         Ok(row) => row,
         Err(error) => {
             undo.run().await?;
@@ -471,13 +476,12 @@ async fn create(plan: Plan<'_>) -> Result<Result<Value, Failure>, DomainError> {
             )));
         }
     };
-    let id: Option<Uuid> = row["id"].as_str().and_then(|id| id.parse().ok());
     let marker = plan
         .effects
         .isolation_marker(plan.project, &plan.repo, &path, &base.commit)
         .await;
     if let Err(error) = marker {
-        discard(&plan, &undo, id).await?;
+        discard(&plan, &undo, id, &version).await?;
         return Ok(Err(Failure::new(
             format!("Failed to write isolation marker: {error}"),
             "isolation_marker_failed",
@@ -486,7 +490,7 @@ async fn create(plan: Plan<'_>) -> Result<Result<Value, Failure>, DomainError> {
     if plan.pin
         && let Err(error) = plan.effects.pin(&path).await
     {
-        discard(&plan, &undo, id).await?;
+        discard(&plan, &undo, id, &version).await?;
         return Ok(Err(Failure::new(
             format!("Failed to pin code index: {error}"),
             "code_index_pin_failed",
@@ -520,28 +524,21 @@ async fn insert(
     path: &Path,
     base_branch: &str,
     task: Option<Uuid>,
-) -> Result<Value, String> {
-    let conn = plan.pool.get().await.map_err(|error| error.to_string())?;
+) -> Result<(Value, Uuid, String), String> {
     let path = path.to_string_lossy().into_owned();
-    let row = conn
-        .query_one(
-            "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name, worktree_path, \
-             base_branch, agent_session_id, status, last_activity_at, workspace_role) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'active', now(), $8) RETURNING to_jsonb(worktrees.*)",
-            &[
-                &Uuid::new_v4(),
-                &plan.project,
-                &plan.local,
-                &task,
-                &plan.branch,
-                &path,
-                &base_branch,
-                &plan.role,
-            ],
-        )
+    let id = Uuid::new_v4();
+    let row = plan.pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.query_one(
+            "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name,
+                worktree_path, base_branch, agent_session_id, status, last_activity_at, workspace_role)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'active', now(), $8)
+             RETURNING to_jsonb(worktrees.*), xmin::text",
+            &[&id, &plan.project, &plan.local, &task, &plan.branch, &path, &base_branch, &plan.role],
+        ).await
+    })
         .await
-        .map_err(|error| error.to_string())?;
-    row.try_get(0).map_err(|error| error.to_string())
+        .map_err(|error| DomainError::internal(error).to_string())?;
+    Ok((row.get(0), id, row.get(1)))
 }
 
 /// Undo Git's part of a create.
@@ -563,14 +560,35 @@ impl Undo {
     }
 }
 
+/// A successor can take over the checkout while the marker or pin is running.
+async fn still_ours(pool: &Pool, id: Uuid, version: &str) -> Result<bool, DomainError> {
+    let conn = pool.get().await.map_err(DomainError::internal)?;
+    let row = conn
+        .query_opt(
+            "SELECT 1 FROM worktrees WHERE id=$1 AND xmin::text=$2",
+            &[&id, &version],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    Ok(row.is_some())
+}
+
 /// Python's `_discard_worktree`: the Git rollback, then the row. Best effort.
-async fn discard(plan: &Plan<'_>, undo: &Undo, id: Option<Uuid>) -> Result<(), DomainError> {
-    undo.run().await?;
-    if let Ok(conn) = plan.pool.get().await {
-        let _ = conn
-            .execute("DELETE FROM worktrees WHERE id=$1", &[&id])
-            .await;
+async fn discard(plan: &Plan<'_>, undo: &Undo, id: Uuid, version: &str) -> Result<(), DomainError> {
+    if !still_ours(&plan.pool, id, version).await? {
+        return Ok(());
     }
+    undo.run().await?;
+    let _ = plan
+        .pool
+        .transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "DELETE FROM worktrees WHERE id=$1 AND xmin::text=$2",
+                &[&id, &version],
+            )
+            .await
+        })
+        .await;
     Ok(())
 }
 
@@ -657,7 +675,7 @@ fn invalid_arguments(arguments: &Value) -> Option<Value> {
 }
 
 /// The JSON type name Python's argument check reports.
-fn json_type(value: &Value) -> &'static str {
+pub(crate) fn json_type(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",

@@ -18,7 +18,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_with_config, connect_async_with_config,
 };
 
-use crate::adapter::{AdapterError, InboundMessage};
+use crate::adapter::{AdapterError, InboundMessage, RateLimitReporter};
 use crate::discord::{parse_reaction, parse_text};
 use crate::platform_http::{MAX_RETRY_WAIT, PlatformHttp};
 use crate::polling::InboundSink;
@@ -125,9 +125,17 @@ impl Endpoint {
     }
 }
 
-async fn discover(http: &PlatformHttp) -> Result<Endpoint, AdapterError> {
+async fn discover(
+    http: &PlatformHttp,
+    rate_limit: &RateLimitReporter,
+) -> Result<Endpoint, AdapterError> {
     let reply = http
-        .send(Method::GET, "gateway/bot", &|_| {}, |request| request)
+        .send(
+            Method::GET,
+            "gateway/bot",
+            &|wait| rate_limit.report(wait),
+            |request| request,
+        )
         .await;
     let endpoint_error =
         || AdapterError::Platform("invalid Discord gateway discovery response".into());
@@ -198,13 +206,14 @@ enum End {
 /// reason stay out of captured logs before activation wires this runner.
 pub(super) async fn run(
     http: &PlatformHttp,
+    rate_limit: &RateLimitReporter,
     token: &str,
     loopback: Option<SocketAddr>,
     channel: &str,
     sink: &dyn InboundSink,
 ) -> Result<(), AdapterError> {
     let discovery = match admit_step() {
-        Ok(_discovering) => discover(http).await?,
+        Ok(_discovering) => discover(http, rate_limit).await?,
         Err(()) => return Ok(()),
     };
     let mut session: Option<Session> = None;

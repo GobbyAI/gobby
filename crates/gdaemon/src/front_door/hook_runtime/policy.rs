@@ -182,7 +182,7 @@ pub(crate) async fn reconcile_ahead(
     .await
     {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(?error, "Session activation reconcile failed open"),
+        Ok(Err(_)) => tracing::warn!("Session activation reconcile failed open"),
         Err(_) => tracing::warn!("Session activation reconcile overran its budget and failed open"),
     }
 }

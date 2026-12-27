@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { StrictMode, createElement, type ReactNode } from "react";
+import { inspect } from "node:util";
 import {
   cleanupUseChatTestContext,
   createUseChatTestContext,
@@ -23,6 +24,26 @@ afterEach(() => {
 
 async function loadModule() {
   useChat = await loadUseChatModule();
+}
+
+function captureDiagnosticCalls(): () => unknown[][] {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  const trace = vi.spyOn(console, "trace").mockImplementation(() => {});
+  const spies = [...Object.values(context.consoleSpy), info, trace];
+  return () => spies.flatMap((spy) => spy.mock.calls);
+}
+
+function expectSafeDiagnostic(
+  calls: unknown[][],
+  label: string,
+  marker: string,
+) {
+  expect(
+    calls.some((args) => inspect(args, { depth: null }).includes(marker)),
+  ).toBe(false);
+  expect(
+    calls.filter(([firstArg]) => firstArg === label).map((args) => args.length),
+  ).toEqual([1]);
 }
 
 describe("useChat connection lifecycle", () => {
@@ -88,6 +109,37 @@ describe("useChat connection lifecycle", () => {
     expect(msg.events).toContain("token_event");
   });
 
+  it("backs off after immediate closes and resets after a stable open", async () => {
+    vi.useFakeTimers();
+    try {
+      await loadModule();
+      const { result } = renderHook(() => useChat());
+
+      for (const delay of [2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+        const count = mockWs.instances.length;
+        const ws = mockWs.instances[count - 1];
+        act(() => ws.simulateOpen());
+        act(() => ws.simulateClose());
+        expect(result.current.isReconnecting).toBe(true);
+        act(() => vi.advanceTimersByTime(delay - 1));
+        expect(mockWs.instances).toHaveLength(count);
+        act(() => vi.advanceTimersByTime(1));
+        expect(mockWs.instances).toHaveLength(count + 1);
+      }
+
+      const stable = mockWs.instances[6];
+      act(() => stable.simulateOpen());
+      act(() => vi.advanceTimersByTime(1_000));
+      act(() => stable.simulateClose());
+      act(() => vi.advanceTimersByTime(1_999));
+      expect(mockWs.instances).toHaveLength(7);
+      act(() => vi.advanceTimersByTime(1));
+      expect(mockWs.instances).toHaveLength(8);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rebinds the active conversation with a heartbeat on reconnect", async () => {
     vi.useFakeTimers();
     try {
@@ -142,34 +194,148 @@ describe("useChat connection lifecycle", () => {
     expect(result.current.isStreaming).toBe(false);
   });
 
-  it("clears streaming state after 30 seconds of failed reconnects", async () => {
+  it("gives a new request its own outage deadline after recovery", async () => {
     vi.useFakeTimers();
     try {
       await loadModule();
       const { result } = renderHook(() => useChat());
-
-      act(() => mockWs.instances[0].simulateOpen());
-      act(() => result.current.sendMessage("Hello"));
-      act(() => mockWs.instances[0].simulateClose());
-
-      for (let attempt = 0; attempt < 14; attempt += 1) {
-        act(() => vi.advanceTimersByTime(2_000));
-        act(() =>
-          mockWs.instances[mockWs.instances.length - 1]?.simulateClose(),
-        );
-      }
+      const first = mockWs.instances[0];
+      act(() => first.simulateOpen());
+      act(() => first.simulateClose());
+      act(() => vi.advanceTimersByTime(2_000));
+      const recovered = mockWs.instances[1];
+      act(() => recovered.simulateOpen());
+      act(() => result.current.sendMessage("New request"));
+      act(() => vi.advanceTimersByTime(27_000));
+      act(() => recovered.simulateClose());
+      act(() => vi.advanceTimersByTime(1_000));
 
       expect(result.current.isStreaming).toBe(true);
       expect(result.current.isThinking).toBe(true);
-
-      act(() => vi.advanceTimersByTime(2_000));
-
+      act(() => vi.advanceTimersByTime(28_999));
+      expect(result.current.isStreaming).toBe(true);
+      act(() => vi.advanceTimersByTime(1));
       expect(result.current.isStreaming).toBe(false);
       expect(result.current.isThinking).toBe(false);
     } finally {
       vi.useRealTimers();
     }
   });
+
+  it("cancels the pending reconnect and stream expiry on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      await loadModule();
+      const { unmount } = renderHook(() => useChat());
+      const ws = mockWs.instances[0];
+      act(() => ws.simulateOpen());
+      act(() => ws.simulateClose());
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["failed handshake", "immediate close"])(
+    "clears streaming state after 30 seconds of retries with %s",
+    async (failure) => {
+      vi.useFakeTimers();
+      try {
+        await loadModule();
+        const { result } = renderHook(() => useChat());
+
+        act(() => mockWs.instances[0].simulateOpen());
+        act(() => result.current.sendMessage("Hello"));
+        act(() => mockWs.instances[0].simulateClose());
+
+        for (const delay of [2_000, 4_000, 8_000]) {
+          act(() => vi.advanceTimersByTime(delay));
+          const retry = mockWs.instances[mockWs.instances.length - 1];
+          if (failure === "immediate close") act(() => retry.simulateOpen());
+          act(() => retry.simulateClose());
+        }
+
+        act(() => vi.advanceTimersByTime(15_999));
+        expect(result.current.isStreaming).toBe(true);
+        expect(result.current.isThinking).toBe(true);
+
+        act(() => vi.advanceTimersByTime(1));
+
+        expect(result.current.isStreaming).toBe(false);
+        expect(result.current.isThinking).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("honors an expired outage if a provisional open closes before stabilizing", async () => {
+    vi.useFakeTimers();
+    try {
+      await loadModule();
+      const { result } = renderHook(() => useChat());
+      const first = mockWs.instances[0];
+      act(() => first.simulateOpen());
+      act(() => result.current.sendMessage("Hello"));
+      act(() => first.simulateClose());
+      act(() => vi.advanceTimersByTime(29_999));
+      const retry = mockWs.instances[1];
+      act(() => retry.simulateOpen());
+      act(() => vi.advanceTimersByTime(1));
+      expect(result.current.isStreaming).toBe(true);
+      act(() => retry.simulateClose());
+      expect(result.current.isStreaming).toBe(false);
+      expect(result.current.isThinking).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { mode: "direct", timing: "before", openAt: 29_250 },
+    { mode: "direct", timing: "after", openAt: 29_750 },
+    { mode: "queued", timing: "before", openAt: 29_250 },
+    { mode: "queued", timing: "after", openAt: 29_750 },
+  ])(
+    "gives a $mode send $timing expiry on a provisional socket its own deadline",
+    async ({ mode, openAt }) => {
+      vi.useFakeTimers();
+      try {
+        await loadModule();
+        const { result } = renderHook(() => useChat());
+        const first = mockWs.instances[0];
+        act(() => first.simulateOpen());
+        act(() => result.current.sendMessage("Interrupted"));
+        act(() => first.simulateClose());
+        if (mode === "queued") act(() => result.current.sendMessage("Fresh"));
+
+        act(() => vi.advanceTimersByTime(openAt));
+        const retry = mockWs.instances[1];
+        act(() => retry.simulateOpen());
+        // Queued sends flush 500 ms after open. Match that timing for direct sends.
+        act(() => vi.advanceTimersByTime(500));
+        if (mode === "direct") act(() => result.current.sendMessage("Fresh"));
+        const sent = retry.send.mock.calls.map(([raw]) => JSON.parse(raw));
+        expect(sent).toContainEqual(
+          expect.objectContaining({ type: "chat_message", content: "Fresh" }),
+        );
+
+        act(() => vi.advanceTimersByTime(300));
+        act(() => retry.simulateClose());
+        expect(result.current.isStreaming).toBe(true);
+        expect(result.current.isThinking).toBe(true);
+        act(() => vi.advanceTimersByTime(29_999));
+        expect(result.current.isStreaming).toBe(true);
+        expect(result.current.isThinking).toBe(true);
+        act(() => vi.advanceTimersByTime(1));
+        expect(result.current.isStreaming).toBe(false);
+        expect(result.current.isThinking).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("does not reconnect when a close event races with unmount", async () => {
     vi.useFakeTimers();
@@ -218,7 +384,51 @@ describe("useChat connection lifecycle", () => {
     expect(projectMsg).toBeUndefined();
   });
 
-  it("keeps malformed JSON local to the router", async () => {
+  it("logs the connection label and preserves the reconnect diagnostic", async () => {
+    const getCalls = captureDiagnosticCalls();
+    const marker = "fixture-private-connection";
+    await loadModule();
+    renderHook(() => useChat());
+    const ws = mockWs.instances[0];
+    act(() => ws.simulateOpen());
+    act(() =>
+      ws.simulateMessage({
+        type: "connection_established",
+        client_id: `${marker}-client`,
+        user_id: `${marker}-user`,
+        conversation_ids: ["test-conversation-id", `${marker}-conversation`],
+      }),
+    );
+
+    const calls = getCalls();
+    expect(calls).toContainEqual([
+      "Reconnected to existing conversation:",
+      "test-conversation-id",
+    ]);
+    expectSafeDiagnostic(calls, "Connection established:", marker);
+  });
+
+  it("logs the subscription label without event strings", async () => {
+    const getCalls = captureDiagnosticCalls();
+    const marker = "fixture-private-subscription";
+    await loadModule();
+    const { result } = renderHook(() => useChat());
+    const ws = mockWs.instances[0];
+    act(() => ws.simulateOpen());
+    act(() =>
+      ws.simulateMessage({
+        type: "subscribe_success",
+        events: [`${marker}-event`],
+      }),
+    );
+
+    expect(result.current.isConnected).toBe(true);
+    expectSafeDiagnostic(getCalls(), "Subscribed to events:", marker);
+  });
+
+  it("logs fixed parse text and keeps malformed JSON local to the router", async () => {
+    const getCalls = captureDiagnosticCalls();
+    const marker = "fixture-private";
     vi.useFakeTimers();
     try {
       await loadModule();
@@ -226,7 +436,7 @@ describe("useChat connection lifecycle", () => {
 
       const ws = mockWs.instances[0];
       act(() => ws.simulateOpen());
-      act(() => ws.simulateMessage("{"));
+      act(() => ws.simulateMessage(marker));
       act(() => {
         vi.advanceTimersByTime(2000);
       });
@@ -234,6 +444,11 @@ describe("useChat connection lifecycle", () => {
       expect(result.current.transportError).toBeNull();
       expect(mockWs.instances).toHaveLength(1);
       expect(ws.close).not.toHaveBeenCalled();
+      expectSafeDiagnostic(
+        getCalls(),
+        "Failed to parse WebSocket message:",
+        marker,
+      );
     } finally {
       vi.useRealTimers();
     }
