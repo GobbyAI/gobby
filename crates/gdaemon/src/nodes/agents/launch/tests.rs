@@ -4,6 +4,7 @@ use super::{
     settle_exit, write_private, write_prompt_file,
 };
 use crate::node_commands::PromptTransport;
+use crate::nodes::agents::agy_gate::AGY_REQUIRED_VERSION;
 use crate::nodes::agents::state::RunRecord;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -416,6 +417,16 @@ fn provider_fixture_with_ambient_env(provider: &str) -> Result<DroidPlanFixture>
 #[test]
 fn marked_empty_oneshot_uses_no_private_stdin_wrapper() -> Result<()> {
     let mut fixture = provider_fixture_with_ambient_env("agy")?;
+    let agy = fixture.executable.with_file_name("agy");
+    fs::write(
+        &agy,
+        format!(
+            "#!/bin/sh\n\
+             [ \"$#\" -eq 1 ] && [ \"$1\" = --version ] || exit 99\n\
+             printf '%s\\n' '{AGY_REQUIRED_VERSION}'\n"
+        ),
+    )?;
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
     fixture.payload.prompt_transport = Some(PromptTransport::PrivateV1);
     fixture.payload.execution_mode = Some("one_shot".into());
     let run_id = &fixture.payload.run_id;
