@@ -107,6 +107,8 @@ pub async fn prepare(
     state: &AiState,
     model: &str,
 ) -> Result<Option<PreparedEndpoint>, &'static str> {
+    // The caller passes a plain model on as it is.
+    named(model.to_owned())?;
     let selector = model.trim();
     if selector == "local" || selector.starts_with("local:") {
         return Err(REMOVED);
@@ -207,9 +209,8 @@ fn identity(
     EndpointIdentity(KEYS.hash_one((name, api_base, protocol, wire_api, key)))
 }
 
-/// The model's name, if a CLI cannot take it for an option. For a plain model, the caller of
-/// `prepare` asks.
-pub fn named(model: String) -> Result<String, &'static str> {
+/// The model's name, if a CLI cannot take it for an option.
+fn named(model: String) -> Result<String, &'static str> {
     if model.starts_with('-') || model.contains(char::is_control) {
         return Err(MODEL_NAME);
     }
