@@ -648,7 +648,8 @@ impl HookExecution {
         }
         // receipt_redelivery.py:113-148: a marker stands only within a counted budget. Python
         // also keeps one on a receipt without a count (recorded difference). A fresh Stop
-        // whose count is unknown keeps its refusal, as in Python.
+        // whose count is unknown keeps its refusal, as in Python, until AGY's own number of it
+        // reaches the limit.
         if kind == AdapterKind::Agy {
             let count = receipt
                 .as_ref()
@@ -662,6 +663,11 @@ impl HookExecution {
             } else {
                 strip_unbudgeted_force_continue(response, count)
             };
+            if count.is_none()
+                && let Some(input) = adapter.envelope.input_data.as_object()
+            {
+                response = agy::end_uncounted_stop(response, input, receipt_session.as_deref());
+            }
         }
         // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
         if let Some(receipt) = receipt {
