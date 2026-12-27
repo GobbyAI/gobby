@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::node_commands::{
@@ -16,7 +17,7 @@ use gobby_daemon::periodic::{NativeOutcome, NativeStep, NativeStop};
 use tokio::sync::watch;
 
 use super::{
-    DEPLOYMENT, Fixture, HOST_EPOCH, HUB, NODE, RUN, SpawnRows, TERM, agent,
+    CleanExitOwners, DEPLOYMENT, Fixture, HOST_EPOCH, HUB, NODE, RUN, SpawnRows, TERM, agent,
     assert_untouched_sibling, exit, remote_stop_marker, spawn_failure, spawn_fixture,
 };
 
@@ -53,6 +54,8 @@ fn construct_on(
     let mut extensions = Extensions::new();
     extensions.insert_shared(Arc::clone(inbox));
     extensions.insert_shared(nodes);
+    let completion: Arc<dyn CompletionDelivery> = Arc::new(CleanExitOwners::default());
+    extensions.insert(completion);
     let family = FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
