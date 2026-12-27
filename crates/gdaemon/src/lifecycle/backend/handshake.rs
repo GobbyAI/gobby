@@ -229,6 +229,9 @@ impl BackendSupervisor {
         let order = if let WorkerHandshake::Ready(_) = handshake {
             self.initialize_worker(&mut channel, session, progress)
                 .await?;
+            if let Some(focus) = &self.terminal_focus {
+                focus.restore(&mut channel, session).await?;
+            }
             // The marker found before this spawn is cleared once its listener is bound.
             self.start_services(&mut channel, session, progress, &|| {
                 at_spawn.clear_at_bind()

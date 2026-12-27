@@ -3458,6 +3458,7 @@ dependencies = [
  "gobby-agents",
  "gobby-ai",
  "gobby-chat",
+ "gobby-client",
  "gobby-code",
  "gobby-codeindex",
  "gobby-comms",

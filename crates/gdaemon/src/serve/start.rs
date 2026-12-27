@@ -792,6 +792,20 @@ where
             let _ = cron_owner.set(Arc::downgrade(&driver));
             supervisor = supervisor.with_recovery(driver);
         }
+        #[cfg(unix)]
+        if form == StartForm::Worker
+            && runner == RunnerMode::Rust
+            && crate::front_door::routes::terminal_host_route(&bootstrap.front_door.routes)
+                == gobby_core::bootstrap::RouteBackend::Proxy
+            && let Ok(started) = &started
+            && started.activation.iter().any(|entry| {
+                entry.backend == gobby_core::bootstrap::RouteBackend::Native
+                    && entry.family.name() == gobby_terminals::FAMILY_NAME
+            })
+            && let Some(handle) = started.ctx.extension::<gobby_terminals::ws::TerminalHandle>()
+        {
+            supervisor = supervisor.with_terminal_focus(handle);
+        }
         let speech = started
             .as_ref()
             .ok()

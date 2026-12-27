@@ -16,6 +16,8 @@ use super::{
     json_lines, op_records, post, release, run_wake_seed, start, test_hub, wait_open, wait_until,
 };
 
+mod viewer_focus;
+
 const INBOX: &str = "hooks/inbox";
 const DISPATCHES: &str = "service-dispatches.jsonl";
 const WAKES: &str = "service-wakes.jsonl";

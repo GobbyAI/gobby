@@ -583,6 +583,9 @@ impl BackendSupervisor {
             flag,
             self.lease_work.retire.clone(),
         )));
+        if let Some(focus) = &self.terminal_focus {
+            focus.forward(self.lease_work.ops.subscribe(), generation);
+        }
         let recovery = self.recovery_driver();
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
             let (succeeded, held) = recovery
