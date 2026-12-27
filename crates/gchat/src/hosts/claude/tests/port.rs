@@ -45,9 +45,7 @@ fn paged(body: &str, after_tool: &[&'static str]) -> Rig {
 }
 
 fn owed(rig: &Rig) -> Vec<Value> {
-    let chat = rig.host.chat(&target()).unwrap();
-    let owed = chat.state().owed.clone();
-    owed
+    rig.host.chat(&target()).unwrap().state().owed.clone()
 }
 
 // The lease
