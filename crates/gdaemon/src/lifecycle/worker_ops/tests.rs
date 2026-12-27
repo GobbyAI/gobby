@@ -6,9 +6,11 @@
 //! send.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, yield_now};
@@ -17,6 +19,9 @@ use tokio::time::Instant;
 use super::*;
 use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH, UNADMITTED_BOUND};
 use crate::lifecycle::worker_handshake::{ChannelError, WORKER_PROTOCOL_VERSION, WorkerSession};
+
+#[path = "tests/short_callers.rs"]
+mod short_callers;
 
 const GENERATION: u64 = 7;
 const PROBE_OP: &str = "probe.op";
@@ -40,8 +45,12 @@ pub(crate) enum Answer {
     MissingResult,
     /// A result envelope, once the gate gives a permit.
     Held(Value),
+    /// An error envelope, once the gate gives a permit.
+    HeldError(&'static str, &'static str),
     /// The frame is read and never answered.
     Wedged,
+    /// The frame receipt is timestamped and never answered.
+    TimestampedWedge(Arc<OnceLock<Instant>>),
     /// The frame is answered with bytes that are no reply envelope.
     Malformed,
 }
@@ -114,18 +123,21 @@ impl WorkerChannel for FakeWorker {
                 .pop_front()
                 .unwrap_or(Answer::Reply(Value::Null))
         };
+        if matches!(&answer, Answer::Held(_) | Answer::HeldError(_, _)) {
+            let permit = self.gate.acquire().await.expect("the gate stays open");
+            permit.forget();
+        }
         let result = match answer {
-            Answer::Reply(payload) => payload,
-            Answer::Held(payload) => {
-                let permit = self.gate.acquire().await.expect("the gate stays open");
-                permit.forget();
-                payload
-            }
+            Answer::Reply(payload) | Answer::Held(payload) => payload,
             Answer::Wedged => return std::future::pending().await,
+            Answer::TimestampedWedge(received) => {
+                received.set(Instant::now()).expect("one frame receipt");
+                return std::future::pending().await;
+            }
             Answer::Lost => return Err(ChannelError),
             Answer::MissingResult => return Ok(envelope(generation, &operation_id, None)),
             Answer::Malformed => return Ok(b"not json".to_vec()),
-            Answer::Error(code, message) => {
+            Answer::Error(code, message) | Answer::HeldError(code, message) => {
                 return Ok(envelope(
                     generation,
                     &operation_id,
@@ -147,6 +159,12 @@ pub(crate) struct Rig {
     pub(crate) ops: WorkerOpClient<FakeWorker>,
     pub(crate) stop: StopFlag,
     pub(crate) retires: mpsc::UnboundedReceiver<Retire>,
+}
+
+impl Rig {
+    pub(crate) fn queued_requests(&self) -> usize {
+        self.ops.client.queued_for_test()
+    }
 }
 
 pub(crate) fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
@@ -907,5 +925,134 @@ async fn read_only_nonmember_is_refused_without_writing_a_frame() {
     assert_eq!(
         rig.retires.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
+    );
+}
+
+/// When one call's lease is lost.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Loss {
+    BeforeCall,
+    WhileQueued,
+    /// The pool is also revoked before the call reaches the worker, as teardown does.
+    WhileQueuedThenRevoked,
+}
+
+impl Loss {
+    pub(crate) const ALL: [Self; 3] = [
+        Self::BeforeCall,
+        Self::WhileQueued,
+        Self::WhileQueuedThenRevoked,
+    ];
+}
+
+/// A pool that never connects, bound to a lease the test can lose.
+pub(crate) fn leased_pool() -> (Arc<Pool>, WriteFence) {
+    let fence = WriteFence::new("workeropsfixture", 1);
+    let pool = Pool::build(
+        "postgresql://unused@127.0.0.1/unused",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-test-worker-lease".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )
+    .expect("build without connecting")
+    .with_fence(fence.clone());
+    (Arc::new(pool), fence)
+}
+
+/// Runs `call` against a worker that is busy with another frame, loses the lease at `loss`, then
+/// frees the worker. Returns the call's answer and the ops the worker was sent for it. The rig's
+/// first answer must be held.
+pub(crate) async fn call_around_loss<T>(
+    rig: &Rig,
+    (pool, fence): (&Pool, &WriteFence),
+    loss: Option<Loss>,
+    call: impl Future<Output = T>,
+) -> (T, Vec<String>) {
+    let busy = spawn_invoke(&rig.ops, PROBE_OP, FAR);
+    assert!(turns_until(|| rig.worker.ops().len() == 1).await);
+    if matches!(loss, Some(Loss::BeforeCall)) {
+        fence.mark_lost();
+    }
+    let mut call = std::pin::pin!(call);
+    let early = futures_util::poll!(call.as_mut());
+    settle().await;
+    if matches!(loss, Some(Loss::WhileQueued | Loss::WhileQueuedThenRevoked)) {
+        fence.mark_lost();
+    }
+    if matches!(loss, Some(Loss::WhileQueuedThenRevoked)) {
+        pool.revoke_fence();
+    }
+    rig.worker.release();
+    let answer = match early {
+        std::task::Poll::Ready(answer) => answer,
+        std::task::Poll::Pending => call.await,
+    };
+    assert_eq!(busy.await.expect("the busy call ends"), Ok(Value::Null));
+    (answer, rig.worker.ops().split_off(1))
+}
+
+/// Runs `call` until it waits for `table`, then `lose`s the lease and lets it go on.
+#[cfg(unix)]
+pub(crate) async fn call_blocked_on<T>(
+    pool: &Pool,
+    table: &str,
+    lose: impl FnOnce(),
+    call: impl Future<Output = T>,
+) -> anyhow::Result<T> {
+    let holder = pool.get().await?;
+    holder
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+        ))
+        .await?;
+    let waiting = format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks
+          WHERE NOT granted AND relation = '{table}'::regclass
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))"
+    );
+    let free = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !holder
+                .query_one(&waiting, &[])
+                .await?
+                .try_get::<_, bool>(0)?
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        lose();
+        holder.batch_execute("COMMIT").await?;
+        anyhow::Ok(())
+    };
+    let (answer, freed) = tokio::join!(call, free);
+    freed?;
+    Ok(answer)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handle_taken_under_a_lost_lease_stays_refused_after_the_lease_is_regained() {
+    let rig = rig([Answer::Reply(json!("new lease"))]);
+    let ops = WorkerOps::new(watch::channel(Some(rig.ops.clone())).1);
+    let (pool, fence) = leased_pool();
+    let old = ops.under_lease(&pool);
+
+    fence.mark_lost();
+    pool.rebind_fence(WriteFence::new("workeropsfixture", 2));
+
+    let deadline = Instant::now() + FAR;
+    assert_eq!(
+        old.invoke(PROBE_OP, json!({}), deadline).await,
+        Err(OpError::NotServing)
+    );
+    assert!(rig.worker.frames().is_empty());
+    assert_eq!(
+        ops.under_lease(&pool)
+            .invoke(PROBE_OP, json!({}), deadline)
+            .await,
+        Ok(json!("new lease"))
     );
 }

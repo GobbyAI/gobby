@@ -4,12 +4,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_sessions::chat_rows::lock_turn_row;
+use gobby_sessions::model::SessionRow;
+use serde_json::Value;
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+use uuid::Uuid;
 
-use super::interactions::{Pending, PlanState};
+use super::interactions::{PERSIST_LIMIT, Pending, PlanState};
 use super::ports::{HostPorts, StoredChat};
 use super::{ProviderHost, Registry};
 use crate::lifecycle::LifecycleError;
+use crate::store::{NewMessage, save_in};
 use crate::turn_hooks::{ToolRefusal, TurnHooks};
 use crate::ws_config::ChatMode;
 use crate::ws_turn::{TurnIdentity, TurnSession};
@@ -29,6 +36,7 @@ pub(super) struct Session {
 pub(super) struct State {
     pub started: Option<TurnSession>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub root: Option<PathBuf>,
     pub approved: Vec<String>,
     pub ended_row: bool,
@@ -60,7 +68,9 @@ impl State {
         let Some(active) = self.active.take() else {
             return false;
         };
-        active.hooks.notifications().close_pending_without_call();
+        active.hooks.with_notifications(|state, notifications| {
+            notifications.close_pending_without_call(state);
+        });
         true
     }
 
@@ -88,12 +98,40 @@ impl State {
             .map(|turn| &turn.hooks)
     }
 
+    fn callback_hooks(&self, token: &Arc<()>, request_id: &str) -> Result<&TurnHooks, ToolRefusal> {
+        if !self.matches_callback(token, request_id) {
+            return Err(ToolRefusal::Stopped);
+        }
+        self.current_hooks(token).ok_or(ToolRefusal::Stopped)
+    }
+
     pub fn active_token(&self) -> Option<Arc<()>> {
         self.active.as_ref().map(|turn| turn.token.clone())
     }
 }
 
 impl Session {
+    pub(super) fn begin_storage(self: &Arc<Self>, registry: &Registry) -> Option<StorageOwner> {
+        let state = self.state();
+        if state.ending || state.must_stop {
+            return None;
+        }
+        let provider = state.started.as_ref()?.config.provider.as_ref()?.clone();
+        let session_id = self.target.session_id.parse().ok()?;
+        let project_id = self.target.project_id.parse().ok()?;
+        let generation = Arc::new(());
+        registry
+            .storage_generations()
+            .insert(self.target.clone(), generation.clone());
+        Some(StorageOwner {
+            session: self.clone(),
+            generation,
+            provider,
+            session_id,
+            project_id,
+        })
+    }
+
     pub fn new(
         provider: Arc<dyn ProviderHost>,
         ports: Arc<dyn HostPorts>,
@@ -108,6 +146,7 @@ impl Session {
             state: Mutex::new(State {
                 started: None,
                 model: row.model,
+                reasoning_effort: None,
                 root: row.project_root,
                 approved: row.approved_tools,
                 ended_row: row.ended,
@@ -197,7 +236,7 @@ impl Session {
         let mut state = self.state();
         let allowed = state.is_live(turn);
         if let Some(hooks) = state.current_hooks(turn) {
-            hooks.notifications().allow(token);
+            hooks.with_notifications(|state, notifications| notifications.allow(state, token));
         }
         if allowed && !state.approved.iter().any(|tool| tool == key) {
             state.approved.push(key.into());
@@ -206,8 +245,8 @@ impl Session {
     }
 
     pub async fn wait_for_writes(&self) {
-        // Revocation prevents new writes. Each write has its own deadline and
-        // releases its guard even when the task is dropped.
+        // Only the turn's owner can add a write, including a final write after
+        // provider stop. Each write has a deadline and releases its guard on drop.
         while self.state().writes != 0 {
             self.writes_finished.notified().await;
         }
@@ -298,10 +337,114 @@ impl Session {
     }
 }
 
-/// Count an owned write until it returns, unwinds or is cancelled.
-pub(super) struct ApprovalWrite(pub Arc<Session>);
+/// Storage authority for one turn on one prepared host instance.
+pub struct StorageOwner {
+    // Keep an evicted provider's session alive for its turn's final writes.
+    session: Arc<Session>,
+    generation: Arc<()>,
+    provider: String,
+    session_id: Uuid,
+    project_id: Uuid,
+}
 
-impl Drop for ApprovalWrite {
+impl StorageOwner {
+    fn owns_generation(&self, generations: &HashMap<TurnIdentity, Arc<()>>) -> bool {
+        generations
+            .get(&self.session.target)
+            .is_some_and(|generation| Arc::ptr_eq(generation, &self.generation))
+    }
+
+    /// Append using the locked database identity and this turn's live authority.
+    pub async fn append(
+        &self,
+        pool: &Pool,
+        role: StorageRole,
+        content: &str,
+        content_blocks: Option<&Value>,
+    ) -> anyhow::Result<Option<Uuid>> {
+        self.write(pool, async |tx, row| {
+            let message = NewMessage {
+                conversation_id: &row.id.to_string(),
+                role: match role {
+                    StorageRole::User => "user",
+                    StorageRole::Assistant => "assistant",
+                },
+                content,
+                seq: None,
+                tool_calls: None,
+                content_blocks,
+                metadata: None,
+            };
+            Ok(save_in(tx, &message).await?)
+        })
+        .await
+    }
+
+    pub(crate) async fn write<T>(
+        &self,
+        pool: &Pool,
+        operation: impl AsyncFnOnce(&Transaction<'_>, SessionRow) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let session = &self.session;
+        let write = {
+            let mut state = session.state();
+            state.writes += 1;
+            SessionWrite(session.clone())
+        };
+        let result = pool
+            .transaction_finalizing_until(
+                Instant::now() + PERSIST_LIMIT,
+                PERSIST_LIMIT,
+                None,
+                false,
+                async |tx| {
+                    // Lock the session variables key, then the session row, then
+                    // the attachment cleanup fence inside save_in.
+                    // A destructive end after provider eviction has no registered
+                    // session to drain. The row lock orders the durable changes.
+                    let Some(row) =
+                        lock_turn_row(tx, self.session_id, self.project_id, &self.provider).await?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(registry) = session.registry.upgrade() else {
+                        return Ok(None);
+                    };
+                    // This comparison admits the write even if a new generation
+                    // arrives while save_in waits for the cleanup fence.
+                    if !self.owns_generation(&registry.storage_generations()) {
+                        return Ok(None);
+                    }
+                    Ok(Some(operation(tx, row).await?))
+                },
+            )
+            .await;
+        drop(write);
+        result
+    }
+}
+
+impl Drop for StorageOwner {
+    fn drop(&mut self) {
+        if let Some(registry) = self.session.registry.upgrade() {
+            let mut generations = registry.storage_generations();
+            if self.owns_generation(&generations) {
+                generations.remove(&self.session.target);
+            }
+        }
+    }
+}
+
+/// The roles a live chat turn may append to conversation history.
+pub enum StorageRole {
+    User,
+    Assistant,
+}
+
+/// Count an owned write until it returns, unwinds or is cancelled.
+pub(super) struct SessionWrite(pub Arc<Session>);
+
+impl Drop for SessionWrite {
     fn drop(&mut self) {
         let mut state = self.0.state();
         state.writes -= 1;
@@ -340,6 +483,26 @@ pub struct Callbacks {
 }
 
 impl Callbacks {
+    /// Read the effective permission mode and plan approval for the active turn.
+    pub fn permission_state(&self, request_id: &str) -> Result<(ChatMode, bool), ToolRefusal> {
+        let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
+        let state = session.state();
+        let hooks = state.callback_hooks(&self.token, request_id)?;
+        Ok((hooks.settled_mode()?, state.plan.approved))
+    }
+
+    /// Start a fresh plan while keeping the stored user mode as the ceiling.
+    pub fn enter_plan(&self, request_id: &str) -> Result<(), ToolRefusal> {
+        let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
+        let mut state = session.state();
+        let hooks = state.callback_hooks(&self.token, request_id)?.clone();
+        state.plan.clear_approval();
+        if !hooks.provider_mode(ChatMode::Plan, ChatMode::Plan.as_str()) {
+            return Err(ToolRefusal::Stopped);
+        }
+        Ok(())
+    }
+
     pub async fn prompt_delivered(&self, request_id: &str) -> Result<(), LifecycleError> {
         let session = self.session.upgrade().ok_or(LifecycleError::Unavailable)?;
         let hooks = self
@@ -374,25 +537,14 @@ impl Callbacks {
             return false;
         };
         let state = session.state();
-        if !state.matches_callback(&self.token, request_id) {
-            return false;
-        }
-        let Some(hooks) = state.current_hooks(&self.token) else {
-            return false;
-        };
-        hooks.provider_mode(mode, provider_mode_id)
+        state
+            .callback_hooks(&self.token, request_id)
+            .is_ok_and(|hooks| hooks.provider_mode(mode, provider_mode_id))
     }
 
     pub fn hooks(&self, request_id: &str) -> Result<TurnHooks, ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         let state = session.state();
-        if !state.matches_callback(&self.token, request_id) {
-            return Err(ToolRefusal::Stopped);
-        }
-        state
-            .active
-            .as_ref()
-            .map(|turn| turn.hooks.clone())
-            .ok_or(ToolRefusal::Stopped)
+        state.callback_hooks(&self.token, request_id).cloned()
     }
 }

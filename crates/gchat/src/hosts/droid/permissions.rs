@@ -44,7 +44,7 @@ impl Execution {
         let file_write = matches!(name.as_str(), "Write" | "Edit" | "NotebookEdit");
         if file_write
             && (!has_readable_write_targets(&input)
-                || find_out_of_repo_write_path(&name, &input, cwd, None).is_some())
+                || find_out_of_repo_write_path(&name, &input, cwd).is_some())
         {
             return None;
         }

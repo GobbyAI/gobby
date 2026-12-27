@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, bail, ensure};
 use gobby_core::checkout_admission::Key;
 use gobby_core::deployment::resolve_user_path;
-use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction};
 use gobby_core::session_variables::merge_variables_in;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -186,27 +186,14 @@ pub(super) async fn compensate(pool: &Arc<Pool>, machine: Uuid, run: Uuid) -> an
     let effect_record = record.clone();
     let effect_version = version.clone();
     workspace::remove_with_check(&record, move || {
-        tokio::runtime::Handle::current().block_on(capture.clone().scope(async {
-            effect_pool
-                .fenced_transaction_until(
-                    Instant::now() + ISOLATION_WRITE_TIMEOUT,
-                    None,
-                    async |tx| {
-                        let found = compensation_is_current(
-                            tx,
-                            machine,
-                            run,
-                            &effect_record,
-                            effect_version.as_deref(),
-                        )
-                        .await?;
-                        tx.check_external_authority(&effect_pool).await?;
-                        Ok::<_, anyhow::Error>(found)
-                    },
-                )
-                .await
-                .is_ok_and(|found| found && capture.is_current_for(&effect_pool))
-        }))
+        tokio::runtime::Handle::current().block_on(check_removal_authority(
+            &effect_pool,
+            &capture,
+            machine,
+            run,
+            &effect_record,
+            effect_version.as_deref(),
+        ))
     })
     .await
     .map_err(|_| anyhow::anyhow!("agent isolation removal failed"))?;
@@ -246,6 +233,32 @@ pub(super) async fn compensate(pool: &Arc<Pool>, machine: Uuid, run: Uuid) -> an
         Ok::<_, anyhow::Error>(())
     })
     .await
+}
+
+async fn check_removal_authority(
+    pool: &Pool,
+    capture: &FenceCapture,
+    machine: Uuid,
+    run: Uuid,
+    record: &WorkspaceRecord,
+    version: Option<&str>,
+) -> bool {
+    capture
+        .clone()
+        .scope(async {
+            pool.fenced_transaction_until(
+                Instant::now() + ISOLATION_WRITE_TIMEOUT,
+                None,
+                async |tx| {
+                    let found = compensation_is_current(tx, machine, run, record, version).await?;
+                    tx.check_external_authority(pool).await?;
+                    Ok::<_, anyhow::Error>(found)
+                },
+            )
+            .await
+            .is_ok_and(|found| found && capture.is_current_for(pool))
+        })
+        .await
 }
 
 async fn reserve_removal(

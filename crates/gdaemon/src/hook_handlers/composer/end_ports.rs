@@ -5,7 +5,7 @@ use gobby_agents::{
     spawned_clear::{ClearedSession, schedule_spawned_clear},
     termination::{EndedRunAction, SandboxViolations},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
@@ -59,6 +59,11 @@ pub trait EndServices: Sync {
         run_id: Uuid,
         attested_turns: Option<u32>,
     ) -> BoxFut<'a, Result<EndDecision, HandlerError>>;
+    /// When a queued end stops waiting for the transcript, so that its replay can still settle the
+    /// run. A direct end has none.
+    fn wait_cutoff(&self) -> Option<Instant> {
+        None
+    }
 }
 
 /// The decided settlement of one admitted run, with the facts read before the run is locked.
@@ -161,7 +166,8 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                         .await?
                         .filter(|run| run.admission.session_id() == session_id)
                         .ok_or_else(unavailable)?;
-                    flush_before_decision(self.processor, session_id).await;
+                    let cutoff = self.services.wait_cutoff();
+                    flush_before_decision(self.processor, session_id, cutoff).await;
                     let EndDecision {
                         decision,
                         sandbox_violations,
@@ -262,9 +268,13 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
 }
 
 /// The decision reads the transcript's counts, so the unread tail is processed first. As in
-/// Python, a refused, failed or slow flush is only logged and the decision goes on.
-async fn flush_before_decision(processor: &Processor, session_id: Uuid) {
-    match tokio::time::timeout(FLUSH_BOUND, processor.flush(session_id)).await {
+/// Python, a refused, failed or slow flush is only logged and the decision goes on. Before a
+/// cutoff it takes at most half of the time left, so the count keeps the rest.
+async fn flush_before_decision(processor: &Processor, session_id: Uuid, cutoff: Option<Instant>) {
+    let bound = cutoff.map_or(FLUSH_BOUND, |cutoff| {
+        FLUSH_BOUND.min(cutoff.saturating_duration_since(Instant::now()) / 2)
+    });
+    match tokio::time::timeout(bound, processor.flush(session_id)).await {
         Ok(Ok(result)) if result.flushed => {}
         Ok(Ok(_)) => tracing::warn!(%session_id, "SessionEnd flush was refused"),
         Ok(Err(_)) => tracing::warn!(%session_id, "SessionEnd flush failed"),

@@ -157,12 +157,12 @@ async fn a_run_that_ends_after_the_loss_stays_open_until_the_next_lease_interrup
     let report = successor.recover().await?;
     let interrupted = Runs::get(&db.client, db.project, run).await?.expect("run");
     let repeat = admit(&successor, &db, job).await?;
-    let refused = lease.complete(repeat, RunOutcome::Completed).await;
+    let refused = lease.complete(repeat, RunOutcome::Completed).await?;
     let recorded = successor.complete(repeat, RunOutcome::Completed).await?;
 
     assert_eq!(report.interrupted, 1);
     assert_eq!(interrupted.status, RunStatus::Interrupted);
-    assert!(refused.is_err(), "the lost lease finished the repeat");
+    assert!(!refused, "the lost lease finished the repeat");
     assert!(recorded, "the new lease records the repeat");
     Ok(())
 }

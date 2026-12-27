@@ -54,6 +54,7 @@ use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 
 mod answer;
+mod archived_call;
 mod binding_reads;
 mod failures;
 pub mod lanes;
@@ -68,7 +69,6 @@ mod session_claim;
 mod steps;
 mod window_notice;
 
-use crate::hook_inbox_drain::ReplayBinding;
 use answer::{LaneHold, broadcast};
 use binding_reads::{bound_session, proven_session};
 pub use failures::project_error;
@@ -80,6 +80,7 @@ pub use ports::{
     UnboundCheckoutBackend, agy_brain_root, claude_projects_root, droid_sessions_root,
     grok_sessions_root, receipt_store, session_codex_observations,
 };
+use replay::Detached;
 use session_claim::{Attribution, HookCaller, ProvenClaim, attributed_session, claim};
 pub(super) use steps::row_binding;
 use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
@@ -189,7 +190,7 @@ impl HookExecution {
         delivery: AdmittedDelivery,
         mode: SweepMode,
         proven: &mut Option<ProvenClaim>,
-        replay: Option<ReplayBinding>,
+        replay: Option<Detached>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
         let stop = self.door().map(|door| &door.lanes.handles().stop);
         // Outlives the delivery's future, so the stop waits until all of it is gone.
@@ -216,9 +217,10 @@ impl HookExecution {
         delivery: AdmittedDelivery,
         mode: SweepMode,
         proven: &mut Option<ProvenClaim>,
-        replay: Option<ReplayBinding>,
+        replay: Option<Detached>,
         end: &OnceLock<EndHold>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let closes_archived = matches!(replay, Some(Detached::CloseArchived(_)));
         let (hub, admitted_machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
             mut envelope,
@@ -309,7 +311,7 @@ impl HookExecution {
             )
             .await?
         };
-        let mutation_scope = replay.and_then(|binding| binding.mutation_scope());
+        let mutation_scope = replay.and_then(|replay| replay.binding().mutation_scope());
         let replay_row = match mutation_scope {
             Some(scope) => Some(replay::scoped_row(&rows, scope).await?),
             None => None,
@@ -319,6 +321,7 @@ impl HookExecution {
         }
         let tool_decision = is_tool_decision(&source, &envelope.hook_type);
         if !tool_decision
+            && !closes_archived
             && let Some(door) = self.door()
             && let Err(error) = door.lanes.receipt_sweep().sweep(&scope, mode).await
         {
@@ -421,17 +424,39 @@ impl HookExecution {
             hold: None,
             notice: None,
         };
-        let Some(event) = adapter
-            .translate(overflow_permit.or(transcript_permit))
-            .await?
-        else {
+        let translated = adapter
+            .translate(overflow_permit.or(transcript_permit), closes_archived)
+            .await?;
+        let Ok(translated) = translated else {
+            let session = replay.and_then(|archived| archived.binding().session);
+            archived_call::log_unparsable(session.map(|session| session.id));
+            return Ok(empty);
+        };
+        let Some(event) = translated else {
+            if closes_archived {
+                archived_call::log_unproven("envelope");
+            }
             return Ok(empty);
         };
         let (start, mut event) = match adapter.dispatches(event) {
-            AgyDispatches::None => return Ok(empty),
+            AgyDispatches::None => {
+                if closes_archived {
+                    archived_call::log_unproven("envelope");
+                }
+                return Ok(empty);
+            }
             AgyDispatches::One(event) => (None, event),
             AgyDispatches::Pair { start, original } => (Some(start), original),
         };
+        if closes_archived {
+            let (Some(door), Some(scope)) = (self.door(), mutation_scope) else {
+                return Err(unavailable("no hook lanes are bound"));
+            };
+            archived_call::close(door.lanes.handles(), scope, &event, deadline)
+                .await
+                .map_err(|error| unavailable(error.to_string()))?;
+            return Ok(empty);
+        }
         if event.event_type == HookEventType::SessionEnd
             && let Some(door) = self.door()
         {

@@ -20,6 +20,37 @@ fn seed_context(rig: &Rig) {
     );
 }
 
+#[test]
+fn wrapper_neutralizes_unfinished_spaced_and_self_closing_tags() {
+    let cases = [
+        ("</gobby-context", "&lt;/gobby-context"),
+        ("<gobby-context x=1", "&lt;gobby-context x=1"),
+        ("< / gobby-context >", "&lt; / gobby-context >"),
+        ("<Gobby-context/>", "&lt;Gobby-context/>"),
+        ("雪<gobby-context>é", "雪&lt;gobby-context>é"),
+        ("<gobby-context-extra> a < b", "<gobby-context-extra> a < b"),
+    ];
+    let actual = cases.map(|(body, _)| crate::hosts::wrap_injected_context(None, Some(body)));
+    let expected =
+        cases.map(|(_, body)| Some(format!("<gobby-context>\n{body}\n</gobby-context>")));
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn provider_prompt_wraps_plan_context_on_its_own() {
+    let rig = Rig::new();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    rig.start().await;
+    let plan = crate::hosts::interactions::managed_mode_context(ChatMode::Plan, false, None)
+        .expect("Plan mode provides instructions");
+    let prompts = rig.fake.prompts.lock().unwrap().clone();
+    rig.send("stop_chat", TURN).await;
+    assert_eq!(
+        prompts,
+        [format!("<gobby-context>\n{plan}\n</gobby-context>")]
+    );
+}
+
 #[tokio::test]
 async fn provider_prompt_places_plan_feedback_before_carried_context() {
     let rig = Rig::new();
@@ -30,7 +61,6 @@ async fn provider_prompt_places_plan_feedback_before_carried_context() {
     rig.receive_frames(&mut frames, |frame| frame["done"] == true)
         .await
         .expect("first turn finishes");
-
     seed_context(&rig);
     let feedback = "Revise the previous plan";
     let host = rig.hosts.session(&target()).expect("live host");
@@ -47,7 +77,9 @@ async fn provider_prompt_places_plan_feedback_before_carried_context() {
             .expect("Plan mode provides instructions");
     assert_eq!(
         rig.fake.prompts.lock().unwrap().last(),
-        Some(&format!("{plan}\n\n{SECRET}"))
+        Some(&format!(
+            "<gobby-context>\n{plan}\n\n{SECRET}\n</gobby-context>"
+        ))
     );
 }
 
