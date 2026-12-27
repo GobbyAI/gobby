@@ -13,6 +13,8 @@ use crate::ws_turn::TurnIdentity;
 /// `Debug` implementation.
 pub struct ClaudeProcess {
     pub cli_path: PathBuf,
+    /// Without it the CLI chooses its own model.
+    pub model: Option<PreparedModel>,
     /// Prepares every process of a chat whose pinned policy is enabled. Without it such a
     /// chat does not start.
     pub sandbox_prepare: Option<SandboxPrepare>,
@@ -28,6 +30,27 @@ pub struct ClaudeProcess {
     pub system_prompt: String,
     pub current_branch: Option<String>,
     pub worktree_path: Option<String>,
+}
+
+/// A model a chat can run on. It has no `Debug` implementation, so its endpoint's identity
+/// stays out of logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreparedModel {
+    /// The name the CLI is given, never an endpoint selector.
+    pub name: String,
+    /// `None` for a plain model.
+    pub endpoint: Option<PreparedEndpoint>,
+}
+
+/// The generation endpoint that serves a model.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreparedEndpoint {
+    /// Changes with the endpoint, its address, protocol or key. Never stored or logged.
+    pub identity: u64,
+    /// Whether the endpoint is a server on this machine, whose context limit can be observed.
+    pub is_local: bool,
+    /// The observed context limit.
+    pub limit: Option<u64>,
 }
 
 /// What Gobby resolved for the sandbox of one launch, as its renderer writes it to the
@@ -100,11 +123,17 @@ pub trait ClaudePort: Send + Sync {
         path: &'a Path,
     ) -> BoxFut<'a, Result<(), String>>;
 
-    /// Whether a chat can run on this model at all.
-    fn accepts_model(&self, model: &str) -> bool;
+    /// Make a model ready for the chat, or refuse it. A model server may load it first, which
+    /// can take minutes. Dropping the call ends the wait.
+    fn prepare<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<PreparedModel, String>>;
 
-    /// Whether a running process can change from one model to the other.
-    fn same_endpoint(&self, from: Option<&str>, to: &str) -> bool;
+    /// The identity a preparation of the selected `model` would give its endpoint now. `None`
+    /// when the endpoint was removed or is forbidden. It asks no server and opens no key.
+    fn endpoint_identity(&self, model: &str) -> Option<u64>;
 
-    fn context_window<'a>(&'a self, model: &'a str) -> BoxFut<'a, Option<u64>>;
+    fn context_window<'a>(&'a self, model: &'a PreparedModel) -> BoxFut<'a, Option<u64>>;
 }

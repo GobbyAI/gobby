@@ -1,6 +1,8 @@
 //! The daemon's port of the Claude chat host. Rows with a database run on an isolated hub;
 //! no row starts a process.
 
+#[path = "chat_host_claude/endpoint.rs"]
+mod endpoint;
 #[path = "chat_host_claude/process.rs"]
 mod process;
 #[path = "chat_host_claude/queue.rs"]
@@ -67,6 +69,7 @@ fn port(root: &Path, pool: Arc<Pool>, machine_id: Uuid) -> ClaudeChatPort {
         ambient: BTreeMap::from([("PATH".into(), path), ("HOME".into(), home)]),
         windows: Arc::new(AiModelWindows::new(pool.clone(), None)),
         overrides: Arc::new(PoolContextOverridesRead::new(pool)),
+        ai: endpoint::Endpoints::new(None, None).1,
     }
 }
 

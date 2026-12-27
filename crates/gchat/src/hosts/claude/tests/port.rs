@@ -22,6 +22,23 @@ pub(super) struct Script {
     /// Leases, reads of the stored queue and commits, in order.
     pub order: Vec<&'static str>,
     pub provider_sessions: Vec<String>,
+    /// The model of the stored chat, when it is another one than `old`.
+    pub stored_model: Option<&'static str>,
+    pub prepare_fails: bool,
+    /// Every preparation waits for `release_prepare`.
+    pub prepare_held: bool,
+    /// Counts the changes of the endpoints' addresses and keys.
+    pub revision: u64,
+    /// The operator removed or forbade every endpoint.
+    pub withdrawn: bool,
+    /// The model of every look at an endpoint's current configuration.
+    pub compared: Vec<String>,
+    /// The endpoint key in the environment of the next process.
+    pub key: &'static str,
+    /// The model of every preparation, for a switch or a start.
+    pub prepared: Vec<String>,
+    /// The name and the observed limit of every model whose window was looked up.
+    pub windows: Vec<(String, Option<u64>)>,
 }
 
 pub(super) fn unconnected_pool() -> Pool {
@@ -300,4 +317,48 @@ async fn the_turn_goes_on_after_a_refused_transcript() {
     // A refused path is offered again at the next hook.
     assert_eq!(rig.fake.state().transcripts.len(), 2);
     assert!(!json!(rig.frames()).to_string().contains(PROVIDER_TEXT));
+}
+
+#[tokio::test]
+async fn a_web_turn_is_saved_with_its_answer() -> anyhow::Result<()> {
+    let Some((_database, pool)) = crate::hosts::tests::storage::fixture().await? else {
+        return Ok(());
+    };
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new(
+        "for text in ('one', 'two'):\n    opening()\n    request()\n    \
+         assistant([{'type': 'text', 'text': text}])\n    done()\nidle()\n",
+    );
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    for request in ["first", "second"] {
+        assert_eq!(rig.turn(request).await["done"], true);
+    }
+
+    assert_eq!(rig.results(), [None, None]);
+    let history = crate::store::history(&pool, SESSION, 0, 10).await?;
+    let messages: Vec<_> = history
+        .messages
+        .iter()
+        .map(|message| (message.role.as_str(), message.content.as_str()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            ("user", "hello"),
+            ("assistant", "one"),
+            ("user", "hello"),
+            ("assistant", "two"),
+        ]
+    );
+    // The seeded row holds another ID until the turn stores Claude's own.
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT external_id FROM sessions WHERE id = $1",
+            &[&Uuid::parse_str(SESSION)?],
+        )
+        .await?;
+    assert_eq!(row.try_get::<_, &str>("external_id")?, "fixture");
+    Ok(())
 }
