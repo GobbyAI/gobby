@@ -393,6 +393,10 @@ fn production_hook_corpus_blocked_first_prompt_uses_identity() -> Result<()> {
         let mut prompt = fixture["setup"][1].clone();
         prompt["rules"] = fixture["rules"].clone();
         prompt["rules"][0]["event"] = json!("before_agent");
+        prompt["rules"][0]["effects"][0] = json!({
+            "type": "block",
+            "reason": fixture["rules"][0]["effects"][0]["reason"],
+        });
         let external = prompt["payload"]["session_id"]
             .as_str()
             .context("external ID")?;
@@ -417,8 +421,22 @@ fn production_hook_corpus_blocked_first_prompt_uses_identity() -> Result<()> {
             "blocked prompts should return provider decisions"
         );
         ensure!(
-            first_body["decision"] == "block" && next_body == first_body,
-            "observer identity changed the provider decision or body"
+            first_body["decision"] == "block",
+            "first prompt was not blocked"
+        );
+        ensure!(
+            next_body["decision"] == "block",
+            "next prompt was not blocked"
+        );
+        ensure!(next_body == first_body, "blocked provider answers differ");
+        ensure!(
+            first_body
+                == json!({
+                    "continue": true,
+                    "decision": "block",
+                    "reason": fixture["expect"]["response"]["reason"],
+                }),
+            "blocked provider answer differs from Python"
         );
         for (observed, expected_first) in [(first, true), (next, false)] {
             let [(event, response)] = observed.as_slice() else {
