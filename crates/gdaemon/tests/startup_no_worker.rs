@@ -1146,9 +1146,10 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         if native {
             let refused = request_with_headers(port, "POST", "/api/memories/reconcile", "");
             if !matches!(&refused, Some((401, body)) if body["code"] != "memory_unavailable") {
-                differences.push(format!(
-                    "unauthenticated maintenance before readiness: {refused:?}"
-                ));
+                let diagnosis = refused
+                    .as_ref()
+                    .map(|(status, body)| (*status, body["code"] == "memory_unavailable"));
+                differences.push(format!("unauthenticated POST /api/memories/reconcile before readiness (status, memory_unavailable): {diagnosis:?}"));
             }
             let agent = memory_maintenance_agent(&mut database, project, &signing_key)?;
             let snapshot = |database: &mut postgres::Client| -> Result<String> {
@@ -1162,18 +1163,23 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
             let initial = snapshot(&mut database)?;
             for path in WRITES {
                 let operator_reply = request_with_headers(port, "POST", path, &headers);
-                if !matches!(&operator_reply, Some((503, body)) if memory_unavailable(body, &root))
-                {
-                    differences.push(format!(
-                        "operator POST {path} before readiness: {operator_reply:?}"
-                    ));
+                let operator_shape = operator_reply
+                    .as_ref()
+                    .map(|(status, body)| (*status, memory_unavailable_flags(body, &root)));
+                if operator_shape != Some((503, [true, false, false, false])) {
+                    differences.push(format!("operator POST {path} before readiness (status; memory_unavailable, backend, loopback, home): {operator_shape:?}"));
                 }
                 let agent_reply = request_with_headers(port, "POST", path, &agent);
-                if !matches!(&agent_reply, Some((401, body)) if body["code"] == "route_not_permitted")
-                {
-                    differences.push(format!(
-                        "agent POST {path} before readiness: {agent_reply:?}"
-                    ));
+                let agent_shape = agent_reply.as_ref().map(|(status, body)| {
+                    (
+                        *status,
+                        body["code"] == "route_not_permitted",
+                        body["code"] == "invalid_token",
+                        body["code"] == "session_invalid",
+                    )
+                });
+                if agent_shape != Some((401, true, false, false)) {
+                    differences.push(format!("agent POST {path} before readiness (status, route_not_permitted, invalid_token, session_invalid): {agent_shape:?}"));
                 }
                 if snapshot(&mut database)? != initial {
                     differences.push(format!("POST {path} wrote before readiness"));
@@ -1182,11 +1188,15 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         }
         let (status, body) = records()?;
         if native {
-            if status != 503 || !memory_unavailable(&body, &root) {
-                differences.push(format!("Native records before readiness: {status} {body}"));
+            let shape = memory_unavailable_flags(&body, &root);
+            if status != 503 || shape != [true, false, false, false] {
+                differences.push(format!("Native records before readiness: {status} (memory_unavailable, backend, loopback, home): {shape:?}"));
             }
         } else if status != 503 || body["backend"]["state"] != "down" {
-            differences.push(format!("Proxy records before readiness: {status} {body}"));
+            let backend_down = body["backend"]["state"] == "down";
+            differences.push(format!(
+                "Proxy records before readiness: {status}, backend_down={backend_down}"
+            ));
         }
         lock.commit()?;
         wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
@@ -1202,19 +1212,19 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         if status != if native { "interrupted" } else { "running" } {
             differences.push(format!("orphan after recovery (Native {native}): {status}"));
         }
-        let (status, body) = records()?;
+        let (status, _) = records()?;
         if status != if native { 422 } else { 503 } {
             differences.push(format!(
-                "records after recovery (Native {native}): {status} {body}"
+                "records after recovery (Native {native}): {status}"
             ));
         }
         if native {
             let served = request_with_headers(port, "POST", RECONCILE, &headers);
-            if !matches!(&served, Some((200, body)) if body["dry_run"] == true && body["storage_count"] == 1)
-            {
-                differences.push(format!(
-                    "operator POST {RECONCILE} after recovery: {served:?}"
-                ));
+            let shape = served.as_ref().map(|(status, body)| {
+                (*status, body["dry_run"] == true, body["storage_count"] == 1)
+            });
+            if shape != Some((200, true, true)) {
+                differences.push(format!("operator POST {RECONCILE} after recovery (status, dry_run, seeded row counted): {shape:?}"));
             }
         }
         assert!(!root.path().join("backend-started").exists());
@@ -1223,12 +1233,14 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
     Ok(())
 }
 
-fn memory_unavailable(body: &Value, root: &FixtureRoot) -> bool {
+fn memory_unavailable_flags(body: &Value, root: &FixtureRoot) -> [bool; 4] {
     let public = body.to_string();
-    body["code"] == "memory_unavailable"
-        && body.get("backend").is_none()
-        && !public.contains("127.0.0.1")
-        && !public.contains(root.path().to_string_lossy().as_ref())
+    [
+        body["code"] == "memory_unavailable",
+        body.get("backend").is_some(),
+        public.contains("127.0.0.1"),
+        public.contains(root.path().to_string_lossy().as_ref()),
+    ]
 }
 
 fn memory_maintenance_agent(

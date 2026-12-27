@@ -534,33 +534,34 @@ fn native_memory_maintenance_gate_owns_serve_requests() {
     );
     let refusals = MAINTENANCE_WRITES.map(|path| {
         let (status, body) = daemon.request("POST", path, agent.clone(), json!({}));
-        (path, status, body)
+        (path, status, body["code"] == "route_not_permitted")
     });
     let (read_status, job) = daemon.request("GET", REBUILD_STATUS, agent, Value::Null);
-    let relays: Vec<_> = daemon
-        .backend_log()
-        .into_iter()
-        .filter(|event| {
-            event["event"] == "request"
-                && ((event["method"] == "POST"
-                    && event["path"]
-                        .as_str()
-                        .is_some_and(|path| MAINTENANCE_WRITES.contains(&path)))
-                    || (event["method"] == "GET" && event["path"] == REBUILD_STATUS))
+    let backend_log = daemon.backend_log();
+    let relayed = |method: &str, path: &str| {
+        backend_log.iter().any(|event| {
+            event["event"] == "request" && event["method"] == method && event["path"] == path
         })
-        .collect();
+    };
+    let post_rows = refusals.map(|(path, status, refused)| {
+        format!(
+            "POST {path}: {status}, route_not_permitted={refused}, relayed={}",
+            relayed("POST", path)
+        )
+    });
+    let get_relayed = relayed("GET", REBUILD_STATUS);
+    let idle = job["status"] == "idle";
     daemon.teardown();
 
-    let differences: Vec<_> = refusals
-        .iter()
-        .filter(|(_, status, body)| *status != 401 || body["code"] != "route_not_permitted")
-        .collect();
     assert!(
-        differences.is_empty()
+        refusals
+            .iter()
+            .all(|(path, status, refused)| *status == 401 && *refused && !relayed("POST", path))
             && read_status == 200
-            && job["status"] == "idle"
-            && relays.is_empty(),
-        "expected six native route_not_permitted refusals and an idle job read; differing POSTs: {differences:?}; GET {REBUILD_STATUS}: {read_status} {job}; Python relays: {relays:?}",
+            && idle
+            && !get_relayed,
+        "expected six native route_not_permitted refusals and an idle job read\n{}\nGET {REBUILD_STATUS}: {read_status}, idle={idle}, relayed={get_relayed}",
+        post_rows.join("\n"),
     );
 }
 
