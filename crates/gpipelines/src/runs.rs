@@ -421,7 +421,8 @@ impl RunControl {
         self.store.check_run_lease()?;
         self.store_subscription(id, request.session_id).await;
         self.store.check_run_lease()?;
-        let execute = ExecuteRequest::new(pipeline, inputs, execution.project_id, original);
+        let mut execute = ExecuteRequest::new(pipeline, inputs, execution.project_id, original);
+        execute.session_id = execution.session_id;
         self.execute(id, execute, None);
         Ok(json!({
             "success": true,

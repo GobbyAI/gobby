@@ -402,6 +402,9 @@ fn a_failed_run_resumes_from_its_failed_step_whatever_its_tags() {
         );
         assert_eq!(finish(&fx, &second, id), ExecutionStatus::Completed);
         assert_eq!(runner.commands(), vec!["tool retry", "tool after"]);
+        let registered = second.sessions.registered();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].parent_session_id, LIVE_CHILD.id);
         assert_eq!(subscribers(&fx, id), vec![CALLER, ORIGIN]);
     }
 }
