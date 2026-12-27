@@ -6,6 +6,7 @@
 use std::net::SocketAddr;
 
 use gobby_core::admission::AgentClaims;
+use gobby_daemon::front_door::FrontDoor;
 use gobby_ingress::adapter_execution::AdmittedDelivery;
 use gobby_ingress::encodes_denial;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
@@ -138,6 +139,13 @@ fn runs(answer: Option<&Answer>) -> bool {
 
 async fn lets_run(door: &HookExecution, delivery: &Delivery) -> bool {
     runs(answered(door, delivery).await.as_ref())
+}
+
+/// Asserts that a call which nothing holds up may run its tool. It gets the default limit's time:
+/// at `LIMIT` a slow machine refuses it for another reason. A refusal is printed.
+async fn assert_runs(door: &HookExecution, delivery: Delivery, refused: &str) {
+    let answer = answered(door, &delivery.deadline(Instant::now() + DEFAULT_LIMIT)).await;
+    assert!(runs(answer.as_ref()), "{refused}: {answer:?}");
 }
 
 /// `row` for each of the two hooks, on a hub of its own.
@@ -403,10 +411,12 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
         Arc::clone(&door),
         json!(*config().active_values),
     );
+    // The same door behind the default limits, for the call that nothing holds up.
+    let unhurried = scripted_door(&home.path, Arc::clone(&door), json!({}));
     let peer: SocketAddr = PEER.parse()?;
     let body = http_delivery("claude", "pre-tool-use", hub_tool_call(&hub.project_dir));
     // One live call: whether the tool runs, what the client got and how long it took.
-    let call = |live: &str| -> Result<(bool, String, Duration)> {
+    let call_through = |front: &FrontDoor, live: &str| -> Result<(bool, String, Duration)> {
         *door.ran.lock().expect("the last answer") = true;
         let started = Instant::now();
         let answer = block_on(async {
@@ -416,6 +426,7 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
         let ran = *door.ran.lock().expect("the last answer");
         Ok((ran, answer.to_string(), started.elapsed()))
     };
+    let call = |live: &str| call_through(&front, live);
     let mut owed = |step: &str| -> Result<()> {
         let undelivered: bool = admin
             .query_one(
@@ -433,7 +444,7 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
     held.release()?;
     ensure!(
         took + SLACK > LIMIT - RESERVE,
-        "guard: the hook never reached the held receipt: {took:?}"
+        "guard: the hook never reached the held receipt: {took:?}, {answer}"
     );
     assert!(!ran, "the tool ran while its receipt was held: {answer}");
     // The session's earlier receipts are read before its rules run, so the pass fails closed.
@@ -457,10 +468,10 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
         let called = call("4f1a7d93-6eb5-4bc2-9354-7a9f1b6b8ca5");
         (waited.join(), called)
     });
-    let (ran, answer, _) = called?;
+    let (ran, answer, took) = called?;
     held.release()?;
     let waited = waited.map_err(|_| anyhow!("the observer panicked"))??;
-    ensure!(waited, "guard: no receipt write waited");
+    ensure!(waited, "guard: no receipt write waited: {took:?}, {answer}");
     assert!(
         !ran,
         "the tool ran while its receipt write was held: {answer}"
@@ -474,12 +485,12 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
     schema.batch_execute(RECEIPTS_BACK)?;
     ensure!(
         took < LIMIT - RESERVE,
-        "guard: the hook reached its cutoff: {took:?}"
+        "guard: the hook reached its cutoff: {took:?}, {answer}"
     );
     assert!(!ran, "the tool ran without its receipt: {answer}");
     owed("failed receipt")?;
 
-    let (ran, answer, _) = call("2d9e5b80-4c93-4fa0-b132-5e7d9c4f6083")?;
+    let (ran, answer, _) = call_through(&unhurried, "2d9e5b80-4c93-4fa0-b132-5e7d9c4f6083")?;
     assert!(ran, "the tool did not run: {answer}");
     assert!(answer.contains(MAIL), "the message was not shown: {answer}");
     assert!(answer.contains(RECEIPT), "no receipt went out: {answer}");
@@ -612,7 +623,7 @@ fn answered_while(
     held.release()?;
     ensure!(
         took + SLACK > LIMIT - RESERVE,
-        "guard: the hook never reached the held step: {took:?}"
+        "guard: the hook never reached the held step: {took:?}, {answer:?}"
     );
     Ok(answer)
 }
@@ -650,14 +661,10 @@ fn a_refusal_is_not_lost_to_its_cleanup_and_leaves_the_file_free() -> Result<()>
     let mut other = write("call-3");
     other["session_id"] = json!(NEIGHBOR_EXTERNAL);
     block_on(async {
-        assert!(
-            lets_run(&door, &gate(BEFORE_TOOL, write("call-2"))).await,
-            "the session's own next try is refused"
-        );
-        assert!(
-            lets_run(&door, &gate(BEFORE_TOOL, other).header(NEIGHBOR)).await,
-            "another session's edit is refused"
-        );
+        let next = gate(BEFORE_TOOL, write("call-2"));
+        assert_runs(&door, next, "the session's own next try is refused").await;
+        let other = gate(BEFORE_TOOL, other).header(NEIGHBOR);
+        assert_runs(&door, other, "another session's edit is refused").await;
         Ok(())
     })
 }
@@ -789,8 +796,11 @@ fn what_a_refused_edit_leaves_blocks_nobody() -> Result<()> {
         body(&claimed, BEFORE_TOOL, "Edit", input, call)
     };
     // An admitted edit without its after-tool hook stores exactly that.
-    let ran = block_on(async { Ok(lets_run(&door, &gate(BEFORE_TOOL, write(CALL))).await) })?;
-    ensure!(ran, "guard: the first edit is refused");
+    block_on(async {
+        let first = gate(BEFORE_TOOL, write(CALL));
+        assert_runs(&door, first, "guard: the first edit is refused").await;
+        Ok(())
+    })?;
     let left = connect_readwrite_without_grant(claimed.hub.database.url())?
         .query_one(
             "SELECT count(*) FROM session_variables WHERE variables::text LIKE $1",
@@ -806,14 +816,10 @@ fn what_a_refused_edit_leaves_blocks_nobody() -> Result<()> {
     let mut other = write("call-4");
     other["session_id"] = json!(NEIGHBOR_EXTERNAL);
     block_on(async {
-        assert!(
-            lets_run(&door, &gate(BEFORE_TOOL, write("call-3"))).await,
-            "the session's own next try is refused"
-        );
-        assert!(
-            lets_run(&door, &gate(BEFORE_TOOL, other).header(NEIGHBOR)).await,
-            "another session's edit is refused"
-        );
+        let next = gate(BEFORE_TOOL, write("call-3"));
+        assert_runs(&door, next, "the session's own next try is refused").await;
+        let other = gate(BEFORE_TOOL, other).header(NEIGHBOR);
+        assert_runs(&door, other, "another session's edit is refused").await;
         Ok(())
     })
 }
