@@ -585,6 +585,75 @@ fn approval(surface: &Surface, decision: &str) -> (Uuid, String) {
 }
 
 #[test]
+fn execution_http_approve_uses_the_project_of_each_waiting_run() {
+    assert_http_decision_uses_run_project("approve");
+}
+
+#[test]
+fn execution_http_reject_uses_the_project_of_each_waiting_run() {
+    assert_http_decision_uses_run_project("reject");
+}
+
+fn assert_http_decision_uses_run_project(decision: &str) {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    surface.fx.sql(&format!(
+        "INSERT INTO projects (id, name) VALUES ('{FOREIGN}', 'second execution project')"
+    ));
+    surface.seed_definition(
+        &surface.oracle["approvals"]["http_approve"]["waiting_database"]["execution"],
+    );
+
+    for project in [PROJECT, FOREIGN] {
+        let (id, token) = approval(&surface, decision);
+        // Seed a waiting row for the second project without going through a second control.
+        if project == FOREIGN {
+            surface.fx.sql(&format!(
+                "UPDATE pipeline_executions SET project_id = '{project}', session_id = NULL
+                 WHERE id = '{id}'"
+            ));
+        }
+        let store = surface.fx.store_for(Some(project));
+        let path = format!("/{decision}/{token}");
+        let expected = &surface.oracle["approvals"][format!("http_{decision}")];
+        let before = (
+            surface.fx.run(store.get_execution(id)).unwrap(),
+            surface.fx.run(store.get_steps_for_execution(id)).unwrap(),
+        );
+        let confined_request = surface.send(Method::POST, &path, confined(), Body::empty());
+        let refused = surface.fx.run(confined_request);
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+        let missing_path = format!("/{decision}/unknown-token");
+        let missing_request = surface.send(Method::POST, &missing_path, confined(), Body::empty());
+        assert_eq!(refused, surface.fx.run(missing_request));
+        assert_eq!(
+            (
+                surface.fx.run(store.get_execution(id)).unwrap(),
+                surface.fx.run(store.get_steps_for_execution(id)).unwrap(),
+            ),
+            before
+        );
+
+        let reply = surface.request(Method::POST, &path, Body::empty());
+        replay(reply, &expected["decision"]);
+        let row = surface.fx.run(store.get_execution(id)).unwrap().unwrap();
+        assert_eq!(row.project_id, project);
+        assert_eq!(
+            row.status.as_str(),
+            expected["decided_database"]["execution"]["status"]
+        );
+        assert!(
+            surface
+                .fx
+                .run(store.get_step_by_approval_token(&token))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn execution_http_approve_and_reject_replay_recorded_decisions_and_reuse() {
     let Some(surface) = Surface::new() else {
         return;
