@@ -323,6 +323,15 @@ impl Chat {
             .filter(|text| !text.is_empty())
             .collect();
         let history = self.owed_history().await;
+        // Such history would fail every turn. This process gives it up before the prompt is sent.
+        if history
+            .as_deref()
+            .is_some_and(|text| !self.port.deliverable(text))
+        {
+            self.state().history = LaunchHistory::None;
+            tracing::warn!(session_id = %self.target.session_id, "Chat history cannot be split");
+            return Err(TurnStreamError::Internal);
+        }
         let has_history = history.is_some();
         parts.extend(history);
         let turn = Arc::new(Turn {
