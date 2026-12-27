@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::agent_menu::keyboard;
-use super::native_actions::Native;
+use super::native_actions::{Loss, Native};
 use super::questions::{
     Button, PERSONAL, approval, configure, poll, sent_button, session_after, shared_channel,
     stored_session,
@@ -537,7 +537,7 @@ async fn a_failed_check_of_the_presser_is_polled_again() -> Result<()> {
 /// The lease is lost before the answer is stored. The next lease polls the press again.
 #[tokio::test]
 async fn a_press_under_a_lost_lease_is_answered_by_the_next() -> Result<()> {
-    for replaced in [true, false] {
+    for loss in Loss::ALL {
         let native = chatting().await?;
         let mut channel = shared_channel(&native, "press-fence").await?;
         configure(&native, &mut channel, json!({"allow_from": ["4200"]})).await?;
@@ -547,22 +547,15 @@ async fn a_press_under_a_lost_lease_is_answered_by_the_next() -> Result<()> {
         let before = state(&native, &channel).await?;
         let press = [approve.pressed(&native, OPERATOR, OPERATOR, None)?];
         let polled = poll(&native, &channel, &press);
-        let polled = if replaced {
-            let lost = native.rig.pool.capture_fence();
-            native.lease(2).await?;
-            lost.scope(polled).await
-        } else {
-            native.rig.pool.revoke_fence();
-            polled.await
-        };
+        let polled = native.after_losing(loss, polled).await?;
         let handled = matches!(polled, Ok((true, _)));
-        assert!(!handled, "replaced: {replaced}: the press was acknowledged");
+        assert!(!handled, "{loss:?}: the press was acknowledged");
 
         native.lease(2).await?;
         let after = state(&native, &channel).await?;
-        assert_eq!(after, before, "replaced: {replaced}");
+        assert_eq!(after, before, "{loss:?}");
         let again = poll(&native, &channel, &press).await?;
-        assert_eq!(again, (true, json!(0)), "replaced: {replaced}");
+        assert_eq!(again, (true, json!(0)), "{loss:?}");
         answered_once(&native, &channel, (source, holder), OPERATOR, "mailbox").await?;
         native.rig.activation.runtime().stop().await;
     }

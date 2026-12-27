@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::agent_menu::{Keyboard, keyboard, says, typed_update};
-use super::native_actions::Native;
+use super::native_actions::{Loss, Native};
 use super::{TraceBuffer, WAIT, deliver_telegram_update, outbound, telegram_channel};
 
 pub(super) const PERSONAL: Uuid = Uuid::from_u128(0x0006_0887);
@@ -773,7 +773,7 @@ async fn a_sender_another_machine_owns_does_not_block_the_channel() -> Result<()
 /// the update again and consumes it.
 #[tokio::test]
 async fn a_refusal_under_a_lost_lease_consumes_nothing() -> Result<()> {
-    for replaced in [true, false] {
+    for loss in Loss::ALL {
         let native = registering().await?;
         let channel = shared_channel(&native, "register-foreign-fence").await?;
         let owned = owned_elsewhere(&native, &channel).await?;
@@ -781,25 +781,18 @@ async fn a_refusal_under_a_lost_lease_consumes_nothing() -> Result<()> {
         let before = session_state(&native).await?;
         let updates = [message_of(4999, 900, "hello")];
         let polled = poll(&native, &channel, &updates);
-        let polled = if replaced {
-            let lost = native.rig.pool.capture_fence();
-            native.lease(2).await?;
-            lost.scope(polled).await?
-        } else {
-            native.rig.pool.revoke_fence();
-            polled.await?
-        };
-        assert_eq!(polled, (false, json!(0)), "replaced: {replaced}");
+        let polled = native.after_losing(loss, polled).await??;
+        assert_eq!(polled, (false, json!(0)), "{loss:?}");
 
         native.lease(2).await?;
         let state = session_state(&native).await?;
-        assert_eq!(state, before, "replaced: {replaced}");
+        assert_eq!(state, before, "{loss:?}");
         let again = poll(&native, &channel, &updates).await?;
-        assert_eq!(again, (true, json!(0)), "replaced: {replaced}");
+        assert_eq!(again, (true, json!(0)), "{loss:?}");
         let last = poll(&native, &channel, &[]).await?;
-        assert_eq!(last.1, json!(901), "replaced: {replaced}");
+        assert_eq!(last.1, json!(901), "{loss:?}");
         let found = traces(&native, &channel, 4999).await?;
-        assert_eq!(found, (vec![owned], 0, vec![]), "replaced: {replaced}");
+        assert_eq!(found, (vec![owned], 0, vec![]), "{loss:?}");
         native.rig.activation.runtime().stop().await;
     }
     Ok(())
@@ -869,35 +862,28 @@ async fn two_first_messages_at_once_share_one_session() -> Result<()> {
     Ok(())
 }
 
-/// The lease is replaced or revoked before the write. The next lease stores the session and its
+/// The lease is lost before the write. The next lease stores the session and its
 /// message once.
 #[tokio::test]
 async fn a_registration_from_a_lost_lease_stores_nothing() -> Result<()> {
-    for replaced in [true, false] {
+    for loss in Loss::ALL {
         let native = registering().await?;
         let channel = shared_channel(&native, "register-fence").await?;
         native.lease(1).await?;
         let update = message_of(4999, 901, "hello");
         let delivery = deliver_telegram_update(&native.rig, &channel, &update);
-        let refused = if replaced {
-            let lost = native.rig.pool.capture_fence();
-            native.lease(2).await?;
-            lost.scope(delivery).await
-        } else {
-            native.rig.pool.revoke_fence();
-            delivery.await
-        };
-        assert!(refused.is_err(), "replaced: {replaced}");
+        let refused = native.after_losing(loss, delivery).await?;
+        assert!(refused.is_err(), "{loss:?}");
         let (sessions, identities, messages) = traces(&native, &channel, 4999).await?;
-        assert!(sessions.is_empty(), "replaced: {replaced}: {sessions:?}");
-        assert_eq!(identities, 0, "replaced: {replaced}");
-        assert!(messages.is_empty(), "replaced: {replaced}: {messages:?}");
+        assert!(sessions.is_empty(), "{loss:?}: {sessions:?}");
+        assert_eq!(identities, 0, "{loss:?}");
+        assert!(messages.is_empty(), "{loss:?}: {messages:?}");
 
         native.lease(2).await?;
         let session = stored_session(&native, &channel, 901).await?;
         let stored = (vec![session], 1, vec![Some(session)]);
         let found = traces(&native, &channel, 4999).await?;
-        assert_eq!(found, stored, "replaced: {replaced}");
+        assert_eq!(found, stored, "{loss:?}");
         native.rig.activation.runtime().stop().await;
     }
     Ok(())

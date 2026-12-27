@@ -58,6 +58,21 @@ impl WakeDispatcher for Wakes {
     }
 }
 
+/// How a daemon's lease ends while it still has work.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Loss {
+    /// The next lease already raised the epoch.
+    Replaced,
+    /// The pool's binding was revoked.
+    Revoked,
+    /// Only the fence is marked: the epoch is still its own and the pool still bound to it.
+    Marked,
+}
+
+impl Loss {
+    pub(super) const ALL: [Self; 3] = [Self::Replaced, Self::Revoked, Self::Marked];
+}
+
 pub(super) struct Native {
     pub(super) rig: Rig,
     pub(super) loopback: TelegramLoopback,
@@ -219,6 +234,25 @@ impl Native {
             .pool
             .rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
         Ok(())
+    }
+
+    /// What `work` gives when it was admitted under lease 1 and that lease then ended by `loss`.
+    pub(super) async fn after_losing<T>(
+        &self,
+        loss: Loss,
+        work: impl Future<Output = T>,
+    ) -> Result<T> {
+        let pool = &self.rig.pool;
+        let admitted = pool.capture_fence();
+        match loss {
+            Loss::Replaced => self.lease(2).await?,
+            Loss::Revoked => {
+                pool.revoke_fence();
+                return Ok(work.await);
+            }
+            Loss::Marked => admitted.write_fence_for(pool)?.mark_lost(),
+        }
+        Ok(admitted.scope(work).await)
     }
 
     pub(super) async fn start(&self, channel: &ChannelConfig) -> Result<()> {
