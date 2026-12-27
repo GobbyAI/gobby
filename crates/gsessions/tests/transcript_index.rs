@@ -525,6 +525,10 @@ fn index_extended_after_a_hidden_system_prompt_starts_a_new_group() -> Result<()
     )?;
     let whole = available(build_index(&path, CliFormat::Claude, SESSION))?;
     assert_eq!(whole.total_groups, 2, "whole transcript");
+    assert_eq!(
+        whole.parsed_message_count, 2,
+        "a hidden prompt is no message"
+    );
     assert_eq!(index()?, whole, "extended from the saved index");
     Ok(())
 }

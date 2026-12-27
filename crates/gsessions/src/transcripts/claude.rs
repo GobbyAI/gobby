@@ -6,10 +6,12 @@ use super::parser::{ParserContext, integer, message, text, truthy};
 use super::protocol::{ParseEvent, TokenUsage, TranscriptRecord};
 
 pub(super) fn parse(raw: &Map<String, Value>, context: &ParserContext, event: &mut ParseEvent) {
-    if ["isCompactSummary", "isMeta"]
-        .into_iter()
-        .any(|key| raw.get(key).and_then(Value::as_bool) == Some(true))
-    {
+    let flagged = |key| raw.get(key).and_then(Value::as_bool) == Some(true);
+    if flagged("isMeta") || flagged("isCompactSummary") {
+        // Other hidden records are common inside a turn.
+        if flagged("isMeta") && text(raw, "promptSource") == Some("system") {
+            event.records.push(TranscriptRecord::GroupEnd);
+        }
         return;
     }
     let index = event.parsed_index;

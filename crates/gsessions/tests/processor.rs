@@ -4074,3 +4074,68 @@ async fn restart_after_a_finished_turn_mirrors_only_the_next_one() {
         );
     }
 }
+
+/// An index saved before indexes recorded that a hidden prompt closed the last group is
+/// discarded and built again. The replay sends nothing twice, and the next half goes out once.
+#[tokio::test]
+async fn an_index_of_the_older_version_is_rebuilt_without_sending_again() {
+    let fixture = MirrorFixture::new("", Some(FakeMirror::default()), false);
+    let cache = fixture.dir.path().join("cache");
+    let earlier = fixture.register().await;
+    fixture.append(&mirror_record("assistant", "first", &["First half"]));
+    assert_eq!(
+        observed(
+            earlier.complete_turn(SESSION, Some("First half")).await,
+            "turn end"
+        ),
+        flush_result(true, None)
+    );
+    fixture.take_trace();
+    fixture.append(&hidden_record(Some("system")));
+    assert!(observed(earlier.process(SESSION, false).await, "hidden"));
+    assert!(
+        !fixture.take_trace().contains(&json!(["touch", SESSION])),
+        "a hidden prompt is no activity"
+    );
+    drop(earlier);
+
+    let bases = index_sidecars(&cache);
+    assert!(!bases.is_empty(), "the earlier processor saved an index");
+    let read = |path: &Path| -> Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() };
+    for base in &bases {
+        let mut checkpoint = base.clone().into_os_string();
+        checkpoint.push(".checkpoint");
+        for path in [base.clone(), PathBuf::from(checkpoint)] {
+            let mut payload = read(&path);
+            payload["schema_version"] = 6.into();
+            fs::write(&path, payload.to_string()).unwrap();
+        }
+    }
+
+    let restarted = fixture.register().await;
+    for _ in 0..2 {
+        assert!(observed(restarted.process(SESSION, false).await, "replay"));
+    }
+    assert!(
+        mirror_block_calls(&fixture.take_trace()).is_empty(),
+        "the replay sends nothing again"
+    );
+    for base in &bases {
+        assert_ne!(read(base)["schema_version"], 6, "the index is rebuilt");
+    }
+
+    fixture.append(&second_half(true));
+    fixture.append(&mirror_record("user", "question", &["Next"]));
+    assert!(observed(restarted.process(SESSION, false).await, "next"));
+    let id = assistant_id("second");
+    assert_eq!(
+        mirror_block_calls(&fixture.take_trace()),
+        [&block_call("mirror", &id, &id, 0, "Second half")]
+    );
+    let events = format!("{:?}", fixture.host.take_events());
+    assert!(events.contains("Second half"), "the web chat gets the text");
+    assert!(
+        !events.contains("Hidden text"),
+        "the hidden prompt reaches no event"
+    );
+}

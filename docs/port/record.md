@@ -11290,6 +11290,15 @@ and refusal.
   - Managed restart admission (`crates/gdaemon/src/admin_lifecycle/bindings.rs`): the caller gets "unavailable" and nothing is started. The caller has to ask again.
   - Terminal inventory (`crates/gdaemon/src/state_services/terminal_ws.rs`): a row has no process data until the next read.
 
+### #27486 A hidden system prompt ends the mirrored turn
+
+- A Claude record with `isMeta` true and `promptSource` "system" starts a new prompt. The parser still hides it, but passes on `TranscriptRecord::GroupEnd`, and the renderer and the transcript index close the open group there. Other hidden records stay inside the turn. Mirror keys are unchanged, so rows already sent keep matching.
+- Before this, the native reader sent a turn at its end, while the Python reader kept the group open across the hidden prompt and sent both halves again at the next user message.
+- The saved transcript index goes from version 6 to 7 with the field `last_group_closed`, so a restart does not reopen a closed group. Rust and Python share these files, and both must read version 7. The Rust and Python halves therefore go live in the same cutover.
+- **Limit:** a turn that grows in another way after its end can still be sent again.
+- **Limit:** with only one of the two readers changed, a hidden prompt inside a turn can still cause a repeat.
+- **Not proven by a log line:** that the native Stop lane was live when the repeats happened. The stored rows fit only that.
+
 ### Native Tailscale activation condition (#27353)
 
 Before native Tailscale use, when a Tailscale command fails or times out, probe and remove our own fresh route, with one test row and its control. A failed command currently returns before verification and cleanup, as Python does, and a Funnel route could be public without recorded intent.
