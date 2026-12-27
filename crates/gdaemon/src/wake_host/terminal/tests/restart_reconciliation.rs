@@ -221,6 +221,47 @@ async fn restart_rechecks_only_captured_runs_and_keeps_uncertain_evidence_fenced
 }
 
 #[tokio::test]
+async fn restart_recheck_rotates_past_blocked_fences_and_retries_an_excluded_run() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (recoverable, terminal) = terminal_run(&rig, "exited", true).await?;
+    let blocked: Vec<_> = (1..=500).map(Uuid::from_u128).collect();
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO agent_runs
+                 (id, parent_session_id, machine_id, provider, prompt, status,
+                  terminal_id, resume_metadata_json, updated_at)
+             SELECT blocked.id, run.parent_session_id, run.machine_id, run.provider, run.prompt,
+                    'running', $2, run.resume_metadata_json, '2000-01-01'::timestamptz
+             FROM agent_runs run CROSS JOIN unnest($3::uuid[]) AS blocked(id)
+             WHERE run.id = $1",
+            &[&recoverable, &terminal, &blocked],
+        )
+        .await?;
+
+    let first = rig.hub.host.fenced_restart_runs().await?;
+    assert_eq!(first, blocked);
+    reconcile_runs(&rig, Some(&first), &[]).await?;
+    assert!(run_state(&rig, blocked[0]).await?.fenced());
+
+    let second = rig.hub.host.fenced_restart_runs().await?;
+    assert_eq!(second.as_slice(), &[recoverable]);
+    let before = run_state(&rig, recoverable).await?;
+    reconcile_runs(&rig, Some(&second), &[recoverable]).await?;
+    assert_eq!(run_state(&rig, recoverable).await?, before);
+
+    assert_eq!(rig.hub.host.fenced_restart_runs().await?, blocked);
+    let retry = rig.hub.host.fenced_restart_runs().await?;
+    assert_eq!(retry.as_slice(), &[recoverable]);
+    reconcile_runs(&rig, Some(&retry), &[]).await?;
+    assert_eq!(run_state(&rig, recoverable).await?.status, "cancelled");
+    assert!(run_state(&rig, blocked[499]).await?.fenced());
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
     let observed = observe_parked_run_revocation(false).await?;
     assert!(observed.could_login);
