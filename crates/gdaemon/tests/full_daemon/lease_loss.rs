@@ -396,6 +396,9 @@ fn a_lost_lease_refuses_unsent_calls_and_leaves_no_worker() {
     for (session, answer) in &answers[2..] {
         assert_eq!(answer.status, 503, "{session} is refused: {}", answer.body);
     }
+    // gmcp resends a 503 whose body has status "unavailable"; the accepted call already ran.
+    let body: Value = serde_json::from_str(&answers[1].1.body).expect("the accepted call's body");
+    assert_ne!(body["status"], "unavailable", "{body}");
     let done = |call: &str| (call.to_owned(), "done".to_owned());
     assert_eq!(
         rows,
