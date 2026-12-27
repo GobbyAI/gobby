@@ -92,7 +92,7 @@ async fn expired_worktree_retry_keeps_the_branch_for_an_ordinary_delete() -> Res
     let result = worktree_mcp(
         &fixture,
         "delete_worktree",
-        &json!({"worktree_path": fixture.checkout, "merged_into": "main"}),
+        &json!({"worktree_id": fixture.id, "merged_into": "main"}),
     )
     .await?;
     assert_eq!(result.get("success"), Some(&Value::Bool(true)), "{result}");
