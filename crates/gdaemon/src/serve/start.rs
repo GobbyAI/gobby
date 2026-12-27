@@ -622,11 +622,12 @@ where
             families,
             &bootstrap.front_door.routes,
         );
-        if bootstrap.front_door.routes.get("voice") == Some(&RouteBackend::Native)
-            && families.iter().any(|family| family.name() == "voice")
-        {
-            super::speech::install(&mut extensions, home)?;
-        }
+        super::speech::install_for_native(
+            &mut extensions,
+            families,
+            &bootstrap.front_door.routes,
+            home,
+        )?;
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {

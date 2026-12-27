@@ -11,12 +11,12 @@ use gobby_ai::config::SecretSource;
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
-use gobby_ai::llm::status::{VoiceAudioStatus, llm_status};
+use gobby_ai::llm::status::{VoiceAudioStatus, WhisperAvailability, llm_status};
 use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::voice_audio::{bind_voice_probe, composed_llm_status};
+use gobby_daemon::voice_audio::{bind_voice_probe, composed_llm_status, probed_voice_audio_status};
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use gobby_voice::VoiceSttProbe;
@@ -172,6 +172,40 @@ fn conditional_probe_moves_llm_status() {
         }
         assert!(!root.path().join("ffmpeg-ran").exists());
     }
+}
+
+#[tokio::test]
+async fn status_looks_the_runtime_up_off_the_executor() {
+    let executor = std::thread::current().id();
+    for (voice, stt, availability) in [
+        (false, true, WhisperAvailability::VoiceDisabled),
+        (true, false, WhisperAvailability::SttDisabled),
+    ] {
+        let status = probed_voice_audio_status(Some(&active(voice, stt)), || {
+            panic!("disabled speech recognition needs no lookup")
+        })
+        .await
+        .unwrap();
+        assert_eq!(status.whisper.unwrap().availability, availability);
+    }
+
+    let (looked_up, lookups) = std::sync::mpsc::channel();
+    let status = probed_voice_audio_status(Some(&active(true, true)), move || {
+        looked_up.send(std::thread::current().id()).unwrap();
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        status.whisper.unwrap().availability,
+        WhisperAvailability::Available
+    );
+    let threads: Vec<_> = lookups.iter().collect();
+    assert_eq!(threads.len(), 1);
+    assert_ne!(
+        threads[0], executor,
+        "the lookup must not hold the executor"
+    );
 }
 
 #[test]

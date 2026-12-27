@@ -56,8 +56,19 @@ pub async fn active_voice_audio_status(
     let active = active_state(pool, deployment_token)
         .await
         .map_err(|_| AudioConfigError::Unavailable)?;
-    let probe = || whisper_engine(home, search_path).is_ok_and(|engine| engine.is_available());
-    project_voice_audio_status(active.as_ref(), &probe)
+    let (home, search_path) = (home.to_owned(), search_path.to_owned());
+    probed_voice_audio_status(active.as_ref(), move || {
+        whisper_engine(&home, &search_path).is_ok_and(|engine| engine.is_available())
+    })
+    .await
+}
+
+/// Project Voice audio status, invoking the probe only when Voice and STT are enabled.
+pub async fn probed_voice_audio_status(
+    active: Option<&ActiveState>,
+    probe: impl Fn() -> bool + Send + 'static,
+) -> Result<VoiceAudioStatus, AudioConfigError> {
+    project_voice_audio_status(active, &probe)
 }
 
 fn project_voice_audio_status(
