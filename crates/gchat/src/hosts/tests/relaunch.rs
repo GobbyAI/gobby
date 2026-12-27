@@ -16,6 +16,7 @@ struct Relaunch {
     cleared_external_id: Mutex<Option<String>>,
     activated_external_ids: Mutex<Vec<Option<String>>>,
     refuse_activation: AtomicBool,
+    lose_activation_reply: AtomicBool,
     launches: Mutex<Vec<LaunchInput>>,
 }
 
@@ -98,6 +99,11 @@ impl HostPorts for Relaunch {
             if self.refuse_activation.load(Ordering::SeqCst) {
                 self.fake.record("activate");
                 return Ok(false);
+            }
+            if self.lose_activation_reply.swap(false, Ordering::SeqCst) {
+                self.fake.record("activate");
+                *self.cleared_external_id.lock().unwrap() = None;
+                return Err("activation reply lost".into());
             }
             self.fake.activate(target, cleared_external_id).await
         })
@@ -308,6 +314,33 @@ async fn refused_cleared_activation_stops_and_discards_the_provider_without_stre
     assert_eq!(provider.calls_to("stream first"), 0);
     assert_eq!(provider.calls_to("stop"), 1);
     assert!(rig.hosts.session(&request.target).is_none());
+}
+
+#[tokio::test]
+async fn lost_activation_reply_discards_provider_and_next_turn_starts_fresh() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    let cleared_id = "stored-provider-id";
+    *provider.cleared_external_id.lock().unwrap() = Some(cleared_id.into());
+    provider.lose_activation_reply.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+
+    let refused = stream_prepared(&rig, &request, &started).await;
+
+    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert_eq!(provider.calls_to("stream first"), 0);
+    assert_eq!(provider.calls_to("stop"), 1);
+    assert!(rig.hosts.session(&request.target).is_none());
+
+    let restarted = rig.hosts.prepare(&request).await.unwrap();
+    assert!(!Arc::ptr_eq(&started, &restarted));
+    assert!(stream_prepared(&rig, &request, &restarted).await.is_ok());
+    assert_eq!(provider.launch_count(), 2);
+    assert_eq!(provider.calls_to("stream first"), 1);
+    assert_eq!(
+        provider.activated_external_ids.lock().unwrap().as_slice(),
+        &[Some(cleared_id.to_owned())]
+    );
 }
 
 #[tokio::test]

@@ -74,8 +74,13 @@ fn clear_keeps_identity_and_activation_consumes_only_the_matching_marker() -> Re
         assert_ne!(rotated.external_id, cleared.external_id);
         assert!(rotated.external_id.starts_with("web-chat-bootstrap:"));
         assert_eq!(rotated.status.as_deref(), Some("active"));
-        assert!(activate_chat(&pool, old_id, sink.clone()).await?);
-        assert_eq!(prepare_row(&pool).await?.0.external_id, rotated.external_id);
+        let changes = events.lock().unwrap().len();
+        assert!(!activate_chat(&pool, old_id, sink.clone()).await?);
+        let (unchanged, marker) = prepare_row(&pool).await?;
+        assert!(!marker);
+        assert_eq!(unchanged.external_id, rotated.external_id);
+        assert_eq!(unchanged.status, rotated.status);
+        assert_eq!(events.lock().unwrap().len(), changes);
 
         assert!(clear_chat(&pool, sink.clone()).await?);
         assert!(!activate_chat(&pool, old_id, sink).await?);
@@ -83,6 +88,36 @@ fn clear_keeps_identity_and_activation_consumes_only_the_matching_marker() -> Re
         assert!(marker);
         assert_eq!(second_clear.external_id, rotated.external_id);
         assert_eq!(second_clear.status.as_deref(), Some("completed"));
+        Ok(())
+    })
+}
+
+#[test]
+fn late_active_status_cannot_restore_approvals_after_clear() -> Result<()> {
+    with_session("active", async |pool| {
+        as_chat(&pool).await?;
+        let (sink, _) = capture();
+        assert!(clear_chat(&pool, sink.clone()).await?);
+        let (cleared, marker) = prepare_row(&pool).await?;
+        assert!(marker);
+        pool.transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE sessions SET status = 'active' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await
+        })
+        .await?;
+        let approved = pool
+            .transaction(None, async |tx| approve(tx, SESSION, PROJECT, KEY).await)
+            .await?;
+        let (_, before_activation) = stored(&pool).await?;
+
+        assert!(activate_chat(&pool, Some(&cleared.external_id), sink).await?);
+        let (_, after_activation) = stored(&pool).await?;
+        assert!(after_activation.is_none_or(|value| value == json!([])));
+        assert!(!approved);
+        assert!(before_activation.is_none_or(|value| value == json!([])));
         Ok(())
     })
 }
