@@ -1357,13 +1357,26 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
             command.arg("--memory-recovery");
         });
         assert!(wait_accept(&mut served, root.ports.http).accepted);
+        let published = label == "published";
+        let daemon_log = root.path().join("logs/daemon.log");
         wait_for_row_matching(&mut served, root.ports.http, BOOT_WAIT, |row| {
-            row["restart_recovery_pending"] == false
+            if published {
+                return row["restart_recovery_pending"] == false;
+            }
+            // Pending alone also describes a round that has not reached the step yet.
+            row["done"] == true
+                && row["restart_recovery_pending"] == true
+                && std::fs::read_to_string(&daemon_log).is_ok_and(|log| {
+                    log.contains(
+                        "recovery step memory_dream_reconcile failed: native recovery step failed",
+                    )
+                })
         })
-        .map_err(anyhow::Error::msg)?;
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("waiting for {label} dream recovery result"))?;
         assert!(!root.path().join("backend-started").exists());
         let after = snapshot(&mut database)?;
-        if label == "published" {
+        if published {
             assert_eq!(after.0, "interrupted", "published recovery must run");
         } else {
             preserved.push((label, after.1 == before.1, after.2 == before.2));
