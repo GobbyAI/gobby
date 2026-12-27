@@ -357,13 +357,15 @@ async fn assert_native_config_document(method: Method, path: &str) -> Result<()>
 }
 
 #[tokio::test]
-async fn config_document_template_serves_masked_desired_overrides() -> Result<()> {
-    assert_native_config_document(Method::GET, "/api/config/template").await
+async fn config_document_template_serves_masked_desired_overrides() {
+    let outcome = assert_native_config_document(Method::GET, "/api/config/template").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[tokio::test]
-async fn config_document_export_serves_masked_desired_overrides() -> Result<()> {
-    assert_native_config_document(Method::POST, "/api/config/export").await
+async fn config_document_export_serves_masked_desired_overrides() {
+    let outcome = assert_native_config_document(Method::POST, "/api/config/export").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[tokio::test]
@@ -590,13 +592,15 @@ async fn assert_native_document_replacement(method: Method, path: &str) -> Resul
 }
 
 #[tokio::test]
-async fn config_document_write_template_replaces_only_daemon_overrides() -> Result<()> {
-    assert_native_document_replacement(Method::PUT, "/api/config/template").await
+async fn config_document_write_template_replaces_only_daemon_overrides() {
+    let outcome = assert_native_document_replacement(Method::PUT, "/api/config/template").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 #[tokio::test]
-async fn config_document_write_import_replaces_only_daemon_overrides() -> Result<()> {
-    assert_native_document_replacement(Method::POST, "/api/config/import").await
+async fn config_document_write_import_replaces_only_daemon_overrides() {
+    let outcome = assert_native_document_replacement(Method::POST, "/api/config/import").await;
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 const ENDPOINTS: &str = "ai.generation.endpoints";
