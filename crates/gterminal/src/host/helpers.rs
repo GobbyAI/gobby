@@ -10,6 +10,8 @@ use serde_json::{json, Map, Value};
 use super::backpressure::PushResult;
 #[cfg(any(test, not(feature = "vt-engine")))]
 use super::state::Attachment;
+#[cfg(feature = "vt-engine")]
+use super::state::TerminalSlot;
 use super::state::{CommitState, Inner, ObserverBind};
 #[cfg(feature = "vt-engine")]
 use crate::protocol::TITLE_MAX_BYTES;
@@ -87,6 +89,22 @@ pub(crate) fn spawn_fingerprint(
     reservation_id.hash(&mut hasher);
     reserve_key.hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(feature = "vt-engine")]
+pub(super) fn prepared_spawn_replay(slot: &TerminalSlot, _fingerprint: u64) -> Value {
+    json!({
+        "ok": true,
+        "method": "spawn_prepared",
+        "terminal_id": slot.identity.terminal_id,
+        "spawn_key": slot.identity.spawn_key,
+        "host_terminal_id": slot.host_terminal_id,
+        "pgid": slot.pgid,
+        "start_time": slot.start_time,
+        "reservation_id": slot.reservation_id,
+        "reserve_key": slot.reserve_key,
+        "reserve_generation": slot.reserve_generation,
+    })
 }
 
 pub(crate) fn named_key_bytes(name: &str) -> Vec<u8> {
