@@ -2,8 +2,7 @@
 //! The agents section: one three-line row per roster entry the machine
 //! filter and the scope admit — interactive sessions with the agent runs
 //! they spawned nested under them, parentless runs at the top level, in tab
-//! order or by urgency (`agent_sort`). View › Sidebar › Agents holds both
-//! axes and the order.
+//! order or by the selected Agents heading sort (`agent_sort`).
 //!
 //! The section has two axes: the scope (the focused
 //! project's rows, or every project's rows under a dim heading per project)
@@ -20,7 +19,10 @@ use crate::ui::hit::SidebarSection;
 use crate::ui::pane_chrome::sandbox_mark;
 use crate::ui::settings::AgentSort;
 use crate::ui::sidebar_rows::{displayed_project_ids, project_label, RowKind, SidebarRow};
+use crate::ui::text::display_width_u16;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 /// `SidebarState::machine_filter` value that admits every machine.
@@ -143,11 +145,12 @@ fn visible_agents<'a, W: WorkspaceView>(ws: &'a W, chrome: &Chrome) -> Vec<Visib
             tab_index: tab_of(ws, chrome, agent),
         })
         .collect();
-    sort_visible(&mut agents, chrome.prefs.agent_sort);
+    sort_visible(&mut agents, ws, chrome.prefs.agent_sort);
     agents
 }
 
-fn sort_visible(agents: &mut [Visible<'_>], sort: AgentSort) {
+fn sort_visible<W: WorkspaceView>(agents: &mut [Visible<'_>], ws: &W, sort: AgentSort) {
+    let descending = sort != sort.option();
     match sort {
         AgentSort::Grouped => {
             agents.sort_by_key(|visible| visible.tab_index.unwrap_or(usize::MAX));
@@ -158,7 +161,64 @@ fn sort_visible(agents: &mut [Visible<'_>], sort: AgentSort) {
                 Reverse(visible.agent.last_activity_at.clone()),
             )
         }),
+        AgentSort::SessionAsc | AgentSort::SessionDesc => {
+            sort_present(agents, descending, |agent| {
+                numeric_ref(agent.session_ref.as_deref())
+            });
+        }
+        AgentSort::NameAsc | AgentSort::NameDesc => {
+            sort_present(agents, descending, |agent| {
+                let pane = ws
+                    .pane_for_terminal(&agent.terminal_id)
+                    .map(|id| ws.pane(id));
+                let title = agent.pane_title(pane);
+                sort_text(&title)
+            });
+        }
+        AgentSort::TaskAsc | AgentSort::TaskDesc => {
+            sort_present(agents, descending, |agent| {
+                numeric_ref(agent.task_ref.as_deref())
+            });
+        }
+        AgentSort::ModelAsc | AgentSort::ModelDesc => {
+            sort_present(agents, descending, |agent| {
+                let provider = sort_text(agent.provider_label())?;
+                let model = agent
+                    .model_display_name
+                    .as_deref()
+                    .and_then(sort_text)
+                    .or_else(|| agent.model.as_deref().and_then(sort_text))?;
+                Some((provider, model))
+            });
+        }
     }
+}
+
+fn sort_present<T: Ord>(
+    agents: &mut [Visible<'_>],
+    descending: bool,
+    key: impl Fn(&AgentEntry) -> Option<T>,
+) {
+    if descending {
+        agents.sort_by_cached_key(|visible| {
+            let value = key(visible.agent);
+            (value.is_none(), Reverse(value))
+        });
+    } else {
+        agents.sort_by_cached_key(|visible| {
+            let value = key(visible.agent);
+            (value.is_none(), value)
+        });
+    }
+}
+
+fn numeric_ref(value: Option<&str>) -> Option<u64> {
+    value?.trim().rsplit('#').next()?.parse().ok()
+}
+
+fn sort_text(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_lowercase())
 }
 
 /// A row before it is placed: the entry it came from and where it nests.
@@ -175,20 +235,34 @@ struct Candidate {
 /// the rows sit under a heading per project, in the projects' order,
 /// projects with nothing live omitted.
 pub fn agent_rows<W: WorkspaceView>(ws: &W, chrome: &Chrome) -> Vec<SidebarRow> {
+    let sort = chrome.prefs.agent_sort;
+    let sort_within_project = sort.arrow().is_some();
+    let project_headings = chrome.sidebar.all_sessions;
     let mut candidates: Vec<Candidate> = visible_agents(ws, chrome)
         .into_iter()
         .map(|visible| agent_candidate(ws, chrome, visible))
         .collect();
-    if chrome.prefs.agent_sort == AgentSort::Priority {
+    if sort == AgentSort::Priority {
         candidates.sort_by_key(|candidate| Reverse(urgency(candidate.row.state)));
     }
-    if !chrome.sidebar.all_projects || !chrome.sidebar.all_sessions {
-        return arrange(candidates, chrome.prefs.agent_sort);
+    if !chrome.sidebar.all_projects || (!project_headings && !sort_within_project) {
+        return arrange(candidates, sort);
     }
     let mut order = displayed_project_ids(ws, chrome);
-    for candidate in &candidates {
-        if !order.contains(&candidate.project_id) {
-            order.push(candidate.project_id.clone());
+    let mut add_project = |id: &str| {
+        if !order.iter().any(|project| project == id) {
+            order.push(id.to_owned());
+        }
+    };
+    if sort_within_project {
+        // An unlisted project's position comes from the roster, even when
+        // its agents move within that project.
+        for agent in &ws.sidebar().agents {
+            add_project(&agent.project_id);
+        }
+    } else {
+        for candidate in &candidates {
+            add_project(&candidate.project_id);
         }
     }
     let mut rows = Vec::new();
@@ -200,13 +274,15 @@ pub fn agent_rows<W: WorkspaceView>(ws: &W, chrome: &Chrome) -> Vec<SidebarRow> 
         if own.is_empty() {
             continue;
         }
-        rows.push(SidebarRow {
-            id: format!("{GROUP_ROW}{project}"),
-            label: project_label(ws, chrome, &project).unwrap_or_else(|| "Project".to_string()),
-            kind: RowKind::Group,
-            ..SidebarRow::default()
-        });
-        rows.extend(arrange(own, chrome.prefs.agent_sort));
+        if project_headings {
+            rows.push(SidebarRow {
+                id: format!("{GROUP_ROW}{project}"),
+                label: project_label(ws, chrome, &project).unwrap_or_else(|| "Project".to_string()),
+                kind: RowKind::Group,
+                ..SidebarRow::default()
+            });
+        }
+        rows.extend(arrange(own, sort));
     }
     rows
 }
@@ -353,7 +429,47 @@ pub(super) fn render_agents(
 ) {
     let section = SidebarSection::Agents;
     render_band(frame, area, section.title(), &chrome.palette);
+    render_sort_control(frame, area, chrome, hits);
     render_section_rows(frame, area, section, rows, chrome, hits);
+}
+
+/// The fixed start of the sort control, after the Agents label and its padding.
+pub(crate) const SORT_COLUMN: u16 = 8;
+
+fn render_sort_control(frame: &mut Frame, area: Rect, chrome: &Chrome, hits: &mut SidebarHits) {
+    let sort = chrome.prefs.agent_sort;
+    let arrow = sort.arrow();
+    let available = area.width.saturating_sub(SORT_COLUMN);
+    let full = sort.title();
+    let decoration = if arrow.is_some() { 4 } else { 2 };
+    let title = if display_width_u16(full) + decoration <= available {
+        full
+    } else {
+        match sort.option() {
+            AgentSort::Grouped => "Tab",
+            AgentSort::Priority => "Prio",
+            AgentSort::SessionAsc => "Ref",
+            AgentSort::NameAsc => "Pane",
+            AgentSort::TaskAsc => "Task",
+            _ => "Model",
+        }
+    };
+    let label = arrow.map_or_else(
+        || format!("[{title}]"),
+        |arrow| format!("[{title} {arrow}]"),
+    );
+    let width = display_width_u16(&label);
+    if area.height == 0 || width > available {
+        return;
+    }
+    let control = Rect::new(area.x + SORT_COLUMN, area.y, width, 1);
+    let palette = &chrome.palette;
+    let style = Style::new().bg(palette.band).fg(palette.band_ink.text);
+    frame.render_widget(Paragraph::new(label).style(style), control);
+    hits.agent_sort = Some(control);
+    if arrow.is_some() {
+        hits.agent_sort_arrow = Some(Rect::new(control.right() - 2, control.y, 1, 1));
+    }
 }
 
 #[cfg(test)]

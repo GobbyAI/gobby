@@ -1168,24 +1168,23 @@ fn agent_sort_orders_values_within_their_project_and_parent() {
         ("Beta", "anthropic", "Zulu", "#10", "#3"),
         ("alpha", "Anthropic", "Alpha", "#3", "#2"),
     ] {
-        board.add(name, provider);
+        board.add_on("shared", name, provider, LOCAL_MACHINE);
         let agent = board.agent_mut(name);
         agent.model = Some(model.to_owned());
         agent.session_ref = Some(session.to_owned());
         agent.task_ref = Some(task.to_owned());
         agent.parent_session_id = Some("parent-session".to_owned());
     }
-    board.add("", "");
+    board.add_on("shared", "", "", LOCAL_MACHINE);
     board.agent_mut("").parent_session_id = Some("parent-session".to_owned());
-    board.add("parent", "");
+    board.add_on("shared", "parent", "", LOCAL_MACHINE);
     board.agent_mut("parent").session_id = Some("parent-session".to_owned());
-    board.add("other-project", "");
-    board.agent_mut("other-project").project_id = "separate".to_owned();
+    board.add_on("separate", "other-project", "", LOCAL_MACHINE);
 
     let mut chrome = chrome();
     chrome.sidebar.all_projects = true;
     chrome.sidebar.all_sessions = true;
-    focus(&mut chrome, &mut board, "Beta");
+    chrome.open_tab(board.pane_id("Beta"), "Beta");
     let home = tempfile::tempdir().unwrap();
     let path = prefs_path(home.path());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1237,6 +1236,12 @@ fn agents_sort_menu_toggles_in_place_and_remembers_the_choice() {
     let mut chrome = chrome();
     let pane = pane(&ws, 0);
     chrome.open_tab(pane, "Selected");
+    assert_eq!(
+        chrome
+            .keymap
+            .lookup_prefix(&KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)),
+        Some(gobby_client::ui::Action::OpenAgentSort)
+    );
     let area = Rect::new(0, 0, 100, 26);
     let terminal = draw_with_hits(&ws, &mut chrome, area);
     let heading = chrome.view.sidebar_section_rects[SidebarSection::Agents.index()];
@@ -1280,6 +1285,21 @@ fn agents_sort_menu_toggles_in_place_and_remembers_the_choice() {
     }
     route_modal_key(&ws, &mut chrome, &key(KeyCode::Esc));
     assert!(chrome.menu.is_none());
+
+    draw_with_hits(&ws, &mut chrome, area);
+    let arrow = chrome
+        .view
+        .agent_sort_arrow_hit_area
+        .expect("heading arrow");
+    assert_eq!(
+        route(&ws, &mut chrome, LEFT_DOWN, arrow.x, arrow.y),
+        MouseOutcome::Handled
+    );
+    assert!(chrome.menu.is_none());
+    assert_eq!(
+        load_prefs(home.path()).unwrap().agent_sort,
+        AgentSort::SessionAsc
+    );
 }
 
 #[test]
@@ -1368,13 +1388,13 @@ fn agent_rows_follow_project_and_machine_filter() {
     chrome.sidebar.all_projects = false;
     assert_eq!(labels(&board, &chrome), ["alpha-remote", "alpha"]);
 
-    // Section headings are plain titles. View holds the flat controls;
+    // The Agents heading shows Priority without a direction. View holds the filters;
     // grouping is disabled in current-project scope. Machines lists this machine first and
     // the remote one nested under it, and a click on a row sets the filter.
     let area = Rect::new(0, 0, 34, 20);
     let (terminal, hits) = draw_sidebar(&board, &chrome, area.width, area.height);
     let agents_band = section_rects(&board, &chrome, area)[SidebarSection::Agents.index()];
-    assert_eq!(row_str(&terminal, agents_band.y, 33), " Agents");
+    assert_eq!(row_str(&terminal, agents_band.y, 33), " Agents [Priority]");
     let machines: Vec<&str> = hits.machines.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(machines, [LOCAL_MACHINE, REMOTE]);
     let local_row = hits.machines[0].1;

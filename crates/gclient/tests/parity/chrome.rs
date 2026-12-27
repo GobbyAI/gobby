@@ -1245,12 +1245,13 @@ switch_project = "ctrl+1..9"
                     // (#23626 C), then blank states drew no glyph and pane
                     // titles kept their state cell (#25790), then the status bar
                     // matched inactive tabs and the sidebar edge matched the
-                    // menu bar (#27495): 4.1.3
+                    // menu bar (#27495), then the Agents heading gained
+                    // its sort control (#27493): 4.1.3
                     // requires a glyph change to fail here, so this digest
                     // moves only alongside a deliberate render change.
                     assert_eq!(
                         frame_digest(&terminal),
-                        "cfff6dc0652355b6844ac5d362b2ddefff5b67e9a9c022e8be5358270a84a7ec",
+                        "bb0c07e9b727e2a3eeb27c41b5eeaa1df0ff01a20503a20cb3b4086d96e58bb0",
                         "the frame moved; read it against the boards before pinning:\n{}",
                         rect_rows(&terminal, frame).join("\n")
                     );
