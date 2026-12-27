@@ -319,28 +319,50 @@ async fn fixture_stderr(child: &mut tokio::process::Child) -> String {
 
 #[tokio::test]
 async fn gterm_stays_the_host_after_its_binary_is_replaced_and_unlinked() {
+    use tokio::io::AsyncReadExt;
+
     let dir = launch_dir().unwrap();
     let binary = named_gterm(dir.path());
     let mut child = Command::new(&binary)
-        .args(["-c", "read -r line"])
+        .args(["-c", "printf 'ready\\n'; read -r line"])
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let mut marker = [0; b"ready\n".len()];
+    let mut stdout = child.stdout.take().expect("piped fixture stdout");
+    let readiness = timeout(FIXTURE_EXIT_TIMEOUT, stdout.read_exact(&mut marker)).await;
+    if !matches!(readiness, Ok(Ok(_))) || marker != *b"ready\n" {
+        let exit = child
+            .try_wait()
+            .expect("inspect fixture exit before readiness");
+        if exit.is_none() {
+            kill_and_reap_fixture(&mut child)
+                .await
+                .expect("reap fixture that did not signal readiness");
+        }
+        panic!("unlinked-host fixture did not signal readiness: {readiness:?}, exit: {exit:?}");
+    }
     // Promotion renames a new inode over the name; then the name goes away too.
     let staged = dir.path().join(".gterm.new");
     std::fs::copy("/bin/bash", &staged).unwrap();
     std::fs::rename(&staged, &binary).unwrap();
     std::fs::remove_file(&binary).unwrap();
     let observed = process_is_host(child.id().expect("spawned fixture PID"), dir.path()).await;
-    kill_and_reap_fixture(&mut child)
-        .await
-        .expect("reap unlinked gterm fixture");
+    let exit_status = child
+        .try_wait()
+        .expect("inspect unlinked fixture exit status");
+    if exit_status.is_none() {
+        kill_and_reap_fixture(&mut child)
+            .await
+            .expect("reap unlinked gterm fixture");
+    }
     // A late Gatekeeper scan of the launched path must find a file there.
     link_signed_bash(&binary).expect("restore launched gterm path");
     assert!(
         observed.unwrap(),
-        "a live gterm whose executable was replaced is still the host"
+        "a live gterm whose executable was replaced is still the host (fixture exit at observation: {exit_status:?})"
     );
 }
 

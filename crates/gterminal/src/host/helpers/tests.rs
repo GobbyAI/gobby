@@ -4,11 +4,24 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
-use super::{push_semantic_frame, push_terminal_ansi, resolved_spawn_cwd};
+use super::{push_semantic_frame, push_terminal_ansi, resolved_spawn_cwd, spawn_fingerprint};
 use crate::host::backpressure::FrameMailbox;
 use crate::host::state::Attachment;
 use crate::protocol::render_ansi::BlitEncoder;
 use crate::protocol::{CellData, FrameData, RenderEncoding, ServerMessage, TerminalFrame};
+
+#[test]
+fn clean_env_legacy_spawn_fingerprint_preserves_the_prior_value() {
+    let fingerprint = spawn_fingerprint(
+        &["/bin/sh".into(), "-c".into(), "true".into()],
+        &[("FIXTURE".into(), "value".into())],
+        &PathBuf::from("/tmp"),
+        (24, 80),
+        "reservation",
+        "reserve-key",
+    );
+    assert_eq!(fingerprint, 0x4b68_0ca4_b2fd_7920);
+}
 
 fn cell(symbol: &str, fg: u32) -> CellData {
     styled_cell(symbol, fg, 0, 0)
