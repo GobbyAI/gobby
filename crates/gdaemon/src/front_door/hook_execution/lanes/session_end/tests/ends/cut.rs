@@ -48,6 +48,10 @@ enum Hold {
     FirstStep,
     /// While the transcript verdict is still being prepared.
     Decision,
+    /// Once the verdict has been computed, before the caller can use it.
+    VerdictReady,
+    /// Between releasing the epic workspace and deleting session steps.
+    BeforeStepCleanup,
     /// At the first effect after the end's transaction commits.
     AfterCommit,
     /// Refuse one cleanup effect without hanging the adapter.
@@ -64,6 +68,7 @@ struct HeldEnd {
     permits: Arc<Semaphore>,
     hold: Option<Hold>,
     reached: Notify,
+    proceed: Notify,
     steps: Mutex<Vec<String>>,
 }
 
@@ -92,6 +97,12 @@ impl EndServices for HeldEnd {
             self.hold_at(Hold::FirstStep).await;
             if matches!(&step, SessionEndStep::EnqueueAutoLink { .. }) {
                 self.hold_at(Hold::AfterCommit).await;
+            }
+            if matches!(&step, SessionEndStep::DeleteStepInstances)
+                && self.hold == Some(Hold::BeforeStepCleanup)
+            {
+                self.reached.notify_one();
+                self.proceed.notified().await;
             }
             if matches!(&step, SessionEndStep::ReleasePlanningLocks)
                 && self.hold == Some(Hold::RejectCleanup)
@@ -151,7 +162,15 @@ impl EndServices for HeldEnd {
                 .acquire_many(u32::try_from(held).expect("a few permits"))
                 .await
                 .expect("open permits");
-            self.services.decision(owner, run_id, attested_turns).await
+            let decision = self
+                .services
+                .decision(owner, run_id, attested_turns)
+                .await?;
+            if self.hold == Some(Hold::VerdictReady) {
+                self.reached.notify_one();
+                self.proceed.notified().await;
+            }
+            Ok(decision)
         })
     }
 }
@@ -201,6 +220,7 @@ impl Lifetime {
             permits: Arc::clone(handles.transcripts.permits()),
             hold,
             reached: Notify::new(),
+            proceed: Notify::new(),
             steps: Mutex::default(),
         });
         let deliveries = Arc::new(Deliveries::default());
@@ -272,6 +292,24 @@ fn spool(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     });
     std::fs::write(&path, envelope.to_string())?;
     Ok(path)
+}
+
+fn spool_unmanaged(fixture: &Fixture) -> anyhow::Result<PathBuf> {
+    std::fs::write(fixture.homes.home.join("machine_id"), HUB)?;
+    let queued = spool(fixture)?;
+    let mut envelope: Value = serde_json::from_slice(&std::fs::read(&queued)?)?;
+    envelope["input_data"]
+        .as_object_mut()
+        .context("hook object")?
+        .remove("terminal_context");
+    std::fs::write(&queued, serde_json::to_vec(&envelope)?)?;
+    Ok(queued)
+}
+
+async fn stored_session(fixture: &Fixture) -> anyhow::Result<Value> {
+    fixture
+        .json("SELECT to_jsonb(s) FROM sessions s WHERE id = $1", SESSION)
+        .await
 }
 
 /// The session, run and task rows, as stored.
@@ -375,7 +413,8 @@ async fn seed_queued_run(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     seed_dead_run(fixture).await?;
     fixture
         .sql(&format!(
-            "UPDATE agent_runs SET provider = 'claude' WHERE id = '{RUN}'"
+            "UPDATE agent_runs SET provider = 'claude', started_at = '2025-12-31T23:55:00Z'
+             WHERE id = '{RUN}'"
         ))
         .await?;
     fixture
@@ -464,6 +503,62 @@ fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow
 }
 
 #[test]
+fn a_verdict_cannot_expire_the_session_of_a_new_run_attempt() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_queued_run(&fixture).await?;
+        let first = Lifetime::new(&fixture, Some(Hold::VerdictReady))?;
+        let (pass, newer) = tokio::join!(first.pass(), async {
+            tokio::time::timeout(PROMPT, first.end.reached.notified()).await?;
+            fixture
+                .sql(&format!(
+                    "UPDATE agent_runs SET started_at = now() WHERE id = '{RUN}'"
+                ))
+                .await?;
+            let newer = rows(&fixture).await;
+            first.end.proceed.notify_one();
+            newer
+        });
+        assert_eq!(pass?, (0, 1));
+        let newer = newer?;
+        assert_eq!(newer["session"]["status"], "active");
+        assert_eq!(newer["run"]["status"], "running");
+        assert_eq!(newer["session"]["pending_session_end"], Value::Null);
+        assert_eq!(rows(&fixture).await?, newer);
+        assert!(queued.exists());
+        assert!(first.deliveries.runs().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn losing_the_daemon_lease_after_the_verdict_keeps_the_unwritten_end_queued() -> anyhow::Result<()>
+{
+    run(async |fixture| {
+        let queued = seed_queued_run(&fixture).await?;
+        let prior = rows(&fixture).await?;
+        let first = Lifetime::new(&fixture, Some(Hold::VerdictReady))?;
+        let (pass, lost) = tokio::join!(first.pass(), async {
+            tokio::time::timeout(PROMPT, first.end.reached.notified()).await?;
+            fixture
+                .sql("UPDATE deployment_runtime SET fencing_epoch = 2")
+                .await?;
+            fixture.pool.rebind_fence(WriteFence::new(FENCE, 2));
+            first.end.proceed.notify_one();
+            anyhow::Ok(())
+        });
+        lost?;
+        assert!(
+            pass.is_err() || pass? == (0, 1),
+            "the old pass cannot settle the end"
+        );
+        assert!(queued.exists());
+        assert_eq!(rows(&fixture).await?, prior);
+        assert!(first.deliveries.runs().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
 fn the_drain_finishes_an_end_even_if_its_spool_file_disappears() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
@@ -486,32 +581,13 @@ fn the_drain_finishes_an_end_even_if_its_spool_file_disappears() -> anyhow::Resu
 #[test]
 fn an_end_without_a_run_still_recovers_session_releases() -> anyhow::Result<()> {
     run(async |fixture| {
-        std::fs::write(fixture.homes.home.join("machine_id"), HUB)?;
         fixture
             .seed_task(json!([format!("{PLAN_LABEL}{SESSION}"), "retained"]))
             .await?;
         fixture.seed_steps().await?;
-        let queued = spool(&fixture)?;
-        let mut envelope: Value = serde_json::from_slice(&std::fs::read(&queued)?)?;
-        envelope["input_data"]
-            .as_object_mut()
-            .context("hook object")?
-            .remove("terminal_context");
-        std::fs::write(&queued, serde_json::to_vec(&envelope)?)?;
+        let queued = spool_unmanaged(&fixture)?;
 
-        let first = Lifetime::new(&fixture, Some(Hold::AfterCommit))?;
-        let (pass, cut) = tokio::join!(first.pass(), async {
-            tokio::time::timeout(PROMPT, first.end.reached.notified())
-                .await
-                .context("the no-run end never reached its first post-commit effect")?;
-            let cut = fixture
-                .json("SELECT to_jsonb(s) FROM sessions s WHERE id = $1", SESSION)
-                .await;
-            first.stop.settle_ends(None).await;
-            cut
-        });
-        assert_eq!(pass?, (0, 1));
-        let cut = cut?;
+        let cut = cut_unmanaged_end(&fixture).await?;
         assert_eq!(cut["status"], "expired");
         assert_eq!(cut["pending_session_end"]["spool_key"], ENVELOPE);
         assert_eq!(cut["pending_session_end"]["run_id"], Value::Null);
@@ -520,11 +596,289 @@ fn an_end_without_a_run_still_recovers_session_releases() -> anyhow::Result<()> 
         let retry = Lifetime::new(&fixture, None)?;
         assert_eq!(retry.pass().await?, (1, 0));
         assert!(!queued.exists());
-        let settled = fixture
-            .json("SELECT to_jsonb(s) FROM sessions s WHERE id = $1", SESSION)
-            .await?;
+        let settled = stored_session(&fixture).await?;
         assert_eq!(settled["pending_session_end"], Value::Null);
         assert_eq!(fixture.steps(SESSION).await?, 0);
+        Ok(())
+    })
+}
+
+async fn cut_unmanaged_end(fixture: &Fixture) -> anyhow::Result<Value> {
+    let first = Lifetime::new(fixture, Some(Hold::AfterCommit))?;
+    let (pass, cut) = tokio::join!(first.pass(), async {
+        tokio::time::timeout(PROMPT, first.end.reached.notified())
+            .await
+            .context("the no-run end never reached its first post-commit effect")?;
+        let cut = stored_session(fixture).await;
+        first.stop.settle_ends(None).await;
+        cut
+    });
+    assert_eq!(pass?, (0, 1));
+    cut
+}
+
+#[test]
+fn the_drain_does_not_end_a_resumed_unmanaged_session_without_a_newer_turn() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        let cut = cut_unmanaged_end(&fixture).await?;
+        assert_eq!(cut["status"], "expired");
+        assert_eq!(cut["pending_session_end"]["spool_key"], ENVELOPE);
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        assert_eq!(
+            stored_session(&fixture).await?["pending_session_end"],
+            json!({"superseded_keys": [ENVELOPE]})
+        );
+
+        let drain = Lifetime::new(&fixture, None)?;
+        drain.pass().await?;
+        let resumed = stored_session(&fixture).await?;
+        assert_eq!(resumed["status"], "active");
+        assert_eq!(resumed["pending_session_end"], Value::Null);
+        assert_eq!(drain.end.count("ReleasePlanningLocks"), 0);
+        assert!(!queued.exists());
+        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_second_end_and_resume_preserve_an_older_superseded_key() -> anyhow::Result<()> {
+    exercise_second_end(true)
+}
+
+#[test]
+fn a_second_end_keeps_the_delivery_key_of_the_pending_end_it_replaces() -> anyhow::Result<()> {
+    exercise_second_end(false)
+}
+
+fn exercise_second_end(resume_first: bool) -> anyhow::Result<()> {
+    run(async move |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        fixture
+            .seed_task(json!([format!("{PLAN_LABEL}{SESSION}"), "retained"]))
+            .await?;
+        let cut = cut_unmanaged_end(&fixture).await?;
+        assert_eq!(cut["pending_session_end"]["spool_key"], ENVELOPE);
+        if resume_first {
+            fixture
+                .sql(&format!(
+                    "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
+                ))
+                .await?;
+        }
+        let next = Lifetime::new(&fixture, None)?;
+        let (_, mut delivery) = hook_delivery(
+            &fixture,
+            handles(Arc::clone(&fixture.pool), &fixture.homes),
+            None,
+            &next.deliveries,
+        )?;
+        delivery.admitted_header = Some("n-1767225600001-second-end".into());
+        delivery.agent_run = false;
+        delivery
+            .envelope
+            .input_data
+            .as_object_mut()
+            .context("hook object")?
+            .remove("terminal_context");
+        next.door
+            .execute(delivery)
+            .await
+            .map_err(|error| anyhow::anyhow!("second end: {error:?}"))?;
+        let second = stored_session(&fixture).await?;
+        assert_eq!(
+            second["status"], "expired",
+            "the new delivery is a real end"
+        );
+        assert_eq!(
+            second["pending_session_end"],
+            json!({"superseded_keys": [ENVELOPE]})
+        );
+
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        next.pass().await?;
+        let resumed = stored_session(&fixture).await?;
+        assert_eq!(resumed["status"], "active");
+        assert_eq!(resumed["pending_session_end"], Value::Null);
+        assert!(!queued.exists());
+        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_drain_retires_a_superseded_key_only_after_the_archive() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        fixture.sql(&format!("UPDATE sessions
+             SET pending_session_end = jsonb_build_object('superseded_keys', jsonb_build_array('{ENVELOPE}'))
+             WHERE id = '{SESSION}';
+             CREATE FUNCTION reject_key_removal() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'test key removal refusal'; END; $$;
+             CREATE TRIGGER reject_key_removal BEFORE UPDATE OF pending_session_end ON sessions
+             FOR EACH ROW WHEN (OLD.id = '{SESSION}' AND NEW.pending_session_end IS DISTINCT FROM OLD.pending_session_end)
+             EXECUTE FUNCTION reject_key_removal()" )).await?;
+        let first = Lifetime::new(&fixture, None)?;
+        let _ = first.pass().await;
+        assert!(!queued.exists());
+        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
+        assert_eq!(
+            stored_session(&fixture).await?["pending_session_end"],
+            json!({"superseded_keys": [ENVELOPE]})
+        );
+
+        fixture
+            .sql("DROP TRIGGER reject_key_removal ON sessions")
+            .await?;
+        Lifetime::new(&fixture, None)?.pass().await?;
+        let recovered = stored_session(&fixture).await?;
+        assert_eq!(recovered["status"], "active");
+        assert_eq!(recovered["pending_session_end"], Value::Null);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_new_live_status_supersedes_the_key_and_clears_a_keyless_mark() -> anyhow::Result<()> {
+    run(async |fixture| {
+        fixture.sql(&format!("UPDATE sessions SET status = 'expired',
+            pending_session_end = jsonb_build_object('spool_key', '{ENVELOPE}') WHERE id = '{SESSION}';
+            UPDATE sessions SET status = 'future_live_status' WHERE id = '{SESSION}'")).await?;
+        let resumed = stored_session(&fixture).await?;
+        assert_eq!(
+            resumed["pending_session_end"],
+            json!({"superseded_keys": [ENVELOPE]})
+        );
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET status = 'expired',
+            pending_session_end = '{{\"run_id\":null}}'::jsonb WHERE id = '{SESSION}';
+            UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        assert_eq!(
+            stored_session(&fixture).await?["pending_session_end"],
+            Value::Null
+        );
+        std::fs::write(fixture.homes.home.join("machine_id"), HUB)?;
+        Lifetime::new(&fixture, None)?.pass().await?;
+        assert_eq!(stored_session(&fixture).await?["status"], "active");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_delivery_for_a_deleted_session_is_archived_without_resurrecting_it() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET status = 'expired',
+            pending_session_end = jsonb_build_object('spool_key', '{ENVELOPE}',
+                'machine_id', machine_id, 'project_id', project_id, 'run_id', NULL, 'attempt', NULL)
+            WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        fixture
+            .sql(&format!("DELETE FROM sessions WHERE id = '{SESSION}'"))
+            .await?;
+        let drain = Lifetime::new(&fixture, None)?;
+        drain.pass().await?;
+        assert!(!queued.exists());
+        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
+        let count = fixture
+            .json(
+                "SELECT to_jsonb(count(*)) FROM sessions WHERE id = $1",
+                SESSION,
+            )
+            .await?;
+        assert_eq!(count, 0);
+        assert_eq!(drain.end.count(""), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_pruned_sessions_superseded_end_creates_nothing() -> anyhow::Result<()> {
+    exercise_pruned_replay(false)
+}
+
+#[test]
+fn a_pruned_sessions_superseded_end_cannot_end_its_replacement() -> anyhow::Result<()> {
+    exercise_pruned_replay(true)
+}
+
+fn exercise_pruned_replay(replace: bool) -> anyhow::Result<()> {
+    use gobby_core::postgres_pool::{Transaction, TransactionError};
+    use gobby_sessions::expiry::{HandoffCandidate, ReleasedTerminals};
+    use gobby_sessions::jobs::{ExpirySettings, ExpiryStep, run_expiry_step};
+    use gobby_sessions::mutate::StatusSink;
+
+    struct NoTerminals;
+    impl ReleasedTerminals for NoTerminals {
+        fn released_handoff_sessions<'a>(
+            &'a self,
+            _: &'a Transaction<'_>,
+            _: &'a [HandoffCandidate],
+        ) -> BoxFut<'a, Result<Vec<Uuid>, TransactionError>> {
+            panic!("pruning does not query terminal handoffs")
+        }
+    }
+
+    run(async move |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET status = 'expired', transcript_path = NULL,
+            updated_at = now() - interval '2 hours', pending_session_end =
+                jsonb_build_object('superseded_keys', jsonb_build_array('{ENVELOPE}'))
+            WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        let settings = ExpirySettings {
+            idle_minutes: 30.0,
+            stale_hours: 24.0,
+            machine_id: Some(uuid(HUB)),
+        };
+        let sink: StatusSink = Arc::new(|_| {});
+        let deleted = fixture
+            .pool
+            .transaction(None, async |tx| {
+                run_expiry_step(
+                    tx,
+                    ExpiryStep::PruneEmpty,
+                    None,
+                    &settings,
+                    &NoTerminals,
+                    &sink,
+                )
+                .await
+            })
+            .await?;
+        assert_eq!(deleted, 1);
+        if replace {
+            fixture.sql(&format!("INSERT INTO sessions
+                (external_id, machine_id, source, project_id, status, session_type, created_at)
+                VALUES ('end-lane-live', '{HUB}', 'claude', '{PROJECT}', 'active', 'terminal', now())")).await?;
+        }
+        let sessions =
+            "SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM sessions s WHERE project_id = $1";
+        let before = fixture.json(sessions, PROJECT).await?;
+        let drain = Lifetime::new(&fixture, None)?;
+        drain.pass().await?;
+        assert_eq!(fixture.json(sessions, PROJECT).await?, before);
+        assert!(!queued.exists());
+        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
+        assert_eq!(drain.end.count("ReleasePlanningLocks"), 0);
         Ok(())
     })
 }
@@ -574,15 +928,70 @@ fn a_resume_and_later_expiry_do_not_authorize_the_previous_delivery() -> anyhow:
             .await?;
         fixture.seed_steps().await?;
         let restarted = rows(&fixture).await?;
-        assert_eq!(restarted["session"]["pending_session_end"], Value::Null);
+        assert_eq!(
+            restarted["session"]["pending_session_end"],
+            json!({"superseded_keys": [ENVELOPE]})
+        );
 
         let next = Lifetime::new(&fixture, None)?;
         assert_eq!(next.pass().await?, (1, 0));
         assert!(!queued.exists());
         assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
-        assert_eq!(rows(&fixture).await?, restarted);
+        let cleared = rows(&fixture).await?;
+        assert_eq!(cleared["session"]["pending_session_end"], Value::Null);
+        assert_eq!(cleared["run"], restarted["run"]);
+        assert_eq!(cleared["task"], restarted["task"]);
         assert_eq!(fixture.steps(SESSION).await?, 1);
         assert!(next.deliveries.runs().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_resume_during_recovery_protects_the_new_sessions_resources() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_queued_run(&fixture).await?;
+        fixture
+            .seed_variables(json!({EPIC: "/end-lane/old"}))
+            .await?;
+        cut_after_commit(&fixture).await?;
+        let recovery = Lifetime::new(&fixture, Some(Hold::BeforeStepCleanup))?;
+        let (pass, resumed) = tokio::join!(recovery.pass(), async {
+            tokio::time::timeout(PROMPT, recovery.end.reached.notified())
+                .await
+                .context("the drain never reached post-unbind cleanup")?;
+            assert_eq!(fixture.variables().await?[EPIC], Value::Null);
+            fixture
+                .sql(&format!(
+                    "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}';
+                INSERT INTO session_variables (session_id, variables)
+                VALUES ('{SESSION}', '{{\"{EPIC}\":\"/end-lane/new\"}}'::jsonb)
+                ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables"
+                ))
+                .await?;
+            fixture.seed_steps().await?;
+            let resumed = rows(&fixture).await;
+            recovery.end.proceed.notify_one();
+            resumed
+        });
+        pass?;
+        let resumed = resumed?;
+        let settled = rows(&fixture).await?;
+        assert_eq!(settled["run"], resumed["run"]);
+        assert_eq!(settled["task"], resumed["task"]);
+        assert_eq!(settled["session"]["status"], "active");
+        assert_eq!(
+            settled["session"]["pending_session_end"]["spool_key"],
+            Value::Null
+        );
+        assert_eq!(fixture.variables().await?[EPIC], "/end-lane/new");
+        assert_eq!(fixture.steps(SESSION).await?, 1);
+        if queued.exists() {
+            Lifetime::new(&fixture, None)?.pass().await?;
+            assert!(!queued.exists());
+        }
+        assert_eq!(rows(&fixture).await?["session"]["status"], "active");
+        assert_eq!(fixture.steps(SESSION).await?, 1);
         Ok(())
     })
 }
@@ -606,6 +1015,7 @@ fn a_reused_run_id_does_not_authorize_the_old_attempt() -> anyhow::Result<()> {
         let checked = rows(&fixture).await?;
         assert_eq!(checked["run"], newer["run"]);
         assert_eq!(checked["task"], newer["task"]);
+        assert_eq!(checked["session"]["pending_session_end"], Value::Null);
         assert_eq!(fixture.steps(SESSION).await?, 1);
         assert!(!queued.exists());
         assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
@@ -630,10 +1040,17 @@ fn a_changed_run_owner_invalidates_only_the_old_end() -> anyhow::Result<()> {
             .await?;
         fixture.seed_steps().await?;
         let owner = rows(&fixture).await?;
-        assert_eq!(owner["session"]["pending_session_end"], Value::Null);
+        assert_eq!(
+            owner["session"]["pending_session_end"],
+            json!({"superseded_keys": [ENVELOPE]})
+        );
         let next = Lifetime::new(&fixture, None)?;
         next.pass().await?;
-        assert_eq!(rows(&fixture).await?, owner);
+        let cleared = rows(&fixture).await?;
+        assert_eq!(cleared["session"]["agent_run_id"], newer_run.to_string());
+        assert_eq!(cleared["session"]["pending_session_end"], Value::Null);
+        assert_eq!(cleared["run"], owner["run"]);
+        assert_eq!(cleared["task"], owner["task"]);
         assert_eq!(fixture.steps(SESSION).await?, 1);
         assert!(!queued.exists());
         assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
@@ -720,6 +1137,11 @@ fn an_existing_termination_intent_keeps_its_outcome_and_the_end_owes_cleanup() -
         );
         assert_eq!(held["run"]["status"], "running");
         assert_eq!(held["run"]["pending_terminal_action"], "fail");
+        assert_eq!(
+            held["task"]["labels"],
+            json!([format!("{PLAN_LABEL}{SESSION}"), "retained"])
+        );
+        assert_eq!(pending.end.count("ReleasePlanningLocks"), 0);
         assert!(queued.exists());
 
         fixture
@@ -769,7 +1191,16 @@ fn transcript_archival_does_not_clear_the_pending_end() -> anyhow::Result<()> {
 
 #[test]
 fn a_sweep_and_a_drain_leave_the_releases_to_the_live_end_until_it_stops() -> anyhow::Result<()> {
-    run(async |fixture| {
+    exercise_live_end_admission(false)
+}
+
+#[test]
+fn an_orphan_scan_leaves_the_releases_to_the_live_end_until_it_stops() -> anyhow::Result<()> {
+    exercise_live_end_admission(true)
+}
+
+fn exercise_live_end_admission(remove_spool: bool) -> anyhow::Result<()> {
+    run(async move |fixture| {
         let queued = seed_queued_run(&fixture).await?;
         let lifetime = Lifetime::new(&fixture, Some(Hold::AfterCommit))?;
         let (_, mut live) = hook_delivery(
@@ -784,17 +1215,28 @@ fn a_sweep_and_a_drain_leave_the_releases_to_the_live_end_until_it_stops() -> an
                 .await
                 .context("the live end never reached its post-commit effect")?;
             let before = rows(&fixture).await?;
-            let (sweep_a, sweep_b, drained) =
-                tokio::join!(sweep(&fixture), sweep(&fixture), lifetime.pass());
-            assert!(sweep_a?.is_empty());
-            assert!(sweep_b?.is_empty());
-            assert_eq!(drained?, (0, 1));
-            assert!(queued.exists());
-            assert_eq!(rows(&fixture).await?, before);
             assert_eq!(
                 before["session"]["pending_session_end"]["spool_key"],
                 ENVELOPE
             );
+            if remove_spool {
+                std::fs::remove_file(&queued)?;
+                assert!(!queued.exists());
+                let (_, headerless) = hook_delivery(
+                    &fixture,
+                    handles(Arc::clone(&fixture.pool), &fixture.homes),
+                    None,
+                    &lifetime.deliveries,
+                )?;
+                let _ = tokio::time::timeout(PROMPT, lifetime.door.execute(headerless)).await?;
+            }
+            let (sweep_a, sweep_b, drained) =
+                tokio::join!(sweep(&fixture), sweep(&fixture), lifetime.pass());
+            assert!(sweep_a?.is_empty());
+            assert!(sweep_b?.is_empty());
+            assert_eq!(drained?, (0, u64::from(!remove_spool)));
+            assert_eq!(queued.exists(), !remove_spool);
+            assert_eq!(rows(&fixture).await?, before);
             assert_eq!(lifetime.end.count("ReleasePlanningLocks"), 0);
             anyhow::Ok(())
         };
@@ -804,10 +1246,39 @@ fn a_sweep_and_a_drain_leave_the_releases_to_the_live_end_until_it_stops() -> an
         }
 
         let retry = Lifetime::new(&fixture, None)?;
-        assert_eq!(retry.pass().await?, (1, 0));
+        retry.pass().await?;
         assert!(!queued.exists());
         assert_eq!(retry.end.count("ReleasePlanningLocks"), 1);
+        assert_eq!(
+            rows(&fixture).await?["session"]["pending_session_end"],
+            Value::Null
+        );
         Ok(())
+    })
+}
+
+#[test]
+fn a_headerless_first_end_does_not_create_a_recovery_mark() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_queued_run(&fixture).await?;
+        std::fs::remove_file(queued)?;
+        let lifetime = Lifetime::new(&fixture, Some(Hold::AfterCommit))?;
+        let (_, live) = hook_delivery(
+            &fixture,
+            handles(Arc::clone(&fixture.pool), &fixture.homes),
+            None,
+            &lifetime.deliveries,
+        )?;
+        tokio::select! {
+            result = async {
+                tokio::time::timeout(PROMPT, lifetime.end.reached.notified()).await?;
+                let held = rows(&fixture).await?;
+                assert_eq!(held["session"]["status"], "expired");
+                assert_eq!(held["session"]["pending_session_end"], Value::Null);
+                anyhow::Ok(())
+            } => result,
+            _ = lifetime.door.execute(live) => anyhow::bail!("the held live end returned first"),
+        }
     })
 }
 
@@ -831,10 +1302,25 @@ fn an_end_cut_after_commit_replays_the_owed_releases() -> anyhow::Result<()> {
                  VALUES ('{TASK}', now() + interval '10 minutes', 'end-lane', '{RUN}', 'spawn')"
             ))
             .await?;
+        fixture
+            .sql(&format!(
+                "INSERT INTO completion_subscribers (completion_id, session_id)
+                     VALUES ('{RUN}', '{OTHER}')"
+            ))
+            .await?;
         let (cut, pass) = cut_after_commit(&fixture).await?;
         assert_eq!(cut["session"]["status"], "expired");
         assert_eq!(cut["run"]["status"], "success", "same commit as expiry");
         assert_eq!(cut["session"]["pending_session_end"]["spool_key"], ENVELOPE);
+        let mark = cut["session"]["pending_session_end"]
+            .as_object()
+            .context("a stored end mark")?;
+        let mut keys: Vec<_> = mark.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["attempt", "machine_id", "project_id", "run_id", "spool_key"]
+        );
         assert_eq!(pass, (0, 1), "a cut end stays queued");
         assert!(queued.exists());
         assert_eq!(rows(&fixture).await?, cut, "a cut end writes nothing more");
@@ -852,6 +1338,14 @@ fn an_end_cut_after_commit_replays_the_owed_releases() -> anyhow::Result<()> {
             "a stale health read cannot claim the committed run"
         );
 
+        let subscriber_state = "SELECT jsonb_build_array(
+          (SELECT count(*) FROM completion_subscribers WHERE completion_id = $1::uuid),
+          (SELECT count(*) FROM inter_session_messages WHERE message_type = 'completion_notification'
+             AND to_session = (SELECT parent_session_id FROM agent_runs WHERE id = $1::uuid)
+             AND metadata_json::jsonb->>'completion_id' = $1::uuid::text))";
+        crate::completion_delivery::tests::recover_session_end_completion(&fixture.pool, uuid(HUB))
+            .await?;
+        assert_eq!(fixture.json(subscriber_state, RUN).await?, json!([0, 1]));
         let next = Lifetime::new(&fixture, None)?;
         assert_eq!(next.pass().await?, (1, 0), "the next drain settles it");
         assert!(!queued.exists());
@@ -872,6 +1366,9 @@ fn an_end_cut_after_commit_replays_the_owed_releases() -> anyhow::Result<()> {
             .await?;
         assert_eq!(lease, 0);
         assert!(sweep(&fixture).await?.is_empty());
+        crate::completion_delivery::tests::recover_session_end_completion(&fixture.pool, uuid(HUB))
+            .await?;
+        assert_eq!(fixture.json(subscriber_state, RUN).await?, json!([0, 1]));
         Ok(())
     })
 }
