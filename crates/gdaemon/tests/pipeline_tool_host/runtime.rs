@@ -162,11 +162,11 @@ fn compose(fx: &Fixture, loader: Arc<Loader>, compat: Option<Arc<CompatClient>>)
         &waiter,
         &Dispatcher::new(Wake::Delivered),
     )));
-    let store = ExecutionStore::new(Arc::clone(&fx.pool), Some(PROJECT));
+    let store = || ExecutionStore::new(Arc::clone(&fx.pool), Some(PROJECT));
     let executor = Executor::new(
-        store.clone(),
+        store(),
         StepRenderer::new(Some(Arc::new(Templates::new()))).with_env(Vec::new()),
-        Arc::new(ApprovalManager::new(store)),
+        Arc::new(ApprovalManager::new(store())),
         Arc::new(Command),
         FIRST,
     )

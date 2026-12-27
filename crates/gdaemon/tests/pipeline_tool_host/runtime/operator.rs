@@ -158,7 +158,12 @@ fn exercise(grant: bool) {
         );
     } else {
         let refused = result.expect_err("the original snapshot did not grant operator messaging");
-        assert_eq!(refused.to_string(), DENIED);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "MCP step operator failed: gobby-communications:send_operator_message returned error: {DENIED}"
+            )
+        );
         assert!(
             calls.is_empty(),
             "a refused step must never reach the worker"
