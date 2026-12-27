@@ -154,7 +154,8 @@ fn clean_env_relative_program_requires_the_supplied_path() {
         json!({"terminal_id": "empty-path", "spawn_key": "env-check-spawn"}),
     );
     assert_eq!(committed["error"], "exec_failed");
-    assert_eq!(committed["code"], libc::ENOENT);
+    assert_eq!(committed["code"], "ENOENT");
+    assert_eq!(committed["stage"], "PATH");
 
     let mut missing_path = request(&mut stream, "missing-path", json!(["sleep", "20"]));
     missing_path["clear_env"] = json!(true);
