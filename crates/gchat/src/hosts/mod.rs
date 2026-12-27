@@ -388,10 +388,10 @@ impl ChatHosts {
             .switch_model(target, model)
             .await
             .map_err(|_| UNAVAILABLE)?;
+        session.state().model = Some(model.into());
         if self.ports.set_context_route(target, model).await.is_err() {
             tracing::warn!("Chat context route persistence failed");
         }
-        session.state().model = Some(model.into());
         Ok(())
     }
 
