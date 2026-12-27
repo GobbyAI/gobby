@@ -422,14 +422,15 @@ fn repairs_validate_the_entire_set_before_editing_and_retry_cleanly() -> Result<
 }
 
 #[test]
-fn repairs_refuse_noninteractive_evidence() -> Result<()> {
+fn repairs_refuse_unbound_manual_evidence() -> Result<()> {
     let hub = Hub::open()?;
     let registry = hub.registry(2, false)?;
     let (fixture, _, mut args) = recorded_fixture(&hub, "apply_plan_review_repairs_ok")?;
     seed_typed_repair_findings(&hub, &fixture, &args);
     hub.harness.execute(
         "UPDATE plan_review_evidence AS evidence
-         SET session_id = NULL, stage = 'review', task_id = (
+         SET session_id = NULL, static_writer_session_id = NULL,
+             static_coordinator_session_id = NULL, stage = 'review', task_id = (
              SELECT id FROM tasks WHERE project_id = evidence.project_id AND seq_num = 1
          ) WHERE evidence_id = $1::text::uuid",
         &[&args["evidence_id"].as_str().context("evidence id")?],
@@ -439,7 +440,8 @@ fn repairs_refuse_noninteractive_evidence() -> Result<()> {
     let rows = fixture.rows(&hub);
     args["accepted_finding_ids"] = json!(["F1"]);
     let reply = fixture.call(&hub, &registry, 1, "apply_plan_review_repairs", args)?;
-    assert_eq!(reply["error"], "not_interactive_evidence", "{reply}");
+    assert_eq!(reply["error"], "binding_pending", "{reply}");
+    assert_eq!(reply["retryable"], true, "{reply}");
     assert_eq!(fs::read(&path)?, before);
     assert_eq!(fixture.rows(&hub), rows);
     hub.harness.teardown();
