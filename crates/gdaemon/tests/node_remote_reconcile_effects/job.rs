@@ -23,7 +23,10 @@ use super::{
 const JOB: &str = "remote-run-reconcile";
 const REPORTED_PID: i32 = 4321;
 
-fn construct(fixture: &Fixture, inbox: &Arc<NodeReportInbox>) -> Result<Arc<dyn NativeStep>> {
+fn construct(
+    fixture: &Fixture,
+    inbox: &Arc<NodeReportInbox>,
+) -> Result<(Arc<dyn NativeStep>, tempfile::TempDir)> {
     construct_on(fixture, inbox, hub_nodes(fixture))
 }
 
@@ -39,7 +42,7 @@ fn construct_on(
     fixture: &Fixture,
     inbox: &Arc<NodeReportInbox>,
     nodes: Arc<HubNodes>,
-) -> Result<Arc<dyn NativeStep>> {
+) -> Result<(Arc<dyn NativeStep>, tempfile::TempDir)> {
     let entry = NATIVE_STEPS
         .iter()
         .find(|entry| entry.step == JOB)
@@ -63,14 +66,15 @@ fn construct_on(
         startup: None,
         extensions,
     });
-    Ok((entry.construct)(&NativeContext {
+    let step = (entry.construct)(&NativeContext {
         database_url: fixture.database.url(),
         home: home.path(),
         fence: Some(&WriteFence::new(DEPLOYMENT, 1)),
         family: Some(&family),
         native_families: None,
         clock: None,
-    })?)
+    })?;
+    Ok((step, home))
 }
 
 async fn submit(
@@ -121,7 +125,7 @@ async fn job_records_spawn_identity_and_preserves_it_on_repeat_observation() -> 
     let inbox = Arc::new(NodeReportInbox::new());
     let before = fixture.spawn_rows().await?;
     assert_eq!((before.pid, before.run_terminal), (None, None));
-    let job = construct(&fixture, &inbox)?;
+    let (job, _home) = construct(&fixture, &inbox)?;
 
     // Python recording spawn-confirmed, both revisions. Recording an identity is
     // not run settlement and a repeated live observation keeps the same binding.
@@ -147,7 +151,7 @@ async fn lost_lease_refuses_a_queued_report_without_consuming_it() -> Result<()>
         return Ok(());
     };
     let inbox = Arc::new(NodeReportInbox::new());
-    let job = construct(&fixture, &inbox)?;
+    let (job, _home) = construct(&fixture, &inbox)?;
     submit(&inbox, 1, vec![report_agent()], Vec::new()).await?;
     let before = fixture.spawn_rows().await?;
 
@@ -177,7 +181,7 @@ async fn job_settles_spawn_failure_once() -> Result<()> {
         return Ok(());
     };
     let inbox = Arc::new(NodeReportInbox::new());
-    let job = construct(&fixture, &inbox)?;
+    let (job, _home) = construct(&fixture, &inbox)?;
 
     submit(&inbox, 1, Vec::new(), vec![exit(RUN, TERM, false)]).await?;
     let settled = run(&*job).await;
@@ -185,7 +189,7 @@ async fn job_settles_spawn_failure_once() -> Result<()> {
     assert_eq!(settled.count, Some(1));
     let ended = fixture.rows().await?;
     assert_eq!(ended.terminal_state, "exited");
-    assert_eq!(ended.run_status, "failed");
+    assert_eq!(ended.run_status, "error");
     assert_eq!(ended.run_error.as_deref(), Some(spawn_failure().as_str()));
     assert_untouched_sibling(&ended);
 
@@ -210,7 +214,7 @@ async fn observe_absence(
         ))
         .await?;
     let inbox = Arc::new(NodeReportInbox::new());
-    let job = construct(&fixture, &inbox)?;
+    let (job, _home) = construct(&fixture, &inbox)?;
     let before = fixture.rows().await?;
 
     submit(&inbox, 1, Vec::new(), first_exits).await?;
@@ -269,7 +273,7 @@ async fn job_leaves_recovery_protected_runs_untouched() -> Result<()> {
         return Ok(());
     };
     let inbox = Arc::new(NodeReportInbox::new());
-    let job = construct(&fixture, &inbox)?;
+    let (job, _home) = construct(&fixture, &inbox)?;
     let before = fixture.rows().await?;
 
     for revision in [1, 2] {
@@ -329,7 +333,7 @@ async fn observe_in_doubt(reply: FenceReply) -> Result<Option<SpawnRows>> {
     let nodes = hub_nodes(&fixture);
     let (connection, _close, mut commands) = nodes.registry.register(NODE);
     assert!(nodes.registry.mark_live(NODE, connection));
-    let job = construct_on(&fixture, &inbox, Arc::clone(&nodes))?;
+    let (job, _home) = construct_on(&fixture, &inbox, Arc::clone(&nodes))?;
     let before = fixture.spawn_rows().await?;
     assert_eq!(before.host_epoch, None, "the attempt has no original epoch");
 
