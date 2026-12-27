@@ -1073,6 +1073,87 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
 }
 
 #[test]
+fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
+    let Some(run) = ready_database() else {
+        anyhow::bail!("memory serve wiring test requires the isolated hub");
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    let orphan = Uuid::new_v4();
+    let expired = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
+        &[&project],
+    )?;
+    database.execute(
+        "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
+        &[&orphan, &project],
+    )?;
+    database.execute(
+        "INSERT INTO memories (id, project_id, content, dream_action, deleted_at)
+         VALUES ($1, $2, 'expired memory', 'delete', now() - interval '365 days')",
+        &[&expired, &project],
+    )?;
+
+    for native in [false, true] {
+        let root = FixtureRoot::new(run.url());
+        if native {
+            let path = root.bootstrap_path();
+            let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            bootstrap["front_door"]["routes"]["memory"] = "native".into();
+            std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
+        }
+        let mut lock_client = client(run.url())?;
+        let mut lock = lock_client.transaction()?;
+        lock.query_one(
+            "SELECT id FROM memory_dream_runs WHERE id = $1 FOR UPDATE",
+            &[&orphan],
+        )?;
+
+        let mut served = boot(&root, "native-memory-composition");
+        let port = root.ports.http;
+        assert!(
+            wait_accept(&mut served, port).accepted,
+            "{}",
+            served.stderr()
+        );
+        wait_for_row(&mut served, port, BOOT_WAIT).map_err(anyhow::Error::msg)?;
+        let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
+        let headers = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+        let records = || {
+            get_with_headers(port, "/api/memories?limit=invalid", &headers)
+                .context("the memory route did not answer")
+        };
+        let (status, body) = records()?;
+        assert_eq!(status, if native { 503 } else { 404 }, "{body}");
+        if native {
+            assert_eq!(body["code"], "memory_unavailable", "{body}");
+        }
+        lock.commit()?;
+        wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+            row["restart_recovery_pending"] == false
+        })
+        .map_err(anyhow::Error::msg)?;
+        let status: String = database
+            .query_one(
+                "SELECT status FROM memory_dream_runs WHERE id = $1",
+                &[&orphan],
+            )?
+            .get(0);
+        assert_eq!(status, if native { "interrupted" } else { "running" });
+        assert_eq!(records()?.0, if native { 422 } else { 404 });
+        assert!(!root.path().join("backend-started").exists());
+        if !native {
+            let retained =
+                database.query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])?;
+            assert!(retained.is_some(), "Proxy purged the expired memory");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
     let Some(run) = run_database() else {
         return Ok(());

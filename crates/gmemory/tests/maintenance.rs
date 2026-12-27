@@ -16,7 +16,10 @@ use axum::{
     routing::{get, post as route_post, put},
 };
 use gobby_core::{
-    admission::{Admission, Caller},
+    admission::{
+        Admission, AgentClaims, Caller, Confinement, LauncherScope, Refusal,
+        grant::{GrantBearer, RuntimeGrantCaller},
+    },
     config::EmbeddingConfig,
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
@@ -26,6 +29,7 @@ use gobby_core::{
         ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
         PublishRefused, config_channel,
     },
+    grant::{DirectConnections, managed_direct_grant},
     mcp::{ToolCaller, ToolContext},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
@@ -246,10 +250,26 @@ async fn post(router: &Router, path: &str) -> (StatusCode, Option<Value>) {
 }
 
 async fn request(router: &Router, method: Method, path: &str) -> (StatusCode, Option<Value>) {
-    let request = Request::builder()
-        .method(method)
-        .uri(path)
-        .extension(Admission::Admitted(Caller::BreakGlass))
+    request_as(
+        router,
+        method,
+        path,
+        Some(Admission::Admitted(Caller::BreakGlass)),
+    )
+    .await
+}
+
+async fn request_as(
+    router: &Router,
+    method: Method,
+    path: &str,
+    admission: Option<Admission>,
+) -> (StatusCode, Option<Value>) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(admission) = admission {
+        request = request.extension(admission);
+    }
+    let request = request
         .body(Body::empty())
         .expect("build maintenance request");
     let response = timeout(BUDGET, router.clone().oneshot(request))
@@ -261,6 +281,96 @@ async fn request(router: &Router, method: Method, path: &str) -> (StatusCode, Op
         .await
         .expect("read maintenance response");
     (parts.status, serde_json::from_slice(&bytes).ok())
+}
+
+#[tokio::test]
+async fn maintenance_writes_require_operator_admission() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[LIVE]).await;
+    let (router, _) = fixture(&db, Some(&vectors)).await;
+    let agent = AgentClaims {
+        kind: "session".into(),
+        session_id: "625ae64d-c956-4d15-a5b6-ddde2992c303".into(),
+        project_id: PROJECT.into(),
+        machine_id: "maintenance-fixture".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    };
+    let grant = managed_direct_grant(
+        PROJECT,
+        &agent.machine_id,
+        &DirectConnections::postgres("postgresql://grant@127.0.0.1:1/grant"),
+    );
+    let rejected = Refusal::new(StatusCode::UNAUTHORIZED, Some("test_credential_rejected"));
+    let callers = [
+        (None, StatusCode::UNAUTHORIZED, "missing_auth"),
+        (
+            Some(Admission::Rejected(rejected)),
+            StatusCode::UNAUTHORIZED,
+            "test_credential_rejected",
+        ),
+        (
+            Some(Admission::Admitted(Caller::BrowserConfined(Confinement {
+                user_id: "maintenance-fixture-user".into(),
+                project_id: PROJECT.into(),
+                session_id: Some(agent.session_id.clone()),
+                run_id: None,
+                expires_at: i64::MAX,
+            }))),
+            StatusCode::FORBIDDEN,
+            "browser_authority_refused",
+        ),
+    ];
+    let other_callers = [
+        Caller::Agent(agent.clone()),
+        Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+            principal: grant.principal.clone(),
+            grant,
+            bearer: GrantBearer::Agent(agent),
+        })),
+        Caller::Internal {
+            family: "other",
+            on_behalf: None,
+        },
+        Caller::DaemonOwned {
+            pipeline_execution_id: None,
+            launcher: LauncherScope::unbound(),
+        },
+    ];
+    let refusals = callers.into_iter().chain(other_callers.map(|caller| {
+        (
+            Some(Admission::Admitted(caller)),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        )
+    }));
+    let repair_intent = has_repair_intent(&db).await;
+    let prior_job = request(&router, Method::GET, JOB_STATUS).await;
+    for (admission, expected_status, code) in refusals {
+        for path in [
+            "/api/memories/reconcile",
+            "/api/memories/embeddings/reindex",
+            "/api/memories/crossrefs/rebuild",
+            "/api/memories/invalidate",
+            "/api/memories/graph/rebuild",
+            "/api/memories/graph/clear",
+        ] {
+            let (status, body) = request_as(&router, Method::POST, path, admission.clone()).await;
+            assert_eq!(status, expected_status, "{path} ({code}): {body:?}");
+            assert_eq!(body.expect("typed refusal")["code"], code, "{path}");
+        }
+    }
+    assert_eq!(has_repair_intent(&db).await, repair_intent);
+    assert_eq!(request(&router, Method::GET, JOB_STATUS).await, prior_job);
+    {
+        let effects = vectors.state.lock().expect("mock state");
+        assert_eq!(effects.embedding_calls, 0);
+        assert!(effects.mutations.is_empty());
+    }
+    let (status, body) = post(&router, "/api/memories/reconcile?dry_run=true").await;
+    assert_eq!(status, StatusCode::OK, "operator control: {body:?}");
 }
 
 #[derive(Default)]
@@ -904,7 +1014,10 @@ async fn crossrefs_and_invalidate_report_progress() {
     }
     gate.release.add_permits(2);
     timeout(BUDGET, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            poll.tick().await;
             let (status, snapshot) = request(&router, Method::GET, JOB_STATUS).await;
             assert_eq!(status, StatusCode::OK);
             let snapshot = snapshot.expect("tracked job snapshot");
@@ -912,7 +1025,6 @@ async fn crossrefs_and_invalidate_report_progress() {
             if snapshot["status"] == "completed" || snapshot["status"] == "failed" {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -940,14 +1052,16 @@ async fn invalidate_requeue_failure_restores_previous_job() {
         json!({"memories_deleted": 0, "entities_deleted": 0})
     );
     let previous = timeout(BUDGET, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            poll.tick().await;
             let (status, snapshot) = request(&router, Method::GET, JOB_STATUS).await;
             assert_eq!(status, StatusCode::OK);
             let snapshot = snapshot.expect("tracked rebuild snapshot");
             if snapshot["status"] != "running" {
                 break snapshot;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
