@@ -50,6 +50,7 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const INLINE_MEMORY: &str = "Saffron kestrel archive review memory fixture";
 const UNAUTHORIZED_MEMORY: &str = "Memory from the unauthenticated transport probe";
+const FOREIGN_PROJECT: &str = "00000000-0000-4000-8000-0000000000bb";
 // The recorder is a client and seeds only the isolated run database. The
 // running daemon, including its auth, hook policy and tool dispatch, is Rust.
 const RECORD_CASES: &str = r#"
@@ -65,6 +66,7 @@ from tests.contracts import http_corpus, pilot_policy
 from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
+from tests.contracts.recorder_v3_seeds import case_project_id
 
 signal.alarm(1200)
 url, ws_port, project, pid, *paths = sys.argv[1:]
@@ -78,18 +80,30 @@ scratch = home / "memory-replay"
 scratch.mkdir()
 policy = pilot_policy.load_policy()
 refusal_tables = (
-    ("memories", ["id"], [
-        "id", "project_id", "content", "is_global", "tags", "updated_at", "deleted_at",
-        "dream_action", "graph_processed", "graph_status", "graph_attempts", "vector_needs_reindex",
-    ]),
-    ("memory_dream_runs", ["id"], ["id", "status", "checkpoint", "updated_at"]),
-    ("memory_dream_snapshots", ["id"], ["id", "run_id", "memory_id", "action", "applied"]),
-    ("memory_crossrefs", ["source_id", "target_id"], ["source_id", "target_id", "similarity"]),
+    ("memories", ["id"]),
+    ("memory_dream_runs", ["id"]),
+    ("memory_dream_snapshots", ["id"]),
+    ("memory_crossrefs", ["source_id", "target_id"]),
 )
 for path in paths:
     case = json.loads(Path(path).read_text())
     name = case["name"]
+    foreign = case.get("foreign_memory")
     try:
+        if foreign:
+            with run.connect() as connection:
+                connection.execute(
+                    "INSERT INTO projects (id, name) VALUES (%s, 'foreign-memory-fixture') "
+                    "ON CONFLICT (id) DO NOTHING",
+                    (foreign["project_id"],),
+                )
+                connection.execute(
+                    "INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type) "
+                    "VALUES (%s, %s, false, 'fact', %s, 'user')",
+                    (foreign["id"], foreign["project_id"], foreign["content"]),
+                )
+            if case.get("invocation", {}).get("tool") == "search_memories":
+                case["response"]["result"]["project_id"] = case_project_id(name)
         if marker := case.get("expected_inline_memory"):
             # Park the global fixture until the inline case so it cannot change other recordings.
             with run.connect() as connection:
@@ -115,12 +129,13 @@ for path in paths:
         refused = (
             expected["status"] >= 400 if case["kind"] == "http" else expected["success"] is False
         )
-        if refused:
+        check_no_write = refused or bool(foreign)
+        if check_no_write:
             # Recorder snapshots follow seeding, so the assertions isolate request effects.
             case.setdefault("db_delta", []).extend(
-                {"table": table, "key": key, "columns": columns, "order": "set",
+                {"table": table, "key": key, "columns": "all", "order": "set",
                  "recorded": {"added": [], "removed": [], "changed": []}}
-                for table, key, columns in refusal_tables
+                for table, key in refusal_tables
             )
         actual, tags = observe_template(
             run, daemon, case, operator=operator, scratch=scratch,
@@ -140,11 +155,15 @@ for path in paths:
             verdict = http_corpus.classify_replay(case, response, {}, observed=observed)
             result = {"outcome": verdict.outcome, "pointer": verdict.pointer}
             expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
-            if refused and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
+            if check_no_write and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
                 result["outcome"] = "refusal_changed_memory_rows"
             elif sorted(tags) != expected_tags:
                 result = {"outcome": "observation_tags_mismatch"}
-            elif verdict.outcome != http_corpus.PASSED and response.get("error") == "Memory tools are not active":
+            elif verdict.outcome != http_corpus.PASSED and (
+                response.get("error") == "Memory tools are not active"
+                or (name == "memory_generic_rest_list"
+                    and response["body"].get("error") == "Memory tools are not active")
+            ):
                 result["outcome"] = "native_memory_inactive"
             elif (
                 verdict.outcome != http_corpus.PASSED
@@ -163,7 +182,14 @@ for path in paths:
                 for frame in traceback.extract_tb(error.__traceback__)
             ],
         }
-    print(json.dumps({"name": name, **result}), flush=True)
+    finally:
+        if foreign:
+            with run.connect() as connection:
+                connection.execute(
+                    "DELETE FROM memories WHERE id = %s AND project_id = %s",
+                    (foreign["id"], foreign["project_id"]),
+                )
+    print("MEMORY_REPLAY " + json.dumps({"name": name, **result}), flush=True)
 "#;
 const ADMISSION_CLASSES: &[(&str, &str)] = &[
     ("local_operator", "operator"),
@@ -397,6 +423,97 @@ struct ReplayTarget<'a> {
     operator_key: &'a str,
 }
 
+fn write_project_boundary_cases(home: &Path) -> Result<Vec<PathBuf>> {
+    let memory_id = "00000000-0000-4000-8000-0000000000bc";
+    let content = "Private memory belonging to the foreign project fixture";
+    [
+        (
+            "memory_admission_get_api_memories_own_session_token",
+            "list_http",
+        ),
+        (
+            "memory_admission_get_api_memories_search_own_session_token",
+            "search_http",
+        ),
+        (
+            "memory_admission_get_api_memories_memory_id_own_session_token",
+            "get_http",
+        ),
+        (
+            "memory_admission_delete_api_memories_memory_id_own_session_token",
+            "delete_http",
+        ),
+        ("memory_mcp_list_memories_ok", "list_mcp"),
+        ("memory_mcp_search_memories_ok", "search_mcp"),
+        ("memory_mcp_get_memory_ok", "get_mcp"),
+        ("memory_mcp_delete_memory_ok", "delete_mcp"),
+    ]
+    .into_iter()
+    .map(|(fixture, check)| {
+        let source = Path::new(CORPUS).join(format!("{fixture}.json"));
+        let mut case: Value = serde_json::from_slice(&fs::read(source)?)?;
+        let name = format!("memory_foreign_project_{check}");
+        case["name"] = json!(name);
+        case["foreign_memory"] = json!({
+            "id": memory_id, "project_id": FOREIGN_PROJECT, "content": content,
+        });
+        case["seed"]
+            .as_array_mut()
+            .context("the project boundary needs a seeded caller")?
+            .retain(|step| step.get("sql").is_none());
+        match check {
+            "list_http" => case["request"]["query"]["project_id"] = json!(FOREIGN_PROJECT),
+            "search_http" => case["request"]["query"]["q"] = json!(content),
+            "get_http" | "delete_http" => {
+                case["request"]["path"] = json!(format!("/api/memories/{memory_id}"));
+            }
+            "list_mcp" => {
+                case["response"]["result"] = json!({"memories": [], "count": 0});
+            }
+            "search_mcp" => case["invocation"]["arguments"]["query"] = json!(content),
+            "get_mcp" | "delete_mcp" => {
+                case["invocation"]["arguments"]["memory_id"] = json!(memory_id);
+                case["response"] = json!({
+                    "success": false,
+                    "error": format!("Memory {memory_id} not found"),
+                });
+            }
+            _ => unreachable!("unknown Memory project-boundary check"),
+        }
+        let path = home.join(format!("{name}.json"));
+        fs::write(&path, serde_json::to_vec(&case)?)?;
+        Ok(path)
+    })
+    .collect()
+}
+
+fn write_generic_rest_case(home: &Path) -> Result<PathBuf> {
+    let name = "memory_generic_rest_list";
+    let case = json!({
+        "schema_version": 3,
+        "name": name,
+        "family": "memory",
+        "kind": "http",
+        "backend": "up",
+        "credential": "operator",
+        "request": {
+            "method": "POST",
+            "path": "/api/mcp/tools/call",
+            "query": {},
+            "headers": {},
+            "body": {"server_name": "gobby-memory", "tool_name": "list_memories", "arguments": {}},
+        },
+        "response": {
+            "status": 200,
+            "headers": {"content-type": "application/json"},
+            "body": {"success": true, "result": {"count": 0, "memories": []}},
+        },
+    });
+    let path = home.join(format!("{name}.json"));
+    fs::write(&path, serde_json::to_vec(&case)?)?;
+    Ok(path)
+}
+
 fn replay_recorded_cases(
     target: ReplayTarget<'_>,
     cases: impl IntoIterator<Item = Value>,
@@ -414,21 +531,31 @@ fn replay_recorded_cases(
                 .context("recorded memory case must have a name")
         })
         .collect::<Result<_>>()?;
-    let mut paths: Vec<_> = case_names
+    let paths_from_corpus: Vec<_> = case_names
         .iter()
         .map(|name| Path::new(CORPUS).join(format!("{name}.json")))
         .collect();
-    if let Some(path) = inline {
+    let probe_paths = if mcp_caller.is_none() {
+        let mut paths = vec![write_generic_rest_case(target.home)?];
+        paths.extend(write_project_boundary_cases(target.home)?);
+        paths
+    } else {
+        Vec::new()
+    };
+    for path in probe_paths.iter().map(PathBuf::as_path).chain(inline) {
         let name = path
             .file_stem()
             .and_then(|name| name.to_str())
-            .context("inline memory case filename")?;
+            .context("memory probe case filename")?;
         ensure!(
             case_names.insert(name.to_owned()),
             "duplicate memory case {name}"
         );
-        paths.push(path.to_owned());
     }
+    let paths = probe_paths
+        .into_iter()
+        .chain(paths_from_corpus)
+        .chain(inline.map(Path::to_owned));
     let mut client = Command::new(python);
     client
         .current_dir(&repo)
@@ -460,7 +587,10 @@ fn replay_recorded_cases(
     let stdout = String::from_utf8(output.stdout)?;
     let mut seen = BTreeSet::new();
     let mut failures = Vec::new();
-    for line in stdout.lines() {
+    for line in stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("MEMORY_REPLAY "))
+    {
         let result: Value = serde_json::from_str(line).context("read a memory recorder receipt")?;
         let name = result["name"]
             .as_str()
@@ -496,7 +626,7 @@ impl ReadinessProbes for IsolatedProbes {
     }
 }
 
-struct MemoryDependencies {
+pub(super) struct MemoryDependencies {
     runtime: tokio::runtime::Runtime,
     server: tokio::task::JoinHandle<()>,
     loopback: String,
@@ -505,7 +635,7 @@ struct MemoryDependencies {
 }
 
 impl MemoryDependencies {
-    fn start() -> Result<Self> {
+    pub(super) fn start() -> Result<Self> {
         let graph = isolated_falkor()?.context("configure the isolated FalkorDB test service")?;
         let graph_config = FalkorConfig {
             host: graph.host,
@@ -535,7 +665,7 @@ impl MemoryDependencies {
         })
     }
 
-    fn configure(&self, database_url: &str, home: &Path) -> Result<()> {
+    pub(super) fn configure(&self, database_url: &str, home: &Path) -> Result<()> {
         let pool = Arc::new(Pool::build(
             database_url,
             PoolSettings {
