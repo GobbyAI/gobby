@@ -287,13 +287,13 @@ impl Rows {
             )
             .await
             .unwrap();
-        let watermark: i64 = connection
+        let ledger = connection
             .query_one(
                 "WITH fixture_changes AS (
                      INSERT INTO embedding_projection_changes (source_kind, source_id, is_tombstone)
                      VALUES ('memory', $1, false), ('tool', $2, false), ('memory', $3, true), ('tool', $4, true)
-                     RETURNING sequence
-                 ) SELECT max(sequence) FROM fixture_changes",
+                     RETURNING sequence, source_kind
+                 ) SELECT max(sequence), count(DISTINCT source_kind) FROM fixture_changes",
                 &[
                     &rows.memory.to_string(),
                     &rows.tool.to_string(),
@@ -302,9 +302,13 @@ impl Rows {
                 ],
             )
             .await
-            .unwrap()
-            .get(0);
-        (rows, watermark)
+            .unwrap();
+        assert_eq!(
+            ledger.get::<_, i64>(1),
+            2,
+            "the fixture must require separate writes to both collections"
+        );
+        (rows, ledger.get(0))
     }
 }
 

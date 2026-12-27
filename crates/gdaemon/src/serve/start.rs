@@ -852,10 +852,6 @@ pub(crate) async fn install_mcp_runtime(
         startup: parts.startup.clone(),
         extensions: parts.extensions.clone(),
     });
-    // Before admission, so no family dispatches through an empty slot.
-    if let Some(consumer) = ctx.extension::<ServingConsumer>() {
-        parts.extensions.insert_shared(consumer.slot());
-    }
     if let (Some(pool), Some(inputs)) = (
         ctx.serve_pool(),
         ctx.extension::<gobby_ai::switch::SwitchRouteInputs>(),
@@ -864,6 +860,7 @@ pub(crate) async fn install_mcp_runtime(
     }
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
+    super::embedding_generation::production::install(&ctx, &mut parts.extensions);
     hook_door::install(&ctx, &mut parts).await;
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native
