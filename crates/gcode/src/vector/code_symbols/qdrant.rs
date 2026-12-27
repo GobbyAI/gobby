@@ -1,5 +1,6 @@
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -113,10 +114,12 @@ pub(crate) fn count_symbol_vectors(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PointIdentity {
     pub id: String,
+    pub project_id: Option<String>,
     pub file_path: Option<String>,
     pub name: Option<String>,
     pub kind: Option<String>,
     pub byte_start: Option<usize>,
+    pub write_id: Option<String>,
 }
 
 /// Scrolls point identities for one project. `file_paths` limits the scroll to points
@@ -134,10 +137,11 @@ pub fn scroll_point_identities(
     let collection = collection_name(CODE_SYMBOL_COLLECTION_PREFIX, project_id)?;
     let mut points = Vec::new();
     let mut offset = None;
+    let mut seen_offsets = HashSet::new();
 
     loop {
         let mut body = json!({
-            "with_payload": ["project_id", "file_path", "name", "kind", "byte_start"],
+            "with_payload": ["project_id", "file_path", "name", "kind", "byte_start", "write_id"],
             "with_vector": false,
             "limit": QDRANT_SCROLL_LIMIT,
         });
@@ -178,8 +182,13 @@ pub fn scroll_point_identities(
             .pointer("/result/next_page_offset")
             .filter(|offset| !offset.is_null())
             .cloned();
-        if offset.is_none() {
+        let Some(next_offset) = &offset else {
             return Ok(points);
+        };
+        if !seen_offsets.insert(next_offset.to_string()) {
+            return Err(VectorLifecycleError::QdrantOperation(
+                "Qdrant scroll repeated a page offset".to_string(),
+            ));
         }
     }
 }
@@ -215,7 +224,9 @@ fn collect_point_identities(
         };
         points.push(PointIdentity {
             id,
+            project_id: text("project_id"),
             file_path: text("file_path"),
+            write_id: text("write_id"),
             name: text("name"),
             kind: text("kind"),
             byte_start: payload
@@ -434,13 +445,51 @@ fn delete_qdrant_collection(
     Ok(1)
 }
 
-pub(crate) fn clear_project_points(
+/// A scheduled delete can match only the point identities and payloads it observed.
+pub(crate) struct ObservedBatch {
+    filter: Value,
+}
+
+pub(crate) fn observed_batches(points: Vec<PointIdentity>) -> Vec<ObservedBatch> {
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for point in points {
+        if let (Some(project), Some(path), Some(write)) =
+            (point.project_id, point.file_path, point.write_id)
+        {
+            groups
+                .entry((project, path, write))
+                .or_default()
+                .push(point.id);
+        }
+    }
+    let mut batches = Vec::new();
+    for ((project, path, write), ids) in groups {
+        for ids in ids.chunks(QDRANT_SCROLL_LIMIT) {
+            let has_id: Vec<_> = ids
+                .iter()
+                .map(|id| id.parse::<u64>().map_or_else(|_| json!(id), Value::from))
+                .collect();
+            batches.push(ObservedBatch {
+                filter: json!({"must": [
+                    {"has_id": has_id},
+                    {"key": "project_id", "match": {"value": project}},
+                    {"key": "file_path", "match": {"value": path}},
+                    {"key": "write_id", "match": {"value": write}},
+                ]}),
+            });
+        }
+    }
+    batches
+}
+
+pub(crate) fn delete_observed_batch(
     qdrant: &QdrantConfig,
     project_id: &str,
-) -> Result<usize, VectorLifecycleError> {
-    let client = qdrant_http_client()?;
+    batch: &ObservedBatch,
+) -> Result<(), VectorLifecycleError> {
     let collection = collection_name(CODE_SYMBOL_COLLECTION_PREFIX, project_id)?;
-    delete_vectors_for_filter(&client, qdrant, &collection, project_id, None)
+    delete_points(&qdrant_http_client()?, qdrant, &collection, &batch.filter)?;
+    Ok(())
 }
 
 pub(super) fn delete_vectors_for_filter(
@@ -505,6 +554,16 @@ pub(super) fn delete_vectors_for_filter_excluding_ids(
         return Ok(0);
     }
 
+    let deleted = delete_points(client, qdrant, collection, &filter)?;
+    Ok(if deleted { count } else { 0 })
+}
+
+fn delete_points(
+    client: &reqwest::blocking::Client,
+    qdrant: &QdrantConfig,
+    collection: &str,
+    filter: &Value,
+) -> Result<bool, VectorLifecycleError> {
     let body = json!({ "filter": filter });
     let resp = qdrant_request_for_config(
         client,
@@ -517,12 +576,12 @@ pub(super) fn delete_vectors_for_filter_excluding_ids(
     .map_err(|err| VectorLifecycleError::QdrantOperation(err.to_string()))?;
     let status = resp.status();
     if status == StatusCode::NOT_FOUND {
-        return Ok(0);
+        return Ok(false);
     }
     if !status.is_success() {
         return Err(qdrant_http_error("delete points", status, resp));
     }
-    Ok(count)
+    Ok(true)
 }
 
 pub(super) fn qdrant_http_error(
