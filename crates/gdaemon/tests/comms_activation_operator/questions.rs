@@ -862,8 +862,7 @@ async fn two_first_messages_at_once_share_one_session() -> Result<()> {
     Ok(())
 }
 
-/// The lease is lost before the write. The next lease stores the session and its
-/// message once.
+/// The lease is lost before the write. The next lease stores the session and its message once.
 #[tokio::test]
 async fn a_registration_from_a_lost_lease_stores_nothing() -> Result<()> {
     for loss in Loss::ALL {

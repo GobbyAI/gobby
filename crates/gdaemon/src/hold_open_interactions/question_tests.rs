@@ -344,51 +344,65 @@ async fn serial_db_a_question_without_a_proof_is_not_asked() -> Result<()> {
     Ok(())
 }
 
-/// Ends the lease `fence` is bound to: replaced by the next lifetime, or revoked with none.
-fn end_lease(pool: &Pool, fence: &WriteFence, replaced: bool) {
-    if replaced {
-        pool.rebind_fence(fence.clone());
-    } else {
-        pool.revoke_fence();
+/// How the lease a question was admitted under ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Loss {
+    /// The pool is bound to the next lifetime.
+    Replaced,
+    /// The pool is bound to none.
+    Revoked,
+    /// Only the fence is marked: the epoch is still its own and the pool still bound to it.
+    Marked,
+}
+
+const LOSSES: [Loss; 3] = [Loss::Replaced, Loss::Revoked, Loss::Marked];
+
+fn end_lease(pool: &Pool, fence: &WriteFence, loss: Loss) {
+    match loss {
+        Loss::Replaced => pool.rebind_fence(fence.clone()),
+        Loss::Revoked => pool.revoke_fence(),
+        Loss::Marked => fence.mark_lost(),
     }
 }
 
 #[tokio::test]
 async fn serial_db_a_lease_lost_before_the_question_asks_nobody() -> Result<()> {
-    for replaced in [true, false] {
+    for loss in LOSSES {
         let rig = Rig::new().await?;
         let proof = rig.proof();
-        end_lease(&rig.db.pool, &rig.fence, replaced);
+        end_lease(&rig.db.pool, &rig.fence, loss);
         let answer = rig.ask(Some(&proof)).await;
-        assert!(!matches!(answer, Ok(Some(_))), "{replaced}: {answer:?}");
-        assert_eq!((rig.rows().await?, rig.sent()), (0, 0), "{replaced}");
+        assert!(!matches!(answer, Ok(Some(_))), "{loss:?}: {answer:?}");
+        assert_eq!((rig.rows().await?, rig.sent()), (0, 0), "{loss:?}");
     }
     Ok(())
 }
 
 /// The turn wait is entered after the row's commit, so the lease ends between the row and its
-/// message. With no lease left nothing may be written, so the next lease's startup closes the row.
+/// message. Without a valid lease nothing may be written, so the next lease's startup closes the
+/// row.
 #[tokio::test]
 async fn serial_db_a_lease_lost_after_the_row_expires_it_unsent() -> Result<()> {
-    for replaced in [true, false] {
+    for loss in LOSSES {
         let rig = Rig::new().await?;
         let proof = rig.proof();
         let (pool, fence) = (Arc::clone(&rig.db.pool), rig.fence.clone());
         rig.db.turns.observe(move |call| {
             if matches!(call, TurnCall::Enter { .. }) {
-                end_lease(&pool, &fence, replaced);
+                end_lease(&pool, &fence, loss);
             }
         });
         let answer = rig.ask(Some(&proof)).await;
-        assert!(!matches!(answer, Ok(Some(_))), "{replaced}: {answer:?}");
-        assert_eq!(rig.sent(), 0, "{replaced}");
-        assert_eq!(rig.rows().await?, 1, "{replaced}: the row was stored first");
-        if !replaced {
-            rig.db.pool.rebind_fence(rig.fence.clone());
+        assert!(!matches!(answer, Ok(Some(_))), "{loss:?}: {answer:?}");
+        assert_eq!(rig.sent(), 0, "{loss:?}");
+        assert_eq!(rig.rows().await?, 1, "{loss:?}: the row was stored first");
+        if loss != Loss::Replaced {
+            let next = WriteFence::new(rig.fence.token(), 1);
+            rig.db.pool.rebind_fence(next);
             rig.db.store.expire_all_pending().await?;
         }
         let open = rig.db.store.count_pending(SESSION).await?;
-        assert_eq!(open, 0, "{replaced}: the row is expired");
+        assert_eq!(open, 0, "{loss:?}: the row is expired");
     }
     Ok(())
 }
