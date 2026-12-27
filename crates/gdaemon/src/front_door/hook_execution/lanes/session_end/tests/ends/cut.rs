@@ -776,6 +776,8 @@ fn the_drain_retires_a_superseded_key_only_after_the_archive() -> anyhow::Result
         let first = Lifetime::new(&fixture, None)?;
         assert_eq!(first.pass().await?, (1, 0), "the delivery was archived");
         assert!(!queued.exists());
+        // After the drain, a missing archive is reported by the reason assertion below.
+        std::fs::create_dir_all(inbox(&fixture).join("quarantine"))?;
         assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
         assert_eq!(
             stored_session(&fixture).await?["pending_session_end"],
@@ -875,6 +877,144 @@ fn a_pruned_sessions_superseded_end_cannot_end_its_replacement() -> anyhow::Resu
         );
         Ok(())
     })
+}
+
+#[test]
+fn a_provider_id_without_an_internal_match_replays_the_end() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let provider_id = Uuid::new_v4().to_string();
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET external_id = '{provider_id}' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        let queued = spool_unmanaged(&fixture)?;
+        set_replay_identity(&queued, &provider_id, &provider_id, None)?;
+
+        assert_eq!(Lifetime::new(&fixture, None)?.pass().await?, (1, 0));
+        assert!(!queued.exists());
+        assert_eq!(stored_session(&fixture).await?["status"], "expired");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_header_equal_to_the_provider_id_still_resolves_its_ended_internal_session()
+-> anyhow::Result<()> {
+    run(async |fixture| {
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET status = 'expired' WHERE id = '{OTHER}';
+             UPDATE sessions SET external_id = '{OTHER}' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        let queued = spool_unmanaged(&fixture)?;
+        set_replay_identity(&queued, OTHER, OTHER, None)?;
+
+        assert_eq!(Lifetime::new(&fixture, None)?.pass().await?, (1, 0));
+        assert!(!queued.exists());
+        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
+        assert_eq!(stored_session(&fixture).await?["status"], "active");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_queued_end_with_conflicting_internal_ids_ends_neither_session() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        set_replay_identity(&queued, SESSION, "end-lane-live", Some(OTHER))?;
+        let other_status = "SELECT to_jsonb(status) FROM sessions WHERE id = $1";
+
+        assert_eq!(Lifetime::new(&fixture, None)?.pass().await?, (1, 0));
+        assert_eq!(stored_session(&fixture).await?["status"], "active");
+        assert_eq!(fixture.json(other_status, OTHER).await?, "active");
+        assert!(!queued.exists());
+        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_internal_id_lookup_error_keeps_the_end_queued_for_retry() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        // Use the same UUID for both claims to expose an unsafe provider fallback on error.
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET external_id = '{SESSION}' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        set_replay_identity(&queued, SESSION, SESSION, None)?;
+        fixture.sql(&format!(
+            "BEGIN;
+             SET LOCAL ROLE NONE;
+             CREATE SEQUENCE end_identity_reads;
+             GRANT SELECT, USAGE ON SEQUENCE end_identity_reads TO gobby_daemon_runtime;
+             CREATE FUNCTION end_identity_read_probe(candidate uuid) RETURNS boolean
+             LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF candidate = '{SESSION}'::uuid
+                     AND btrim(current_query()) LIKE '%WHERE s.id = $1' THEN
+                     PERFORM nextval('end_identity_reads');
+                     RAISE EXCEPTION 'test internal session lookup refusal';
+                 END IF;
+                 RETURN true;
+             END $$;
+             ALTER TABLE sessions RENAME TO end_identity_sessions;
+             CREATE VIEW sessions AS SELECT * FROM end_identity_sessions WHERE end_identity_read_probe(id);
+             GRANT SELECT, UPDATE ON sessions TO gobby_daemon_runtime;
+             COMMIT"
+        )).await?;
+
+        let failed = Lifetime::new(&fixture, None)?.pass().await?;
+        let hit: bool = fixture
+            .pool
+            .get()
+            .await?
+            .query_one("SELECT is_called FROM end_identity_reads", &[])
+            .await?
+            .get(0);
+        assert!(
+            hit,
+            "the internal session lookup reached the exact failing query"
+        );
+        assert_eq!(failed, (0, 1));
+        assert!(queued.exists());
+        assert_eq!(stored_session(&fixture).await?["status"], "active");
+
+        fixture
+            .sql(
+                "BEGIN;
+             SET LOCAL ROLE NONE;
+             DROP VIEW sessions;
+             ALTER TABLE end_identity_sessions RENAME TO sessions;
+             DROP FUNCTION end_identity_read_probe(uuid);
+             DROP SEQUENCE end_identity_reads;
+             COMMIT",
+            )
+            .await?;
+        assert_eq!(Lifetime::new(&fixture, None)?.pass().await?, (1, 0));
+        assert!(!queued.exists());
+        assert_eq!(stored_session(&fixture).await?["status"], "expired");
+        Ok(())
+    })
+}
+
+fn set_replay_identity(
+    queued: &Path,
+    header: &str,
+    provider_id: &str,
+    terminal_session_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let mut envelope: Value = serde_json::from_slice(&std::fs::read(queued)?)?;
+    envelope["headers"]["X-Gobby-Session-Id"] = json!(header);
+    envelope["input_data"]["session_id"] = json!(provider_id);
+    if let Some(session_id) = terminal_session_id {
+        envelope["input_data"]["terminal_context"] = json!({"gobby_session_id": session_id});
+    }
+    std::fs::write(queued, serde_json::to_vec(&envelope)?)?;
+    Ok(())
 }
 
 async fn exercise_pruned_replay(fixture: &Fixture, replace: bool) -> anyhow::Result<usize> {
