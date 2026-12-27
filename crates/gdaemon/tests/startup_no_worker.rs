@@ -1312,7 +1312,6 @@ fn no_worker_native_memory_accepts_published_omitted_settings() -> Result<()> {
 #[cfg(feature = "memory-recovery-fixture")]
 #[test]
 fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<()> {
-    let mut preserved = Vec::new();
     for (label, state) in [
         ("published", Some(memory_fixture_epoch())),
         ("missing", None),
@@ -1358,7 +1357,13 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
         });
         assert!(wait_accept(&mut served, root.ports.http).accepted);
         let published = label == "published";
-        let daemon_log = root.path().join("logs/daemon.log");
+        // A corrupt row prevents routed logging from activating. A successful read of
+        // an absent row activates it even though the epoch remains unpublished.
+        let recovery_log = if label == "unreadable" {
+            served.stderr.clone()
+        } else {
+            root.path().join("logs/daemon.log")
+        };
         wait_for_row_matching(&mut served, root.ports.http, BOOT_WAIT, |row| {
             if published {
                 return row["restart_recovery_pending"] == false;
@@ -1366,7 +1371,7 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
             // Pending alone also describes a round that has not reached the step yet.
             row["done"] == true
                 && row["restart_recovery_pending"] == true
-                && std::fs::read_to_string(&daemon_log).is_ok_and(|log| {
+                && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
                     log.contains(
                         "recovery step memory_dream_reconcile failed: native recovery step failed",
                     )
@@ -1379,14 +1384,13 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
         if published {
             assert_eq!(after.0, "interrupted", "published recovery must run");
         } else {
-            preserved.push((label, after.1 == before.1, after.2 == before.2));
+            assert!(
+                after.1 == before.1,
+                "{label} recovery changed the orphan run"
+            );
+            assert!(after.2 == before.2, "{label} recovery changed its memory");
         }
     }
-    assert_eq!(
-        preserved,
-        [("missing", true, true), ("unreadable", true, true)],
-        "both unavailable states must preserve the orphan run and its memory"
-    );
     Ok(())
 }
 
