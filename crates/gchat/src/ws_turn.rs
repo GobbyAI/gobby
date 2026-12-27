@@ -18,6 +18,8 @@ use uuid::Uuid;
 use crate::lifecycle::{LifecycleDecision, LifecycleEvent};
 use crate::speech::ChatSpeech;
 use crate::turn_hooks::{ContextQueue, TurnHooks, TurnPolicy, response_context};
+pub use crate::turn_output::TurnOutput;
+use crate::turn_output::{STREAM_UNAVAILABLE, TurnNotifications, TurnStreamError};
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, ChatState, LiveConversation, caller_permits};
 use crate::ws_lifecycle::{LifecycleCall, blocked_reason, live_provider};
@@ -69,17 +71,19 @@ pub struct TurnChunk {
 
 #[derive(Serialize)]
 pub struct TurnUsage {
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_input_tokens: u64,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_input_tokens: Option<u64>,
 }
 
 pub struct TurnCompletion {
     pub sdk_session_id: String,
     pub tool_calls_count: u64,
     pub usage: Option<TurnUsage>,
+    pub context_window: Option<u64>,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,11 +107,19 @@ pub trait TurnHost: Send + Sync {
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>>;
 
+    /// Reports whether preparation started a new native host session.
+    fn prepare_with_host_status<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        Box::pin(async move { self.prepare(request).await.map(|session| (session, false)) })
+    }
+
     fn stream<'a>(
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>>;
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>>;
 
     fn end<'a>(
         &'a self,
@@ -124,47 +136,6 @@ pub trait TurnHost: Send + Sync {
     /// a rule during a turn.
     fn tool_policy(&self, _target: &TurnIdentity) -> TurnPolicy {
         TurnPolicy::default()
-    }
-}
-
-pub struct TurnOutput<'a> {
-    sender: &'a dyn WsSender,
-    request: &'a TurnRequest,
-    session: &'a TurnSession,
-    hooks: &'a TurnHooks,
-    text: String,
-}
-
-impl TurnOutput<'_> {
-    /// The turn's hooks, which a client callback can own.
-    pub fn hooks(&self) -> TurnHooks {
-        self.hooks.clone()
-    }
-
-    pub async fn chunk(&mut self, chunk: TurnChunk) -> Result<(), WsHandlerError> {
-        self.text.push_str(&chunk.content);
-        let mut frame = self.stream_frame(false, &chunk.content);
-        frame["content_blocks"] = json!(chunk.content_blocks);
-        send(self.sender, frame).await
-    }
-
-    fn stream_frame(&self, done: bool, content: &str) -> Value {
-        json!({
-            "type": "chat_stream", "conversation_id": self.request.target.conversation_id,
-            "request_id": self.request.request_id, "message_id": self.session.message_id,
-            "content": content, "done": done,
-        })
-    }
-
-    async fn done(&self, completion: TurnCompletion) -> Result<(), WsHandlerError> {
-        let mut frame = self.stream_frame(true, "");
-        frame["session_ref"] = json!(self.session.session_ref);
-        frame["sdk_session_id"] = json!(completion.sdk_session_id);
-        frame["tool_calls_count"] = json!(completion.tool_calls_count);
-        if let Some(usage) = completion.usage {
-            frame["usage"] = json!(usage);
-        }
-        send(self.sender, frame).await
     }
 }
 
@@ -362,12 +333,11 @@ impl ChatRuntime {
             host.end(&request.target, TurnEnd::Superseded).await?;
         }
         // A session the runtime does not hold yet is launched (Python _session_launch.py:310).
-        let launched = self
-            .state()
-            .conversations
-            .get(&id)
-            .is_none_or(|(live, _)| live.session_id != request.target.session_id);
-        let session = host.prepare(&request).await?;
+        let launched = self.state().conversations.get(&id).is_none_or(|(live, _)| {
+            live.project_id != request.target.project_id
+                || live.session_id != request.target.session_id
+        });
+        let (session, host_started) = host.prepare_with_host_status(&request).await?;
         let lifecycle = self.lifecycle_call(&request.target, &session.config);
         if launched && let Some(lifecycle) = &lifecycle {
             let pending_agent = request
@@ -389,7 +359,11 @@ impl ChatRuntime {
             request.target.clone(),
             live_provider(&session.config).to_owned(),
             context_queue(&mut state, &request.target),
+            TurnNotifications::new(Arc::clone(&sender), &request, session.message_id.clone()),
         );
+        if launched || host_started {
+            state.provider_modes.remove(&id);
+        }
         state.conversations.insert(
             id.clone(),
             (
@@ -584,6 +558,7 @@ impl ChatRuntime {
             let id = &conversation;
             let mut state = runtime.state();
             state.conversations.remove(id);
+            state.provider_modes.remove(id);
             state.tool_contexts.remove(id);
             state.pending_configuration.remove(id);
             state.continuation_sources.remove(id);
@@ -752,11 +727,12 @@ async fn run_turn(
         json!({"type":"tts_status", "conversation_id":id, "status":"idle"}),
     )
     .await?;
-    send(sender, json!({"type":"mode_changed", "conversation_id":id, "mode":session.config.mode.as_str(), "reason":"session_restored"})).await?;
+    let mode = hooks.event_mode().unwrap_or(session.config.mode).as_str();
+    send(sender, json!({"type":"mode_changed", "conversation_id":id, "mode":mode, "reason":"session_restored"})).await?;
     let mut info = json!({
         "type": "session_info", "conversation_id": id, "request_id": request.request_id,
         "db_session_id": request.target.session_id, "session_ref": session.session_ref,
-        "chat_mode": session.config.mode.as_str(), "agent_name": session.config.agent_name,
+        "chat_mode": mode, "agent_name": session.config.agent_name,
         "current_branch": session.current_branch, "worktree_path": session.worktree_path,
         "plan_auto_switch": session.plan_auto_switch,
     });
@@ -781,27 +757,18 @@ async fn run_turn(
         }
     }
     request.injected_context = hooks.carry(agent_context, reserved).await;
-    let mut output = TurnOutput {
-        sender,
-        request: &request,
-        session: &session,
-        hooks: &hooks,
-        text: String::new(),
-    };
+    let mut output = TurnOutput::new(sender, &request, &session, &hooks);
     let streamed = host.stream(&request, &mut output).await;
     hooks.stop();
     match streamed {
         Ok(completion) => {
-            if let Some(speech) = speech
-                && !output.text.trim().is_empty()
-            {
-                speech
-                    .final_reply(
-                        &request.target.session_id,
-                        &session.message_id,
-                        &output.text,
-                    )
-                    .await;
+            if let Some(speech) = speech {
+                let text = output.text();
+                if !text.is_empty() {
+                    speech
+                        .final_reply(&request.target.session_id, &output.message_id(), &text)
+                        .await;
+                }
             }
             let done = output.done(completion).await;
             // Stop follows the done frame (Python _stream_events.py:458).
@@ -812,7 +779,7 @@ async fn run_turn(
             }
             done
         }
-        Err(message) => error(sender, &request.request_id, &message).await,
+        Err(_) => error(sender, &request.request_id, STREAM_UNAVAILABLE).await,
     }
 }
 
@@ -828,7 +795,7 @@ pub(crate) async fn error(
     .await
 }
 
-async fn send(sender: &dyn WsSender, value: Value) -> Result<(), WsHandlerError> {
+pub(crate) async fn send(sender: &dyn WsSender, value: Value) -> Result<(), WsHandlerError> {
     sender
         .send(WsFrame::Text(value.to_string()))
         .await

@@ -97,7 +97,11 @@ where
 
 /// Runs the isolated no-worker example with its embedded publisher selected.
 #[cfg(unix)]
-pub fn run_template_fixture<P, F>(probes: F, published: fn() -> Result<()>) -> Result<ServeExit>
+pub fn run_template_fixture<P, F>(
+    probes: F,
+    published: fn() -> Result<()>,
+    imported: Option<fn() -> Result<()>>,
+) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
@@ -109,7 +113,30 @@ where
         &[],
         probes,
         None,
-        Some(published),
+        Some(super::start::ServeFixture::PublishTemplates(
+            super::start::TemplateFixture {
+                published,
+                imported,
+            },
+        )),
+    )
+}
+
+#[doc(hidden)]
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
+pub fn run_memory_recovery_fixture<P, F>(probes: F) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(
+        StartForm::NoWorker,
+        RunnerMode::Rust,
+        GatewayMount::default(),
+        &[],
+        probes,
+        None,
+        Some(super::start::ServeFixture::MemoryRecords),
     )
 }
 

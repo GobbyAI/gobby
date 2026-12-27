@@ -23,12 +23,18 @@ mod assignment;
 mod attachment_facts;
 pub(crate) mod attachment_wakes;
 mod attachments;
+pub mod coordination_wait;
 pub(crate) mod daemon_notices;
+mod messaging;
+mod spawn_preview;
 
 pub use assignment::install_assignment_notifier;
+pub(crate) use attachment_facts::MailboxFacts;
 
 const HUB_UNAVAILABLE: &str = "The Gobby PostgreSQL hub is unavailable";
 const ACTIVATION_FAILED: &str = "Agent definition activation failed";
+const SERVER: &str = "gobby-agents";
+const DESCRIPTION: &str = "Agent spawning - start, monitor, and manage subagents";
 
 pub(crate) fn family(
     pool: Arc<Pool>,
@@ -93,37 +99,38 @@ impl ToolFamily for AgentTools {
         let persona_pool = Arc::clone(&self.pool);
         let definition_pool = Arc::clone(&self.pool);
         let workspaces = self.workspaces.clone();
-        ToolServer::new(
-            "gobby-agents",
-            "Agent spawning - start, monitor, and manage subagents",
-            vec![
-                ToolDefinition::new(
-                    "apply_persona",
-                    "Switch the current session's persona prompt and skills live, preserving its seat.",
-                    move |ctx, args| {
-                        let pool = Arc::clone(&persona_pool);
-                        async move { apply_persona_tool(&pool, &ctx, args).await }
-                    },
-                ),
-                ToolDefinition::new(
-                    "apply_agent_definition",
-                    "Activate an agent definition on the current session: prompt, rules, skills, variables, tool restrictions and step workflow without opening another pane.",
-                    move |ctx, args| {
-                        let pool = Arc::clone(&definition_pool);
-                        let workspaces = workspaces.clone();
-                        async move {
-                            apply_definition_tool(&pool, workspaces.as_ref(), &ctx, args).await
-                        }
-                    },
-                ),
-                attachments::send_tool(
-                    Arc::clone(&self.pool),
-                    self.wakes.clone(),
-                    self.broker.clone(),
-                ),
-                attachments::get_tool(Arc::clone(&self.pool)),
-            ],
-        )
+        let mut tools = vec![
+            ToolDefinition::new(
+                "apply_persona",
+                "Switch the current session's persona prompt and skills live, preserving its seat.",
+                move |ctx, args| {
+                    let pool = Arc::clone(&persona_pool);
+                    async move { apply_persona_tool(&pool, &ctx, args).await }
+                },
+            ),
+            ToolDefinition::new(
+                "apply_agent_definition",
+                "Activate an agent definition on the current session: prompt, rules, skills, variables, tool restrictions and step workflow without opening another pane.",
+                move |ctx, args| {
+                    let pool = Arc::clone(&definition_pool);
+                    let workspaces = workspaces.clone();
+                    async move { apply_definition_tool(&pool, workspaces.as_ref(), &ctx, args).await }
+                },
+            ),
+            attachments::send_tool(
+                Arc::clone(&self.pool),
+                self.wakes.clone(),
+                self.broker.clone(),
+            ),
+            attachments::get_tool(Arc::clone(&self.pool)),
+        ];
+        tools.extend(messaging::tools(
+            Arc::clone(&self.pool),
+            self.wakes.clone(),
+            self.broker.clone(),
+        ));
+        tools.extend(spawn_preview::tools(Arc::clone(&self.pool)));
+        ToolServer::new(SERVER, DESCRIPTION, tools)
     }
 }
 

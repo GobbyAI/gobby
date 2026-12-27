@@ -222,6 +222,7 @@ where
     }
     let recorder: Arc<dyn StartupRecorder> = shared().clone();
     prepare.startup = Some(recorder);
+    prepare.extensions.insert_shared(shared().clone());
     prepare.extensions.insert(form);
     match family_start::prepare(prepare).await {
         Ok(families) => {

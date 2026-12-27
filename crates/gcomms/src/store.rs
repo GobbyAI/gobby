@@ -10,6 +10,7 @@ use crate::inbound::files::StoredInboundAttachment;
 use crate::inbound::{InboundIdentity, OperatorQuestionClaim, insert_with_attachments};
 use crate::inbound_access::allowed_senders;
 use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction, without_sink_metadata};
+use crate::telegram_actions::StoredAttachment;
 
 /// The filters and page of a message list, as Python's `list_messages` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,7 +363,7 @@ pub async fn list_messages(
     rows.iter().map(message).collect()
 }
 
-fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
+pub(crate) fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
     let direction = match row.try_get::<_, &str>("direction")? {
         "inbound" => Direction::Inbound,
         "outbound" => Direction::Outbound,
@@ -386,7 +387,7 @@ fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
 }
 
 /// The `comms_messages` columns [`message`] reads, as Python's `SELECT *` returns them.
-const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
+pub(crate) const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
      platform_message_id, platform_thread_id, session_id, status, error, metadata_json, created_at";
 
 /// The stored message with this id (Python's `get_message`,
@@ -433,6 +434,53 @@ pub async fn recover_operator_messages(
         rows.iter().map(message).collect()
     })
     .await
+}
+
+/// The waiting rows of the channel whose mailbox delivery committed before they were settled.
+/// Their wakes may still be owed, and [`recover_operator_messages`] settles them.
+pub async fn unsettled_operator_deliveries(
+    pool: &Pool,
+    channel_id: Uuid,
+) -> Result<Vec<Uuid>, StoreError> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT msg.id FROM comms_messages AS msg
+             JOIN inter_session_messages AS mailbox ON mailbox.id = msg.id
+             WHERE msg.channel_id = $1 AND mailbox.message_type = 'telegram_message'
+               AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb
+             ORDER BY msg.created_at, msg.id",
+            &[&channel_id],
+        )
+        .await?;
+    rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+}
+
+/// The stored files of a message on this machine, oldest first.
+pub async fn message_attachments(
+    pool: &Pool,
+    machine_id: Uuid,
+    message_id: Uuid,
+) -> Result<Vec<StoredAttachment>, StoreError> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT filename, content_type, local_path FROM comms_attachments
+             WHERE message_id = $1 AND machine_id = $2 ORDER BY created_at",
+            &[&message_id, &machine_id],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(StoredAttachment {
+                filename: row.try_get(0)?,
+                content_type: row.try_get(1)?,
+                local_path: row.try_get(2)?,
+            })
+        })
+        .collect()
 }
 
 /// Completes an operator row against its effective session.

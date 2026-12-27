@@ -50,12 +50,6 @@ pub(crate) enum TargetGate {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(tag = "_type")]
-pub(crate) enum RecipientPolicy {
-    RecipientPolicy { withheld: Vec<String> },
-}
-
-#[derive(serde::Deserialize)]
 pub(crate) struct Termination {
     pub killed: bool,
     pub error: Option<String>,
@@ -112,18 +106,6 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
                 "clear_held": clear_held,
                 "composer_gate": composer_gate,
             }),
-        )
-        .await
-    }
-
-    pub(crate) async fn recipient_policy(
-        &self,
-        sender_id: &str,
-        recipient_id: &str,
-    ) -> Result<RecipientPolicy, OpError> {
-        self.decode(
-            "recipient_policy",
-            json!({"sender_id": sender_id, "recipient_ids": [recipient_id]}),
         )
         .await
     }

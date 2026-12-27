@@ -27,6 +27,7 @@ mod node;
 mod production;
 mod reconcile;
 mod record;
+pub(crate) mod replay;
 mod response;
 mod state;
 mod subscription;

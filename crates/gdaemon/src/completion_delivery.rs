@@ -1,9 +1,9 @@
 //! The daemon's deliverer of terminal run completions (docs/port/record.md, the completion
 //! hand-off default).
 //!
-//! It keeps each handed-off run in memory and, from one task, calls the worker op that
-//! delivers it, then rereads the run's `completion_subscribers` rows. Serve builds it for a
-//! worker the Rust runner serves and stops it after the runtime owner ends.
+//! It keeps each handed-off run in memory and delivers it from one task. The default worker
+//! owner calls its op and rereads the subscriber rows. The agents cut selects the fenced
+//! native delivery port. Serve stops the deliverer after the runtime owner ends.
 //!
 //! A second task revokes the managed credentials of each handed-off run, once, as Python does
 //! after an ending commits (`_execute_terminal_transition` in
@@ -39,7 +39,7 @@ use gobby_agents::runs::completion::{
 };
 use gobby_core::family::Extensions;
 use gobby_core::machine::read_machine_id_from_home;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::managed::ManagedCredentials;
@@ -52,6 +52,8 @@ use uuid::Uuid;
 
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
+
+pub(crate) mod native;
 
 #[cfg(test)]
 #[path = "completion_delivery_tests.rs"]
@@ -208,8 +210,14 @@ async fn stored_status(pool: &Pool, run_id: Uuid) -> Result<Option<String>, Revo
 
 /// Where an accepted handoff goes: the run to its delivery, its id to the revoke.
 struct Queues {
-    handoffs: mpsc::UnboundedSender<CompletionHandoff>,
+    handoffs: mpsc::UnboundedSender<QueuedHandoff>,
     revokes: mpsc::UnboundedSender<Uuid>,
+    native: native::NativePort,
+}
+
+struct QueuedHandoff {
+    handoff: CompletionHandoff,
+    fence: Option<FenceCapture>,
 }
 
 type Admission = Arc<Mutex<Option<Queues>>>;
@@ -217,6 +225,7 @@ type Admission = Arc<Mutex<Option<Queues>>>;
 /// Stops the deliverer: admission closes and both tasks end.
 pub struct DeliveryStop {
     admission: Admission,
+    native: native::NativePort,
     halt: watch::Sender<bool>,
     task: JoinHandle<()>,
     revoking: JoinHandle<()>,
@@ -243,7 +252,12 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
 ) -> (Arc<dyn CompletionDelivery>, DeliveryStop) {
     let (handoffs, received) = mpsc::unbounded_channel();
     let (revokes, ended) = mpsc::unbounded_channel();
-    let admission: Admission = Arc::new(Mutex::new(Some(Queues { handoffs, revokes })));
+    let (native, scheduled) = native::NativePort::new();
+    let admission: Admission = Arc::new(Mutex::new(Some(Queues {
+        handoffs,
+        revokes,
+        native: native.clone(),
+    })));
     let (halt, halted) = watch::channel(false);
     let revoking = tokio::spawn(revoke_each(ports.revoke, ended, halted.clone()));
     let task = tokio::spawn(deliver(
@@ -256,6 +270,7 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
     ));
     let stop = DeliveryStop {
         admission: Arc::clone(&admission),
+        native,
         halt,
         task,
         revoking,
@@ -273,6 +288,7 @@ pub fn serve_completion<C: WorkerChannel + Send + 'static>(
 ) -> DeliveryStop {
     let (delivery, stop) = completion_delivery(ops, ports, progress);
     extensions.insert(delivery);
+    extensions.insert(stop.native.clone());
     stop
 }
 
@@ -290,15 +306,19 @@ impl CompletionDelivery for Deliverer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
         {
-            Some(queues) => {
+            Some(queues) if !queues.native.unavailable() => {
                 let run_id = run_of(&handoff);
-                let accepted = queues.handoffs.send(handoff).is_ok();
+                let fence = queues.native.live().map(native::NativeDelivery::capture);
+                let accepted = queues
+                    .handoffs
+                    .send(QueuedHandoff { handoff, fence })
+                    .is_ok();
                 if accepted && queues.revokes.send(run_id).is_err() {
                     warn_unrevoked(run_id, &RevokeFailure::Unavailable);
                 }
                 accepted
             }
-            None => false,
+            _ => false,
         };
         Box::pin(async move {
             if admitted {
@@ -342,20 +362,20 @@ async fn revoke_each(
 /// A kept run: its latest hand-off, the time of its next call, and the admission number of
 /// that hand-off.
 struct Kept {
-    handoff: CompletionHandoff,
+    queued: QueuedHandoff,
     due: Instant,
     admitted: u64,
 }
 
 /// Keeps a hand-off, replacing any earlier one for its run; it is due at once.
-fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, handoff: CompletionHandoff) {
+fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, queued: QueuedHandoff) {
     *admitted += 1;
     let entry = Kept {
         due: Instant::now(),
         admitted: *admitted,
-        handoff,
+        queued,
     };
-    kept.insert(run_of(&entry.handoff), entry);
+    kept.insert(run_of(&entry.queued.handoff), entry);
 }
 
 /// The one task. A later hand-off for a kept run replaces it, also while recovery is pending
@@ -366,8 +386,9 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     pending: PendingRead,
     progress: RecoveryProgress,
-    mut received: mpsc::UnboundedReceiver<CompletionHandoff>,
+    mut received: mpsc::UnboundedReceiver<QueuedHandoff>,
     mut halt: watch::Receiver<bool>,
+    native: native::NativePort,
 ) {
     let mut kept: HashMap<Uuid, Kept> = HashMap::new();
     let mut admitted = 0_u64;
@@ -416,6 +437,31 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
                     entry.due = Instant::now() + RETRY;
                 }
             }
+        }
+    }
+}
+
+async fn deliver_one<C: WorkerChannel + Send + 'static>(
+    ops: &WorkerOps<C>,
+    pending: &PendingRead,
+    native: &native::NativePort,
+    queued: &QueuedHandoff,
+) -> bool {
+    let (Some(delivery), Some(fence)) = (native.live(), &queued.fence) else {
+        return attempt(ops, pending, &queued.handoff).await;
+    };
+    match fence.clone().scope(delivery.deliver(&queued.handoff)).await {
+        Ok(native::DeliveryResult::Settled) => true,
+        Ok(native::DeliveryResult::RetryWake) => false,
+        Err(error) if native::lost_authority(&error) => true,
+        Err(error) => {
+            tracing::warn!(
+                target: "gobby.agents",
+                run_id = %run_of(&queued.handoff),
+                error_class = native::error_class(&error),
+                "Native agent completion delivery will retry"
+            );
+            false
         }
     }
 }

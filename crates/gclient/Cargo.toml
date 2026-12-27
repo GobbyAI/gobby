@@ -50,6 +50,7 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+gobby-core = { path = "../gcore", features = ["activation-test-support"] }
 sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"

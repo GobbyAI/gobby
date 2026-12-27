@@ -410,7 +410,7 @@ async fn stage_terminal(
 
 /// The provider of the session's active agent run when its CLI reads nothing from its
 /// terminal.
-async fn headless_provider(
+pub async fn headless_provider(
     pool: &Pool,
     session_id: Uuid,
 ) -> Result<Option<String>, TransactionError> {

@@ -5,17 +5,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
 use gobby_comms::adapter::{AdapterError, ChannelAdapter, InboundMessage};
+use gobby_comms::attachment_send::operator::recorded_dm;
 use gobby_comms::attachments::tools::AttachmentTools;
 use gobby_comms::attachments::{
     BindingComms, BindingSession, ConversationBindings, TELEGRAM_AGENT_TARGETS,
 };
-use gobby_comms::inbound::{HubInboundSink, TranscribeError, Transcriber};
+use gobby_comms::inbound::{HubInboundSink, OperatorTarget, TranscribeError, Transcriber};
 use gobby_comms::inbound_access::{allowed_senders, evaluate_group_message};
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::polling::{InboundSink, SinkError};
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime};
 use gobby_comms::send::SendError;
 use gobby_comms::store::StoreError;
+use gobby_comms::telegram_actions::OperatorConversation;
 use gobby_comms::telegram_adapter::{
     CallbackAdmission, CallbackCandidate, CallbackGrant, ChannelConfigWriter, TelegramAdapter,
 };
@@ -24,16 +26,19 @@ use gobby_comms::telegram_fallback::{
 };
 use gobby_core::admission::Caller;
 use gobby_core::family::ConfigEpoch;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::events::StatusEffects;
+use gobby_sessions::mutate::StatusSink;
 use gobby_voice::stt::{SttEngine, TranscribeRequest, TranscriptionTask, whisper_engine};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
 use super::outbound::{NativeSend, Outgoing};
+use super::telegram::binding_result;
 use super::{NativeCommsInputs, RuntimeView};
 
 mod mirror_read;
@@ -61,6 +66,8 @@ pub(super) struct NativeOperator {
     inbound: OnceLock<Weak<HubInboundSink>>,
     builder: Option<Arc<TelegramAdapterBuilder>>,
     settled: Settled,
+    /// The status listener's queue, once a listener has been handed out.
+    transitions: OnceLock<mpsc::UnboundedSender<Transition>>,
 }
 
 impl NativeOperator {
@@ -96,6 +103,7 @@ impl NativeOperator {
             inbound: OnceLock::new(),
             builder: operator.telegram_adapter,
             settled: Settled::default(),
+            transitions: OnceLock::new(),
         });
         (
             owner,
@@ -168,6 +176,152 @@ impl NativeOperator {
             fallback_telegram_targets(&self.bindings, &scoped, &ended).await;
         }
     }
+
+    /// Drains the project's waiting messages, then rebinds or clears what the session held, in
+    /// Python's order. `deleted_project` places a session whose row is gone. The first failed
+    /// drain is returned once everything else has run.
+    async fn reconcile_status(
+        &self,
+        id: Uuid,
+        deleted_project: Option<Uuid>,
+    ) -> Result<(), SinkError> {
+        let Some(project) = BindingComms::session(self.store.as_ref(), id)
+            .await?
+            .and_then(|row| row.project_id)
+            .or(deleted_project)
+        else {
+            return Ok(());
+        };
+        let mut drained = Ok(());
+        for selected in self.store.view.active_channels() {
+            if operator_project(&selected.config) != Some(project) {
+                continue;
+            }
+            let result = match self.sink() {
+                Ok(sink) => {
+                    sink.idle_verified(&selected.config.name, selected.config.id)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            if result.is_err() {
+                tracing::error!(channel = %selected.config.id, error_kind = "drain", "failed to drain operator messages");
+            }
+            drained = drained.and(result);
+        }
+        let scoped = ProjectSessions {
+            store: &self.store,
+            project,
+        };
+        let ended = SessionEnded {
+            session_id: id,
+            project_id: Some(project),
+        };
+        fallback_telegram_targets(&self.bindings, &scoped, &ended).await;
+        drained
+    }
+
+    /// The sink of committed status effects. It only queues: one worker handles the transitions
+    /// in order, each under the lease it was committed under, so a transition that outlives its
+    /// lease writes nothing. Call it on the daemon's runtime, which the worker is spawned on.
+    pub(super) fn status_listener(self: &Arc<Self>) -> StatusSink {
+        let queue = self
+            .transitions
+            .get_or_init(|| {
+                let (queue, mut transitions) = mpsc::unbounded_channel::<Transition>();
+                let owner = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    while let Some(next) = transitions.recv().await {
+                        let Some(owner) = owner.upgrade() else { break };
+                        let work = owner.reconcile_status(next.session, Some(next.project));
+                        if next.lease.scope(work).await.is_err() {
+                            tracing::warn!(session = %next.session, "could not reconcile a session's status change");
+                        }
+                    }
+                });
+                queue
+            })
+            .clone();
+        let pool = Arc::clone(&self.store.pool);
+        Arc::new(move |effects: StatusEffects| {
+            let Some(transition) = effects.transition else {
+                return;
+            };
+            // A closed queue means the owner is gone, and nobody is left to reconcile for.
+            let _ = queue.send(Transition {
+                session: transition.session_id,
+                project: transition.project_id,
+                lease: FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence()),
+            });
+        })
+    }
+
+    pub(super) async fn attached_session(
+        &self,
+        channel: Uuid,
+        conversation: &str,
+    ) -> Result<Option<Uuid>, StoreError> {
+        binding_result(self.bindings.attached_session(channel, conversation).await)
+    }
+
+    /// The enrolled operator's direct conversation on the stored channel: `None` unless the
+    /// channel names one operator whose identity records a chat.
+    pub(super) async fn operator_conversation(
+        &self,
+        channel_name: &str,
+    ) -> Result<Option<OperatorConversation>, StoreError> {
+        let pool = &self.store.pool;
+        let Some(channel) = gobby_comms::store::channel_by_name(pool, channel_name)
+            .await?
+            .filter(|channel| channel.enabled && channel.channel_type == "telegram")
+        else {
+            return Ok(None);
+        };
+        let mut senders = allowed_senders(&channel.config_json).into_iter();
+        let (Some(sender), None) = (senders.next(), senders.next()) else {
+            return Ok(None);
+        };
+        let Some(operator) =
+            gobby_comms::store::inbound_identity(pool, channel.id, &sender).await?
+        else {
+            return Ok(None);
+        };
+        let Some(chat) = recorded_dm(&operator.metadata) else {
+            return Ok(None);
+        };
+        let conversation_id = format!("dm:{chat}");
+        Ok(Some(OperatorConversation {
+            session_id: self.attached_session(channel.id, &conversation_id).await?,
+            identity_id: Some(operator.identity.id),
+            conversation_id,
+        }))
+    }
+
+    pub(super) async fn reconcile_operator_target(
+        &self,
+        channel: &ChannelConfig,
+        conversation: &str,
+    ) -> Result<OperatorTarget, StoreError> {
+        let Some(project) = operator_project(channel) else {
+            return Ok(OperatorTarget::Nobody);
+        };
+        let sessions = ProjectSessions {
+            store: &self.store,
+            project,
+        };
+        let target = self
+            .bindings
+            .reconcile_operator(channel, Some(conversation), &sessions)
+            .await;
+        Ok(binding_result(target.map(Some))?.unwrap_or(OperatorTarget::Nobody))
+    }
+}
+
+/// One committed status change, with the lease it was committed under.
+struct Transition {
+    session: Uuid,
+    project: Uuid,
+    lease: FenceCapture,
 }
 
 impl OperatorIo for NativeOperator {
@@ -199,31 +353,7 @@ impl OperatorIo for NativeOperator {
     }
 
     fn session_status_changed(&self, id: Uuid) -> BoxFut<'_, Result<(), SinkError>> {
-        Box::pin(async move {
-            let Some(project) = BindingComms::session(self.store.as_ref(), id)
-                .await?
-                .and_then(|row| row.project_id)
-            else {
-                return Ok(());
-            };
-            let scoped = ProjectSessions {
-                store: &self.store,
-                project,
-            };
-            let ended = SessionEnded {
-                session_id: id,
-                project_id: Some(project),
-            };
-            fallback_telegram_targets(&self.bindings, &scoped, &ended).await;
-            let sink = self.sink()?;
-            for selected in self.store.view.active_channels() {
-                if operator_project(&selected.config) == Some(project) {
-                    sink.idle_verified(&selected.config.name, selected.config.id)
-                        .await?;
-                }
-            }
-            Ok(())
-        })
+        Box::pin(self.reconcile_status(id, None))
     }
 
     fn attachment_tools(&self) -> &AttachmentTools {

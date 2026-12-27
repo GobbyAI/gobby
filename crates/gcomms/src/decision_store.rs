@@ -302,7 +302,7 @@ impl DecisionStore for HubDecisionStore {
 
 /// `generation` as the `bigint` it is bound as, or [`StoreError::Generation`] naming the
 /// decision when it does not fit; checked before any statement.
-fn bound(decision_id: Uuid, generation: u64) -> Result<i64, StoreError> {
+pub(crate) fn bound(decision_id: Uuid, generation: u64) -> Result<i64, StoreError> {
     i64::try_from(generation).map_err(|_| StoreError::Generation(decision_id))
 }
 
@@ -320,7 +320,7 @@ fn bound_to_decision(callback: &CommsMessage, decision_id: Uuid) -> bool {
 }
 
 /// One guarded statement ending `RETURNING id` in its own transaction; whether it matched.
-async fn guarded(
+pub(crate) async fn guarded(
     pool: &Pool,
     statement: &str,
     params: &[&(dyn ToSql + Sync)],

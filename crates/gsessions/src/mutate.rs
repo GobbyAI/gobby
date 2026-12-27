@@ -21,7 +21,7 @@ use crate::store::{SELECT_SESSIONS, session_row};
 pub type StatusSink = Arc<dyn Fn(StatusEffects) + Send + Sync>;
 
 /// The worker op that tells Python communications about a committed transition.
-const STATUS_TRANSITION_OP: &str = "communications.session_status_transition";
+pub const STATUS_TRANSITION_OP: &str = "communications.session_status_transition";
 
 /// The variable Python writes when an expiry was only a guess about terminal ownership.
 pub(crate) const CONTESTED_TERMINAL_EXPIRY: &str = "contested_terminal_expiry";

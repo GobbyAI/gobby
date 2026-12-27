@@ -309,6 +309,7 @@ impl DoorHandlers<'_> {
                 owner_context: &owner_context,
                 caller: local_caller,
                 clear,
+                scan: &caller.scan,
             })
             .await?;
 
