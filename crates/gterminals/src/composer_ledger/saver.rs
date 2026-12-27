@@ -15,12 +15,17 @@ use super::{ComposerLedger, WriteGuard};
 
 const LOG_TARGET: &str = "gobby.terminals.composer";
 
+#[cfg(test)]
+mod tests;
+
 /// A generation's exclusive save lane, shared by the feed and control writes.
 pub struct ComposerSaver {
     owner: SyncMutex<Option<Arc<File>>>,
     lane: Arc<Mutex<Option<Snapshot>>>,
     ledger: Arc<Mutex<ComposerLedger>>,
     path: PathBuf,
+    #[cfg(test)]
+    before_publish: SyncMutex<Option<tests::PublicationBarrier>>,
 }
 
 impl ComposerSaver {
@@ -54,6 +59,8 @@ impl ComposerSaver {
             lane: Arc::new(Mutex::new(None)),
             ledger,
             path,
+            #[cfg(test)]
+            before_publish: SyncMutex::new(None),
         }))
     }
 
@@ -135,8 +142,14 @@ impl ComposerSaver {
             return Ok(());
         }
         let path = self.path.clone();
+        #[cfg(test)]
+        let before_publish = self.before_publish.lock().unwrap().take();
         tokio::task::spawn_blocking(move || {
             let _owner = owner;
+            #[cfg(test)]
+            if let Some(barrier) = before_publish {
+                barrier.wait()?;
+            }
             write_snapshot(&snapshot, &path)?;
             *lane = Some(snapshot);
             Ok(())

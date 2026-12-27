@@ -2,12 +2,27 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use anyhow::Result;
-use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead, HostEvent};
+use gobby_terminals::composer_ledger::saver::ComposerSaver;
+use gobby_terminals::composer_ledger::{
+    BlockReason, ComposerLedger, ComposerRead, HostEvent, HostResume,
+};
 use gobby_terminals::write::BatchRuntime;
 
 use super::*;
 
 const GAP: ComposerRead = ComposerRead::Blocked(BlockReason::Gap);
+
+struct SaverFixture {
+    saver: Arc<ComposerSaver>,
+    periodic: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SaverFixture {
+    fn drop(&mut self) {
+        self.saver.close();
+        self.periodic.abort();
+    }
+}
 
 struct SnapshotFixture {
     home: TempDir,
@@ -33,11 +48,15 @@ impl SnapshotFixture {
         })
     }
 
-    fn writer(&self, host: &FakeHost) -> NativeWrite {
-        NativeWrite::new(HostOptions {
+    async fn writer(&self, host: &FakeHost) -> Result<(NativeWrite, SaverFixture)> {
+        let saver = ComposerSaver::acquire(self.home.path(), Arc::clone(&self.ledger)).await?;
+        let periodic = saver.start_periodic(0.1)?;
+        let writer = NativeWrite::new(HostOptions {
             gobby_home: Some(self.home.path().to_owned()),
             ..host.options()
         })
+        .with_composer_saver(Arc::clone(&saver));
+        Ok((writer, SaverFixture { saver, periodic }))
     }
 
     fn read(&self, terminal: &Terminal) -> Result<ComposerRead> {
@@ -62,71 +81,12 @@ fn read_snapshot(path: &Path, terminal: Uuid) -> Result<ComposerRead> {
     Ok(ComposerLedger::load(path)?.read(&terminal.to_string()))
 }
 
-fn snapshot_at_cursor(seq: u64) -> ComposerLedger {
-    let mut ledger = ComposerLedger::default();
-    ledger.record_spawn("fixture-terminal", EPOCH);
-    ledger.observe_host_event(EPOCH, seq, HostEvent::Control, None, 0.0);
-    ledger
-}
-
-/// Negative control using the v1 codec with two uncoordinated callers.
-#[tokio::test]
-async fn composer_save_order_keeps_newest_cursor_after_waiter_cancellation() -> Result<()> {
-    const BOUND: Duration = Duration::from_secs(10);
-
-    let home = tempfile::tempdir()?;
-    let path = home.path().join("composer_ledger.json");
-    snapshot_at_cursor(40).save(&path)?;
-
-    let (captured, capture_seen) = tokio::sync::oneshot::channel();
-    let (publish, publication) = std::sync::mpsc::sync_channel(1);
-    let old_path = path.clone();
-    let mut older_publish = tokio::task::spawn_blocking(move || -> Result<()> {
-        let older = snapshot_at_cursor(41);
-        let _ = captured.send(());
-        publication.recv_timeout(BOUND)?;
-        older.save(&old_path)?;
-        Ok(())
-    });
-    tokio::time::timeout(BOUND, capture_seen).await??;
-    {
-        let mut waiter = std::pin::pin!(async { (&mut older_publish).await });
-        anyhow::ensure!(
-            futures_util::poll!(&mut waiter).is_pending(),
-            "old save is held"
-        );
-    }
-
-    let new_path = path.clone();
-    let newer_publish =
-        tokio::task::spawn_blocking(move || snapshot_at_cursor(43).save(&new_path)).await?;
-    let cursor_before_release =
-        ComposerLedger::load(&path).map(|ledger| ledger.host_cursor().map(|(_, seq)| seq));
-
-    publish.send(())?;
-    let older_publish = tokio::time::timeout(BOUND, older_publish).await??;
-    newer_publish?;
-    older_publish?;
-
-    assert_eq!(
-        ComposerLedger::load(&path)?.host_cursor(),
-        Some((EPOCH, 43)),
-        "a save whose caller was cancelled must not overwrite a newer cursor"
-    );
-    assert_eq!(
-        cursor_before_release?,
-        Some(40),
-        "a second save cannot publish while the captured save remains in flight"
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn composer_guard_next_save_persists_after_the_snapshot_path_recovers() -> Result<()> {
     let terminal = row(Some("retry-save"), Some(EPOCH));
     let fixture = SnapshotFixture::new(&[&terminal])?;
     let host = FakeHost::new(|_| ok());
-    let writer = fixture.writer(&host);
+    let (writer, _owner) = fixture.writer(&host).await?;
     let backup = fixture.obstruct()?;
 
     let input = step(Kind::Input, "fixture", false);
@@ -146,7 +106,7 @@ async fn composer_guard_save_failure_sends_no_frame_and_next_save_recovers() -> 
     let terminal = row(Some("save-failed"), Some(EPOCH));
     let fixture = SnapshotFixture::new(&[&terminal])?;
     let host = FakeHost::new(|_| ok());
-    let writer = fixture.writer(&host);
+    let (writer, _owner) = fixture.writer(&host).await?;
     let backup = fixture.obstruct()?;
 
     let input = step(Kind::Input, "fixture", false);
@@ -157,6 +117,7 @@ async fn composer_guard_save_failure_sends_no_frame_and_next_save_recovers() -> 
     );
     let failure = failed.expect_err("failed guard save must refuse the write");
     assert_eq!(failure.stage, Stage::None);
+    assert_eq!(failure.code, "composer_guard_unavailable");
     assert!(failure.detail.contains("nothing was typed"));
 
     fixture.restore(&backup)?;
@@ -178,7 +139,7 @@ async fn composer_guard_confirmed_write_without_event_survives_reload() -> Resul
     let terminal = row(Some("confirmed"), Some(EPOCH));
     let fixture = SnapshotFixture::new(&[&terminal])?;
     let host = FakeHost::new(|_| ok());
-    let writer = fixture.writer(&host);
+    let (writer, _owner) = fixture.writer(&host).await?;
     let result = writer
         .write(&terminal, &step(Kind::Input, "fixture", false))
         .await;
@@ -198,7 +159,7 @@ async fn composer_guard_uncertain_write_without_event_survives_reload() -> Resul
     let terminal = row(Some("uncertain"), Some(EPOCH));
     let fixture = SnapshotFixture::new(&[&terminal])?;
     let host = FakeHost::new(|_| Answer::Hangup);
-    let writer = fixture.writer(&host);
+    let (writer, _owner) = fixture.writer(&host).await?;
     let result = writer
         .write(&terminal, &step(Kind::Input, "fixture", false))
         .await;
@@ -218,7 +179,7 @@ async fn composer_guard_enter_refusal_keeps_the_delivered_text_blocked() -> Resu
     let terminal = row(Some("enter-gone"), Some(EPOCH));
     let fixture = SnapshotFixture::new(&[&terminal])?;
     let host = FakeHost::new(by_terminal);
-    let writer = fixture.writer(&host);
+    let (writer, _owner) = fixture.writer(&host).await?;
     let result = writer
         .write(&terminal, &step(Kind::Text, "fixture", true))
         .await;
@@ -253,7 +214,7 @@ async fn composer_guard_batch_persists_all_targets_before_dispatch() -> Result<(
         result["stage"] = json!("none");
         Answer::Reply(reply)
     });
-    let writer = fixture.writer(&host);
+    let (writer, _owner) = fixture.writer(&host).await?;
 
     let outcome = writer
         .write_batch(vec![
@@ -273,7 +234,14 @@ async fn composer_guard_batch_persists_all_targets_before_dispatch() -> Result<(
         "all targeted guards must be saved before the batch reaches the host"
     );
     assert_eq!(fixture.read(&delivered)?, GAP);
-    assert_eq!(fixture.read(&refused)?, ComposerRead::Empty);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while fixture.read(&refused)? != ComposerRead::Empty {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .expect("the definite refusal clears only its own guard")?;
     Ok(())
 }
 
@@ -295,7 +263,7 @@ async fn composer_guard_incomplete_batch_reply_keeps_every_guard() -> Result<()>
             }]
         }))
     });
-    let writer = fixture.writer(&host);
+    let (writer, _owner) = fixture.writer(&host).await?;
     let outcomes = writer
         .write_batch(vec![
             target("a", first.clone(), &[(Kind::Input, "a", 0)]),
@@ -321,7 +289,7 @@ async fn composer_guard_late_event_preserves_existing_release_semantics() -> Res
         let terminal = row(Some("late-event"), Some(EPOCH));
         let fixture = SnapshotFixture::new(&[&terminal])?;
         let host = FakeHost::new(move |request| if batch { batch_ok(request) } else { ok() });
-        let writer = fixture.writer(&host);
+        let (writer, _owner) = fixture.writer(&host).await?;
         let wire_method = if batch { "write_batch" } else { "write" };
         let result = if batch {
             writer
@@ -382,6 +350,66 @@ async fn composer_guard_late_event_preserves_existing_release_semantics() -> Res
 }
 
 #[tokio::test]
+async fn composer_guard_verified_write_settles_on_its_ordered_receipt() -> Result<()> {
+    let terminal = row(Some("verified"), Some(EPOCH));
+    let fixture = SnapshotFixture::new(&[&terminal])?;
+    let path = fixture.path.clone();
+    let terminal_id = terminal.id;
+    let at_dispatch = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&at_dispatch);
+    let host = FakeHost::new(move |_| {
+        *observed.lock().unwrap() = read_snapshot(&path, terminal_id).ok();
+        ok()
+    });
+    let (writer, _owner) = fixture.writer(&host).await?;
+    fixture.ledger.lock().await.resume_host(HostResume {
+        epoch: EPOCH,
+        seq: 0,
+        since: Some(0),
+        gap: false,
+        composer_floor: Some(0),
+        composer_gap: None,
+    });
+    let enter = step(Kind::Key, "enter", false);
+    let id = terminal.id.to_string();
+    let emit_event = async {
+        host.wait_for_request(|| !host.writes_to("verified").is_empty())
+            .await;
+        let writer_id = format!("fixture:{}", host.writes_to("verified")[0].connection);
+        ComposerLedger::observe_received_event(
+            &fixture.ledger,
+            EPOCH,
+            1,
+            HostEvent::ControlWrite {
+                terminal_id: &id,
+                connection_id: &writer_id,
+            },
+            0.0,
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(
+        writer.write_with_composer(&terminal, &enter, Some(Arc::clone(&fixture.ledger))),
+        emit_event
+    );
+    assert_eq!(result, Ok(Delivery::Delivered));
+    assert_eq!(*at_dispatch.lock().unwrap(), Some(GAP));
+    assert_eq!(
+        fixture.ledger.lock().await.read_for_delivery(&id),
+        ComposerRead::Empty
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while fixture.read(&terminal)? != ComposerRead::Empty {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .expect("ordered receipt settlement persisted")?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn composer_guard_invalid_snapshot_stays_blocked_and_unmodified() -> Result<()> {
     for invalid in [
         b"{not json".as_slice(),
@@ -391,7 +419,7 @@ async fn composer_guard_invalid_snapshot_stays_blocked_and_unmodified() -> Resul
         let fixture = SnapshotFixture::new(&[&terminal])?;
         std::fs::write(&fixture.path, invalid)?;
         let host = FakeHost::new(|_| ok());
-        let writer = fixture.writer(&host);
+        let (writer, _owner) = fixture.writer(&host).await?;
         let result = writer
             .write(&terminal, &step(Kind::Input, "fixture", false))
             .await;
@@ -407,17 +435,49 @@ async fn composer_guard_invalid_snapshot_stays_blocked_and_unmodified() -> Resul
 }
 
 #[tokio::test]
+async fn composer_guard_operator_can_move_unreadable_snapshot_aside() -> Result<()> {
+    let terminal = row(Some("recovered"), Some(EPOCH));
+    let fixture = SnapshotFixture::new(&[&terminal])?;
+    let invalid = b"{not json";
+    std::fs::write(&fixture.path, invalid)?;
+    let host = FakeHost::new(|_| ok());
+    let (writer, owner) = fixture.writer(&host).await?;
+    let input = step(Kind::Input, "fixture", false);
+    assert_eq!(
+        refusal(writer.write(&terminal, &input).await),
+        (Stage::None, "composer_guard_unavailable".into())
+    );
+    assert!(host.writes_to("recovered").is_empty());
+    drop(owner);
+    let preserved = fixture.path.with_extension("unreadable");
+    std::fs::rename(&fixture.path, &preserved)?;
+    let (writer, _owner) = fixture.writer(&host).await?;
+    assert_eq!(
+        writer.write(&terminal, &input).await,
+        Ok(Delivery::Delivered)
+    );
+    assert_eq!(host.writes_to("recovered").len(), 1);
+    assert_eq!(std::fs::read(&preserved)?, invalid);
+    assert_eq!(fixture.read(&terminal)?, GAP);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "subprocess entry point for composer_guard_killed_writer"]
 async fn composer_guard_child_entry() -> Result<()> {
     let mut terminal = row(Some("killed"), Some(EPOCH));
     terminal.id = std::env::var("TEST_COMPOSER_TERMINAL_ID")?.parse()?;
+    let home = PathBuf::from(std::env::var("TEST_COMPOSER_HOME")?);
+    let ledger = Arc::new(tokio::sync::Mutex::new(ComposerLedger::default()));
+    let saver = ComposerSaver::acquire(&home, ledger).await?;
     let writer = NativeWrite::new(HostOptions {
-        gobby_home: Some(std::env::var("TEST_COMPOSER_HOME")?.into()),
+        gobby_home: Some(home),
         socket_dir: std::env::var("TEST_COMPOSER_SOCKET_DIR")?.into(),
         machine_id: MACHINE.into(),
         write_ack_timeout: Duration::from_secs(60),
         ..HostOptions::default()
-    });
+    })
+    .with_composer_saver(saver);
     let result = writer
         .write(&terminal, &step(Kind::Input, "fixture", false))
         .await;

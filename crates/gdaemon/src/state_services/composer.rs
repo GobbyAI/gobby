@@ -9,6 +9,9 @@ use tokio::task::JoinHandle;
 
 use crate::wake_host::{ComposerFeed, NativeComposerLedger};
 
+#[cfg(test)]
+mod tests;
+
 const INTERVAL: &str = "terminal_host.composer_ledger_save_interval_seconds";
 
 pub(super) struct ComposerOwner {
