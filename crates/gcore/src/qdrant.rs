@@ -541,7 +541,8 @@ pub fn list_collections(config: &QdrantConfig) -> anyhow::Result<Vec<String>> {
     Ok(collections)
 }
 
-fn create_collection(
+/// Create a collection, verifying its schema if a concurrent creator won.
+pub fn create_collection(
     config: &QdrantConfig,
     collection: &str,
     schema: &VectorCollectionSchema,

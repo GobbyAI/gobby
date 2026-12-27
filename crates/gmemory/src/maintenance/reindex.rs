@@ -143,7 +143,7 @@ impl Maintenance {
         let points = if collection_exists {
             vectors.ids(project).await?
         } else {
-            vectors.ensure(&self.store, project).await?;
+            vectors.create_missing(&self.store, project).await?;
             Default::default()
         };
         if eligible && collection_exists && points == expected_ids {

@@ -87,20 +87,23 @@ impl Vectors {
         .await
     }
 
-    pub(super) async fn ensure(&self, store: &MemoryStore, project: Option<Uuid>) -> Result<()> {
+    pub(super) async fn create_missing(
+        &self,
+        store: &MemoryStore,
+        project: Option<Uuid>,
+    ) -> Result<()> {
         self.write(
             store,
             project,
             self.write_batch(store, |this| {
-                qdrant::ensure_collection(
+                qdrant::create_collection(
                     &this.config,
                     &this.collection,
-                    qdrant::VectorCollectionSchema {
+                    &qdrant::VectorCollectionSchema {
                         size: this.generation.binding.dim as usize,
                         distance: "Cosine".into(),
                     },
                 )
-                .map(drop)
                 .map_err(|_| FAILED)
             }),
         )
