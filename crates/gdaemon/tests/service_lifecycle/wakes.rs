@@ -486,6 +486,17 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
         assert!(!delivered_at(&daemon, message).is_null());
     }
     assert!(delivered_at(&daemon, &messages[2]).is_null());
+    let (status, duplicate) = post_hook_for_session(&daemon, &id, &tool, Some(&credentials))
+        .expect("the repeated Grok delivery answered");
+    assert_eq!(status, 200);
+    let duplicate = duplicate.to_string();
+    for message in &messages[..2] {
+        assert!(
+            !duplicate.contains(message),
+            "Grok repeated {message}: {duplicate}"
+        );
+    }
+    assert_eq!(briefing(), json!([]));
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }
@@ -831,6 +842,15 @@ fn native_mail_overlap_keeps_the_older_receipt_and_preserves_the_regular_receipt
     let delivered = delivered_at(&daemon, message);
     acknowledge(&home, &second, receipt);
     assert!(wait_until(WAIT, ack_consumed));
+    assert_eq!(delivered_at(&daemon, message), delivered);
+    let next = envelope_id(now_ms());
+    let (status, response) = post_hook_for_session(&daemon, &next, &envelope, Some(&credentials))
+        .expect("the hook following the successful retry answered");
+    assert_eq!(status, 200);
+    assert!(
+        !response.to_string().contains(message),
+        "repeated mailbox delivery: {response}"
+    );
     assert_eq!(delivered_at(&daemon, message), delivered);
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
