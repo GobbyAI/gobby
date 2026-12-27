@@ -50,12 +50,19 @@ fn isolated_a_rule_pass_reads_the_defaults_under_the_stored_values() {
         let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
         let other = json!({"fixture_other": 1});
         let off = json!({STRICT: false});
+        let no_object = json!([]);
         for (case, enabled, stored, decision) in [
             ("nothing stored", true, None, HookDecision::Block),
             (
                 "another key stored",
                 true,
                 Some(&other),
+                HookDecision::Block,
+            ),
+            (
+                "stored variables are no object",
+                true,
+                Some(&no_object),
                 HookDecision::Block,
             ),
             ("a stored value wins", true, Some(&off), HookDecision::Allow),
@@ -85,15 +92,18 @@ fn isolated_a_rule_pass_reads_the_defaults_under_the_stored_values() {
                     .await
                     .expect("seed the stored variables");
             }
-            let mut hook = event(SessionSource::Codex);
-            hook.event_type = HookEventType::BeforeTool;
-            hook.data.insert("tool_name".into(), json!("fixture_tool"));
-            let mut admission = Admission(0);
-            let outcome = driver
-                .evaluate(input(&mut hook, Some(SESSION), &classes, &mut admission))
-                .await
-                .expect("the pass completes");
-            assert_eq!(outcome.response.decision, decision, "{case}");
+            // No activation repair runs before a permission request.
+            for kind in [HookEventType::BeforeTool, HookEventType::PermissionRequest] {
+                let mut hook = event(SessionSource::Codex);
+                hook.event_type = kind;
+                hook.data.insert("tool_name".into(), json!("fixture_tool"));
+                let mut admission = Admission(0);
+                let outcome = driver
+                    .evaluate(input(&mut hook, Some(SESSION), &classes, &mut admission))
+                    .await
+                    .expect("the pass completes");
+                assert_eq!(outcome.response.decision, decision, "{case}, {kind:?}");
+            }
             let after: Option<Value> = client
                 .query_opt(
                     "SELECT variables FROM session_variables WHERE session_id = $1",
