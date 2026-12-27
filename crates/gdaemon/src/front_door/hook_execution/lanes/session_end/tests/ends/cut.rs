@@ -2772,7 +2772,6 @@ fn a_busy_live_end_stays_queued_when_the_holder_is_cut_before_commit() -> anyhow
 fn an_unconfirmed_managed_live_end_leaves_settlement_to_the_inbox_drain() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
-        bind_replay_pane(&fixture).await?;
         let original = std::fs::read(&queued)?;
         let mut unconfirmed: Value = serde_json::from_slice(&original)?;
         unconfirmed["response_capability"] = Value::Null;
@@ -2797,6 +2796,7 @@ fn an_unconfirmed_managed_live_end_leaves_settlement_to_the_inbox_drain() -> any
         assert!(queued.exists());
 
         std::fs::write(&queued, original)?;
+        bind_replay_pane(&fixture).await?;
         let drain = dead_replay(&fixture, None)?;
         assert_eq!(drain.pass().await?, (1, 0));
         assert!(!queued.exists());
