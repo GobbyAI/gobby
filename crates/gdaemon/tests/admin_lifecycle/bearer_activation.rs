@@ -12,10 +12,10 @@ use gobby_daemon::admin_lifecycle::ports::{
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use serde_json::json;
 
-use super::seat::{seat_bearer, with_credentials};
+use super::seat::{KEY, seat_bearer, seat_token, with_credentials};
 use super::{
-    Caller, Case, MANAGED_ACTIVATION_REFUSED, RESTART_PATH, RESTART_SUPERVISOR, Script, peer,
-    response_json,
+    Admission, Admitted, Caller, Case, MANAGED_ACTIVATION_REFUSED, RESTART_PATH,
+    RESTART_SUPERVISOR, Script, peer, response_json,
 };
 
 struct Liveness(bool);
@@ -135,6 +135,75 @@ async fn bearer_activation_dead_run_refused() {
     );
     assert!(decide.seen.lock().unwrap().is_empty());
     case.assert_no_port_call();
+}
+
+#[tokio::test]
+async fn bearer_activation_verifies_bearer_beside_api_key() {
+    for (token, code) in [
+        (seat_token(&[42; 32], 3600), "capability_invalid"),
+        (seat_token(&KEY, -30), "capability_expired"),
+    ] {
+        let decide = Decide::answering(Ok(CapabilityDecision::Allowed));
+        let case = case(Some(Arc::clone(&decide)), true);
+        let request = Request::post(RESTART_PATH)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let verdict = Admission::Admitted(api_key_caller());
+        let response = case.admit_with(request, verdict).await.expect_err(code);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{code}");
+        assert_eq!(
+            response_json(*response).await,
+            json!({"error": "Request rejected", "code": code})
+        );
+        assert!(decide.seen.lock().unwrap().is_empty(), "{code}");
+        case.assert_no_port_call();
+    }
+}
+
+fn api_key_caller() -> Admitted {
+    Admitted::ApiKey {
+        user_id: "user-1".into(),
+        machine_id: "machine-1".into(),
+        key_id: "key-1".into(),
+    }
+}
+
+#[tokio::test]
+async fn bearer_activation_rejects_foreign_session_selector() {
+    for (caller, status, body) in [
+        (
+            api_key_caller(),
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "Session selection requires a credential bound to that session",
+                "code": "session_requires_bound_credential"
+            }),
+        ),
+        (
+            Admitted::Agent(super::agent_claims()),
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "Request rejected", "code": "identity_mismatch"}),
+        ),
+    ] {
+        let decide = Decide::answering(Ok(CapabilityDecision::Allowed));
+        let case = case(Some(Arc::clone(&decide)), true);
+        let mut request = seat_bearer(Request::post(RESTART_PATH))
+            .body(Body::empty())
+            .unwrap();
+        request.headers_mut().insert(
+            "x-gobby-session-id",
+            axum::http::HeaderValue::from_static("other-session"),
+        );
+        let response = case
+            .admit_with(request, Admission::Admitted(caller))
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), status);
+        assert_eq!(response_json(*response).await, body);
+        assert!(decide.seen.lock().unwrap().is_empty());
+        case.assert_no_port_call();
+    }
 }
 
 #[tokio::test]
