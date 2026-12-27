@@ -2,9 +2,10 @@ use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::{Method, StatusCode},
-    middleware,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -61,7 +62,12 @@ pub(crate) fn invalidate_router<S: Clone + Send + Sync + 'static>(
     binding: MaintenanceBinding,
     ready: Option<ReadyState>,
 ) -> Router<S> {
-    let route = Router::new().route(INVALIDATE, post(invalidate));
+    let route = Router::new()
+        .route(INVALIDATE, post(invalidate))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&binding),
+            admit_maintenance_ready,
+        ));
     let route = if let Some(ready) = ready {
         route.route_layer(middleware::from_fn_with_state(ready, admit_ready))
     } else {
@@ -70,6 +76,17 @@ pub(crate) fn invalidate_router<S: Clone + Send + Sync + 'static>(
     route
         .route_layer(middleware::from_fn(admission::admit_operator))
         .with_state(binding)
+}
+
+async fn admit_maintenance_ready(
+    State(binding): State<MaintenanceBinding>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if binding.get().is_none() {
+        return not_ready().into_response();
+    }
+    next.run(request).await
 }
 
 async fn reconcile(
