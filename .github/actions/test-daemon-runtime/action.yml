@@ -1,0 +1,22 @@
+name: Install daemon test runtime
+description: Install SRT and the Linux tools used by the full-daemon tests
+
+runs:
+  using: composite
+  steps:
+    - name: Install Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: '24'
+
+    - name: Install Linux runtime tools
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends bubblewrap socat
+
+    - name: Install the pinned SRT runtime
+      shell: bash
+      run: |
+        : "${GOBBY_HOME:?Set the isolated Gobby home before installing SRT}"
+        uv run --no-sync python -c 'from gobby.cli.install_setup_srt import install_srt_runtime; print(install_srt_runtime())'
