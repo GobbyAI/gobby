@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary
 
@@ -136,26 +137,7 @@ async def _await_dispatch[T](
 async def dispatch_mailbox_wake(
     dispatcher: WakeDispatcherProtocol, session_id: str
 ) -> dict[str, Any]:
-    """Bound the existing singleton entry point without changing its routing."""
-    if not isinstance(dispatcher, WakeDispatcher):
-        return normalize_live_wake_result(await dispatcher.dispatch_live_wake(session_id))
-
-    async def dispatch() -> dict[str, Any]:
-        result = await dispatcher.dispatch_live_wake(session_id)
-        if result.get("indeterminate") is True:
-            _cancel_pending_retries(dispatcher, session_id)
-        return result
-
-    attempt = _DispatchAttempt((session_id,))
-    deadline = asyncio.get_running_loop().time() + wake_dispatch_timeout_seconds(dispatcher)
-    result = await _await_dispatch(dispatch(), attempt, deadline)
-    if result is None:
-        result = _deadline_result(session_id, started=bool(attempt.started))
-        if attempt.started:
-            _cancel_pending_retries(dispatcher, session_id)
-        else:
-            dispatcher._schedule_wake_followup(session_id, result)
-    return normalize_live_wake_result(result)
+    return normalize_live_wake_result(await dispatcher.dispatch_live_wake(session_id))
 
 
 @contextmanager
@@ -317,7 +299,21 @@ async def dispatch_live_wakes(
     fallback_ready: asyncio.Future[dict[str, None]] = loop.create_future()
 
     async def dispatch_fallback(session_id: str) -> None:
-        results[session_id] = await _bounded_fallback(dispatcher, session_id, deadline)
+        try:
+            results[session_id] = await dispatch_bounded_wake(
+                dispatcher,
+                session_id,
+                partial(dispatcher._dispatch_live_wake_unlocked, session_id),
+                deadline=deadline,
+            )
+        except Exception as exc:
+            logger.warning("Wake dispatch failed for session %s", session_id, exc_info=True)
+            results[session_id] = wake_failure(
+                session_id,
+                method=None,
+                error_code="wake_dispatch_failed",
+                error_message=str(exc) or type(exc).__name__,
+            )
 
     async def start_fallbacks(group: asyncio.TaskGroup) -> None:
         for session_id in await fallback_ready:
@@ -451,33 +447,55 @@ async def dispatch_mailbox_retry(
     dispatcher: WakeDispatcher, session_id: str, *, on_locked: Callable[[], None] | None = None
 ) -> dict[str, Any]:
     """Retry an unread mailbox through the same bounded dispatch as a fallback."""
-    deadline = asyncio.get_running_loop().time() + wake_dispatch_timeout_seconds(dispatcher)
-    return await _bounded_fallback(
-        dispatcher, session_id, deadline, require_unread=True, on_locked=on_locked
+    return await dispatch_bounded_wake(
+        dispatcher,
+        session_id,
+        partial(dispatcher._dispatch_live_wake_unlocked, session_id, require_unread=True),
+        except_retry=asyncio.current_task(),
+        on_locked=on_locked,
     )
 
 
-async def _bounded_fallback(
+async def dispatch_bounded_wake(
     dispatcher: WakeDispatcher,
     session_id: str,
-    deadline: float,
+    send: Callable[[], Awaitable[dict[str, Any]]],
     *,
-    require_unread: bool = False,
+    deadline: float | None = None,
+    except_retry: asyncio.Task[Any] | None = None,
     on_locked: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    # Each fallback obtains its own session and composer locks and re-reads state.
+    """Bound a singleton attempt without interrupting a write that may have started."""
+    if deadline is None:
+        deadline = asyncio.get_running_loop().time() + wake_dispatch_timeout_seconds(dispatcher)
     attempt = _DispatchAttempt((session_id,))
-    retry_task = asyncio.current_task() if require_unread else None
-    if asyncio.get_running_loop().time() < deadline:
-        result = await _await_dispatch(
-            _send_fallback(dispatcher, session_id, require_unread, retry_task, on_locked),
-            attempt,
-            deadline,
-        )
-        if result is not None:
-            return result
+
+    async def dispatch() -> dict[str, Any]:
+        try:
+            async with _session_lock(dispatcher, session_id):
+                if on_locked is not None:
+                    on_locked()
+                result = await send()
+        except Exception:
+            if not attempt.started:
+                raise
+            logger.warning("Wake failed after a write for session %s", session_id, exc_info=True)
+            result = {
+                "session_id": session_id,
+                "delivered": False,
+                "method": "live_wake",
+                "indeterminate": True,
+                "error_message": "Wake dispatch failed after a write may have started",
+            }
+        if result.get("indeterminate") is True:
+            _cancel_pending_retries(dispatcher, session_id, except_task=except_retry)
+        return result
+
+    result = await _await_dispatch(dispatch(), attempt, deadline)
+    if result is not None:
+        return result
     if attempt.started:
-        _cancel_pending_retries(dispatcher, session_id, except_task=retry_task)
+        _cancel_pending_retries(dispatcher, session_id, except_task=except_retry)
     return _deadline_result(session_id, started=bool(attempt.started))
 
 
@@ -540,34 +558,3 @@ async def _send_batch(
             )
         normalized.append(result)
     return normalized
-
-
-async def _send_fallback(
-    dispatcher: WakeDispatcher,
-    session_id: str,
-    require_unread: bool,
-    retry_task: asyncio.Task[Any] | None,
-    on_locked: Callable[[], None] | None,
-) -> dict[str, Any]:
-    try:
-        async with _session_lock(dispatcher, session_id):
-            if on_locked is not None:
-                on_locked()
-            result = await dispatcher._dispatch_live_wake_unlocked(
-                session_id, require_unread=require_unread
-            )
-            if result.get("indeterminate") is True:
-                _cancel_pending_retries(dispatcher, session_id, except_task=retry_task)
-            return result
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        if require_unread:
-            raise
-        logger.warning("Wake dispatch failed for session %s", session_id, exc_info=True)
-        return wake_failure(
-            session_id,
-            method=None,
-            error_code="wake_dispatch_failed",
-            error_message=str(exc) or type(exc).__name__,
-        )

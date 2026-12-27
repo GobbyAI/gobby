@@ -348,7 +348,9 @@ async def test_deadline_followup_also_releases_the_session_lock(
     retry_backoff = asyncio.Event()
     wait_for_probe = asyncio.Event()
 
-    async def stuck_probe(_session_id: str, *, require_unread: bool = False) -> dict[str, Any]:
+    async def stuck_probe(
+        _session_id: str, *, require_unread: bool = False, **_kwargs: Any
+    ) -> dict[str, Any]:
         try:
             await wait_for_probe.wait()
         finally:
@@ -408,6 +410,92 @@ async def test_deferred_refresh_releases_the_session_lock_at_the_dispatch_deadli
     assert not dispatcher._live_wake_locks[SLOW_ID].locked()
     refresh.assert_awaited_once_with(SLOW_ID)
     probe.assert_awaited_once_with(SLOW_ID, require_unread=True)
+    followup.assert_called_once()
+    assert followup.call_args.args[1]["skipped"] == "wake_dispatch_deadline"
+
+
+@pytest.mark.asyncio
+async def test_retry_stops_after_recording_a_started_write_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
+    wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_ms)
+    retry_result: list[dict[str, Any]] = []
+    dispatch_retry = wake_batch.dispatch_mailbox_retry
+
+    async def write(*_args: Any, **_kwargs: Any) -> None:
+        wake_batch.mark_wake_dispatch([SLOW_ID])
+
+    async def retry(dispatcher: WakeDispatcher, session_id: str) -> dict[str, Any]:
+        result = await dispatch_retry(dispatcher, session_id)
+        retry_result.append(result)
+        return result
+
+    sender = AsyncMock(side_effect=write)
+    record = AsyncMock(side_effect=RuntimeError("wake record failed"))
+    backoff = AsyncMock(side_effect=[None, AssertionError("a started write cannot retry")])
+    monkeypatch.setattr(dispatcher, "_terminal_sender", sender)
+    monkeypatch.setattr(dispatcher, "_record_live_wake", record)
+    monkeypatch.setattr(dispatcher, "_should_send_live_wake", AsyncMock(return_value=True))
+    monkeypatch.setattr(dispatcher, "_composer_retry_wait", backoff)
+    monkeypatch.setattr("gobby.events.wake.target_gate", AsyncMock(return_value=None))
+    monkeypatch.setattr(wake_batch, "dispatch_mailbox_retry", retry)
+
+    await asyncio.wait_for(dispatcher._retry_withheld_wake(SLOW_ID), 4)
+
+    (outcome,) = retry_result
+    assert outcome["indeterminate"] is True
+    sender.assert_awaited_once()
+    record.assert_awaited_once()
+    backoff.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["focus-release", "completion"])
+async def test_singleton_followup_routes_release_the_lock_at_deadline(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
+    wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_ms)
+    cancelled = asyncio.Event()
+    wait_for_probe = asyncio.Event()
+
+    async def stuck_probe(_session_id: str, **_kwargs: Any) -> dict[str, Any]:
+        try:
+            await wait_for_probe.wait()
+        finally:
+            cancelled.set()
+        raise AssertionError("the stuck probe should be cancelled")
+
+    probe = AsyncMock(side_effect=stuck_probe)
+    followup = MagicMock()
+    monkeypatch.setattr(dispatcher, "_dispatch_live_wake_unlocked", probe)
+    monkeypatch.setattr(dispatcher, "_schedule_wake_followup", followup)
+
+    if route == "focus-release":
+        dispatcher._focus_holds["terminal"] = {SLOW_ID}
+        dispatcher.release_focus_hold("terminal")
+        (task,) = dispatcher._focus_releases
+        await asyncio.wait_for(task, 4)
+        assert probe.await_args.kwargs["require_unread"] is True
+    else:
+        persist = AsyncMock(return_value=True)
+        monkeypatch.setattr("gobby.events.wake.persist_completion_notification", persist)
+        result = await asyncio.wait_for(
+            dispatcher.wake(
+                SLOW_ID, "completed", {}, bypass_debounce=True, prompt="Review completion"
+            ),
+            4,
+        )
+        assert result["ism_persisted"] is True
+        assert result["decline_reason"] == "wake_dispatch_deadline"
+        assert probe.await_args.kwargs["bypass_debounce"] is True
+        assert probe.await_args.kwargs["prompt"] == "Review completion"
+        persist.assert_awaited_once()
+
+    await asyncio.wait_for(cancelled.wait(), 2)
+    assert not dispatcher._live_wake_locks[SLOW_ID].locked()
+    probe.assert_awaited_once()
     followup.assert_called_once()
     assert followup.call_args.args[1]["skipped"] == "wake_dispatch_deadline"
 

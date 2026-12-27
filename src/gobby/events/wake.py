@@ -314,20 +314,22 @@ class WakeDispatcher:
         require_unread: bool = False,
     ) -> dict[str, Any]:
         """Send a live wake signal after durable mailbox storage is complete."""
+        from gobby.events.wake_batch import dispatch_bounded_wake
+
         self._require_owner_loop()
-        lock = self._live_wake_locks.get(session_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._live_wake_locks[session_id] = lock
-        async with lock:
-            result = await self._dispatch_live_wake_unlocked(
+        result = await dispatch_bounded_wake(
+            self,
+            session_id,
+            partial(
+                self._dispatch_live_wake_unlocked,
                 session_id,
                 bypass_debounce=bypass_debounce,
                 prompt=prompt,
                 require_unread=require_unread,
-            )
-            self._schedule_wake_followup(session_id, result)
-            return normalize_live_wake_result(result)
+            ),
+        )
+        self._schedule_wake_followup(session_id, result)
+        return normalize_live_wake_result(result)
 
     async def dispatch_live_wakes(
         self,
