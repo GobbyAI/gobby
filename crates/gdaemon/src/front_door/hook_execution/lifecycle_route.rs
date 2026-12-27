@@ -148,9 +148,10 @@ impl HookExecution {
                 }
                 (done.response, Some(done.staged))
             }
-            Err(DispatchError::Rule(error)) => {
-                (failed_pass(&pool, &event, Some(row.id), error).await?, None)
-            }
+            Err(DispatchError::Rule(error)) => (
+                failed_pass(&pool, &event, Some(row.id), deadline, error).await?,
+                None,
+            ),
             Err(error) => return Err(failed(format!("lifecycle dispatch failed: {error:?}"))),
         };
         // _lifecycle.py:261-299: a pass that does not allow returns before its effects ship.

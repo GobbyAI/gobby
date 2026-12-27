@@ -115,7 +115,7 @@ impl RecoveryJobs {
             }
         }
         let deadline = tokio::time::Instant::now() + delay;
-        tasks.spawn(FenceCapture::carry(async move {
+        tasks.spawn(FenceCapture::carry_apart(async move {
             tokio::time::sleep_until(deadline).await;
             job.await;
         }));

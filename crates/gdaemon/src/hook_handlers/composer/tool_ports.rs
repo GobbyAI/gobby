@@ -251,6 +251,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
             .await
             .map_err(|error| match error {
                 SkillInterceptionError::Unavailable => BeforeToolSkillError::Unavailable,
+                SkillInterceptionError::Unreadable(_) => BeforeToolSkillError::Unreadable,
                 SkillInterceptionError::Handler(error) => BeforeToolSkillError::Handler(error),
             })
         })

@@ -18,13 +18,14 @@ use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::event::{
-    HookDecision, HookEventType, SessionSource, TurnDisposition, WaitKind, WaitResolution,
+    HookDecision, HookEventType, HookResponse, SessionSource, TurnDisposition, WaitKind,
+    WaitResolution,
 };
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use super::super::super::failures::failed_pass;
+use super::super::super::failures;
 #[cfg(unix)]
 use super::super::tool_attribution::LaneShellLedger;
 use super::super::{TurnComposer, composer_without_worker};
@@ -192,6 +193,17 @@ fn tool_event(kind: HookEventType, data: Value) -> HookEvent {
         metadata: Map::new(),
         lifecycle: Default::default(),
     }
+}
+
+/// The door's answer to `error` with time left in the delivery.
+async fn failed_pass(
+    pool: &Pool,
+    event: &HookEvent,
+    session: Option<Uuid>,
+    error: DriverError,
+) -> anyhow::Result<HookResponse> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    Ok(failures::failed_pass(pool, event, session, deadline, error).await?)
 }
 
 #[test]
@@ -382,7 +394,7 @@ fn task_binding_start_on_another_execution_machine_is_a_handler_error() -> anyho
             .task_binding(owner(), &before, true)
             .await
         {
-            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+            Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable { message })) => {
                 assert_eq!(message, SNAPSHOT_UNAVAILABLE);
             }
             other => anyhow::bail!("expected the snapshot handler error, got {other:?}"),
@@ -420,7 +432,9 @@ fn task_binding_start_refuses_a_session_that_no_longer_matches_its_admission() -
                 .task_binding(owner(), &before, true)
                 .await
             {
-                Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+                Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable {
+                    message,
+                })) => {
                     assert_eq!(message, SNAPSHOT_UNAVAILABLE, "{change}");
                 }
                 other => anyhow::bail!("{change}: expected the handler error, got {other:?}"),
@@ -479,7 +493,13 @@ fn store_failure_warns_once(kind: HookEventType, start: bool) -> anyhow::Result<
         drop(guard);
 
         match answer {
-            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+            // Only a call whose binding could not start is refused.
+            Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable { message }))
+                if start =>
+            {
+                assert_eq!(message, STORE_UNAVAILABLE);
+            }
+            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) if !start => {
                 assert_eq!(message, STORE_UNAVAILABLE);
             }
             other => anyhow::bail!("expected the store handler error, got {other:?}"),

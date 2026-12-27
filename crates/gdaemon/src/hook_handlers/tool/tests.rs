@@ -16,6 +16,7 @@ enum Fault {
     Grok,
     Turn,
     SkillUnavailable,
+    SkillUnreadable,
     SkillUnexpected,
     Progress,
     BindingRefused,
@@ -161,6 +162,8 @@ impl BeforeToolPorts for Ports {
         ));
         let outcome = if self.faults.contains(&Fault::SkillUnavailable) {
             Err(BeforeToolSkillError::Unavailable)
+        } else if self.faults.contains(&Fault::SkillUnreadable) {
+            Err(BeforeToolSkillError::Unreadable)
         } else {
             self.effect(Fault::SkillUnexpected)
                 .map(|()| self.skill.clone())
@@ -522,6 +525,21 @@ async fn before_tool_skill_routes_native_or_short_circuits_on_resolution_fault()
         }
         check(tool("Skill"), ports, expected, &trace).await;
     }
+    let mut refused = ordinary_trace("Skill");
+    refused.truncate(2);
+    refused.extend([
+        Call::Skill(Map::new(), Some(PROJECT.into()), Some(SESSION)),
+        Call::Turn(BeforeToolTurn::Finish),
+    ]);
+    check(
+        tool("Skill"),
+        Ports::bound().fault(Fault::SkillUnreadable),
+        Err(HandlerError::SeamUnavailable {
+            message: "installed skills unreadable".into(),
+        }),
+        &refused,
+    )
+    .await;
     let ports = Ports {
         skill: Some(allow()),
         ..Ports::bound()

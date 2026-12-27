@@ -14,7 +14,7 @@ mod row;
 mod session;
 mod transaction;
 
-pub use fence::FenceCapture;
+pub use fence::{FenceCapture, LimitedTurn};
 pub use listen::{ListenError, NotificationListener};
 pub use refusal::statement_refusal;
 pub use row::{FromRow, RowError};

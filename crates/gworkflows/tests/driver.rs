@@ -1577,6 +1577,34 @@ async fn failed_load_off_stop_runs_the_pass_without_merging() {
     assert_eq!(total, 1);
 }
 
+// Documented difference to hooks.py:387-412: empty variables would skip the session's rules, so a
+// tool decision refuses where Python continues.
+#[tokio::test]
+async fn failed_load_refuses_a_tool_decision() {
+    for kind in [HookEventType::BeforeTool, HookEventType::PermissionRequest] {
+        let probe = Arc::new(Probe::default());
+        let (driver, _) = failed_load_subject(&probe, DriverError::SeamUnavailable);
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let mut hook = event(SessionSource::Codex);
+        hook.event_type = kind;
+        let mut admission = Admission(0);
+        let result = driver
+            .evaluate(input(
+                &mut hook,
+                Some(Uuid::from_u128(115)),
+                &classes,
+                &mut admission,
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::StopLoadFailure)),
+            "{kind:?}"
+        );
+        assert_eq!(admission.0, 1, "{kind:?}");
+        assert!(probe.trace().is_empty(), "{kind:?}");
+    }
+}
+
 // hooks.py:385-386: a database timeout re-raises on every event, before the stop branch.
 #[tokio::test]
 async fn load_deadline_off_stop_is_not_a_continue() {

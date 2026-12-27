@@ -34,10 +34,12 @@ use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
 use gobby_ingress::pipeline::ordering::HookManager;
 use gobby_ingress::pipeline::receipt::{ReceiptPreparation, UnboundReceiptPreparation};
+use gobby_ingress::sessions::credential_settlement::is_session_end_hook;
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_workflows::engine::driver::AdmissionRelease;
+use gobby_workflows::engine::eval_context::RuleConfig;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
@@ -67,7 +69,7 @@ mod steps;
 use answer::{LaneHold, broadcast};
 use binding_reads::{bound_session, proven_session};
 pub use failures::project_error;
-use failures::{failed, failed_pass, registration_error, unavailable};
+use failures::{NO_ANSWER, failed, failed_pass, registration_error, unavailable};
 use lanes::{LaneHandles, Lanes, SweepMode};
 pub use ports::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsFactory, CodexObservationsPort,
@@ -152,8 +154,12 @@ impl HookExecution {
     }
 
     /// Runs one delivery. A session end that a stop still waits for at its bound is dropped
-    /// there and answers `Unavailable`, so it settles nothing and is replayed. Each transaction
-    /// of the delivery, and of the work it leaves running, ends within `hooks.adapter_timeout`.
+    /// there and answers `Unavailable`, so it settles nothing and is replayed.
+    ///
+    /// The database steps of a live tool decision end `hooks.blocking_call_reserve` before the
+    /// delivery's deadline, so a refusal still reaches the client. Each transaction of a session
+    /// end may take `hooks.adapter_timeout`. The transactions of any other delivery share that
+    /// time, and each still gets the reserve once it is used up.
     async fn adapt(
         &self,
         delivery: AdmittedDelivery,
@@ -161,6 +167,10 @@ impl HookExecution {
         proven: &mut Option<ProvenClaim>,
         replay: Option<Detached>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let deadline = delivery.deadline;
+        let source = delivery.envelope.source.clone();
+        let hook_type = delivery.envelope.hook_type.clone();
+        let live = !delivery.replayed && replay.is_none();
         let stop = self.door().map(|door| &door.lanes.handles().stop);
         // Outlives the delivery's future, so the stop waits until all of it is gone.
         let end = OnceLock::new();
@@ -183,11 +193,28 @@ impl HookExecution {
         let Some(pool) = self.context.serve_pool() else {
             return run.await;
         };
-        FenceCapture::current_for(&pool)
-            .unwrap_or_else(|| pool.capture_fence())
-            .with_transaction_limit(gobby_ingress::adapter_timeout(&self.context))
-            .scope(run)
-            .await
+        let limit = gobby_ingress::adapter_timeout(&self.context);
+        let reserve = RuleConfig::from_values(&self.context.config_epoch().active_values)
+            .blocking_call_reserve;
+        let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+        let capture = if live && is_tool_decision(&source, &hook_type) {
+            let cutoff = deadline.checked_sub(reserve).unwrap_or_else(Instant::now);
+            capture.with_cutoff(cutoff.into(), limit)
+        } else if is_session_end_hook(&source, &hook_type) {
+            capture.with_transaction_limit(limit)
+        } else {
+            capture.with_shared_limit(limit, reserve)
+        };
+        let outcome = capture.clone().scope(run).await;
+        if capture.shared_limit_used_up() {
+            tracing::warn!(
+                target: "gobby.hooks",
+                %source,
+                %hook_type,
+                "the hook's transactions used up the time they share"
+            );
+        }
+        outcome
     }
 
     /// `end` holds the stop from before a session end's first rule until the delivery is over.
@@ -263,27 +290,32 @@ impl HookExecution {
                 proven: false,
             }
         } else {
-            let agent = verified_agent.as_ref();
-            let header = platform_session_id.as_deref();
-            let moved = run_session::admit(&pool, &rows, &caller, agent, header, &envelope).await?;
-            // Only Claude's compact start is held, under its conversation.
-            if let Some(moved) = moved
-                && kind == AdapterKind::ClaudeCode
-                && let Some(door) = self.door()
-            {
-                door.manager
-                    .carry_compaction(&moved.from, &moved.to, moved.project);
-            }
-            let lane = self.door().map(|door| door.lanes.session_start());
-            (*proven, seat) = claim(&pool, &rows, lane, &caller, &mut envelope).await?;
-            attributed_session(
-                &pool,
-                &rows,
-                verified_agent.as_ref(),
-                platform_session_id,
-                &envelope.input_data,
-            )
-            .await?
+            FenceCapture::cut(async {
+                let agent = verified_agent.as_ref();
+                let header = platform_session_id.as_deref();
+                let moved =
+                    run_session::admit(&pool, &rows, &caller, agent, header, &envelope).await?;
+                // Only Claude's compact start is held, under its conversation.
+                if let Some(moved) = moved
+                    && kind == AdapterKind::ClaudeCode
+                    && let Some(door) = self.door()
+                {
+                    door.manager
+                        .carry_compaction(&moved.from, &moved.to, moved.project);
+                }
+                let lane = self.door().map(|door| door.lanes.session_start());
+                (*proven, seat) = claim(&pool, &rows, lane, &caller, &mut envelope).await?;
+                attributed_session(
+                    &pool,
+                    &rows,
+                    verified_agent.as_ref(),
+                    platform_session_id,
+                    &envelope.input_data,
+                )
+                .await
+            })
+            .await
+            .map_err(|_| unavailable(NO_ANSWER))??
         };
         let mutation_scope = replay.and_then(|replay| replay.binding().mutation_scope());
         let replay_row = match mutation_scope {
@@ -340,7 +372,7 @@ impl HookExecution {
                     &external_id,
                     SessionSource::Codex,
                 )
-                .await
+                .await?
             }
         } else {
             None
@@ -781,7 +813,9 @@ impl HookExecution {
         if !root.is_absolute() {
             return None;
         }
-        let row = bound_session(rows, header, hub, &external_id, source).await?;
+        let row = bound_session(rows, header, hub, &external_id, source)
+            .await
+            .ok()??;
         let path = PathBuf::from(row.transcript_path?);
         let parts: Vec<&str> = path
             .strip_prefix(&root)

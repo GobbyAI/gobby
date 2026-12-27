@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use tokio_postgres::IsolationLevel;
 use tokio_postgres::error::DbError;
 
-use super::super::fence::Binding;
+use super::super::fence::{Binding, in_turn};
 use super::super::{DedicatedSession, Pool};
 use super::{
     Callback, Finalization, IN_TRANSACTION_CALLBACK, LockTarget, Transaction, TransactionError,
@@ -43,13 +43,15 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        let limit = self.limit_from_now();
+        let fence = self.bound_fence(true)?;
+        let turn = self.limited_turn()?;
+        let limit = turn.deadline();
         let terms = Terms {
             local: None,
             deadline: limit,
             limit,
             finalization: None,
-            fence: self.bound_fence(true)?,
+            fence,
             lock: None,
         };
         let mut value = None;
@@ -58,6 +60,7 @@ impl Pool {
         let callbacks = self
             .run_open(session.client_mut(), &mut unsettled, &mut value, terms, f)
             .await?;
+        drop(turn);
         run_callbacks(callbacks);
         Ok(value.expect("committed callback result"))
     }
@@ -140,7 +143,8 @@ impl Pool {
             if let Some(target) = lock {
                 transaction.acquire_lock_inner(target, deadline).await?;
             }
-            match IN_TRANSACTION_CALLBACK.scope((), f(&mut transaction)).await {
+            let body = in_turn(limit, f(&mut transaction));
+            match IN_TRANSACTION_CALLBACK.scope((), body).await {
                 Ok(_) if transaction.failed.load(Ordering::Relaxed) => {
                     Err(TransactionError::Aborted.into())
                 }

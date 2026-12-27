@@ -30,9 +30,22 @@ fn handler(message: &str) -> BeforeToolOwnershipError {
     })
 }
 
+/// The refusal of a call whose binding could not start: unlike [`handler`]'s, it stops the tool.
+/// Documented difference: Python lets the call run without a binding.
+fn not_started(message: &str) -> BeforeToolOwnershipError {
+    BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable {
+        message: message.into(),
+    })
+}
+
+fn store_unavailable(session: Uuid, error: SessionVariableError) -> BeforeToolOwnershipError {
+    warn_store_failure(session, error);
+    handler(STORE_UNAVAILABLE)
+}
+
 /// Log a failed binding write by its class alone: the error itself can carry SQL, a server
 /// message or variable names.
-fn store_unavailable(session: Uuid, error: SessionVariableError) -> BeforeToolOwnershipError {
+fn warn_store_failure(session: Uuid, error: SessionVariableError) {
     let error_class = match error {
         SessionVariableError::Transaction(TransactionError::Pool(error)) => {
             postgres_error_class(&ProbeError::Pool(error))
@@ -45,7 +58,6 @@ fn store_unavailable(session: Uuid, error: SessionVariableError) -> BeforeToolOw
         SessionVariableError::Undeclared(_) => "undeclared variable".into(),
     };
     tracing::warn!(session_id = %session, %error_class, "Failed to update the task tool binding");
-    handler(STORE_UNAVAILABLE)
 }
 
 pub(super) fn bind(_handles: &LaneHandles) {}
@@ -104,8 +116,13 @@ impl ToolServices for LaneToolServices<'_> {
                 // Hardening with no Python counterpart: the session's checkouts resolve on
                 // another machine than this delivery's trusted one, the session no longer matches
                 // its admission, or the snapshot failed, so nothing is admitted or written.
-                Ok(BindingStart::CheckoutSnapshotUnavailable) => Err(handler(SNAPSHOT_UNAVAILABLE)),
-                Err(error) => Err(store_unavailable(owner.session, error)),
+                Ok(BindingStart::CheckoutSnapshotUnavailable) => {
+                    Err(not_started(SNAPSHOT_UNAVAILABLE))
+                }
+                Err(error) => {
+                    warn_store_failure(owner.session, error);
+                    Err(not_started(STORE_UNAVAILABLE))
+                }
             }
         })
     }

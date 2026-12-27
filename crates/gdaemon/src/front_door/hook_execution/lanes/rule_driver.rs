@@ -231,7 +231,7 @@ impl RuleDriver for DoorRuleDriver<'_> {
                     Ok(outcome) => outcome,
                     // `failed_pass` fails only to have a timeout retried.
                     Err(error) => decided(
-                        failed_pass(&self.lanes.handles.pool, event, session_id, error)
+                        failed_pass(&self.lanes.handles.pool, event, session_id, deadline, error)
                             .await
                             .map_err(|_| DriverError::DeadlineExceeded)?,
                     ),

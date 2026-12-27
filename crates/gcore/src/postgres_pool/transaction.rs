@@ -682,7 +682,9 @@ impl Pool {
         E: From<TransactionError>,
     {
         self.transaction_inner(None, Some(deadline), None, lock, false, async |txn| {
-            txn.statement_deadline = Some(deadline);
+            // The limit in force may end it earlier.
+            let limit = txn.statement_deadline.unwrap_or(deadline);
+            txn.statement_deadline = Some(limit.min(deadline));
             f(&*txn).await
         })
         .await
@@ -840,15 +842,12 @@ impl Pool {
     {
         // Bound before the checkout wait: work admitted under one binding keeps it.
         let fence = self.bound_fence(fence_required)?;
-        // An explicit deadline is the caller's own; the limit in force applies without one.
-        let limit = match deadline {
-            Some(_) => None,
-            None => self.limit_from_now(),
-        };
-        let deadline = deadline.or(limit);
+        let (turn, deadline) = self.turn(deadline)?;
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
+            let turn = turn;
+            let limit = turn.deadline();
             // A callback can return a finalization permit. On an ambiguous COMMIT,
             // discard the checkout before releasing that permit.
             let mut value = None;

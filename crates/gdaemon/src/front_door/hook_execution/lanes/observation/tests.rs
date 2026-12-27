@@ -538,10 +538,7 @@ fn serial_db_binding_reads_report_database_failures_without_binding() -> anyhow:
             .await?;
         let status: StatusSink = Arc::new(|_| {});
         let rows = HookRows::new(&pool, &status, None, HUB);
-        let reads = BindingReads {
-            rows: &rows,
-            pool: &pool,
-        };
+        let reads = BindingReads::new(&rows, &pool);
         let mut captured = tempfile::tempfile()?;
         let writer = captured.try_clone()?;
         let subscriber = tracing_subscriber::fmt()
@@ -558,8 +555,10 @@ fn serial_db_binding_reads_report_database_failures_without_binding() -> anyhow:
                     .is_some(),
                 bound_session(&rows, Some(&id_text), HUB, external, SessionSource::Claude)
                     .await
-                    .is_some(),
-                proven_row(&rows, Some(&id_text), HUB).await.is_some(),
+                    .is_ok_and(|row| row.is_some()),
+                proven_row(&rows, Some(&id_text), HUB)
+                    .await
+                    .is_ok_and(|row| row.is_some()),
                 reads.session(&id_text).await.is_some(),
                 reads.active_session(external, "claude").await.is_some(),
                 reads.recover_session(external, "claude").await.is_some(),

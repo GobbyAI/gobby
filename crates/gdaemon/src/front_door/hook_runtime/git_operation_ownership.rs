@@ -457,7 +457,7 @@ impl<'a> GitOperationOwnership<'a> {
             host: self.host,
             scope,
             published: Map::new(),
-            fence: FenceCapture::current(),
+            fence: FenceCapture::current().map(FenceCapture::apart),
         };
         self.host
             .mutate_entries(
@@ -520,10 +520,11 @@ impl<'a> GitOperationOwnership<'a> {
             {
                 Ok(false) => {}
                 result => {
-                    if let Some(cleanup) = rollback.start() {
-                        cleanup
-                            .await
-                            .map_err(|_| GitOperationError::Unavailable)??;
+                    // Past the hook's cutoff the refusal goes out and the rollback runs on.
+                    if let Some(cleanup) = rollback.start()
+                        && let Ok(done) = FenceCapture::cut(cleanup).await
+                    {
+                        done.map_err(|_| GitOperationError::Unavailable)??;
                     }
                     return match result {
                         Ok(_) => Err(GitOperationError::Refused(format!(

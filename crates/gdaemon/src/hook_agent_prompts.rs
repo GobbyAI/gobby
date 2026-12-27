@@ -218,7 +218,7 @@ impl AgentPrompts for HubAgentPrompts {
 
 fn interception_error(error: SkillInterceptionError) -> HandlerError {
     match error {
-        SkillInterceptionError::Handler(error) => error,
+        SkillInterceptionError::Unreadable(error) | SkillInterceptionError::Handler(error) => error,
         SkillInterceptionError::Unavailable => failed("Gobby skill metadata is unavailable"),
     }
 }

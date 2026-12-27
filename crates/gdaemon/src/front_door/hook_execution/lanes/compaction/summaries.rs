@@ -21,12 +21,13 @@ pub(super) struct Summaries {
 }
 
 impl Summaries {
-    /// Starts the summary of `target` on its own task, carrying the caller's fence capture.
+    /// Starts the summary of `target` on its own task, carrying the caller's fence capture, with
+    /// the whole limit for each of its transactions.
     fn start(&self, target: CompactionTarget) -> Result<(), HandlerError> {
         let services = (self.services)().ok_or_else(|| HandlerError::SeamUnavailable {
             message: "The session services are not bound".into(),
         })?;
-        tokio::spawn(FenceCapture::carry(async move {
+        tokio::spawn(FenceCapture::carry_apart(async move {
             let outcome = services
                 .generate_hook_summary(target.id, target.scope)
                 .await;

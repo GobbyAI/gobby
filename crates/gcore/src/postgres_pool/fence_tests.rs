@@ -1618,3 +1618,117 @@ async fn refusal_flag_stays_clear_after_other_failures_and_other_pools() -> Resu
     assert!(!lost.refused(), "a failed connection is not a refusal");
     Ok(())
 }
+
+/// A pool that never connects: these rows only ask it when a turn ends.
+fn unconnected_pool() -> Result<Pool> {
+    Ok(Pool::build(
+        "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
+        PoolSettings {
+            max_size: 1,
+            application_name: "gobby-gdaemon-fence-limit".into(),
+            acquire_timeout: Duration::from_secs(2),
+        },
+    )?)
+}
+
+/// How long a transaction started now may take, or `None` when it is refused at once.
+fn granted(pool: &Pool, explicit: Option<Duration>) -> Option<Duration> {
+    let now = tokio::time::Instant::now();
+    let (turn, deadline) = pool.turn(explicit.map(|after| now + after)).ok()?;
+    drop(turn);
+    deadline.map(|deadline| deadline - now)
+}
+
+const LIMIT: Duration = Duration::from_secs(10);
+const MINIMUM: Duration = Duration::from_secs(2);
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_limit_is_used_up_by_its_turns_alone() -> Result<()> {
+    let pool = unconnected_pool()?;
+    let capture = pool.capture_fence().with_shared_limit(LIMIT, MINIMUM);
+    capture
+        .clone()
+        .scope(async {
+            assert_eq!(granted(&pool, None), Some(LIMIT));
+            tokio::time::advance(LIMIT).await;
+            assert_eq!(granted(&pool, None), Some(LIMIT), "time outside is free");
+
+            let turn = pool.limited_turn()?;
+            tokio::time::advance(Duration::from_secs(4)).await;
+            let nested = turn.scope(async { granted(&pool, None) }).await;
+            let rest = Some(Duration::from_secs(6));
+            assert_eq!(nested, rest, "it ends with its turn");
+            drop(turn);
+            assert_eq!(granted(&pool, None), rest);
+            assert!(!capture.shared_limit_used_up());
+
+            let turn = pool.limited_turn()?;
+            tokio::time::advance(Duration::from_secs(6)).await;
+            drop(turn);
+            assert!(capture.shared_limit_used_up());
+            assert_eq!(granted(&pool, None), Some(MINIMUM));
+            let tighter = Duration::from_secs(1);
+            assert_eq!(granted(&pool, Some(tighter)), Some(tighter));
+            assert_eq!(granted(&pool, Some(Duration::ZERO)), None);
+            anyhow::Ok(())
+        })
+        .await?;
+
+    let bare = pool
+        .capture_fence()
+        .with_shared_limit(LIMIT, Duration::ZERO);
+    bare.scope(async {
+        let turn = pool.limited_turn()?;
+        tokio::time::advance(LIMIT).await;
+        drop(turn);
+        assert_eq!(granted(&pool, None), None, "no minimum refuses");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cutoff_ends_every_step_and_spares_carried_work() -> Result<()> {
+    let pool = unconnected_pool()?;
+    let cutoff = tokio::time::Instant::now() + MINIMUM;
+    pool.capture_fence()
+        .with_cutoff(cutoff, LIMIT)
+        .scope(async {
+            assert_eq!(FenceCapture::cutoff(), Some(cutoff));
+            assert_eq!(granted(&pool, None), Some(MINIMUM));
+            assert_eq!(granted(&pool, Some(LIMIT)), Some(MINIMUM));
+            let carried = FenceCapture::carry(async {
+                assert_eq!(FenceCapture::cutoff(), None);
+                granted(&pool, None)
+            });
+            assert_eq!(FenceCapture::cut(async { 1 }).await.ok(), Some(1));
+            let held = FenceCapture::cut(std::future::pending::<()>()).await;
+            assert!(matches!(held, Err(TransactionError::DeadlinePassed)));
+            assert_eq!(tokio::time::Instant::now(), cutoff);
+
+            assert_eq!(granted(&pool, None), None);
+            let late = FenceCapture::cut(async { unreachable!("started past the cutoff") });
+            assert!(matches!(late.await, Err(TransactionError::DeadlinePassed)));
+            assert_eq!(carried.await, Some(LIMIT));
+        })
+        .await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_carried_apart_does_not_draw_on_the_shared_limit() -> Result<()> {
+    let pool = unconnected_pool()?;
+    pool.capture_fence()
+        .with_shared_limit(LIMIT, MINIMUM)
+        .scope(async {
+            let turn = pool.limited_turn()?;
+            tokio::time::advance(LIMIT).await;
+            drop(turn);
+            let shared = FenceCapture::carry(async { granted(&pool, None) }).await;
+            assert_eq!(shared, Some(MINIMUM));
+            let apart = FenceCapture::carry_apart(async { granted(&pool, None) }).await;
+            assert_eq!(apart, Some(LIMIT));
+            Ok(())
+        })
+        .await
+}

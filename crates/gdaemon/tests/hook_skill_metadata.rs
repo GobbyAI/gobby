@@ -301,7 +301,7 @@ fn storage_and_definition_failures_are_errors() -> Result<()> {
                     .runtime
                     .block_on(rig.source.installed(None, require_complete));
                 assert!(
-                    matches!(installed, Err(SkillInterceptionError::Unavailable)),
+                    matches!(installed, Err(SkillInterceptionError::Unreadable(_))),
                     "installed, require_complete {require_complete}"
                 );
             }

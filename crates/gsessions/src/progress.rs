@@ -129,7 +129,7 @@ impl ProgressEvent {
 /// The check and the insert are one transaction under the session's streak lock, which serializes
 /// the daemon's writers of that session and of no other; a second concurrent writer on the hub
 /// would void the once-only guarantee. A failed or cancelled write leaves the streak alone. A
-/// limit in force ([`Pool::limit_from_now`]) covers the wait for the streak lock and the
+/// limit in force ([`Pool::limited_turn`]) covers the wait for the streak lock and the
 /// transaction together. A row that PostgreSQL refuses for good is
 /// [`DomainErrorClass::Validation`].
 pub async fn record_event(
@@ -139,7 +139,8 @@ pub async fn record_event(
     mut event: ProgressEvent,
 ) -> Result<ProgressEvent, DomainError> {
     let streak_use = StreakUse::of(session_id);
-    let limit = pool.limit_from_now();
+    let turn = pool.limited_turn().map_err(DomainError::internal)?;
+    let limit = turn.deadline();
     let mut waits = match limit {
         Some(limit) => tokio::time::timeout_at(limit, streak_use.streak.lock())
             .await
@@ -199,7 +200,7 @@ pub async fn record_event(
         Ok::<_, TransactionError>((row, true))
     };
     let (row, inserted) = match limit {
-        Some(limit) => pool.transaction_until(limit, None, write).await,
+        Some(limit) => turn.scope(pool.transaction_until(limit, None, write)).await,
         None => pool.transaction(None, write).await,
     }
     .map_err(unrecorded)?;

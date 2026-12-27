@@ -493,12 +493,20 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             budget.extend(waiting.elapsed());
         }
         // hooks.py:385-412: a timeout re-raises on every event; otherwise stop refuses, and any
-        // other event continues on empty variables with no merge (:838).
+        // other event continues on empty variables with no merge (:838). Documented difference: a
+        // tool decision refuses too, because empty variables would skip the session's rules.
         let (snapshot, loaded) = match session_id {
             Some(id) => match self.store.load(id).await {
                 Ok(variables) => (variables, true),
                 Err(DriverError::DeadlineExceeded) => return Err(DriverError::DeadlineExceeded),
-                Err(_) if matches!(event.event_type, HookEventType::Stop) => {
+                Err(_)
+                    if matches!(
+                        event.event_type,
+                        HookEventType::Stop
+                            | HookEventType::BeforeTool
+                            | HookEventType::PermissionRequest
+                    ) =>
+                {
                     return Err(DriverError::StopLoadFailure);
                 }
                 Err(_) => (Map::new(), false),

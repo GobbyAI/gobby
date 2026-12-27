@@ -13,7 +13,7 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -54,6 +54,8 @@ impl FenceSlot {
 
 tokio::task_local! {
     static CAPTURED: FenceCapture;
+    /// The end of the turn this task is inside, if a limit is in force.
+    static TURN: Option<Instant>;
 }
 
 /// One pool's binding as a request saw it at admission.
@@ -64,8 +66,8 @@ pub struct FenceCapture {
     /// Set once a transaction this capture bound is refused for stale or revoked authority;
     /// shared by clones and never reset.
     refused: Arc<AtomicBool>,
-    /// The longest a transaction this capture binds may take, from its own start.
-    limit: Option<Duration>,
+    /// How long the transactions this capture binds may take.
+    limit: Option<Limit>,
 }
 
 impl FenceCapture {
@@ -145,7 +147,7 @@ impl FenceCapture {
             slot: Arc::clone(&self.slot),
             binding: self.binding.clone(),
             refused: Arc::default(),
-            limit: self.limit,
+            limit: self.limit.clone(),
         }
     }
 
@@ -154,9 +156,64 @@ impl FenceCapture {
     /// transaction stays in force. Work carried to a spawned task keeps the limit.
     #[must_use]
     pub fn with_transaction_limit(self, limit: Duration) -> Self {
+        self.limited(Limit::Each(limit))
+    }
+
+    /// The same capture, whose pool's transactions share `limit`: each uses up the time it
+    /// takes, its connection wait included. Once that is gone, every later one still gets
+    /// `minimum`; without one it is refused before it asks for a connection. An explicit deadline
+    /// counts when it is the earlier one. Work carried to a spawned task draws on the same time,
+    /// unless [`Self::carry_apart`] starts it.
+    #[must_use]
+    pub fn with_shared_limit(self, limit: Duration, minimum: Duration) -> Self {
+        self.limited(Limit::Shared(Arc::new(Budget {
+            limit,
+            minimum,
+            used: Mutex::default(),
+        })))
+    }
+
+    /// The same capture, whose pool's transactions all end at `cutoff`, as does every read run
+    /// through [`Self::cut`]. An explicit deadline counts when it is the earlier one. Work
+    /// carried to a spawned task outlives the cutoff: its transactions end `carried` after their
+    /// own start.
+    #[must_use]
+    pub fn with_cutoff(self, cutoff: Instant, carried: Duration) -> Self {
+        self.limited(Limit::Until { cutoff, carried })
+    }
+
+    fn limited(self, limit: Limit) -> Self {
         Self {
             limit: Some(limit),
             ..self
+        }
+    }
+
+    /// Whether the transactions under [`Self::with_shared_limit`] have used up their time.
+    pub fn shared_limit_used_up(&self) -> bool {
+        matches!(&self.limit, Some(Limit::Shared(budget)) if budget.left().is_zero())
+    }
+
+    /// The cutoff in force on this task, if [`Self::with_cutoff`] set one.
+    pub fn cutoff() -> Option<Instant> {
+        CAPTURED
+            .try_with(|capture| match capture.limit {
+                Some(Limit::Until { cutoff, .. }) => Some(cutoff),
+                _ => None,
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// `read`, ended at the cutoff in force on this task, if any. Past it, `read` never starts.
+    /// This is for reads outside a transaction, which end at no limit of their own.
+    pub async fn cut<F: Future>(read: F) -> Result<F::Output, TransactionError> {
+        match Self::cutoff() {
+            None => Ok(read.await),
+            Some(cutoff) if Instant::now() >= cutoff => Err(TransactionError::DeadlinePassed),
+            Some(cutoff) => tokio::time::timeout_at(cutoff, read)
+                .await
+                .map_err(|_| TransactionError::DeadlinePassed),
         }
     }
 
@@ -168,7 +225,31 @@ impl FenceCapture {
     /// `work` carrying the capture in force on this task, if any, for `tokio::spawn`: a task
     /// spawned from a request keeps the binding the request entered with.
     pub fn carry<F: Future>(work: F) -> impl Future<Output = F::Output> {
-        let capture = Self::current();
+        Self::carried(work, |capture| match capture.limit {
+            Some(Limit::Until { .. }) => capture.apart(),
+            _ => capture,
+        })
+    }
+
+    /// [`Self::carry`] for work that does not draw on the request's shared limit.
+    pub fn carry_apart<F: Future>(work: F) -> impl Future<Output = F::Output> {
+        Self::carried(work, Self::apart)
+    }
+
+    /// The same capture for work that outlives the request: each of its transactions may take the
+    /// whole limit, whatever the request has used of it.
+    #[must_use]
+    pub fn apart(mut self) -> Self {
+        self.limit = self.limit.map(|limit| match limit {
+            Limit::Until { carried, .. } => Limit::Each(carried),
+            Limit::Shared(budget) => Limit::Each(budget.limit),
+            limit @ Limit::Each(_) => limit,
+        });
+        self
+    }
+
+    fn carried<F: Future>(work: F, change: fn(Self) -> Self) -> impl Future<Output = F::Output> {
+        let capture = Self::current().map(change);
         async move {
             match capture {
                 Some(capture) => capture.scope(work).await,
@@ -176,6 +257,73 @@ impl FenceCapture {
             }
         }
     }
+}
+
+/// How long a capture's transactions may take.
+#[derive(Clone, Debug)]
+enum Limit {
+    /// Each one this long, from its own start.
+    Each(Duration),
+    /// All of them together.
+    Shared(Arc<Budget>),
+    /// All of them until `cutoff`; carried work gets `carried` for each.
+    Until { cutoff: Instant, carried: Duration },
+}
+
+/// The time the transactions of one request share.
+#[derive(Debug)]
+struct Budget {
+    limit: Duration,
+    /// What each transaction still gets once `limit` is used up.
+    minimum: Duration,
+    used: Mutex<Duration>,
+}
+
+impl Budget {
+    fn used(&self) -> MutexGuard<'_, Duration> {
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn left(&self) -> Duration {
+        self.limit.saturating_sub(*self.used())
+    }
+}
+
+/// One turn under the limit in force: a transaction, or a wait together with its transaction.
+/// Dropping it uses up the time it took.
+#[derive(Debug)]
+#[must_use = "the turn ends when it is dropped"]
+pub struct LimitedTurn {
+    deadline: Option<Instant>,
+    charge: Option<(Arc<Budget>, Instant)>,
+}
+
+impl LimitedTurn {
+    /// When the turn has to end, if a limit is in force.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Runs `work` as part of this turn: a transaction inside it ends with the turn and is not
+    /// counted again.
+    pub async fn scope<F: Future>(&self, work: F) -> F::Output {
+        TURN.scope(self.deadline, work).await
+    }
+}
+
+impl Drop for LimitedTurn {
+    fn drop(&mut self) {
+        if let Some((budget, started)) = &self.charge {
+            let took = started.elapsed();
+            let mut used = budget.used();
+            *used = used.saturating_add(took);
+        }
+    }
+}
+
+/// Runs a transaction's body as part of the turn that ends at `limit`.
+pub(super) async fn in_turn<F: Future>(limit: Option<Instant>, body: F) -> F::Output {
+    TURN.scope(limit, body).await
 }
 
 impl Pool {
@@ -239,12 +387,46 @@ impl Pool {
         }
     }
 
-    /// When a transaction started now has to end under the limit of this pool's capture in force
-    /// ([`FenceCapture::with_transaction_limit`]), if it has one.
-    pub fn limit_from_now(&self) -> Option<Instant> {
-        FenceCapture::current_for(self)
-            .and_then(|capture| capture.limit)
-            .and_then(|limit| Instant::now().checked_add(limit))
+    /// A turn that starts now under the limit of this pool's capture in force, if it has one. A
+    /// limit with no time left refuses it.
+    pub fn limited_turn(&self) -> Result<LimitedTurn, TransactionError> {
+        self.turn(None).map(|(turn, _)| turn)
+    }
+
+    /// The turn of a transaction whose caller set `explicit`, and when that transaction ends. The
+    /// turn has no deadline when none is in force besides `explicit`. A deadline that has passed
+    /// refuses the transaction before it asks for a connection.
+    pub(super) fn turn(
+        &self,
+        explicit: Option<Instant>,
+    ) -> Result<(LimitedTurn, Option<Instant>), TransactionError> {
+        let now = Instant::now();
+        let limit = FenceCapture::current_for(self).and_then(|capture| capture.limit);
+        let outer = TURN.try_with(|end| *end).ok().flatten();
+        let (end, charge) = match (limit, outer) {
+            (None, _) => (None, None),
+            // The caller's own deadline replaces a limit that no other transaction shares.
+            (Some(Limit::Each(_)), _) if explicit.is_some() => (None, None),
+            (Some(Limit::Each(limit)), _) => (now.checked_add(limit), None),
+            (Some(_), Some(end)) => (Some(end), None),
+            (Some(Limit::Until { cutoff, .. }), None) => (Some(cutoff), None),
+            (Some(Limit::Shared(budget)), None) => {
+                let granted = budget.left().max(budget.minimum).min(budget.limit);
+                (now.checked_add(granted), Some((budget, now)))
+            }
+        };
+        let deadline = match (end, explicit) {
+            (Some(end), Some(explicit)) => Some(end.min(explicit)),
+            (end, explicit) => end.or(explicit),
+        };
+        if deadline.is_some_and(|deadline| deadline <= now) {
+            return Err(TransactionError::DeadlinePassed);
+        }
+        let turn = LimitedTurn {
+            deadline: end.and(deadline),
+            charge,
+        };
+        Ok((turn, deadline))
     }
 
     /// Records a refusal for stale or revoked authority on the capture of this pool in force,

@@ -1,7 +1,9 @@
 //! The door's failure answers: a failed rule pass, an unresolved project, a refused checkout
 //! registration, and the unavailable and failed outcomes every step reports.
 
-use gobby_core::postgres_pool::Pool;
+use std::time::Instant;
+
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::cwd_marker_checkout::CheckoutRegistrationError;
 use gobby_ingress::project::ProjectError;
@@ -20,7 +22,21 @@ pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
                 message: error.to_string(),
             }
         }
-        ProjectError::ReadUnavailable(_) => failed(error.to_string()),
+        ProjectError::ReadUnavailable(_) => undecided(error.to_string()),
+    }
+}
+
+/// What a hook that decides on a tool answers when the database did not.
+pub(super) const NO_ANSWER: &str = "The database did not answer in time. Try again.";
+
+/// The answer to a database step that failed before the hook could decide. A hook that decides on
+/// a tool is the one that has a cutoff, and it refuses: after any other failure the client of a
+/// session Gobby did not spawn runs the tool.
+pub(super) fn undecided(message: impl Into<String>) -> AdapterExecutionError {
+    if FenceCapture::cutoff().is_some() {
+        unavailable(NO_ANSWER)
+    } else {
+        failed(message)
     }
 }
 
@@ -28,15 +44,22 @@ pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
 /// except on Stop and StopFailure, any other failure blocks a tool decision, and every other
 /// hook continues. A turn end continues even if its session state cannot be loaded.
 /// That failure and blocked decisions are audited under the bound session.
+///
+/// Documented difference: a tool decision whose database step ended at the hook's cutoff blocks
+/// while the delivery's `deadline` leaves time to say so, where Python has the client retry and
+/// then run the tool.
 pub(super) async fn failed_pass(
     pool: &Pool,
     event: &HookEvent,
     session_id: Option<Uuid>,
+    deadline: Instant,
     error: DriverError,
 ) -> Result<HookResponse, AdapterExecutionError> {
     let kind = event.event_type;
     let stopping = matches!(kind, HookEventType::Stop | HookEventType::StopFailure);
-    if error == DriverError::DeadlineExceeded && !stopping {
+    let timed_out = error == DriverError::DeadlineExceeded;
+    let deciding = FenceCapture::cutoff().is_some() && Instant::now() < deadline;
+    if timed_out && !stopping && !deciding {
         return Err(AdapterExecutionError::EvaluationTimedOut {
             message: format!("{error:?}"),
         });
@@ -67,7 +90,11 @@ pub(super) async fn failed_pass(
     ) {
         (
             "hook-before-tool-safety",
-            format!("Workflow evaluation failed; blocking tool call for safety: {error:?}"),
+            if timed_out {
+                NO_ANSWER.to_owned()
+            } else {
+                format!("Workflow evaluation failed; blocking tool call for safety: {error:?}")
+            },
         )
     } else {
         return Ok(HookResponse::default());
@@ -98,7 +125,7 @@ pub(super) async fn failed_pass(
 /// The door's answer for a writer's typed refusal (hooks.py:730 and :863).
 pub(super) fn registration_error(refusal: &CheckoutRegistrationError) -> AdapterExecutionError {
     if refusal.is_runtime() {
-        failed(refusal.to_string())
+        undecided(refusal.to_string())
     } else {
         AdapterExecutionError::InvalidRequest {
             message: refusal.to_string(),
