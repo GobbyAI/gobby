@@ -526,5 +526,13 @@ async fn the_identity_tells_one_configured_endpoint_from_another() -> Result<()>
     assert_ne!(identity("endpoint:fixture").await?, first);
     endpoints.configure(BASE, Some(KEY));
     assert_eq!(identity("endpoint:fixture").await?, first);
+
+    // What a running chat is compared with at each turn.
+    let current = |model: &str| files.port.endpoint_identity(model);
+    assert_eq!(current("endpoint:fixture/other"), Some(first));
+    assert_eq!(current("endpoint:absent"), None);
+    endpoints.configure(BASE, Some("another-synthetic-key"));
+    let changed = current("endpoint:fixture").context("still configured")?;
+    assert_ne!(changed, first);
     Ok(())
 }

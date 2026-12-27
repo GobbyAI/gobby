@@ -523,6 +523,10 @@ impl ClaudePort for Fake {
         Box::pin(self.prepared(model))
     }
 
+    fn endpoint_identity(&self, model: &str) -> Option<u64> {
+        self.current(model)
+    }
+
     fn context_window<'a>(&'a self, model: &'a PreparedModel) -> BoxFut<'a, Option<u64>> {
         Box::pin(async move {
             let hangs = {

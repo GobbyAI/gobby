@@ -10,11 +10,34 @@ const PROMPT: Duration = Duration::from_secs(3);
 impl Fake {
     /// `endpoint:<server>/<name>` runs `<name>` on that server. `elsewhere` is a model of a
     /// third one.
+    fn selected<'a>(&self, model: &'a str) -> Option<(u64, &'a str)> {
+        let selected = model.strip_prefix("endpoint:");
+        let (server, name) = match selected.and_then(|selected| selected.split_once('/')) {
+            Some(("one", name)) => (100, name),
+            Some((_, name)) => (200, name),
+            None if model == "elsewhere" => (300, model),
+            None => return None,
+        };
+        Some((server + self.state().script.revision, name))
+    }
+
+    pub(super) fn current(&self, model: &str) -> Option<u64> {
+        let withdrawn = {
+            let script = &mut self.state().script;
+            script.compared.push(model.into());
+            script.withdrawn
+        };
+        let (identity, _) = self.selected(model)?;
+        (!withdrawn).then_some(identity)
+    }
+
     pub(super) async fn prepared(&self, model: &str) -> Result<PreparedModel, String> {
-        let (held, fails, revision) = {
+        let selected = self.selected(model);
+        let (held, fails) = {
             let script = &mut self.state().script;
             script.prepared.push(model.into());
-            (script.prepare_held, script.prepare_fails, script.revision)
+            let withdrawn = script.withdrawn && selected.is_some();
+            (script.prepare_held, script.prepare_fails || withdrawn)
         };
         if held {
             self.release_prepare.notified().await;
@@ -22,22 +45,16 @@ impl Fake {
         if fails || model == REFUSED_MODEL {
             return Err(PROVIDER_TEXT.into());
         }
-        let selected = model.strip_prefix("endpoint:");
-        let (server, name) = match selected.and_then(|selected| selected.split_once('/')) {
-            Some(("one", name)) => (100, name),
-            Some((_, name)) => (200, name),
-            None if model == "elsewhere" => (300, model),
-            None => {
-                return Ok(PreparedModel {
-                    name: model.into(),
-                    endpoint: None,
-                });
-            }
+        let Some((identity, name)) = selected else {
+            return Ok(PreparedModel {
+                name: model.into(),
+                endpoint: None,
+            });
         };
         Ok(PreparedModel {
             name: name.into(),
             endpoint: Some(PreparedEndpoint {
-                identity: server + revision,
+                identity,
                 is_local: true,
                 limit: Some(LIMIT_OF_ENDPOINT),
             }),
@@ -164,6 +181,62 @@ async fn a_changed_endpoint_of_the_same_name_starts_a_new_process() {
     rig.turn("third").await;
     assert_eq!(rig.models(), ["a", "b"]);
     assert_eq!(rig.changes(), ["c"]);
+}
+
+/// The operator changed the address, the key or the protocol, and nobody switched the model.
+#[tokio::test]
+async fn a_turn_after_a_configuration_change_runs_in_a_new_process() {
+    let rig = Rig::on("endpoint:one/a", TURNS);
+    rig.fake.state().script.key = "first-key";
+    rig.turn("first").await;
+    {
+        let script = &mut rig.fake.state().script;
+        script.revision = 1;
+        script.key = "second-key";
+    }
+    rig.turn("second").await;
+    rig.turn("third").await;
+    assert_eq!(rig.results(), [None, None, None]);
+    assert_eq!(rig.models(), ["a", "a"], "one new process");
+    let starts = rig.logged("start");
+    assert_eq!(starts[0]["key"], "first-key");
+    assert_eq!(starts[1]["key"], "second-key");
+    assert_eq!(argument(&starts[1], "--resume"), Some("fixture"));
+    assert_eq!(rig.logged("eof").len(), 1, "the old process has ended");
+}
+
+#[tokio::test]
+async fn a_withdrawn_endpoint_ends_the_process_and_a_restored_one_resumes() {
+    let rig = Rig::on("endpoint:one/a", TURNS);
+    rig.turn("first").await;
+    rig.fake.state().script.withdrawn = true;
+    let last = rig.turn("second").await;
+    assert_eq!(last["type"], "chat_error");
+    assert_eq!(rig.models(), ["a"], "no process starts");
+    assert_eq!(rig.logged("eof").len(), 1, "the old process has ended");
+    let chat = rig.host.chat(&target()).unwrap();
+    assert!(chat.state().process.is_none());
+
+    rig.fake.state().script.withdrawn = false;
+    rig.turn("third").await;
+    assert_eq!(rig.results(), [None, Some(TurnStreamError::Internal), None]);
+    assert_eq!(rig.models(), ["a", "a"]);
+    let starts = rig.logged("start");
+    assert_eq!(argument(&starts[1], "--resume"), Some("fixture"));
+}
+
+#[tokio::test]
+async fn an_unchanged_endpoint_keeps_its_process_and_a_plain_model_is_not_compared() {
+    for (model, name, compared) in [("endpoint:one/a", "a", true), ("old", "old", false)] {
+        let rig = Rig::on(model, TURNS);
+        rig.turn("first").await;
+        rig.turn("second").await;
+        assert_eq!(rig.results(), [None, None], "{model}");
+        assert_eq!(rig.models(), [name], "{model}");
+        let asked = rig.fake.state().script.compared.clone();
+        assert!(asked.iter().all(|asked| *asked == model), "{model}");
+        assert_eq!(!asked.is_empty(), compared, "{model}");
+    }
 }
 
 #[tokio::test]

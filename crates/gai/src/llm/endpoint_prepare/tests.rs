@@ -228,6 +228,16 @@ struct Rig {
 
 /// One endpoint named `fixture`. `extra` adds or replaces its settings.
 fn snapshot(protocol: &str, model: &str, extra: &[(&str, &str)]) -> Arc<AiConfigSnapshot> {
+    sealed_snapshot(protocol, model, extra, ["synthetic-fingerprint", "sealed"])
+}
+
+/// The key behind `LOCKED` has this fingerprint and these sealed bytes.
+fn sealed_snapshot(
+    protocol: &str,
+    model: &str,
+    extra: &[(&str, &str)],
+    [fingerprint, sealed]: [&str; 2],
+) -> Arc<AiConfigSnapshot> {
     let mut values = serde_json::Map::new();
     let own = [
         ("api_base", ORIGIN),
@@ -249,8 +259,8 @@ fn snapshot(protocol: &str, model: &str, extra: &[(&str, &str)]) -> Arc<AiConfig
         "desired_bindings": {},
         "active_bindings": {"ai.generation.endpoints.fixture.api_key": {
             "reference": LOCKED,
-            "fingerprint": "synthetic-fingerprint",
-            "sealed": "synthetic-sealed",
+            "fingerprint": fingerprint,
+            "sealed": sealed,
         }},
     }))
     .unwrap();
@@ -345,6 +355,51 @@ async fn a_refused_selection_sends_no_request() {
             "{protocol}"
         );
         assert!(ungranted.log().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn only_the_checked_address_is_passed_on() {
+    for protocol in PROTOCOLS {
+        for tail in ["?key=synthetic", "#synthetic", "?", "#"] {
+            let base = format!("{ORIGIN}/v1{tail}");
+            let rig = rig(protocol, "wanted", &[("api_base", &base)]);
+            assert_eq!(rig.model("endpoint:fixture").await, Err(ADDRESS), "{tail}");
+            assert!(rig.log().is_empty(), "{protocol} {tail}");
+        }
+        // The URL parser drops the tab, so the raw text would name another address.
+        let base = format!("  {ORIGIN}/\tv1/ ");
+        let rig = rig(protocol, "wanted", &[("api_base", &base)]);
+        let prepared = rig.prepare("endpoint:fixture").await.unwrap();
+        assert_eq!(prepared.api_base, format!("{ORIGIN}/v1"), "{protocol}");
+        for (url, _) in &rig.host.server().seen {
+            assert!(url.starts_with(ORIGIN) && !url.contains('\t'), "{protocol}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_model_name_that_reads_as_an_option_is_refused() {
+    let bad = ["-p", "--settings", "a\nb", "a\u{7f}"];
+    for protocol in PROTOCOLS {
+        for name in bad {
+            let rig = rig(protocol, name, &[]);
+            assert_eq!(rig.model("endpoint:fixture").await, Err(MODEL_NAME));
+            assert!(rig.log().is_empty(), "{protocol} {name:?}");
+        }
+    }
+    // Here the server gives the name.
+    for protocol in ["vllm", "lmstudio", "ollama"] {
+        for name in bad {
+            let rig = rig(protocol, "auto", &[]).loaded(&[name]);
+            rig.host.server().models = vec![name];
+            assert_eq!(
+                rig.model("endpoint:fixture").await,
+                Err(MODEL_NAME),
+                "{protocol} {name:?}"
+            );
+            assert_eq!(rig.log().len(), 1, "only the list is read");
+        }
     }
 }
 
@@ -668,4 +723,60 @@ async fn the_identity_follows_the_address_and_the_key() {
         assert!(!seen.contains(&identities[0]), "{extra:?}");
         seen.push(identities.remove(0));
     }
+}
+
+/// Asked at the start of every turn, so it must neither open a key nor ask a server.
+#[tokio::test]
+async fn the_current_identity_shows_every_change_of_an_endpoint() {
+    const CHAT: &str = "endpoint:fixture/wanted";
+    let own = [("api_key", KEY)];
+    let rig = rig("vllm", "wanted", &own);
+    let prepared = rig.prepare(CHAT).await.unwrap().identity;
+    let requests = rig.log().len();
+    let now = || current_identity(&rig.state, CHAT);
+    assert!(now().as_ref() == Some(&prepared));
+
+    let changes: [(&str, &[(&str, &str)]); 5] = [
+        ("vllm", &[("api_key", KEY), ("api_base", MOVED)]),
+        ("vllm", &[("api_key", OTHER_KEY)]),
+        ("vllm", &[]),
+        ("vllm", &[("api_key", KEY), ("wire_api", "responses")]),
+        ("lmstudio", &own),
+    ];
+    for (protocol, extra) in changes {
+        rig.config
+            .send_replace(Some(snapshot(protocol, "wanted", extra)));
+        let changed = now().expect("still configured");
+        assert!(changed != prepared, "{protocol} {}", extra.len());
+    }
+
+    // Another model as the endpoint's default is no change for a running chat.
+    rig.config
+        .send_replace(Some(snapshot("vllm", "other", &own)));
+    assert!(now().as_ref() == Some(&prepared));
+    rig.host.server().ungranted = true;
+    assert!(now().is_none(), "forbidden");
+    rig.host.server().ungranted = false;
+    assert!(current_identity(&rig.state, "endpoint:absent").is_none());
+    rig.config.send_replace(None);
+    assert!(now().is_none(), "no configuration");
+    assert_eq!(rig.log().len(), requests, "no server is asked");
+}
+
+#[tokio::test]
+async fn only_a_rotated_secret_key_changes_the_identity() {
+    let own = [("api_key", LOCKED)];
+    let rig = rig("vllm", "wanted", &own);
+    let now = || current_identity(&rig.state, "endpoint:fixture").expect("configured");
+    let publish = |binding| {
+        let next = sealed_snapshot("vllm", "wanted", &own, binding);
+        rig.config.send_replace(Some(next));
+    };
+    let first = now();
+    // Every publication seals the same key again.
+    publish(["synthetic-fingerprint", "sealed-again"]);
+    assert!(now() == first);
+    publish(["other-fingerprint", "sealed-again"]);
+    assert!(now() != first);
+    assert_eq!(rig.host.server().opened, 0, "no key is opened");
 }

@@ -29,6 +29,10 @@ pub(super) struct Script {
     pub prepare_held: bool,
     /// Counts the changes of the endpoints' addresses and keys.
     pub revision: u64,
+    /// The operator removed or forbade every endpoint.
+    pub withdrawn: bool,
+    /// The model of every look at an endpoint's current configuration.
+    pub compared: Vec<String>,
     /// The endpoint key in the environment of the next process.
     pub key: &'static str,
     /// The model of every preparation, for a switch or a start.
