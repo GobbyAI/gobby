@@ -15,6 +15,7 @@ use crate::mcp_gw2_harness::create_rule;
 const STATS: &str = "memory_stats";
 const RECORDS: &str = "gobby-memory";
 const REVIEW: &str = "gobby-review-learning";
+const REBUILD_STATUS: &str = "/api/memories/graph/rebuild/status";
 const MAINTENANCE_WRITES: [&str; 6] = [
     "/api/memories/reconcile",
     "/api/memories/embeddings/reindex",
@@ -521,6 +522,49 @@ fn native_memory_restore_resolves_the_configured_relative_source() {
 }
 
 #[test]
+fn native_memory_maintenance_gate_owns_serve_requests() {
+    let daemon = memory_serve(true, &[]);
+    let agent = Value::Object(
+        daemon
+            .agent_session(SEED_PROJECT_ID)
+            .headers()
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), json!(value)))
+            .collect(),
+    );
+    let refusals = MAINTENANCE_WRITES.map(|path| {
+        let (status, body) = daemon.request("POST", path, agent.clone(), json!({}));
+        (path, status, body)
+    });
+    let (read_status, job) = daemon.request("GET", REBUILD_STATUS, agent, Value::Null);
+    let relays: Vec<_> = daemon
+        .backend_log()
+        .into_iter()
+        .filter(|event| {
+            event["event"] == "request"
+                && ((event["method"] == "POST"
+                    && event["path"]
+                        .as_str()
+                        .is_some_and(|path| MAINTENANCE_WRITES.contains(&path)))
+                    || (event["method"] == "GET" && event["path"] == REBUILD_STATUS))
+        })
+        .collect();
+    daemon.teardown();
+
+    let differences: Vec<_> = refusals
+        .iter()
+        .filter(|(_, status, body)| *status != 401 || body["code"] != "route_not_permitted")
+        .collect();
+    assert!(
+        differences.is_empty()
+            && read_status == 200
+            && job["status"] == "idle"
+            && relays.is_empty(),
+        "expected six native route_not_permitted refusals and an idle job read; differing POSTs: {differences:?}; GET {REBUILD_STATUS}: {read_status} {job}; Python relays: {relays:?}",
+    );
+}
+
+#[test]
 fn native_memory_maintenance_writes_refuse_nonoperators_on_a_ready_daemon() {
     let daemon = memory_serve(true, &[]);
     let agent: serde_json::Map<String, Value> = daemon
@@ -563,12 +607,8 @@ fn native_memory_maintenance_writes_refuse_nonoperators_on_a_ready_daemon() {
     );
     assert_eq!(status, 422, "{response}");
     assert_eq!(response["detail"][0]["loc"], json!(["query", "dry_run"]));
-    let (status, response) = daemon.request(
-        "GET",
-        "/api/memories/graph/rebuild/status",
-        Value::Object(agent),
-        Value::Null,
-    );
+    let (status, response) =
+        daemon.request("GET", REBUILD_STATUS, Value::Object(agent), Value::Null);
     assert_eq!(status, 200, "{response}");
     assert!(response["status"].is_string(), "{response}");
     assert_eq!(snapshot(), initial);

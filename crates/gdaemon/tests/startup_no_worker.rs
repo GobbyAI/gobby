@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fixture_database::{empty_database as run_database, ready_database};
 use anyhow::{Context, Result};
@@ -29,6 +29,9 @@ use gobby_core::schema::{
 use gobby_templates::sync::agents::AgentFile;
 use gobby_templates::sync::rules::{RuleFile, RuleScan};
 use gobby_templates::sync::startup::{StartupFiles, sync_startup_content_with_extractor};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::full_daemon::checkout_python;
 use gobby_test_support::ports::ephemeral_port;
@@ -1083,6 +1086,15 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
 
 #[test]
 fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
+    const RECONCILE: &str = "/api/memories/reconcile?dry_run=true";
+    const WRITES: [&str; 6] = [
+        RECONCILE,
+        "/api/memories/embeddings/reindex",
+        "/api/memories/crossrefs/rebuild",
+        "/api/memories/invalidate",
+        "/api/memories/graph/rebuild",
+        "/api/memories/graph/clear",
+    ];
     let Some(run) = ready_database() else {
         anyhow::bail!("memory serve wiring test requires the isolated hub");
     };
@@ -1090,6 +1102,7 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
     seed(&mut database, true)?;
     let project = Uuid::new_v4();
     let orphan = Uuid::new_v4();
+    let memory = Uuid::new_v4();
     database.execute(
         "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
         &[&project],
@@ -1098,8 +1111,16 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
         &[&orphan, &project],
     )?;
+    database.execute(
+        "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'maintenance fixture')",
+        &[&memory, &project],
+    )?;
     for native in [false, true] {
         let root = memory_fixture_root(run.url(), native)?;
+        let signing_key = [0x7a; 32];
+        if native {
+            write_capability_signing_key(root.path(), &signing_key)?;
+        }
         let mut lock_client = client(run.url())?;
         let mut lock = lock_client.transaction()?;
         lock.query_one(
@@ -1129,16 +1150,39 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                     "unauthenticated maintenance before readiness: {refused:?}"
                 ));
             }
+            let agent = memory_maintenance_agent(&mut database, project, &signing_key)?;
+            let snapshot = |database: &mut postgres::Client| -> Result<String> {
+                Ok(database
+                    .query_one(
+                        "SELECT to_jsonb(m)::text FROM memories m WHERE id = $1",
+                        &[&memory],
+                    )?
+                    .get(0))
+            };
+            let initial = snapshot(&mut database)?;
+            for path in WRITES {
+                let operator_reply = request_with_headers(port, "POST", path, &headers);
+                if !matches!(&operator_reply, Some((503, body)) if memory_unavailable(body, &root))
+                {
+                    differences.push(format!(
+                        "operator POST {path} before readiness: {operator_reply:?}"
+                    ));
+                }
+                let agent_reply = request_with_headers(port, "POST", path, &agent);
+                if !matches!(&agent_reply, Some((401, body)) if body["code"] == "route_not_permitted")
+                {
+                    differences.push(format!(
+                        "agent POST {path} before readiness: {agent_reply:?}"
+                    ));
+                }
+                if snapshot(&mut database)? != initial {
+                    differences.push(format!("POST {path} wrote before readiness"));
+                }
+            }
         }
         let (status, body) = records()?;
         if native {
-            let public = body.to_string();
-            if status != 503
-                || body["code"] != "memory_unavailable"
-                || body.get("backend").is_some()
-                || public.contains("127.0.0.1")
-                || public.contains(root.path().to_string_lossy().as_ref())
-            {
+            if status != 503 || !memory_unavailable(&body, &root) {
                 differences.push(format!("Native records before readiness: {status} {body}"));
             }
         } else if status != 503 || body["backend"]["state"] != "down" {
@@ -1164,10 +1208,70 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                 "records after recovery (Native {native}): {status} {body}"
             ));
         }
+        if native {
+            let served = request_with_headers(port, "POST", RECONCILE, &headers);
+            if !matches!(&served, Some((200, body)) if body["dry_run"] == true && body["storage_count"] == 1)
+            {
+                differences.push(format!(
+                    "operator POST {RECONCILE} after recovery: {served:?}"
+                ));
+            }
+        }
         assert!(!root.path().join("backend-started").exists());
         assert!(differences.is_empty(), "{}", differences.join("\n"));
     }
     Ok(())
+}
+
+fn memory_unavailable(body: &Value, root: &FixtureRoot) -> bool {
+    let public = body.to_string();
+    body["code"] == "memory_unavailable"
+        && body.get("backend").is_none()
+        && !public.contains("127.0.0.1")
+        && !public.contains(root.path().to_string_lossy().as_ref())
+}
+
+fn memory_maintenance_agent(
+    database: &mut postgres::Client,
+    project: Uuid,
+    signing_key: &[u8],
+) -> Result<String> {
+    let session = Uuid::new_v4();
+    let run = Uuid::new_v4();
+    let machine = id(MACHINE_ID);
+    database.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+         VALUES ($1, $2, $3, 'codex', $4, 'active')",
+        &[&session, &session.to_string(), &machine, &project],
+    )?;
+    database.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                 provider, prompt, status, started_at)
+         VALUES ($1, $2, $3, $3, 'codex', 'synthetic prompt', 'running', now())",
+        &[&run, &machine, &session],
+    )?;
+    database.execute(
+        "UPDATE sessions SET agent_run_id = $1, agent_depth = 1 WHERE id = $2",
+        &[&run, &session],
+    )?;
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let token = mint_agent_token(
+        signing_key,
+        &AgentTokenClaims {
+            session_id: &session.to_string(),
+            project_id: &project.to_string(),
+            machine_id: MACHINE_ID,
+            iat: now,
+            exp: now + 3600,
+            agent_run_id: Some(&run.to_string()),
+            managed_execution_id: None,
+            kind: Some("agent_run"),
+        },
+    );
+    Ok(format!(
+        "Authorization: Bearer {token}\r\nX-Gobby-Caller-Project-Id: {project}\r\n\
+         X-Gobby-Session-Id: {session}\r\nX-Gobby-Agent-Run-Id: {run}\r\n"
+    ))
 }
 
 fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
