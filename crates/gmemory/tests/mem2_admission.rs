@@ -132,8 +132,9 @@ fn context_with(
     pool: Arc<Pool>,
     settings: Value,
     revision: i64,
-    extensions: Extensions,
+    mut extensions: Extensions,
 ) -> FamilyContext {
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision,
         active_values: Arc::new(settings.as_object().expect("fixture settings").clone()),

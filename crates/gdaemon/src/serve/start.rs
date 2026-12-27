@@ -357,6 +357,7 @@ where
             Arc::clone(&pool),
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         #[cfg(unix)]
         crate::agent_spawn::production::Binding::install(&mut extensions, &path);
         crate::agent_spawn_http::install(&mut extensions);

@@ -109,10 +109,11 @@ fn context_with_extensions(
 fn context_at_home(
     pool: Arc<Pool>,
     epoch: ConfigEpoch,
-    extensions: Extensions,
+    mut extensions: Extensions,
     home: PathBuf,
 ) -> FamilyContext {
     let (config_publisher, config) = config_channel(epoch);
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     FamilyContext::new(ContextParts {
         publisher: Arc::new(RefusingPublisher),
         backend: None,

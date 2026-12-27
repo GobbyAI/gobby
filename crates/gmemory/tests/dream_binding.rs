@@ -153,6 +153,7 @@ impl Fixture {
         let host: Arc<dyn AiHost> = model.clone();
         let state = AiState::new(snapshot, Arc::new(NoSecrets), host);
         let mut extensions = Extensions::new();
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         extensions.insert_shared(Arc::new(TextGenerationService::new(state)));
         let (settings, config) = config_channel(epoch(1, dream));
         let context = FamilyContext::new(ContextParts {

@@ -11283,4 +11283,8 @@ The agents cut binds the native completion port once during startup, before fami
 
 ### Native memory binding (#27473)
 
+Native Memory maintenance requires one generation-owned `MaintenanceCoordination` in the serve context before composing HTTP, MCP and periodic surfaces. The graph queue and operator invalidate share graph exclusion, and the status handler sees the same job reservations. A context missing this binding refuses maintenance.
+
+Before activating the native graph queue alongside Memory routes, verify that a Memory request can obtain a connection while the queue holds its graph write at the default pool share of two. Holding the project fence and the memory row on separate connections exhausts the default pool.
+
 Python dream status returns the stored run options and exposes the saved planner profile and candidates on Rust-written runs, while Rust omits the internal `_admitted_planner` field from public dream responses.

@@ -141,6 +141,7 @@ async fn fixture_with_graph(
         .with_fence(WriteFence::new("maintenance-fixture", 1)),
     );
     let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let mut epoch = ConfigEpoch::unpublished();
     if let Some(vectors) = vectors {
         let snapshot = EmbeddingGenerationSnapshot::read(&pool)

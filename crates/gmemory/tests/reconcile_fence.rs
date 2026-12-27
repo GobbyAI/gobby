@@ -631,6 +631,7 @@ async fn context(
     progress.begin_attempt(1);
     progress.succeed(1, RecoverySlot::MemoryProjectionRepair);
     let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     extensions.insert(progress);
     extensions.insert(RecoveryRegistry::default());
     extensions.insert_shared(slot);

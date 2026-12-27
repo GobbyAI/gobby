@@ -74,9 +74,7 @@ pub(crate) struct Maintenance {
 impl Maintenance {
     pub(crate) fn new(context: &FamilyContext) -> Option<Arc<Self>> {
         let store = MemoryStore::new(context.serve_pool()?, context.clone());
-        let coordination = context
-            .extension::<MaintenanceCoordination>()
-            .unwrap_or_default();
+        let coordination = context.extension::<MaintenanceCoordination>()?;
         Some(Arc::new(Self {
             store,
             context: context.clone(),
@@ -481,10 +479,13 @@ impl GraphQueue {
     }
 
     pub(crate) async fn reconcile_applied(context: &FamilyContext) -> Result<Value> {
-        match Maintenance::new(context) {
-            Some(maintenance) => maintenance.reconcile(false).await,
-            None => Ok(json!({})),
+        if context.serve_pool().is_none() {
+            return Ok(json!({}));
         }
+        let maintenance = Maintenance::new(context).ok_or(StoreError::Projection(
+            "Memory maintenance coordination is unavailable",
+        ))?;
+        maintenance.reconcile(false).await
     }
 
     /// Run one graph queue pass. A clear or rebuild takes priority over the next item.
